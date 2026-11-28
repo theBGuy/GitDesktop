@@ -7,19 +7,21 @@
 // Holding the port IS the serialization. Two binds of 127.0.0.1:<port> refuse
 // each other (EADDRINUSE), and the OS frees the port when its holder exits,
 // however it exits. A sidecar JSON file, written only by the holder, names the
-// run. On POSIX it lives in a private dir under the passwd home (see
-// defaultSidecarDir), so every session of one user meets at one path, and a
-// record another user wrote is ignored; on win32 it lives in the per-user temp
-// dir. A new holder waits while the previous run is still alive, for at most
-// MAX_HOLD_MS after that run started. On POSIX the child runs in its own
-// process group, "alive" means any process of that group, and the port is held
-// until the group is gone, or at most about 10 s after its leader exits
-// (SIGKILL after 5 s, then released anyway): cargo does not forward signals to
-// its test binary, which a hard-killed wrapper also leaves running (and no
-// child keeps the port). kill(-pgid, 0) counts unreaped zombies, so a
-// container needs an init (`docker run --init`), or a killed run's group reads
-// alive until the cap. On Windows the kill-on-close jobs of libuv and cargo
-// end the tree with the wrapper, so "alive" means the child's pid.
+// run. It lives under the home the account record names (see
+// defaultSidecarDir), so every session of one user meets at one path: on POSIX
+// a private dir under the passwd home, where a record another user wrote is
+// ignored; on win32 a leaf under the account profile's AppData\Local, whose
+// ACL it inherits (never read). A new holder waits while the previous run is
+// still alive, for at most MAX_HOLD_MS after that run started. On POSIX the
+// child runs in its own process group, "alive" means any process of that
+// group, and the port is held until the group is gone, or at most about 10 s
+// after its leader exits (SIGKILL after 5 s, then released anyway): cargo
+// does not forward signals to its test binary, which a hard-killed wrapper
+// also leaves running (and no child keeps the port). kill(-pgid, 0) counts
+// unreaped zombies, so a container needs an init (`docker run --init`), or a
+// killed run's group reads alive until the cap. On Windows the kill-on-close
+// jobs of libuv and cargo end the tree with the wrapper, so "alive" means the
+// child's pid.
 //
 // Run: node scripts/full-suite.mjs <rust|vitest|all> [extra args...]
 // Port: 27483, or GD_FULL_SUITE_PORT (machine configuration: only sessions
@@ -48,7 +50,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
-import { tmpdir, userInfo } from "node:os";
+import { userInfo } from "node:os";
 import { dirname, join, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -58,7 +60,7 @@ export const DEFAULT_PORT = 27483;
 export const MAX_HOLD_MS = 7_200_000;
 
 const PREFIX = "full-suite: ";
-const RUST_MANIFEST = "src-tauri/Cargo.toml";
+export const RUST_MANIFEST = "src-tauri/Cargo.toml";
 const GROUP_GRACE_MS = 5000;
 const GROUP_POLL_MS = 50;
 const MAX_PID = 2 ** 31 - 1;
@@ -305,16 +307,52 @@ export function sidecarPath(port, dir) {
   return join(dir, `gitdesktop-full-suite-${port}.json`);
 }
 
+const DRIVE_ROOT = /^[A-Za-z]:[\\/]/;
+// `\\.\` and `\\?\` (either slash): the device and extended-length prefixes.
+const DEVICE_PREFIX = /^[\\/]{2}[.?][\\/]/;
+const EXTENDED_UNC = /^UNC[\\/]/i;
+const SERVER_SHARE = /^(?!\.+[\\/])[^\\/]+[\\/]([^\\/]+)/;
+
+// A server that is not dots only, then a share that is not the server's
+// named-pipe or mailslot namespace.
+function isUncShare(rest) {
+  const share = SERVER_SHARE.exec(rest)?.[1];
+  return share !== undefined && !/^(?:pipe|mailslot)$/i.test(share);
+}
+
 /**
- * A win32 path rooted at a drive (`C:\`) or a UNC share (`\\server\share`).
- * win32.isAbsolute also accepts `\x` and `/x`, which resolve on the cwd's
- * drive root, where other users may create folders.
+ * A win32 path rooted at a drive or a UNC share, both as written and as
+ * win32.normalize spells it (the spelling win32.join acts on): `..` can climb
+ * out of a drive behind a device prefix (`\\.\C:\..\..\pipe\x` is
+ * `\\.\pipe\x`), and `.` can hide a dots-only server (`\\?\UNC\.\pipe\x`).
+ * Accepted: `C:\` (either slash); `\\server\share`; and `\\?\` or `\\.\`
+ * (either slash) followed by a drive root or by `UNC\server\share` (UNC in any
+ * case). A device or extended prefix is judged before the plain UNC rule, so
+ * the other device forms are refused, such as `\\.\pipe\x`, `\\.\NUL`,
+ * `\\.\CON`, `\\?\GLOBALROOT\...`, `\\?\Volume{GUID}\...` and `\\?\C:` (the
+ * raw volume). Also refused: a server of dots only (`\\..\x`), a share named
+ * pipe or mailslot (in any case), and `\x` and `/x`, which win32.isAbsolute
+ * accepts but which resolve on the cwd's drive root, where other users may
+ * create folders.
  */
 export function isRootedWin32(path) {
   return (
     typeof path === "string" &&
-    (/^[A-Za-z]:[\\/]/.test(path) || /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.test(path))
+    rootedAsSpelled(path) &&
+    rootedAsSpelled(win32.normalize(path))
   );
+}
+
+function rootedAsSpelled(path) {
+  const device = DEVICE_PREFIX.exec(path);
+  if (device !== null) {
+    const rest = path.slice(device[0].length);
+    if (DRIVE_ROOT.test(rest)) return true;
+    const unc = EXTENDED_UNC.exec(rest);
+    return unc !== null && isUncShare(rest.slice(unc[0].length));
+  }
+  if (DRIVE_ROOT.test(path)) return true;
+  return /^[\\/]{2}/.test(path) && isUncShare(path.slice(2));
 }
 
 /**
@@ -327,34 +365,39 @@ export function errorText(err) {
 }
 
 /**
- * The per-user sidecar dir as `{ dir, problem }`, dir null when there is none
- * (never a shared-temp fallback). The sidecar is a rendezvous, so on POSIX the
- * dir comes from the passwd home and the uid, never HOME or XDG_CACHE_HOME:
- * every session of one uid computes the same path whatever its environment,
- * and a sudo run that keeps HOME resolves root's own home. win32 keeps its
- * per-user temp dir.
+ * The sidecar dir as `{ dir, problem }`, dir null when there is none (never a
+ * shared-temp fallback). The sidecar is a rendezvous, so the dir comes from the
+ * home the account record names (os.userInfo), never HOME, USERPROFILE, TEMP,
+ * TMP or XDG_CACHE_HOME: every session of one account computes the same path
+ * whatever its environment, and a sudo run that keeps HOME resolves root's own
+ * home. POSIX keys the leaf on the uid; win32 puts it under the profile's
+ * AppData\Local.
  */
 export function defaultSidecarDir({
   platform = process.platform,
   uid = process.getuid?.(),
   userHome = () => userInfo().homedir,
-  tmp = tmpdir,
 } = {}) {
-  if (platform === "win32") {
-    const dir = tmp();
-    return isRootedWin32(dir)
-      ? { dir, problem: null }
-      : {
-          dir: null,
-          problem: `temp dir not rooted at a drive or share: ${dir}`,
-        };
+  const win = platform === "win32";
+  if (!win && !Number.isInteger(uid)) {
+    return { dir: null, problem: "no user id" };
   }
-  if (!Number.isInteger(uid)) return { dir: null, problem: "no user id" };
   let home;
   try {
     home = userHome();
   } catch (err) {
     return { dir: null, problem: errorText(err) };
+  }
+  if (win) {
+    return isRootedWin32(home)
+      ? {
+          dir: win32.join(home, "AppData", "Local", "gitdesktop-full-suite"),
+          problem: null,
+        }
+      : {
+          dir: null,
+          problem: `home is not rooted at a drive or share: ${home}`,
+        };
   }
   if (typeof home !== "string" || !posix.isAbsolute(home)) {
     return { dir: null, problem: `home is not an absolute path: ${home}` };
@@ -378,7 +421,8 @@ export function defaultSidecarDir({
  * reads as absent) checked first, as a directory `uid` owns, so a root run
  * never creates a dir in a home whose nearest existing folder is the user's.
  * With `create` false an absent dir is answered null after that ancestor check
- * and nothing is made.
+ * and nothing is made. On win32 it only makes the dir: Node has no ACL API, so
+ * a new dir inherits its parent's ACL, which is never read.
  */
 export function ensurePrivateDir(
   dir,
@@ -539,11 +583,13 @@ export function isRunAlive(pid, platform = process.platform) {
 /**
  * The sidecar's record, or null when it is missing or not a JSON object. When
  * the uid is known (POSIX; tests seam it with `fstat`), a sidecar that is not
- * a regular file this uid owns is null too: a record another user planted in
- * the sidecar dir never blocks or names this run's wait. That also keeps root
- * and the user apart (a sudo run ignores the user's orphan records and back);
- * the port still serializes live holders. The dir is per user as well: a
- * private dir under the passwd home on POSIX, the user's temp dir on win32.
+ * a regular file this uid owns, or that has a group or other write bit (the
+ * rule ensurePrivateDir applies to the dir; writeSidecar creates it 0o600), is
+ * null too: a record another user planted or could rewrite never blocks or
+ * names this run's wait. That also keeps root and the user apart (a sudo run
+ * ignores the user's orphan records and back); the port still serializes live
+ * holders. The dir is a private dir under the passwd home on POSIX; on win32 a
+ * leaf under the profile's AppData\Local, whose ACL it inherits (never read).
  */
 export function readSidecar(
   file,
@@ -566,6 +612,7 @@ export function readSidecar(
     if (uid !== undefined) {
       const info = fstat(fd);
       if (!info.isFile() || info.uid !== uid) return null;
+      if ((info.mode & 0o022) !== 0) return null;
     }
     const record = JSON.parse(readFileSync(fd, "utf8"));
     if (record === null || typeof record !== "object") return null;
@@ -577,6 +624,47 @@ export function readSidecar(
       closeSync(fd);
     } catch {}
   }
+}
+
+// Code points a log line never carries raw: C0 controls, DEL, C1 controls, the
+// line and paragraph separators, and the bidi controls.
+function escapedInLog(code) {
+  return (
+    code <= 0x1f ||
+    (code >= 0x7f && code <= 0x9f) ||
+    code === 0x061c ||
+    code === 0x200e ||
+    code === 0x200f ||
+    (code >= 0x2028 && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069)
+  );
+}
+
+/**
+ * A value from outside this run (a sidecar record's field, a Docker label) as
+ * log text that cannot break or reorder its line, and never throws: a string
+ * as it is, anything else as its JSON, or `<unprintable>` when that throws or
+ * has none; then each escapedInLog code point becomes `<U+XXXX>`. Every other
+ * character stays, backslashes included, so a win32 path prints as written.
+ */
+export function printable(value) {
+  let text = value;
+  if (typeof text !== "string") {
+    try {
+      text = JSON.stringify(value);
+    } catch {
+      text = undefined;
+    }
+    if (typeof text !== "string") return "<unprintable>";
+  }
+  let out = "";
+  for (const char of text) {
+    const code = char.codePointAt(0);
+    out += escapedInLog(code)
+      ? `<U+${code.toString(16).toUpperCase().padStart(4, "0")}>`
+      : char;
+  }
+  return out;
 }
 
 function startedMs(record) {
@@ -639,15 +727,19 @@ export function bindPort(port) {
 // acquireLock accepted (ensurePrivateDir: on POSIX a private dir this uid
 // owns). The temp's name is random, it is created exclusively and only a temp
 // this call created is removed, so on POSIX an entry another user planted
-// there is refused, never written through or removed; win32, whose exclusive
-// create follows a dangling link, relies on its per-user temp dir. A failed
-// write costs the next run its child check, never this run its suite.
-function writeSidecar(file, record, log, suffix) {
-  const tmp = `${file}.${suffix}.tmp`;
-  let created = false;
+// there is refused, never written through or removed; on win32, whose
+// exclusive create follows a dangling link, the dir is a leaf under the
+// account profile whose inherited ACL is never read. The temp is created
+// 0o600 (a umask only clears bits), since readSidecar refuses a record with a
+// group or other write bit. The suffix is drawn inside the try, so a failed
+// draw is a failed write too: it costs the next run its child check, never
+// this run its suite.
+function writeSidecar(file, record, log, tempSuffix) {
+  let tmp = null;
   try {
-    const fd = openSync(tmp, "wx");
-    created = true;
+    const name = `${file}.${tempSuffix()}.tmp`;
+    const fd = openSync(name, "wx", 0o600);
+    tmp = name;
     try {
       writeFileSync(fd, JSON.stringify(record));
     } finally {
@@ -655,7 +747,7 @@ function writeSidecar(file, record, log, suffix) {
     }
     renameSync(tmp, file);
   } catch (err) {
-    if (created) {
+    if (tmp !== null) {
       try {
         unlinkSync(tmp);
       } catch {}
@@ -680,8 +772,9 @@ function removeSidecar(file) {
  * port with no sidecar: nothing is read, written or removed. The sidecar's dir
  * is decided once, after the bind (ensureDir): a refused dir is logged once
  * and never written or removed, though the previous run's record is still
- * read there (on POSIX readSidecar refuses a link at the file's path and a
- * file another user owns).
+ * read there (on POSIX readSidecar refuses a link at the file's path, a
+ * non-regular file, a file another user owns, and a record with a group or
+ * other write bit).
  */
 export async function acquireLock({
   port = DEFAULT_PORT,
@@ -783,10 +876,10 @@ export async function acquireLock({
       // On POSIX the recorded pid is a process group whose leader may be gone.
       const what =
         platform === "win32"
-          ? `child is still alive (${previous.suite}, child pid ${child}`
-          : `process group is still alive (${previous.suite}, group ${child}`;
+          ? `child is still alive (${printable(previous.suite)}, child pid ${child}`
+          : `process group is still alive (${printable(previous.suite)}, group ${child}`;
       log(
-        `${PREFIX}waiting - holding port ${heldPort}; the previous run's ${what}, cwd ${previous.cwd}, started ${age} ago) [sidecar ${file}]`,
+        `${PREFIX}waiting - holding port ${heldPort}; the previous run's ${what}, cwd ${printable(previous.cwd)}, started ${age} ago) [sidecar ${file}]`,
       );
     }
     await sleep(pollMs);
@@ -799,7 +892,7 @@ export async function acquireLock({
     cwd: record.cwd,
     startedAt: new Date(now()).toISOString(),
   };
-  if (writable) writeSidecar(file, own, log, tempSuffix());
+  if (writable) writeSidecar(file, own, log, tempSuffix);
   const waited = Math.round((now() - waitStart) / 1000);
   log(
     `${PREFIX}lock acquired for ${own.suite} on port ${heldPort} after waiting ${waited}s`,
@@ -810,7 +903,7 @@ export async function acquireLock({
     degraded: false,
     setChild(pid) {
       if (released || !validPid(pid) || !writable) return;
-      writeSidecar(file, { ...own, childPid: pid }, log, tempSuffix());
+      writeSidecar(file, { ...own, childPid: pid }, log, tempSuffix);
     },
     // Sidecar first, then the port: a waiter that wins the bind must never
     // find this run's record naming a child that has already exited.
@@ -835,7 +928,7 @@ function waitingLine(port, file, isWrapperAlive, now, sidecarOwner) {
     isWrapperAlive(record.wrapperPid)
   ) {
     const { child, age } = describeRun(record, now);
-    return `${PREFIX}waiting - ${record.suite} holds port ${port} (wrapper pid ${record.wrapperPid}, child pid ${child}, cwd ${record.cwd}, started ${age} ago) [sidecar ${file}]`;
+    return `${PREFIX}waiting - ${printable(record.suite)} holds port ${port} (wrapper pid ${record.wrapperPid}, child pid ${child}, cwd ${printable(record.cwd)}, started ${age} ago) [sidecar ${file}]`;
   }
   // A record whose wrapper is dead describes an earlier run, not the holder.
   return `${PREFIX}waiting - held by an unknown process on port ${port} (or by a wrapper still checking a previous run's child) [sidecar ${file}]`;

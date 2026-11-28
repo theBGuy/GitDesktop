@@ -3,17 +3,18 @@
 use std::path::Path;
 
 /// Writes `body` to `path` as an executable script (unix mode 755), replacing any file
-/// there in place. On unix a `sh` child writes it, so this process never holds a write
-/// descriptor on the file: a child another test thread forks meanwhile keeps a copy
-/// until its own exec, and running a file still open for writing fails with ETXTBSY.
-/// Panics on any failure; the parent directory must exist.
+/// there in place. On unix a `sh` child writes the bytes and this process sets the mode
+/// by path, so it never holds a write descriptor on the file: a child another test
+/// thread forks meanwhile keeps a copy until its own exec, and running a file still open
+/// for writing fails with ETXTBSY. Panics on any failure; the parent directory must exist.
 pub(crate) fn write_executable(path: &Path, body: &str) {
     #[cfg(unix)]
     {
         use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
         use std::process::{Command, Stdio};
         let mut child = Command::new("sh")
-            .args(["-c", r#"cat > "$1" && chmod 755 -- "$1""#, "sh"])
+            .args(["-c", r#"cat > "$1""#, "sh"])
             .arg(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -35,6 +36,10 @@ pub(crate) fn write_executable(path: &Path, body: &str) {
             String::from_utf8_lossy(&out.stderr)
         );
         fed.expect("send the executable's body");
+        // chmod(2) by path opens no descriptor; the chmod CLI is avoided because BSD's
+        // reads any operand after the mode, `--` included, as a file name.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("setting the mode of {} failed: {e}", path.display()));
     }
     #[cfg(not(unix))]
     std::fs::write(path, body).unwrap_or_else(|e| panic!("writing {} failed: {e}", path.display()));
@@ -60,8 +65,8 @@ mod tests {
         }
     }
 
-    /// Proves the chmod operand's quoting; the redirect target is not field-split by
-    /// POSIX sh. The path reaches sh as an argument, never as script text.
+    /// Proves the path reaches sh as an argument, never as script text; the redirect
+    /// target is not field-split by POSIX sh.
     #[test]
     fn write_executable_takes_a_path_with_shell_metacharacters() {
         let root = tempfile::tempdir().unwrap();
@@ -178,7 +183,7 @@ mod tests {
 
     /// Files whose literal permission modes carry an execute bit, by count. The rows count
     /// production lines as well (a production writer gets its own row); a test that writes
-    /// a script it then runs uses `write_executable` instead of a row.
+    /// a script it then runs calls `write_executable`, whose one literal is this file's row.
     const EXEC_MODE_SITES: &[(&str, usize, &str)] = &[
         (
             "agent_sandbox.rs",
@@ -219,6 +224,11 @@ mod tests {
             "mcp.rs",
             3,
             "an owner-only directory, and a test widening one",
+        ),
+        (
+            "test_exec.rs",
+            1,
+            "write_executable's mode, set by path once its sh child wrote the bytes",
         ),
     ];
 

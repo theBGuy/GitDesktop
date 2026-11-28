@@ -10,8 +10,9 @@
 // is one) both record, and the archive ends with a sentinel member the
 // container checks before the tree or its sync id change. The tree's content
 // is checked against the manifest digest the host passes (each file's exec
-// bit and bytes, and the tracked paths absent on the host) before a delta
-// changes it, after every sync lands, and before and after cargo runs.
+// bit and bytes, and the paths recorded absent: tracked paths gone from disk,
+// plus an unlisted lockfile the disk lacks) before a delta changes it, after
+// every sync lands, and before and after cargo runs.
 //
 // It holds its own port lock (default 27484, GD_RUST_CONTAINER_PORT), never the
 // native full-suite lock (GD_FULL_SUITE_PORT, default 27483, which must
@@ -51,6 +52,8 @@ import {
   isPidAlive,
   isRootedWin32,
   portFromEnv,
+  printable,
+  RUST_MANIFEST,
   readSidecar,
   sidecarPath,
 } from "./full-suite.mjs";
@@ -467,7 +470,10 @@ export function readTree(
   return { files, skipped, missing, symlinks };
 }
 
-/** The tracked paths absent from disk, less CI's stub, which every sync writes. */
+/**
+ * The paths recorded absent (tracked paths gone from disk, plus an unlisted
+ * lockfile the disk lacks), less CI's stub, which every sync writes.
+ */
 export function absentPaths(tree) {
   return tree.missing.filter((path) => !tree.files.has(path)).sort();
 }
@@ -477,7 +483,7 @@ const byteOrder = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 
 /**
  * The v5 manifest: NUL-terminated records sorted by path bytes, "f <fileHash>
- * <path>" per file and "a <path>" per tracked path absent on the host; its
+ * <path>" per file and "a <path>" per path recorded absent on the host; its
  * sha256 is the digest the container scripts check the tree against.
  */
 export function syncManifest(files, absent) {
@@ -574,8 +580,9 @@ export function planSync({ files, cache }) {
 }
 
 /**
- * Whether the tracked paths missing from disk differ from those of the sync a
- * usable cache records: a reason to sync even when no file changed.
+ * Whether the paths recorded absent (tracked paths gone from disk, plus an
+ * unlisted lockfile the disk lacks) differ from those of the sync a usable
+ * cache records: a reason to sync even when no file changed.
  */
 export function missingChanged(cache, missing) {
   const now = [...missing].sort();
@@ -804,6 +811,13 @@ fi
 printf '%s\\n' "$next" > ../.sync-id
 `;
 
+// The lockfile beside RUST_MANIFEST. Absent from disk and unlisted, it is still
+// recorded absent, so a copy cargo writes there voids the sync id.
+export const RUST_LOCKFILE = posix.join(
+  posix.dirname(RUST_MANIFEST),
+  "Cargo.lock",
+);
+
 // Run as `bash -c "$CARGO_SCRIPT" cargo-test <args...>` in the VOLUME ROOT (a
 // missing -w dir would be created as root inside the volume), with a stdin the
 // host keeps open: its EOF (the wrapper died) stops cargo. fd 3 keeps that
@@ -837,7 +851,7 @@ if [ "$(cat "$marker" 2>/dev/null || true)" != "\${GD_IMAGE:?}" ]; then
   printf '%s\\n' "$GD_IMAGE" > "$marker"
 fi
 trap - ERR
-cargo test --manifest-path src-tauri/Cargo.toml "$@" 9>&- &
+cargo test --manifest-path ${RUST_MANIFEST} "$@" 9>&- &
 cargo_pid=$!
 trap 'kill -TERM "$cargo_pid" 2>/dev/null || true' INT TERM HUP
 { cat <&3; kill -TERM "$cargo_pid" || true; } > /dev/null 2>&1 9>&- &
@@ -884,7 +898,7 @@ export function nativeHolder(
     typeof record.suite === "string" &&
     typeof record.cwd === "string"
   ) {
-    return `${record.suite} in ${record.cwd}`;
+    return `${printable(record.suite)} in ${printable(record.cwd)}`;
   }
   return "an unknown process";
 }
@@ -965,7 +979,10 @@ const SOURCE_LOCKED_LINE =
   "another run is using this worktree's source volume (its lock is held inside the volume)";
 const START_FAILURES = new Set([125, 126, 127]);
 const SHORT_TIMEOUT_MS = 120_000;
-// How long a bounded call that exited waits for its pipes to close.
+// How long a bounded call that exited waits for its pipes to close, and each
+// step of ending a call (SIGTERM, SIGKILL one grace later, a settle one more
+// grace later): a bounded call settles at most about its timeout + 2 x this
+// after start whatever the client does.
 const EXIT_GRACE_MS = 5000;
 // Removals and the optional daily pull may run long but never hold the lock
 // forever; the mandatory pull and the build stay unbounded.
@@ -1039,9 +1056,16 @@ function waitWritable(stream) {
 /**
  * Runs `docker <args>` without a shell. `input` is written with backpressure
  * and `stdinError` reports a write that did not finish; `holdStdin` opens a
- * pipe that is never written and closes only once docker exits; `timeoutMs`
- * kills a call that runs longer and reports `timedOut`. A bounded call that
- * exits settles within `graceMs` even while a descendant holds its pipes.
+ * pipe that is never written and closes only once docker exits. `timeoutMs`
+ * ends a call that runs longer and reports `timedOut`; the `stop()` that
+ * `onStart` hands out ends one on request. Both send SIGTERM, SIGKILL after
+ * `graceMs`, and settle one more `graceMs` later if no exit came (the docker
+ * CLI traps SIGTERM), so a bounded call settles at most about timeoutMs + 2 x
+ * graceMs after start whatever the client does; on Windows both signals end
+ * the process at once, so the SIGKILL step repeats the first; the bound is
+ * the same. A call being ended settles at its exit, and a bounded call that
+ * exits on its own settles within `graceMs` of that exit, even while a
+ * descendant holds its pipes.
  */
 export function spawnDocker(
   args,
@@ -1092,19 +1116,40 @@ export function spawnDocker(
     // as timed out: the timer may run before the exit callback.
     let timedOut = false;
     let grace = null;
+    let escalate = null;
+    let terminating = false;
+    let exited = null;
+    let settled = false;
+    // Acts once: a later stop or deadline changes nothing (the deadline still
+    // sets timedOut), and a call after settle arms no timer.
+    const terminate = () => {
+      if (settled || terminating) return;
+      terminating = true;
+      if (exited !== null) {
+        settleOnExit(exited.code, exited.signal);
+        return;
+      }
+      child.kill();
+      escalate = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        escalate = setTimeout(() => settleOnExit(null, null), graceMs);
+      }, graceMs);
+    };
     const timer =
       timeoutMs === undefined
         ? null
         : setTimeout(() => {
             timedOut = true;
-            child.kill();
+            terminate();
           }, timeoutMs);
-    let settled = false;
     const settle = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       clearTimeout(grace);
+      clearTimeout(escalate);
       if (piped) child.stdin.destroy();
       done({
         stdout: Buffer.concat(stdout),
@@ -1119,23 +1164,25 @@ export function spawnDocker(
     };
     child.once("error", (error) => settle({ code: null, signal: null, error }));
     // A descendant still holding the pipes would keep 'close' from ever
-    // firing, so a bounded call settles on exit: at once when it timed out,
-    // else after the grace.
+    // firing, so a call being ended settles on exit at once, and any other
+    // bounded call after the grace; an unbounded one waits for 'close'.
     const settleOnExit = (code, signal) => {
       child.stdout?.destroy();
       child.stderr?.destroy();
       settle({ code, signal });
     };
     child.once("exit", (code, signal) => {
+      if (settled) return;
       clearTimeout(timer);
+      exited = { code, signal };
       if (holdStdin) child.stdin.destroy();
-      if (timedOut) settleOnExit(code, signal);
+      if (terminating) settleOnExit(code, signal);
       else if (timeoutMs !== undefined) {
         grace = setTimeout(() => settleOnExit(code, signal), graceMs);
       }
     });
     child.once("close", (code, signal) => settle({ code, signal }));
-    onStart?.({ pid: child.pid, kill: () => child.kill() });
+    onStart?.({ pid: child.pid, stop: terminate });
   });
 }
 
@@ -1226,7 +1273,8 @@ export async function listWorktree(root, env = process.env) {
 function context(deps) {
   const platform = deps.platform ?? process.platform;
   const uid = deps.uid ?? process.getuid?.();
-  // Null when no per-user dir can be resolved: no shared temp.
+  // Null when no sidecar dir can be resolved (the native wrapper's: under the
+  // account record's home on every platform), never a shared temp.
   let sidecarDir = deps.sidecarDir;
   let sidecarProblem = null;
   if (sidecarDir === undefined) {
@@ -1476,9 +1524,7 @@ async function dockerLong(ctx, run, args, options = {}) {
 function stopCurrent(ctx, run) {
   const current = run.current;
   if (current === null) return;
-  try {
-    current.kill();
-  } catch {}
+  current.stop();
   if (current.name && !run.removing.has(current.name)) {
     run.removing.add(current.name);
     run.removals.push(
@@ -1594,11 +1640,11 @@ function readJson(ctx, file) {
   }
 }
 
-// Private to the user (ensurePrivateDir), under a random name, created
-// exclusively, and only a temp this call created is removed, so on POSIX an
-// entry another user planted there is refused, never written through or
-// removed; win32, whose exclusive create follows a dangling link, relies on
-// its per-user cache dir.
+// The temp has a random name, is created exclusively and is removed only when
+// this call created it. On POSIX the dir is private to the user
+// (ensurePrivateDir), so an entry another user planted there is refused, never
+// written through or removed; on win32 the dir inherits its ACL, which is never
+// read, and the exclusive create follows a dangling link.
 function writeJsonAtomic(ctx, file, value) {
   const problem = ensurePrivateDir(dirname(file), {
     platform: ctx.platform,
@@ -1780,7 +1826,7 @@ function foreignVolume(name, role, found, root, platform) {
   if (normalizeWorktreePath(worktree, platform) === root) {
     return `volume ${name} is not labeled ${LABEL}=1; remove it with docker volume rm ${name}`;
   }
-  return `volume ${name} exists but is not this worktree's (worktree label: ${worktree}); remove it with docker volume rm ${name} or run node scripts/rust-container.mjs clean --worktree ${worktree}`;
+  return `volume ${name} exists but is not this worktree's (worktree label: ${printable(worktree)}); remove it with docker volume rm ${name} or run node scripts/rust-container.mjs clean --worktree ${printable(worktree)}`;
 }
 
 /**
@@ -1891,6 +1937,24 @@ async function readWorktree(ctx) {
       `sync: ${tree.missing.length} tracked path(s) missing from disk are treated as deleted (first: ${tree.missing[0]})`,
     );
   }
+  // An unlisted lockfile is recorded only when the disk lacks it too: one that
+  // is present but excluded or ignored stays out of the manifest.
+  if (
+    !tree.files.has(RUST_LOCKFILE) &&
+    !tree.missing.includes(RUST_LOCKFILE) &&
+    !tree.skipped.includes(RUST_LOCKFILE)
+  ) {
+    try {
+      ctx.treeFs.lstat(join(ctx.repoRoot, RUST_LOCKFILE));
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        throw new Failure(
+          `cannot read the worktree: cannot read ${JSON.stringify(RUST_LOCKFILE)} (${err?.code ?? err})`,
+        );
+      }
+      tree.missing.push(RUST_LOCKFILE);
+    }
+  }
   return tree;
 }
 
@@ -1928,8 +1992,8 @@ export function buildSyncArchive(tree, plan, next) {
         mode: file.mode === EXECUTABLE ? 0o755 : 0o644,
       };
     }),
-    // Every file's hash and every tracked path absent from disk, so the
-    // scripts can check the tree's content against the digest passed beside it.
+    // Every file's hash and every path recorded absent, so the scripts can
+    // check the tree's content against the digest passed beside it.
     { name: `${RESERVED_DIR}/manifest`, data: manifest },
     { name: `${RESERVED_DIR}/end`, data: Buffer.from(next) },
   ]);
@@ -2276,9 +2340,16 @@ async function remove(ctx, kind, name) {
   return false;
 }
 
+// Whatever its platform label says, only a rooted worktree label reaches
+// exists(): a relative one would resolve against the cwd, and a device path
+// would be opened. On win32 the resolved spelling, which fs opens, is judged
+// too, since resolve drops the separator after a drive root behind a device
+// prefix (`\\.\C:\` opens the raw volume `\\.\C:`). A `\\host\share` label
+// stays checkable so worktrees on shares keep working, and existsSync on it
+// contacts that host.
 function absoluteFor(path, platform) {
   return platform === "win32"
-    ? /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\")
+    ? isRootedWin32(path) && isRootedWin32(win32.resolve(path))
     : path.startsWith("/");
 }
 
@@ -2286,13 +2357,14 @@ async function cleanVolumes(ctx, target) {
   const volumes = await labeledVolumes(ctx);
   if (target.mode === "all") {
     const names = volumes.map((volume) => volume.name);
-    // `docker run -v` recreates a volume removed mid-run without labels; no
-    // label filter lists those, so this worktree's names are checked by name.
+    // No label filter lists a volume `docker run -v` recreated, so this
+    // worktree's names are checked by name; one with no labels or with this
+    // worktree's label goes here, as it does for clean --worktree.
     const own = volumeNames(worktreeKey(ctx.repoRoot, ctx.platform));
+    const wanted = normalizeWorktreePath(ctx.repoRoot, ctx.platform);
     for (const name of [own.src, own.target, own.cargo]) {
       if (names.includes(name)) continue;
-      const found = await volumeLabels(ctx, name);
-      if (found !== null && Object.keys(found).length === 0) names.push(name);
+      if (await ownComputedVolume(ctx, name, wanted)) names.push(name);
     }
     return names;
   }
@@ -2304,13 +2376,12 @@ async function cleanVolumes(ctx, target) {
       if (typeof path !== "string") continue;
       const platform = volume.labels[PLATFORM_LABEL];
       if (
-        platform === undefined
-          ? !absoluteFor(path, ctx.platform)
-          : platform !== ctx.platform
+        (platform !== undefined && platform !== ctx.platform) ||
+        !absoluteFor(path, ctx.platform)
       ) {
         say(
           ctx,
-          `skipped volume ${volume.name}: labeled by another platform or a path this platform cannot check (${path})`,
+          `skipped volume ${volume.name}: labeled by another platform or a path this platform cannot check (${printable(path)})`,
         );
         continue;
       }
@@ -2330,20 +2401,36 @@ async function cleanVolumes(ctx, target) {
       })
       .map((volume) => volume.name),
   );
-  // A computed name another worktree's label claims is that worktree's.
   for (const name of computedNames(ctx, target)) {
     if (names.has(name)) continue;
-    const found = await volumeLabels(ctx, name);
-    const path = found?.[WORKTREE_LABEL];
-    if (
-      found !== null &&
-      (typeof path !== "string" ||
-        normalizeWorktreePath(path, ctx.platform) === wanted)
-    ) {
-      names.add(name);
-    }
+    if (await ownComputedVolume(ctx, name, wanted)) names.add(name);
   }
   return [...names];
+}
+
+/**
+ * Whether a volume at one of this tool's computed names is this tool's to
+ * remove: with no labels (`docker run -v` recreates a volume removed mid-run
+ * without them) or with `wanted`'s worktree label, whatever else it carries.
+ * Any other volume belongs to another owner, so it is kept with a skip line.
+ */
+async function ownComputedVolume(ctx, name, wanted) {
+  const found = await volumeLabels(ctx, name);
+  if (found === null) return false;
+  if (Object.keys(found).length === 0) return true;
+  const path = found[WORKTREE_LABEL];
+  if (typeof path !== "string") {
+    say(
+      ctx,
+      `skipped volume ${name}: it carries labels but no worktree label; remove it with docker volume rm ${name}`,
+    );
+    return false;
+  }
+  if (normalizeWorktreePath(path, ctx.platform) === wanted) {
+    return true;
+  }
+  say(ctx, `skipped volume ${name}: labeled for worktree ${printable(path)}`);
+  return false;
 }
 
 function computedNames(ctx, target) {
@@ -2400,7 +2487,8 @@ async function cleanSteps(ctx, held, target, port) {
     }
   }
   if (target.mode === "worktree") {
-    // The cache goes even when its volume is already gone, unless it survived.
+    // The cache is this tool's own file: it goes even when its volume is gone
+    // or skipped as another owner's, and stays only beside a failed removal.
     const [src] = computedNames(ctx, target);
     if (!kept.has(src) && !removeCache(ctx, cacheFile(ctx, src))) failed = true;
   } else {

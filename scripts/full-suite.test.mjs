@@ -23,7 +23,7 @@ import fs, {
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { basename, join, win32 } from "node:path";
+import { basename, dirname, join, win32 } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -48,6 +48,7 @@ import {
   orphanBlocks,
   portFromEnv,
   preflight,
+  printable,
   probeGitExecPath,
   probeResult,
   readSidecar,
@@ -336,8 +337,15 @@ function writeRecord(file, fields) {
     cwd: "C:/previous",
     ...fields,
   });
-  writeFileSync(file, body);
+  writePrivate(file, body);
   return body;
+}
+
+// A planted record is 0o600, as writeSidecar makes one: readSidecar refuses a
+// group-writable record, and `mode` applies only when the file is created.
+function writePrivate(file, body) {
+  writeFileSync(file, body, { mode: 0o600 });
+  chmodSync(file, 0o600);
 }
 
 function startHarness(config) {
@@ -801,7 +809,7 @@ test("B8 a missing, unreadable or malformed sidecar proceeds", async () => {
   for (const [name, body] of Object.entries(bodies)) {
     const dir = caseDir("b8");
     const sidecarFile = join(dir, "previous.json");
-    if (body !== null) writeFileSync(sidecarFile, body);
+    if (body !== null) writePrivate(sidecarFile, body);
     const clock = manualClock(now);
     const state = track(
       acquireLock({
@@ -2446,20 +2454,84 @@ test("B43 each default temp name is a fresh 16-hex suffix", async () => {
 
 const OWN_UID = 4100;
 const OTHER_UID = 4101;
-// readSidecar's owner seam: a sidecar of this type, owned by `owner`, read as
-// OWN_UID. It runs on every platform, win32 included.
-const ownedBy = (owner, regular = true) => ({
-  fstat: () => ({ isFile: () => regular, uid: owner }),
+// readSidecar's owner seam: a sidecar of this type and mode, owned by `owner`,
+// read as OWN_UID. It runs on every platform, win32 included.
+const ownedBy = (owner, regular = true, mode = 0o100600) => ({
+  fstat: () => ({ isFile: () => regular, uid: owner, mode }),
   uid: OWN_UID,
 });
 
-test("B44 readSidecar reads only a regular file the current uid owns", () => {
+test("B44 readSidecar reads only a regular file the current uid owns and only it can write", () => {
   const dir = caseDir("b44");
   const file = join(dir, "run.json");
   const body = writeRecord(file, { startedAt: new Date().toISOString() });
   assert.deepEqual(readSidecar(file, ownedBy(OWN_UID)), JSON.parse(body));
   assert.equal(readSidecar(file, ownedBy(OTHER_UID)), null);
   assert.equal(readSidecar(file, ownedBy(OWN_UID, false)), null);
+  for (const mode of [0o100600, 0o100644, 0o100400]) {
+    assert.deepEqual(
+      readSidecar(file, ownedBy(OWN_UID, true, mode)),
+      JSON.parse(body),
+      mode.toString(8),
+    );
+  }
+  for (const mode of [0o100664, 0o100666, 0o100620, 0o100602]) {
+    assert.equal(
+      readSidecar(file, ownedBy(OWN_UID, true, mode)),
+      null,
+      mode.toString(8),
+    );
+  }
+});
+
+test("B65 writeSidecar creates its record 0o600 under a umask that keeps group write", {
+  skip: WIN32 ? "win32 has no POSIX file modes" : false,
+}, async () => {
+  const sidecarFile = join(caseDir("b65"), "run.json");
+  const saved = process.umask(0o002);
+  try {
+    const held = await acquireLock({
+      port: 0,
+      sidecarFile,
+      record: holderRecord(),
+      log: noop,
+    });
+    assert.equal(statSync(sidecarFile).mode & 0o777, 0o600);
+    held.setChild(777);
+    assert.equal(statSync(sidecarFile).mode & 0o777, 0o600);
+    assert.equal(readSidecar(sidecarFile)?.childPid, 777);
+    await held.release();
+  } finally {
+    process.umask(saved);
+  }
+});
+
+test("B66 a suffix draw that throws is a logged write failure", async () => {
+  const sidecarFile = join(caseDir("b66"), "run.json");
+  const lines = [];
+  let draws = 0;
+  const held = await acquireLock({
+    port: 0,
+    sidecarFile,
+    record: holderRecord(),
+    tempSuffix: () => {
+      draws += 1;
+      if (draws === 2) throw new Error("no entropy");
+      return `draw${draws}`;
+    },
+    log: (line) => lines.push(line),
+  });
+  held.setChild(777);
+  assert.deepEqual(lines.slice(1), [
+    `full-suite: could not write sidecar ${sidecarFile} (no entropy)`,
+  ]);
+  assert.equal(readSidecar(sidecarFile)?.childPid, null);
+  held.setChild(778);
+  assert.equal(draws, 3);
+  assert.equal(readSidecar(sidecarFile)?.childPid, 778);
+  await held.release();
+  assert.equal(existsSync(sidecarFile), false);
+  assert.deepEqual(readdirSync(dirname(sidecarFile)), []);
 });
 
 test("B45 a live record another uid owns never blocks the child check", async () => {
@@ -2538,7 +2610,7 @@ test("B46 a record another uid owns never names the port's holder", async () => 
 });
 
 const POSIX_FILE_TYPES = WIN32
-  ? "symlinks and FIFOs at the sidecar path are a POSIX concern; win32's temp dir is per user"
+  ? "win32 has no O_NOFOLLOW or FIFOs; its sidecar dir is a leaf under the profile's AppData\\Local, whose ACL it inherits (never read)"
   : false;
 
 test("B47 a symlink at the sidecar path is not followed", {
@@ -2585,38 +2657,73 @@ test("B18 no test here names DEFAULT_PORT as a port to bind", () => {
   assert.equal(source.includes(String(DEFAULT_PORT)), false);
 });
 
-test("B49 isRootedWin32 accepts only drive and UNC share roots", () => {
-  for (const path of ["C:\\x", "C:/x", "\\\\srv\\share\\x", "//srv/share"]) {
-    assert.equal(isRootedWin32(path), true, path);
+test("B49 isRootedWin32 accepts drive and UNC share roots, plain or behind a device prefix, and no other device path", () => {
+  // `|` stands for a backslash, so each row reads as the path it is.
+  const rows = [
+    ["C:|x", true],
+    ["C:/x", true],
+    ["||srv|share|x", true],
+    ["//srv/share", true],
+    ["|x", false],
+    ["/x", false],
+    ["C:x", false],
+    ["x|y", false],
+    ["||srv", false],
+    ["||srv|", false],
+    ["||", false],
+    ["", false],
+    ["||.|pipe", false],
+    ["||.|pipe|x", false],
+    ["//./pipe/x", false],
+    ["||.|NUL", false],
+    ["||.|CON", false],
+    ["||?|GLOBALROOT|Device|HarddiskVolume1|x", false],
+    ["||?|Volume{00000000-0000-0000-0000-000000000000}|x", false],
+    ["||..|x", false],
+    ["||...|x", false],
+    ["||?|C:", false],
+    ["||?|C:|Users|u|AppData|Local|Temp", true],
+    ["||.|C:|temp", true],
+    ["//?/C:/x", true],
+    ["||?|UNC|srv|share|x", true],
+    ["||?|unc|srv|share", true],
+    ["||?|UNC|srv", false],
+    ["||?|UNC|.|pipe|x", false],
+    ["||?|UNC|srv|pipe|x", false],
+    ["||.srv|share", true],
+    ["||s.v|share", true],
+    ["||?srv|share", true],
+    ["||srv|pipe|x", false],
+    ["||srv|PIPE", false],
+    ["||srv|mailslot|x", false],
+    ["||srv|pipes|x", true],
+    // `..` judged as join and fs spell the path, not as written.
+    ["||.|C:|..|..|pipe|x", false],
+    ["||?|C:|..|..|pipe|x", false],
+    ["//./C:/../../pipe/x", false],
+    ["||.|UNC|a|..|..|pipe|x", false],
+    ["||?|UNC|a|..|..|pipe|x", false],
+    ["C:|Users|..|..", true],
+    ["||srv|share|..|..|x", true],
+    ["||.|C:|x|..|y", true],
+  ];
+  for (const [form, rooted] of rows) {
+    const path = form.replaceAll("|", "\\");
+    assert.equal(isRootedWin32(path), rooted, path);
   }
-  for (const path of [
-    "\\x",
-    "/x",
-    "C:x",
-    "x\\y",
-    "\\\\srv",
-    "\\\\srv\\",
-    "\\\\",
-    "",
-    undefined,
-    null,
-  ]) {
+  for (const path of [undefined, null]) {
     assert.equal(isRootedWin32(path), false, String(path));
   }
 });
 
 /**
- * Counting seams for defaultSidecarDir; tmp and userHome return the given
- * values, and userHome throws one that is an Error.
+ * A counting userHome seam for defaultSidecarDir: it returns the given home,
+ * or throws it when it is an Error.
  */
-function dirSeams({ tmp = "C:\\Users\\u\\Temp", home = "/home/u" } = {}) {
-  const calls = { tmp: 0, home: 0 };
+function dirSeams({ home = "/home/u" } = {}) {
+  const calls = { home: 0 };
   return {
     calls,
-    tmp: () => {
-      calls.tmp += 1;
-      return tmp;
-    },
     userHome: () => {
       calls.home += 1;
       if (home instanceof Error) throw home;
@@ -2625,24 +2732,62 @@ function dirSeams({ tmp = "C:\\Users\\u\\Temp", home = "/home/u" } = {}) {
   };
 }
 
-test("B50 defaultSidecarDir on win32 is the per-user temp dir, never the home", () => {
-  const seams = dirSeams();
-  const { tmp, userHome } = seams;
+test("B50 defaultSidecarDir on win32 is the account profile's AppData\\Local leaf, whatever the temp env", () => {
+  const names = ["TEMP", "TMP", "TMPDIR"];
+  const saved = Object.fromEntries(names.map((n) => [n, process.env[n]]));
+  const dir = "C:\\Users\\u\\AppData\\Local\\gitdesktop-full-suite";
+  try {
+    // Hostile, then absent: os.tmpdir reads TEMP and TMP on win32 and TMPDIR
+    // on POSIX, so neither form may move the dir on any host.
+    for (const hostile of ["\\\\.\\pipe\\x", null]) {
+      for (const n of names) {
+        if (hostile === null) delete process.env[n];
+        else process.env[n] = hostile;
+      }
+      const seams = dirSeams({ home: "C:\\Users\\u" });
+      assert.deepEqual(
+        defaultSidecarDir({
+          platform: "win32",
+          uid: 4242,
+          userHome: seams.userHome,
+        }),
+        { dir, problem: null },
+        String(hostile),
+      );
+      assert.deepEqual(seams.calls, { home: 1 });
+      // No uid is needed on win32.
+      assert.equal(
+        defaultSidecarDir({ platform: "win32", userHome: seams.userHome }).dir,
+        dir,
+      );
+    }
+  } finally {
+    for (const n of names) {
+      if (saved[n] === undefined) delete process.env[n];
+      else process.env[n] = saved[n];
+    }
+  }
+  for (const home of ["\\Users\\u", "\\\\.\\pipe\\x", "rel", "", undefined]) {
+    let calls = 0;
+    const userHome = () => {
+      calls += 1;
+      return home;
+    };
+    assert.deepEqual(
+      defaultSidecarDir({ platform: "win32", userHome }),
+      {
+        dir: null,
+        problem: `home is not rooted at a drive or share: ${home}`,
+      },
+      String(home),
+    );
+    assert.equal(calls, 1, String(home));
+  }
+  const gone = dirSeams({ home: noPasswdEntry("uv_os_get_passwd") });
   assert.deepEqual(
-    defaultSidecarDir({ platform: "win32", uid: 4242, tmp, userHome }),
-    { dir: "C:\\Users\\u\\Temp", problem: null },
+    defaultSidecarDir({ platform: "win32", userHome: gone.userHome }),
+    { dir: null, problem: "ENOENT" },
   );
-  assert.deepEqual(seams.calls, { tmp: 1, home: 0 });
-  const unrooted = dirSeams({ tmp: "\\temp" });
-  assert.deepEqual(
-    defaultSidecarDir({
-      platform: "win32",
-      tmp: unrooted.tmp,
-      userHome: unrooted.userHome,
-    }),
-    { dir: null, problem: "temp dir not rooted at a drive or share: \\temp" },
-  );
-  assert.deepEqual(unrooted.calls, { tmp: 1, home: 0 });
 });
 
 /** The SystemError os.userInfo throws for a uid with no passwd entry. */
@@ -2672,13 +2817,13 @@ test("B51 defaultSidecarDir on POSIX is the passwd home's cache and the uid", ()
   try {
     for (const [platform, uid, home, dir] of rows) {
       const seams = dirSeams({ home });
-      const { tmp, userHome } = seams;
+      const { userHome } = seams;
       assert.deepEqual(
-        defaultSidecarDir({ platform, uid, tmp, userHome }),
+        defaultSidecarDir({ platform, uid, userHome }),
         { dir, problem: null },
         dir,
       );
-      assert.deepEqual(seams.calls, { tmp: 0, home: 1 }, dir);
+      assert.deepEqual(seams.calls, { home: 1 }, dir);
     }
   } finally {
     if (saved === undefined) delete process.env.XDG_CACHE_HOME;
@@ -2688,9 +2833,9 @@ test("B51 defaultSidecarDir on POSIX is the passwd home's cache and the uid", ()
 
 test("B52 defaultSidecarDir has no POSIX dir without a uid or an absolute home", () => {
   for (const uid of [null, "4242", 1.5]) {
-    const { tmp, userHome } = dirSeams();
+    const { userHome } = dirSeams();
     assert.equal(
-      defaultSidecarDir({ platform: "linux", uid, tmp, userHome }).dir,
+      defaultSidecarDir({ platform: "linux", uid, userHome }).dir,
       null,
       String(uid),
     );
@@ -2700,16 +2845,14 @@ test("B52 defaultSidecarDir has no POSIX dir without a uid or an absolute home",
     defaultSidecarDir({
       platform: "linux",
       uid: 4242,
-      tmp: gone.tmp,
       userHome: gone.userHome,
     }),
     { dir: null, problem: "ENOENT" },
   );
   for (const home of ["rel", "", undefined]) {
-    const { tmp } = dirSeams();
     const userHome = () => home;
     assert.deepEqual(
-      defaultSidecarDir({ platform: "linux", uid: 4242, tmp, userHome }),
+      defaultSidecarDir({ platform: "linux", uid: 4242, userHome }),
       { dir: null, problem: `home is not an absolute path: ${home}` },
       String(home),
     );
@@ -3013,7 +3156,31 @@ test("B58 with no per-user dir the lock holds the port and names nobody", async 
   const port = server.address().port;
   const clock = manualClock();
   const lines = [];
-  const cwdBefore = readdirSync(process.cwd()).sort();
+  // Every path full-suite.mjs hands its named node:fs imports that take one
+  // (all but the fd-taking closeSync and fstatSync; carried there by
+  // syncBuiltinESMExports) is recorded, wherever it points, and a control run
+  // with a sidecar file proves the wrap is live. Out of sight: fs/promises,
+  // the callback APIs, child processes, and any named import added later.
+  const wrapped = [
+    "existsSync",
+    "openSync",
+    "writeFileSync",
+    "renameSync",
+    "unlinkSync",
+    "mkdirSync",
+    "readFileSync",
+    "statSync",
+    "lstatSync",
+  ];
+  const real = Object.fromEntries(wrapped.map((name) => [name, fs[name]]));
+  const touched = [];
+  for (const name of wrapped) {
+    fs[name] = (path, ...rest) => {
+      touched.push(String(path));
+      return real[name](path, ...rest);
+    };
+  }
+  syncBuiltinESMExports();
   const noDir =
     "full-suite: no per-user dir for the sidecar (no user id); this run is not named, and a killed run's children are not waited for";
   const unknown = `full-suite: waiting - held by an unknown process on port ${port} (or by a wrapper still checking a previous run's child)`;
@@ -3048,9 +3215,160 @@ test("B58 with no per-user dir the lock holds the port and names nobody", async 
       lines[3],
       /^full-suite: lock acquired for rust on port \d+ after waiting \d+s$/,
     );
-    assert.deepEqual(readdirSync(process.cwd()).sort(), cwdBefore);
+    assert.deepEqual(touched, []);
+    const control = await acquireLock({
+      port: 0,
+      sidecarFile: join(caseDir("b58"), "b58-control.json"),
+      record: holderRecord(),
+      log: noop,
+    });
+    await control.release();
+    assert.ok(
+      touched.some((path) => path.includes("b58-control")),
+      JSON.stringify(touched),
+    );
   } finally {
+    for (const name of wrapped) fs[name] = real[name];
+    syncBuiltinESMExports();
     if (server.listening) await closeServer(server);
+  }
+});
+
+// Each control code point printable escapes, built from numbers so no raw
+// control character sits in this file.
+const ch = (...codes) => String.fromCodePoint(...codes);
+const HOSTILE_SUITE = `rust${ch(0x0a)}full-suite: lock acquired${ch(0x202e)}x`;
+const HOSTILE_SUITE_TEXT = "rust<U+000A>full-suite: lock acquired<U+202E>x";
+const HOSTILE_CWD = `C:\\w${ch(0x0d, 0x0a)}y${ch(0x2066)}z`;
+const HOSTILE_CWD_TEXT = "C:\\w<U+000D><U+000A>y<U+2066>z";
+
+/** True when the line holds no code point printable escapes. */
+function lineIsClean(line) {
+  for (const char of line) {
+    const code = char.codePointAt(0);
+    if (printable(char) !== char) return false;
+    if (code < 0x20) return false;
+  }
+  return true;
+}
+
+test("B67 printable escapes controls, separators and bidi controls, and nothing else", () => {
+  const escaped = new Set([0x7f, 0x061c, 0x200e, 0x200f]);
+  for (let c = 0; c <= 0x1f; c++) escaped.add(c);
+  for (let c = 0x80; c <= 0x9f; c++) escaped.add(c);
+  for (let c = 0x2028; c <= 0x202e; c++) escaped.add(c);
+  for (let c = 0x2066; c <= 0x2069; c++) escaped.add(c);
+  for (let c = 0; c <= 0x3000; c++) {
+    const want = escaped.has(c)
+      ? `<U+${c.toString(16).toUpperCase().padStart(4, "0")}>`
+      : ch(c);
+    assert.equal(printable(ch(c)), want, c.toString(16));
+  }
+  assert.equal(printable(ch(0x1f600)), ch(0x1f600));
+  // A win32 cwd prints as written; JSON would double its backslashes.
+  assert.equal(printable("C:\\Users\\u\\work"), "C:\\Users\\u\\work");
+  assert.equal(printable(HOSTILE_SUITE), HOSTILE_SUITE_TEXT);
+  assert.equal(printable(HOSTILE_CWD), HOSTILE_CWD_TEXT);
+  assert.equal(printable(7), "7");
+  assert.equal(printable({ toString: 1 }), '{"toString":1}');
+  assert.equal(printable([`a${ch(0x0a)}b`]), '["a\\nb"]');
+  assert.equal(printable([`a${ch(0x2028)}b`]), '["a<U+2028>b"]');
+  assert.equal(printable(undefined), "<unprintable>");
+  assert.equal(
+    printable(() => {}),
+    "<unprintable>",
+  );
+  assert.equal(printable(10n), "<unprintable>");
+  const cyclic = {};
+  cyclic.self = cyclic;
+  assert.equal(printable(cyclic), "<unprintable>");
+});
+
+test("B68 the orphan wait line prints a record's suite and cwd escaped", async () => {
+  const now = Date.now();
+  const rows = [
+    [HOSTILE_SUITE, HOSTILE_CWD, HOSTILE_SUITE_TEXT, HOSTILE_CWD_TEXT],
+    [{ toString: 1 }, [`a${ch(0x0a)}b`], '{"toString":1}', '["a\\nb"]'],
+  ];
+  for (const [suite, cwd, suiteText, cwdText] of rows) {
+    const sidecarFile = join(caseDir("b68"), "previous.json");
+    writeRecord(sidecarFile, {
+      suite,
+      cwd,
+      startedAt: new Date(now).toISOString(),
+    });
+    const clock = manualClock(now);
+    const lines = [];
+    let alive = true;
+    const state = track(
+      acquireLock({
+        port: 0,
+        sidecarFile,
+        record: holderRecord(),
+        isAlive: () => alive,
+        now: clock.now,
+        sleep: clock.sleep,
+        log: (line) => lines.push(line),
+      }),
+    );
+    await clock.idle();
+    assert.equal(lines.length, 1, lines.join("\n"));
+    assert.equal(lineIsClean(lines[0]), true, lines[0]);
+    assert.equal(lines[0].includes(`still alive (${suiteText}, `), true);
+    assert.equal(lines[0].includes(`, cwd ${cwdText}, started `), true);
+    alive = false;
+    const held = await bounded(clock.drive(state), suiteText);
+    await held.release();
+  }
+});
+
+test("B69 the waiting line prints a holder's suite and cwd escaped", async () => {
+  const rows = [
+    [HOSTILE_SUITE, HOSTILE_CWD, HOSTILE_SUITE_TEXT, HOSTILE_CWD_TEXT],
+    [{ toString: 1 }, [`a${ch(0x0a)}b`], '{"toString":1}', '["a\\nb"]'],
+  ];
+  for (const [suite, cwd, suiteText, cwdText] of rows) {
+    const dir = caseDir("b69");
+    const server = await listenLoopback();
+    const port = server.address().port;
+    const clock = manualClock();
+    const lines = [];
+    writeRecord(sidecarPath(port, dir), {
+      wrapperPid: 31337,
+      suite,
+      cwd,
+      startedAt: new Date(clock.now()).toISOString(),
+    });
+    try {
+      const contender = track(
+        acquireLock({
+          port,
+          sidecarDir: dir,
+          record: holderRecord(),
+          isAlive: () => false,
+          isWrapperAlive: () => true,
+          now: clock.now,
+          sleep: clock.sleep,
+          log: (line) => lines.push(line),
+        }),
+      );
+      await clock.idle();
+      assert.equal(lines.length, 1, lines.join("\n"));
+      assert.equal(lineIsClean(lines[0]), true, lines[0]);
+      assert.equal(
+        lines[0].startsWith(
+          `full-suite: waiting - ${suiteText} holds port ${port} (`,
+        ),
+        true,
+        lines[0],
+      );
+      assert.equal(lines[0].includes(`, cwd ${cwdText}, started `), true);
+      await closeServer(server);
+      const held = await bounded(clock.drive(contender), suiteText);
+      await held.release();
+    } finally {
+      if (server.listening) await closeServer(server);
+    }
   }
 });
 
