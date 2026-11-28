@@ -1153,6 +1153,12 @@ if (
   process.argv[1] &&
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
+  // libuv and cmd skip the cwd for a bare command name only when the PARENT
+  // process env has this variable (any value); relative PATH entries still
+  // resolve against the cwd. Set here, not in main, so tests keep their env.
+  if (process.platform === "win32") {
+    process.env.NoDefaultCurrentDirectoryInExePath = "1";
+  }
   main().then(
     (code) => {
       process.exitCode = code;

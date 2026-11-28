@@ -3156,10 +3156,11 @@ test("B58 with no per-user dir the lock holds the port and names nobody", async 
   const port = server.address().port;
   const clock = manualClock();
   const lines = [];
-  // Every path full-suite.mjs hands its named node:fs imports that take one
-  // (all but the fd-taking closeSync and fstatSync; carried there by
+  // Every call full-suite.mjs makes to its named node:fs imports that take a
+  // path (all but the fd-taking closeSync and fstatSync; carried there by
   // syncBuiltinESMExports) is recorded, wherever it points, and a control run
-  // with a sidecar file proves the wrap is live. Out of sight: fs/promises,
+  // must publish its sidecar by rename and unlink it on release through the
+  // wrap, so a write moved outside it fails here. Out of sight: fs/promises,
   // the callback APIs, child processes, and any named import added later.
   const wrapped = [
     "existsSync",
@@ -3176,7 +3177,7 @@ test("B58 with no per-user dir the lock holds the port and names nobody", async 
   const touched = [];
   for (const name of wrapped) {
     fs[name] = (path, ...rest) => {
-      touched.push(String(path));
+      touched.push([name, String(path), rest[0]]);
       return real[name](path, ...rest);
     };
   }
@@ -3216,16 +3217,32 @@ test("B58 with no per-user dir the lock holds the port and names nobody", async 
       /^full-suite: lock acquired for rust on port \d+ after waiting \d+s$/,
     );
     assert.deepEqual(touched, []);
+    const controlFile = join(caseDir("b58"), "b58-control.json");
     const control = await acquireLock({
       port: 0,
-      sidecarFile: join(caseDir("b58"), "b58-control.json"),
+      sidecarFile: controlFile,
       record: holderRecord(),
       log: noop,
     });
+    const acquired = touched.length;
     await control.release();
+    const calledIn = (from, to, match) =>
+      touched.slice(from, to).some((call) => match(...call));
     assert.ok(
-      touched.some((path) => path.includes("b58-control")),
-      JSON.stringify(touched),
+      calledIn(
+        0,
+        acquired,
+        (name, _path, to) => name === "renameSync" && to === controlFile,
+      ),
+      `acquire published no sidecar by rename: ${JSON.stringify(touched)}`,
+    );
+    assert.ok(
+      calledIn(
+        acquired,
+        touched.length,
+        (name, path) => name === "unlinkSync" && path === controlFile,
+      ),
+      `release unlinked no sidecar: ${JSON.stringify(touched)}`,
     );
   } finally {
     for (const name of wrapped) fs[name] = real[name];

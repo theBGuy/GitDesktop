@@ -61,6 +61,15 @@ calls. Any process holding the port makes the wrapper wait; after 30 seconds
 of consecutive bind errors other than the port being in use, it says so and
 runs the suite unserialized.
 
+Each wrapper also keeps a record of its run, so that when one is killed the
+next waits for the tests it left behind. Checkouts from before the container
+runner keep that record in the temp dir; newer ones keep it in a per-user dir
+(`~/.cache` on Linux, `~/Library/Caches` on macOS, the profile's `AppData\Local`
+on Windows). The port still serializes live wrappers of both kinds, but neither
+waits for tests a killed wrapper of the other kind left running: while both
+share a machine, check that a killed wrapper's test processes (cargo and its
+test binaries, or Vitest) have exited before starting the next full suite.
+
 On a machine with Docker, `pnpm test:rust:container` runs the Rust suite in a
 warm Linux container, for iterating. It holds a lock of its own (port 27484
 by default, `GD_RUST_CONTAINER_PORT` to change it), so it never waits for a

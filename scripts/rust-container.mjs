@@ -28,7 +28,6 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -766,7 +765,9 @@ const VERIFY_FN = `verify() {
 
 // Run as `bash -c "$SYNC_SCRIPT" sync <full|delta> <volume root> <prev id|->
 // <prev digest|-> <next id> <digest>`, the archive on stdin; `.lock` (flock)
-// keeps a second writer out (73).
+// keeps a second writer out (73). A stage failing with 125-127 (a killed rm, a
+// missing tool) exits 3, incomplete: the host reads those as docker's start
+// failures, and a delta then would not retry in full.
 //
 // Nothing in the tree or .sync-id changes before the root guard, the end
 // sentinel and the delta preconditions pass: a delta's tree is checked against
@@ -785,7 +786,7 @@ if [ . -ef / ]; then echo "rust-container: sync: volume root resolves to /: $vol
 exec 9> .lock
 flock -n 9 || { echo "rust-container: sync: another run is using this source volume" >&2; exit 73; }
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'rc=$?; rm -rf "$work"; case $rc in 125|126|127) exit 3 ;; esac' EXIT
 cat > "$work/sync.tar"
 [ "$(tar -x -O -f "$work/sync.tar" .gd-rust-container/end 2>/dev/null || true)" = "$next" ] \\
   || { echo "rust-container: sync: the archive is incomplete" >&2; exit 3; }
@@ -867,6 +868,14 @@ if [ "$verified" -ne 0 ]; then
   detail=\${detail#rust-container: verify: }
   echo "rust-container: cargo changed the source volume's tree (\${detail:-the check failed}); the next run does a full sync" >&2
 fi
+# The host reads these codes as this script's own statuses or docker's start
+# failures, so a test exiting with one reports as a plain cargo failure.
+case "$code" in
+  73|74|75|125|126|127)
+    echo "rust-container: cargo test exited $code; reported as 101" >&2
+    code=101
+    ;;
+esac
 exit "$code"
 `;
 
@@ -1053,10 +1062,16 @@ function waitWritable(stream) {
   });
 }
 
+/** Runs `docker <args>` without a shell; see spawnBounded. */
+export function spawnDocker(args, options = {}) {
+  return spawnBounded("docker", args, options);
+}
+
 /**
- * Runs `docker <args>` without a shell. `input` is written with backpressure
+ * Runs `command <args>` without a shell, in `cwd` with `env` when given
+ * (both default to this process's). `input` is written with backpressure
  * and `stdinError` reports a write that did not finish; `holdStdin` opens a
- * pipe that is never written and closes only once docker exits. `timeoutMs`
+ * pipe that is never written and closes only once the child exits. `timeoutMs`
  * ends a call that runs longer and reports `timedOut`; the `stop()` that
  * `onStart` hands out ends one on request. Both send SIGTERM, SIGKILL after
  * `graceMs`, and settle one more `graceMs` later if no exit came (the docker
@@ -1067,7 +1082,8 @@ function waitWritable(stream) {
  * exits on its own settles within `graceMs` of that exit, even while a
  * descendant holds its pipes.
  */
-export function spawnDocker(
+function spawnBounded(
+  command,
   args,
   {
     input,
@@ -1076,6 +1092,8 @@ export function spawnDocker(
     onStart,
     timeoutMs,
     graceMs = EXIT_GRACE_MS,
+    cwd,
+    env,
   } = {},
 ) {
   return new Promise((done) => {
@@ -1083,7 +1101,9 @@ export function spawnDocker(
     const output = inherit ? "inherit" : "pipe";
     let child;
     try {
-      child = spawn("docker", args, {
+      child = spawn(command, args, {
+        cwd,
+        env,
         stdio: [piped ? "pipe" : "ignore", output, output],
         windowsHide: true,
       });
@@ -1186,30 +1206,18 @@ export function spawnDocker(
   });
 }
 
-function runGit(root, env, args) {
-  return new Promise((done, fail) => {
-    const child = spawn("git", args, {
-      cwd: root,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    const stdout = [];
-    const stderr = [];
-    child.stdout.on("data", (chunk) => stdout.push(chunk));
-    child.stderr.on("data", (chunk) => stderr.push(chunk));
-    child.once("error", (err) =>
-      fail(new Error(`git could not run (${err?.code ?? err})`)),
+// The listing's git takes a docker call's stop, so the wait ends and the lock
+// is released even when git hangs or ignores SIGTERM; on Windows a kill ends
+// one process, so the real git behind Git for Windows' cmd shim (and anything
+// git started) can run on until it finishes or next writes output.
+async function runGit(root, env, args, onStart) {
+  const result = await spawnBounded("git", args, { cwd: root, env, onStart });
+  if (result.error) {
+    throw new Error(
+      `git could not run (${result.error?.code ?? result.error})`,
     );
-    child.once("close", (code, signal) =>
-      done({
-        code,
-        signal,
-        stdout: Buffer.concat(stdout),
-        stderr: Buffer.concat(stderr),
-      }),
-    );
-  });
+  }
+  return result;
 }
 
 // git's own bool-or-str parse: a valueless key reads true, an empty value
@@ -1219,16 +1227,17 @@ const AUTOCRLF_VALUES = new Set(["true", "false", "input"]);
 /**
  * The worktree as git lists it: `--eol` rows, index modes and core.autocrlf
  * ("true" | "input" | "false" | null when unset). Async, so a Ctrl+C during a
- * listing reaches the stop handler first; a hook's GIT_* env must not
- * redirect it to another repository or index.
+ * listing reaches the stop handler, which ends git through the `{ pid, stop }`
+ * each git child hands to `onStart`; a hook's GIT_* env must not redirect it
+ * to another repository or index.
  */
-export async function listWorktree(root, env = process.env) {
+export async function listWorktree(root, env = process.env, onStart) {
   const childEnv = {};
   for (const [name, value] of Object.entries(env)) {
     if (!STRIPPED_GIT_ENV.has(name.toUpperCase())) childEnv[name] = value;
   }
   const listed = async (args) => {
-    const result = await runGit(root, childEnv, args);
+    const result = await runGit(root, childEnv, args, onStart);
     if (result.code !== 0) {
       throw new Error(
         `git ${args.join(" ")} exited ${result.code ?? result.signal} (${firstLine(result.stderr)})`,
@@ -1244,12 +1253,12 @@ export async function listWorktree(root, env = process.env) {
     "--eol",
   ]);
   const stage = await listed(["ls-files", "-z", "-s"]);
-  const config = await runGit(root, childEnv, [
-    "config",
-    "--get",
-    "--type=bool-or-str",
-    "core.autocrlf",
-  ]);
+  const config = await runGit(
+    root,
+    childEnv,
+    ["config", "--get", "--type=bool-or-str", "core.autocrlf"],
+    onStart,
+  );
   const text = String(config.stdout);
   let autocrlf;
   if (config.code === 1 && text === "") {
@@ -1351,9 +1360,12 @@ function context(deps) {
     longTimeoutMs: deps.longTimeoutMs ?? LONG_TIMEOUT_MS,
     randomHex:
       deps.randomHex ?? ((bytes) => randomBytes(bytes).toString("hex")),
-    exists: deps.exists ?? existsSync,
+    exists: deps.exists ?? pathExists,
     signals: deps.signals ?? process,
     pid: deps.pid ?? process.pid,
+    // Live short docker calls, which a stop ends too (see dockerShort).
+    shortCalls: new Set(),
+    stopping: false,
   };
   // Checked up front, through ctx.fs and creating nothing: a refused dir is
   // never read, written or removed (so `clean --all` leaves it alone).
@@ -1481,9 +1493,25 @@ function labels(ctx, held, port) {
 }
 
 // A hung daemon must not hold the lock forever: short calls are bounded, and
-// one that runs out fails the run.
-async function dockerShort(ctx, args) {
-  const result = await ctx.docker(args, { timeoutMs: ctx.shortTimeoutMs });
+// one that runs out fails the run. A stop ends a stoppable one at once, even
+// one starting after it; a stop's own container removal is not stoppable, so a
+// second stop cannot cut it short.
+async function dockerShort(ctx, args, { stoppable = true } = {}) {
+  let child = null;
+  let result;
+  try {
+    result = await ctx.docker(args, {
+      timeoutMs: ctx.shortTimeoutMs,
+      onStart: (started) => {
+        if (!stoppable) return;
+        child = started;
+        ctx.shortCalls.add(started);
+        if (ctx.stopping) started.stop();
+      },
+    });
+  } finally {
+    if (child !== null) ctx.shortCalls.delete(child);
+  }
   if (result.timedOut) {
     const verb = ["image", "volume"].includes(args[0])
       ? args.slice(0, 2)
@@ -1529,7 +1557,9 @@ function stopCurrent(ctx, run) {
     run.removing.add(current.name);
     run.removals.push(
       Promise.resolve()
-        .then(() => dockerShort(ctx, ["rm", "-f", current.name]))
+        .then(() =>
+          dockerShort(ctx, ["rm", "-f", current.name], { stoppable: false }),
+        )
         .then(
           (result) => {
             if (result.code === 0 && !result.error) return;
@@ -1583,7 +1613,10 @@ async function reapOrphans(ctx, held, port) {
     "--filter",
     `label=${NS_LABEL}=${ctx.platform}`,
   ]);
+  // A stop ends these calls too; a failure it caused is not the daemon's, so
+  // it says nothing, while a removal that landed before the stop still does.
   if (listed.code !== 0) {
+    if (ctx.stopping) return;
     say(
       ctx,
       `could not list orphaned containers (${firstLine(listed.stderr)}); continuing`,
@@ -1598,7 +1631,7 @@ async function reapOrphans(ctx, held, port) {
       ctx,
       `removed ${ids.length} orphaned container(s) left by a killed run`,
     );
-  } else {
+  } else if (!ctx.stopping) {
     say(
       ctx,
       `could not remove orphaned containers (${firstLine(removed.stderr)}); continuing`,
@@ -1837,40 +1870,47 @@ async function ensureVolumes(ctx, names) {
   const root = normalizeWorktreePath(ctx.repoRoot, ctx.platform);
   for (const role of ["src", "target", "cargo"]) {
     const name = names[role];
-    const found = await volumeLabels(ctx, name);
-    if (found !== null) {
-      const worktree = found[WORKTREE_LABEL];
-      const owned =
-        found[LABEL] === "1" &&
-        (role === "cargo" ||
-          (typeof worktree === "string" &&
-            normalizeWorktreePath(worktree, ctx.platform) === root));
-      if (!owned) {
-        throw new Failure(foreignVolume(name, role, found, root, ctx.platform));
+    let found = await volumeLabels(ctx, name);
+    if (found === null) {
+      const created = await dockerShort(ctx, [
+        "volume",
+        "create",
+        "--label",
+        `${LABEL}=1`,
+        "--label",
+        `${LABEL}.role=${role}`,
+        ...(role === "cargo"
+          ? []
+          : [
+              "--label",
+              `${WORKTREE_LABEL}=${ctx.repoRoot}`,
+              "--label",
+              `${PLATFORM_LABEL}=${ctx.platform}`,
+            ]),
+        name,
+      ]);
+      if (created.code !== 0) {
+        throw new Failure(
+          `could not create volume ${name} (${firstLine(created.stderr)})`,
+        );
       }
-      continue;
+      // A create of a name that already exists succeeds and keeps that
+      // volume's labels, so what was created is read back before it is used.
+      found = await volumeLabels(ctx, name);
+      if (found === null) {
+        throw new Failure(
+          `volume ${name} is missing after docker volume create`,
+        );
+      }
     }
-    const created = await dockerShort(ctx, [
-      "volume",
-      "create",
-      "--label",
-      `${LABEL}=1`,
-      "--label",
-      `${LABEL}.role=${role}`,
-      ...(role === "cargo"
-        ? []
-        : [
-            "--label",
-            `${WORKTREE_LABEL}=${ctx.repoRoot}`,
-            "--label",
-            `${PLATFORM_LABEL}=${ctx.platform}`,
-          ]),
-      name,
-    ]);
-    if (created.code !== 0) {
-      throw new Failure(
-        `could not create volume ${name} (${firstLine(created.stderr)})`,
-      );
+    const worktree = found[WORKTREE_LABEL];
+    const owned =
+      found[LABEL] === "1" &&
+      (role === "cargo" ||
+        (typeof worktree === "string" &&
+          normalizeWorktreePath(worktree, ctx.platform) === root));
+    if (!owned) {
+      throw new Failure(foreignVolume(name, role, found, root, ctx.platform));
     }
   }
 }
@@ -1889,18 +1929,23 @@ function dropCache(ctx, run) {
   } catch {}
 }
 
-async function readWorktree(ctx) {
+async function readWorktree(ctx, run) {
   let listed;
   let rows;
   let modes;
   // Shared by both listings, so a path in each counts once.
   const undecodable = new Set();
   try {
-    listed = await ctx.listTree(ctx.repoRoot, ctx.env);
+    listed = await ctx.listTree(ctx.repoRoot, ctx.env, (child) => {
+      run.current = child;
+      if (run.stopped) child.stop();
+    });
     rows = parseEolListing(listed.eol, undecodable);
     modes = parseModeListing(listed.stage, undecodable);
   } catch (err) {
     throw new Failure(`cannot list the worktree: ${err?.message ?? err}`);
+  } finally {
+    run.current = null;
   }
   let tree;
   try {
@@ -2112,7 +2157,7 @@ function resyncAfterMismatch(ctx, run) {
 /** Brings the source volume to the worktree; returns whether it synced. */
 async function syncTree(ctx, run, ports) {
   const started = ctx.now();
-  run.tree = await readWorktree(ctx);
+  run.tree = await readWorktree(ctx, run);
   run.digest = sha256hex(syncManifest(hashes(run.tree), absentPaths(run.tree)));
   if (run.stopped) throw STOPPED;
   const cached = readJson(ctx, cacheFile(ctx, run.names.src));
@@ -2243,6 +2288,8 @@ async function runTest(ctx, args, ports, startMs) {
   };
   const onStop = () => {
     run.stopped = true;
+    ctx.stopping = true;
+    for (const child of ctx.shortCalls) child.stop();
     stopCurrent(ctx, run);
   };
   const signals = stopSignals(ctx.platform);
@@ -2345,12 +2392,30 @@ async function remove(ctx, kind, name) {
 // would be opened. On win32 the resolved spelling, which fs opens, is judged
 // too, since resolve drops the separator after a drive root behind a device
 // prefix (`\\.\C:\` opens the raw volume `\\.\C:`). A `\\host\share` label
-// stays checkable so worktrees on shares keep working, and existsSync on it
+// stays checkable so worktrees on shares keep working, and checking it
 // contacts that host.
-function absoluteFor(path, platform) {
+export function absoluteFor(path, platform) {
   return platform === "win32"
     ? isRootedWin32(path) && isRootedWin32(win32.resolve(path))
     : path.startsWith("/");
+}
+
+// False only for ENOENT and ENOTDIR; any other error (EACCES, EPERM, a share
+// that no longer resolves) throws, since existsSync would read it as absent.
+function pathExists(path) {
+  return statSync(path, { throwIfNoEntry: false }) !== undefined;
+}
+
+// A win32 label's drive or share root, read with its `\\?\` or `\\.\` prefix
+// (either slash) dropped: stat refuses a prefixed drive root (EISDIR), and
+// win32.parse gives `\\?\UNC\` as the root of a share behind the prefix.
+function win32Root(path) {
+  const device = /^[\\/]{2}[.?][\\/](UNC[\\/])?/i.exec(path);
+  const plain =
+    device === null
+      ? path
+      : `${device[1] === undefined ? "" : "\\\\"}${path.slice(device[0].length)}`;
+  return win32.parse(plain).root;
 }
 
 async function cleanVolumes(ctx, target) {
@@ -2385,7 +2450,31 @@ async function cleanVolumes(ctx, target) {
         );
         continue;
       }
-      if (!ctx.exists(path)) stale.push(volume.name);
+      let exists;
+      let unreachable = false;
+      try {
+        exists = ctx.exists(path);
+        // On win32 a drive letter with nothing mounted reads absent too, so a
+        // worktree is gone only while its root (drive or share) is there; POSIX
+        // cannot tell an unmounted mount point apart this way.
+        if (!exists && ctx.platform === "win32") {
+          unreachable = !ctx.exists(win32Root(path));
+        }
+      } catch (err) {
+        say(
+          ctx,
+          `skipped volume ${volume.name}: cannot check worktree ${printable(path)} (${err?.code ?? err})`,
+        );
+        continue;
+      }
+      if (unreachable) {
+        say(
+          ctx,
+          `skipped volume ${volume.name}: cannot check worktree ${printable(path)} (its drive or share is not reachable)`,
+        );
+        continue;
+      }
+      if (!exists) stale.push(volume.name);
     }
     return stale;
   }
@@ -2645,6 +2734,12 @@ if (
   process.argv[1] &&
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
+  // libuv and cmd skip the cwd for a bare command name only when the PARENT
+  // env has this variable (any value); relative PATH entries still resolve
+  // against the cwd. Set here, not in main, so tests' env stays as it was.
+  if (process.platform === "win32") {
+    process.env.NoDefaultCurrentDirectoryInExePath = "1";
+  }
   main().then(
     (code) => {
       process.exitCode = code;

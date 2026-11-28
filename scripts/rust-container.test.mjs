@@ -36,6 +36,7 @@ import { DEFAULT_PORT, sidecarPath } from "./full-suite.mjs";
 import {
   APT_PACKAGES,
   absentPaths,
+  absoluteFor,
   buildDockerfile,
   buildSyncArchive,
   CACHE_LEAF,
@@ -101,6 +102,7 @@ const SYNC_ONLY = linuxOnly("bash, GNU tar, flock and perl");
 const CARGO_ONLY = linuxOnly("bash, flock and perl");
 const PERL_ONLY = linuxOnly("perl with Digest::SHA");
 const BASH_ONLY = linuxOnly("bash for a fake docker");
+const GIT_FAKE_ONLY = linuxOnly("bash for a fake git");
 const UNIX_ONLY = linuxOnly("POSIX file modes");
 
 // ---------------------------------------------------------------- R1 tar
@@ -2113,6 +2115,35 @@ test("R11 a missing perl is a mismatch, never a pass", {
   assert.equal(existsSync(join(vol, ".sync-id")), false);
 });
 
+test("R11 a sync whose rm is killed exits 3, never a docker start-failure code", {
+  skip: SYNC_ONLY,
+}, () => {
+  // An rm that kills itself for the deletes stage only (`rm -f -- <path>`),
+  // as an OOM kill would: xargs then exits 125.
+  const dir = fresh("killed-rm");
+  writeFileSync(
+    join(dir, "rm"),
+    '#!/bin/bash\nif [ "$1" = -f ] && [ "$2" = -- ]; then kill -9 $$; fi\nexec /bin/rm "$@"\n',
+  );
+  chmodSync(join(dir, "rm"), 0o755);
+  const vol = fresh("vol");
+  const archive = syncArchive({
+    deletes: ["gone.txt"],
+    files: BASE_FILES,
+    end: ID_A,
+  });
+  const result = runSync(
+    SYNC_SCRIPT,
+    ["full", vol, "-", "-", ID_A, archive.digest],
+    archive,
+    root,
+    { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+  );
+  assert.equal(result.status, 3, result.stderr);
+  assert.ok(result.stderr.includes("terminated by signal 9"), result.stderr);
+  assert.equal(existsSync(join(vol, ".sync-id")), false);
+});
+
 // ------------------------------------------------ R12 cargo script (Linux)
 
 const FAKE_CARGO = `#!/bin/bash
@@ -2271,6 +2302,34 @@ test("R12 another sync id or no tree exits 75 before cargo", {
   assert.equal(none.code, 75, none.stderr);
   assert.equal(existsSync(treeless.argsFile), false);
   assert.equal(existsSync(treeless.tree), false);
+});
+
+test("R12 a cargo exit that collides with the runner's statuses or docker's start codes comes back as 101", {
+  skip: CARGO_ONLY,
+}, async () => {
+  for (const exit of [73, 74, 75, 125, 126, 127]) {
+    const result = await runCargo(CARGO_SCRIPT, [], cargoVolume(), {
+      env: { FAKE_EXIT: String(exit) },
+    });
+    assert.equal(result.code, 101, `${exit}: ${result.stderr}`);
+    assert.ok(
+      result.stderr.includes(
+        `rust-container: cargo test exited ${exit}; reported as 101`,
+      ),
+      result.stderr,
+    );
+  }
+  for (const exit of [0, 1, 101]) {
+    const result = await runCargo(CARGO_SCRIPT, [], cargoVolume(), {
+      env: { FAKE_EXIT: String(exit) },
+    });
+    assert.equal(result.code, exit, result.stderr);
+    assert.equal(result.stderr.includes("reported as"), false, result.stderr);
+  }
+  const other = cargoVolume({ syncId: ID_B });
+  const refused = await runCargo(CARGO_SCRIPT, [], other);
+  assert.equal(refused.code, 75, refused.stderr);
+  assert.equal(existsSync(other.argsFile), false);
 });
 
 test("R12 a held volume lock exits 73 before cargo", {
@@ -2627,6 +2686,9 @@ function dockerFake(events) {
     cargoCode: 0,
     cargoCodes: [],
     cargoHook: null,
+    // name -> labels of a volume another client creates between this tool's
+    // inspect and its create.
+    createRace: new Map(),
     // kind -> a result returned for that call kind, before anything else.
     forced: new Map(),
   };
@@ -2688,11 +2750,21 @@ function dockerFake(events) {
             )
           : fail(1, "no such volume", "[]");
       case "volume create": {
-        const labels = Object.fromEntries(
-          flagValues(args, "--label").map((label) => label.split(/=(.*)/s, 2)),
-        );
-        state.volumes.set(args.at(-1), labels);
-        return ok(args.at(-1));
+        const name = args.at(-1);
+        if (state.createRace.has(name)) {
+          state.volumes.set(name, state.createRace.get(name));
+        }
+        // As Docker does: a create of an existing name succeeds and keeps
+        // that volume's labels.
+        if (!state.volumes.has(name)) {
+          const labels = Object.fromEntries(
+            flagValues(args, "--label").map((label) =>
+              label.split(/=(.*)/s, 2),
+            ),
+          );
+          state.volumes.set(name, labels);
+        }
+        return ok(name);
       }
       case "volume ls":
         return ok(
@@ -3470,6 +3542,36 @@ test("R14 a volume this worktree does not own stops the run before any sync", as
     "gd.rust-container.worktree": `${same.repoRoot}/`,
   });
   assert.equal((await same.run(["test"])).code, 0);
+});
+
+test("R14 a foreign volume created between inspect and create stops the run", async () => {
+  const s = scenario();
+  s.fake.state.volumes.delete(s.names.target);
+  s.fake.state.createRace.set(s.names.target, {
+    "gd.rust-container": "1",
+    "gd.rust-container.worktree": "/elsewhere/wt",
+  });
+  assertFailedUnderLock(
+    s,
+    await s.run(["test"]),
+    `volume ${s.names.target} exists but is not this worktree's (worktree label: /elsewhere/wt); remove it with docker volume rm ${s.names.target} or run node scripts/rust-container.mjs clean --worktree /elsewhere/wt`,
+  );
+  assert.equal(s.kinds().includes("volume create"), true);
+  assert.equal(s.kinds().includes("sync"), false);
+});
+
+test("R14 a missing volume is created with this worktree's labels and the run goes on", async () => {
+  const s = scenario();
+  s.fake.state.volumes.delete(s.names.target);
+  const { code, lines } = await s.run(["test"]);
+  assert.equal(code, 0, lines.join("\n"));
+  assert.deepEqual(s.fake.state.volumes.get(s.names.target), {
+    "gd.rust-container": "1",
+    "gd.rust-container.role": "target",
+    "gd.rust-container.worktree": s.repoRoot,
+    "gd.rust-container.platform": process.platform,
+  });
+  assert.equal(s.kinds().includes("sync"), true);
 });
 
 test("R14 an inspect failing for any reason but absence is a failure", async () => {
@@ -4646,6 +4748,163 @@ test("R17 clean --stale never checks a relative or device-path worktree label, w
   }
 });
 
+test("R17 absoluteFor judges a label by the platform it is given, on every host", () => {
+  const rows = [
+    ["win32", "\\\\.\\pipe\\gd-stale", false],
+    ["win32", "relative\\wt", false],
+    ["win32", "\\\\.\\C:\\", false],
+    ["win32", "\\\\.\\C:\\x\\..\\", false],
+    ["win32", "\\\\?\\C:\\", false],
+    ["win32", "C:wt", false],
+    ["win32", "\\wt", false],
+    ["win32", "C:\\wt", true],
+    ["win32", "\\\\srv\\share\\wt", true],
+    ["win32", "\\\\?\\C:\\wt", true],
+    ["win32", "\\\\?\\UNC\\srv\\share\\wt", true],
+    ["linux", "/wt", true],
+    ["linux", "wt", false],
+    ["linux", "C:\\wt", false],
+  ];
+  const wrong = rows
+    .filter(([platform, path, want]) => absoluteFor(path, platform) !== want)
+    .map(([platform, path]) => `${platform} ${path}`);
+  assert.deepEqual(wrong, []);
+});
+
+test("R17 clean --stale keeps a volume whose worktree it cannot check", async () => {
+  const s = cleanScenario();
+  const checked = [];
+  const { code, lines } = await s.run(["clean", "--stale"], {
+    exists: (path) => {
+      checked.push(path);
+      if (path === s.gone) {
+        throw Object.assign(new Error("denied"), { code: "EACCES" });
+      }
+      return true;
+    },
+  });
+  assert.equal(code, 0, lines.join("\n"));
+  assert.ok(checked.includes(s.gone), checked.join("\n"));
+  assert.deepEqual(s.removed("volume"), []);
+  assertLine(
+    lines,
+    `skipped volume ${s.goneNames.src}: cannot check worktree ${s.gone} (EACCES)`,
+  );
+});
+
+/**
+ * clean --stale as win32 over `[name, worktree label]` volumes, through an
+ * injected check that finds only `present`, so no real drive is read.
+ */
+async function staleOnWin32(volumes, present) {
+  const s = cleanScenario();
+  s.fake.state.volumes = new Map(
+    volumes.map(([name, worktree]) => [
+      name,
+      {
+        "gd.rust-container": "1",
+        "gd.rust-container.worktree": worktree,
+        "gd.rust-container.platform": "win32",
+      },
+    ]),
+  );
+  const checked = [];
+  const { code, lines } = await s.run(["clean", "--stale"], {
+    platform: "win32",
+    exists: (path) => {
+      checked.push(path);
+      return present.includes(path);
+    },
+  });
+  return { s, code, lines, checked };
+}
+
+test("R17 on win32, clean --stale keeps a volume whose worktree's drive or share is not reachable", async () => {
+  const unmounted = "Z:\\gd\\wt";
+  const deleted = "C:\\gd\\deleted-wt";
+  const { s, code, lines, checked } = await staleOnWin32(
+    [
+      ["gd-rust-container-unmounted-1-src", unmounted],
+      ["gd-rust-container-deleted-2-src", deleted],
+    ],
+    ["C:\\"],
+  );
+  assert.equal(code, 0, lines.join("\n"));
+  assert.deepEqual(s.removed("volume"), ["gd-rust-container-deleted-2-src"]);
+  assert.deepEqual(checked, [unmounted, "Z:\\", deleted, "C:\\"]);
+  assertLine(
+    lines,
+    `skipped volume gd-rust-container-unmounted-1-src: cannot check worktree ${unmounted} (its drive or share is not reachable)`,
+  );
+});
+
+test("R17 on win32, clean --stale checks a device-prefixed worktree's root without its prefix", async () => {
+  // stat refuses `\\?\C:\` (EISDIR), and win32.parse roots a prefixed share
+  // at `\\?\UNC\`, so the root asked about is the plain spelling.
+  const deleted = "\\\\?\\C:\\gd\\deleted-wt";
+  const unmounted = "\\\\?\\Z:\\wt";
+  const share = "\\\\?\\UNC\\srv\\share\\wt";
+  const { s, code, lines, checked } = await staleOnWin32(
+    [
+      ["gd-rust-container-deleted-1-src", deleted],
+      ["gd-rust-container-unmounted-2-src", unmounted],
+      ["gd-rust-container-share-3-src", share],
+    ],
+    ["C:\\", "\\\\srv\\share\\"],
+  );
+  assert.equal(code, 0, lines.join("\n"));
+  assert.deepEqual(s.removed("volume"), [
+    "gd-rust-container-deleted-1-src",
+    "gd-rust-container-share-3-src",
+  ]);
+  assert.deepEqual(checked, [
+    deleted,
+    "C:\\",
+    unmounted,
+    "Z:\\",
+    share,
+    "\\\\srv\\share\\",
+  ]);
+  assertLine(
+    lines,
+    `skipped volume gd-rust-container-unmounted-2-src: cannot check worktree ${unmounted} (its drive or share is not reachable)`,
+  );
+});
+
+test("R17 clean --stale's default check keeps a volume whose worktree it cannot search", {
+  skip:
+    process.platform === "win32"
+      ? "needs a parent dir that denies search; POSIX modes only"
+      : process.getuid() === 0
+        ? ROOT_SKIP
+        : false,
+}, async () => {
+  const s = cleanScenario();
+  const parent = fresh("unsearchable");
+  const hidden = join(parent, "wt");
+  mkdirSync(hidden);
+  const names = volumeNames(worktreeKey(hidden));
+  s.fake.state.volumes.set(names.src, {
+    "gd.rust-container": "1",
+    "gd.rust-container.role": "src",
+    "gd.rust-container.worktree": hidden,
+  });
+  chmodSync(parent, 0o000);
+  let result;
+  try {
+    result = await s.run(["clean", "--stale"]);
+  } finally {
+    chmodSync(parent, 0o755);
+  }
+  const { code, lines } = result;
+  assert.equal(code, 0, lines.join("\n"));
+  assert.deepEqual(s.removed("volume"), [s.goneNames.src]);
+  assertLine(
+    lines,
+    `skipped volume ${names.src}: cannot check worktree ${hidden} (EACCES)`,
+  );
+});
+
 test("R17 a removal that times out is that item's failure; clean goes on", async () => {
   const s = cleanScenario();
   const timedOut = { ...fail(null), signal: "SIGTERM", timedOut: true };
@@ -4917,6 +5176,146 @@ test("R17 a removal already gone or under way logs nothing", async () => {
     );
     assert.equal(s.lock.released, 1);
   }
+});
+
+test("R17 a stop ends a hung short docker call at once and releases the lock", async () => {
+  const s = scenario();
+  let stopped = false;
+  // Hangs to its bound, as a short call does on a hung daemon.
+  const hung = (options) =>
+    new Promise((done) => {
+      const timer = setTimeout(
+        () => done({ ...fail(null), signal: "SIGTERM", timedOut: true }),
+        options.timeoutMs,
+      );
+      options.onStart?.({
+        pid: 1,
+        stop: () => {
+          stopped = true;
+          clearTimeout(timer);
+          done({ ...fail(null), signal: "SIGTERM" });
+        },
+      });
+      setImmediate(() => s.signals.emit("SIGINT"));
+    });
+  const running = s.run(["test"], {
+    shortTimeoutMs: 3000,
+    docker: (args, options = {}) =>
+      args.join(" ") === "image inspect rust:1"
+        ? hung(options)
+        : s.fake.docker(args, options),
+  });
+  const startedAt = Date.now();
+  const { code, lines } = await within(10_000, running);
+  const took = Date.now() - startedAt;
+  assert.equal(code, 1, lines.join("\n"));
+  assert.equal(stopped, true, "the stop did not end the short call");
+  assert.ok(took < 1000, `${took} ms`);
+  assert.equal(s.lock.released, 1);
+  assert.deepEqual(
+    lines.filter((line) => /failed|timed out|cannot/.test(line)),
+    [],
+  );
+  assertLine(lines, "done in 0.0s (exit 1)");
+});
+
+test("R17 a second stop never cuts short the first stop's container removal", async () => {
+  const s = scenario();
+  stopDuringCargo(s);
+  let removals = 0;
+  let removalStopped = false;
+  // The removal is in flight when the second stop arrives.
+  const removal = (args, options) =>
+    new Promise((done) => {
+      removals += 1;
+      const timer = setTimeout(() => done(ok(args.at(-1))), 100);
+      options.onStart?.({
+        pid: 2,
+        stop: () => {
+          removalStopped = true;
+          clearTimeout(timer);
+          done({ ...fail(null), signal: "SIGTERM" });
+        },
+      });
+      setImmediate(() => s.signals.emit("SIGINT"));
+    });
+  const { code, lines } = await s.run(["test"], {
+    docker: (args, options = {}) =>
+      args[0] === "rm" ? removal(args, options) : s.fake.docker(args, options),
+  });
+  assert.equal(code, 1, lines.join("\n"));
+  assert.equal(removals, 1);
+  assert.equal(removalStopped, false, "the second stop ended the removal");
+  assert.equal(
+    lines.some((line) => line.includes("could not confirm")),
+    false,
+    lines.join("\n"),
+  );
+  assert.equal(s.lock.released, 1);
+});
+
+test("R17 a stop that ends the orphan reaper's calls prints no reaper failure", async () => {
+  const s = scenario();
+  s.fake.state.orphans = ["deadbeef"];
+  // The stop lands in the monitor's first probe, so the reaper's healthy ps
+  // starts after it and is stopped in onStart.
+  let listings = 0;
+  const { code, lines } = await s.run(["test"], {
+    docker: (args, options = {}) => {
+      if (kindOf(args) !== "ps") return s.fake.docker(args, options);
+      listings += 1;
+      return new Promise((done) => {
+        const timer = setTimeout(() => done(ok("deadbeef")), 50);
+        options.onStart?.({
+          pid: 3,
+          stop: () => {
+            clearTimeout(timer);
+            done({ ...fail(null), signal: "SIGTERM" });
+          },
+        });
+      });
+    },
+    probe: async () => {
+      s.signals.emit("SIGINT");
+      return { state: "free" };
+    },
+  });
+  assert.equal(code, 1, lines.join("\n"));
+  assert.equal(listings, 1);
+  assert.equal(s.lock.released, 1);
+  assert.deepEqual(
+    lines.filter((line) => line.includes("could not")),
+    [],
+  );
+});
+
+test("R17 the reaper reports its failures without a stop, and a removal that finished as a stop landed", async () => {
+  const listing = scenario();
+  listing.fake.state.forced.set("ps", fail(1, "daemon busy"));
+  assertLine(
+    (await listing.run(["test"])).lines,
+    "could not list orphaned containers (daemon busy); continuing",
+  );
+  const removal = scenario();
+  removal.fake.state.orphans = ["deadbeef"];
+  removal.fake.state.forced.set("rm", fail(1, "daemon busy"));
+  assertLine(
+    (await removal.run(["test"])).lines,
+    "could not remove orphaned containers (daemon busy); continuing",
+  );
+  // The removal exits 0 as the stop lands: it happened, so it is reported.
+  const landed = scenario();
+  landed.fake.state.orphans = ["deadbeef"];
+  const { code, lines } = await landed.run(["test"], {
+    docker: (args, options = {}) => {
+      if (kindOf(args) !== "rm") return landed.fake.docker(args, options);
+      options.onStart?.({ pid: 4, stop: () => {} });
+      landed.signals.emit("SIGINT");
+      return Promise.resolve(ok());
+    },
+  });
+  assert.equal(code, 1, lines.join("\n"));
+  assertLine(lines, "removed 1 orphaned container(s) left by a killed run");
 });
 
 test("R17 clean of a worktree with no volumes says so", async () => {
@@ -5504,9 +5903,9 @@ case $1 in
   hang) exec sleep 30 ;;
   orphan-hang) (sleep 20) & exec sleep 30 ;;
   orphan-exit) (sleep 2) & exit 0 ;;
-  trap-hang) trap '' TERM; exec sleep 3 ;;
-  trap-wait) trap 'echo got-term >&2' TERM; sleep 3 & wait; wait ;;
-  trap-orphan) trap '' TERM; (trap - TERM; exec sleep 3) & exec sleep 3 ;;
+  trap-hang) trap '' TERM; : > "$2"; exec sleep 6 ;;
+  trap-wait) trap 'echo got-term >&2' TERM; : > "$2"; sleep 6 & wait; wait ;;
+  trap-orphan) trap '' TERM; : > "$2"; (trap - TERM; exec sleep 6) & exec sleep 6 ;;
 esac
 `;
 
@@ -5593,7 +5992,9 @@ test("R19 spawnDocker settles a timed-out call on exit though a descendant holds
     // The descendant sleeps 20 s; settling on 'close' would wait for it.
     assert.ok(Date.now() - started < 10_000, `${Date.now() - started} ms`);
     // Exited before its bound, so never timed out, whatever 'close' waits on.
-    const early = await spawnDocker(["orphan-exit"], { timeoutMs: 300 });
+    // The bound leaves a slow spawn 1 s to exit and sits under the 2 s the
+    // descendant holds the pipes, so a timer left running past the exit fires.
+    const early = await spawnDocker(["orphan-exit"], { timeoutMs: 1000 });
     assert.equal(early.timedOut, false);
     assert.equal(early.code, 0);
   });
@@ -5619,9 +6020,20 @@ test("R19 spawnDocker settles a bounded call that exited within its grace; an un
   });
 });
 
-// The trap-* fakes outlive SIGTERM for 3 s; every bound below sits well under
-// that, so a missing escalation fails here instead of settling late.
-const ESCALATION_BOUND_MS = 2000;
+// The trap-* fakes outlive SIGTERM for 6 s and mark their trap set in the file
+// they are given; ESCALATION_BOUND_MS sits under 6 s and above a call's
+// timeout + 2 x grace, so a missing escalation fails instead of settling late.
+const ESCALATION_BOUND_MS = 4000;
+const TRAP_GRACE_MS = 1000;
+
+/** Resolves once `file` exists; rejects after `ms`. */
+async function waitFor(file, ms) {
+  const deadline = Date.now() + ms;
+  while (!existsSync(file)) {
+    if (Date.now() > deadline) throw new Error(`no ${file} within ${ms} ms`);
+    await new Promise((done) => setTimeout(done, 5));
+  }
+}
 
 /** `pending`, or a rejection once `ms` pass without it settling. */
 async function within(ms, pending) {
@@ -5642,13 +6054,14 @@ async function within(ms, pending) {
 /** Runs an unbounded call and stops it once its trap is set. */
 async function stopAfterStart(arm, graceMs) {
   let handle;
-  const pending = spawnDocker([arm], {
+  const ready = join(fresh("trap-ready"), "ready");
+  const pending = spawnDocker([arm, ready], {
     graceMs,
     onStart: (started) => {
       handle = started;
     },
   });
-  await new Promise((done) => setTimeout(done, 200));
+  await waitFor(ready, 5000);
   handle.stop();
   return within(ESCALATION_BOUND_MS, pending);
 }
@@ -5658,10 +6071,21 @@ test("R19 spawnDocker escalates a timed-out call whose client survives SIGTERM t
 }, async () => {
   await withFakeDocker(async () => {
     for (const arm of ["trap-hang", "trap-wait", "trap-orphan"]) {
-      const result = await within(
-        ESCALATION_BOUND_MS,
-        spawnDocker([arm], { timeoutMs: 200, graceMs: 200 }),
-      );
+      // The deadline runs from spawn, so an attempt whose trap was not set by
+      // then proves nothing and runs again.
+      let result = null;
+      for (let attempt = 0; attempt < 3 && result === null; attempt += 1) {
+        const ready = join(fresh("trap-ready"), "ready");
+        result = await within(
+          ESCALATION_BOUND_MS,
+          spawnDocker([arm, ready], {
+            timeoutMs: 200,
+            graceMs: TRAP_GRACE_MS,
+          }),
+        );
+        if (!existsSync(ready)) result = null;
+      }
+      assert.ok(result, `${arm}: the trap was never set before the deadline`);
       assert.equal(result.timedOut, true, arm);
       assert.equal(result.signal, "SIGKILL", arm);
     }
@@ -5673,7 +6097,7 @@ test("R19 spawnDocker's stop() escalates an unbounded call to SIGKILL, with or w
 }, async () => {
   await withFakeDocker(async () => {
     for (const arm of ["trap-hang", "trap-orphan"]) {
-      const result = await stopAfterStart(arm, 200);
+      const result = await stopAfterStart(arm, TRAP_GRACE_MS);
       assert.equal(result.timedOut, false, arm);
       assert.equal(result.signal, "SIGKILL", arm);
     }
@@ -5686,14 +6110,18 @@ test("R19 spawnDocker's stop() acts once and leaves no timer once settled", {
   // A second stop, and a stop after settle, must arm nothing: a timer left
   // behind would hold the process open for another grace.
   const script = `
-import { writeSync } from "node:fs";
+import { existsSync, writeSync } from "node:fs";
 import { spawnDocker } from ${JSON.stringify(new URL("./rust-container.mjs", import.meta.url).href)};
 let handle;
-const pending = spawnDocker(["trap-hang"], {
-  graceMs: 1000,
+const ready = process.env.GD_TRAP_READY;
+const pending = spawnDocker(["trap-hang", ready], {
+  graceMs: 1500,
   onStart: (started) => { handle = started; },
 });
-await new Promise((done) => setTimeout(done, 200));
+for (const end = Date.now() + 5000; !existsSync(ready); ) {
+  if (Date.now() > end) throw new Error("the trap was never set");
+  await new Promise((done) => setTimeout(done, 5));
+}
 const stoppedAt = performance.now();
 handle.stop();
 handle.stop();
@@ -5710,14 +6138,23 @@ process.on("exit", () => {
     const child = spawnSync(
       process.execPath,
       ["--input-type=module", "-e", script],
-      { encoding: "utf8", timeout: 10_000 },
+      {
+        encoding: "utf8",
+        timeout: 10_000,
+        env: {
+          ...process.env,
+          GD_TRAP_READY: join(fresh("trap-ready"), "ready"),
+        },
+      },
     );
     assert.equal(child.status, 0, child.stderr);
     const report = JSON.parse(child.stdout);
     assert.equal(report.signal, "SIGKILL");
     // SIGKILL comes one grace after the first stop; the second changed nothing.
+    // A timer a second stop re-armed would linger one grace (1500 ms), so the
+    // linger bound stays clear of it.
     assert.ok(report.took < ESCALATION_BOUND_MS, `${report.took} ms`);
-    assert.ok(report.linger < 500, `${report.linger} ms`);
+    assert.ok(report.linger < 1000, `${report.linger} ms`);
   });
 });
 
@@ -5798,7 +6235,96 @@ process.on("exit", () => {
   assert.equal(child.status, 0, child.stderr);
   const report = JSON.parse(child.stdout);
   assert.equal(report.error, "ENOENT");
-  assert.ok(report.linger < 500, `${report.linger} ms`);
+  assert.ok(report.linger < 1000, `${report.linger} ms`);
+});
+
+// ------------------------------------- R19 a stop during the git listing
+// The real listing against a fake git on PATH that marks itself running.
+
+const FAKE_GIT = `#!/bin/bash
+case \${FAKE_GIT_MODE} in
+  deaf) trap '' TERM INT HUP ;;
+esac
+: > "$FAKE_GIT_READY"
+exec sleep 30
+`;
+
+/** Runs `test` with the real listing and stops it once git runs. */
+async function stopDuringListing(mode) {
+  const s = scenario();
+  const bin = fresh("git-bin");
+  writeFileSync(join(bin, "git"), FAKE_GIT);
+  chmodSync(join(bin, "git"), 0o755);
+  const ready = join(fresh("git-ready"), "ready");
+  const running = s.run(["test"], {
+    env: {
+      ...TEST_ENV,
+      PATH: `${bin}:${process.env.PATH}`,
+      FAKE_GIT_MODE: mode,
+      FAKE_GIT_READY: ready,
+    },
+    listTree: listWorktree,
+  });
+  await waitFor(ready, 5000);
+  const stoppedAt = Date.now();
+  s.signals.emit("SIGINT");
+  // A git that ignores SIGTERM is killed one EXIT_GRACE_MS (5 s) later.
+  const { code, lines } = await within(12_000, running);
+  return { s, code, lines, took: Date.now() - stoppedAt };
+}
+
+test("R19 a stop ends a git listing that ignores SIGTERM and releases the lock", {
+  skip: GIT_FAKE_ONLY,
+}, async () => {
+  const { s, code, lines } = await stopDuringListing("deaf");
+  assert.equal(code, 1, lines.join("\n"));
+  assert.equal(s.lock.released, 1);
+  assert.equal(s.kinds().includes("sync"), false);
+});
+
+test("R19 a stop ends an ordinary git listing at once", {
+  skip: GIT_FAKE_ONLY,
+}, async () => {
+  const { s, code, lines, took } = await stopDuringListing("plain");
+  assert.equal(code, 1, lines.join("\n"));
+  assert.equal(s.lock.released, 1);
+  assert.ok(took < 3000, `${took} ms`);
+});
+
+// The first git outlives SIGTERM and exits 0 on its own, so the stop must
+// reach the next git through onStart; every later git hangs.
+const FAKE_GIT_LATE = `#!/bin/bash
+case "$*" in
+  *--eol*) trap '' TERM; : > "$FAKE_GIT_READY"; sleep 1; exit 0 ;;
+esac
+exec sleep 30
+`;
+
+test("R19 a stop that lands between two listing gits ends the second", {
+  skip: GIT_FAKE_ONLY,
+}, async () => {
+  const s = scenario();
+  const bin = fresh("git-bin");
+  writeFileSync(join(bin, "git"), FAKE_GIT_LATE);
+  chmodSync(join(bin, "git"), 0o755);
+  const ready = join(fresh("git-ready"), "ready");
+  const running = s.run(["test"], {
+    env: {
+      ...TEST_ENV,
+      PATH: `${bin}:${process.env.PATH}`,
+      FAKE_GIT_READY: ready,
+    },
+    listTree: listWorktree,
+  });
+  await waitFor(ready, 5000);
+  const stoppedAt = Date.now();
+  s.signals.emit("SIGINT");
+  const { code, lines } = await within(12_000, running);
+  const took = Date.now() - stoppedAt;
+  assert.equal(code, 1, lines.join("\n"));
+  assert.equal(s.lock.released, 1);
+  assert.equal(s.kinds().includes("sync"), false);
+  assert.ok(took < 4000, `${took} ms`);
 });
 
 // ------------------------------------------------------------- R20 info
