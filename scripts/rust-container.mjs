@@ -1094,6 +1094,7 @@ function spawnBounded(
     graceMs = EXIT_GRACE_MS,
     cwd,
     env,
+    setTimer = setTimeout,
   } = {},
 ) {
   return new Promise((done) => {
@@ -1157,10 +1158,12 @@ function spawnBounded(
         escalate = setTimeout(() => settleOnExit(null, null), graceMs);
       }, graceMs);
     };
+    // Only the deadline goes through setTimer: a test arms and fires it once the
+    // client is ready, while the grace timers stay real.
     const timer =
       timeoutMs === undefined
         ? null
-        : setTimeout(() => {
+        : setTimer(() => {
             timedOut = true;
             terminate();
           }, timeoutMs);

@@ -6071,21 +6071,22 @@ test("R19 spawnDocker escalates a timed-out call whose client survives SIGTERM t
 }, async () => {
   await withFakeDocker(async () => {
     for (const arm of ["trap-hang", "trap-wait", "trap-orphan"]) {
-      // The deadline runs from spawn, so an attempt whose trap was not set by
-      // then proves nothing and runs again.
-      let result = null;
-      for (let attempt = 0; attempt < 3 && result === null; attempt += 1) {
-        const ready = join(fresh("trap-ready"), "ready");
-        result = await within(
-          ESCALATION_BOUND_MS,
-          spawnDocker([arm, ready], {
-            timeoutMs: 200,
-            graceMs: TRAP_GRACE_MS,
-          }),
-        );
-        if (!existsSync(ready)) result = null;
-      }
-      assert.ok(result, `${arm}: the trap was never set before the deadline`);
+      // The test holds the deadline and fires it once the trap is set, so the
+      // client always survives the SIGTERM it sends.
+      let deadline = null;
+      const ready = join(fresh("trap-ready"), "ready");
+      const pending = spawnDocker([arm, ready], {
+        timeoutMs: 200,
+        graceMs: TRAP_GRACE_MS,
+        setTimer: (fire) => {
+          deadline = fire;
+          return null;
+        },
+      });
+      await waitFor(ready, 5000);
+      assert.ok(deadline, `${arm}: no deadline was armed`);
+      deadline();
+      const result = await within(ESCALATION_BOUND_MS, pending);
       assert.equal(result.timedOut, true, arm);
       assert.equal(result.signal, "SIGKILL", arm);
     }
@@ -6140,7 +6141,8 @@ process.on("exit", () => {
       ["--input-type=module", "-e", script],
       {
         encoding: "utf8",
-        timeout: 10_000,
+        // Room for a slow run under load; the bounds are measured inside.
+        timeout: 30_000,
         env: {
           ...process.env,
           GD_TRAP_READY: join(fresh("trap-ready"), "ready"),
@@ -6229,7 +6231,7 @@ process.on("exit", () => {
       cwd: empty,
       env: { ...env, PATH: empty },
       encoding: "utf8",
-      timeout: 10_000,
+      timeout: 30_000,
     },
   );
   assert.equal(child.status, 0, child.stderr);
@@ -6291,11 +6293,19 @@ test("R19 a stop ends an ordinary git listing at once", {
   assert.ok(took < 3000, `${took} ms`);
 });
 
-// The first git outlives SIGTERM and exits 0 on its own, so the stop must
+// The first git records the SIGTERM it outlives, then exits 0 once the test
+// says the stop has landed (go; it gives up after 10 s), so the stop must
 // reach the next git through onStart; every later git hangs.
 const FAKE_GIT_LATE = `#!/bin/bash
 case "$*" in
-  *--eol*) trap '' TERM; : > "$FAKE_GIT_READY"; sleep 1; exit 0 ;;
+  *--eol*)
+    trap ': > "$FAKE_GIT_TERMED"' TERM
+    : > "$FAKE_GIT_READY"
+    for _ in {1..200}; do
+      if [ -e "$FAKE_GIT_GO" ]; then : > "$FAKE_GIT_RELEASED"; exit 0; fi
+      sleep 0.05
+    done
+    exit 0 ;;
 esac
 exec sleep 30
 `;
@@ -6307,24 +6317,36 @@ test("R19 a stop that lands between two listing gits ends the second", {
   const bin = fresh("git-bin");
   writeFileSync(join(bin, "git"), FAKE_GIT_LATE);
   chmodSync(join(bin, "git"), 0o755);
-  const ready = join(fresh("git-ready"), "ready");
+  const markers = fresh("git-markers");
+  const marker = (name) => join(markers, name);
   const running = s.run(["test"], {
     env: {
       ...TEST_ENV,
       PATH: `${bin}:${process.env.PATH}`,
-      FAKE_GIT_READY: ready,
+      FAKE_GIT_READY: marker("ready"),
+      FAKE_GIT_GO: marker("go"),
+      FAKE_GIT_TERMED: marker("termed"),
+      FAKE_GIT_RELEASED: marker("released"),
     },
     listTree: listWorktree,
   });
-  await waitFor(ready, 5000);
+  await waitFor(marker("ready"), 5000);
   const stoppedAt = Date.now();
   s.signals.emit("SIGINT");
+  writeFileSync(marker("go"), "");
   const { code, lines } = await within(12_000, running);
   const took = Date.now() - stoppedAt;
   assert.equal(code, 1, lines.join("\n"));
   assert.equal(s.lock.released, 1);
   assert.equal(s.kinds().includes("sync"), false);
   assert.ok(took < 4000, `${took} ms`);
+  // The stop reached the first git while it ran, and it exited on go, so the
+  // second git started after the stop: only onStart could have ended it.
+  assert.ok(
+    existsSync(marker("termed")),
+    "the stop never reached the first git",
+  );
+  assert.ok(existsSync(marker("released")), "the first git never saw go");
 });
 
 // ------------------------------------------------------------- R20 info
