@@ -582,6 +582,28 @@ function rustFiles(dir, out = []) {
   return out;
 }
 
+const NUL_BYTE = 0;
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** Every check reads source text through this, so bytes the checks cannot scan as
+ *  text (a NUL byte, which UTF-8 allows, or an invalid UTF-8 sequence) fail closed
+ *  instead of being scanned; a leading BOM stays in the text, as a utf8 read keeps it. */
+export function decodeRustSource(bytes) {
+  if (bytes.includes(NUL_BYTE)) return { error: "binary bytes" };
+  let text;
+  try {
+    text = strictUtf8.decode(bytes);
+  } catch {
+    return { error: "invalid UTF-8" };
+  }
+  return { src: text.replace(/\r\n/g, "\n") };
+}
+
+// The script's only file read, so no path reaches a check without the refusal.
+export function readRustSource(path) {
+  return decodeRustSource(readFileSync(path));
+}
+
 // Attribution is textual: the nearest preceding signature. A match inside a
 // closure or a nested block is therefore reported against the function that
 // encloses it, which is exactly the granularity the allowlists key on.
@@ -2535,9 +2557,10 @@ export function checkMergeIgnoredGuard(
 // TestRootOverride in any corpus file (a same-named one anywhere only adds sites), by
 // name however qualified or by a `use` alias in its file, chains included; a helper named
 // with a turbofish counts, called or not. A corpus that passes validation (an invalid one
-// fails closed first) has every row checked for NUL bytes, the scanned file as passed in;
-// other rows are lexed only when a site needs a helper, failing closed on one that does
-// not lex; each file also fails its own scan. Not followed: helper-of-helper, reverse
+// fails closed first) has every row checked for a refused read (binary bytes or invalid
+// UTF-8) and for NUL bytes, the scanned file as passed in; other rows are lexed only
+// when a site needs a helper, failing closed on one that does not lex; each file also
+// fails its own scan. Not followed: helper-of-helper, reverse
 // delegation, fn-pointer or `let` rebindings, raw (`r#`) or non-ASCII names.
 
 // Binding resolution uses the last same-named let before the call, even when
@@ -2551,19 +2574,17 @@ function markerCorpus(file, src) {
     testMarkerCorpus = new Map(
       rustFiles(SRC).map((path) => {
         const rel = relative(SRC, path).replace(/\\/g, "/");
-        return [
-          rel,
-          rel === file
-            ? src
-            : readFileSync(path, "utf8").replace(/\r\n/g, "\n"),
-        ];
+        return [rel, rel === file ? { src } : readRustSource(path)];
       }),
     );
   }
-  return Array.from(testMarkerCorpus, ([key, value]) => ({
-    file: key,
-    src: key === file ? src : value,
-  }));
+  return Array.from(testMarkerCorpus, ([key, value]) =>
+    key === file
+      ? { file: key, src }
+      : value.error === undefined
+        ? { file: key, src: value.src }
+        : { file: key, src: "", unreadable: value.error },
+  );
 }
 
 const TEST_ROOT_OVERRIDE = /\bTestRootOverride\s*::\s*set\s*\(/;
@@ -2615,7 +2636,10 @@ export function checkTestMarkerBranches(file, src, _lines, hits, corpus) {
       sources.length === 0 ||
       sources.some(
         (row) =>
-          !row || typeof row.file !== "string" || typeof row.src !== "string",
+          !row ||
+          typeof row.file !== "string" ||
+          typeof row.src !== "string" ||
+          (row.unreadable !== undefined && typeof row.unreadable !== "string"),
       ) ||
       new Set(sources.map((row) => row.file)).size !== sources.length ||
       !sources.some((row) => row.file === file)
@@ -2625,6 +2649,7 @@ export function checkTestMarkerBranches(file, src, _lines, hits, corpus) {
     sources = sources.map((row) => ({
       file: row.file,
       src: (row.file === file ? src : row.src).replace(/\r\n/g, "\n"),
+      unreadable: row.unreadable,
     }));
   } catch (error) {
     push(
@@ -2634,14 +2659,16 @@ export function checkTestMarkerBranches(file, src, _lines, hits, corpus) {
     );
     return;
   }
-  const binary = sources.find((row) => holdsNul(row.src));
+  const binary = sources.find(
+    (row) => row.unreadable !== undefined || holdsNul(row.src),
+  );
   if (binary) {
     hits.push({
       file: binary.file,
       line: 0,
       fn: "<unreadable>",
       allowlisted: allowed(TEST_MARKER_ALLOWLIST, binary.file, "<unreadable>"),
-      fix: `check I cannot read binary bytes in ${binary.file}`,
+      fix: `check I cannot read ${binary.unreadable ?? "binary bytes"} in ${binary.file}`,
     });
     return;
   }
@@ -3745,6 +3772,30 @@ export function reportEmptyBranchDeleteScope(hits, corpus) {
 
 // ---------------------------------------------------------------------- main
 
+// Violations drop exact repeats (a corpus-wide refusal recurs once per scanned file);
+// the allowlisted count and staleness read the raw hits, where distinct sites on one
+// line can report identically.
+export function tallyHits(check) {
+  const raw = check.hits.filter((h) => !h.allowlisted);
+  const seen = new Set();
+  const violations = raw.filter((h) => {
+    const key = JSON.stringify([h.file, h.line, h.fn, h.fix]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const { failing: stale, retired } = splitStaleEntries(
+    check.allowlist,
+    check.hits,
+  );
+  return {
+    violations,
+    allowlisted: check.hits.length - raw.length,
+    stale,
+    retired,
+  };
+}
+
 function main() {
   const hangGuardCorpus = { definition: false, spans: 0 };
   const hangGuard = {
@@ -3854,13 +3905,23 @@ function main() {
     CHECKS,
     files.map((path) => relative(SRC, path).replace(/\\/g, "/")),
   );
+  const refused = [];
   for (const path of files) {
-    // Normalise CRLF: on Windows a git checkout materialises these files with
-    // CRLF, and a trailing `\r` would leak into every reported line.
+    // The read normalises CRLF: on Windows a git checkout materialises these files
+    // with CRLF, and a trailing `\r` would leak into every reported line.
     const rel = relative(SRC, path).replace(/\\/g, "/");
-    const src =
-      testMarkerCorpus?.get(rel) ??
-      readFileSync(path, "utf8").replace(/\r\n/g, "\n");
+    const read = testMarkerCorpus?.get(rel) ?? readRustSource(path);
+    if (read.error !== undefined) {
+      refused.push({
+        file: rel,
+        line: 0,
+        fn: "<unreadable>",
+        allowlisted: false,
+        fix: `the Rust invariants read UTF-8 text only: ${rel} holds ${read.error}`,
+      });
+      continue;
+    }
+    const src = read.src;
     const lines = src.split("\n");
     for (const check of CHECKS) check.run(rel, src, lines, check.hits);
   }
@@ -3868,13 +3929,18 @@ function main() {
   reportEmptyBranchDeleteScope(branchDelete.hits, branchDeleteCorpus);
 
   let failed = false;
-  for (const check of CHECKS) {
-    const violations = check.hits.filter((h) => !h.allowlisted);
-    const allowlisted = check.hits.length - violations.length;
-    const { failing: stale, retired } = splitStaleEntries(
-      check.allowlist,
-      check.hits,
+  if (refused.length > 0) {
+    failed = true;
+    process.stderr.write(
+      `Rust sources: FAIL (${files.length} files, ${refused.length} unreadable)\n`,
     );
+    for (const v of refused) {
+      process.stderr.write(`  src-tauri/src/${v.file}:${v.line}  fn ${v.fn}\n`);
+      process.stderr.write(`    ${v.fix}\n`);
+    }
+  }
+  for (const check of CHECKS) {
+    const { violations, allowlisted, stale, retired } = tallyHits(check);
     for (const e of retired) {
       process.stdout.write(
         `${check.name}: NOTE src-tauri/src/${e.file} fn ${e.fn} no longer matches (${e.retiring}) — remove its allowlist entry\n`,

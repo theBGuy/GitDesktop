@@ -18,18 +18,42 @@
 //   literal sits in an operand holding `?:`, `&&`, `||` or `??` at any
 //   bracket level, or inside an object literal (a `cn({…})` map); a plain
 //   argument beside a conditional one is unconditional.
-// - Resolution (`twResolve`): within the groups the guard reads (display,
-//   sr, position, overflow, overflow-y, flex-direction, min-h, h, size; the
-//   value sets of tailwind-merge 3.7.0, checked against the installed package
-//   when node_modules exists), a value one `cn(…)`/`twMerge(…)` call builds
-//   (`cn` imported from src/lib/utils) keeps a group's LAST member and drops
-//   the earlier ones (a conditional later member makes them conditional);
-//   any other class string (a literal, a template, a non-merging call), and
-//   a pair both kept by the merge that set one property (size and h,
-//   overflow and overflow-y), leaves the stylesheet's order to decide, so
-//   each of a differing pair is conditional; an important `!` member beats a
-//   plain one either way. Property: a relief token counts only when no other
-//   token can override it on the box.
+// - Resolution (`twResolve`, one world's present tokens): within the groups
+//   the guard reads (display, sr, not-sr, position, overflow, overflow-x,
+//   overflow-y, flex-direction, min-h, h, size; the value sets and
+//   `conflictingClassGroups` of tailwind-merge 3.7.1, checked against the
+//   installed package when node_modules exists), a value one
+//   `cn(…)`/`twMerge(…)` call builds (`cn` imported from src/lib/utils) is
+//   walked from its end: a kept member drops earlier members of its group
+//   and of the groups it conflicts with (a later `sr-only` drops position,
+//   size, h, overflow(-x/-y) and `not-sr-only`), and a member the MERGE dropped
+//   drops nothing. Only for same-group or TW_SHARED pairs: an important `!`
+//   member (either end) beats a plain one either way, dropping it even where
+//   tailwind-merge keeps it and lets it drop others (verdict-neutral: the
+//   `!important` rule wins anyway); any other class string (a literal, a
+//   template, a non-merging call), and a TW_SHARED pair both kept (size and
+//   h, overflow and overflow-y), leaves the stylesheet's order to decide, so
+//   each of a differing pair is conditional; two kept position utilities
+//   instead have one winner, the one Tailwind 4.3.5 emits later (POS_ORDER).
+//   Property: a relief token counts only when no other token can override
+//   it on the box.
+// - Worlds (`worldResolve`): a conditional literal's guard is the conjunction
+//   of the tests it sits behind, read in JS precedence (`,`, `?:`, `||`/`??`,
+//   `&&`): `T && L`: T true; `T ? A : B`: T true in A, false in B;
+//   `T || L`: T false; `T ?? L`: `T??` true (a `!`-led T is a boolean, so L
+//   never renders); a string-literal object key: its value true. A `<` or `>`
+//   anywhere in the expression that isn't `=>` or white-space flanked may be
+//   JSX or a type argument, and throws. A plain-reference test (`open`, `!busy`, `a?.b`, each `!`
+//   flipping it) is one variable per className value; `true` holds, and
+//   `false`/`null`/`undefined` mean the literal never renders, as does a
+//   comparison's operand (`===`, `<`, `in` and the rest), conditional or not.
+//   Any other test is a variable of its own beside the plain ones; a literal
+//   in a test (a ternary's, or a non-final `&&`/`||`/`??` operand) or one the
+//   walk can't place (a nested call's argument, a template's `${}`) adds a
+//   fresh variable. A forwarded caller token keeps its guard (a fresh
+//   variable when it is conditional with none) plus the forward's own. Each
+//   assignment of the variables that guard a read-group token is one world;
+//   more than 10 of them throws.
 // - Component roots: a column-0 `export function`, `export default function`,
 //   `function`, `export const Name =` or `const Name =` (async, generic and
 //   typed forms included; a declared return type is skipped, its object
@@ -49,10 +73,19 @@
 //   tokens whenever the mount passes one, unless it spreads the rest of a
 //   parameter pattern that took `className` out. A component with no root
 //   found is read by its mount's tokens alone.
-// - RIGID: a class set holds `h-full` or `size-full` (conditional counts) and
-//   no unconditional `min-h-0`, `overflow(-y)-auto|scroll|hidden`, `absolute`,
-//   `fixed`, `sr-only` or `hidden` (read after resolution, so a merged later
-//   display member drops `hidden` and an unmerged one makes it conditional).
+// - RIGID: in some world the class set holds `h-full` or `size-full`
+//   (stylesheet-conditional counts), no unconditional `min-h-0`,
+//   `overflow(-y)-auto|scroll|hidden`, `absolute` or `fixed`, no relieving
+//   `sr-only`, and the box is in flow (read after resolution, so a merged
+//   later display member drops `hidden` and an unmerged one makes it
+//   conditional). A kept unconditional `sr-only` relieves (its rule sets
+//   `overflow: hidden`) unless a kept `not-sr-only` or both-axis
+//   non-scrolling `overflow-*` at least as important resets it.
+// - In flow, per world: no unconditional `absolute`, `fixed` or `hidden`, and
+//   no unconditional `sr-only` unless a kept position or `not-sr-only` member
+//   at least as important sits beside it (conditional or not), since Tailwind
+//   4.3.5 emits those rules after `.sr-only` and `!important` beats plain;
+//   that member then decides (`absolute`/`fixed` by their own read).
 // - Transparent nodes, climbed through for parents and expanded for roots and
 //   siblings: fragments, `Fragment`, `React.Fragment`, `Suspense`, `Activity`,
 //   names ending `Context`, `Provider` or `ErrorBoundary`, and a lowercase tag
@@ -62,9 +95,8 @@
 // - Siblings: the other child slots of the first non-transparent ancestor (one
 //   direct child tag, or one top-level `{…}` child expression whose alternates
 //   are one slot). A slot counts when it can paint in flow: a tag with a class
-//   set free of an unconditional `absolute`, `fixed`, `sr-only` or `hidden`;
-//   non-blank JSX text; an expression with one VALUE ARM that counts. Arms:
-//   both results of `?:`, every operand of `||` and `??`, the last operand
+//   set in flow in some world; non-blank JSX text; an expression with one
+//   VALUE ARM that counts. Arms: both results of `?:`, every operand of `||` and `??`, the last operand
 //   of `&&`, recursively, parens trimmed. An arm holding JSX counts by its
 //   tags; a tag-free arm counts unless blank or a literal that paints nothing
 //   (`null`, `undefined`, `true`, `false`, a white-space-only string), a bare
@@ -75,9 +107,10 @@
 //   token on the closed non-box list (NON_BOX) doesn't count; a parent's
 //   `space-y-*` makes every child count.
 // - FAIL: rigid, at least one counted sibling, and the ancestor resolves to a
-//   flex column (`flex`/`inline-flex` with `flex-col(-reverse)`, conditional
-//   counts), or there is no such ancestor (a multi-child fragment handed to
-//   code the scan can't follow: fail closed).
+//   flex column in some world (`flex`/`inline-flex` with
+//   `flex-col(-reverse)`, stylesheet-conditional counts), or there is no such
+//   ancestor (a multi-child fragment handed to code the scan can't follow:
+//   fail closed).
 // ALLOWLIST rows are per-file counts with a rationale; a drifted count or a
 // row with no finding fails, and so do zero files, zero component roots, zero
 // rigid nodes, an unreadable file, a tag that never closes and a `className`
@@ -119,6 +152,8 @@
 //     `var` binding: not counted as writes, so its initializer still stands.
 // 15. An arrow's unparenthesized function return type
 //     (`(): () => void => …`): its `=>` is read as the arrow.
+// 16. Correlation between conditions of different tags (the rigid node, its
+//     siblings and its host): each tag's worlds are taken as independent.
 import assert from "node:assert/strict";
 import { posix } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -149,7 +184,9 @@ const ALLOWLIST = {};
 const FILL = /^(?:h-full|size-full)$/;
 const RELIEF =
   /^(?:min-h-0|overflow-(?:y-)?(?:auto|scroll|hidden)|absolute|fixed)$/;
-const OUT_OF_FLOW = /^(?:absolute|fixed|sr-only|hidden)$/;
+/** Out of flow on their own; `sr-only` depends on its neighbours
+ *  (`inFlowWorld`). */
+const OUT_OF_FLOW = /^(?:absolute|fixed|hidden)$/;
 /** A child expression that paints nothing in a flex column: React renders
  *  these literals as nothing, and a flex container drops white-space-only
  *  text. */
@@ -184,7 +221,7 @@ function readToken(tok) {
   return tok.replace(/^!|!$/g, "");
 }
 
-/** tailwind-merge 3.7.0's default class groups (`getDefaultConfig`) holding a
+/** tailwind-merge 3.7.1's default class groups (`getDefaultConfig`) holding a
  *  utility this guard reads, each with every value the group accepts; the
  *  agreement test below re-checks them against the installed package. */
 const isNum = (v) => v !== "" && !Number.isNaN(Number(v));
@@ -203,8 +240,10 @@ const TW_GROUPS = [
         u,
       ),
   ],
-  ["sr", (u) => u === "sr-only" || u === "not-sr-only"],
+  ["sr", (u) => u === "sr-only"],
+  ["not-sr", (u) => u === "not-sr-only"],
   ["position", (u) => /^(?:static|fixed|absolute|relative|sticky)$/.test(u)],
+  ["overflow-x", (u) => /^overflow-x-/.test(u) && OVERFLOW.test(u.slice(11))],
   ["overflow-y", (u) => /^overflow-y-/.test(u) && OVERFLOW.test(u.slice(11))],
   ["overflow", (u) => /^overflow-/.test(u) && OVERFLOW.test(u.slice(9))],
   [
@@ -225,58 +264,184 @@ const TW_GROUPS = [
   ],
   ["size", (u) => u.startsWith("size-") && SIZING(u.slice(5))],
 ];
-/** The groups a later member of a group also removes (`conflictingClassGroups`,
- *  read groups only). */
-const TW_CONFLICTS = { overflow: ["overflow-y"], size: ["h"] };
+/** The groups a later kept member of a group also drops
+ *  (`conflictingClassGroups`, read groups only). */
+const TW_CONFLICTS = {
+  overflow: ["overflow-x", "overflow-y"],
+  size: ["h"],
+  sr: [
+    ...["not-sr", "position", "size", "h"],
+    ...["overflow", "overflow-x", "overflow-y"],
+  ],
+  "not-sr": ["sr"],
+};
+/** Group pairs whose utilities set one CSS property the guard reads, read
+ *  symmetrically: where the merge keeps both, the stylesheet decides. */
+const TW_SHARED = { overflow: ["overflow-y"], size: ["h"] };
+/** The position utilities in the order Tailwind 4.3.5 emits them, each rule
+ *  one class so the later wins: every `!x` first, then each `x` followed by
+ *  its `x!`. */
+const POS_ORDER = ["absolute", "fixed", "relative", "static", "sticky"];
+const posRank = (tok) => {
+  const r = POS_ORDER.indexOf(readToken(tok));
+  if (tok.startsWith("!")) return r;
+  return tok.endsWith("!") ? 6 + 2 * r : 5 + 2 * r;
+};
 
 const twGroup = (tok) => {
   const u = readToken(tok);
   return u ? TW_GROUPS.find(([, test]) => test(u))?.[0] : undefined;
 };
+const important = (tok) => /^!|!$/.test(tok);
 
-/** The tokens of one box after its class string resolves, `merged` when
- *  tailwind-merge built it (`cn`). Merged, a later member of a token's group
- *  (or of a group that removes it) drops it, or makes it conditional when
- *  that member is conditional. Unmerged, or where both survive the merge but
- *  set one property, the stylesheet's order decides, so each of a differing
- *  pair becomes conditional. An important (`!`) member beats a plain one in
- *  any order. */
+/** The tokens of one box after its class string resolves, every input token
+ *  present (one world), `merged` when tailwind-merge built it (`cn`). Merged,
+ *  walking from the end, a kept member drops earlier members of its group or
+ *  of a group it conflicts with; a dropped member drops nothing. Unmerged, or
+ *  for a TW_SHARED pair both kept, the stylesheet's order decides: of two
+ *  position utilities the later-emitted stays, any other differing pair
+ *  becomes conditional. An important (`!`) member beats a plain one in any
+ *  order. */
 function twResolve(tokens, merged) {
   const info = tokens.map((t) => ({
     g: twGroup(t.tok),
-    imp: /^!|!$/.test(t.tok),
+    imp: important(t.tok),
     u: readToken(t.tok),
   }));
   const removes = (b, a) => b.g === a.g || TW_CONFLICTS[b.g]?.includes(a.g);
-  const out = [];
-  tokens.forEach((t, i) => {
+  const shares = (b, a) =>
+    b.g === a.g ||
+    TW_SHARED[b.g]?.includes(a.g) ||
+    TW_SHARED[a.g]?.includes(b.g);
+  const res = [];
+  for (let i = tokens.length - 1; i >= 0; i--) {
     const a = info[i];
-    let cond = t.cond;
+    let cond = false;
     let dropped = false;
     info.forEach((b, j) => {
-      if (j === i || !a.g || !b.g || !(removes(b, a) || removes(a, b))) return;
-      if (b.imp !== a.imp ? b.imp : merged && j > i && removes(b, a)) {
-        if (tokens[j].cond) cond = true;
-        else dropped = true;
+      if (j === i || !a.g || !b.g) return;
+      const drop =
+        b.imp === a.imp && merged && j > i && !res[j].dropped && removes(b, a);
+      if (!shares(b, a) && !drop) return;
+      if (b.imp !== a.imp ? b.imp : drop) {
+        dropped = true;
       } else if (b.imp !== a.imp) {
         return;
+      } else if (!merged && a.g === "position" && b.g === "position") {
+        if (b.u !== a.u && posRank(tokens[j].tok) > posRank(tokens[i].tok))
+          dropped = true;
       } else if (!(merged && j < i && removes(a, b)) && b.u !== a.u) {
         cond = true;
       }
     });
-    if (!dropped) out.push(cond === t.cond ? t : { ...t, cond });
+    res[i] = { dropped, cond };
+  }
+  return tokens.flatMap((t, i) =>
+    res[i].dropped ? [] : [res[i].cond ? { ...t, cond: true } : t],
+  );
+}
+
+/** More variables than this on read-group tokens throws, bounding a
+ *  resolution at 2^10 `twResolve` calls (the corpus peaks at 5, one writer
+ *  in src/features/repository/CleanupBranchesDialog.tsx, measured
+ *  2026-11-29). */
+const WORLD_CAP = 10;
+let freshVars = 0;
+/** A variable no other guard shares: sound, since it only adds worlds. */
+const freshVar = () => [`?${freshVars++}`, true];
+/** A token's guard, or a fresh variable for a conditional token that carries
+ *  none (a caller's stylesheet-conditional token). */
+const guardOf = (t) =>
+  t.cond ? (t.guard?.length ? t.guard : [freshVar()]) : [];
+
+/** `tokens` resolved once per assignment of the variables that guard a
+ *  read-group token (`.worlds`, each a `twResolve` output), and combined in
+ *  input order: there a token is `cond` when it carries a guard, or is absent
+ *  or stylesheet-conditional in some world. `site` (`rel:line`) names the
+ *  writer in the cap's refusal. */
+function worldResolve(tokens, merged, site = "") {
+  const guards = tokens.map(guardOf);
+  const vars = [];
+  tokens.forEach((t, i) => {
+    if (!twGroup(t.tok)) return;
+    for (const [v] of guards[i]) if (!vars.includes(v)) vars.push(v);
   });
+  if (vars.length > WORLD_CAP) {
+    throw new ScanError(
+      `${site}: a className holds more than ${WORLD_CAP} conditions the guard reads`,
+    );
+  }
+  const worlds = [];
+  for (let m = 0; m < 1 << vars.length; m++) {
+    const holds = ([v, pol]) => {
+      const k = vars.indexOf(v);
+      return k < 0 || ((m >> k) & 1) === (pol ? 1 : 0);
+    };
+    const present = tokens.flatMap((t, i) =>
+      guards[i].every(holds) ? [{ ...t, cond: false, ix: i }] : [],
+    );
+    worlds.push(twResolve(present, merged));
+  }
+  const out = tokens.flatMap((t, i) => {
+    const seen = worlds.map((w) => w.find((x) => x.ix === i));
+    if (!seen.some(Boolean)) return [];
+    const cond = guards[i].length > 0 || seen.some((x) => !x || x.cond);
+    return [{ ...t, cond, guard: guards[i] }];
+  });
+  out.worlds = worlds;
   return out;
 }
 
 const anyRead = (set, re, uncond = false) =>
   set.some((t) => (!uncond || !t.cond) && re.test(readToken(t.tok)));
-const inFlow = (set) => !anyRead(set, OUT_OF_FLOW, true);
+const worldsOf = (set) => set.worlds ?? [set];
+/** `sr-only` yields to a kept position or `not-sr-only` member at least as
+ *  important: Tailwind 4.3.5 emits those rules after `.sr-only`, and an
+ *  `!important` declaration beats a plain one whatever the order. */
+const srOverridden = (w, sr) =>
+  w.some(
+    (t) =>
+      (twGroup(t.tok) === "position" || twGroup(t.tok) === "not-sr") &&
+      (important(t.tok) || !important(sr.tok)),
+  );
+const inFlowWorld = (w) => {
+  if (anyRead(w, OUT_OF_FLOW, true)) return false;
+  const sr = w.find((t) => !t.cond && readToken(t.tok) === "sr-only");
+  return !sr || srOverridden(w, sr);
+};
+const inFlow = (set) => worldsOf(set).some(inFlowWorld);
+/** `.sr-only` sets `overflow: hidden`, a scroll container, unless kept
+ *  members at least as important reset both axes to visible or clip:
+ *  `not-sr-only`, `overflow-*`, or `overflow-x-*` with `overflow-y-*`
+ *  (Tailwind 4.3.5 emits each after `.sr-only`). */
+const srRelieves = (w) => {
+  const sr = w.find((t) => !t.cond && readToken(t.tok) === "sr-only");
+  if (!sr) return false;
+  const resets = (re) =>
+    w.some(
+      (t) =>
+        re.test(readToken(t.tok)) && (important(t.tok) || !important(sr.tok)),
+    );
+  return !(
+    resets(/^(?:not-sr-only|overflow-(?:visible|clip))$/) ||
+    (resets(/^overflow-x-(?:visible|clip)$/) &&
+      resets(/^overflow-y-(?:visible|clip)$/))
+  );
+};
 // A box out of flow takes no space in the column, so it can't overflow it.
 const isRigid = (set) =>
-  anyRead(set, FILL) && !anyRead(set, RELIEF, true) && inFlow(set);
+  worldsOf(set).some(
+    (w) =>
+      anyRead(w, FILL) &&
+      !anyRead(w, RELIEF, true) &&
+      !srRelieves(w) &&
+      inFlowWorld(w),
+  );
 const isColumn = (set) =>
-  anyRead(set, /^(?:inline-)?flex$/) && anyRead(set, /^flex-col(?:-reverse)?$/);
+  worldsOf(set).some(
+    (w) =>
+      anyRead(w, /^(?:inline-)?flex$/) && anyRead(w, /^flex-col(?:-reverse)?$/),
+  );
 
 const skipWs = (s, i) => {
   while (i < s.length && /\s/.test(s[i])) i++;
@@ -534,6 +699,200 @@ function conditionalAt(masked, from, to, at) {
   return groups.some(([gs, ge]) => operandConditional(masked, gs, ge, at));
 }
 
+/** A test that names one variable: an identifier with `.`/`?.` steps. */
+const PLAIN_REF = /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*$/;
+/** A comparison operator at the start of a slice (`=>` excluded by caller). */
+const COMPARISON = /^(?:[=!]==?|<=?|>=?|instanceof(?![\w$])|in(?![\w$]))/;
+/** Literal keyword tests: [truthy, nullish]. */
+const CONSTANT_TESTS = new Map([
+  ["true", [true, false]],
+  ["false", [false, false]],
+  ["null", [false, true]],
+  ["undefined", [false, true]],
+]);
+
+/** The guard of the conditional literal or forward at `at` in the className
+ *  expression [from, to) of the writer at `writer`: [variable, polarity]
+ *  pairs, conjoined, read from the outermost operand inward in JS precedence
+ *  (`,`, then `?:`, then `||`/`??`, then `&&`); null when it never renders:
+ *  a comparison's operand, or behind a constant `false`, `null` or
+ *  `undefined` test. A plain-reference
+ *  test is keyed by its text within the writer, any other test by its own
+ *  offset, so it never shares; a literal in a test (a ternary's, a non-final
+ *  operand, an object value) or in a shape the walk doesn't place adds a
+ *  fresh variable. */
+function guardAt(f, from, to, at, writer) {
+  const { masked } = f;
+  const guard = [];
+  let never = false;
+  const test = (s, e, pol, nullish = false) => {
+    let t = masked.slice(s, e).replace(/\s+/g, "");
+    const bangs = /^!*/.exec(t)[0].length;
+    if (bangs % 2) pol = !pol;
+    t = t.slice(bangs);
+    // A `!`-led test is a boolean, never nullish: its `??` right side never
+    // renders.
+    if (nullish && bangs > 0) {
+      never = true;
+      return;
+    }
+    const constant = CONSTANT_TESTS.get(t);
+    if (constant) {
+      if (constant[nullish ? 1 : 0] !== pol) never = true;
+      return;
+    }
+    const key = PLAIN_REF.test(t) ? t : `@${s}`;
+    guard.push([`${f.rel}:${writer}:${key}${nullish ? "??" : ""}`, pol]);
+  };
+  const fresh = () => {
+    guard.push(freshVar());
+    return never ? null : guard;
+  };
+  /** Depth-0 offsets in [s, e) where `match` holds. */
+  const cuts = (s, e, match) => {
+    const out = [];
+    for (let i = s, depth = 0; i < e; i++) {
+      if (OPEN.has(masked[i])) depth++;
+      else if (CLOSE.has(masked[i])) depth--;
+      else if (depth === 0 && match(i)) out.push(i);
+    }
+    return out;
+  };
+  const ternary = (i) =>
+    masked[i] === "?" && !/[.?]/.test(masked[i + 1]) && masked[i - 1] !== "?";
+  // Every `<`/`>` here is white-space flanked (`refuseBareAngles` ran).
+  const compares = (s, e) =>
+    cuts(s, e, (i) => {
+      const op = COMPARISON.exec(masked.slice(i, i + 11))?.[0];
+      if (!op || (op.startsWith(">") && masked[i - 1] === "=")) return false;
+      return !/^[a-z]/.test(op) || !/[\w$.]/.test(masked[i - 1]);
+    }).length > 0;
+  let s = from;
+  let e = to;
+  let call = true;
+  // Inside a test or a non-final operand: a literal there renders only as a
+  // test's value, so it takes a fresh variable.
+  let inTest = false;
+  for (;;) {
+    s = skipWs(masked, s);
+    while (e > s && /\s/.test(masked[e - 1])) e--;
+    if (masked[s] === "(" && matchBrace(masked, s) === e - 1) {
+      s++;
+      e--;
+      continue;
+    }
+    const commas = cuts(s, e, (i) => masked[i] === ",");
+    if (commas.length) {
+      const k = commas.filter((c) => c < at).length;
+      [s, e] = [k ? commas[k - 1] + 1 : s, commas[k] ?? e];
+      continue;
+    }
+    const q = cuts(s, e, ternary)[0];
+    if (q !== undefined) {
+      let pending = 0;
+      const colon = cuts(q, e, (i) => {
+        if (ternary(i)) pending++;
+        return masked[i] === ":" && --pending === 0;
+      })[0];
+      if (colon === undefined) return fresh();
+      if (at < q) {
+        inTest = true;
+        e = q;
+        continue;
+      }
+      test(s, q, at < colon);
+      [s, e] = at < colon ? [q + 1, colon] : [colon + 1, e];
+      continue;
+    }
+    const ops = [["||", "??"], ["&&"]]
+      .map((two) => cuts(s, e, (i) => two.includes(masked.slice(i, i + 2))))
+      .find((list) => list.length);
+    if (ops) {
+      const k = ops.filter((c) => c < at).length;
+      if (k < ops.length) inTest = true;
+      for (let j = 0; j < k; j++) {
+        const op = masked.slice(ops[j], ops[j] + 2);
+        test(j ? ops[j - 1] + 2 : s, ops[j], op !== "||", op === "??");
+      }
+      [s, e] = [k ? ops[k - 1] + 2 : s, ops[k] ?? e];
+      continue;
+    }
+    // A comparison's value is a boolean, so its operands never render.
+    if (compares(s, e)) return null;
+    const open = [];
+    for (let i = s; i < at; i++) {
+      if (OPEN.has(masked[i])) open.push(i);
+      else if (CLOSE.has(masked[i])) open.pop();
+    }
+    const o = open[0];
+    if (o === undefined) {
+      // A value position: the operand is the literal (or the forward) alone.
+      const q = masked[s];
+      const alone =
+        /^(?:props\.)?className$/.test(masked.slice(s, e)) ||
+        (/["'`]/.test(q) &&
+          masked[e - 1] === q &&
+          (q === "`" || masked.indexOf(q, s + 1) === e - 1));
+      if (never) return null;
+      return alone && !inTest ? guard : fresh();
+    }
+    const close = matchBrace(masked, o);
+    if (
+      masked[o] === "(" &&
+      call &&
+      close === e - 1 &&
+      /^[\w$.]+$/.test(masked.slice(s, o).trim())
+    ) {
+      call = false;
+      [s, e] = [o + 1, close];
+      continue;
+    }
+    if (
+      masked[o] === "{" &&
+      masked[o - 1] !== "$" &&
+      o === s &&
+      close === e - 1
+    ) {
+      const props = cuts(o + 1, close, (i) => masked[i] === ",");
+      const k = props.filter((c) => c < at).length;
+      const [ps, pe] = [k ? props[k - 1] + 1 : o + 1, props[k] ?? close];
+      const colon = cuts(ps, pe, (i) => masked[i] === ":")[0];
+      const key = masked.slice(skipWs(masked, ps), colon);
+      if (colon !== undefined && at < colon && /^(["']).*\1\s*$/.test(key)) {
+        test(colon + 1, pe, true);
+        return never ? null : guard;
+      }
+      if (colon !== undefined && at > colon) {
+        inTest = true;
+        [s, e] = [colon + 1, pe];
+        continue;
+      }
+    }
+    return fresh();
+  }
+}
+
+/** Throws on a `<` or `>` anywhere in the className expression [from, to)
+ *  that is neither `=>` nor a white-space-flanked comparison (biome's binary
+ *  operator format): it may be JSX or a type argument the scan can't read. */
+function refuseBareAngles(f, from, to) {
+  const { masked } = f;
+  for (let i = from; i < to; i++) {
+    const c = masked[i];
+    if ((c !== "<" && c !== ">") || (c === ">" && masked[i - 1] === "=")) {
+      continue;
+    }
+    const end = masked[i + 1] === "=" ? i + 2 : i + 1;
+    if (/\s/.test(masked[i - 1]) && /\s/.test(masked[end])) {
+      i = end - 1;
+      continue;
+    }
+    throw new ScanError(
+      `${f.rel}:${lineOf(f.text, i)}: a className holds a bare \`${masked.slice(i, end)}\` at offset ${i}, JSX or a type argument the scan can't read`,
+    );
+  }
+}
+
 /** The opening tag [from, end)'s top-level `{...x}` attributes, as className
  *  writers: offset, and the spread name when it is a bare identifier. */
 function spreadsAt(masked, from, end) {
@@ -582,15 +941,25 @@ function classInfo(f, node) {
       const expr = masked.slice(v, end);
       literal = false;
       if (end > v && end <= e) {
-        forwards = [...expr.matchAll(FORWARDS)].map((fw) => {
-          const at = v + fw.index;
-          return { at, cond: conditionalAt(masked, v + 1, end - 1, at) };
-        });
+        refuseBareAngles(f, v + 1, end - 1);
+        // A guard that every constant test satisfied leaves the token plain;
+        // a null one (a comparison operand, anywhere) drops it.
+        const guarded = (at) => {
+          const guard = guardAt(f, v + 1, end - 1, at, m.index);
+          if (!conditionalAt(masked, v + 1, end - 1, at)) {
+            return { cond: false, guard: guard && [] };
+          }
+          return { cond: guard === null || guard.length > 0, guard };
+        };
+        forwards = [...expr.matchAll(FORWARDS)].map((fw) => ({
+          at: v + fw.index,
+          ...guarded(v + fw.index),
+        }));
         merge = mergesClasses(f, masked, v, end);
         spans = literalSpans(text, masked, v + 1, end - 1).map((x) => ({
           s: x.s,
-          cond: conditionalAt(masked, v + 1, end - 1, x.at),
           at: x.at,
+          ...guarded(x.at),
         }));
       }
     }
@@ -601,11 +970,15 @@ function classInfo(f, node) {
     }
     values++;
     const own = [];
-    for (const { s: lit, cond, at } of spans) {
-      for (const tok of lit.split(/\s+/)) if (tok) own.push({ tok, cond, at });
+    for (const { s: lit, cond, at, guard = [] } of spans) {
+      if (guard === null) continue;
+      for (const tok of lit.split(/\s+/)) {
+        if (tok) own.push({ tok, cond, at, guard });
+      }
     }
     tokens.push(...own);
-    writers.push({ at: m.index, tokens: own, forwards, merge });
+    const site = `${f.rel}:${lineOf(text, m.index)}`;
+    writers.push({ at: m.index, tokens: own, forwards, merge, site });
   }
   const spread = hasSpread(masked, s, e);
   writers.push(...spreadsAt(masked, s, e));
@@ -643,7 +1016,7 @@ function mergesClasses(f, masked, v, end) {
  *  caller's tokens (null: the caller passes none). An explicit `className`
  *  writes its own tokens, plus the caller's where its `{…}` names them
  *  (conditional when that name sits in a conditional operand), resolved by
- *  `twResolve`; a spread may carry the caller's className, so whenever the
+ *  `worldResolve`; a spread may carry the caller's className, so whenever the
  *  caller passes one it replaces every earlier writer, unless it spreads
  *  `rest`, the props pattern's rest after it took `className` out. Null when
  *  nothing writes. */
@@ -657,16 +1030,27 @@ function effectiveClass(info, mount, rest = null) {
         // merge resolves them as the call's last writer would.
         let from = -1;
         const merged = [];
-        for (const { at, cond } of w.forwards) {
+        for (const { at, cond, guard } of w.forwards) {
           merged.push(...toks.filter((t) => t.at > from && t.at < at));
+          if (guard === null) {
+            from = at;
+            continue;
+          }
           merged.push(
-            ...(cond ? mount.map((t) => ({ ...t, cond: true })) : mount),
+            // A conditional forward conjoins its own guard onto each token's.
+            ...(cond
+              ? mount.map((t) => ({
+                  ...t,
+                  cond: true,
+                  guard: [...guardOf(t), ...guard],
+                }))
+              : mount),
           );
           from = at;
         }
         toks = [...merged, ...toks.filter((t) => t.at > from)];
       }
-      eff = twResolve(toks, w.merge);
+      eff = worldResolve(toks, w.merge, w.site);
     } else if (mount && !(rest && w.name === rest)) eff = mount;
   }
   return eff;
@@ -1388,6 +1772,7 @@ const fails = (text, line = 5, opts) => {
   assert.match(got[0], new RegExp(`^${REL}:${line}: `));
 };
 const passes = (text, opts) => assert.deepEqual(check(text, opts), [], text);
+const CN = 'import { cn } from "@/lib/utils";\n';
 
 const PANE_BODY = '<div className="flex h-full flex-col">pane</div>';
 const FORMS = {
@@ -1560,6 +1945,8 @@ test("F6: out-of-flow, blank and alternate siblings don't count; others do", () 
   );
   fails(solo("{children}"), 5);
   fails(solo('<span className={open ? "sr-only" : "text-xs"}>x</span>'), 5);
+  passes(solo('<span className="sr-only absolute">x</span>'));
+  passes(solo('<span className="absolute sr-only">x</span>'));
 });
 
 test("F7: a fragment handed to a helper fails with several children only", () => {
@@ -1608,6 +1995,40 @@ test("F9: relief or h-full inside a conditional cn( reads both ways", () => {
   passes(
     host('<div className={`h-full min-h-0 ${open ? "p-2" : ""}`}>b</div>'),
   );
+  // Each world is judged whole: open leaves only `sr-only`, closed relieves.
+  const cnHost = (expr) => CN + host(`<div className={${expr}}>b</div>`);
+  passes(cnHost('cn("h-full overflow-auto", open && "sr-only")'));
+  passes(cnHost('cn(open && "h-full min-h-0")'));
+  // One reference in both polarities is one variable; another is not.
+  passes(cnHost('cn("h-full", open && "min-h-0", !open && "overflow-auto")'));
+  fails(cnHost('cn("h-full", open && "min-h-0", !busy && "overflow-auto")'), 6);
+  passes(cnHost('cn("h-full", open ? "min-h-0" : "overflow-auto")'));
+  passes(cnHost('cn("h-full", { "min-h-0": open }, !open && "overflow-auto")'));
+  // A call is a fresh variable at each place, so two calls never share.
+  fails(cnHost('cn("h-full", isOpen() && "min-h-0")'), 6);
+  fails(
+    cnHost('cn("h-full", isOpen() && "min-h-0", !isOpen() && "overflow-auto")'),
+    6,
+  );
+  // `?:` binds looser than `&&`: with `a` false, h-full renders unrelieved.
+  fails(cnHost('cn(a && b ? "x" : "h-full", a && "overflow-auto")'), 6);
+  // A comparison's operand is no class, conditional or not: `hidden` here
+  // never reaches the box.
+  fails(cnHost('cn("h-full", v === "hidden")'), 6);
+  fails(cnHost('cn("h-full", variant === "hidden" && "p-2")'), 6);
+  fails(cnHost('cn("h-full", "absolute" !== v && "p-2")'), 6);
+  fails(cnHost('cn("h-full", a < b && "p-2")'), 6);
+  fails(cnHost('cn("h-full", "absolute" < v)'), 6);
+  // Literal keywords are constants: `true` holds, `false` never renders.
+  passes(cnHost('cn("h-full", true && "min-h-0")'));
+  passes(cnHost('cn("h-full", null ?? "min-h-0")'));
+  fails(cnHost('cn("h-full", false && "min-h-0")'), 6);
+  // A `!`-led `??` test is a boolean, never nullish: its right side never
+  // renders, and it shares nothing with a plain `a ??`.
+  fails(cnHost('cn("h-full", !a ?? "min-h-0", a ?? "overflow-auto")'), 6);
+  passes(cnHost('cn("h-full min-h-0", !!a ?? "min-h-full")'));
+  passes(cnHost('cn("h-full min-h-0", !null ?? "min-h-full")'));
+  fails(cnHost('cn("h-full", a ?? "min-h-0")'), 6);
 });
 
 test("F15: non-blank JSX text beside an h-full child counts; blank text doesn't", () => {
@@ -1769,6 +2190,24 @@ test("F11: zero files, no root, no rigid node or an unclosed tag fail closed", (
     () => loadCorpus([[REL, `const a = 1;${String.fromCharCode(0)}\n`]]),
     ScanError,
   );
+  // More than 10 conditions on read-group tokens: too many worlds to walk.
+  const conds = (n) =>
+    CN +
+    host(
+      `<div className={cn("h-full overflow-auto", ${[..."abcdefghijk"]
+        .slice(0, n)
+        .map((v) => `${v} && "min-h-0"`)
+        .join(", ")})}>b</div>`,
+    );
+  assert.throws(
+    () => check(conds(11)),
+    (err) =>
+      err instanceof ScanError &&
+      /^src\/features\/zz\/Host\.tsx:6: a className holds more than 10 conditions the guard reads/.test(
+        err.message,
+      ),
+  );
+  passes(conds(10));
 });
 
 test("F12: a stale allowlist row and a drifted count fail", () => {
@@ -1846,6 +2285,29 @@ test("F13: each unreadable construct fails closed with its own message", () => {
   throwsArm(() => parseJsx(child, child), /unreadable JSX child/);
   const open = 'import { a } from "x';
   throwsArm(() => importsOf(open, open), /an import specifier never ends/);
+  // A bare `<` or `>` anywhere in a className may be a type argument or JSX,
+  // not a comparison; a white-space-flanked one or an arrow reads on.
+  const angles = (expr) =>
+    check(CN + host(`<div className={cn("h-full", ${expr})}>b</div>`));
+  for (const [expr, op] of [
+    ['fn<T>("min-h-0")', "<"],
+    ['a<b && "p-2"', "<"],
+    ['a<b ? "min-h-0" : "overflow-auto"', "<"],
+    ['{ "min-h-0": a>b }', ">"],
+  ]) {
+    throwsArm(
+      () => angles(expr),
+      new RegExp(
+        `^src/features/zz/Host\\.tsx:6: a className holds a bare \`${op}\` at offset \\d+`,
+      ),
+    );
+  }
+  for (const expr of [
+    'a < b && "p-2"',
+    'a >= b && "p-2"',
+    'xs.some((x) => x) && "p-2"',
+  ])
+    assert.doesNotThrow(() => angles(expr), expr);
 });
 
 test("F14: a const arrow whose parameter list never closes fails closed", () => {
@@ -1855,7 +2317,6 @@ test("F14: a const arrow whose parameter list never closes fails closed", () => 
   );
 });
 
-const CN = 'import { cn } from "@/lib/utils";\n';
 /** A Host mounting `<Pane className=…>` beside its header, Pane's root
  *  writing `rootClass`; cn imported from src/lib/utils. */
 const paneMount = (mount, rootClass, param = "{ className }") =>
@@ -1944,6 +2405,14 @@ test("F20: each value arm of a child expression is a slot alternative", () => {
   }
 });
 
+/** `twResolve` over a space-separated class string, `?` marking a
+ *  stylesheet-conditional token. */
+const resolve = (classes, merged) =>
+  twResolve(
+    classes.split(" ").map((tok) => ({ tok, cond: false })),
+    merged,
+  ).map((t) => t.tok + (t.cond ? "?" : ""));
+
 test("F21: an h-full box that is itself out of flow is not rigid", () => {
   // Unconditionally hidden or out of flow, it takes no space in the column.
   passes(host('<div className="hidden h-full" />'));
@@ -1961,6 +2430,83 @@ test("F21: an h-full box that is itself out of flow is not rigid", () => {
   fails(host('<div className="hidden flex h-full">b</div>'));
   fails(host('<div className="md:hidden h-full">b</div>'));
   fails(paneMount("flex", 'cn("hidden h-full", className)'), 6);
+  // A later `sr-only` drops the merge's earlier fill; a later `not-sr-only`
+  // drops `sr-only` instead.
+  passes(CN + host('<div className={cn("h-full", "sr-only")}>b</div>'));
+  passes(CN + host('<div className={cn("sr-only h-full")}>b</div>'));
+  passes(paneMount("sr-only", 'cn("flex h-full", className)'));
+  fails(
+    CN + host('<div className={cn("h-full", "sr-only not-sr-only")}>b</div>'),
+    6,
+  );
+  // Beside `sr-only`, a kept position or `not-sr-only` member at least as
+  // important decides the box's flow; put back in flow, `sr-only`'s own
+  // `overflow: hidden` still relieves it unless `not-sr-only` or a both-axis
+  // `overflow-*` resets that.
+  const box = (cls) => host(`<div className="${cls}">b</div>`);
+  for (const cls of [
+    "sr-only relative",
+    "relative sr-only",
+    "sr-only static",
+    "sr-only sticky",
+    "sr-only !relative",
+    "sr-only absolute",
+    "sr-only fixed",
+    "!sr-only relative",
+  ]) {
+    passes(box(`${cls} h-full`));
+  }
+  fails(box("sr-only not-sr-only h-full"));
+  fails(box("sr-only relative overflow-visible h-full"));
+  fails(box("sr-only relative overflow-x-visible overflow-y-visible h-full"));
+  passes(box("sr-only relative overflow-y-visible h-full"));
+  passes(
+    CN + host('<div className={cn("sr-only", "relative h-full")}>b</div>'),
+  );
+  passes(
+    CN + host('<div className={cn("relative h-full", "sr-only")}>b</div>'),
+  );
+  // Two kept position utilities: the one Tailwind emits later wins.
+  for (const cls of ["absolute relative", "relative absolute", "fixed sticky"])
+    fails(box(`${cls} h-full`));
+  passes(box("absolute fixed h-full"));
+  passes(box("!sticky absolute! h-full"));
+  passes(
+    host('<div className={`h-full absolute ${open ? "fixed" : ""}`}>b</div>'),
+  );
+  // The model's outputs, `?` marking a stylesheet-conditional token.
+  for (const [classes, modes, want] of [
+    ["h-full sr-only", "cn", ["sr-only"]],
+    ["absolute sr-only", "cn", ["sr-only"]],
+    ["size-full sr-only", "cn", ["sr-only"]],
+    ["overflow-auto sr-only", "cn", ["sr-only"]],
+    ["sr-only h-full", "both", ["sr-only", "h-full"]],
+    ["h-full sr-only", "literal", ["h-full", "sr-only"]],
+    ["sr-only absolute", "both", ["sr-only", "absolute"]],
+    ["not-sr-only absolute", "both", ["not-sr-only", "absolute"]],
+    ["absolute not-sr-only", "both", ["absolute", "not-sr-only"]],
+    ["sr-only not-sr-only", "cn", ["not-sr-only"]],
+    ["not-sr-only sr-only", "cn", ["sr-only"]],
+    ["sr-only not-sr-only", "literal", ["sr-only", "not-sr-only"]],
+    ["not-sr-only sr-only", "literal", ["not-sr-only", "sr-only"]],
+    ["h-full sr-only not-sr-only", "cn", ["h-full", "not-sr-only"]],
+    ["sr-only !h-full", "both", ["sr-only", "!h-full"]],
+    ["!sr-only h-full", "both", ["!sr-only", "h-full"]],
+    ["size-4 h-full", "cn", ["size-4?", "h-full?"]],
+    ["overflow-y-auto overflow-hidden", "cn", ["overflow-hidden"]],
+    ["h-4 size-4 h-full", "cn", ["size-4?", "h-full?"]],
+    // Two kept position utilities: the later-emitted rule wins.
+    ["absolute relative", "literal", ["relative"]],
+    ["relative absolute", "literal", ["relative"]],
+    ["fixed sticky", "literal", ["sticky"]],
+    ["absolute fixed", "literal", ["fixed"]],
+    ["!sticky absolute!", "literal", ["absolute!"]],
+    ["!absolute !relative", "literal", ["!relative"]],
+    ["relative absolute", "cn", ["absolute"]],
+  ]) {
+    for (const merged of modes === "both" ? [true, false] : [modes === "cn"])
+      assert.deepEqual(resolve(classes, merged), want, `${classes} ${modes}`);
+  }
 });
 
 test("F22: contents is read after resolution, as a box's other classes are", () => {
@@ -2063,12 +2609,19 @@ test("F26: a reassigned let or var binding is read as an unknown child", () => {
 
 /** The installed tailwind-merge, or null where node_modules is absent (the
  *  guards job runs this file without it). */
-const TW_MERGE = await import("tailwind-merge")
-  .then((m) => m.twMerge)
-  .catch(() => null);
+let TW_MERGE = null;
+let skip = false;
+try {
+  ({ twMerge: TW_MERGE } = await import("tailwind-merge"));
+} catch (err) {
+  if (process.env.GD_EXPECT_DEPS || err?.code !== "ERR_MODULE_NOT_FOUND")
+    throw err;
+  skip =
+    "needs node_modules — frontend.yml's installed step is the enforced run";
+}
 
 test("the modelled groups agree with the installed tailwind-merge", {
-  skip: TW_MERGE ? false : "tailwind-merge is not installed",
+  skip,
 }, () => {
   const probes = [
     ...["block", "flex", "inline-flex", "grid", "hidden", "contents"],
@@ -2130,4 +2683,46 @@ test("the modelled groups agree with the installed tailwind-merge", {
     ).map((t) => t.tok),
     ["!min-h-full"],
   );
+  const disagree = (classes) => {
+    const kept = new Set(TW_MERGE(classes).split(" "));
+    const mine = new Set(
+      resolve(classes, true).map((t) => t.replace(/\?$/, "")),
+    );
+    return classes
+      .split(" ")
+      .filter((t) => twGroup(t) && kept.has(t) !== mine.has(t))
+      .map((t) => `${classes}: ${t}`);
+  };
+  // Ordered triples: a member the merge drops removes nothing before it.
+  const trio = [
+    ...["sr-only", "not-sr-only", "absolute", "relative", "h-full", "h-4"],
+    ...["size-4", "size-full", "overflow-auto", "overflow-y-auto", "min-h-0"],
+    ...["flex", "hidden"],
+  ];
+  const triples = trio.flatMap((x) =>
+    trio.flatMap((y) =>
+      trio.flatMap((z) =>
+        x === y || y === z || x === z ? [] : [`${x} ${y} ${z}`],
+      ),
+    ),
+  );
+  assert.equal(triples.length, 1716);
+  assert.deepEqual(triples.flatMap(disagree), []);
+  // tailwind-merge merges `!x` and `x!` as one importance, as `important`
+  // reads them (across importance it keeps both, as the min-h pair shows).
+  const spellings = [
+    ...["!absolute", "absolute!", "!relative", "relative!", "!h-full"],
+    ...["h-full!", "!sr-only", "sr-only!", "not-sr-only!", "!h-4", "fixed!"],
+  ];
+  assert.deepEqual(
+    spellings.flatMap((x) =>
+      spellings.flatMap((y) => (x === y ? [] : disagree(`${x} ${y}`))),
+    ),
+    [],
+  );
+  // Only merge drops remove nothing; a member the importance arm drops still
+  // removes in tailwind-merge, a divergence the stylesheet makes neutral.
+  assert.deepEqual(disagree("min-h-full min-h-0 !min-h-full"), [
+    "min-h-full min-h-0 !min-h-full: min-h-0",
+  ]);
 });
