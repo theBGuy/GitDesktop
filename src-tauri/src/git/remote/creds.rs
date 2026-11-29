@@ -260,6 +260,7 @@ mod tests {
         run, seeded_origin, temp_base,
     };
     use crate::git::runner::{TestGitEnv, TEST_GIT_HANG_GUARD};
+    use crate::source_scan::{lex_rust, Lex};
 
     // --- The credential runner: auth-class fallback, rechecks, upstream repair, roster. ---
 
@@ -538,33 +539,118 @@ mod tests {
         assert_eq!(feat_x_tip(&origin).await, feat_x_tip(&work).await);
     }
 
-    /// A module's production text, CRLF-normalized: all before the first column-0 pair of lines
-    /// `#[cfg(test)]`, `mod tests {`; a pair at byte 0 or a `pub(crate) mod tests` keeps it whole.
-    fn production_text(source: &str) -> String {
-        let source = source.replace("\r\n", "\n");
-        match source.split_once("\n#[cfg(test)]\nmod tests {") {
-            Some((production, _)) => production.to_string(),
-            None => source,
-        }
+    /// Whether `line` heads an inline module: `[vis ]mod IDENT {`.
+    fn inline_mod_header(line: &str) -> bool {
+        let line = match line.strip_prefix("pub") {
+            Some(rest) if rest.starts_with('(') => match rest.find(") ") {
+                Some(close) => &rest[close + 2..],
+                None => return false,
+            },
+            Some(rest) => match rest.strip_prefix(' ') {
+                Some(rest) => rest,
+                None => return false,
+            },
+            None => line,
+        };
+        line.strip_prefix("mod ")
+            .and_then(|rest| rest.strip_suffix(" {"))
+            .is_some_and(|name| {
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
     }
 
-    /// Each column-0 fn in `text` (any visibility, async or not) with its body up to its
-    /// column-0 close, comment lines dropped as `wiring_body` drops them.
+    /// Whether the line at `start` is one whole attribute: `#[`, its matching `]` on the
+    /// same line (brackets counted over the masked view), then only white space in code.
+    fn lone_attribute(code: &str, masked: &str, start: usize) -> bool {
+        let end = code[start..].find('\n').map_or(code.len(), |n| start + n);
+        if !code[start..end].starts_with("#[") {
+            return false;
+        }
+        let mut depth = 0usize;
+        for (at, b) in masked[start + 1..end].bytes().enumerate() {
+            match b {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return code[start + 2 + at..end].trim().is_empty();
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// A module's production text, CRLF-normalized: every inline module headed by an in-code
+    /// column-0 `#[cfg(test)]` (further lines that are each one whole attribute may follow
+    /// it) is dropped, from that line through the `}` of its first in-code column-0 `}`
+    /// line, whatever its name, visibility or place in the file; the rest of that line
+    /// stays. An out-of-line `mod x;` and every other cfg(test) item stay. A code line at
+    /// column 0 between the module's header and its close panics, like a lex failure.
+    fn production_text(source: &str) -> String {
+        let source = source.replace("\r\n", "\n");
+        let lexed = lex_rust(&source).unwrap_or_else(|e| panic!("{e}"));
+        let (code, masked) = (lexed.code_view(), lexed.masked_view());
+        let starts = lexed.line_starts();
+        let line = |i: usize| {
+            let rest = &source[starts[i]..];
+            rest.find('\n').map_or(rest, |n| &rest[..n])
+        };
+        let in_code = |i: usize| lexed.class(starts[i]) == Lex::Code;
+        let (mut production, mut kept, mut i) = (String::new(), 0, 0);
+        while i < starts.len() {
+            if in_code(i) && line(i) == "#[cfg(test)]" {
+                let mut header = i + 1;
+                while header < starts.len()
+                    && in_code(header)
+                    && lone_attribute(&code, &masked, starts[header])
+                {
+                    header += 1;
+                }
+                if header < starts.len() && in_code(header) && inline_mod_header(line(header)) {
+                    let close = lexed
+                        .column0_close_after(starts[header])
+                        .unwrap_or_else(|| panic!("{}: no column-0 close", line(header)));
+                    if let Some(&inner) = starts.iter().find(|&&start| {
+                        start > starts[header] && start < close && lexed.starts_code(start)
+                    }) {
+                        let number = source[..inner].matches('\n').count() + 1;
+                        panic!("column-0 code on line {number} inside `{}`", line(header));
+                    }
+                    production.push_str(&source[kept..starts[i]]);
+                    kept = close + 1;
+                    i = starts.partition_point(|&start| start < kept);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        production.push_str(&source[kept..]);
+        production
+    }
+
+    /// Each column-0 fn in `text` (any visibility, async or not, on a column-0 code line, a
+    /// comment or the close of a literal ahead of it included) with its body: the code view
+    /// (comments blanked, literals kept) from its line through the first later line that
+    /// starts with an in-code `}`, else to the end of the text.
     fn column0_fns(text: &str) -> Vec<(String, String)> {
+        let lexed = lex_rust(text).unwrap_or_else(|e| panic!("{e}"));
+        let code = lexed.code_view();
+        let line_end = |from: usize| code[from..].find('\n').map_or(code.len(), |n| from + n);
         let mut fns = Vec::new();
-        let mut offset = 0;
-        for line in text.split_inclusive('\n') {
-            let start = offset;
-            offset += line.len();
-            if line.starts_with(char::is_whitespace) || line.starts_with("//") {
+        for start in lexed.line_starts() {
+            let literal_led = lexed.class(start) == Lex::Literal
+                && !code[start..].starts_with(char::is_whitespace);
+            if !(lexed.starts_code(start) || literal_led) {
                 continue;
             }
-            let Some(at) = line.find("fn ") else {
+            let line = &code[start..line_end(start)];
+            let Some(at) = line.match_indices("fn ").map(|(at, _)| at).find(|&at| {
+                lexed.class(start + at) == Lex::Code && (at == 0 || line[..at].ends_with(' '))
+            }) else {
                 continue;
             };
-            if at > 0 && !line[..at].ends_with(' ') {
-                continue;
-            }
             let rest = &line[at + 3..];
             let name: String = rest
                 .chars()
@@ -573,15 +659,10 @@ mod tests {
             if name.is_empty() || !rest[name.len()..].starts_with(['(', '<']) {
                 continue;
             }
-            let body = text[start..]
-                .split("\n}")
-                .next()
-                .unwrap()
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            fns.push((name, body));
+            let end = lexed
+                .column0_close_after(start)
+                .map_or(code.len(), line_end);
+            fns.push((name, code[start..end].to_string()));
         }
         fns
     }
@@ -646,12 +727,7 @@ mod tests {
     /// of the four `EXEMPT` ref pushes no branch refusal governs, over the production text
     /// of each file that calls one. Out of reach: a push in a file outside this list, an
     /// argv built in a helper the scanned fn calls, and any indented fn (an impl-block
-    /// method, or one in an inline module such as gitlab.rs's and bitbucket.rs's
-    /// `mod my_work_tests`, which sits above `mod tests` and so inside the cut text).
-    /// Also out of reach: a column-0 fn below `mod tests`, which the cut drops. Clippy's
-    /// `items_after_test_module` flags such a fn only when no module or macro invocation
-    /// follows the file's first inline `#[cfg(test)]` module; in ops.rs, pr.rs, gitlab.rs
-    /// and bitbucket.rs other modules follow it.
+    /// method, or one inside an inline module).
     #[test]
     fn branch_pushes_rerun_the_publishing_refusal_at_spawn() {
         use crate::github::repo_meta::tests::wiring_body;
@@ -993,6 +1069,108 @@ mod tests {
             ["remote/creds.rs", "remote/push.rs"],
             "m11"
         );
+        // g1: a column-0 fn after a file's test modules is scanned: below ops.rs's fixtures
+        // module, below pr.rs's sibling test modules, and after a lone test module.
+        for (label, source) in [
+            ("g1a", include_str!("../ops.rs")),
+            ("g1b", include_str!("../../github/pr.rs")),
+            ("g1c", "fn a() {}\n#[cfg(test)]\nmod tests {\n}\n"),
+        ] {
+            let text = production_text(&format!("{source}{PLANTED}"));
+            assert!(
+                unrechecked_pushes(&text).contains(&"planted".to_string()),
+                "{label}"
+            );
+        }
+        // g2: a column-0 `}` inside a string or comment ends no body, and a column-0 fn
+        // spelled inside a comment or literal is no fn.
+        let g2a = "async fn x() {\n    let s = \"\n}\n\";\n    run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await\n}\n";
+        assert_eq!(unrechecked_pushes(g2a), ["x"], "g2a");
+        let g2b = g2a.replace("let s = \"\n}\n\";", "/*\n}\n*/");
+        assert_ne!(g2b, g2a, "g2b changed nothing");
+        assert_eq!(unrechecked_pushes(&g2b), ["x"], "g2b");
+        for prefix in [
+            "/*\nfn phantom() {}\n*/\n",
+            "#[doc = \"\nfn phantom() {}\n\"]\nconst D: () = ();\n",
+            "const S: &str = \"\nfn phantom() {}\n\";\n",
+        ] {
+            assert!(
+                excluded_clean(&format!("{prefix}{mod_text}")),
+                "g2c: {prefix}"
+            );
+        }
+        let names = |text: &str| -> Vec<String> {
+            column0_fns(text)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        let g2d = "const A: &str = \"a/*\";\nfn found() {}\nconst B: &str = \"*/\";\nfn also_found() {}\n";
+        assert_eq!(names(g2d), ["found", "also_found"], "g2d");
+    }
+
+    #[test]
+    fn production_text_drops_exactly_the_test_modules() {
+        let names = |text: &str| -> Vec<String> {
+            column0_fns(text)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        // s1: a cfg(test) item that is no module stays, and the test module after it goes.
+        let s1 = "#[cfg(test)]\ntokio::task_local! {\n    static HOOK: u8;\n}\n\nfn kept() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+        let text = production_text(s1);
+        assert!(
+            text.contains("    static HOOK: u8;\n"),
+            "s1 keeps HOOK: {text:?}"
+        );
+        assert!(
+            !text.contains("mod tests") && !text.contains("fn t()"),
+            "s1 drops the test module: {text:?}"
+        );
+        assert_eq!(names(&text), ["kept"], "s1");
+        let mut wrong = Vec::new();
+        // c1: an attribute line that also holds an item ends the attribute run.
+        let c1 =
+            "#[cfg(test)]\n#[allow(dead_code)] const T: () = ();\nmod live {\nfn planted() {}\n}\n";
+        if production_text(c1) != c1 {
+            wrong.push(format!("c1: {:?}", production_text(c1)));
+        }
+        // c3: a comment opened after the close line's `}` still hides what it holds.
+        let c3 = "#[cfg(test)]\nmod tests {\n    fn t() {}\n} /* note\nfn hidden() {}\n*/\nfn kept() {}\n";
+        if names(&production_text(c3)) != ["kept"] {
+            wrong.push(format!("c3: {:?}", names(&production_text(c3))));
+        }
+        // c4: a column-0 line led by a comment is code when code follows the comment.
+        if names("/* c */ pub fn planted() {\n}\n") != ["planted"] {
+            wrong.push("c4: no planted".to_string());
+        }
+        // c5: a column-0 line that closes a string into code is a code line: its fn is
+        // read, and inside a test module its braces fail the cut closed.
+        let push =
+            "    run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await\n}\n";
+        let closing = format!("const S: &str = \"\n\"; pub fn pushy() {{\n{push}");
+        if names(&closing) != ["pushy"] {
+            wrong.push(format!("c5 fns: {:?}", names(&closing)));
+        }
+        let fixtures = format!(
+            "#[cfg(test)]\nmod fixtures {{\n    const S: &str = \"\n\"; }} pub fn pushy() {{\n{push}"
+        );
+        if std::panic::catch_unwind(|| production_text(&fixtures)).is_ok() {
+            wrong.push("c5 cut: no panic".to_string());
+        }
+        let continued = "#[cfg(test)]\nmod tests {\n    const S: &str = \"\n\";\n}\nfn kept() {}\n";
+        if names(&production_text(continued)) != ["kept"] {
+            wrong.push("c5 continued string".to_string());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// c2: column-0 code between a test module's header and its close fails the cut closed.
+    #[test]
+    #[should_panic(expected = "column-0 code on line 5 inside `mod tests {`")]
+    fn production_text_refuses_column0_code_inside_a_test_module() {
+        production_text("#[cfg(test)]\nmod tests {\n    fn t() {}\n    }\npub fn pushy() {\n    run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await\n}\n");
     }
 
     /// `push -u` that loses `.git/config.lock` exits 0 with the push landed and the

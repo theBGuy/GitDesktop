@@ -850,6 +850,7 @@ async fn child_branch(child: &ChildRepo) -> AppResult<Option<String>> {
 mod tests {
     use super::*;
     use crate::git::runner::TEST_GIT_HANG_GUARD;
+    use crate::source_scan::{is_ident, lex_rust, Lex, Lexed};
 
     /// git refuses `file` transport for submodule clones by default
     /// (`fatal: transport 'file' not allowed`), and the block lives in the CHILD
@@ -1470,9 +1471,80 @@ mod tests {
         args
     }
 
+    /// The identifier a call's `(` at `open` follows, across whitespace, and where it
+    /// starts. `text` is a code view, so a comment before the `(` reads as whitespace.
+    fn callee_at(text: &str, open: usize) -> (usize, &str) {
+        let (at, token) = token_ending(text, text[..open].trim_end().len());
+        (at, token.strip_prefix("r#").unwrap_or(token))
+    }
+
+    /// Whether the whole token before byte `at`, across whitespace, is `fn`.
+    fn after_fn(text: &str, at: usize) -> bool {
+        token_ending(text, text[..at].trim_end().len()).1 == "fn"
+    }
+
+    /// The whole token ending at byte `end` of `text`, and where it starts: an identifier,
+    /// with a raw identifier's `r#` and a lifetime's or label's tick ahead of it.
+    fn token_ending(text: &str, end: usize) -> (usize, &str) {
+        let mut start = text[..end]
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| is_ident(c))
+            .last()
+            .map_or(end, |(at, _)| at);
+        if text[..start].ends_with("r#") && !text[..start - 2].ends_with(is_ident) {
+            start -= 2;
+        }
+        if text[..start].ends_with('\'') {
+            start -= 1;
+        }
+        (start, &text[start..end])
+    }
+
+    /// The start of the first in-code line of `code`, the code view of `lexed`, that
+    /// declares `mod child_repo` through its opening brace.
+    fn child_repo_header(lexed: &Lexed, code: &str) -> Option<usize> {
+        lexed.line_starts().into_iter().find(|&start| {
+            lexed.class(start) == Lex::Code
+                && code[start..]
+                    .split('\n')
+                    .next()
+                    .and_then(|line| line.strip_prefix("mod child_repo"))
+                    .is_some_and(|rest| rest.trim_start().starts_with('{'))
+        })
+    }
+
+    /// mod.rs's `mod child_repo` as (its header line's start, its close line's start). The
+    /// header line holds nothing in code past its `{`; the close is the first in-code
+    /// column-0 `}` after the header, followed in code by nothing but whitespace, and no
+    /// other column-0 code line sits between the two.
+    fn child_repo_span(lexed: &Lexed) -> Result<(usize, usize), String> {
+        let code = lexed.code_view();
+        let header = child_repo_header(lexed, &code).ok_or("no `mod child_repo`")?;
+        if code[header..].split('\n').next().map(str::trim_end) != Some("mod child_repo {") {
+            return Err("child_repo's end".to_string());
+        }
+        let close = lexed
+            .column0_close_after(header)
+            .ok_or("child_repo's end")?;
+        let close_line = code[close + 1..].split('\n').next().unwrap_or("");
+        if !close_line.trim().is_empty() {
+            return Err("child_repo's end".to_string());
+        }
+        let inner = lexed
+            .line_starts()
+            .into_iter()
+            .any(|start| start > header && start < close && lexed.starts_code(start));
+        if inner {
+            return Err("column-0 text inside `mod child_repo`".to_string());
+        }
+        Ok((header, close))
+    }
+
     /// Runner calls inside `mod child_repo` whose argv isn't `&self.argv(..)`, bar
     /// `resolve`'s discovering reads (the only source of a pin, named in full), and how
-    /// many runner calls the scan read.
+    /// many runner calls the scan read, over the module's code view. A source that does
+    /// not lex, or whose module `child_repo_span` refuses, yields that error as the stray.
     fn unpinned_child_calls(source: &str) -> (usize, Vec<String>) {
         const DISCOVERING: [&str; 3] = [
             "run_git_raw_env(Some(&folder),&args,&env,DEFAULT_TIMEOUT",
@@ -1480,20 +1552,21 @@ mod tests {
             "run_git_raw(Some(repo_path),&args,DEFAULT_TIMEOUT",
         ];
         let source = source.replace("\r\n", "\n");
-        let start = source
-            .find("\nmod child_repo {")
-            .expect("child_repo module");
-        let end = start + source[start..].find("\n}\n").expect("child_repo's end");
-        let module = &source[start..end];
+        let lexed = match lex_rust(&source) {
+            Ok(lexed) => lexed,
+            Err(error) => return (0, vec![format!("lex: {error}")]),
+        };
+        let (header, close) = match child_repo_span(&lexed) {
+            Ok(span) => span,
+            Err(error) => return (0, vec![error]),
+        };
+        let code = lexed.code_view();
+        let module = &code[header..close];
         let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
         let (mut calls, mut stray) = (0, Vec::new());
         for (open, _) in module.match_indices('(') {
-            let name_at = module[..open]
-                .bytes()
-                .rposition(|b| !ident(b))
-                .map_or(0, |i| i + 1);
-            let name = &module[name_at..open];
-            if !name.starts_with("run_git") || module[..name_at].ends_with("fn ") {
+            let (name_at, name) = callee_at(module, open);
+            if !name.starts_with("run_git") || after_fn(module, name_at) {
                 continue;
             }
             calls += 1;
@@ -1523,16 +1596,27 @@ mod tests {
         );
         assert_eq!(stray, Vec::<String>::new());
         let anchor = "    /// V3's refusal clause.";
-        for splice in [
-            "    fn spliced(&self) { run_git_raw(Some(&self.folder), &[\"status\"], DEFAULT_TIMEOUT); }",
-            "    fn spliced(repo_path: &str, args: [&str; 1]) { run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT); }",
+        let folder_status = "spliced: run_git_raw(Some(&self.folder),&[\"status\"],DEFAULT_TIMEOUT";
+        for (splice, want) in [
+            (
+                "    fn spliced(&self) { run_git_raw(Some(&self.folder), &[\"status\"], DEFAULT_TIMEOUT); }",
+                folder_status,
+            ),
+            (
+                "    fn spliced(repo_path: &str, args: [&str; 1]) { run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT); }",
+                "spliced: run_git_raw(Some(repo_path),&args,DEFAULT_TIMEOUT",
+            ),
+            (
+                "    fn spliced(&self) { run_git_raw (Some(&self.folder), &[\"status\"], DEFAULT_TIMEOUT); }",
+                folder_status,
+            ),
+            (
+                "    fn spliced(&self) {\n        'r#fn: loop {\n            break 'r#fn\n            run_git_raw(Some(&self.folder), &[\"status\"], DEFAULT_TIMEOUT)\n        }\n    }",
+                folder_status,
+            ),
         ] {
             let spliced = source.replacen(anchor, &format!("{splice}\n{anchor}"), 1);
-            assert_ne!(
-                unpinned_child_calls(&spliced).1,
-                Vec::<String>::new(),
-                "{splice}"
-            );
+            assert_eq!(unpinned_child_calls(&spliced).1, [want], "{splice}");
         }
     }
 
@@ -1543,7 +1627,8 @@ mod tests {
     /// unnamed receiver, a `repo` / `repo_path` binding, and a redirect literal: `-C`,
     /// one starting `--git-dir` (bar a `rev-parse` query) or `--work-tree`, `GIT_DIR`,
     /// `GIT_WORK_TREE`, `GIT_COMMON_DIR`. Still open: a path built with `format!`.
-    /// `outside` is one file's text as `scanned_text` cut it.
+    /// `outside` is one file's text as `scanned_text` cut it, read through its code view
+    /// (comments blanked, literals kept); text that does not lex yields a `lex:` stray.
     fn child_side_spawns(outside: &str) -> (usize, Vec<String>) {
         const PARENT: [&str; 6] = [
             "repo_path",
@@ -1563,26 +1648,25 @@ mod tests {
             "read_unless_unborn",
             "config_get",
         ];
+        let code = match lex_rust(outside) {
+            Ok(lexed) => lexed.code_view(),
+            Err(error) => return (0, vec![format!("lex: {error}")]),
+        };
+        let outside = code.as_str();
         let bytes = outside.as_bytes();
         let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
         let (mut calls, mut stray) = (0, Vec::new());
         for (open, _) in outside.match_indices('(') {
-            let name_at = outside[..open]
-                .bytes()
-                .rposition(|b| !ident(b))
-                .map_or(0, |i| i + 1);
-            let name = &outside[name_at..open];
-            if !(name.starts_with("run_git") || NAMED.contains(&name))
-                || outside[..name_at].ends_with("fn ")
+            let (name_at, name) = callee_at(outside, open);
+            if !(name.starts_with("run_git") || NAMED.contains(&name)) || after_fn(outside, name_at)
             {
                 continue;
             }
             let args = top_level_args(outside, open);
             calls += 1;
-            let cwd = if name == "run_git_config_write_held" {
-                &args[1]
-            } else {
-                &args[0]
+            let Some(cwd) = args.get(usize::from(name == "run_git_config_write_held")) else {
+                stray.push(format!("{name}: no cwd argument"));
+                continue;
             };
             if !PARENT.contains(&cwd.as_str()) {
                 stray.push(format!("{name}({cwd}"));
@@ -1669,61 +1753,103 @@ mod tests {
 
     /// One file's text as `child_side_spawns` reads it: CRLF-normalized, cut at the
     /// file's own test module (a file without one is read whole), and without mod.rs's
-    /// `mod child_repo`. Errs, so the scan never runs short, when the file opens a test
-    /// module twice, when column-0 text sits inside that module or after it, when its
-    /// production text pulls in other source (`include!`, a `path` attribute), or when a file other
-    /// than mod.rs holds a `mod child_repo`. The column-0 and other-source checks skip a
-    /// line whose first non-blank text is `//` and that holds neither `"` nor `*/`.
+    /// `mod child_repo`. Errs, so the scan never runs short, when the file does not lex,
+    /// when it opens a test module twice or leaves one without an in-code column-0 close,
+    /// when column-0 text sits inside that module or code follows it, when its production
+    /// text pulls in other source (`include!`, a `path` attribute), or when a file other
+    /// than mod.rs holds a `mod child_repo`. Every check reads code through the lexer's
+    /// mask, so a comment or literal neither trips one nor hides code from it.
     fn scanned_text(label: &str, source: &str) -> Result<String, String> {
-        const TESTS: &str = "\n#[cfg(test)]\nmod tests {";
         let source = source.replace("\r\n", "\n");
-        // A `//`-led line without `"` or `*/` can close no string literal or block comment,
-        // so no code can follow on it; every other non-blank line counts as code.
-        let holds_code = |line: &&str| {
-            let text = line.trim_start();
-            let comment = text.starts_with("//") && !text.contains('"') && !text.contains("*/");
-            !text.is_empty() && !comment
-        };
-        let prod = match source.matches(TESTS).count() {
-            0 => source.as_str(),
-            1 => {
-                let at = source.find(TESTS).unwrap_or(0);
-                let rest = &source[at + TESTS.len()..];
-                // Test bodies hold no column-0 code line, so the module's `}` is the only one,
-                // and nothing but blank and skipped `//` lines follows it.
-                let code: Vec<&str> = rest.lines().filter(holds_code).collect();
-                let column0: Vec<&str> = code
+        let lexed = lex_rust(&source).map_err(|error| format!("{label}: {error}"))?;
+        let line = |start: usize| source[start..].split('\n').next().unwrap_or("");
+        let starts = lexed.line_starts();
+        let markers: Vec<(usize, usize)> = starts
+            .windows(2)
+            .filter(|pair| {
+                lexed.class(pair[0]) == Lex::Code
+                    && line(pair[0]) == "#[cfg(test)]"
+                    && line(pair[1]) == "mod tests {"
+            })
+            .map(|pair| (pair[0], pair[1]))
+            .collect();
+        let prod = match markers[..] {
+            [] => source.as_str(),
+            [(marker, header)] => {
+                let close = lexed
+                    .column0_close_after(header)
+                    .ok_or_else(|| format!("{label}: its test module has no column-0 close"))?;
+                let inside = starts
                     .iter()
-                    .copied()
-                    .filter(|line| !line.starts_with([' ', '\t']))
-                    .collect();
-                if column0 != ["}"] || code.last() != Some(&"}") {
+                    .any(|&start| start > header && start < close && lexed.starts_code(start));
+                let after = (close + 1..source.len()).any(|at| {
+                    lexed.class(at) == Lex::Code && !source.as_bytes()[at].is_ascii_whitespace()
+                });
+                if inside || after {
                     return Err(format!(
                         "{label}: column-0 text inside or after its test module"
                     ));
                 }
-                &source[..at]
+                &source[..marker.saturating_sub(1)]
             }
-            n => return Err(format!("{label}: {n} test modules")),
+            _ => return Err(format!("{label}: {} test modules", markers.len())),
         };
-        let pulls = prod.lines().filter(holds_code).any(|line| {
-            line.contains("include!")
-                || line.contains("#[path")
-                || (line.contains("cfg_attr(") && line.contains("path"))
-        });
-        if pulls {
+        if pulls_other_source(&lexed.masked_view()[..prod.len()]) {
             return Err(format!("{label}: production text pulls in other source"));
         }
-        let child_repo = prod.find("\nmod child_repo {");
+        let code = lexed.code_view();
         if label != "mod.rs" {
-            if child_repo.is_some() {
+            if child_repo_header(&lexed, &code).is_some_and(|at| at < prod.len()) {
                 return Err(format!("{label} holds a `mod child_repo`"));
             }
             return Ok(prod.to_string());
         }
-        let start = child_repo.ok_or("mod.rs: no `mod child_repo`")?;
-        let end = start + prod[start..].find("\n}\n").ok_or("child_repo's end")?;
-        Ok(format!("{}{}", &prod[..start], &prod[end..]))
+        let (header, close) =
+            child_repo_span(&lexed).map_err(|error| format!("{label}: {error}"))?;
+        Ok(format!(
+            "{}{}",
+            &prod[..header.saturating_sub(1)],
+            &prod[close - 1..]
+        ))
+    }
+
+    /// Whether `masked`, a masked view, pulls in other source: an `include` identifier
+    /// called as a macro (`!`, then `(`, `[` or `{`, across whitespace), or an attribute
+    /// (`#`, an optional `!`, then `[` to its matching `]`) holding a `path` identifier.
+    fn pulls_other_source(masked: &str) -> bool {
+        let token_at = |text: &str, at: usize, len: usize| {
+            !(text[at + len..].starts_with(is_ident) || text[..at].ends_with(is_ident))
+        };
+        let include = masked.match_indices("include").any(|(at, word)| {
+            token_at(masked, at, word.len())
+                && masked[at + word.len()..]
+                    .trim_start()
+                    .strip_prefix('!')
+                    .is_some_and(|rest| rest.trim_start().starts_with(['(', '[', '{']))
+        });
+        let attribute = masked.match_indices('#').any(|(at, _)| {
+            let rest = masked[at + 1..].trim_start();
+            let rest = rest.strip_prefix('!').unwrap_or(rest).trim_start();
+            let Some(body) = rest.strip_prefix('[') else {
+                return false;
+            };
+            let mut depth = 1usize;
+            let end = body
+                .bytes()
+                .position(|b| {
+                    match b {
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })
+                .unwrap_or(body.len());
+            let body = &body[..end];
+            body.match_indices("path")
+                .any(|(at, word)| token_at(body, at, word.len()))
+        });
+        include || attribute
     }
 
     /// Every `.rs` file of src/git/submodule under its own name, as `child_side_spawns`
@@ -1853,7 +1979,7 @@ mod tests {
         );
         let at = mod_rs.find(&line).unwrap();
         // What each splice below raises, in the same order, every diagnostic of it.
-        let raised: [&[&str]; 17] = [
+        let raised: [&[&str]; 21] = [
             &["run_git_raw(Some(dir)"],
             &[
                 "has_unmerged(child.folder()",
@@ -1877,8 +2003,12 @@ mod tests {
             &["run_git_raw(Some(child.git_dir())", ".git_dir() in Some"],
             &[".git_dir() in crate::git::ops::op_state_at"],
             &[".git_dir() in other"],
+            &["run_git_raw(Some(dir)"],
+            &["run_git_raw(Some(dir)"],
+            &["run_git_raw(Some(dir)"],
+            &["run_git_raw(Some(dir)"],
         ];
-        let splices: [&str; 17] = [
+        let splices: [&str; 21] = [
             "fn spliced() { run_git_raw(Some(dir), &[], DEFAULT_TIMEOUT); }",
             "fn spliced() { crate::git::ops::has_unmerged(child.folder()); }",
             "fn spliced(child: &ChildRepo) { let repo = child.folder(); \
@@ -1900,6 +2030,10 @@ mod tests {
             "fn spliced(child: &ChildRepo) { let _ = run_git_raw(Some(child.git_dir()), &[], DEFAULT_TIMEOUT); }",
             "fn spliced(child: &ChildRepo) { crate::git::ops::op_state_at(&Path::new(child.git_dir()).join(\"x\")); }",
             "fn spliced(child: &ChildRepo) { crate::git::ops::op_state_at(other(child.git_dir())); }",
+            "fn spliced() { run_git_raw (Some(dir), &[], DEFAULT_TIMEOUT); }",
+            "fn spliced() { run_git_raw /* c */ (Some(dir), &[], DEFAULT_TIMEOUT); }",
+            "fn spliced() {\n    run_git_raw\n    // c\n    (Some(dir), &[], DEFAULT_TIMEOUT);\n}",
+            "fn spliced() {\n    'r#fn: loop {\n        break 'r#fn\n        run_git_raw(Some(dir), &[], DEFAULT_TIMEOUT)\n    }\n}",
         ];
         for (splice, want) in splices.into_iter().zip(raised) {
             let spliced = format!("{}\n{splice}{}", &mod_rs[..at], &mod_rs[at..]);
@@ -1967,8 +2101,8 @@ mod tests {
         let whole = format!("fn first() {{}}\n\nfn second() {{}}\n{PLANT}\n");
         let (_, stray) = roster_scan(&[("x.rs", whole.as_str())]);
         assert_eq!(stray, ["x.rs: run_git_raw(Some(dir)"], "c3 whole");
-        // c4: a second test module, or an item after it, fails the cut closed; x1 trips
-        // only the column-0 arm, x2 only the last-line arm.
+        // c4: a second test module, column-0 code inside the module or code after it fails
+        // the cut closed; x1 trips only the inside arm, `after` and x2 only the after arm.
         let twice = format!("{mod_rs}#[cfg(test)]\nmod tests {{\n}}\n");
         assert_eq!(
             scanned_text("mod.rs", &twice),
@@ -1982,7 +2116,15 @@ mod tests {
             Err(closed.to_string()),
             "c4 after"
         );
-        let x1 = format!("{mod_rs}fn after() {{\n}}\n");
+        let x1 = mod_rs.replace("\r\n", "\n").replacen(
+            marker,
+            &format!("{marker}\nfn helper() {{}}"),
+            1,
+        );
+        assert!(
+            x1.contains("mod tests {\nfn helper() {}\n"),
+            "c4 x1 spliced nothing"
+        );
         assert_eq!(
             scanned_text("mod.rs", &x1),
             Err(closed.to_string()),
@@ -1994,11 +2136,17 @@ mod tests {
             Err(closed.to_string()),
             "c4 x2"
         );
-        // A quote-free line comment after the module or inside it keeps the cut; code after
-        // one, a block comment after the module, or a string spanning its `}` fails it.
+        // A comment after the module or inside it keeps the cut, whatever it holds; code
+        // after one fails it, and a string that holds the module's only column-0 `}` leaves
+        // the module unclosed.
         let lf = mod_rs.replace("\r\n", "\n");
         let inside = lf.replacen(marker, &format!("{marker}\n// inside"), 1);
-        for (noted, name) in [(format!("{mod_rs}// note\n"), "after"), (inside, "inside")] {
+        for (noted, name) in [
+            (format!("{mod_rs}// note\n"), "after"),
+            (format!("{mod_rs}/* note */\n"), "block"),
+            (format!("{mod_rs}// see \"x\"\n"), "quoted"),
+            (inside, "inside"),
+        ] {
             assert_eq!(
                 scanned_text("mod.rs", &noted).as_deref(),
                 Ok(mod_prod.as_str()),
@@ -2006,24 +2154,21 @@ mod tests {
             );
         }
         let code_after = format!("{mod_rs}// note\n    fn after() {{}}\n");
-        let block_after = format!("{mod_rs}/* note */\n");
+        assert_eq!(
+            scanned_text("mod.rs", &code_after),
+            Err(closed.to_string()),
+            "c4 comment then code"
+        );
         let head = &lf[..lf.find(marker).unwrap()];
         let call = "run_git_raw(Some(dir), &[], DEFAULT_TIMEOUT);";
         let spanning = format!(
             "{head}{marker}\n    const S: &str = \"\n}}\n// \"; }} fn after() {{ {call} }}\n"
         );
-        let rows = [
-            (code_after, "then code"),
-            (block_after, "block"),
-            (spanning, "string"),
-        ];
-        for (noted, name) in rows {
-            assert_eq!(
-                scanned_text("mod.rs", &noted),
-                Err(closed.to_string()),
-                "c4 comment {name}"
-            );
-        }
+        assert_eq!(
+            scanned_text("mod.rs", &spanning),
+            Err("mod.rs: its test module has no column-0 close".to_string()),
+            "c4 string"
+        );
         // c5: a `mod child_repo` outside mod.rs fails the cut closed.
         assert_eq!(
             scanned_text("refs.rs", "\nmod child_repo {\n}\n"),
@@ -2037,11 +2182,12 @@ mod tests {
             "fn a() {}\ninclude!{\"x.rs\"}\n",
             "fn a() {}\ninclude![\"x.rs\"];\n",
             "fn a() {}\n#[cfg_attr(all(), path = \"x.rs\")]\nmod x;\n",
-            "fn a() {} // include!(\"x.rs\")\n",
-            // A `//`-led line holding `"` counts as code, so these fail closed as well.
-            "fn a() {}\n/// see include!(\"x.rs\")\nfn b() {}\n",
-            "fn a() {}\n// #[path = \"x.rs\"]\nmod x;\n",
-            "fn a() {}\n    // #[cfg_attr(all(), path = \"x.rs\")]\nmod x;\n",
+            // The macro's name and its `!` are tokens, so a gap between them pulls too.
+            "fn a() {}\ninclude\n// c\n!(\"x.rs\");\n",
+            "fn a() {}\ninclude !(\"x.rs\");\n",
+            "fn a() {}\ninclude/* c */!(\"x.rs\");\n",
+            // A test-module marker inside a production string cuts nothing.
+            "mod m {\nconst S: &str = \"\n#[cfg(test)]\nmod tests {\n    \";\n    include!(\"x.rs\");\n}\n",
         ];
         for pulled in pulls {
             assert_eq!(
@@ -2065,9 +2211,31 @@ mod tests {
                 "c6 escape {escape}"
             );
         }
-        // A quote-free line comment naming the macro pulls nothing in.
-        let doc = "fn a() {}\n/// Do not use include! here.\nfn b() {}\n";
-        assert_eq!(scanned_text("x.rs", doc).as_deref(), Ok(doc), "c6 comment");
+        // A comment or a literal naming the macro or the attribute pulls nothing in.
+        let named = [
+            "fn a() {}\n/// Do not use include! here.\nfn b() {}\n",
+            "fn a() {} // include!(\"x.rs\")\n",
+            "fn a() {}\n/// see include!(\"x.rs\")\nfn b() {}\n",
+            "fn a() {}\n// #[path = \"x.rs\"]\nmod x;\n",
+            "fn a() {}\n    // #[cfg_attr(all(), path = \"x.rs\")]\nmod x;\n",
+            "fn a() {}\nconst S: &str = \"include!(\\\"x.rs\\\")\";\n",
+        ];
+        for text in named {
+            assert_eq!(
+                scanned_text("x.rs", text).as_deref(),
+                Ok(text),
+                "c6 named {text}"
+            );
+        }
+        // The same marker spelled in a string hides no production code from the scan.
+        let hidden = format!(
+            "mod m {{\nconst S: &str = \"\n#[cfg(test)]\nmod tests {{\n    \";\n    {PLANT}\n}}\n"
+        );
+        assert_eq!(
+            roster_scan(&[("x.rs", hidden.as_str())]).1,
+            ["x.rs: run_git_raw(Some(dir)"],
+            "c6 hidden marker"
+        );
         // c7: a listing with a subfolder, a `.rs` name that is not UTF-8, another such name
         // of a different extension and an unlisted `foo.RS` reports all but the third.
         let mut listing: Vec<(std::ffi::OsString, bool)> = SPAWN_ROSTER
@@ -2096,6 +2264,106 @@ mod tests {
                 "foo.RS is missing from the roster".to_string(),
             ],
             "c7"
+        );
+        // c8: `mod child_repo` ends at its in-code column-0 `}`, so a comment after that
+        // `}` keeps a plant below the module in the scan, and code after it fails both
+        // scans closed.
+        let (_, close) = child_repo_span(&lex_rust(&lf).unwrap()).unwrap();
+        let reclosed =
+            |closing: &str| format!("{}{closing}\n{PLANT}{}", &lf[..close], &lf[close + 1..]);
+        let commented = reclosed("} // child_repo");
+        let mut planted = SPAWN_ROSTER;
+        planted[row("mod.rs")].1 = commented.as_str();
+        assert_eq!(
+            roster_scan(&planted).1,
+            ["mod.rs: run_git_raw(Some(dir)"],
+            "c8 comment"
+        );
+        assert_eq!(
+            unpinned_child_calls(&commented),
+            (unpinned_child_calls(mod_rs).0, Vec::new()),
+            "c8 comment pin"
+        );
+        let semicolon = reclosed("};");
+        assert_eq!(
+            scanned_text("mod.rs", &semicolon),
+            Err("mod.rs: child_repo's end".to_string()),
+            "c8 semicolon"
+        );
+        assert_eq!(
+            unpinned_child_calls(&semicolon).1,
+            ["child_repo's end"],
+            "c8 semicolon pin"
+        );
+        // c9: text that does not lex fails both readers closed.
+        assert_eq!(
+            scanned_text("x.rs", "fn a() {}\n/* open\n"),
+            Err("x.rs: unterminated block comment opened on line 2".to_string()),
+            "c9 scan"
+        );
+        assert_eq!(
+            child_side_spawns("\"open").1,
+            ["lex: unterminated string opened on line 1"],
+            "c9 spawns"
+        );
+    }
+
+    #[test]
+    fn scan_cuts_and_matches_read_whole_rust_tokens() {
+        let mut wrong = Vec::new();
+        // A line whose comment closes into code is a code line, so a module opened there
+        // sits inside the test module and fails the cut closed.
+        let reopened = "#[cfg(test)]\nmod tests {\n    /* note\n*/} mod live {\n    async fn work() {\n        run_git_raw(Some(dir), &[], DEFAULT_TIMEOUT).await;\n    }\n}\n";
+        let got = scanned_text("x.rs", reopened);
+        if got != Err("x.rs: column-0 text inside or after its test module".to_string()) {
+            wrong.push(format!("reopened: {got:?}"));
+        }
+        // A column-0 line that closes a string into braces is a code line in both cuts; one
+        // that only ends the string (`";`) stays inside.
+        let closing = "#[cfg(test)]\nmod tests {\n    const S: &str = \"\n\"; } pub fn work() {\n    run_git_raw(Some(dir), &[], DEFAULT_TIMEOUT);\n}\n";
+        let got = scanned_text("x.rs", closing);
+        if got != Err("x.rs: column-0 text inside or after its test module".to_string()) {
+            wrong.push(format!("closing: {got:?}"));
+        }
+        let continued = "#[cfg(test)]\nmod tests {\n    const S: &str = \"\n\";\n}\n";
+        let got = scanned_text("x.rs", continued);
+        if got != Ok(String::new()) {
+            wrong.push(format!("continued: {got:?}"));
+        }
+        let child = "mod child_repo {\n    const S: &str = \"\n\"; } fn work() {\n}\n";
+        let got = child_repo_span(&lex_rust(child).unwrap());
+        if got != Err("column-0 text inside `mod child_repo`".to_string()) {
+            wrong.push(format!("child_repo: {got:?}"));
+        }
+        // A foreign `mod child_repo` is found through its opening brace.
+        let got = scanned_text("refs.rs", "\nmod child_repo {}\n");
+        if got != Err("refs.rs holds a `mod child_repo`".to_string()) {
+            wrong.push(format!("foreign: {got:?}"));
+        }
+        // `include` and `path` count only as whole identifiers, and `include` only as a
+        // macro call.
+        let accent = char::from_u32(0xE9).unwrap();
+        for text in [
+            format!("fn a() {{}}\nr{accent}include!();\n"),
+            format!("fn a() {{}}\n#[{accent}path]\nfn b() {{}}\n"),
+            "fn a() {}\nconst B: bool = include != x;\n".to_string(),
+        ] {
+            let got = scanned_text("x.rs", &text);
+            if got.as_deref() != Ok(text.as_str()) {
+                wrong.push(format!("{text:?}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_literal_held_call_without_arguments_is_a_stray() {
+        assert_eq!(
+            child_side_spawns("const HELP: &str = \"run_git_config_write_held ()\";\n"),
+            (
+                1,
+                vec!["run_git_config_write_held: no cwd argument".to_string()]
+            )
         );
     }
 

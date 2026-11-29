@@ -38,6 +38,8 @@ mod research;
 mod review_notes;
 mod secrets;
 mod sessions;
+#[cfg(test)]
+mod source_scan;
 mod state;
 mod store_lock;
 mod store_lock_commands;

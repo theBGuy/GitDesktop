@@ -244,13 +244,16 @@ pub(crate) fn transfer_destination(value: &str) -> Option<String> {
 pub(crate) mod tests {
     use super::*;
 
+    /// The body of `fn {name}(`, `//`-led lines dropped. It ends before the first later line
+    /// that starts with an in-code `}`, so a column-0 `}` in a string or comment never cuts it.
     pub(crate) fn wiring_body(source: &str, name: &str) -> String {
         let source = source.replace("\r\n", "\n");
         let start = source.find(&format!("fn {name}(")).unwrap();
-        source[start..]
-            .split("\n}")
-            .next()
-            .unwrap()
+        let lexed = crate::source_scan::lex_rust(&source).unwrap_or_else(|e| panic!("{e}"));
+        let end = lexed
+            .column0_close_after(start)
+            .map_or(source.len(), |close| close - 1);
+        source[start..end]
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
@@ -275,6 +278,27 @@ pub(crate) mod tests {
         let source =
             "fn write() {\n    // invalidate_stack_memo_after(&slug, &result);\n    result?;\n}";
         assert!(!wiring_body(source, "write").contains("invalidate_stack_memo_after("));
+    }
+
+    #[test]
+    fn wiring_bodies_end_only_at_an_in_code_close() {
+        let cut_short: Vec<_> = ["let s = \"\n}\n\";", "/*\n}\n*/"]
+            .into_iter()
+            .filter(|held| {
+                let source = format!(
+                    "fn write() {{\n    {held}\n    invalidate_stack_memo_after(&slug, &result);\n}}\nfn after() {{\n    sentinel();\n}}\n"
+                );
+                let body = wiring_body(&source, "write");
+                !body.contains("invalidate_stack_memo_after(") || body.contains("sentinel()")
+            })
+            .collect();
+        assert!(cut_short.is_empty(), "{cut_short:?}");
+    }
+
+    #[test]
+    fn wiring_bodies_end_at_their_own_close() {
+        let source = "fn first() {\n    let _ = stringify!(r#r\"\\\"\");\n}\n// \"\nfn second() {\n    forbidden();\n}\n";
+        assert!(!wiring_body(source, "first").contains("forbidden()"));
     }
 
     pub(crate) fn assert_stack_eviction_wiring() {
