@@ -255,12 +255,13 @@ pub(crate) async fn git_submodule_remove_core(
         match module_data_dir(&repo_path, &name).await {
             // Already absent counts as deleted: the requested end state holds.
             Ok(dir) if !dir.exists() => outcome.module_data_deleted = true,
-            Ok(dir) => match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir)).await
-            {
-                Ok(Ok(())) => outcome.module_data_deleted = true,
-                Ok(Err(e)) => outcome.module_data_error = Some(e.to_string()),
-                Err(e) => outcome.module_data_error = Some(e.to_string()),
-            },
+            Ok(dir) => {
+                match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir)).await {
+                    Ok(Ok(())) => outcome.module_data_deleted = true,
+                    Ok(Err(e)) => outcome.module_data_error = Some(e.to_string()),
+                    Err(e) => outcome.module_data_error = Some(e.to_string()),
+                }
+            }
             Err(e) => outcome.module_data_error = Some(e.to_string()),
         }
     }
@@ -575,8 +576,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(cfg.code, 1, "no submodule config left: {}", cfg.stdout_lossy());
-        assert!(exists(&host, ".git/modules/libs/dep"), "module data survives");
+        assert_eq!(
+            cfg.code,
+            1,
+            "no submodule config left: {}",
+            cfg.stdout_lossy()
+        );
+        assert!(
+            exists(&host, ".git/modules/libs/dep"),
+            "module data survives"
+        );
     }
 
     /// git refuses `deinit` on a submodule whose HEAD has moved off the recorded
@@ -594,7 +603,11 @@ mod tests {
             .unwrap();
         assert_eq!(list_submodules(&host).await.unwrap()[0].status, "modified");
         // The child's own worktree is spotless — only the recorded commit differs.
-        let child = dir.path().join("host/libs/dep").to_string_lossy().into_owned();
+        let child = dir
+            .path()
+            .join("host/libs/dep")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(git(&child, &["status", "--porcelain"]).await, "");
 
         let before = git(&host, &["status", "--porcelain"]).await;
@@ -606,11 +619,15 @@ mod tests {
         assert!(!outcome.module_data_deleted);
         assert_eq!(git(&host, &["status", "--porcelain"]).await, before);
         assert!(exists(&host, "libs/dep/dep.txt"), "worktree untouched");
-        assert!(exists(&host, ".git/modules/libs/dep"), "module data untouched");
+        assert!(
+            exists(&host, ".git/modules/libs/dep"),
+            "module data untouched"
+        );
 
-        let forced = git_submodule_remove_core(&state, host.clone(), "libs/dep".into(), true, false)
-            .await
-            .unwrap();
+        let forced =
+            git_submodule_remove_core(&state, host.clone(), "libs/dep".into(), true, false)
+                .await
+                .unwrap();
         assert!(!forced.refused_dirty);
         let status = git(&host, &["status", "--porcelain"]).await;
         assert!(status.contains("D  libs/dep"), "status: {status}");
@@ -627,10 +644,15 @@ mod tests {
         std::fs::write(&gitmodules, format!("{original}\n[core]\n\tjunk = 1\n")).unwrap();
         let before = git(&host, &["status", "--porcelain"]).await;
 
-        let err =
-            git_submodule_remove_core(&AppState::default(), host.clone(), "libs/dep".into(), true, true)
-                .await
-                .expect_err("unstaged .gitmodules must be refused");
+        let err = git_submodule_remove_core(
+            &AppState::default(),
+            host.clone(),
+            "libs/dep".into(),
+            true,
+            true,
+        )
+        .await
+        .expect_err("unstaged .gitmodules must be refused");
         assert!(matches!(err, AppError::InvalidArgument(_)), "got {err:?}");
         assert_eq!(git(&host, &["status", "--porcelain"]).await, before);
         assert!(exists(&host, "libs/dep/dep.txt"), "worktree not cleared");
@@ -662,7 +684,10 @@ mod tests {
             "got {err:?}"
         );
         let status = git(&host, &["status", "--porcelain"]).await;
-        assert!(status.contains(" M .gitmodules"), "still unstaged: {status}");
+        assert!(
+            status.contains(" M .gitmodules"),
+            "still unstaged: {status}"
+        );
         assert!(!exists(&host, "libs/dep2"), "nothing was cloned");
     }
 
@@ -705,7 +730,9 @@ mod tests {
         let sentinel = "[core]\n\tjunk = 1\n";
         std::fs::write(&gitmodules, sentinel).unwrap();
         assert!(
-            git(&host, &["status", "--porcelain"]).await.contains("?? .gitmodules"),
+            git(&host, &["status", "--porcelain"])
+                .await
+                .contains("?? .gitmodules"),
             "fixture must start untracked"
         );
 
@@ -726,7 +753,10 @@ mod tests {
         );
         assert!(!exists(&host, "libs/dep"), "nothing was cloned");
         let status = git(&host, &["status", "--porcelain"]).await;
-        assert!(status.contains("?? .gitmodules"), "still untracked: {status}");
+        assert!(
+            status.contains("?? .gitmodules"),
+            "still untracked: {status}"
+        );
         assert_eq!(
             std::fs::read_to_string(&gitmodules).unwrap(),
             sentinel,
@@ -744,7 +774,10 @@ mod tests {
         std::fs::write(&gitmodules, format!("{original}\n[core]\n\tjunk = 1\n")).unwrap();
         git(&host, &["add", "--", ".gitmodules"]).await;
         let status = git(&host, &["status", "--porcelain"]).await;
-        assert!(status.contains("M  .gitmodules"), "fixture staged-only: {status}");
+        assert!(
+            status.contains("M  .gitmodules"),
+            "fixture staged-only: {status}"
+        );
 
         git_submodule_set_branch_core(
             &AppState::default(),
@@ -778,7 +811,10 @@ mod tests {
         .expect_err("unstaged .gitmodules must be refused");
         assert!(matches!(err, AppError::InvalidArgument(_)), "got {err:?}");
         let status = git(&host, &["status", "--porcelain"]).await;
-        assert!(status.contains(" M .gitmodules"), "still unstaged: {status}");
+        assert!(
+            status.contains(" M .gitmodules"),
+            "still unstaged: {status}"
+        );
         assert_eq!(
             list_submodules(&host).await.unwrap()[0].branch.as_deref(),
             Some("main"),
@@ -805,7 +841,10 @@ mod tests {
         .expect_err("unstaged .gitmodules must be refused");
         assert!(matches!(err, AppError::InvalidArgument(_)), "got {err:?}");
         let status = git(&host, &["status", "--porcelain"]).await;
-        assert!(status.contains(" M .gitmodules"), "still unstaged: {status}");
+        assert!(
+            status.contains(" M .gitmodules"),
+            "still unstaged: {status}"
+        );
         assert_eq!(list_submodules(&host).await.unwrap()[0].url, "../dep");
     }
 
@@ -898,7 +937,10 @@ mod tests {
 
         assert_eq!(git(&host, &["status", "--porcelain"]).await, before);
         assert!(exists(&host, "libs/dep/dep.txt"), "worktree untouched");
-        assert!(exists(&host, ".git/modules/libs/dep"), "module data untouched");
+        assert!(
+            exists(&host, ".git/modules/libs/dep"),
+            "module data untouched"
+        );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("host/libs/dep/dep.txt")).unwrap(),
             "dirty\n"
@@ -911,7 +953,11 @@ mod tests {
     #[tokio::test]
     async fn remove_refuses_a_submodule_dirty_only_with_untracked_files() {
         let (dir, host, _dep) = host_with_submodule("untracked-dirty").await;
-        let child = dir.path().join("host/libs/dep").to_string_lossy().into_owned();
+        let child = dir
+            .path()
+            .join("host/libs/dep")
+            .to_string_lossy()
+            .into_owned();
         git(&child, &["config", "status.showUntrackedFiles", "no"]).await;
         std::fs::write(dir.path().join("host/libs/dep/scratch.txt"), "sentinel\n").unwrap();
         assert_eq!(
@@ -921,15 +967,26 @@ mod tests {
         );
         let before = git(&host, &["status", "--porcelain"]).await;
 
-        let outcome =
-            git_submodule_remove_core(&AppState::default(), host.clone(), "libs/dep".into(), false, true)
-                .await
-                .unwrap();
+        let outcome = git_submodule_remove_core(
+            &AppState::default(),
+            host.clone(),
+            "libs/dep".into(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
         assert!(outcome.refused_dirty);
         assert!(!outcome.module_data_deleted);
         assert_eq!(git(&host, &["status", "--porcelain"]).await, before);
-        assert!(exists(&host, "libs/dep/scratch.txt"), "untracked file survives");
-        assert!(exists(&host, ".git/modules/libs/dep"), "module data untouched");
+        assert!(
+            exists(&host, "libs/dep/scratch.txt"),
+            "untracked file survives"
+        );
+        assert!(
+            exists(&host, ".git/modules/libs/dep"),
+            "module data untouched"
+        );
     }
 
     #[tokio::test]

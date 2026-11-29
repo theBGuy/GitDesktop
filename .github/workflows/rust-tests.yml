@@ -2,11 +2,11 @@ name: rust-tests
 
 # Cross-platform Rust CI: runs the tests + `cargo clippy` on Windows, Linux, and
 # macOS for every change to the Tauri backend (`cargo test` on Linux, doctests
-# included; two nextest shards each on Windows and macOS). This is the only
-# place the `#[cfg(unix)]` modules and other cfg-gated behavior get compiled and
-# exercised off Windows — local verification is Windows-only. Deliberately
-# bare-bones: no frontend test runner, no e2e, no release logic (that lives in
-# release.yml).
+# included; two nextest shards each on Windows and macOS), and a rustfmt check
+# of the split git folders. This is the only place the `#[cfg(unix)]` modules
+# and other cfg-gated behavior get compiled and exercised off Windows — local
+# verification is Windows-only. Deliberately bare-bones: no frontend test
+# runner, no e2e, no release logic (that lives in release.yml).
 #
 # A cheap `gate` job runs first and skips the (billed 2×/10× on Windows/macOS)
 # matrix whenever the exact Rust content was ALREADY proven green — see the job
@@ -24,19 +24,20 @@ name: rust-tests
 # Evidence: the gate signs the checkout the matrix itself tests (the merge
 # commit on `pull_request`): its `src-tauri` tree plus the workflow, gate and
 # apt-script blobs and the root Rust inputs (`.cargo/config.toml`,
-# `.cargo/config`, `rust-toolchain.toml`, `rust-toolchain`, `.gitattributes`),
-# each as its blob or absent. `../package.json` (moved by every frontend
-# dependency bump) and the stubbed `../dist` stay outside: they can change
-# what the matrix runs without changing the identity or tripping the paths
-# filter. A base that moved `src-tauri` or any of those members changes the
-# identity, so the PR runs unless that exact identity already passed. A gate
-# records its identity as an artifact name, kept 14 days, only when the matrix
-# will run and decide emitted an identity, and only a green run's artifact
-# counts; a skip records nothing, so its evidence ages from the tested run.
-# That run's GitHub-recorded head commit must match the same members,
-# absences included, so a PR that edits the gate or workflow cannot mint
-# evidence its later commits or master trust; code that runs inside the test
-# matrix and uploads an artifact itself stays out of reach.
+# `.cargo/config`, `rust-toolchain.toml`, `rust-toolchain`, `.gitattributes`,
+# `rustfmt.toml`, `.rustfmt.toml`), each as its blob or absent.
+# `../package.json` (moved by every frontend dependency bump) and the stubbed
+# `../dist` stay outside: they can change what the matrix runs without
+# changing the identity or tripping the paths filter. A base that moved
+# `src-tauri` or any of those members changes the identity, so the PR runs
+# unless that exact identity already passed. A gate records its identity as an
+# artifact name, kept 14 days, only when the matrix will run and decide
+# emitted an identity, and only a green run's artifact counts; a skip records
+# nothing, so its evidence ages from the tested run. That run's
+# GitHub-recorded head commit must match the same members, absences included,
+# so a PR that edits the gate or workflow cannot mint evidence its later
+# commits or master trust; code that runs inside the test matrix and uploads
+# an artifact itself stays out of reach.
 
 on:
   pull_request:
@@ -50,6 +51,8 @@ on:
       - "rust-toolchain.toml"
       - "rust-toolchain"
       - ".gitattributes"
+      - "rustfmt.toml"
+      - ".rustfmt.toml"
   push:
     branches:
       - master
@@ -63,6 +66,8 @@ on:
       - "rust-toolchain.toml"
       - "rust-toolchain"
       - ".gitattributes"
+      - "rustfmt.toml"
+      - ".rustfmt.toml"
 
 # One in-flight run per ref; a force-push cancels the superseded run instead of
 # stacking a second one.
@@ -174,6 +179,7 @@ jobs:
             clippy: true
           - platform: ubuntu-26.04
             clippy: true
+            fmt: true
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 45
     steps:
@@ -183,6 +189,15 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: ${{ matrix.fmt && 'rustfmt' || '' }}
+
+      # File mode on each mod.rs follows its mod lines into every child file,
+      # so a newly declared child module is checked too; --check writes nothing.
+      - name: Check formatting of git/branches, git/remote and git/submodule
+        if: matrix.fmt
+        timeout-minutes: 2
+        run: rustfmt --edition 2021 --check src-tauri/src/git/branches/mod.rs src-tauri/src/git/remote/mod.rs src-tauri/src/git/submodule/mod.rs
 
       # Experiment: macOS compiles the test binary ~1.6-2.5x slower than
       # Windows (recent CI logs), and line tables alone keep backtraces

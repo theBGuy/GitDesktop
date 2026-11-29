@@ -68,20 +68,15 @@ pub(crate) async fn git_pull_core(
         }
     }
     if let Err(err) =
-        run_git_mutating_with_creds(state, &repo_path, &cred, &["pull", flag], NETWORK_TIMEOUT).await
+        run_git_mutating_with_creds(state, &repo_path, &cred, &["pull", flag], NETWORK_TIMEOUT)
+            .await
     {
         // The runner already folded both streams into `stderr`, so the report is
         // relabeled here rather than re-running git.
         return Err(match err {
             AppError::Git { code, stderr } => {
-                crate::git::ops::classify_failure(
-                    &repo_path,
-                    op,
-                    &already_unmerged,
-                    code,
-                    stderr,
-                )
-                .await
+                crate::git::ops::classify_failure(&repo_path, op, &already_unmerged, code, stderr)
+                    .await
             }
             other => other,
         });
@@ -109,12 +104,20 @@ mod tests {
         let clone_s = clone.to_string_lossy().into_owned();
         let url = format!("file://{}", origin.to_string_lossy().replace('\\', "/"));
 
-        run(&base_s, &["init", "-q", "--bare", "-b", "main", "origin.git"]).await;
+        run(
+            &base_s,
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        )
+        .await;
         init_repo(&work_s, "a.txt").await;
         run(&work_s, &["branch", "-M", "main"]).await;
         run(&work_s, &["remote", "add", "origin", &url]).await;
         run(&work_s, &["push", "-q", "-u", "origin", "main"]).await;
-        run(&base_s, &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"]).await;
+        run(
+            &base_s,
+            &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"],
+        )
+        .await;
         run(&clone_s, &["config", "core.autocrlf", "false"]).await;
         run(&clone_s, &["config", "user.email", "t@t.local"]).await;
         run(&clone_s, &["config", "user.name", "T"]).await;
@@ -191,11 +194,7 @@ mod tests {
         let (_guard, clone_s) = diverged_clone("pull-refused-misattrib").await;
         // Pause a merge from a side branch, so the tree is unmerged before the pull.
         run(&clone_s, &["switch", "-q", "-c", "side", "HEAD~1"]).await;
-        std::fs::write(
-            std::path::Path::new(&clone_s).join("a.txt"),
-            "side\n",
-        )
-        .unwrap();
+        std::fs::write(std::path::Path::new(&clone_s).join("a.txt"), "side\n").unwrap();
         run(&clone_s, &["commit", "-qam", "side"]).await;
         run(&clone_s, &["switch", "-q", "main"]).await;
         let merged = run_git(
@@ -238,7 +237,11 @@ mod tests {
         let work = base.join("work");
         let work_s = work.to_string_lossy().into_owned();
 
-        run(&base_s, &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"]).await;
+        run(
+            &base_s,
+            &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"],
+        )
+        .await;
         let clone = base.join("clone");
         let clone_s = clone.to_string_lossy().into_owned();
         run(&clone_s, &["config", "core.autocrlf", "false"]).await;
@@ -249,7 +252,10 @@ mod tests {
         run(&clone_s, &["add", "-A"]).await;
         run(&clone_s, &["commit", "-qm", "V the victim"]).await;
         run(&clone_s, &["push", "-q"]).await;
-        let victim = run(&clone_s, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let victim = run(&clone_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
 
         run(&work_s, &["fetch", "-q"]).await;
         run(&work_s, &["reset", "-q", "--hard", "origin/main~1"]).await;
@@ -257,7 +263,10 @@ mod tests {
         run(&work_s, &["add", "-A"]).await;
         run(&work_s, &["commit", "-qm", "teammate rewrite"]).await;
         run(&work_s, &["push", "-q", "--force"]).await;
-        let rewritten = run(&work_s, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let rewritten = run(&work_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
 
         (guard, clone_s, victim, rewritten)
     }
@@ -319,11 +328,17 @@ mod tests {
 
         // The guard fetched (that is how it learned of the rewrite) and then
         // touched nothing else.
-        assert_eq!(head_of(&clone_s, "refs/remotes/origin/main").await, rewritten);
+        assert_eq!(
+            head_of(&clone_s, "refs/remotes/origin/main").await,
+            rewritten
+        );
         assert_eq!(head_of(&clone_s, "HEAD").await, victim);
         assert_eq!(subjects(&clone_s).await.first().unwrap(), "V the victim");
         assert!(
-            run(&clone_s, &["status", "--porcelain"]).await.trim().is_empty(),
+            run(&clone_s, &["status", "--porcelain"])
+                .await
+                .trim()
+                .is_empty(),
             "the working tree is untouched"
         );
         assert!(run(&clone_s, &["stash", "list"]).await.trim().is_empty());
@@ -338,7 +353,11 @@ mod tests {
         let base_s = base.to_string_lossy().into_owned();
         let work = base.join("work");
         let work_s = work.to_string_lossy().into_owned();
-        run(&base_s, &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"]).await;
+        run(
+            &base_s,
+            &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"],
+        )
+        .await;
         let clone = base.join("clone");
         let clone_s = clone.to_string_lossy().into_owned();
         run(&clone_s, &["config", "core.autocrlf", "false"]).await;
@@ -371,7 +390,10 @@ mod tests {
         };
         assert_eq!(drop.commits.len(), 2, "{:?}", drop.commits);
         assert_eq!(
-            drop.commits.iter().map(|c| c.sha.as_str()).collect::<Vec<_>>(),
+            drop.commits
+                .iter()
+                .map(|c| c.sha.as_str())
+                .collect::<Vec<_>>(),
             vec![v2.as_str(), v1.as_str()],
             "newest first"
         );
@@ -400,7 +422,10 @@ mod tests {
         run(&clone_s, &["switch", "-q", "main"]).await;
         run(&clone_s, &["merge", "--no-commit", "--no-ff", "side"]).await;
         assert!(
-            run(&clone_s, &["ls-files", "--unmerged"]).await.trim().is_empty(),
+            run(&clone_s, &["ls-files", "--unmerged"])
+                .await
+                .trim()
+                .is_empty(),
             "the fixture's merge must be paused with a CLEAN index"
         );
         assert!(crate::git::ops::op_state(&clone_s).await.unwrap().merging);
@@ -493,7 +518,11 @@ mod tests {
         run(&work_s, &["add", "-A"]).await;
         run(&work_s, &["commit", "-qm", "X the amended"]).await;
         run(&work_s, &["push", "-q"]).await;
-        run(&base_s, &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"]).await;
+        run(
+            &base_s,
+            &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"],
+        )
+        .await;
         let clone = base.join("clone");
         let clone_s = clone.to_string_lossy().into_owned();
         run(&clone_s, &["config", "core.autocrlf", "false"]).await;
@@ -508,7 +537,11 @@ mod tests {
 
         // Upstream amends X and force-pushes.
         std::fs::write(work.join("x.txt"), "x amended\n").unwrap();
-        run(&work_s, &["commit", "-q", "--amend", "-am", "X the amended"]).await;
+        run(
+            &work_s,
+            &["commit", "-q", "--amend", "-am", "X the amended"],
+        )
+        .await;
         run(&work_s, &["push", "-q", "--force"]).await;
 
         let state = AppState::default();
@@ -532,7 +565,11 @@ mod tests {
     #[tokio::test]
     async fn a_rebase_pull_with_nothing_to_drop_matches_bare_pull() {
         for diverged in [false, true] {
-            let tag = if diverged { "same-diverged" } else { "same-behind" };
+            let tag = if diverged {
+                "same-diverged"
+            } else {
+                "same-behind"
+            };
             let (_guard, base, _origin_s, url) = seeded_origin(tag).await;
             let base_s = base.to_string_lossy().into_owned();
             let work = base.join("work");
@@ -540,7 +577,11 @@ mod tests {
 
             let mut clones = Vec::new();
             for name in ["guarded", "bare"] {
-                run(&base_s, &["-c", "core.autocrlf=false", "clone", "-q", &url, name]).await;
+                run(
+                    &base_s,
+                    &["-c", "core.autocrlf=false", "clone", "-q", &url, name],
+                )
+                .await;
                 let c = base.join(name).to_string_lossy().into_owned();
                 run(&c, &["config", "core.autocrlf", "false"]).await;
                 run(&c, &["config", "user.email", "t@t.local"]).await;
@@ -614,7 +655,11 @@ mod tests {
     async fn a_rebase_pull_whose_upstream_branch_was_deleted_falls_back_to_bare_pull() {
         let (_guard, base, origin_s, url) = seeded_origin("upstream-deleted").await;
         let base_s = base.to_string_lossy().into_owned();
-        run(&base_s, &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"]).await;
+        run(
+            &base_s,
+            &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"],
+        )
+        .await;
         let clone = base.join("clone");
         let clone_s = clone.to_string_lossy().into_owned();
         run(&clone_s, &["config", "core.autocrlf", "false"]).await;
@@ -624,7 +669,9 @@ mod tests {
         // The branch goes away on the remote, as a merged-and-deleted PR head does.
         run(&origin_s, &["update-ref", "-d", "refs/heads/main"]).await;
         assert!(
-            !head_of(&clone_s, "refs/remotes/origin/main").await.is_empty(),
+            !head_of(&clone_s, "refs/remotes/origin/main")
+                .await
+                .is_empty(),
             "the clone still holds a tracking ref, which is what makes this silent"
         );
 
@@ -677,7 +724,11 @@ mod tests {
         run(&work_s, &["commit", "-qm", "add b"]).await;
         run(&work_s, &["push", "-q"]).await;
 
-        run(&base_s, &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"]).await;
+        run(
+            &base_s,
+            &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"],
+        )
+        .await;
         let clone = base.join("clone");
         let clone_s = clone.to_string_lossy().into_owned();
         run(&clone_s, &["config", "core.autocrlf", "false"]).await;
@@ -725,7 +776,10 @@ mod tests {
     /// (a bare rebase ignores it) and stay out of the way of the second.
     #[tokio::test]
     async fn a_guarded_rebase_pull_honors_the_autostash_config() {
-        for (tag, key) in [("autostash-pull", "pull.autoStash"), ("autostash-rebase", "rebase.autoStash")] {
+        for (tag, key) in [
+            ("autostash-pull", "pull.autoStash"),
+            ("autostash-rebase", "rebase.autoStash"),
+        ] {
             let (_guard, clone_s) = behind_clone_with_dirty_tree(tag).await;
             run(&clone_s, &["config", key, "true"]).await;
 
@@ -770,7 +824,11 @@ mod tests {
 
         let mut clones = Vec::new();
         for name in ["guarded", "bare"] {
-            run(&base_s, &["-c", "core.autocrlf=false", "clone", "-q", &url, name]).await;
+            run(
+                &base_s,
+                &["-c", "core.autocrlf=false", "clone", "-q", &url, name],
+            )
+            .await;
             let c = base.join(name).to_string_lossy().into_owned();
             run(&c, &["config", "core.autocrlf", "false"]).await;
             run(&c, &["config", "user.email", "t@t.local"]).await;

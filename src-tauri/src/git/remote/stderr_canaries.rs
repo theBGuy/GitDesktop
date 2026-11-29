@@ -17,7 +17,11 @@ mod tests {
         let base_s = base.to_string_lossy().into_owned();
 
         for name in ["clone1", "clone2"] {
-            run(&base_s, &["-c", "core.autocrlf=false", "clone", "-q", &url, name]).await;
+            run(
+                &base_s,
+                &["-c", "core.autocrlf=false", "clone", "-q", &url, name],
+            )
+            .await;
             let c = base.join(name).to_string_lossy().into_owned();
             run(&c, &["config", "core.autocrlf", "false"]).await;
             run(&c, &["config", "user.email", "t@t.local"]).await;
@@ -34,11 +38,18 @@ mod tests {
         run(&clone2_s, &["add", "-A"]).await;
         run(&clone2_s, &["commit", "-qm", "from clone2"]).await;
         run(&clone2_s, &["push", "-q"]).await;
-        let theirs = run(&clone2_s, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let theirs = run(&clone2_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
 
         std::fs::write(clone1.join("c.txt"), "mine\n").unwrap();
         run(&clone1_s, &["add", "-A"]).await;
-        run(&clone1_s, &["commit", "-q", "--amend", "-m", "amended seed"]).await;
+        run(
+            &clone1_s,
+            &["commit", "-q", "--amend", "-m", "amended seed"],
+        )
+        .await;
 
         let state = AppState::default();
         let err = git_push_core_unpinned(&state, clone1_s.clone(), false, true, None, None, None)
@@ -49,7 +60,9 @@ mod tests {
         };
         assert_rejection_reason(stderr, STALE_LEASE_REJECTION);
         assert_eq!(
-            run(&origin_s, &["rev-parse", "refs/heads/main"]).await.trim(),
+            run(&origin_s, &["rev-parse", "refs/heads/main"])
+                .await
+                .trim(),
             theirs,
             "clone2's commit is still origin's tip"
         );
@@ -314,7 +327,10 @@ and the repository exists.
             c.is_ascii_alphanumeric() || c == '_'
         }
         text.match_indices(word).any(|(start, _)| {
-            text[..start].chars().next_back().is_none_or(|c| !is_word_char(c))
+            text[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word_char(c))
                 && text[start + word.len()..]
                     .chars()
                     .next()
@@ -453,7 +469,11 @@ and the repository exists.
     #[test]
     fn remote_access_stderr_still_matches_the_frontend_markers() {
         for (stderr, entry, what) in [
-            (NO_CREDENTIALS_STDERR, NO_CREDENTIALS, "no stored credentials"),
+            (
+                NO_CREDENTIALS_STDERR,
+                NO_CREDENTIALS,
+                "no stored credentials",
+            ),
             (
                 GITLAB_NO_CREDENTIALS_STDERR,
                 NO_CREDENTIALS,
@@ -541,7 +561,12 @@ and the repository exists.
 
         // The permission blob reaches entry five on its own merits: its `remote:`
         // line reports no repository state, and no earlier entry claims it.
-        for earlier in [READ_ONLY, GITLAB_ARCHIVED, NO_CREDENTIALS, REJECTED_CREDENTIALS] {
+        for earlier in [
+            READ_ONLY,
+            GITLAB_ARCHIVED,
+            NO_CREDENTIALS,
+            REJECTED_CREDENTIALS,
+        ] {
             assert!(
                 !REMOTE_ACCESS_MARKERS[earlier](FORBIDDEN_STDERR),
                 "entry {earlier} claimed a plain permission refusal, which has its own \
@@ -582,9 +607,9 @@ and the repository exists.
         // Looser matching here would let the canary pass stderr the frontend
         // leaves raw, which is the one direction it must not be loose in.
         for line in [
-            "Add read-only repository guard",          // a commit subject echoed back
-            "remote: repository is readonly",          // no hyphen
-            "remote: branch main is read-only",        // no repository token
+            "Add read-only repository guard",   // a commit subject echoed back
+            "remote: repository is readonly",   // no hyphen
+            "remote: branch main is read-only", // no repository token
             "remote: this repository is read-onlyish", // past the word boundary
             // Two sideband chunks a bare `\r` separates: neither carries both
             // tokens, and JS `.` cannot span the `\r` to join them.

@@ -186,7 +186,8 @@ async fn rename_phase(phase: RenamePhase) {
 
 /// git's text when `branch -m` moved the ref but lost `.git/config.lock`: exit 128,
 /// `branch.<old>.*` left under the old name (measured, git 2.51.1, C locale).
-pub(super) const RENAMED_CONFIG_LEFT_BEHIND: &str = "branch is renamed, but update of config-file failed";
+pub(super) const RENAMED_CONFIG_LEFT_BEHIND: &str =
+    "branch is renamed, but update of config-file failed";
 
 #[cfg(test)]
 mod tests {

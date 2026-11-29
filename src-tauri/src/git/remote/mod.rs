@@ -58,7 +58,9 @@ mod tests {
     /// repo pins `remote.origin.mirror=false` and `remote.pushDefault=origin` locally,
     /// so a hostile global config can't turn its pushes into mirror pushes or route
     /// them elsewhere.
-    pub(super) async fn seeded_origin(tag: &str) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+    pub(super) async fn seeded_origin(
+        tag: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
         seeded_origin_pinned(tag, true).await
     }
 
@@ -82,7 +84,11 @@ mod tests {
         let work_s = work.to_string_lossy().into_owned();
         let url = format!("file://{}", origin.to_string_lossy().replace('\\', "/"));
 
-        run(&base_s, &["init", "-q", "--bare", "-b", "main", "origin.git"]).await;
+        run(
+            &base_s,
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        )
+        .await;
         init_repo(&work_s, "a.txt").await;
         run(&work_s, &["branch", "-M", "main"]).await;
         run(&work_s, &["remote", "add", "origin", &url]).await;

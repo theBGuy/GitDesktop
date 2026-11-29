@@ -5,9 +5,9 @@
 // step's own env carries GITHUB_OUTPUT. Every test asserts the reason or a log
 // line beside `run`, never `run` alone. The P-pins at the end read
 // rust-tests.yml itself (and the other apt-script callers) and hold the
-// fail-open wiring; each carries in-memory mutations that must turn it red,
-// all built before any `assert.throws`, so a mutation whose anchor is gone
-// fails the test instead of satisfying the throw.
+// fail-open wiring and the rustfmt step's shape; each carries in-memory
+// mutations that must turn it red, all built before any `assert.throws`, so a
+// mutation whose anchor is gone fails the test instead of satisfying the throw.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -444,7 +444,7 @@ test("identityName: every member and the tree move the name; the order is fixed"
   const tree = "c".repeat(40);
   const base = identityName({ tree, blobs });
   // With every optional member absent the digest is still the fixed sha256
-  // over all eight lines, so the name depends only on the required blobs.
+  // over all ten lines, so the name depends only on the required blobs.
   const lines = DIGEST_MEMBERS.map((path) => `${path} ${blobs[path]}\n`);
   const digest = createHash("sha256")
     .update(lines.join(""))
@@ -459,6 +459,8 @@ test("identityName: every member and the tree move the name; the order is fixed"
     "rust-toolchain.toml",
     "rust-toolchain",
     ".gitattributes",
+    "rustfmt.toml",
+    ".rustfmt.toml",
   ]);
   assert.deepEqual(DIGEST_MEMBERS, [...IDENTITY_MEMBERS, ...OPTIONAL_MEMBERS]);
   const names = new Set([base, identityName({ tree: "d".repeat(40), blobs })]);
@@ -1777,12 +1779,12 @@ test("runCli records no identity without RUNNER_TEMP or a writable evidence dir"
   assert.equal(readFileSync(blocker, "utf8"), "");
 });
 
-// --- P-pins: the workflow's fail-open wiring. They check this repository's
-// own workflows and apt script as written (block-mapping steps, plain or
-// simply quoted scalars, one `set` command per `;`/`&&`/`||`/`|` segment) as
-// drift pins, not a YAML or shell parser: a missing or duplicated job, step id
-// or key, or a shape outside that subset, fails loudly, and the remedy is the
-// house spelling.
+// --- P-pins: the workflow's fail-open wiring and its rustfmt step (P11). They
+// check this repository's own workflows and apt script as written
+// (block-mapping steps, plain or simply quoted scalars, one `set` command per
+// `;`/`&&`/`||`/`|` segment) as drift pins, not a YAML or shell parser: a
+// missing or duplicated job, step id or key, or a shape outside that subset,
+// fails loudly, and the remedy is the house spelling.
 
 const readRepoText = (path) =>
   readFileSync(
@@ -2925,5 +2927,174 @@ test("the P-pin reader throws on a missing or duplicated job, step id or key", (
     for (const name of names) {
       assert.throws(() => pins[name](broken), pattern, name);
     }
+  }
+});
+
+const FMT_NAME =
+  "Check formatting of git/branches, git/remote and git/submodule";
+const FMT_RUN =
+  "rustfmt --edition 2021 --check src-tauri/src/git/branches/mod.rs src-tauri/src/git/remote/mod.rs src-tauri/src/git/submodule/mod.rs";
+const FMT_COMPONENTS = "${{ matrix.fmt && 'rustfmt' || '' }}";
+
+/** Each matrix row that sets `fmt`, as its `fmt` value and its platform. */
+function fmtRows(text) {
+  const job = jobOf(text, "test");
+  const strategy = entries(
+    get(job, "strategy", "job test").children,
+    "strategy",
+  );
+  const matrix = entries(
+    get(strategy, "matrix", "strategy").children,
+    "matrix",
+  );
+  const lines = get(matrix, "include", "matrix").children.filter(
+    (line) => !isNoise(line),
+  );
+  const indent = Math.min(...lines.map(indentOf));
+  const rows = [];
+  for (const line of lines) {
+    if (indentOf(line) === indent) {
+      assert.ok(
+        trimStartYaml(line).startsWith("- "),
+        `matrix: unreadable row line ${JSON.stringify(line)}`,
+      );
+      rows.push([line.replace("- ", "  ")]);
+    } else {
+      rows.at(-1).push(line);
+    }
+  }
+  return rows
+    .map((row, i) => [row, `matrix row ${i + 1}`])
+    .map(([row, where]) => [entries(row, where), where])
+    .filter(([row]) => row.has("fmt"))
+    .map(([row, where]) => ({
+      fmt: row.get("fmt").value,
+      platform: scalarOf(get(row, "platform", where).value, where),
+    }));
+}
+
+/** The rustfmt step keys on the matrix `fmt` key, never a runner name, so
+ *  renaming a leg's image can't silently stop it. Exactly one row sets the
+ *  key, a Linux one (an LF checkout), and the toolchain step installs rustfmt
+ *  on that row alone. The step runs after the toolchain install, with exactly
+ *  its four keys (no `continue-on-error`), and one plain-scalar command: in a
+ *  folded block a `#` line is command text and could comment out the paths. */
+function pinFmtStep(text) {
+  const where = "job test";
+  const steps = stepsOf(jobOf(text, "test"), where);
+  const fmt = stepWith(steps, "name", FMT_NAME, where);
+  assert.deepEqual(
+    [...fmt.step.keys()].sort(),
+    ["if", "name", "run", "timeout-minutes"],
+    "fmt step keys",
+  );
+  assert.equal(
+    get(fmt.step, "if", FMT_NAME).value,
+    "matrix.fmt",
+    "fmt step if",
+  );
+  assert.equal(
+    get(fmt.step, "run", FMT_NAME).value,
+    FMT_RUN,
+    "fmt step command",
+  );
+  const install = stepWith(steps, "name", "Install Rust", where);
+  assert.ok(install.index < fmt.index, "fmt step after Install Rust");
+  const inputs = entries(
+    get(install.step, "with", "Install Rust").children,
+    "Install Rust with",
+  );
+  assert.equal(
+    get(inputs, "components", "Install Rust with").value,
+    FMT_COMPONENTS,
+    "toolchain components",
+  );
+  const rows = fmtRows(text);
+  assert.deepEqual(
+    rows.map((row) => row.fmt),
+    ["true"],
+    "matrix rows setting fmt",
+  );
+  assert.ok(rows[0].platform.startsWith("ubuntu-"), "fmt row is Linux");
+}
+
+test("P11 the rustfmt step runs on the one matrix row that sets fmt", () => {
+  pinFmtStep(WORKFLOW);
+  const FMT_ROW = "            fmt: true\n";
+  const FMT_LEG = `          - platform: ubuntu-26.04\n            clippy: true\n${FMT_ROW}`;
+  const RUN_LINE = `        run: ${FMT_RUN}\n`;
+  // The step's whole block, comment included, up to the blank line after it.
+  const stepStart = WORKFLOW.indexOf("      # File mode on each mod.rs");
+  const stepEnd = WORKFLOW.indexOf("\n\n", stepStart) + 2;
+  assert.ok(stepStart >= 0 && stepEnd > stepStart, "the fmt step block");
+  const block = WORKFLOW.slice(stepStart, stepEnd);
+  const unmoved = WORKFLOW.slice(0, stepStart) + WORKFLOW.slice(stepEnd);
+  const install = "      - name: Install Rust\n";
+  // An image move inside Linux keeps the step; built before any throw.
+  const linuxMove = swap(
+    WORKFLOW,
+    FMT_LEG,
+    FMT_LEG.replace("ubuntu-26.04", "ubuntu-28.04"),
+  );
+  const controls = [
+    [swap(WORKFLOW, FMT_ROW, ""), /matrix rows setting fmt/],
+    [
+      swap(
+        WORKFLOW,
+        FMT_LEG,
+        `${FMT_LEG}          - platform: ubuntu-zz\n${FMT_ROW}`,
+      ),
+      /matrix rows setting fmt/,
+    ],
+    [
+      swap(WORKFLOW, FMT_LEG, FMT_LEG.replace("ubuntu-26.04", "windows-2025")),
+      /fmt row is Linux/,
+    ],
+    [
+      swap(
+        WORKFLOW,
+        "        if: matrix.fmt\n",
+        "        if: matrix.platform == 'ubuntu-26.04'\n",
+      ),
+      /fmt step if/,
+    ],
+    [
+      swap(WORKFLOW, `      - name: ${FMT_NAME}\n`, "      - name: x\n"),
+      /0 steps with name: /,
+    ],
+    [
+      swap(
+        WORKFLOW,
+        RUN_LINE,
+        RUN_LINE.replace(" src-tauri/src/git/remote/mod.rs", ""),
+      ),
+      /fmt step command/,
+    ],
+    [
+      swap(
+        WORKFLOW,
+        RUN_LINE,
+        `        run: >-\n          rustfmt --edition 2021 --check\n          # x\n${FMT_RUN.split(
+          " ",
+        )
+          .slice(4)
+          .map((path) => `          ${path}\n`)
+          .join("")}`,
+      ),
+      /fmt step command/,
+    ],
+    [
+      swap(WORKFLOW, RUN_LINE, `${RUN_LINE}        continue-on-error: true\n`),
+      /fmt step keys/,
+    ],
+    [
+      swap(unmoved, install, `${block}${install}`),
+      /fmt step after Install Rust/,
+    ],
+    [swap(WORKFLOW, FMT_COMPONENTS, "rustfmt"), /toolchain components/],
+  ];
+  assert.doesNotThrow(() => pinFmtStep(linuxMove));
+  for (const [broken, pattern] of controls) {
+    assert.throws(() => pinFmtStep(broken), pattern);
   }
 });

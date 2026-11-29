@@ -8,7 +8,14 @@
    folder's `README.md` inventories sanctioned local modifications.
 2. **Never repo-wide `cargo fmt`** in `src-tauri`. New files only:
    `rustfmt --edition 2021 <that file>` — and never on a `mod.rs` (rustfmt follows
-   `mod` declarations into every child file).
+   `mod` declarations into every child file). Exception: the files under
+   `src-tauri/src/git/{branches,remote,submodule}/` stay rustfmt-clean (CI runs
+   `rustfmt --edition 2021 --check` on their three `mod.rs`, which follows the
+   `mod` lines, writes nothing and exits 1 on a diff); there a child file is
+   formatted with `rustfmt --edition 2021 <that file>`, and a `mod.rs` takes the
+   hunks of `rustfmt --edition 2021 --check < mod.rs` (stdin: follows nothing,
+   writes nothing, exits 0 even on a diff, so count `Diff in`), applied by Edit,
+   never by a writing rustfmt.
 3. **`gd/session/*` branches are filtered from every branch surface** and never deleted —
    the user dogfoods agent sessions on them; deleting one breaks Resume.
 4. **`pnpm lint` is a rewrite, not a check** (`biome check --write` over `src/` AND

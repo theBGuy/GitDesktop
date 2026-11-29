@@ -1378,7 +1378,7 @@ type RemoteRenamePhaseHook = std::sync::Arc<
 #[cfg(test)]
 tokio::task_local! {
     /// Awaited at each [`RemoteRenamePhase`] of the remote rename it is scoped to. Separate
-    /// from [`RENAME_PHASE_HOOK`]: a hook that runs a rename would re-enter that one.
+    /// from `rename::RENAME_PHASE_HOOK`: a hook that runs a rename would re-enter that one.
     static REMOTE_RENAME_PHASE_HOOK: RemoteRenamePhaseHook;
 }
 

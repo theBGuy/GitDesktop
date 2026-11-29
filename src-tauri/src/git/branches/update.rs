@@ -1112,7 +1112,9 @@ mod tests {
         let _override = marker::TestRootOverride::set(&root);
 
         let repo = "C:\\repos\\app";
-        let first = update_worktree_path(repo).await.expect("update path resolves");
+        let first = update_worktree_path(repo)
+            .await
+            .expect("update path resolves");
         assert_eq!(first.parent(), Some(root.as_path()));
         let name = first
             .file_name()
@@ -1125,7 +1127,9 @@ mod tests {
         );
         assert_ne!(
             first,
-            update_worktree_path(repo).await.expect("update path resolves"),
+            update_worktree_path(repo)
+                .await
+                .expect("update path resolves"),
             "two mints in one process must not collide"
         );
     }
@@ -1294,7 +1298,9 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(
-            run(&repo_s, &["rev-parse", "refs/heads/feature"]).await.trim(),
+            run(&repo_s, &["rev-parse", "refs/heads/feature"])
+                .await
+                .trim(),
             feature_tip,
             "a refused update leaves the branch exactly where it was"
         );
@@ -1778,7 +1784,9 @@ mod tests {
 
     /// [`diverged_repo`]'s conflicting twin: both branches rewrite the SAME line of the
     /// seed file, so their merge stops with unmerged entries instead of succeeding.
-    async fn conflicting_repo(tag: &str) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+    async fn conflicting_repo(
+        tag: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
         let (guard, base_dir) = temp_base(tag);
         let repo = base_dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -1846,7 +1854,9 @@ mod tests {
             )
         );
         assert_eq!(
-            run(&repo_s, &["rev-parse", "refs/heads/feature"]).await.trim(),
+            run(&repo_s, &["rev-parse", "refs/heads/feature"])
+                .await
+                .trim(),
             feature_tip,
             "the abort leaves the branch exactly where it was"
         );
@@ -1921,7 +1931,9 @@ mod tests {
             "git's own report rides along: {message}"
         );
         assert_eq!(
-            run(&repo_s, &["rev-parse", "refs/heads/feature"]).await.trim(),
+            run(&repo_s, &["rev-parse", "refs/heads/feature"])
+                .await
+                .trim(),
             feature_tip,
             "the abort leaves the branch exactly where it was"
         );
@@ -1987,7 +1999,9 @@ mod tests {
             "git's own report rides along: {message}"
         );
         assert_eq!(
-            run(&repo_s, &["rev-parse", "refs/heads/feature"]).await.trim(),
+            run(&repo_s, &["rev-parse", "refs/heads/feature"])
+                .await
+                .trim(),
             feature_tip,
             "a failed merge leaves the branch exactly where it was"
         );
@@ -2012,7 +2026,11 @@ mod tests {
 
         // `--amend` REPLACES the base tip rather than advancing it, so the pinned
         // commit stops being an ancestor — the only move that invalidates the plan.
-        run(&repo_s, &["commit", "-q", "--amend", "-m", "base work, reworded"]).await;
+        run(
+            &repo_s,
+            &["commit", "-q", "--amend", "-m", "base work, reworded"],
+        )
+        .await;
         let moved_base = run(&repo_s, &["rev-parse", &format!("{main}^{{commit}}")])
             .await
             .trim()
@@ -2045,7 +2063,9 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(
-            run(&repo_s, &["rev-parse", "refs/heads/feature"]).await.trim(),
+            run(&repo_s, &["rev-parse", "refs/heads/feature"])
+                .await
+                .trim(),
             feature_tip,
             "a refused update leaves the branch exactly where it was"
         );
@@ -2101,7 +2121,9 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(
-            run(&repo_s, &["rev-parse", "refs/heads/feature"]).await.trim(),
+            run(&repo_s, &["rev-parse", "refs/heads/feature"])
+                .await
+                .trim(),
             feature_tip,
             "a refused update leaves the branch exactly where it was"
         );
@@ -2242,7 +2264,9 @@ mod tests {
         // have written `Merge commit '<sha>'` here instead.
         let subject = run(&repo_s, &["log", "-1", "--format=%s", &merged_tip]).await;
         assert!(
-            subject.trim().starts_with(&format!("Merge branch '{main}'")),
+            subject
+                .trim()
+                .starts_with(&format!("Merge branch '{main}'")),
             "git's own merge subject survives: {subject}"
         );
         assert!(!tmp.exists(), "the throwaway worktree is torn down");

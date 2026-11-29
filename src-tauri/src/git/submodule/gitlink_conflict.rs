@@ -797,11 +797,7 @@ mod tests {
         let date = commit.committed_at.as_bytes();
         let zone_ok = (date.len() == 20 && date[19] == b'Z')
             || (date.len() == 25 && matches!(date[19], b'+' | b'-'));
-        assert!(
-            zone_ok && date[10] == b'T',
-            "{}",
-            commit.committed_at
-        );
+        assert!(zone_ok && date[10] == b'T', "{}", commit.committed_at);
         assert_eq!(theirs.commit.as_ref().unwrap().subject, "two");
         assert_eq!(ours.plan, Some(SubmoduleCheckoutPlan::CheckOut));
         assert_eq!(theirs.plan, Some(SubmoduleCheckoutPlan::AlreadyThere));

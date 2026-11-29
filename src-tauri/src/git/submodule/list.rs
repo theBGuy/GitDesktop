@@ -115,7 +115,10 @@ fn status_failure_reason(out: &GitOutput) -> String {
 /// `submodule status` output read against the index's gitlink paths, one row each in
 /// order: the flag, the sha and the describe per path. None is any other pairing, or
 /// text left over.
-pub(super) fn paired_rows<'a>(mut text: &'a str, paths: &[String]) -> Option<Vec<(char, &'a str, &'a str)>> {
+pub(super) fn paired_rows<'a>(
+    mut text: &'a str,
+    paths: &[String],
+) -> Option<Vec<(char, &'a str, &'a str)>> {
     let mut rows = Vec::with_capacity(paths.len());
     for path in paths {
         let (flag, sha, describe, rest) = paired_status(text, path)?;

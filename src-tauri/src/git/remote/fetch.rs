@@ -76,7 +76,11 @@ mod tests {
         run(&work_s, &["push", "-q", "-u", "origin", "doomed"]).await;
 
         for name in ["clone", "control"] {
-            run(&base_s, &["-c", "core.autocrlf=false", "clone", "-q", &url, name]).await;
+            run(
+                &base_s,
+                &["-c", "core.autocrlf=false", "clone", "-q", &url, name],
+            )
+            .await;
             let c = base.join(name).to_string_lossy().into_owned();
             run(&c, &["config", "fetch.pruneTags", "true"]).await;
             // A tag the origin does not carry, which is what makes it prunable.

@@ -1590,7 +1590,11 @@ mod tests {
         let repo = base.to_string_lossy().into_owned();
         init_repo(&repo, "r.txt").await;
         run(&repo, &["remote", "add", "origin", &repo]).await;
-        run(&repo, &["update-ref", "refs/remotes/origin/GD/Session/x", "HEAD"]).await;
+        run(
+            &repo,
+            &["update-ref", "refs/remotes/origin/GD/Session/x", "HEAD"],
+        )
+        .await;
         let head = run(&repo, &["symbolic-ref", "HEAD"]).await;
         assert!(run(&repo, &["for-each-ref", "refs/heads/GD/Session/x"])
             .await
@@ -1618,7 +1622,11 @@ mod tests {
         let repo = base.to_string_lossy().into_owned();
         init_repo(&repo, "r.txt").await;
         run(&repo, &["remote", "add", "origin", &repo]).await;
-        run(&repo, &["update-ref", "refs/remotes/origin/GD/Session/x", "HEAD"]).await;
+        run(
+            &repo,
+            &["update-ref", "refs/remotes/origin/GD/Session/x", "HEAD"],
+        )
+        .await;
         let head = run(&repo, &["symbolic-ref", "HEAD"]).await;
         let refs = run(&repo, &["for-each-ref", "refs/heads"]).await;
         let result = git_checkout_remote_branch_core(

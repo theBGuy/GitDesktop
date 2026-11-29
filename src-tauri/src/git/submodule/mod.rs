@@ -2111,7 +2111,12 @@ mod tests {
     }
 
     /// Unmerged `libs/dep` stages from three trees, with no merge machinery involved.
-    pub(super) async fn conflict_at(host: &str, base: Option<&str>, ours: Option<&str>, theirs: Option<&str>) {
+    pub(super) async fn conflict_at(
+        host: &str,
+        base: Option<&str>,
+        ours: Option<&str>,
+        theirs: Option<&str>,
+    ) {
         let base_tree = tree_with(host, base).await;
         let theirs_tree = tree_with(host, theirs).await;
         // Last, so the index read-tree merges into is the ours tree.
@@ -2141,7 +2146,11 @@ mod tests {
             .expect("pick plan read")
     }
 
-    pub(super) async fn pick(host: &str, sha: &str, expected: &str) -> AppResult<SubmodulePickOutcome> {
+    pub(super) async fn pick(
+        host: &str,
+        sha: &str,
+        expected: &str,
+    ) -> AppResult<SubmodulePickOutcome> {
         git_submodule_set_commit_core(&AppState::default(), host, "libs/dep", sha, expected).await
     }
 

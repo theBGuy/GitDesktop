@@ -7,7 +7,11 @@ pub(crate) const UPSTREAM_WRITE_FAILED: &str = "unable to write upstream branch 
 /// Redoes one `branch.<name>` section edit whose ref change already landed, counting
 /// "no such section" as done: the branch had no settings, or another writer already
 /// handled them. `false` (logged) leaves the caller's own verdict to speak.
-pub(super) async fn repair_branch_section(held: &ConfigWriteHeld, repo_path: &str, args: &[&str]) -> bool {
+pub(super) async fn repair_branch_section(
+    held: &ConfigWriteHeld,
+    repo_path: &str,
+    args: &[&str],
+) -> bool {
     match run_git_config_write_held(held, repo_path, args, DEFAULT_TIMEOUT).await {
         Ok(out) if out.code == 0 || out.stderr.contains("no such section") => true,
         Ok(out) => {
