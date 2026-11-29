@@ -1,0 +1,2448 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use crate::error::{AppError, AppResult};
+use crate::git::commit::short_oid;
+use crate::git::conflict::{
+    conflict_rel_path, refuse_linked_path, unmerged_entries, UnmergedEntry, GITLINK_MODE,
+    NOT_CONFLICTED_REFUSAL,
+};
+use crate::git::runner::{
+    acquire_repo_lock, config_lock_busy, holder_label, is_config_lock_contention, run_git,
+    run_git_config_write, run_git_config_write_held, run_git_raw, run_git_raw_index_retry,
+    run_git_raw_input, with_config_write_lock, GitOutput, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT,
+    NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
+};
+use crate::git::types::{
+    CommitSummary, Submodule, SubmoduleChanges, SubmoduleCheckout, SubmoduleCommit,
+    SubmoduleRemoveOutcome,
+};
+use crate::state::AppState;
+
+mod changes;
+mod commits;
+mod detach_stage;
+mod fetch;
+mod gitlink_conflict;
+mod list;
+mod manage;
+mod pick;
+mod refs;
+mod update;
+
+pub use changes::*;
+pub use commits::*;
+use detach_stage::*;
+pub use fetch::*;
+pub use gitlink_conflict::*;
+pub use list::*;
+pub use manage::*;
+pub use pick::*;
+pub use refs::*;
+pub use update::*;
+
+/// Belongs on EVERY `status --porcelain` probe here whose emptiness is read as
+/// "clean": `status.showUntrackedFiles=no` otherwise suppresses the `??` lines and
+/// empties the answer while the worktree is dirty (measured, git 2.51.1). All three such
+/// probes — the remove path's submodule-worktree check, `submodule_checkout_state` in
+/// `gitlink_conflict` and `manage::refuse_unsettled_gitmodules` — carry it.
+const UNTRACKED_NORMAL: &str = "--untracked-files=normal";
+
+/// A caller-supplied path that git will resolve inside the repo. Rejected before
+/// it reaches argv: a leading `-` parses as an option, and an absolute or
+/// `..`-escaping path would place the submodule outside the working tree.
+/// Backslashes never appear in git's own output, so they can only be hand-typed.
+///
+/// `.` segments are refused alongside `..` because they retarget without escaping:
+/// as a module-data name, `x/.` stays inside the modules subtree yet resolves to
+/// SIBLING `x`. Split on `/` rather than `Path::components`, which normalizes a
+/// trailing `.` away entirely and would report `x/.` as one clean Normal component.
+fn validate_repo_relative(path: &str, label: &str) -> AppResult<()> {
+    let escapes = path.is_empty()
+        || path.starts_with('-')
+        || path.contains('\\')
+        || path.starts_with('/')
+        || Path::new(path).is_absolute()
+        || has_drive_prefix(path)
+        || path.split('/').any(|seg| seg == ".." || seg == ".");
+    if escapes {
+        return Err(AppError::InvalidArgument(format!(
+            "Invalid {label} \"{path}\" — it must be a forward-slash path inside this \
+             repository (for example libs/dep), without \".\" or \"..\" segments, a \
+             leading \"-\", or a drive prefix."
+        )));
+    }
+    Ok(())
+}
+
+/// A Windows drive prefix — `C:/windows` (drive-absolute) or `c:relative` (relative
+/// to that drive's current directory). Refused on EVERY platform rather than behind
+/// a `cfg`: `Path::is_absolute` reads `C:/windows` as a plain relative path on Unix,
+/// and these paths reach the validator from `.gitmodules`, which is untrusted repo
+/// content that travels between hosts — what a repo is allowed to contain must not
+/// depend on which OS opens it.
+fn has_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// A value that rides in an argv option slot; only the option-injection shape is
+/// refused, since git validates URLs and branch names itself.
+fn validate_option_value(value: &str, label: &str) -> AppResult<()> {
+    if value.is_empty() || value.starts_with('-') {
+        return Err(AppError::InvalidArgument(format!(
+            "Invalid {label} \"{value}\" — it can't be empty or start with \"-\"."
+        )));
+    }
+    Ok(())
+}
+
+/// One submodule's `.gitmodules` metadata.
+struct ModuleEntry {
+    name: String,
+    url: String,
+    branch: Option<String>,
+    update: Option<String>,
+}
+
+/// `.gitmodules` keyed by the configured path. A repo can carry a gitlink with no
+/// section at all, and the file may be missing everywhere [`gitmodules_source`] looks
+/// (an unborn HEAD included): git's "no key matched" is an empty map, leaving the
+/// status-derived list intact. Any other failure (a corrupt file) is an Err, never a
+/// map that reads as "no entries".
+async fn gitmodules_entries(repo_path: &str) -> AppResult<HashMap<String, ModuleEntry>> {
+    let Some([flag, source]) = gitmodules_source(repo_path).await? else {
+        return Ok(HashMap::new());
+    };
+    let out = run_git_raw(
+        Some(repo_path),
+        &[
+            "config",
+            &flag,
+            &source,
+            "-z",
+            "--get-regexp",
+            r"^submodule\.",
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    let Some(out) = config_answer(out)? else {
+        return Ok(HashMap::new());
+    };
+    // `-z` emits `key\nvalue\0` records, so a section name containing spaces or a
+    // value containing newlines still parses unambiguously.
+    let text = out.stdout_lossy();
+    type Fields = (Option<String>, String, Option<String>, Option<String>);
+    let mut by_name: HashMap<String, Fields> = HashMap::new();
+    for record in text.split('\0').filter(|r| !r.is_empty()) {
+        let (key, value) = record.split_once('\n').unwrap_or((record, ""));
+        let Some(rest) = key.strip_prefix("submodule.") else {
+            continue;
+        };
+        // The field is the LAST dot-separated token: section names routinely
+        // contain dots (a `libs/foo.bar` path is its own default name).
+        let Some((name, field)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        let slot = by_name.entry(name.to_string()).or_default();
+        match field {
+            "path" => slot.0 = Some(value.to_string()),
+            "url" => slot.1 = value.to_string(),
+            "branch" => slot.2 = Some(value.to_string()),
+            "update" => slot.3 = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    Ok(by_name
+        .into_iter()
+        .filter_map(|(name, (path, url, branch, update))| {
+            Some((
+                path?,
+                ModuleEntry {
+                    name,
+                    url,
+                    branch,
+                    update,
+                },
+            ))
+        })
+        .collect())
+}
+
+/// The `git config` source flag and value for `.gitmodules`, where git's own submodule
+/// code reads it (submodule-config.c `config_from_gitmodules`, v2.51.1): `if
+/// (file_exists(file)) config_source.file = file; else if (repo_get_oid(repo,
+/// GITMODULES_INDEX, &oid) >= 0 || repo_get_oid(repo, GITMODULES_HEAD, &oid) >= 0)
+/// config_source.blob = ...`. `file_exists` is an lstat, so anything at the path takes
+/// the file arm; an unstaged deletion reads the index copy. None when no source has one.
+async fn gitmodules_source(repo_path: &str) -> AppResult<Option<[String; 2]>> {
+    let file = Path::new(repo_path).join(".gitmodules");
+    if tokio::fs::symlink_metadata(&file).await.is_ok() {
+        return Ok(Some(["-f".into(), ".gitmodules".into()]));
+    }
+    for name in [":.gitmodules", "HEAD:.gitmodules"] {
+        let args = ["rev-parse", "--verify", "-q", name];
+        let out = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+        // `-q` turns an unresolvable name into a silent exit 1 (measured, git 2.51.1).
+        if out.code == 1 && out.stderr.trim().is_empty() {
+            continue;
+        }
+        let oid = out.exit_verdict()?.stdout_lossy().trim().to_string();
+        return Ok(Some(["--blob".into(), oid]));
+    }
+    Ok(None)
+}
+
+/// A config read's verdict: exit 0 = its output; exit 1 with nothing on stderr = no
+/// key matched (a missing file or section reads the same, measured git 2.51.1);
+/// anything else (a corrupt file, not a repository: exit 128) is an Err.
+fn config_answer(out: GitOutput) -> AppResult<Option<GitOutput>> {
+    if out.code == 1 && out.stderr.trim().is_empty() {
+        return Ok(None);
+    }
+    out.exit_verdict().map(Some)
+}
+
+/// The index's gitlink paths in index order, a conflicted one once. A path that isn't
+/// UTF-8 has no exact spelling here, and a caller would walk its lossy one: the read
+/// fails instead.
+async fn gitlink_paths(repo_path: &str) -> AppResult<Vec<String>> {
+    let gitlinks = gitlink_index(repo_path).await?;
+    Ok(gitlinks.into_iter().map(|(path, _)| path).collect())
+}
+
+/// [`gitlink_paths`] with each path's sha: stage 0's, or a conflicted path's first
+/// stage's.
+async fn gitlink_index(repo_path: &str) -> AppResult<Vec<(String, String)>> {
+    let listing = run_git_raw(Some(repo_path), &["ls-files", "-s", "-z"], DEFAULT_TIMEOUT)
+        .await?
+        .exit_verdict()?
+        .stdout;
+    let mut gitlinks: Vec<(String, String)> = Vec::new();
+    for record in listing.split(|byte| *byte == 0) {
+        if !record.starts_with(b"160000 ") {
+            continue;
+        }
+        let record = std::str::from_utf8(record).map_err(|_| {
+            AppError::InvalidArgument(
+                "Couldn't read the submodules: git listed a submodule path that isn't UTF-8."
+                    .into(),
+            )
+        })?;
+        gitlinks.extend(
+            gitlink_records(record).map(|(path, sha, _)| (path.to_string(), sha.to_string())),
+        );
+    }
+    gitlinks.dedup_by(|later, earlier| later.0 == earlier.0);
+    Ok(gitlinks)
+}
+
+/// How much of a failed inner read's stderr line the pane shows.
+const SUBMODULE_REASON_CAP: usize = 300;
+
+/// The checkout state from an lstat of the gitlink path's final component (the
+/// resolver refuses a link on the way before it): git run through a link reads the
+/// link's target, a repository outside the parent. Only NotFound is missing; any
+/// other failure, the `.git` probe's included, is unreadable with its message.
+fn checkout_from_probe(
+    probe: std::io::Result<std::fs::Metadata>,
+    has_git: impl FnOnce() -> std::io::Result<bool>,
+) -> (SubmoduleCheckout, Option<String>) {
+    match probe {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (SubmoduleCheckout::Missing, None),
+        Err(e) => (
+            SubmoduleCheckout::Unreadable,
+            Some(format!("couldn't read the submodule folder: {e}")),
+        ),
+        // An lstat reports a link (a junction too) as not a directory.
+        Ok(meta) if !meta.is_dir() => (SubmoduleCheckout::Replaced, None),
+        Ok(_) => match has_git() {
+            Ok(true) => (SubmoduleCheckout::Ok, None),
+            Ok(false) => (SubmoduleCheckout::NotInitialized, None),
+            Err(e) => (
+                SubmoduleCheckout::Unreadable,
+                Some(format!("couldn't read the submodule's .git: {e}")),
+            ),
+        },
+    }
+}
+
+use child_repo::ChildRepo;
+
+/// [`ChildRepo::resolve`] for the callers that report the checkout state: Some exactly
+/// when the state is `Ok`.
+async fn child_gate(
+    repo_path: &str,
+    worktree: &Path,
+) -> (Option<ChildRepo>, SubmoduleCheckout, Option<String>) {
+    match ChildRepo::resolve(repo_path, worktree).await {
+        Ok(child) => (Some(child), SubmoduleCheckout::Ok, None),
+        Err((checkout, reason)) => (None, checkout, reason),
+    }
+}
+
+/// A refusal's clause for a folder that didn't resolve to its own repository.
+fn unusable_why(checkout: SubmoduleCheckout, reason: Option<&str>) -> String {
+    match (checkout, reason) {
+        (SubmoduleCheckout::Unreadable, Some(reason)) => format!("git couldn't read it: {reason}"),
+        _ => "it isn't checked out here".to_string(),
+    }
+}
+
+/// The only home of child-side git: its fields are private to this module, so nothing
+/// else can build a [`ChildRepo`], and every spawn inside a submodule runs through its
+/// methods (`child_side_git_goes_through_child_repo` pins the rest of the module).
+mod child_repo {
+    use std::path::{Component, Path, PathBuf};
+    use std::time::Duration;
+
+    use super::{
+        checkout_from_probe, nonempty_reason, single_value, unreadable_reason, LOSSY,
+        NOT_A_REPOSITORY, NOT_UTF8_PATH, NO_LAZY_FETCH,
+    };
+    use crate::error::AppResult;
+    use crate::git::runner::{
+        run_git_raw, run_git_raw_env, run_git_raw_input_env, GitOutput, DEFAULT_TIMEOUT,
+    };
+    use crate::git::types::SubmoduleCheckout;
+
+    /// Why a folder isn't usable: its checkout state, and git's or the check's line.
+    pub(super) type Unusable = (SubmoduleCheckout, Option<String>);
+
+    /// The submodule folder's own repository: found by git's own discovery from the
+    /// folder (stopped at the folder's parent, so git's ownership and format checks
+    /// apply) and accepted only when it is not the parent's repository (another common
+    /// dir), git takes the folder as its work tree, and the repository names the folder
+    /// itself: its git dir is the folder's `.git` directory in place, or its own
+    /// `core.worktree` points back. A gitfile alone is the folder's claim, which any
+    /// folder can make about any repository. Every child-side git then runs pinned
+    /// (`--git-dir=<dir>/`, `--work-tree`) and never discovers. The trailing slash is
+    /// the guard: with a file at the pinned path git exits 128 instead of following it
+    /// as a gitfile (measured: git 2.51.1 on Windows; 2.39.5, 2.43.0 and 2.47.3 on
+    /// Linux). Resolved again after every lock wait, just before each checkout, and
+    /// by every report that says where the folder's checkout is. Out of reach by
+    /// design: a link or junction put in place of the pinned directory, or its contents
+    /// replaced in place, between a resolve and a spawn (git reads what is there); and an
+    /// inherited `GIT_DIR` / `GIT_WORK_TREE` in the app's own environment, which the
+    /// app-wide runner policy owns, not this module.
+    #[derive(Debug)]
+    pub(super) struct ChildRepo {
+        folder: String,
+        git_dir: String,
+        git_dir_arg: String,
+        work_tree_arg: String,
+    }
+
+    impl ChildRepo {
+        /// [`checkout_from_probe`], then the one discovering read, the only source of a
+        /// pin: a pinned call skips git's ownership check (measured, git 2.51.1). git's
+        /// discovery miss is `NotInitialized`; any other failure, and an answer naming
+        /// the parent's repository, another work tree, or a repository that doesn't name
+        /// the folder (V3), is `Unreadable` with its line. The git dir, common dir and
+        /// work tree are three discovering reads, each less exactly one trailing newline,
+        /// since a folder path may hold or end in CR or LF. V3 costs a gitfile layout one
+        /// more spawn; the own `.git` directory needs none. A link or junction at any
+        /// component between the parent's root and the folder is `Replaced`, as one at
+        /// the folder is: either way the path doesn't reach a folder of the parent, and
+        /// git run through it reads the link's target. A path git prints that holds the
+        /// lossy decode's marker is `Unreadable`, never compared.
+        pub(super) async fn resolve(
+            repo_path: &str,
+            worktree: &Path,
+        ) -> Result<ChildRepo, Unusable> {
+            match linked_on_the_way(repo_path, worktree) {
+                Ok(false) => {}
+                Ok(true) => return Err((SubmoduleCheckout::Replaced, None)),
+                Err(e) => {
+                    return Err(unreadable(format!(
+                        "couldn't read the submodule's path: {e}"
+                    )))
+                }
+            }
+            let probed = checkout_from_probe(std::fs::symlink_metadata(worktree), || {
+                worktree.join(".git").try_exists()
+            });
+            if probed.0 != SubmoduleCheckout::Ok {
+                return Err(probed);
+            }
+            let folder = worktree.to_string_lossy().into_owned();
+            let ceiling = worktree
+                .parent()
+                .map(|parent| parent.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let env = [
+                ("GIT_CEILING_DIRECTORIES", ceiling.as_str()),
+                NO_LAZY_FETCH[0],
+            ];
+            // One value per spawn: a path holding a newline shifts the lines of a
+            // multi-value answer.
+            let flags = ["--git-dir", "--git-common-dir", "--show-toplevel"];
+            let mut answers: [String; 3] = Default::default();
+            for (answer, flag) in answers.iter_mut().zip(flags) {
+                let args = ["rev-parse", "--path-format=absolute", flag];
+                *answer = match run_git_raw_env(Some(&folder), &args, &env, DEFAULT_TIMEOUT).await {
+                    Ok(out) if out.code == 0 => single_value(&out.stdout_lossy()).to_string(),
+                    Ok(out) if out.stderr.trim() == NOT_A_REPOSITORY => {
+                        return Err((SubmoduleCheckout::NotInitialized, None))
+                    }
+                    Ok(out) => return Err(unreadable(unreadable_reason(&out.stderr, out.code))),
+                    Err(e) => return Err(unreadable(nonempty_reason(e.to_string()))),
+                };
+            }
+            let [git_dir, common_dir, toplevel] = answers.each_ref().map(String::as_str);
+            let parent_args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+            let parent = match run_git_raw(Some(repo_path), &parent_args, DEFAULT_TIMEOUT).await {
+                Ok(out) if out.code == 0 => out.stdout_lossy(),
+                Ok(out) => return Err(unreadable(unreadable_reason(&out.stderr, out.code))),
+                Err(e) => return Err(unreadable(nonempty_reason(e.to_string()))),
+            };
+            let parent = single_value(&parent);
+            if [git_dir, common_dir, toplevel, parent]
+                .iter()
+                .any(|path| path.contains(LOSSY))
+            {
+                return Err(unreadable(NOT_UTF8_PATH.into()));
+            }
+            // The COMMON dir: the one compare that also catches the parent's linked
+            // worktree admin dirs, and both again when the parent is itself linked.
+            if same_dir(common_dir, parent)? {
+                return Err(unreadable(
+                    "its .git names this repository's own git directory".into(),
+                ));
+            }
+            if !same_dir(toplevel, &folder)? {
+                return Err(unreadable(format!(
+                    "its .git names a repository checked out at {toplevel}"
+                )));
+            }
+            let git_dir_arg = format!("--git-dir={}/", git_dir.trim_end_matches('/'));
+            // V3, asked without the folder's `.git` entry: from the parent's root, pinned
+            // to the git dir alone, git answers with the folder only when `core.worktree`
+            // names it; with none it answers with the cwd.
+            if !own_git_dir(git_dir, &folder)? {
+                let args = [
+                    git_dir_arg.as_str(),
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--show-toplevel",
+                ];
+                let named = match run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await {
+                    Ok(out) if out.code == 0 => out.stdout_lossy(),
+                    Ok(out) => return Err(unreadable(unreadable_reason(&out.stderr, out.code))),
+                    Err(e) => return Err(unreadable(nonempty_reason(e.to_string()))),
+                };
+                let named = single_value(&named);
+                if named.contains(LOSSY) {
+                    return Err(unreadable(NOT_UTF8_PATH.into()));
+                }
+                if !same_dir(named, &folder)? {
+                    return Err(unreadable(NOT_ITS_WORK_TREE.into()));
+                }
+            }
+            Ok(ChildRepo {
+                git_dir_arg,
+                work_tree_arg: format!("--work-tree={folder}"),
+                git_dir: git_dir.to_string(),
+                folder,
+            })
+        }
+
+        /// The folder as the parent joined it: a lock key, a credential lookup's cwd,
+        /// an on-disk walk's root. Never a git cwd outside this module.
+        pub(super) fn folder(&self) -> &str {
+            &self.folder
+        }
+
+        /// The resolved git dir, absolute.
+        pub(super) fn git_dir(&self) -> &str {
+            &self.git_dir
+        }
+
+        /// Whether a later resolve found the same repository.
+        pub(super) fn same_repo(&self, other: &ChildRepo) -> bool {
+            self.git_dir == other.git_dir
+        }
+
+        /// `args` behind the pin, one argv element each, so no path can read as an
+        /// option. The git dir ends in a separator, so a file put where that directory
+        /// was is refused (exit 128) rather than followed as a gitfile.
+        fn argv<'a>(&'a self, args: &[&'a str]) -> Vec<&'a str> {
+            let mut argv = vec![self.git_dir_arg.as_str(), self.work_tree_arg.as_str()];
+            argv.extend_from_slice(args);
+            argv
+        }
+
+        /// A read under [`NO_LAZY_FETCH`].
+        pub(super) async fn read(&self, args: &[&str]) -> AppResult<GitOutput> {
+            self.run_env(args, None, &NO_LAZY_FETCH, DEFAULT_TIMEOUT)
+                .await
+        }
+
+        /// A raw run with no env of its own: the checkout, and the reads that never
+        /// took [`NO_LAZY_FETCH`]. The folder stays the cwd, which `submodule status`
+        /// and `submodule update` need even when pinned (measured).
+        pub(super) async fn run(&self, args: &[&str], timeout: Duration) -> AppResult<GitOutput> {
+            run_git_raw(Some(&self.folder), &self.argv(args), timeout).await
+        }
+
+        /// A raw run with stdin and env.
+        pub(super) async fn run_env(
+            &self,
+            args: &[&str],
+            input: Option<&str>,
+            env: &[(&str, &str)],
+            timeout: Duration,
+        ) -> AppResult<GitOutput> {
+            run_git_raw_input_env(Some(&self.folder), &self.argv(args), input, env, timeout).await
+        }
+
+        /// The fetch: `run_git_with_creds_once` puts its credential pairs ahead of this
+        /// argv and hands the same argv to its ambient retry, so both spawns carry the pin.
+        pub(super) async fn fetch(
+            &self,
+            cred: &[String],
+            args: &[&str],
+            timeout: Duration,
+        ) -> AppResult<GitOutput> {
+            crate::git::remote::run_git_with_creds_once(
+                &self.folder,
+                cred,
+                &self.argv(args),
+                timeout,
+            )
+            .await
+        }
+    }
+
+    /// V3's refusal clause.
+    const NOT_ITS_WORK_TREE: &str =
+        "its .git names a repository that doesn't name this folder as its work tree (core.worktree)";
+
+    fn unreadable(reason: String) -> Unusable {
+        (SubmoduleCheckout::Unreadable, Some(reason))
+    }
+
+    /// Both paths canonicalized, which folds Windows 8.3 names, case and junctions; a
+    /// path that can't be canonicalized refuses, never reads as "different".
+    fn same_dir(a: &str, b: &str) -> Result<bool, Unusable> {
+        Ok(canonical(a)? == canonical(b)?)
+    }
+
+    /// V3's arm (a): the git dir, canonicalized, is a `.git` directly inside the folder.
+    /// Never `canonicalize(folder/.git)`, which follows a link put there. The name is
+    /// compared exactly: canonicalize returns the on-disk spelling, and git creates
+    /// `.git`; any other spelling takes arm (b).
+    pub(super) fn own_git_dir(git_dir: &str, folder: &str) -> Result<bool, Unusable> {
+        let dir = canonical(git_dir)?;
+        let named = dir.file_name().is_some_and(|name| name == ".git");
+        Ok(named && dir.parent() == Some(canonical(folder)?.as_path()))
+    }
+
+    /// Whether a component between the parent's root and the folder, the folder itself
+    /// excluded (the probe's lstat answers for it), is a link or junction. A folder
+    /// that isn't a plain path below the root is an error, never "no link".
+    fn linked_on_the_way(repo_path: &str, worktree: &Path) -> std::io::Result<bool> {
+        let not_plain = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "it isn't a plain path inside the repository",
+            )
+        };
+        let rel = worktree.strip_prefix(repo_path).map_err(|_| not_plain())?;
+        let mut segments = Vec::new();
+        for component in rel.components() {
+            match component {
+                Component::Normal(segment) => {
+                    segments.push(segment.to_str().ok_or_else(not_plain)?)
+                }
+                _ => return Err(not_plain()),
+            }
+        }
+        crate::git::ops::linked_component(repo_path, &segments.join("/"), false)
+    }
+
+    fn canonical(path: &str) -> Result<PathBuf, Unusable> {
+        std::fs::canonicalize(path).map_err(|e| unreadable(format!("couldn't read {path}: {e}")))
+    }
+}
+
+/// git's discovery miss under the runner's LC_ALL=C (git 2.51.1). A `.git` file naming
+/// a missing directory prints its own line instead, which stays `Unreadable`.
+const NOT_A_REPOSITORY: &str =
+    "fatal: not a git repository (or any of the parent directories): .git";
+
+/// The lossy decode's replacement character. Output git printed that holds it has no
+/// exact spelling here, so it is never used as a path, argument, key or shown name; a
+/// genuine U+FFFD in a name degrades the same way, which is safe.
+const LOSSY: char = '\u{FFFD}';
+
+/// The resolver's refusal for a printed path holding [`LOSSY`].
+const NOT_UTF8_PATH: &str = "git printed a path that isn't UTF-8";
+
+/// A child-side read never fetches: a full id in a partial clone otherwise fetches from
+/// the promisor inside the read. Honoured from git 2.45.0 and the 2.39.4+ security
+/// releases, as in blob_sizes.rs. Never on the checkout or the fetch.
+const NO_LAZY_FETCH: [(&str, &str); 1] = [("GIT_NO_LAZY_FETCH", "1")];
+
+/// The index's stage-0 gitlink at exactly `path`; a pathspec naming a directory also
+/// lists the entries under it. A failed read (no repository, an unreadable index) is
+/// an Err carrying git's stderr, never None, which would read as "no gitlink here".
+pub(crate) async fn index_gitlink(
+    repo_path: &str,
+    path: &str,
+    spec: &str,
+) -> AppResult<Option<String>> {
+    let out = run_git_raw(
+        Some(repo_path),
+        &["ls-files", "-s", "-z", "--", spec],
+        DEFAULT_TIMEOUT,
+    )
+    .await?
+    .exit_verdict()?;
+    Ok(
+        gitlink_records(&out.stdout_lossy()).find_map(|(rec_path, sha, stage)| {
+            (rec_path == path && stage == "0").then(|| sha.to_string())
+        }),
+    )
+}
+
+/// Whether the index records a gitlink at exactly `path` at ANY stage: a conflicted
+/// submodule has stages 1-3 and no stage 0. A failed read is an Err.
+async fn gitlink_recorded(repo_path: &str, path: &str, spec: &str) -> AppResult<bool> {
+    let out = run_git_raw(
+        Some(repo_path),
+        &["ls-files", "-s", "-z", "--", spec],
+        DEFAULT_TIMEOUT,
+    )
+    .await?
+    .exit_verdict()?;
+    Ok(gitlink_records(&out.stdout_lossy()).any(|(rec_path, _, _)| rec_path == path))
+}
+
+/// The gitlinks of an `ls-files -s -z` listing, as `(path, sha, stage)`.
+fn gitlink_records(listing: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    // `<mode> <sha> <stage>\t<path>`
+    listing.split('\0').filter_map(|record| {
+        let (meta, path) = record.split_once('\t')?;
+        let mut meta = meta.split(' ');
+        let (mode, sha, stage) = (meta.next()?, meta.next()?, meta.next()?);
+        (mode == "160000").then_some((path, sha, stage))
+    })
+}
+
+/// HEAD's gitlink at exactly `path`. None for a HEAD tree without one, or when the
+/// read failed and [`crate::git::history::unborn_head`] confirms HEAD is unborn; any
+/// other failure (a broken HEAD, no repository) is an Err, never a "before" of none.
+/// A broken HEAD errs on git 2.43+ only: older git reads it as unborn (Ok(None)).
+async fn head_gitlink(repo_path: &str, path: &str, spec: &str) -> AppResult<Option<String>> {
+    let Some(out) = crate::git::history::read_unless_unborn(
+        repo_path,
+        &["ls-tree", "-z", "HEAD", "--", spec],
+        DEFAULT_TIMEOUT,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    // `<mode> <type> <sha>\t<path>`
+    Ok(out.stdout_lossy().split('\0').find_map(|record| {
+        let (meta, rec_path) = record.split_once('\t')?;
+        let mut meta = meta.split(' ');
+        let (mode, _kind, sha) = (meta.next()?, meta.next()?, meta.next()?);
+        (rec_path == path && mode == "160000").then(|| sha.to_string())
+    }))
+}
+
+async fn submodule_is_shallow(child: &ChildRepo) -> Option<bool> {
+    let out = child
+        .read(&["rev-parse", "--is-shallow-repository"])
+        .await
+        .ok()?
+        .exit_verdict()
+        .ok()?;
+    out.stdout_lossy().trim().parse().ok()
+}
+
+/// A full object id (40 or 64 hex): the only shape a sha reaches argv in.
+fn is_full_oid(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The failed inner read's first non-empty stderr line, capped; git's exit code
+/// when stderr says nothing.
+fn unreadable_reason(stderr: &str, code: i32) -> String {
+    match stderr.lines().map(str::trim).find(|line| !line.is_empty()) {
+        Some(line) => line.chars().take(SUBMODULE_REASON_CAP).collect(),
+        None => format!("git exited with code {code}"),
+    }
+}
+
+/// A spawn error or timeout's own message, never empty.
+fn nonempty_reason(message: String) -> String {
+    if message.trim().is_empty() {
+        "git could not run in the submodule".to_string()
+    } else {
+        message
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Called as the accept it is scoped to starts waiting for the submodule's own working
+    /// tree, so a test can move the parent's stages during that wait.
+    static CHILD_WAIT_HOOK: Arc<dyn Fn() + Send + Sync>;
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Awaited between a stage write's lock refusal and its retry, so a test can
+    /// release the lock and move the pointer there.
+    static STAGE_RETRY_HOOK: PickLandedHook;
+}
+
+#[cfg(test)]
+async fn stage_retry_hook() {
+    if let Ok(hook) = STAGE_RETRY_HOOK.try_with(|hook| hook()) {
+        hook.await;
+    }
+}
+
+#[cfg(not(test))]
+async fn stage_retry_hook() {}
+
+/// A write's path through the shared lexical gate, a leading `-` included, refused in
+/// the operation's own sentence; returns git's spelling. A trailing slash is refused:
+/// the gate keeps it, and the index's gitlink path never matches that spelling.
+fn submodule_write_path(path: &str, refusal: fn(&str, &str) -> AppError) -> AppResult<String> {
+    if path.starts_with('-') {
+        return Err(refusal(path, "its path starts with \"-\""));
+    }
+    let spelled = crate::git::ops::discard_rel_path(path).map_err(|why| refusal(path, why))?;
+    if spelled.ends_with('/') {
+        return Err(refusal(path, "its path ends with a slash"));
+    }
+    Ok(spelled)
+}
+
+/// A link or junction on the way to the path refuses, in the operation's sentence.
+/// `include_leaf` is false, so a link AT the path takes either shape: a Windows
+/// directory link refuses here, any other link is the gate's `Replaced` answer.
+async fn refuse_linked_submodule_path(
+    repo_path: &str,
+    path: &str,
+    refusal: fn(&str, &str) -> AppError,
+) -> AppResult<()> {
+    match refuse_linked_path(repo_path, path, false).await {
+        Err(AppError::InvalidArgument(_)) => Err(refusal(path, crate::git::ops::DISCARD_LINKED)),
+        other => other,
+    }
+}
+
+/// A one-value answer (`rev-parse`, `config --get`) less its one trailing newline: git
+/// ends it with exactly one `\n`, and a path or value may itself end in CR or LF.
+fn single_value(text: &str) -> &str {
+    text.strip_suffix('\n').unwrap_or(text)
+}
+
+/// A raw read's answer: stdout on exit 0, else the line a blocked plan carries.
+fn read_answer(read: AppResult<GitOutput>) -> Result<String, String> {
+    bytes_answer(read).map(|stdout| String::from_utf8_lossy(&stdout).into_owned())
+}
+
+/// [`read_answer`] with stdout as git printed it.
+fn bytes_answer(read: AppResult<GitOutput>) -> Result<Vec<u8>, String> {
+    match read {
+        Ok(out) if out.code == 0 => Ok(out.stdout),
+        Ok(out) => Err(unreadable_reason(&out.stderr, out.code)),
+        Err(e) => Err(nonempty_reason(e.to_string())),
+    }
+}
+
+#[cfg(test)]
+type PickLandedHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Awaited just before a checkout's pre-write re-check, the pick's and the
+    /// accept's, before a pick's re-check when its HEAD is already there, and before an
+    /// already-current pick's re-check, so a test can move the checkout or the pointer
+    /// there.
+    static PRE_CHECKOUT_HOOK: PickLandedHook;
+}
+
+#[cfg(test)]
+async fn pre_checkout_hook() {
+    if let Ok(hook) = PRE_CHECKOUT_HOOK.try_with(|hook| hook()) {
+        hook.await;
+    }
+}
+
+#[cfg(not(test))]
+async fn pre_checkout_hook() {}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Awaited after a checkout's index.lock wait, before HEAD is read again, so a test
+    /// can release the lock and move HEAD there.
+    static DETACH_WAIT_HOOK: PickLandedHook;
+}
+
+#[cfg(test)]
+async fn detach_wait_hook() {
+    if let Ok(hook) = DETACH_WAIT_HOOK.try_with(|hook| hook()) {
+        hook.await;
+    }
+}
+
+#[cfg(not(test))]
+async fn detach_wait_hook() {}
+
+/// One `config --get` in the parent: Some(None) when unset; None when the read failed.
+async fn config_get(repo: &str, key: &str) -> Option<Option<String>> {
+    config_value(run_git_raw(Some(repo), &["config", "--get", key], DEFAULT_TIMEOUT).await)
+}
+
+/// [`config_get`] inside the submodule.
+async fn child_config_get(child: &ChildRepo, key: &str) -> Option<Option<String>> {
+    config_value(child.read(&["config", "--get", key]).await)
+}
+
+fn config_value(read: AppResult<GitOutput>) -> Option<Option<String>> {
+    let value = config_answer(read.ok()?).ok()?;
+    Some(value.map(|out| single_value(&out.stdout_lossy()).to_string()))
+}
+
+/// The submodule's remote names, as `remote::git_remotes` lists a repository's.
+async fn child_remotes(child: &ChildRepo) -> AppResult<Vec<String>> {
+    let out = child.read(&["remote"]).await?.exit_verdict()?;
+    Ok(out
+        .stdout_lossy()
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect())
+}
+
+/// The submodule's checked-out branch, as `branches::current_branch_name` reads a
+/// repository's: None when HEAD names no local branch.
+async fn child_branch(child: &ChildRepo) -> AppResult<Option<String>> {
+    let out = child.read(&["symbolic-ref", "-q", "HEAD"]).await?;
+    // `-q` exits 1, silently, exactly when HEAD is not a symbolic ref.
+    if out.code == 1 {
+        return Ok(None);
+    }
+    let full = out.exit_verdict()?.stdout_lossy();
+    Ok(full
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("refs/heads/")
+        .filter(|name| !name.is_empty())
+        .map(str::to_string))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::runner::TEST_GIT_HANG_GUARD;
+
+    /// git refuses `file` transport for submodule clones by default
+    /// (`fatal: transport 'file' not allowed`), and the block lives in the CHILD
+    /// process, so a repo-local config never reaches it. These env vars are the
+    /// only fixture-side lever that propagates: git re-exports them to every git
+    /// it spawns. Production code must never inject the equivalent `-c`.
+    pub(super) fn allow_file_submodules() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // COUNT lands LAST: git parses the pairs only once COUNT is set, so a
+            // parallel test's git spawn snapshotting the env mid-triple sees either
+            // nothing or a complete set. COUNT-first left a torn `COUNT=1, no KEY_0`
+            // window that 128'd a concurrent spawn (seen live, ubuntu matrix).
+            std::env::set_var("GIT_CONFIG_KEY_0", "protocol.file.allow");
+            std::env::set_var("GIT_CONFIG_VALUE_0", "always");
+            std::env::set_var("GIT_CONFIG_COUNT", "1");
+        });
+    }
+
+    pub(super) async fn git(repo: &str, args: &[&str]) -> String {
+        run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap_or_else(|e| panic!("git {args:?} in {repo}: {e}"))
+            .stdout_lossy()
+    }
+
+    pub(super) fn temp(marker: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("gd-submodule-{marker}-"))
+            .tempdir()
+            .expect("create temp dir")
+    }
+
+    /// A one-commit repo at `dir/<name>`, returned as an absolute path string.
+    pub(super) async fn seed_repo(root: &Path, name: &str) -> String {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = dir.to_string_lossy().into_owned();
+        git(&repo, &["init", "-q", "-b", "main", "."]).await;
+        git(&repo, &["config", "core.autocrlf", "false"]).await;
+        git(&repo, &["config", "user.email", "t@t"]).await;
+        git(&repo, &["config", "user.name", "t"]).await;
+        std::fs::write(dir.join(format!("{name}.txt")), "v0\n").unwrap();
+        git(&repo, &["add", "-A"]).await;
+        git(&repo, &["commit", "-qm", "base"]).await;
+        repo
+    }
+
+    /// `host` with `libs/dep` added and committed, tracking `main`. Returns
+    /// `(tempdir, host, dep)` — the tempdir must stay alive for the whole test.
+    pub(super) async fn host_with_submodule(marker: &str) -> (tempfile::TempDir, String, String) {
+        allow_file_submodules();
+        let dir = temp(marker);
+        let dep = seed_repo(dir.path(), "dep").await;
+        let host = seed_repo(dir.path(), "host").await;
+        git_submodule_add_core(
+            &AppState::default(),
+            host.clone(),
+            "../dep".into(),
+            Some("libs/dep".into()),
+            Some("main".into()),
+        )
+        .await
+        .expect("submodule add");
+        git(&host, &["commit", "-qm", "add dep"]).await;
+        (dir, host, dep)
+    }
+
+    pub(super) fn exists(root: &str, rel: &str) -> bool {
+        Path::new(root).join(rel).exists()
+    }
+
+    #[test]
+    fn repo_relative_paths_reject_option_and_escape_shapes() {
+        // Multi-segment values stay legal — a submodule NAME falls back to its path.
+        assert!(validate_repo_relative("libs/dep", "p").is_ok());
+        assert!(validate_repo_relative("", "p").is_err());
+        assert!(validate_repo_relative("--upload-pack=x", "p").is_err());
+        assert!(validate_repo_relative("/etc/passwd", "p").is_err());
+        // Drive shapes: `Path::is_absolute` calls none of these absolute on Unix,
+        // so `has_drive_prefix` is what has to carry them everywhere.
+        assert!(validate_repo_relative("C:/windows", "p").is_err());
+        assert!(validate_repo_relative("c:relative", "p").is_err());
+        assert!(validate_repo_relative("C:x", "p").is_err());
+        assert!(validate_repo_relative(r"libs\dep", "p").is_err());
+        assert!(validate_repo_relative("libs/../../out", "p").is_err());
+        // `.` segments retarget without escaping: as a name, `x/.` resolves to the
+        // SIBLING module-data dir `x` while still passing containment.
+        assert!(validate_repo_relative("x/.", "p").is_err());
+        assert!(validate_repo_relative("./x", "p").is_err());
+        assert!(validate_repo_relative("libs/./dep", "p").is_err());
+        // A `..` INSIDE a segment is a legal directory name, not an escape.
+        assert!(validate_repo_relative("libs/a..b", "p").is_ok());
+    }
+
+    #[test]
+    fn option_values_reject_empty_and_dash_leading() {
+        assert!(validate_option_value("https://example.com/x.git", "u").is_ok());
+        assert!(validate_option_value("", "u").is_err());
+        assert!(validate_option_value("--upload-pack=touch", "u").is_err());
+    }
+
+    /// The checked-out submodule inside `host`, as a path string.
+    pub(super) fn sub_dir(host: &str) -> String {
+        Path::new(host)
+            .join("libs/dep")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Commits `file` in `repo` under `subject`; returns the new HEAD sha.
+    pub(super) async fn commit_in(repo: &str, file: &str, subject: &str) -> String {
+        std::fs::write(Path::new(repo).join(file), subject).unwrap();
+        git(repo, &["add", "-A"]).await;
+        git(
+            repo,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                subject,
+            ],
+        )
+        .await;
+        git(repo, &["rev-parse", "HEAD"]).await.trim().to_string()
+    }
+
+    /// Points the parent's index gitlink at `sha`, the way a staged pointer bump does,
+    /// without `git add` (which an ignore config can make skip the path).
+    pub(super) async fn stage_gitlink(host: &str, sha: &str) {
+        let info = format!("160000,{sha},libs/dep");
+        git(host, &["update-index", "--add", "--cacheinfo", &info]).await;
+    }
+
+    pub(super) async fn submodule_config(repo: &str) -> String {
+        submodule_registrations(repo).await.unwrap()
+    }
+
+    /// A host whose `libs/dep` submodule sits on `main` at `c2`, with `c1` its parent
+    /// and `c0` the pointer the host committed.
+    pub(super) struct GitlinkFixture {
+        pub(super) _dir: tempfile::TempDir,
+        pub(super) host: String,
+        pub(super) sub: String,
+        pub(super) dep: String,
+        pub(super) c0: String,
+        pub(super) c1: String,
+        pub(super) c2: String,
+    }
+
+    pub(super) async fn gitlink_fixture(marker: &str) -> GitlinkFixture {
+        let (dir, host, dep) = host_with_submodule(marker).await;
+        let sub = sub_dir(&host);
+        let c0 = head_of(&sub).await;
+        let c1 = commit_in(&sub, "a.txt", "one").await;
+        let c2 = commit_in(&sub, "b.txt", "two").await;
+        GitlinkFixture {
+            _dir: dir,
+            host,
+            sub,
+            dep,
+            c0,
+            c1,
+            c2,
+        }
+    }
+
+    pub(super) async fn head_of(repo: &str) -> String {
+        git(repo, &["rev-parse", "HEAD"]).await.trim().to_string()
+    }
+
+    /// The submodule at `sub` as the app resolves it, its parent the folder above.
+    pub(super) async fn child_at(sub: &str) -> ChildRepo {
+        let folder = Path::new(sub);
+        let parent = folder.parent().unwrap().to_string_lossy().into_owned();
+        ChildRepo::resolve(&parent, folder).await.unwrap()
+    }
+
+    /// [`detach_submodule_at`] in the folder `sub`, resolved as [`child_at`] does, from
+    /// the HEAD it reads now (None when unborn).
+    pub(super) async fn detach_in(sub: &str, child: &ChildRepo, sha: &str) -> AppResult<GitOutput> {
+        let folder = Path::new(sub);
+        let parent = folder.parent().unwrap().to_string_lossy().into_owned();
+        let args = ["rev-parse", "--verify", "-q", "HEAD"];
+        let head = run_git_raw(Some(sub), &args, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        let head = (head.code == 0).then(|| head.stdout_lossy().trim().to_string());
+        detach_submodule_at(&parent, folder, child, sha, head.as_deref()).await
+    }
+
+    /// `--path-format=absolute` `flag` read in `repo`.
+    pub(super) async fn abs_git_path(repo: &str, flag: &str) -> String {
+        single_value(&git(repo, &["rev-parse", "--path-format=absolute", flag]).await).to_string()
+    }
+
+    /// Points the folder's `.git` file at `gitdir`.
+    pub(super) fn point_gitfile(folder: &str, gitdir: &str) {
+        std::fs::write(
+            Path::new(folder).join(".git"),
+            format!("gitdir: {gitdir}\n"),
+        )
+        .unwrap();
+    }
+
+    async fn resolve_refusal(host: &str, folder: &str) -> (SubmoduleCheckout, Option<String>) {
+        ChildRepo::resolve(host, Path::new(folder))
+            .await
+            .expect_err("the folder must not resolve")
+    }
+
+    #[tokio::test]
+    async fn child_repo_refuses_a_gitfile_naming_the_parent() {
+        let f = gitlink_fixture("child-repo-parent").await;
+        point_gitfile(&f.sub, &abs_git_path(&f.host, "--git-dir").await);
+        assert_eq!(
+            resolve_refusal(&f.host, &f.sub).await,
+            (
+                SubmoduleCheckout::Unreadable,
+                Some("its .git names this repository's own git directory".into())
+            )
+        );
+        let refs = git_submodule_refs_core(&f.host, "libs/dep").await.unwrap();
+        assert_eq!(refs.checkout, SubmoduleCheckout::Unreadable);
+        let read = pick_read(&f.host, &f.c1).await;
+        assert!(
+            matches!(
+                &read.plan,
+                SubmodulePickPlan::Blocked {
+                    why: SubmodulePickBlock::Unusable,
+                    ..
+                }
+            ),
+            "{:?}",
+            read.plan
+        );
+        let outcome = pick(&f.host, &f.c1, &f.c0).await.unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                SubmodulePickOutcome::Blocked {
+                    why: SubmodulePickBlock::Unusable,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            git(&f.host, &["symbolic-ref", "HEAD"]).await.trim(),
+            "refs/heads/main"
+        );
+        let fetch = git_submodule_fetch_core(&AppState::default(), &f.host, "libs/dep", false)
+            .await
+            .unwrap_err();
+        assert!(fetch.to_string().contains("own git directory"), "{fetch}");
+    }
+
+    #[tokio::test]
+    async fn child_repo_refuses_the_parents_linked_worktree_admin_dir() {
+        let f = gitlink_fixture("child-repo-admin").await;
+        let wt = Path::new(&f.host).parent().unwrap().join("wt");
+        git(
+            &f.host,
+            &["worktree", "add", "-q", "--detach", &wt.to_string_lossy()],
+        )
+        .await;
+        let admin = abs_git_path(&wt.to_string_lossy(), "--git-dir").await;
+        assert!(admin.contains("/worktrees/"), "fixture: {admin}");
+        point_gitfile(&f.sub, &admin);
+        assert_eq!(
+            resolve_refusal(&f.host, &f.sub).await,
+            (
+                SubmoduleCheckout::Unreadable,
+                Some("its .git names this repository's own git directory".into())
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn child_repo_refuses_a_gitfile_naming_a_sibling_module() {
+        let f = gitlink_fixture("child-repo-sibling").await;
+        git_submodule_add_core(
+            &AppState::default(),
+            f.host.clone(),
+            "../dep".into(),
+            Some("libs/b".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let b = Path::new(&f.host)
+            .join("libs/b")
+            .to_string_lossy()
+            .into_owned();
+        point_gitfile(&f.sub, &abs_git_path(&b, "--git-dir").await);
+        let (checkout, reason) = resolve_refusal(&f.host, &f.sub).await;
+        assert_eq!(checkout, SubmoduleCheckout::Unreadable);
+        let reason = reason.unwrap();
+        assert!(
+            reason.starts_with("its .git names a repository checked out at ")
+                && reason.ends_with("libs/b"),
+            "{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn child_repo_accepts_an_own_git_directory_and_a_linked_worktree_parent() {
+        let (dir, host, dep) = host_with_submodule("child-repo-accepts").await;
+        git(&host, &["clone", "-q", &dep, "libs/own"]).await;
+        git(&host, &["submodule", "add", "-q", &dep, "libs/own"]).await;
+        let own = Path::new(&host).join("libs/own");
+        assert!(
+            own.join(".git").is_dir(),
+            "fixture: an un-absorbed submodule"
+        );
+        let child = ChildRepo::resolve(&host, &own).await.unwrap();
+        assert!(
+            child.git_dir().ends_with("libs/own/.git"),
+            "{}",
+            child.git_dir()
+        );
+        // Absorbed by git: the git dir moves under the parent's and names the folder back.
+        git(&host, &["submodule", "absorbgitdirs", "--", "libs/own"]).await;
+        let child = ChildRepo::resolve(&host, &own).await.unwrap();
+        assert!(child.git_dir().contains("/modules/"), "{}", child.git_dir());
+
+        let wt = dir.path().join("wt").to_string_lossy().into_owned();
+        git(&host, &["worktree", "add", "-q", "--detach", &wt]).await;
+        git(
+            &wt,
+            &["submodule", "update", "--init", "-q", "--", "libs/dep"],
+        )
+        .await;
+        let child = ChildRepo::resolve(&wt, &Path::new(&wt).join("libs/dep"))
+            .await
+            .unwrap();
+        assert!(
+            child.git_dir().contains("/worktrees/"),
+            "{}",
+            child.git_dir()
+        );
+        let out = child.read(&["rev-parse", "--show-toplevel"]).await.unwrap();
+        assert_eq!(out.code, 0, "{}", out.stderr);
+    }
+
+    const V3_REFUSAL: &str =
+        "its .git names a repository that doesn't name this folder as its work tree (core.worktree)";
+
+    #[tokio::test]
+    async fn child_repo_refuses_a_gitfile_naming_an_ordinary_clone() {
+        let f = gitlink_fixture("child-repo-clone").await;
+        let sib = Path::new(&f.host)
+            .parent()
+            .unwrap()
+            .join("sib")
+            .to_string_lossy()
+            .into_owned();
+        git(&f.host, &["clone", "-q", &f.dep, &sib]).await;
+        point_gitfile(&f.sub, &abs_git_path(&sib, "--git-dir").await);
+        assert_eq!(
+            resolve_refusal(&f.host, &f.sub).await,
+            (SubmoduleCheckout::Unreadable, Some(V3_REFUSAL.into()))
+        );
+        let read = pick_read(&f.host, &f.c1).await;
+        assert!(
+            matches!(
+                &read.plan,
+                SubmodulePickPlan::Blocked {
+                    why: SubmodulePickBlock::Unusable,
+                    ..
+                }
+            ),
+            "{:?}",
+            read.plan
+        );
+        let outcome = pick(&f.host, &f.c1, &f.c0).await.unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                SubmodulePickOutcome::Blocked {
+                    why: SubmodulePickBlock::Unusable,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        let fetch = git_submodule_fetch_core(&AppState::default(), &f.host, "libs/dep", false)
+            .await
+            .unwrap_err();
+        assert!(fetch.to_string().contains("core.worktree"), "{fetch}");
+        assert_eq!(
+            git(&sib, &["symbolic-ref", "HEAD"]).await.trim(),
+            "refs/heads/main"
+        );
+        assert_eq!(git(&sib, &["status", "--porcelain"]).await, "");
+    }
+
+    #[tokio::test]
+    async fn child_repo_refuses_a_sibling_module_that_lost_its_work_tree() {
+        let f = gitlink_fixture("child-repo-unset").await;
+        git_submodule_add_core(
+            &AppState::default(),
+            f.host.clone(),
+            "../dep".into(),
+            Some("libs/b".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let b = Path::new(&f.host)
+            .join("libs/b")
+            .to_string_lossy()
+            .into_owned();
+        let b_git = abs_git_path(&b, "--git-dir").await;
+        let config = format!("{b_git}/config");
+        git(
+            &f.host,
+            &["config", "-f", &config, "--unset", "core.worktree"],
+        )
+        .await;
+        point_gitfile(&f.sub, &b_git);
+        assert_eq!(
+            resolve_refusal(&f.host, &f.sub).await,
+            (SubmoduleCheckout::Unreadable, Some(V3_REFUSAL.into()))
+        );
+    }
+
+    /// `link` made a directory link to `target`: a junction on Windows, a symlink elsewhere.
+    pub(super) fn link_dir(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        crate::test_junction::make_junction(link, target);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[tokio::test]
+    async fn child_repo_refuses_a_git_directory_reached_through_a_link() {
+        let f = gitlink_fixture("child-repo-link").await;
+        let sib = Path::new(&f.host).parent().unwrap().join("sib");
+        git(&f.host, &["clone", "-q", &f.dep, &sib.to_string_lossy()]).await;
+        let dot_git = Path::new(&f.sub).join(".git");
+        std::fs::remove_file(&dot_git).unwrap();
+        link_dir(&dot_git, &sib.join(".git"));
+        assert_eq!(
+            resolve_refusal(&f.host, &f.sub).await,
+            (SubmoduleCheckout::Unreadable, Some(V3_REFUSAL.into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn child_repo_wants_a_back_link_from_a_separate_git_dir() {
+        let (dir, host, dep) = host_with_submodule("child-repo-sep").await;
+        let sep = dir.path().join("sepgit").to_string_lossy().into_owned();
+        let folder = Path::new(&host).join("libs/sep");
+        let shown = folder.to_string_lossy().into_owned();
+        git(
+            &host,
+            &["clone", "-q", "--separate-git-dir", &sep, &dep, &shown],
+        )
+        .await;
+        assert_eq!(
+            resolve_refusal(&host, &shown).await,
+            (SubmoduleCheckout::Unreadable, Some(V3_REFUSAL.into()))
+        );
+        let config = format!("{sep}/config");
+        git(&host, &["config", "-f", &config, "core.worktree", &shown]).await;
+        ChildRepo::resolve(&host, &folder).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn both_fetch_spawns_carry_the_pin() {
+        let f = gitlink_fixture("pin-fetch-retry").await;
+        let child = child_at(&f.sub).await;
+        // git echoes the missing path, which `is_auth_class_failure` reads as an auth
+        // failure, so the injected spawn is followed by the ambient retry.
+        let url = Path::new(&f.host)
+            .parent()
+            .unwrap()
+            .join("repository not found")
+            .to_string_lossy()
+            .into_owned();
+        let spawns = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let sink = spawns.clone();
+        let hook = Arc::new(move |args: &[&str]| {
+            sink.lock()
+                .unwrap()
+                .push(args.iter().map(|arg| arg.to_string()).collect());
+        });
+        let cred = ["credential.helper=".to_string()];
+        let args = ["fetch", "--no-recurse-submodules", &url];
+        let fetch = child.fetch(&cred, &args, NETWORK_TIMEOUT);
+        let out = crate::git::runner::GIT_SPAWN_LOG
+            .scope(hook, fetch)
+            .await
+            .unwrap();
+        assert_ne!(out.code, 0, "the fixture remote is missing");
+        let fetches: Vec<Vec<String>> = spawns
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|argv| argv.iter().any(|arg| arg == "fetch"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            fetches.len(),
+            2,
+            "the injected spawn and the ambient retry: {fetches:?}"
+        );
+        for argv in &fetches {
+            let at = argv.iter().position(|arg| arg == "fetch").unwrap();
+            assert_eq!(
+                argv[at - 2],
+                format!("--git-dir={}/", child.git_dir()),
+                "{argv:?}"
+            );
+            assert_eq!(
+                argv[at - 1],
+                format!("--work-tree={}", child.folder()),
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// A hook that commits in `repo`, on its checked-out branch.
+    pub(super) fn commit_hook(repo: &str) -> PickLandedHook {
+        let repo = repo.to_string();
+        Arc::new(move || {
+            let repo = repo.clone();
+            Box::pin(async move {
+                commit_in(&repo, "late.txt", "late").await;
+            })
+        })
+    }
+
+    /// A folder name ending in CR survives the resolver: each answer loses exactly its
+    /// one newline.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_repo_resolves_a_folder_whose_name_ends_in_a_carriage_return() {
+        let (_dir, host, dep) = host_with_submodule("cr-path").await;
+        let path = "c\r";
+        git(
+            &host,
+            &["submodule", "add", "-q", "--name", "c", &dep, path],
+        )
+        .await;
+        let folder = Path::new(&host).join(path);
+        let child = ChildRepo::resolve(&host, &folder)
+            .await
+            .unwrap_or_else(|refused| panic!("{refused:?}"));
+        assert_eq!(child.folder(), folder.to_str().unwrap());
+    }
+
+    #[test]
+    fn single_value_drops_exactly_one_newline() {
+        assert_eq!(single_value("/x/c\r\n"), "/x/c\r");
+        assert_eq!(single_value("/x/a\nb\n\n"), "/x/a\nb\n");
+        assert_eq!(single_value("/x"), "/x");
+    }
+
+    /// The callee whose argument list holds the end of `before`, its `::` path
+    /// included; None outside any call.
+    fn enclosing_callee(before: &str) -> Option<&str> {
+        let mut depth = 0usize;
+        for (at, b) in before.bytes().enumerate().rev() {
+            match b {
+                b')' | b']' | b'}' => depth += 1,
+                b'(' if depth == 0 => {
+                    let start = before[..at]
+                        .bytes()
+                        .rposition(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b':'))
+                        .map_or(0, |i| i + 1);
+                    return Some(&before[start..at]);
+                }
+                b'[' | b'{' | b';' if depth == 0 => return None,
+                b'(' | b'[' | b'{' => depth -= 1,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// A call's top-level arguments from its `(` at `open`, whitespace dropped and string
+    /// literals kept whole.
+    fn top_level_args(text: &str, open: usize) -> Vec<String> {
+        let bytes = text.as_bytes();
+        let (mut args, mut arg, mut depth, mut i) = (Vec::new(), String::new(), 0, open + 1);
+        while i < bytes.len() {
+            let b = bytes[i];
+            match b {
+                b'"' => {
+                    let mut close = i + 1;
+                    while bytes[close] != b'"' {
+                        close += if bytes[close] == b'\\' { 2 } else { 1 };
+                    }
+                    arg.push_str(&text[i..=close]);
+                    i = close;
+                }
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    arg.push(b as char);
+                }
+                b')' | b']' | b'}' if depth == 0 => break,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    arg.push(b as char);
+                }
+                b',' if depth == 0 => args.push(std::mem::take(&mut arg)),
+                _ if b.is_ascii_whitespace() => {}
+                _ => arg.push(b as char),
+            }
+            i += 1;
+        }
+        args.push(arg);
+        args
+    }
+
+    /// Runner calls inside `mod child_repo` whose argv isn't `&self.argv(..)`, bar
+    /// `resolve`'s discovering reads (the only source of a pin, named in full), and how
+    /// many runner calls the scan read.
+    fn unpinned_child_calls(source: &str) -> (usize, Vec<String>) {
+        const DISCOVERING: [&str; 3] = [
+            "run_git_raw_env(Some(&folder),&args,&env,DEFAULT_TIMEOUT",
+            "run_git_raw(Some(repo_path),&parent_args,DEFAULT_TIMEOUT",
+            "run_git_raw(Some(repo_path),&args,DEFAULT_TIMEOUT",
+        ];
+        let source = source.replace("\r\n", "\n");
+        let start = source
+            .find("\nmod child_repo {")
+            .expect("child_repo module");
+        let end = start + source[start..].find("\n}\n").expect("child_repo's end");
+        let module = &source[start..end];
+        let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let (mut calls, mut stray) = (0, Vec::new());
+        for (open, _) in module.match_indices('(') {
+            let name_at = module[..open]
+                .bytes()
+                .rposition(|b| !ident(b))
+                .map_or(0, |i| i + 1);
+            let name = &module[name_at..open];
+            if !name.starts_with("run_git") || module[..name_at].ends_with("fn ") {
+                continue;
+            }
+            calls += 1;
+            let args = top_level_args(module, open);
+            if args.iter().any(|arg| arg.starts_with("&self.argv(")) {
+                continue;
+            }
+            let within = module[..name_at].rfind("fn ").map_or("", |at| {
+                let rest = &module[at + 3..];
+                &rest[..rest.bytes().position(|b| !ident(b)).unwrap_or(rest.len())]
+            });
+            let call = format!("{name}({}", args.join(","));
+            if !(within == "resolve" && DISCOVERING.contains(&call.as_str())) {
+                stray.push(format!("{within}: {call}"));
+            }
+        }
+        (calls, stray)
+    }
+
+    #[test]
+    fn child_repo_runs_git_only_behind_its_pin() {
+        let source = include_str!("mod.rs");
+        let (calls, stray) = unpinned_child_calls(source);
+        assert!(
+            calls >= 6,
+            "the scan reads the module's runner calls: {calls}"
+        );
+        assert_eq!(stray, Vec::<String>::new());
+        let anchor = "    /// V3's refusal clause.";
+        for splice in [
+            "    fn spliced(&self) { run_git_raw(Some(&self.folder), &[\"status\"], DEFAULT_TIMEOUT); }",
+            "    fn spliced(repo_path: &str, args: [&str; 1]) { run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT); }",
+        ] {
+            let spliced = source.replacen(anchor, &format!("{splice}\n{anchor}"), 1);
+            assert_ne!(
+                unpinned_child_calls(&spliced).1,
+                Vec::<String>::new(),
+                "{splice}"
+            );
+        }
+    }
+
+    /// Runner calls (and the named cross-module git reads) outside `mod child_repo` whose
+    /// cwd isn't the parent's path, and how many calls the scan read. The strays also
+    /// hold the ways a child path could reach a runner under a parent spelling: a
+    /// `.folder()` outside a named sink's arguments, a path-to-string conversion on an
+    /// unnamed receiver, a `repo` / `repo_path` binding, and a redirect literal: `-C`,
+    /// one starting `--git-dir` (bar a `rev-parse` query) or `--work-tree`, `GIT_DIR`,
+    /// `GIT_WORK_TREE`, `GIT_COMMON_DIR`. Still open: a path built with `format!`.
+    /// `outside` is one file's text as `scanned_text` cut it.
+    fn child_side_spawns(outside: &str) -> (usize, Vec<String>) {
+        const PARENT: [&str; 6] = [
+            "repo_path",
+            "&repo_path",
+            "Some(repo_path)",
+            "Some(&repo_path)",
+            "repo",
+            "Some(repo)",
+        ];
+        const NAMED: [&str; 8] = [
+            "has_unmerged",
+            "op_state_strict",
+            "op_state",
+            "git_remotes",
+            "current_branch_name",
+            "current_branch_ref",
+            "read_unless_unborn",
+            "config_get",
+        ];
+        let bytes = outside.as_bytes();
+        let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let (mut calls, mut stray) = (0, Vec::new());
+        for (open, _) in outside.match_indices('(') {
+            let name_at = outside[..open]
+                .bytes()
+                .rposition(|b| !ident(b))
+                .map_or(0, |i| i + 1);
+            let name = &outside[name_at..open];
+            if !(name.starts_with("run_git") || NAMED.contains(&name))
+                || outside[..name_at].ends_with("fn ")
+            {
+                continue;
+            }
+            let args = top_level_args(outside, open);
+            calls += 1;
+            let cwd = if name == "run_git_config_write_held" {
+                &args[1]
+            } else {
+                &args[0]
+            };
+            if !PARENT.contains(&cwd.as_str()) {
+                stray.push(format!("{name}({cwd}"));
+            }
+        }
+        const FOLDER_SINKS: [&str; 4] = [
+            "working_tree_lock",
+            "network_lock",
+            "crate::forge::credential_config_for_remote",
+            "PathBuf::from",
+        ];
+        const STRING_RECEIVERS: [&str; 2] = ["scratch", "file_name()"];
+        for (at, _) in outside.match_indices(".folder()") {
+            let callee = enclosing_callee(&outside[..at]);
+            if !callee.is_some_and(|callee| FOLDER_SINKS.contains(&callee)) {
+                stray.push(format!(".folder() in {}", callee.unwrap_or("no call")));
+            }
+        }
+        // The git dir is a path to read, never a cwd or an argument: only a direct
+        // argument of these, `Path::new` wrapping it included.
+        const GIT_DIR_SINKS: [&str; 1] = ["crate::git::ops::op_state_at"];
+        let ends_arg = |rest: &str| rest.trim_start().starts_with([')', ',']);
+        for (at, needle) in outside.match_indices(".git_dir()") {
+            let (mut before, mut end) = (&outside[..at], at + needle.len());
+            let mut callee = enclosing_callee(before);
+            if callee == Some("Path::new") && ends_arg(&outside[end..]) {
+                before = &before[..before.rfind("Path::new(").unwrap_or(0)];
+                end += outside[end..].find(')').map_or(0, |i| i + 1);
+                callee = enclosing_callee(before);
+            }
+            if !ends_arg(&outside[end..])
+                || !callee.is_some_and(|callee| GIT_DIR_SINKS.contains(&callee))
+            {
+                stray.push(format!(".git_dir() in {}", callee.unwrap_or("no call")));
+            }
+        }
+        for conversion in [".to_string_lossy()", ".to_str()", ".display()"] {
+            for (at, _) in outside.match_indices(conversion) {
+                let before = outside[..at].trim_end();
+                let start = before
+                    .trim_end_matches("()")
+                    .bytes()
+                    .rposition(|b| !ident(b))
+                    .map_or(0, |i| i + 1);
+                let receiver = &before[start..];
+                if !STRING_RECEIVERS.contains(&receiver) {
+                    stray.push(format!("{conversion} on {receiver}"));
+                }
+            }
+        }
+        for (at, _) in outside.match_indices("let ") {
+            if at > 0 && ident(bytes[at - 1]) {
+                continue;
+            }
+            let rest = outside[at + 4..].trim_start_matches("mut ");
+            let end = rest.bytes().position(|b| !ident(b)).unwrap_or(rest.len());
+            if matches!(&rest[..end], "repo" | "repo_path") {
+                stray.push(format!("let {}", &rest[..end]));
+            }
+        }
+        // Anywhere outside the module, so an argv or env built before its call counts.
+        const REDIRECTS: [&str; 6] = [
+            "\"-C\"",
+            "\"--git-dir",
+            "\"--work-tree",
+            "\"GIT_DIR\"",
+            "\"GIT_WORK_TREE\"",
+            "\"GIT_COMMON_DIR\"",
+        ];
+        for needle in REDIRECTS {
+            for (at, _) in outside.match_indices(needle) {
+                // A `rev-parse` query of `--git-dir` asks for a path; it redirects nothing.
+                if outside[at..].starts_with("\"--git-dir\"") {
+                    let open = outside[..at].rfind('[').map_or(0, |i| i + 1);
+                    if outside[open..].trim_start().starts_with("\"rev-parse\"") {
+                        continue;
+                    }
+                }
+                stray.push(format!("redirect {}", needle.trim_matches('"')));
+            }
+        }
+        (calls, stray)
+    }
+
+    /// One file's text as `child_side_spawns` reads it: CRLF-normalized, cut at the
+    /// file's own test module (a file without one is read whole), and without mod.rs's
+    /// `mod child_repo`. Errs, so the scan never runs short, when the file opens a test
+    /// module twice, when column-0 text sits inside that module or after it, when its
+    /// production text pulls in other source (`include!`, a `path` attribute), or when a file other
+    /// than mod.rs holds a `mod child_repo`. The column-0 and other-source checks skip a
+    /// line whose first non-blank text is `//` and that holds neither `"` nor `*/`.
+    fn scanned_text(label: &str, source: &str) -> Result<String, String> {
+        const TESTS: &str = "\n#[cfg(test)]\nmod tests {";
+        let source = source.replace("\r\n", "\n");
+        // A `//`-led line without `"` or `*/` can close no string literal or block comment,
+        // so no code can follow on it; every other non-blank line counts as code.
+        let holds_code = |line: &&str| {
+            let text = line.trim_start();
+            let comment = text.starts_with("//") && !text.contains('"') && !text.contains("*/");
+            !text.is_empty() && !comment
+        };
+        let prod = match source.matches(TESTS).count() {
+            0 => source.as_str(),
+            1 => {
+                let at = source.find(TESTS).unwrap_or(0);
+                let rest = &source[at + TESTS.len()..];
+                // Test bodies hold no column-0 code line, so the module's `}` is the only one,
+                // and nothing but blank and skipped `//` lines follows it.
+                let code: Vec<&str> = rest.lines().filter(holds_code).collect();
+                let column0: Vec<&str> = code
+                    .iter()
+                    .copied()
+                    .filter(|line| !line.starts_with([' ', '\t']))
+                    .collect();
+                if column0 != ["}"] || code.last() != Some(&"}") {
+                    return Err(format!(
+                        "{label}: column-0 text inside or after its test module"
+                    ));
+                }
+                &source[..at]
+            }
+            n => return Err(format!("{label}: {n} test modules")),
+        };
+        let pulls = prod.lines().filter(holds_code).any(|line| {
+            line.contains("include!")
+                || line.contains("#[path")
+                || (line.contains("cfg_attr(") && line.contains("path"))
+        });
+        if pulls {
+            return Err(format!("{label}: production text pulls in other source"));
+        }
+        let child_repo = prod.find("\nmod child_repo {");
+        if label != "mod.rs" {
+            if child_repo.is_some() {
+                return Err(format!("{label} holds a `mod child_repo`"));
+            }
+            return Ok(prod.to_string());
+        }
+        let start = child_repo.ok_or("mod.rs: no `mod child_repo`")?;
+        let end = start + prod[start..].find("\n}\n").ok_or("child_repo's end")?;
+        Ok(format!("{}{}", &prod[..start], &prod[end..]))
+    }
+
+    /// Every `.rs` file of src/git/submodule under its own name, as `child_side_spawns`
+    /// reads them; `roster_gaps` holds the list to the folder.
+    const SPAWN_ROSTER: [(&str, &str); 11] = [
+        ("changes.rs", include_str!("changes.rs")),
+        ("commits.rs", include_str!("commits.rs")),
+        ("detach_stage.rs", include_str!("detach_stage.rs")),
+        ("fetch.rs", include_str!("fetch.rs")),
+        ("gitlink_conflict.rs", include_str!("gitlink_conflict.rs")),
+        ("list.rs", include_str!("list.rs")),
+        ("manage.rs", include_str!("manage.rs")),
+        ("mod.rs", include_str!("mod.rs")),
+        ("pick.rs", include_str!("pick.rs")),
+        ("refs.rs", include_str!("refs.rs")),
+        ("update.rs", include_str!("update.rs")),
+    ];
+
+    /// How `roster` differs from src/git/submodule on disk, per `listing_gaps`.
+    fn roster_gaps(roster: &[(&str, &str)]) -> Vec<String> {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let folder = manifest.join("src/git/submodule");
+        let listing: Vec<(std::ffi::OsString, bool)> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), entry.path().is_dir())
+            })
+            .collect();
+        listing_gaps(&listing, roster, |label| {
+            std::fs::read_to_string(folder.join(label)).ok()
+        })
+    }
+
+    /// How `roster` differs from a folder's `listing` of (name, is a folder), whose files
+    /// `read` returns: a `.rs` file it misses, a name that is no file there, a subfolder,
+    /// a `.rs` name that is not UTF-8, or a label carrying another file's text. A name is
+    /// judged `.rs` by its extension in any letter case, before any UTF-8 conversion.
+    fn listing_gaps(
+        listing: &[(std::ffi::OsString, bool)],
+        roster: &[(&str, &str)],
+        read: impl Fn(&str) -> Option<String>,
+    ) -> Vec<String> {
+        use std::collections::BTreeSet;
+        let (mut gaps, mut on_disk) = (Vec::new(), BTreeSet::new());
+        for (name, is_dir) in listing {
+            let shown = name.to_string_lossy();
+            let ext = std::path::Path::new(name).extension();
+            if *is_dir {
+                gaps.push(format!("{shown}: a subfolder the roster cannot list"));
+            } else if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("rs")) {
+                if let Some(name) = name.to_str() {
+                    on_disk.insert(name.to_string());
+                } else {
+                    gaps.push(format!("{shown}: a .rs name that is not UTF-8"));
+                }
+            }
+        }
+        let listed: BTreeSet<String> = roster.iter().map(|(label, _)| label.to_string()).collect();
+        for name in on_disk.difference(&listed) {
+            gaps.push(format!("{name} is missing from the roster"));
+        }
+        for name in listed.difference(&on_disk) {
+            gaps.push(format!("{name} is not a file of src/git/submodule"));
+        }
+        for (label, text) in roster {
+            match read(label) {
+                Some(disk) if disk == *text => {}
+                _ => gaps.push(format!("{label}: text mismatch")),
+            }
+        }
+        gaps
+    }
+
+    /// The runner calls `child_side_spawns` reads across `roster`'s files, and each stray
+    /// under its file's label.
+    fn roster_scan(roster: &[(&str, &str)]) -> (usize, Vec<String>) {
+        let (mut calls, mut stray) = (0, Vec::new());
+        for (label, text) in roster {
+            let (read, found) = child_side_spawns(&scanned_text(label, text).unwrap());
+            calls += read;
+            stray.extend(found.into_iter().map(|hit| format!("{label}: {hit}")));
+        }
+        (calls, stray)
+    }
+
+    /// `suffix` behind a name unit that is no UTF-8, the way this platform spells one.
+    fn not_utf8(suffix: &str) -> std::ffi::OsString {
+        #[cfg(unix)]
+        let mut name = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![0xff])
+        };
+        #[cfg(windows)]
+        let mut name = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xd800])
+        };
+        name.push(suffix);
+        name
+    }
+
+    #[test]
+    fn child_side_git_goes_through_child_repo() {
+        assert_eq!(roster_gaps(&SPAWN_ROSTER), Vec::<String>::new());
+        let (calls, stray) = roster_scan(&SPAWN_ROSTER);
+        assert!(
+            calls >= 20,
+            "the scan reads the folder's runner calls: {calls}"
+        );
+        assert_eq!(stray, Vec::<String>::new());
+        let mod_rs = include_str!("mod.rs");
+        let mod_prod = scanned_text("mod.rs", mod_rs).unwrap();
+        let anchor = "async fn submodule_is_shallow(";
+        // Once at a line start in the file, and that one in production: each splice lands
+        // as an item of its own just above the function, never in a comment or a test string.
+        let line = format!("\n{anchor}");
+        assert_eq!(
+            mod_rs.matches(&line).count(),
+            1,
+            "the splice anchor in mod.rs"
+        );
+        assert_eq!(
+            mod_prod.matches(&line).count(),
+            1,
+            "the splice anchor left mod.rs production"
+        );
+        let at = mod_rs.find(&line).unwrap();
+        // What each splice below raises, in the same order, every diagnostic of it.
+        let raised: [&[&str]; 17] = [
+            &["run_git_raw(Some(dir)"],
+            &[
+                "has_unmerged(child.folder()",
+                ".folder() in crate::git::ops::has_unmerged",
+            ],
+            &[".folder() in no call", "let repo"],
+            &[".folder() in index_gitlink"],
+            &[".to_str() on worktree", "let repo_path"],
+            &[
+                "run_git_raw(Some(&worktree.to_string_lossy())",
+                ".to_string_lossy() on worktree",
+            ],
+            &["redirect -C"],
+            &["redirect --git-dir"],
+            &["redirect --git-dir"],
+            &["redirect --work-tree"],
+            &["redirect GIT_DIR"],
+            &["redirect GIT_WORK_TREE"],
+            &["redirect GIT_COMMON_DIR"],
+            &[".git_dir() in no call"],
+            &["run_git_raw(Some(child.git_dir())", ".git_dir() in Some"],
+            &[".git_dir() in crate::git::ops::op_state_at"],
+            &[".git_dir() in other"],
+        ];
+        let splices: [&str; 17] = [
+            "fn spliced() { run_git_raw(Some(dir), &[], DEFAULT_TIMEOUT); }",
+            "fn spliced() { crate::git::ops::has_unmerged(child.folder()); }",
+            "fn spliced(child: &ChildRepo) { let repo = child.folder(); \
+             let _ = run_git_raw(Some(repo), &[], DEFAULT_TIMEOUT); }",
+            "async fn spliced(child: &ChildRepo) { \
+             let _ = index_gitlink(child.folder(), \"\", \"\").await; }",
+            "fn spliced(worktree: &Path) { let repo_path = worktree.to_str().unwrap_or(\"\"); \
+             let _ = run_git_raw(Some(repo_path), &[], DEFAULT_TIMEOUT); }",
+            "fn spliced(worktree: &Path) { \
+             let _ = run_git_raw(Some(&worktree.to_string_lossy()), &[], DEFAULT_TIMEOUT); }",
+            "fn spliced() { run_git_raw(Some(repo_path), &[\"-C\", \"x\", \"status\"], DEFAULT_TIMEOUT); }",
+            "fn spliced() { run_git_raw(Some(repo_path), &[\"--git-dir=x\", \"status\"], DEFAULT_TIMEOUT); }",
+            "fn spliced() { run_git_raw(Some(repo_path), &[\"--git-dir\", \"x\", \"status\"], DEFAULT_TIMEOUT); }",
+            "fn spliced() { run_git_raw(Some(repo_path), &[\"--work-tree=x\", \"status\"], DEFAULT_TIMEOUT); }",
+            "fn spliced() { run_git_raw_env(Some(repo_path), &[\"status\"], &[(\"GIT_DIR\", \"x\")], DEFAULT_TIMEOUT); }",
+            "fn spliced() { run_git_raw_env(Some(repo_path), &[\"status\"], &[(\"GIT_WORK_TREE\", \"x\")], DEFAULT_TIMEOUT); }",
+            "fn spliced() { run_git_raw_env(Some(repo_path), &[\"status\"], &[(\"GIT_COMMON_DIR\", \"x\")], DEFAULT_TIMEOUT); }",
+            "fn spliced(child: &ChildRepo) { let dir = child.git_dir(); }",
+            "fn spliced(child: &ChildRepo) { let _ = run_git_raw(Some(child.git_dir()), &[], DEFAULT_TIMEOUT); }",
+            "fn spliced(child: &ChildRepo) { crate::git::ops::op_state_at(&Path::new(child.git_dir()).join(\"x\")); }",
+            "fn spliced(child: &ChildRepo) { crate::git::ops::op_state_at(other(child.git_dir())); }",
+        ];
+        for (splice, want) in splices.into_iter().zip(raised) {
+            let spliced = format!("{}\n{splice}{}", &mod_rs[..at], &mod_rs[at..]);
+            assert_eq!(
+                child_side_spawns(&scanned_text("mod.rs", &spliced).unwrap()).1,
+                want,
+                "{splice}"
+            );
+        }
+        // c1: a roster missing one file is reported, before any scan runs.
+        let dropped: Vec<(&str, &str)> = SPAWN_ROSTER
+            .into_iter()
+            .filter(|(label, _)| *label != "manage.rs")
+            .collect();
+        assert_eq!(
+            roster_gaps(&dropped),
+            ["manage.rs is missing from the roster"],
+            "c1"
+        );
+        // c2: two files' texts swapped under their labels are both reported.
+        let row = |name: &str| {
+            SPAWN_ROSTER
+                .iter()
+                .position(|(label, _)| *label == name)
+                .unwrap()
+        };
+        let (refs, update) = (row("refs.rs"), row("update.rs"));
+        let mut swapped = SPAWN_ROSTER;
+        swapped[refs].1 = SPAWN_ROSTER[update].1;
+        swapped[update].1 = SPAWN_ROSTER[refs].1;
+        let mut gaps = roster_gaps(&swapped);
+        gaps.sort();
+        assert_eq!(
+            gaps,
+            ["refs.rs: text mismatch", "update.rs: text mismatch"],
+            "c2"
+        );
+        // c3: per file, through the roster scan, a stray planted at the end of production
+        // is read and the same plant inside the test module is not.
+        const PLANT: &str = "fn planted() { run_git_raw(Some(dir), &[], DEFAULT_TIMEOUT); }";
+        let marker = "\n#[cfg(test)]\nmod tests {";
+        for (index, (label, text)) in SPAWN_ROSTER.into_iter().enumerate() {
+            let text = text.replace("\r\n", "\n");
+            let above = if text.contains(marker) {
+                text.replacen(marker, &format!("\n{PLANT}{marker}"), 1)
+            } else {
+                format!("{text}{PLANT}\n")
+            };
+            let mut planted = SPAWN_ROSTER;
+            planted[index].1 = above.as_str();
+            assert_eq!(
+                roster_scan(&planted).1,
+                [format!("{label}: run_git_raw(Some(dir)")],
+                "c3 above: {label}"
+            );
+            if !text.contains(marker) {
+                continue;
+            }
+            let below = text.replacen(marker, &format!("{marker}\n    {PLANT}"), 1);
+            planted[index].1 = below.as_str();
+            let (_, stray) = roster_scan(&planted);
+            assert_eq!(stray, Vec::<String>::new(), "c3 below: {label}");
+        }
+        // c3 whole: a file without a test module is scanned whole, to its last line.
+        let whole = format!("fn first() {{}}\n\nfn second() {{}}\n{PLANT}\n");
+        let (_, stray) = roster_scan(&[("x.rs", whole.as_str())]);
+        assert_eq!(stray, ["x.rs: run_git_raw(Some(dir)"], "c3 whole");
+        // c4: a second test module, or an item after it, fails the cut closed; x1 trips
+        // only the column-0 arm, x2 only the last-line arm.
+        let twice = format!("{mod_rs}#[cfg(test)]\nmod tests {{\n}}\n");
+        assert_eq!(
+            scanned_text("mod.rs", &twice),
+            Err("mod.rs: 2 test modules".to_string()),
+            "c4 twice"
+        );
+        let after = format!("{mod_rs}fn after() {{}}\n");
+        let closed = "mod.rs: column-0 text inside or after its test module";
+        assert_eq!(
+            scanned_text("mod.rs", &after),
+            Err(closed.to_string()),
+            "c4 after"
+        );
+        let x1 = format!("{mod_rs}fn after() {{\n}}\n");
+        assert_eq!(
+            scanned_text("mod.rs", &x1),
+            Err(closed.to_string()),
+            "c4 x1"
+        );
+        let x2 = format!("{mod_rs}    fn after() {{}}\n");
+        assert_eq!(
+            scanned_text("mod.rs", &x2),
+            Err(closed.to_string()),
+            "c4 x2"
+        );
+        // A quote-free line comment after the module or inside it keeps the cut; code after
+        // one, a block comment after the module, or a string spanning its `}` fails it.
+        let lf = mod_rs.replace("\r\n", "\n");
+        let inside = lf.replacen(marker, &format!("{marker}\n// inside"), 1);
+        for (noted, name) in [(format!("{mod_rs}// note\n"), "after"), (inside, "inside")] {
+            assert_eq!(
+                scanned_text("mod.rs", &noted).as_deref(),
+                Ok(mod_prod.as_str()),
+                "c4 comment {name}"
+            );
+        }
+        let code_after = format!("{mod_rs}// note\n    fn after() {{}}\n");
+        let block_after = format!("{mod_rs}/* note */\n");
+        let head = &lf[..lf.find(marker).unwrap()];
+        let call = "run_git_raw(Some(dir), &[], DEFAULT_TIMEOUT);";
+        let spanning = format!(
+            "{head}{marker}\n    const S: &str = \"\n}}\n// \"; }} fn after() {{ {call} }}\n"
+        );
+        let rows = [
+            (code_after, "then code"),
+            (block_after, "block"),
+            (spanning, "string"),
+        ];
+        for (noted, name) in rows {
+            assert_eq!(
+                scanned_text("mod.rs", &noted),
+                Err(closed.to_string()),
+                "c4 comment {name}"
+            );
+        }
+        // c5: a `mod child_repo` outside mod.rs fails the cut closed.
+        assert_eq!(
+            scanned_text("refs.rs", "\nmod child_repo {\n}\n"),
+            Err("refs.rs holds a `mod child_repo`".to_string()),
+            "c5"
+        );
+        // c6: production text that pulls in other source fails the cut closed.
+        let pulls = [
+            "fn a() {}\ninclude!(\"extra.inc\");\n",
+            "fn a() {}\n#[path = \"../extra.rs\"]\nmod extra;\n",
+            "fn a() {}\ninclude!{\"x.rs\"}\n",
+            "fn a() {}\ninclude![\"x.rs\"];\n",
+            "fn a() {}\n#[cfg_attr(all(), path = \"x.rs\")]\nmod x;\n",
+            "fn a() {} // include!(\"x.rs\")\n",
+            // A `//`-led line holding `"` counts as code, so these fail closed as well.
+            "fn a() {}\n/// see include!(\"x.rs\")\nfn b() {}\n",
+            "fn a() {}\n// #[path = \"x.rs\"]\nmod x;\n",
+            "fn a() {}\n    // #[cfg_attr(all(), path = \"x.rs\")]\nmod x;\n",
+        ];
+        for pulled in pulls {
+            assert_eq!(
+                scanned_text("x.rs", pulled),
+                Err("x.rs: production text pulls in other source".to_string()),
+                "c6 {pulled}"
+            );
+        }
+        // A string or block comment that closes on a `//`-led line leaves code after it.
+        let escapes = [
+            "const S: &str = \"\n// \"; include!(\"x.rs\");\n",
+            "const S: &str = \"\n// \"; #[path = \"x.rs\"] mod x;\n",
+            "/*\n// */ include!(\"x.rs\");\n",
+            "/*\n// */ include!(\n    \"x.rs\"\n);\n",
+        ];
+        let real = SPAWN_ROSTER[row("list.rs")].1;
+        for escape in escapes {
+            assert_eq!(
+                scanned_text("x.rs", &format!("{escape}{real}")),
+                Err("x.rs: production text pulls in other source".to_string()),
+                "c6 escape {escape}"
+            );
+        }
+        // A quote-free line comment naming the macro pulls nothing in.
+        let doc = "fn a() {}\n/// Do not use include! here.\nfn b() {}\n";
+        assert_eq!(scanned_text("x.rs", doc).as_deref(), Ok(doc), "c6 comment");
+        // c7: a listing with a subfolder, a `.rs` name that is not UTF-8, another such name
+        // of a different extension and an unlisted `foo.RS` reports all but the third.
+        let mut listing: Vec<(std::ffi::OsString, bool)> = SPAWN_ROSTER
+            .iter()
+            .map(|(label, _)| (label.into(), false))
+            .collect();
+        listing.push(("refs".into(), true));
+        listing.push((not_utf8(".rs"), false));
+        listing.push((not_utf8(".txt"), false));
+        listing.push(("foo.RS".into(), false));
+        let read = |name: &str| {
+            SPAWN_ROSTER
+                .iter()
+                .find(|(label, _)| *label == name)
+                .map(|(_, text)| text.to_string())
+        };
+        let unreadable = format!(
+            "{}.rs: a .rs name that is not UTF-8",
+            char::REPLACEMENT_CHARACTER
+        );
+        assert_eq!(
+            listing_gaps(&listing, &SPAWN_ROSTER, read),
+            [
+                "refs: a subfolder the roster cannot list".to_string(),
+                unreadable,
+                "foo.RS is missing from the roster".to_string(),
+            ],
+            "c7"
+        );
+    }
+
+    /// The parent's tree with `libs/dep` at `sha`, or without it; the index stays there.
+    async fn tree_with(host: &str, sha: Option<&str>) -> String {
+        match sha {
+            Some(sha) => stage_gitlink(host, sha).await,
+            None => {
+                git(host, &["update-index", "--force-remove", "libs/dep"]).await;
+            }
+        }
+        git(host, &["write-tree"]).await.trim().to_string()
+    }
+
+    /// Unmerged `libs/dep` stages from three trees, with no merge machinery involved.
+    pub(super) async fn conflict_at(host: &str, base: Option<&str>, ours: Option<&str>, theirs: Option<&str>) {
+        let base_tree = tree_with(host, base).await;
+        let theirs_tree = tree_with(host, theirs).await;
+        // Last, so the index read-tree merges into is the ours tree.
+        let ours_tree = tree_with(host, ours).await;
+        git(
+            host,
+            &["read-tree", "-m", &base_tree, &ours_tree, &theirs_tree],
+        )
+        .await;
+    }
+
+    pub(super) async fn index_entries(host: &str) -> String {
+        git(host, &["ls-files", "-s"]).await
+    }
+
+    pub(super) fn assert_invalid<T>(result: AppResult<T>, want: &str) {
+        match result {
+            Err(AppError::InvalidArgument(message)) => assert_eq!(message, want),
+            Err(other) => panic!("expected InvalidArgument({want}), got {other:?}"),
+            Ok(_) => panic!("expected InvalidArgument({want}), got Ok"),
+        }
+    }
+
+    pub(super) async fn pick_read(host: &str, sha: &str) -> SubmodulePickRead {
+        git_submodule_pick_plan_core(host, "libs/dep", sha)
+            .await
+            .expect("pick plan read")
+    }
+
+    pub(super) async fn pick(host: &str, sha: &str, expected: &str) -> AppResult<SubmodulePickOutcome> {
+        git_submodule_set_commit_core(&AppState::default(), host, "libs/dep", sha, expected).await
+    }
+
+    /// The parent's `ls-files -s` row for `libs/dep`.
+    pub(super) async fn pointer_row(host: &str) -> String {
+        git(host, &["ls-files", "-s", "--", "libs/dep"])
+            .await
+            .trim()
+            .to_string()
+    }
+
+    pub(super) fn row_at(sha: &str) -> String {
+        format!("160000 {sha} 0\tlibs/dep")
+    }
+
+    pub(super) fn set_at(sha: &str, checkout: SubmodulePickMove) -> SubmodulePickOutcome {
+        SubmodulePickOutcome::Set {
+            sha: sha.to_string(),
+            checkout,
+            nested_left: Some(0),
+        }
+    }
+
+    pub(super) fn ready(checkout: SubmodulePickMove) -> SubmodulePickPlan {
+        SubmodulePickPlan::Ready { checkout }
+    }
+
+    pub(super) fn plan_blocked(
+        why: SubmodulePickBlock,
+        reason: Option<&str>,
+        paths: &[&str],
+    ) -> SubmodulePickPlan {
+        SubmodulePickPlan::Blocked {
+            why,
+            reason: reason.map(Into::into),
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+        }
+    }
+
+    pub(super) fn outcome_blocked(
+        why: SubmodulePickBlock,
+        reason: Option<&str>,
+        paths: &[&str],
+    ) -> SubmodulePickOutcome {
+        SubmodulePickOutcome::Blocked {
+            why,
+            reason: reason.map(Into::into),
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+        }
+    }
+
+    /// A path inside `repo`'s git dir; a submodule's lives in the parent's modules.
+    pub(super) async fn git_path(repo: &str, name: &str) -> PathBuf {
+        let rel = git(repo, &["rev-parse", "--git-path", name]).await;
+        Path::new(repo).join(rel.trim())
+    }
+
+    /// A ref whose file names an object the store lacks.
+    pub(super) async fn ghost_remote_ref(sub: &str) {
+        let git_dir = git(sub, &["rev-parse", "--absolute-git-dir"]).await;
+        let origin = Path::new(git_dir.trim()).join("refs/remotes/origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::write(origin.join("ghost"), format!("{}\n", "1".repeat(40))).unwrap();
+    }
+
+    /// `host` → `libs/dep` (mid) → `deep/leaf`: mid's `m0` records leaf's `l0` and
+    /// `m1` records `l1`; the host's pointer and both checkouts sit at `m1` / `l1`.
+    pub(super) struct NestedFixture {
+        _dir: tempfile::TempDir,
+        pub(super) host: String,
+        pub(super) sub: String,
+        pub(super) nested: String,
+        pub(super) m0: String,
+        pub(super) m1: String,
+        pub(super) l0: String,
+        pub(super) l1: String,
+    }
+
+    pub(super) async fn nested_fixture(marker: &str) -> NestedFixture {
+        allow_file_submodules();
+        let dir = temp(marker);
+        let root = dir.path();
+        let leaf = seed_repo(root, "leaf").await;
+        let mid = seed_repo(root, "mid").await;
+        let host = seed_repo(root, "host").await;
+        let state = AppState::default();
+        let l0 = head_of(&leaf).await;
+        git_submodule_add_core(
+            &state,
+            mid.clone(),
+            "../leaf".into(),
+            Some("deep/leaf".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        git(&mid, &["commit", "-qm", "add leaf"]).await;
+        let m0 = head_of(&mid).await;
+        let l1 = commit_in(&leaf, "leaf.txt", "v1").await;
+        let mid_leaf = Path::new(&mid)
+            .join("deep/leaf")
+            .to_string_lossy()
+            .into_owned();
+        git(&mid_leaf, &["fetch", "-q", "origin"]).await;
+        git(&mid_leaf, &["checkout", "-q", &l1]).await;
+        git(&mid, &["add", "deep/leaf"]).await;
+        git(&mid, &["commit", "-qm", "leaf v1"]).await;
+        let m1 = head_of(&mid).await;
+        git_submodule_add_core(
+            &state,
+            host.clone(),
+            "../mid".into(),
+            Some("libs/dep".into()),
+            Some("main".into()),
+        )
+        .await
+        .unwrap();
+        git(&host, &["commit", "-qm", "add mid"]).await;
+        let sub = sub_dir(&host);
+        git(&sub, &["submodule", "update", "--init", "-q"]).await;
+        let nested = Path::new(&sub)
+            .join("deep/leaf")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            head_of(&nested).await,
+            l1,
+            "fixture: nested sits at m1's l1"
+        );
+        NestedFixture {
+            _dir: dir,
+            host,
+            sub,
+            nested,
+            m0,
+            m1,
+            l0,
+            l1,
+        }
+    }
+
+    #[tokio::test]
+    async fn gitmodules_read_errs_on_a_corrupt_file_and_is_empty_when_missing() {
+        let dir = temp("gitmodules-read");
+        let repo = seed_repo(dir.path(), "repo").await;
+        assert!(
+            gitmodules_entries(&repo).await.unwrap().is_empty(),
+            "missing"
+        );
+        let file = Path::new(&repo).join(".gitmodules");
+        std::fs::write(&file, "[core]\n\tx = 1\n").unwrap();
+        assert!(
+            gitmodules_entries(&repo).await.unwrap().is_empty(),
+            "no submodule key"
+        );
+        std::fs::write(&file, "[submodule \"a\"]\n\tpath = libs/a\n\turl = ../a\n").unwrap();
+        assert_eq!(
+            gitmodules_entries(&repo).await.unwrap()["libs/a"].url,
+            "../a"
+        );
+        std::fs::write(&file, "[broken\n").unwrap();
+        assert!(matches!(
+            gitmodules_entries(&repo).await,
+            Err(AppError::Git { .. })
+        ));
+    }
+
+    pub(super) fn write_hook(hooks: &Path, name: &str, body: &str) {
+        std::fs::create_dir_all(hooks).unwrap();
+        crate::test_exec::write_executable(&hooks.join(name), &format!("#!/bin/sh\n{body}"));
+    }
+
+    #[tokio::test]
+    async fn a_dot_git_folder_git_rejects_reads_not_initialized_and_never_reaches_the_parent() {
+        let f = gitlink_fixture("pick-bogus-dot-git").await;
+        let dot_git = Path::new(&f.sub).join(".git");
+        let gitfile = std::fs::read(&dot_git).unwrap();
+        let parent_head = git(&f.host, &["symbolic-ref", "HEAD"]).await;
+        for arm in ["an empty .git folder", "a .git folder without HEAD"] {
+            std::fs::remove_file(&dot_git).unwrap();
+            std::fs::create_dir(&dot_git).unwrap();
+            if arm == "a .git folder without HEAD" {
+                for sub in ["objects", "refs"] {
+                    std::fs::create_dir(dot_git.join(sub)).unwrap();
+                }
+            }
+            let refs = git_submodule_refs_core(&f.host, "libs/dep").await.unwrap();
+            assert_eq!(
+                refs.checkout,
+                SubmoduleCheckout::NotInitialized,
+                "{arm}: refs"
+            );
+            assert!(refs.branches.is_empty(), "{arm}: no parent branches");
+            let page =
+                git_submodule_commits_core(&f.host, "libs/dep", "refs/heads/main", 0, 10, None)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                page.checkout,
+                SubmoduleCheckout::NotInitialized,
+                "{arm}: commits"
+            );
+            assert!(page.commits.is_empty(), "{arm}: no parent commits");
+            assert_eq!(
+                pick_read(&f.host, &f.c1).await.plan,
+                plan_blocked(SubmodulePickBlock::NotInitialized, None, &[]),
+                "{arm}: plan"
+            );
+            assert!(
+                git_submodule_fetch_core(&AppState::default(), &f.host, "libs/dep", false)
+                    .await
+                    .is_err(),
+                "{arm}: fetch refuses"
+            );
+            assert_eq!(
+                pick(&f.host, &f.c1, &f.c0).await.unwrap(),
+                outcome_blocked(SubmodulePickBlock::NotInitialized, None, &[]),
+                "{arm}: setter"
+            );
+            assert_eq!(
+                git(&f.host, &["symbolic-ref", "HEAD"]).await,
+                parent_head,
+                "{arm}: the parent's HEAD stays on its branch"
+            );
+            assert_eq!(pointer_row(&f.host).await, row_at(&f.c0), "{arm}: pointer");
+            std::fs::remove_dir_all(&dot_git).unwrap();
+            std::fs::write(&dot_git, &gitfile).unwrap();
+        }
+    }
+
+    /// A post-index-change hook body that stages `sha` at `libs/dep` after each write.
+    pub(super) fn rewrite_hook(sha: &str) -> String {
+        format!(
+            "[ -n \"$GD_REENTRY\" ] && exit 0\n\
+             GD_REENTRY=1 git update-index --cacheinfo 160000,{sha},libs/dep\nexit 1\n"
+        )
+    }
+
+    /// Arm (a) takes only the on-disk name `.git`: a `.Git` directory inside the folder
+    /// isn't one git created.
+    #[test]
+    fn own_git_dir_takes_only_a_directory_spelled_dot_git() {
+        let dir = temp("own-git-name");
+        // A folder each: on a case-folding disk `.git` and `.Git` name one directory.
+        let check = |folder: &str, name: &str| {
+            let folder = dir.path().join(folder);
+            let git_dir = folder.join(name);
+            std::fs::create_dir_all(&git_dir).unwrap();
+            child_repo::own_git_dir(&git_dir.to_string_lossy(), &folder.to_string_lossy())
+        };
+        assert_eq!(check("exact", ".git"), Ok(true));
+        assert_eq!(check("other", ".Git"), Ok(false));
+    }
+
+    /// Output holding the lossy marker is never compared or listed as exact. Built with
+    /// a genuine U+FFFD in a name, which degrades the same way.
+    #[tokio::test]
+    async fn child_repo_refuses_a_printed_path_holding_the_lossy_marker() {
+        let dir = temp("child-repo-lossy");
+        let host = seed_repo(dir.path(), "host").await;
+        let marked = seed_repo(Path::new(&host), &format!("d{LOSSY}")).await;
+        assert_eq!(
+            ChildRepo::resolve(&host, Path::new(&marked))
+                .await
+                .unwrap_err(),
+            (SubmoduleCheckout::Unreadable, Some(NOT_UTF8_PATH.into()))
+        );
+        let plain = seed_repo(Path::new(&host), "d").await;
+        ChildRepo::resolve(&host, Path::new(&plain)).await.unwrap();
+    }
+
+    /// `.gitmodules` is read where git reads it: the worktree file, else the index's
+    /// copy, else HEAD's; nowhere (an unborn HEAD included) is no entries.
+    #[tokio::test]
+    async fn gitmodules_entries_fall_back_to_the_index_then_head() {
+        let (dir, host, _dep) = host_with_submodule("gitmodules-fallback").await;
+        let url = |entries: HashMap<String, ModuleEntry>| {
+            entries.get("libs/dep").map(|entry| entry.url.clone())
+        };
+        let committed = url(gitmodules_entries(&host).await.unwrap());
+        assert_eq!(committed.as_deref(), Some("../dep"), "the worktree file");
+        let staged = [
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.libs/dep.url",
+            "../staged",
+        ];
+        git(&host, &staged).await;
+        git(&host, &["add", ".gitmodules"]).await;
+        std::fs::remove_file(Path::new(&host).join(".gitmodules")).unwrap();
+        let read = url(gitmodules_entries(&host).await.unwrap());
+        assert_eq!(read.as_deref(), Some("../staged"), "the index's copy");
+        git(&host, &["rm", "-q", "--cached", ".gitmodules"]).await;
+        let read = url(gitmodules_entries(&host).await.unwrap());
+        assert_eq!(read, committed, "HEAD's copy");
+
+        let unborn = dir.path().join("unborn");
+        std::fs::create_dir_all(&unborn).unwrap();
+        let unborn = unborn.to_string_lossy().into_owned();
+        git(&unborn, &["init", "-q", "-b", "main", "."]).await;
+        assert!(gitmodules_entries(&unborn).await.unwrap().is_empty());
+    }
+}

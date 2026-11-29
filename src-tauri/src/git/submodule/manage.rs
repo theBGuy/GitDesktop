@@ -1,0 +1,1577 @@
+use super::*;
+
+/// Adds `url` as a submodule at `path` (inferred from the URL when `None`),
+/// optionally tracking `branch`. git clones it and stages both `.gitmodules` and
+/// the new gitlink; the commit is the user's.
+#[tauri::command]
+pub async fn git_submodule_add(
+    state: State<'_, AppState>,
+    repo_path: String,
+    url: String,
+    path: Option<String>,
+    branch: Option<String>,
+) -> AppResult<()> {
+    git_submodule_add_core(&state, repo_path, url, path, branch).await
+}
+
+pub(crate) async fn git_submodule_add_core(
+    state: &AppState,
+    repo_path: String,
+    url: String,
+    path: Option<String>,
+    branch: Option<String>,
+) -> AppResult<()> {
+    validate_option_value(&url, "submodule URL")?;
+    let path = path.filter(|p| !p.is_empty());
+    if let Some(path) = path.as_deref() {
+        validate_repo_relative(path, "submodule path")?;
+    }
+    let branch = branch.filter(|b| !b.trim().is_empty());
+    if let Some(branch) = branch.as_deref() {
+        validate_option_value(branch, "submodule branch")?;
+    }
+    let mut args = vec!["submodule", "add"];
+    if let Some(branch) = branch.as_deref() {
+        args.push("-b");
+        args.push(branch);
+    }
+    // Plain path after `--`, NOT a pathspec: `add` names the directory to create.
+    args.push("--");
+    args.push(&url);
+    if let Some(path) = path.as_deref() {
+        args.push(path);
+    }
+
+    // Lock-once rather than `run_git_mutating`, so the `.gitmodules` guard cannot be
+    // raced by another in-process mutation between check and run — the same shape the
+    // other three `.gitmodules` writers use. The costs are deliberate: the working-tree
+    // lock is held across the clone, and the lock-free runner gives up
+    // `run_git_mutating`'s one-shot index.lock retry.
+    let domain = state.working_tree_lock(&repo_path).await;
+    let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a submodule change").await?;
+    crate::git::ops::refuse_mid_op_for(&repo_path, "add a submodule").await?;
+    refuse_unsettled_gitmodules(&repo_path).await?;
+    // An inferred path is named afterwards by the `.gitmodules` entry the add created.
+    let before = match path {
+        Some(_) => None,
+        None => Some(gitmodules_entries(&repo_path).await?),
+    };
+    let out = run_git_raw(Some(&repo_path), &args, NETWORK_TIMEOUT)
+        .await?
+        .exit_verdict()?;
+    // The clone runs without the config-write mutex, and git ignores a lost lock on
+    // its `submodule.<name>.url`/`.active` writes: it exits 0, cloned and staged, with
+    // the module unregistered (measured, git 2.51.1). `submodule init` writes exactly
+    // those keys, so it is the repair, under the mutex.
+    if is_config_lock_contention(&out.stderr) {
+        let added = match (path, before) {
+            (Some(path), _) => Some(path),
+            (None, Some(before)) => {
+                inferred_added_path(&before, gitmodules_entries(&repo_path).await)
+            }
+            (None, None) => None,
+        };
+        let Some(added) = added else {
+            return Err(AppError::Command(
+                "The submodule was cloned and staged, but its registration in this \
+                 repository couldn't be confirmed — update it to finish setting it up."
+                    .into(),
+            ));
+        };
+        let spec = crate::git::pathspec::literal(&added);
+        let args = ["submodule", "init", "--", &spec];
+        let init = run_git_config_write(&repo_path, &args, DEFAULT_TIMEOUT).await?;
+        // Re-adding fails on the now-indexed path; an update registers the clone.
+        if init.code != 0 && is_config_lock_contention(&init.stderr) {
+            return Err(config_lock_busy(
+                "the submodule was cloned and staged but couldn't be registered in this \
+                 repository — update it to finish setting it up.",
+            ));
+        }
+        init.exit_verdict()?;
+    }
+    Ok(())
+}
+
+/// The one `.gitmodules` path an inferred-path add created, from the entries read
+/// before it and after it; None when that can't be confirmed (an unreadable file
+/// included), which the caller discloses rather than guessing.
+fn inferred_added_path(
+    before: &HashMap<String, ModuleEntry>,
+    after: AppResult<HashMap<String, ModuleEntry>>,
+) -> Option<String> {
+    let mut fresh = after.ok()?.into_keys().filter(|p| !before.contains_key(p));
+    fresh.next().filter(|_| fresh.next().is_none())
+}
+
+/// Removes the submodule at `path`, leaving the deregistration staged: `deinit`
+/// clears its worktree and `.git/config` entry, then `git rm` stages the
+/// `.gitmodules` edit plus the deleted gitlink. Without `force` a dirty submodule
+/// worktree, or one git can't read, is refused with nothing mutated.
+/// `delete_module_data` additionally erases the submodule's repository data, which
+/// git otherwise keeps.
+#[tauri::command]
+pub async fn git_submodule_remove(
+    state: State<'_, AppState>,
+    repo_path: String,
+    path: String,
+    force: bool,
+    delete_module_data: bool,
+) -> AppResult<SubmoduleRemoveOutcome> {
+    git_submodule_remove_core(&state, repo_path, path, force, delete_module_data).await
+}
+
+pub(crate) async fn git_submodule_remove_core(
+    state: &AppState,
+    repo_path: String,
+    path: String,
+    force: bool,
+    delete_module_data: bool,
+) -> AppResult<SubmoduleRemoveOutcome> {
+    validate_repo_relative(&path, "submodule path")?;
+    let spec = crate::git::pathspec::literal(&path);
+
+    // deinit → rm → module-data delete is one sequence: hold the working-tree lock
+    // across it and use the lock-free runners inside — `run_git_mutating` would
+    // re-acquire the same non-reentrant mutex and deadlock.
+    let domain = state.working_tree_lock(&repo_path).await;
+    let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a submodule change").await?;
+    crate::git::ops::refuse_mid_op_for(&repo_path, "remove the submodule").await?;
+    refuse_unsettled_gitmodules(&repo_path).await?;
+
+    // The only guard on the destructive pair below: `deinit` exits 0 on a path that is
+    // not a submodule at all (measured), so a path the index doesn't record as a gitlink
+    // would fall straight through to `git rm` and delete a regular file. The section
+    // name is read before `git rm` edits `.gitmodules` out from under it: the module
+    // data directory is keyed on the name, not the path. Neither read needs git to read
+    // the submodule itself, so one git can't read still reaches the force offer.
+    if !gitlink_recorded(&repo_path, &path, &spec).await? {
+        return Err(AppError::InvalidArgument(format!(
+            "not a submodule: {path}"
+        )));
+    }
+    let name = gitmodules_entries(&repo_path)
+        .await?
+        .remove(&path)
+        .map_or_else(|| path.clone(), |entry| entry.name);
+
+    let worktree = Path::new(&repo_path).join(&path);
+    if !force {
+        // Probe the submodule's OWN worktree only once git takes it as one: elsewhere git
+        // would walk up and answer with the PARENT repo's status instead. A folder git
+        // can't read, or a failed probe, is no evidence of local work: it refuses as
+        // unreadable with why, never as dirty, so the force offer can say so.
+        let (child, checkout, reason) = child_gate(&repo_path, &worktree).await;
+        if checkout == SubmoduleCheckout::Unreadable {
+            let why = reason.unwrap_or_else(|| "its status read failed".to_string());
+            return Ok(refused_unreadable(&why));
+        }
+        // git refuses deinit on a submodule whose HEAD has moved off the recorded commit
+        // even when its worktree is spotless, so that move is part of the dirty verdict:
+        // the worktree probe alone would let it reach a raw fatal (measured, git 2.51.1).
+        let mut dirty = false;
+        if let Some(child) = child.as_ref() {
+            let Some(head) = head_now(child).await else {
+                return Ok(refused_unreadable("its HEAD couldn't be read"));
+            };
+            dirty = head != index_gitlink(&repo_path, &path, &spec).await?;
+        }
+        if let Some(child) = child.filter(|_| !dirty) {
+            let probed = child
+                .run(
+                    &["status", "--porcelain", UNTRACKED_NORMAL],
+                    DEFAULT_TIMEOUT,
+                )
+                .await;
+            let why = match probed {
+                Ok(out) if out.code == 0 => {
+                    dirty = !out.stdout_lossy().trim().is_empty();
+                    None
+                }
+                Ok(out) => Some(unreadable_reason(&out.stderr, out.code)),
+                Err(e) => Some(nonempty_reason(e.to_string())),
+            };
+            if let Some(why) = why {
+                return Ok(refused_unreadable(&why));
+            }
+        }
+        if dirty {
+            return Ok(SubmoduleRemoveOutcome {
+                refused_dirty: true,
+                refused_unreadable: None,
+                module_data_deleted: false,
+                module_data_error: None,
+            });
+        }
+    }
+
+    // deinit before `git rm`, or `submodule.<name>.*` is orphaned in `.git/config`.
+    // It exits 0 even when there is nothing registered to clear. Both steps delete a
+    // whole checkout, so they take the worktree budget rather than the fixed one.
+    let mut args = vec!["submodule", "deinit"];
+    if force {
+        args.push("-f");
+    }
+    args.extend_from_slice(&["--", spec.as_str()]);
+    let deinit = run_git_raw(Some(&repo_path), &args, WORKTREE_OP_TIMEOUT)
+        .await?
+        .exit_verdict()?;
+    // A deinit that loses the config lock still exits 0 and reports the module
+    // unregistered, having cleared the worktree but kept `submodule.<name>` (measured,
+    // git 2.51.1): exactly the orphan above. The clear ran without the config-write
+    // mutex, so only the section removal takes it.
+    if is_config_lock_contention(&deinit.stderr) {
+        let section = format!("submodule.{name}");
+        let removed = run_git_config_write(
+            &repo_path,
+            &["config", "--remove-section", &section],
+            DEFAULT_TIMEOUT,
+        )
+        .await?;
+        if removed.code != 0 && is_config_lock_contention(&removed.stderr) {
+            return Err(config_lock_busy(
+                "the submodule's files were cleared but it wasn't removed — try again.",
+            ));
+        }
+        if removed.code != 0 && !removed.stderr.contains("no such section") {
+            removed.exit_verdict()?;
+        }
+    }
+
+    let mut args = vec!["rm"];
+    if force {
+        args.push("-f");
+    }
+    args.extend_from_slice(&["--", spec.as_str()]);
+    run_git(Some(&repo_path), &args, WORKTREE_OP_TIMEOUT).await?;
+
+    let mut outcome = SubmoduleRemoveOutcome {
+        refused_dirty: false,
+        refused_unreadable: None,
+        module_data_deleted: false,
+        module_data_error: None,
+    };
+    if delete_module_data {
+        match module_data_dir(&repo_path, &name).await {
+            // Already absent counts as deleted: the requested end state holds.
+            Ok(dir) if !dir.exists() => outcome.module_data_deleted = true,
+            Ok(dir) => match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir)).await
+            {
+                Ok(Ok(())) => outcome.module_data_deleted = true,
+                Ok(Err(e)) => outcome.module_data_error = Some(e.to_string()),
+                Err(e) => outcome.module_data_error = Some(e.to_string()),
+            },
+            Err(e) => outcome.module_data_error = Some(e.to_string()),
+        }
+    }
+    Ok(outcome)
+}
+
+/// A remove refused because git couldn't read the submodule: nothing was mutated, and
+/// `why` becomes the clause after "Git couldn't read `<path>`: ", trailing period dropped.
+fn refused_unreadable(why: &str) -> SubmoduleRemoveOutcome {
+    SubmoduleRemoveOutcome {
+        refused_dirty: false,
+        refused_unreadable: Some(why.trim_end().trim_end_matches('.').to_string()),
+        module_data_deleted: false,
+        module_data_error: None,
+    }
+}
+
+/// `<git-dir>/modules/<name>` — the submodule's repository data, which survives
+/// removal. Resolved through `rev-parse` rather than `<repo>/.git`, because the
+/// parent can itself be a linked worktree whose git dir (and modules directory)
+/// lives under `.git/worktrees/<name>/` (measured, git 2.51.1).
+async fn module_data_dir(repo_path: &str, name: &str) -> AppResult<PathBuf> {
+    // The name comes from `.gitmodules`, i.e. repo content: validate it like any
+    // other untrusted path before it becomes a delete target.
+    validate_repo_relative(name, "submodule name")?;
+    let out = run_git(
+        Some(repo_path),
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    let stdout = out.stdout_lossy();
+    let git_dir = single_value(&stdout);
+    if git_dir.is_empty() {
+        return Err(AppError::NotARepo(repo_path.to_string()));
+    }
+    let modules = Path::new(git_dir).join("modules");
+    let dir = modules.join(name);
+    // Structural containment, independent of the validator above: `join` REPLACES the
+    // base when the joined path has a root or a Windows drive prefix, so `C:x` as a
+    // name would otherwise hand `remove_dir_all` a target outside the modules subtree.
+    if !dir.starts_with(&modules) {
+        return Err(AppError::InvalidArgument(format!(
+            "Invalid submodule name \"{name}\" — it escapes the repository's module data."
+        )));
+    }
+    Ok(dir)
+}
+
+/// Points the submodule at `path` at a new `url`, syncing `.git/config` so the
+/// next fetch uses it.
+#[tauri::command]
+pub async fn git_submodule_set_url(
+    state: State<'_, AppState>,
+    repo_path: String,
+    path: String,
+    url: String,
+) -> AppResult<()> {
+    git_submodule_set_url_core(&state, repo_path, path, url).await
+}
+
+pub(crate) async fn git_submodule_set_url_core(
+    state: &AppState,
+    repo_path: String,
+    path: String,
+    url: String,
+) -> AppResult<()> {
+    validate_repo_relative(&path, "submodule path")?;
+    validate_option_value(&url, "submodule URL")?;
+
+    // set-url + stage is one sequence — lock once, lock-free runners inside.
+    let domain = state.working_tree_lock(&repo_path).await;
+    let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a submodule change").await?;
+    crate::git::ops::refuse_mid_op_for(&repo_path, "change the submodule URL").await?;
+    refuse_unsettled_gitmodules(&repo_path).await?;
+
+    // set-url writes `.gitmodules`, then syncs `submodule.<name>.url` here and dies when
+    // that sync loses the config lock (measured, git 2.51.1), so the repair re-syncs; a
+    // sync takes a pathspec, hence the literal `spec`. A lost `.gitmodules.lock` gives the
+    // same lock text with neither written (exit 1, measured), so the repair first checks
+    // `.gitmodules` holds the new URL. Short enough to hold the config-write mutex
+    // throughout, as a leaf below the working-tree domain.
+    let spec = crate::git::pathspec::literal(&path);
+    let (repo, path, url, spec) = (
+        repo_path.as_str(),
+        path.as_str(),
+        url.as_str(),
+        spec.as_str(),
+    );
+    let out = with_config_write_lock(repo, |held| async move {
+        // A plain path, not a pathspec: `set-url` matches the `.gitmodules` entry by its
+        // literal `path` value, which `:(literal)` magic would never equal.
+        let args = ["submodule", "set-url", "--", path, url];
+        let out = run_git_raw(Some(repo), &args, DEFAULT_TIMEOUT).await?;
+        if out.code == 0 || !is_config_lock_contention(&out.stderr) {
+            return Ok(out);
+        }
+        let Ok(entries) = gitmodules_entries(repo).await else {
+            return Ok(out);
+        };
+        if entries.get(path).is_none_or(|entry| entry.url != url) {
+            return Ok(out);
+        }
+        let sync = ["submodule", "sync", "--", spec];
+        let synced = run_git_config_write_held(&held, repo, &sync, DEFAULT_TIMEOUT).await?;
+        // A plain retry would be refused over the unstaged `.gitmodules` this leaves.
+        if synced.code != 0 && is_config_lock_contention(&synced.stderr) {
+            return Err(config_lock_busy(
+                "the new URL was written to .gitmodules but not staged or synced — stage \
+                 .gitmodules (or discard it) and set the URL again.",
+            ));
+        }
+        AppResult::Ok(if synced.code == 0 { synced } else { out })
+    })
+    .await?;
+    out.exit_verdict()?;
+    stage_gitmodules(repo).await
+}
+
+/// Sets `submodule.<name>.branch` for the submodule at `path`; `None` restores
+/// git's default (the remote HEAD), which `--remote` updates then follow.
+#[tauri::command]
+pub async fn git_submodule_set_branch(
+    state: State<'_, AppState>,
+    repo_path: String,
+    path: String,
+    branch: Option<String>,
+) -> AppResult<()> {
+    git_submodule_set_branch_core(&state, repo_path, path, branch).await
+}
+
+pub(crate) async fn git_submodule_set_branch_core(
+    state: &AppState,
+    repo_path: String,
+    path: String,
+    branch: Option<String>,
+) -> AppResult<()> {
+    validate_repo_relative(&path, "submodule path")?;
+    let branch = branch.filter(|b| !b.trim().is_empty());
+    if let Some(branch) = branch.as_deref() {
+        validate_option_value(branch, "submodule branch")?;
+    }
+
+    // set-branch + stage, same one-sequence shape as `set_url`.
+    let domain = state.working_tree_lock(&repo_path).await;
+    let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a submodule change").await?;
+    crate::git::ops::refuse_mid_op_for(&repo_path, "change the submodule branch").await?;
+    refuse_unsettled_gitmodules(&repo_path).await?;
+
+    let mut args = vec!["submodule", "set-branch"];
+    match branch.as_deref() {
+        Some(branch) => args.extend_from_slice(&["--branch", branch]),
+        None => args.push("--default"),
+    }
+    args.extend_from_slice(&["--", path.as_str()]);
+    run_git(Some(&repo_path), &args, DEFAULT_TIMEOUT).await?;
+    stage_gitmodules(&repo_path).await
+}
+
+/// Refuses while `.gitmodules` is unsettled — unstaged edits, or a file git isn't
+/// tracking yet — the shared pre-check for all four mutations that write that file.
+/// Two reasons, both measured on git 2.51.1: `git rm` on a submodule fails "please
+/// stage your changes to .gitmodules" with or without `-f` — and `deinit -f` succeeds
+/// first, so the force path would strand a cleared worktree with nothing staged — and
+/// `add` (which stages the whole worktree file itself) and [`stage_gitmodules`] would
+/// otherwise sweep the user's unrelated edits, tracked or not, into the index. `:/`
+/// costs nothing and anchors at the repo root, but does not widen the module's
+/// contract — see [`list_submodules`].
+async fn refuse_unsettled_gitmodules(repo_path: &str) -> AppResult<()> {
+    // `status`, not `diff`: diff compares worktree to index, so an UNTRACKED
+    // `.gitmodules` has no index entry and reads as clean — while `submodule add`
+    // happily stages its pre-existing content (measured, git 2.51.1).
+    // [`UNTRACKED_NORMAL`] is what keeps the untracked arm armed under a
+    // `status.showUntrackedFiles=no` config.
+    let out = run_git(
+        Some(repo_path),
+        &[
+            "status",
+            "--porcelain",
+            UNTRACKED_NORMAL,
+            "--",
+            ":/.gitmodules",
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    // Porcelain columns are `XY <path>`: X the index, Y the WORKTREE. Any non-space
+    // Y is unsettled (` M`, `??`, ` D`, `MM`); staged-only (`M `, `A `, `D `) means
+    // worktree == index, which is the state git's own staging check accepts.
+    let stdout = out.stdout_lossy();
+    let mut unsettled = false;
+    let mut untracked = false;
+    for line in stdout.lines() {
+        match line.as_bytes().get(1) {
+            Some(b' ') | None => continue,
+            Some(_) => {
+                unsettled = true;
+                untracked |= line.starts_with("??");
+            }
+        }
+    }
+    if unsettled {
+        return Err(AppError::InvalidArgument(
+            if untracked {
+                ".gitmodules isn't tracked yet — stage it or remove it first."
+            } else {
+                "Unstaged changes to .gitmodules — stage or discard them first."
+            }
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `set-url`/`set-branch` leave `.gitmodules` modified but UNSTAGED, unlike
+/// `add`/`rm`. Stage it so every manager mutation reaches the user the same way:
+/// staged, uncommitted. `:/` costs nothing and anchors at the repo root, but does
+/// not widen the module's contract — see [`list_submodules`].
+async fn stage_gitmodules(repo_path: &str) -> AppResult<()> {
+    run_git(
+        Some(repo_path),
+        &["add", "--", ":/.gitmodules"],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::repo::clone_repo_core;
+    use crate::git::runner::{hold_config_lock, lock_events, TEST_GIT_HANG_GUARD};
+    use crate::git::submodule::tests::{
+        abs_git_path, allow_file_submodules, exists, git, head_of, host_with_submodule,
+        point_gitfile, seed_repo, sub_dir, submodule_config, temp,
+    };
+
+    /// Pins the `join` PREMISE the containment guard rests on: the base is replaced
+    /// when the joined path carries a root (or, on Windows, a drive prefix). The
+    /// guard's own branch is deliberately unreachable defense-in-depth — the
+    /// validator already rejects every base-replacing shape — so the premise, not
+    /// the branch, is what a regression here would break.
+    // The replacement clippy warns about is the behavior under test, not a mistake.
+    #[allow(clippy::join_absolute_paths)]
+    #[test]
+    fn module_data_join_replacement_premises() {
+        let modules = Path::new("/repo/.git").join("modules");
+        assert!(modules.join("libs/dep").starts_with(&modules));
+        // Rooted on every platform.
+        assert!(!modules.join("/abs").starts_with(&modules));
+        // Containment alone is NOT sufficient: `x/.` stays inside the subtree and
+        // still retargets to sibling `x`, so `validate_repo_relative` owns that arm.
+        assert!(modules.join("x/.").starts_with(&modules));
+        // Drive shapes replace the base only on Windows; on Unix they are ordinary
+        // relative names, which is why `validate_repo_relative` rejects them there
+        // and this containment is the second layer rather than the only one.
+        #[cfg(windows)]
+        for escape in ["C:x", "C:/windows", "c:relative"] {
+            assert!(!modules.join(escape).starts_with(&modules), "{escape}");
+        }
+    }
+
+    #[tokio::test]
+    async fn add_stages_gitmodules_and_the_gitlink() {
+        allow_file_submodules();
+        let dir = temp("add");
+        seed_repo(dir.path(), "dep").await;
+        let host = seed_repo(dir.path(), "host").await;
+        git_submodule_add_core(
+            &AppState::default(),
+            host.clone(),
+            "../dep".into(),
+            Some("libs/dep".into()),
+            Some("main".into()),
+        )
+        .await
+        .unwrap();
+
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains("A  .gitmodules"), "status: {status}");
+        assert!(status.contains("A  libs/dep"), "status: {status}");
+        assert!(exists(&host, "libs/dep/dep.txt"), "the clone materialized");
+        let subs = list_submodules(&host).await.unwrap();
+        assert_eq!(subs[0].branch.as_deref(), Some("main"));
+    }
+
+    #[tokio::test]
+    async fn remove_stages_the_deletion_and_keeps_module_data() {
+        let (_dir, host, _dep) = host_with_submodule("rm").await;
+        let outcome = git_submodule_remove_core(
+            &AppState::default(),
+            host.clone(),
+            "libs/dep".into(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.refused_dirty);
+        assert!(!outcome.module_data_deleted);
+        assert_eq!(outcome.module_data_error, None);
+
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains("M  .gitmodules"), "status: {status}");
+        assert!(status.contains("D  libs/dep"), "status: {status}");
+        // deinit-first, or `submodule.<name>.*` is orphaned in `.git/config`.
+        let cfg = run_git_raw(
+            Some(&host),
+            &["config", "--get-regexp", r"^submodule\."],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cfg.code, 1, "no submodule config left: {}", cfg.stdout_lossy());
+        assert!(exists(&host, ".git/modules/libs/dep"), "module data survives");
+    }
+
+    /// git refuses `deinit` on a submodule whose HEAD has moved off the recorded
+    /// commit even with a spotless worktree, so the `+` status row is part of the
+    /// dirty verdict — the worktree probe alone sees nothing.
+    #[tokio::test]
+    async fn remove_refuses_a_submodule_whose_head_moved() {
+        let (dir, host, dep) = host_with_submodule("moved").await;
+        let state = AppState::default();
+        std::fs::write(dir.path().join("dep").join("dep.txt"), "v1\n").unwrap();
+        git(&dep, &["add", "-A"]).await;
+        git(&dep, &["commit", "-qm", "v1"]).await;
+        git_submodule_update_core(&state, host.clone(), None, true)
+            .await
+            .unwrap();
+        assert_eq!(list_submodules(&host).await.unwrap()[0].status, "modified");
+        // The child's own worktree is spotless — only the recorded commit differs.
+        let child = dir.path().join("host/libs/dep").to_string_lossy().into_owned();
+        assert_eq!(git(&child, &["status", "--porcelain"]).await, "");
+
+        let before = git(&host, &["status", "--porcelain"]).await;
+        let outcome =
+            git_submodule_remove_core(&state, host.clone(), "libs/dep".into(), false, true)
+                .await
+                .unwrap();
+        assert!(outcome.refused_dirty);
+        assert!(!outcome.module_data_deleted);
+        assert_eq!(git(&host, &["status", "--porcelain"]).await, before);
+        assert!(exists(&host, "libs/dep/dep.txt"), "worktree untouched");
+        assert!(exists(&host, ".git/modules/libs/dep"), "module data untouched");
+
+        let forced = git_submodule_remove_core(&state, host.clone(), "libs/dep".into(), true, false)
+            .await
+            .unwrap();
+        assert!(!forced.refused_dirty);
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains("D  libs/dep"), "status: {status}");
+    }
+
+    /// `git rm` on a submodule fails while `.gitmodules` is unstaged — and
+    /// `deinit -f` succeeds first, so without this pre-check the force path clears
+    /// the worktree and then strands it with nothing staged.
+    #[tokio::test]
+    async fn remove_refuses_unstaged_gitmodules() {
+        let (dir, host, _dep) = host_with_submodule("rm-unstaged").await;
+        let gitmodules = dir.path().join("host/.gitmodules");
+        let original = std::fs::read_to_string(&gitmodules).unwrap();
+        std::fs::write(&gitmodules, format!("{original}\n[core]\n\tjunk = 1\n")).unwrap();
+        let before = git(&host, &["status", "--porcelain"]).await;
+
+        let err =
+            git_submodule_remove_core(&AppState::default(), host.clone(), "libs/dep".into(), true, true)
+                .await
+                .expect_err("unstaged .gitmodules must be refused");
+        assert!(matches!(err, AppError::InvalidArgument(_)), "got {err:?}");
+        assert_eq!(git(&host, &["status", "--porcelain"]).await, before);
+        assert!(exists(&host, "libs/dep/dep.txt"), "worktree not cleared");
+    }
+
+    /// `git submodule add` stages the WHOLE worktree `.gitmodules`, so without the
+    /// pre-check a user's unrelated unstaged edit lands in the index alongside the
+    /// new submodule (measured, git 2.51.1).
+    #[tokio::test]
+    async fn add_refuses_unstaged_gitmodules() {
+        let (dir, host, _dep) = host_with_submodule("add-unstaged").await;
+        seed_repo(dir.path(), "dep2").await;
+        let gitmodules = dir.path().join("host/.gitmodules");
+        let original = std::fs::read_to_string(&gitmodules).unwrap();
+        std::fs::write(&gitmodules, format!("{original}\n[core]\n\tjunk = 1\n")).unwrap();
+
+        let err = git_submodule_add_core(
+            &AppState::default(),
+            host.clone(),
+            "../dep2".into(),
+            Some("libs/dep2".into()),
+            None,
+        )
+        .await
+        .expect_err("unstaged .gitmodules must be refused");
+        // Pins the arm, not just the variant: the two messages differ deliberately.
+        assert!(
+            matches!(&err, AppError::InvalidArgument(m) if m.contains("Unstaged changes")),
+            "got {err:?}"
+        );
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains(" M .gitmodules"), "still unstaged: {status}");
+        assert!(!exists(&host, "libs/dep2"), "nothing was cloned");
+    }
+
+    /// Adding a submodule mid-merge would bury a new gitlink in an index the user is
+    /// still resolving.
+    #[tokio::test]
+    async fn add_refuses_mid_merge() {
+        let (dir, host, _dep) = host_with_submodule("add-midop").await;
+        seed_repo(dir.path(), "dep2").await;
+        // A bare MERGE_HEAD is what `op_state` reads; a real conflicted merge would
+        // also leave unmerged index entries, which the same gate refuses first.
+        let head = git(&host, &["rev-parse", "HEAD"]).await.trim().to_string();
+        std::fs::write(dir.path().join("host/.git/MERGE_HEAD"), format!("{head}\n")).unwrap();
+        let before = git(&host, &["status", "--porcelain"]).await;
+
+        let err = git_submodule_add_core(
+            &AppState::default(),
+            host.clone(),
+            "../dep2".into(),
+            Some("libs/dep2".into()),
+            None,
+        )
+        .await
+        .expect_err("a mid-merge add must be refused");
+        assert!(matches!(err, AppError::InvalidArgument(_)), "got {err:?}");
+        assert!(!exists(&host, "libs/dep2"), "nothing was cloned");
+        assert_eq!(git(&host, &["status", "--porcelain"]).await, before);
+    }
+
+    /// An UNTRACKED `.gitmodules` has no index entry, so `git diff` reads it as
+    /// clean while `submodule add` stages its pre-existing content along with the
+    /// new section — the arm a diff-based probe cannot see.
+    #[tokio::test]
+    async fn add_refuses_untracked_gitmodules() {
+        allow_file_submodules();
+        let dir = temp("add-untracked");
+        seed_repo(dir.path(), "dep").await;
+        let host = seed_repo(dir.path(), "host").await;
+        let gitmodules = dir.path().join("host/.gitmodules");
+        let sentinel = "[core]\n\tjunk = 1\n";
+        std::fs::write(&gitmodules, sentinel).unwrap();
+        assert!(
+            git(&host, &["status", "--porcelain"]).await.contains("?? .gitmodules"),
+            "fixture must start untracked"
+        );
+
+        let err = git_submodule_add_core(
+            &AppState::default(),
+            host.clone(),
+            "../dep".into(),
+            Some("libs/dep".into()),
+            None,
+        )
+        .await
+        .expect_err("an untracked .gitmodules must be refused");
+        // The untracked arm must not collapse into the unstaged one: "discard" is
+        // wrong advice for a file git isn't tracking.
+        assert!(
+            matches!(&err, AppError::InvalidArgument(m) if m.contains("isn't tracked")),
+            "got {err:?}"
+        );
+        assert!(!exists(&host, "libs/dep"), "nothing was cloned");
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains("?? .gitmodules"), "still untracked: {status}");
+        assert_eq!(
+            std::fs::read_to_string(&gitmodules).unwrap(),
+            sentinel,
+            "content byte-identical"
+        );
+    }
+
+    /// The allow side: staged-only means worktree == index, which is exactly what
+    /// git's own staging check accepts — the guard must not refuse it.
+    #[tokio::test]
+    async fn writers_accept_a_staged_only_gitmodules() {
+        let (dir, host, _dep) = host_with_submodule("staged-only").await;
+        let gitmodules = dir.path().join("host/.gitmodules");
+        let original = std::fs::read_to_string(&gitmodules).unwrap();
+        std::fs::write(&gitmodules, format!("{original}\n[core]\n\tjunk = 1\n")).unwrap();
+        git(&host, &["add", "--", ".gitmodules"]).await;
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains("M  .gitmodules"), "fixture staged-only: {status}");
+
+        git_submodule_set_branch_core(
+            &AppState::default(),
+            host.clone(),
+            "libs/dep".into(),
+            Some("release".into()),
+        )
+        .await
+        .expect("staged-only .gitmodules must be accepted");
+        assert_eq!(
+            list_submodules(&host).await.unwrap()[0].branch.as_deref(),
+            Some("release")
+        );
+    }
+
+    /// The fourth `.gitmodules` writer gets the same guard as add/remove/set_url.
+    #[tokio::test]
+    async fn set_branch_refuses_unstaged_gitmodules() {
+        let (dir, host, _dep) = host_with_submodule("branch-unstaged").await;
+        let gitmodules = dir.path().join("host/.gitmodules");
+        let original = std::fs::read_to_string(&gitmodules).unwrap();
+        std::fs::write(&gitmodules, format!("{original}\n[core]\n\tjunk = 1\n")).unwrap();
+
+        let err = git_submodule_set_branch_core(
+            &AppState::default(),
+            host.clone(),
+            "libs/dep".into(),
+            Some("release".into()),
+        )
+        .await
+        .expect_err("unstaged .gitmodules must be refused");
+        assert!(matches!(err, AppError::InvalidArgument(_)), "got {err:?}");
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains(" M .gitmodules"), "still unstaged: {status}");
+        assert_eq!(
+            list_submodules(&host).await.unwrap()[0].branch.as_deref(),
+            Some("main"),
+            "the branch is unchanged"
+        );
+    }
+
+    /// Without the pre-check, `stage_gitmodules` would sweep the user's unrelated
+    /// unstaged `.gitmodules` edit into the index alongside the URL change.
+    #[tokio::test]
+    async fn set_url_refuses_unstaged_gitmodules() {
+        let (dir, host, _dep) = host_with_submodule("url-unstaged").await;
+        let gitmodules = dir.path().join("host/.gitmodules");
+        let original = std::fs::read_to_string(&gitmodules).unwrap();
+        std::fs::write(&gitmodules, format!("{original}\n[core]\n\tjunk = 1\n")).unwrap();
+
+        let err = git_submodule_set_url_core(
+            &AppState::default(),
+            host.clone(),
+            "libs/dep".into(),
+            "../dep-moved".into(),
+        )
+        .await
+        .expect_err("unstaged .gitmodules must be refused");
+        assert!(matches!(err, AppError::InvalidArgument(_)), "got {err:?}");
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains(" M .gitmodules"), "still unstaged: {status}");
+        assert_eq!(list_submodules(&host).await.unwrap()[0].url, "../dep");
+    }
+
+    /// `git submodule deinit` exits 0 on a path that is not a submodule, so
+    /// without the lookup guard the `git rm` behind it would stage a regular
+    /// file's deletion.
+    #[tokio::test]
+    async fn remove_refuses_a_path_that_is_not_a_submodule() {
+        let (dir, host, _dep) = host_with_submodule("notsub").await;
+        std::fs::write(dir.path().join("host/regular.txt"), "keep\n").unwrap();
+        git(&host, &["add", "-A"]).await;
+        git(&host, &["commit", "-qm", "regular"]).await;
+
+        let err = git_submodule_remove_core(
+            &AppState::default(),
+            host.clone(),
+            "regular.txt".into(),
+            false,
+            true,
+        )
+        .await
+        .expect_err("a non-submodule path must be refused");
+        assert!(matches!(err, AppError::InvalidArgument(_)), "got {err:?}");
+        assert!(exists(&host, "regular.txt"), "the file survives");
+        assert_eq!(git(&host, &["status", "--porcelain"]).await, "");
+    }
+
+    #[tokio::test]
+    async fn remove_deletes_module_data_when_requested() {
+        let (_dir, host, _dep) = host_with_submodule("rm-data").await;
+        // Pins that the data really is read-only, which is what makes the plain
+        // `fs::remove_dir_all` below a claim worth testing: std clears the attribute
+        // itself on rustc 1.91.1/Windows (measured).
+        let objects = Path::new(&host).join(".git/modules/libs/dep/objects");
+        assert!(
+            readonly_file_under(&objects),
+            "fixture must contain a read-only object file"
+        );
+
+        let outcome = git_submodule_remove_core(
+            &AppState::default(),
+            host.clone(),
+            "libs/dep".into(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.module_data_error, None);
+        assert!(outcome.module_data_deleted);
+        assert!(!exists(&host, ".git/modules/libs/dep"));
+    }
+
+    fn readonly_file_under(dir: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let found = if path.is_dir() {
+                readonly_file_under(&path)
+            } else {
+                std::fs::metadata(&path).is_ok_and(|m| m.permissions().readonly())
+            };
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn remove_refuses_a_dirty_submodule_and_mutates_nothing() {
+        let (dir, host, _dep) = host_with_submodule("dirty").await;
+        std::fs::write(dir.path().join("host/libs/dep/dep.txt"), "dirty\n").unwrap();
+        let before = git(&host, &["status", "--porcelain"]).await;
+
+        let outcome = git_submodule_remove_core(
+            &AppState::default(),
+            host.clone(),
+            "libs/dep".into(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.refused_dirty);
+        assert!(!outcome.module_data_deleted);
+        assert_eq!(outcome.module_data_error, None);
+
+        assert_eq!(git(&host, &["status", "--porcelain"]).await, before);
+        assert!(exists(&host, "libs/dep/dep.txt"), "worktree untouched");
+        assert!(exists(&host, ".git/modules/libs/dep"), "module data untouched");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("host/libs/dep/dep.txt")).unwrap(),
+            "dirty\n"
+        );
+    }
+
+    /// git counts untracked files as "local modifications" for deinit, but
+    /// `status.showUntrackedFiles=no` hides them from the probe — the config lives in
+    /// the SUBMODULE's own repo here, so the fixture stays hermetic.
+    #[tokio::test]
+    async fn remove_refuses_a_submodule_dirty_only_with_untracked_files() {
+        let (dir, host, _dep) = host_with_submodule("untracked-dirty").await;
+        let child = dir.path().join("host/libs/dep").to_string_lossy().into_owned();
+        git(&child, &["config", "status.showUntrackedFiles", "no"]).await;
+        std::fs::write(dir.path().join("host/libs/dep/scratch.txt"), "sentinel\n").unwrap();
+        assert_eq!(
+            git(&child, &["status", "--porcelain"]).await,
+            "",
+            "the config must hide it from an unflagged probe, or this proves nothing"
+        );
+        let before = git(&host, &["status", "--porcelain"]).await;
+
+        let outcome =
+            git_submodule_remove_core(&AppState::default(), host.clone(), "libs/dep".into(), false, true)
+                .await
+                .unwrap();
+        assert!(outcome.refused_dirty);
+        assert!(!outcome.module_data_deleted);
+        assert_eq!(git(&host, &["status", "--porcelain"]).await, before);
+        assert!(exists(&host, "libs/dep/scratch.txt"), "untracked file survives");
+        assert!(exists(&host, ".git/modules/libs/dep"), "module data untouched");
+    }
+
+    #[tokio::test]
+    async fn remove_force_discards_a_dirty_submodule() {
+        let (dir, host, _dep) = host_with_submodule("force").await;
+        std::fs::write(dir.path().join("host/libs/dep/dep.txt"), "dirty\n").unwrap();
+
+        let outcome = git_submodule_remove_core(
+            &AppState::default(),
+            host.clone(),
+            "libs/dep".into(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.refused_dirty);
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains("D  libs/dep"), "status: {status}");
+        assert!(!exists(&host, "libs/dep/dep.txt"));
+    }
+
+    #[tokio::test]
+    async fn set_url_stages_gitmodules_and_syncs_git_config() {
+        let (_dir, host, _dep) = host_with_submodule("seturl").await;
+        git_submodule_set_url_core(
+            &AppState::default(),
+            host.clone(),
+            "libs/dep".into(),
+            "../dep-moved".into(),
+        )
+        .await
+        .unwrap();
+
+        let subs = list_submodules(&host).await.unwrap();
+        assert_eq!(subs[0].url, "../dep-moved");
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains("M  .gitmodules"), "staged, got: {status}");
+        let synced = git(&host, &["config", "--get", "submodule.libs/dep.url"]).await;
+        assert!(
+            synced.trim().ends_with("dep-moved"),
+            ".git/config synced: {synced}"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_branch_sets_and_clears_the_tracked_branch() {
+        let (_dir, host, _dep) = host_with_submodule("setbranch").await;
+        let state = AppState::default();
+        git_submodule_set_branch_core(
+            &state,
+            host.clone(),
+            "libs/dep".into(),
+            Some("release".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            list_submodules(&host).await.unwrap()[0].branch.as_deref(),
+            Some("release")
+        );
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains("M  .gitmodules"), "staged, got: {status}");
+
+        git_submodule_set_branch_core(&state, host.clone(), "libs/dep".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(list_submodules(&host).await.unwrap()[0].branch, None);
+    }
+
+    /// The canary the submodule repairs rest on (git 2.51.1): `update --init` dies at
+    /// registration having cloned nothing, and once registered writes nothing here;
+    /// `set-url` dies at its sync with `.gitmodules` already rewritten, while a lost
+    /// `.gitmodules.lock` matches the same lock text with nothing written; `deinit` and
+    /// `add` exit 0, having cleared or cloned, with the config write silently lost.
+    #[tokio::test]
+    async fn git_loses_each_submodule_config_write_at_a_measured_point() {
+        let (dir, host, _dep) = host_with_submodule("cfg-shapes").await;
+        let root = dir.path().to_string_lossy().into_owned();
+        let clone = clone_repo_core(&host, &root, Some("c".into()), false, &[])
+            .await
+            .unwrap();
+        let raw = |repo: &str, args: &[&str]| {
+            let (repo, args) = (repo.to_string(), args.iter().map(|a| a.to_string()));
+            let args: Vec<String> = args.collect();
+            async move {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_git_raw(Some(&repo), &args, NETWORK_TIMEOUT)
+                    .await
+                    .unwrap()
+            }
+        };
+        let spec = crate::git::pathspec::literal("libs/dep");
+
+        let lock = hold_config_lock(&clone);
+        let out = raw(&clone, &["submodule", "update", "--init", "--", &spec]).await;
+        assert_eq!(out.code, 128, "{}", out.stderr);
+        assert!(is_config_lock_contention(&out.stderr), "{}", out.stderr);
+        assert!(!exists(&clone, "libs/dep/dep.txt"), "nothing cloned");
+        assert_eq!(submodule_config(&clone).await, "", "nothing registered");
+        std::fs::remove_file(&lock).unwrap();
+        raw(&clone, &["submodule", "init", "--", &spec]).await;
+        let lock = hold_config_lock(&clone);
+        let out = raw(&clone, &["submodule", "update", "--init", "--", &spec]).await;
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(
+            out.code, 0,
+            "registered, it writes nothing here: {}",
+            out.stderr
+        );
+        assert!(exists(&clone, "libs/dep/dep.txt"));
+
+        let registered = submodule_config(&host).await;
+        let lock = hold_config_lock(&host);
+        let out = raw(
+            &host,
+            &["submodule", "set-url", "--", "libs/dep", "../dep-moved"],
+        )
+        .await;
+        assert_eq!(out.code, 128, "{}", out.stderr);
+        assert!(is_config_lock_contention(&out.stderr), "{}", out.stderr);
+        assert_eq!(
+            gitmodules_entries(&host).await.unwrap()["libs/dep"].url,
+            "../dep-moved"
+        );
+        assert_eq!(submodule_config(&host).await, registered, "not synced");
+        std::fs::remove_file(&lock).unwrap();
+        git(&host, &["checkout", "--", ".gitmodules"]).await;
+        // A lost `.gitmodules.lock` reads as the same lock text but writes nothing.
+        let gitmodules_lock = Path::new(&host).join(".gitmodules.lock");
+        std::fs::write(&gitmodules_lock, b"").unwrap();
+        let out = raw(
+            &host,
+            &["submodule", "set-url", "--", "libs/dep", "../dep-moved"],
+        )
+        .await;
+        std::fs::remove_file(&gitmodules_lock).unwrap();
+        assert_eq!(out.code, 1, "{}", out.stderr);
+        assert!(is_config_lock_contention(&out.stderr), "{}", out.stderr);
+        assert_eq!(
+            gitmodules_entries(&host).await.unwrap()["libs/dep"].url,
+            "../dep"
+        );
+        assert_eq!(submodule_config(&host).await, registered, "not synced");
+
+        let lock = hold_config_lock(&host);
+        let out = raw(&host, &["submodule", "deinit", "--", &spec]).await;
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert!(is_config_lock_contention(&out.stderr), "{}", out.stderr);
+        assert!(
+            !exists(&host, "libs/dep/dep.txt"),
+            "the worktree was cleared"
+        );
+        assert_eq!(
+            submodule_config(&host).await,
+            registered,
+            "the section stays"
+        );
+
+        seed_repo(dir.path(), "dep2").await;
+        let out = raw(&host, &["submodule", "add", "--", "../dep2", "libs/dep2"]).await;
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert!(is_config_lock_contention(&out.stderr), "{}", out.stderr);
+        assert!(exists(&host, "libs/dep2/dep2.txt"), "cloned");
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains("A  libs/dep2"), "staged: {status}");
+        assert!(
+            !submodule_config(&host).await.contains("libs/dep2"),
+            "but unregistered"
+        );
+    }
+
+    /// An add whose registration is lost ends registered like an uncontended twin
+    /// add, the inferred path included; the clone ran before the mutex was requested.
+    #[tokio::test]
+    async fn an_add_that_loses_the_config_lock_still_registers() {
+        use crate::git::runner::{
+            release_config_lock_before_attempt, CONFIG_WRITE_ATTEMPT_HOOK, CONFIG_WRITE_LOCK_EVENTS,
+        };
+        let (dir, host, _dep) = host_with_submodule("cfg-add").await;
+        seed_repo(dir.path(), "dep2").await;
+        let state = AppState::default();
+        git_submodule_add_core(
+            &state,
+            host.clone(),
+            "../dep2".into(),
+            Some("libs/twin".into()),
+            None,
+        )
+        .await
+        .expect("the twin add succeeds");
+
+        let (hook, attempts) = release_config_lock_before_attempt(hold_config_lock(&host), 2);
+        let probe = Path::new(&host).join("dep2/dep2.txt");
+        let (events, log) = lock_events(move || probe.exists());
+        let add = git_submodule_add_core(&state, host.clone(), "../dep2".into(), None, None);
+        CONFIG_WRITE_LOCK_EVENTS
+            .scope(events, CONFIG_WRITE_ATTEMPT_HOOK.scope(hook, add))
+            .await
+            .expect("the add succeeds");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [("waiting", true), ("acquired", true), ("freed", true)],
+            "the clone came before the hold"
+        );
+        let get = |key: &'static str| {
+            let host = host.clone();
+            async move {
+                git(&host, &["config", "--get", key])
+                    .await
+                    .trim()
+                    .to_string()
+            }
+        };
+        assert_eq!(
+            get("submodule.dep2.url").await,
+            get("submodule.libs/twin.url").await
+        );
+        assert_eq!(get("submodule.dep2.active").await, "true");
+        assert_eq!(get("submodule.libs/twin.active").await, "true");
+        let subs = list_submodules(&host).await.unwrap();
+        let added = subs.iter().find(|s| s.path == "dep2").expect("listed");
+        assert_eq!(added.status, "ok", "initialized, not '-'");
+    }
+
+    /// A removal whose deinit loses the section removal still leaves no
+    /// `submodule.<name>` behind; the worktree was cleared before the mutex was
+    /// requested. A set-url whose sync loses still syncs both configs.
+    #[tokio::test]
+    async fn a_remove_or_set_url_that_loses_the_config_lock_still_lands() {
+        use crate::git::runner::{
+            release_config_lock_before_attempt, CONFIG_WRITE_ATTEMPT_HOOK, CONFIG_WRITE_LOCK_EVENTS,
+        };
+        use std::sync::atomic::Ordering;
+        let state = AppState::default();
+
+        let (_dir, host, _dep) = host_with_submodule("cfg-seturl").await;
+        let (hook, attempts) = release_config_lock_before_attempt(hold_config_lock(&host), 2);
+        let set = git_submodule_set_url_core(
+            &state,
+            host.clone(),
+            "libs/dep".into(),
+            "../dep-moved".into(),
+        );
+        CONFIG_WRITE_ATTEMPT_HOOK
+            .scope(hook, set)
+            .await
+            .expect("the set-url succeeds");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let synced = git(&host, &["config", "--get", "submodule.libs/dep.url"]).await;
+        assert!(synced.trim().ends_with("dep-moved"), "{synced}");
+        let child = Path::new(&host)
+            .join("libs/dep")
+            .to_string_lossy()
+            .into_owned();
+        let remote = git(&child, &["config", "--get", "remote.origin.url"]).await;
+        assert!(remote.trim().ends_with("dep-moved"), "{remote}");
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains("M  .gitmodules"), "staged: {status}");
+
+        let (_dir, host, _dep) = host_with_submodule("cfg-remove").await;
+        let (hook, attempts) = release_config_lock_before_attempt(hold_config_lock(&host), 2);
+        let probe = Path::new(&host).join("libs/dep/dep.txt");
+        let (events, log) = lock_events(move || probe.exists());
+        let remove =
+            git_submodule_remove_core(&state, host.clone(), "libs/dep".into(), false, false);
+        let outcome = CONFIG_WRITE_LOCK_EVENTS
+            .scope(events, CONFIG_WRITE_ATTEMPT_HOOK.scope(hook, remove))
+            .await
+            .expect("the removal succeeds");
+        assert!(!outcome.refused_dirty);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [("waiting", false), ("acquired", false), ("freed", false)],
+            "the clear came before the hold"
+        );
+        assert_eq!(submodule_config(&host).await, "", "no orphaned section");
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains("D  libs/dep"), "status: {status}");
+    }
+
+    /// A set-url that loses `.gitmodules.lock` changed nothing, so it never reaches the
+    /// sync repair, which would re-sync the old URL and report success.
+    #[tokio::test]
+    async fn a_set_url_that_loses_the_gitmodules_lock_reports_it() {
+        use crate::git::runner::{release_config_lock_before_attempt, CONFIG_WRITE_ATTEMPT_HOOK};
+        let (_dir, host, _dep) = host_with_submodule("gitmodules-lock").await;
+        let registered = submodule_config(&host).await;
+        let lock = Path::new(&host).join(".gitmodules.lock");
+        std::fs::write(&lock, b"").unwrap();
+        // Counts held attempts without deleting anything.
+        let (hook, attempts) = release_config_lock_before_attempt(lock.clone(), usize::MAX);
+        let state = AppState::default();
+        let set = git_submodule_set_url_core(
+            &state,
+            host.clone(),
+            "libs/dep".into(),
+            "../dep-moved".into(),
+        );
+        let result = CONFIG_WRITE_ATTEMPT_HOOK.scope(hook, set).await;
+        std::fs::remove_file(&lock).unwrap();
+        assert!(
+            matches!(&result, Err(AppError::Git { stderr, .. }) if stderr.contains(".gitmodules")),
+            "{result:?}"
+        );
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no sync"
+        );
+        assert_eq!(
+            gitmodules_entries(&host).await.unwrap()["libs/dep"].url,
+            "../dep"
+        );
+        assert_eq!(submodule_config(&host).await, registered);
+    }
+
+    /// A lock held through every retry fails each writer with what landed and the next
+    /// step, never git's lock-file text nor a success over the partial state git left;
+    /// the add's and the removal's advised next steps then finish cleanly.
+    #[tokio::test]
+    async fn submodule_writers_whose_repair_also_loses_say_what_landed() {
+        let (dir, host, _dep) = host_with_submodule("cfg-held").await;
+        let root = dir.path().to_string_lossy().into_owned();
+        let clone = clone_repo_core(&host, &root, Some("c".into()), false, &[])
+            .await
+            .unwrap();
+        seed_repo(dir.path(), "dep2").await;
+        let state = AppState::default();
+        let busy = |result: AppResult<()>, tail: &str| match result {
+            Err(err @ AppError::Command(_)) => {
+                assert_eq!(err.to_string(), config_lock_busy(tail).to_string());
+                assert!(
+                    !err.to_string().contains("could not lock config file"),
+                    "{err}"
+                );
+            }
+            other => panic!("expected the busy refusal, got {other:?}"),
+        };
+
+        let lock = hold_config_lock(&clone);
+        busy(
+            git_submodule_update_core(&state, clone.clone(), None, false).await,
+            "the submodules weren't set up — try again.",
+        );
+        busy(
+            git_submodule_update_core(&state, clone.clone(), Some("libs/dep".into()), true).await,
+            "the submodule wasn't set up — try again.",
+        );
+        assert!(!exists(&clone, "libs/dep/dep.txt"));
+        assert_eq!(submodule_config(&clone).await, "", "nothing registered");
+        std::fs::remove_file(&lock).unwrap();
+
+        let registered = submodule_config(&host).await;
+        let lock = hold_config_lock(&host);
+        let set = || {
+            git_submodule_set_url_core(
+                &state,
+                host.clone(),
+                "libs/dep".into(),
+                "../dep-moved".into(),
+            )
+        };
+        busy(
+            set().await,
+            "the new URL was written to .gitmodules but not staged or synced — stage \
+             .gitmodules (or discard it) and set the URL again.",
+        );
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(
+            gitmodules_entries(&host).await.unwrap()["libs/dep"].url,
+            "../dep-moved"
+        );
+        assert_eq!(submodule_config(&host).await, registered, "not synced");
+        let retried = set().await;
+        assert!(
+            matches!(&retried, Err(AppError::InvalidArgument(m)) if m.contains("Unstaged changes to .gitmodules")),
+            "a plain retry is refused: {retried:?}"
+        );
+        git(&host, &["add", "--", ".gitmodules"]).await;
+        set().await.expect("staged, setting the URL again finishes");
+        let synced = git(&host, &["config", "--get", "submodule.libs/dep.url"]).await;
+        assert!(synced.trim().ends_with("dep-moved"), "{synced}");
+        git(&host, &["reset", "-q", "--hard"]).await;
+
+        let lock = hold_config_lock(&host);
+        let add = || {
+            git_submodule_add_core(
+                &state,
+                host.clone(),
+                "../dep2".into(),
+                Some("libs/dep2".into()),
+                None,
+            )
+        };
+        busy(
+            add().await,
+            "the submodule was cloned and staged but couldn't be registered in this \
+             repository — update it to finish setting it up.",
+        );
+        std::fs::remove_file(&lock).unwrap();
+        assert!(exists(&host, "libs/dep2/dep2.txt"), "cloned");
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains("A  libs/dep2"), "staged: {status}");
+        assert!(!submodule_config(&host).await.contains("libs/dep2"));
+        assert!(add().await.is_err(), "re-adding is no way out");
+        git_submodule_update_core(&state, host.clone(), Some("libs/dep2".into()), false)
+            .await
+            .expect("the advised update finishes the setup");
+        assert!(submodule_config(&host)
+            .await
+            .contains("submodule.libs/dep2.url "));
+        let subs = list_submodules(&host).await.unwrap();
+        let added = subs.iter().find(|s| s.path == "libs/dep2").expect("listed");
+        assert_eq!(added.status, "ok", "initialized, not '-'");
+        git(&host, &["commit", "-qm", "add dep2"]).await;
+
+        let lock = hold_config_lock(&host);
+        let remove =
+            || git_submodule_remove_core(&state, host.clone(), "libs/dep".into(), false, false);
+        busy(
+            remove().await.map(drop),
+            "the submodule's files were cleared but it wasn't removed — try again.",
+        );
+        std::fs::remove_file(&lock).unwrap();
+        assert!(!exists(&host, "libs/dep/dep.txt"), "the files were cleared");
+        assert!(submodule_config(&host)
+            .await
+            .contains("submodule.libs/dep."));
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(
+            !status.contains("D  libs/dep"),
+            "never reached `git rm`: {status}"
+        );
+        let outcome = remove().await.expect("trying again removes it");
+        assert!(!outcome.refused_dirty);
+        assert!(!submodule_config(&host)
+            .await
+            .contains("submodule.libs/dep."));
+        let status = git(&host, &["status", "--porcelain"]).await;
+        assert!(status.contains("D  libs/dep\n"), "status: {status}");
+    }
+
+    #[tokio::test]
+    async fn registrations_read_errs_on_a_failed_git_exit() {
+        let dir = temp("registrations");
+        let repo = seed_repo(dir.path(), "repo").await;
+        assert_eq!(submodule_registrations(&repo).await.unwrap(), "", "no key");
+        git(&repo, &["config", "submodule.x.url", "../x"]).await;
+        assert!(submodule_registrations(&repo)
+            .await
+            .unwrap()
+            .contains("submodule.x.url ../x"));
+        let config = Path::new(&repo).join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[broken\n");
+        std::fs::write(&config, text).unwrap();
+        assert!(matches!(
+            submodule_registrations(&repo).await,
+            Err(AppError::Git { .. })
+        ));
+    }
+
+    /// No fixture can make `.gitmodules` unreadable between the clone's write and the
+    /// re-read that follows it, so the mapping that discloses that case is tested alone.
+    #[test]
+    fn add_discloses_an_unconfirmed_registration_when_gitmodules_cannot_be_read() {
+        let entry = |name: &str| ModuleEntry {
+            name: name.into(),
+            url: String::new(),
+            branch: None,
+            update: None,
+        };
+        let before: HashMap<String, ModuleEntry> = [("old".to_string(), entry("old"))].into();
+        let after = |paths: &[&str]| -> AppResult<HashMap<String, ModuleEntry>> {
+            Ok(paths
+                .iter()
+                .map(|path| (path.to_string(), entry(path)))
+                .collect())
+        };
+        assert_eq!(
+            inferred_added_path(&before, after(&["old", "new"])),
+            Some("new".into())
+        );
+        assert_eq!(inferred_added_path(&before, after(&["old"])), None);
+        assert_eq!(
+            inferred_added_path(&before, after(&["old", "a", "b"])),
+            None
+        );
+        let unreadable = Err(AppError::Command("unreadable .gitmodules".into()));
+        assert_eq!(inferred_added_path(&before, unreadable), None);
+    }
+
+    /// A folder git can't read refuses the remove as unreadable with why, never as
+    /// dirty, and mutates nothing.
+    #[tokio::test]
+    async fn remove_refuses_a_folder_git_cannot_read_as_unreadable() {
+        let (_dir, host, _dep) = host_with_submodule("remove-unreadable").await;
+        let own = abs_git_path(&host, "--git-dir").await;
+        point_gitfile(&sub_dir(&host), &own);
+        let removed = git_submodule_remove_core(
+            &AppState::default(),
+            host.clone(),
+            "libs/dep".into(),
+            false,
+            false,
+        )
+        .await;
+        let outcome = removed.unwrap();
+        assert!(!outcome.refused_dirty);
+        assert_eq!(
+            outcome.refused_unreadable.as_deref(),
+            Some("its .git names this repository's own git directory")
+        );
+        assert!(!outcome.module_data_deleted);
+        assert_eq!(outcome.module_data_error, None);
+        let listed = git(&host, &["ls-files", "-s", "--", "libs/dep"]).await;
+        assert!(listed.starts_with("160000 "), "still a submodule: {listed}");
+    }
+
+    /// A status probe that fails refuses the remove as unreadable with git's reason,
+    /// never as dirty, and mutates nothing.
+    #[tokio::test]
+    async fn remove_refuses_as_unreadable_when_the_status_probe_fails() {
+        let (_dir, host, _dep) = host_with_submodule("remove-status-fails").await;
+        let git_dir = abs_git_path(&sub_dir(&host), "--git-dir").await;
+        std::fs::write(Path::new(&git_dir).join("index"), b"junk").unwrap();
+        let removed = git_submodule_remove_core(
+            &AppState::default(),
+            host.clone(),
+            "libs/dep".into(),
+            false,
+            false,
+        )
+        .await;
+        let outcome = removed.unwrap();
+        assert!(!outcome.refused_dirty);
+        let why = outcome.refused_unreadable.expect("refused as unreadable");
+        assert!(!why.is_empty() && !why.ends_with('.'), "{why}");
+        assert!(!outcome.module_data_deleted);
+        let listed = git(&host, &["ls-files", "-s", "--", "libs/dep"]).await;
+        assert!(listed.starts_with("160000 "), "still a submodule: {listed}");
+    }
+
+    /// `host` with `libs/dep` and a sibling `libs/other`, both committed.
+    async fn host_with_two_submodules(marker: &str) -> (tempfile::TempDir, String, String) {
+        let (dir, host, dep) = host_with_submodule(marker).await;
+        let other = Some("libs/other".to_string());
+        git_submodule_add_core(
+            &AppState::default(),
+            host.clone(),
+            "../dep".into(),
+            other,
+            None,
+        )
+        .await
+        .expect("submodule add");
+        git(&host, &["commit", "-qm", "add other"]).await;
+        (dir, host, dep)
+    }
+
+    /// "Remove anyway" on a layout the unforced remove refuses as unreadable: the
+    /// submodule leaves the index and `.gitmodules`, its folder is gone or empty, and
+    /// the parent's HEAD and its other submodule stay as they were.
+    async fn forced_remove_lands(host: &str) {
+        let unforced = git_submodule_remove_core(
+            &AppState::default(),
+            host.to_string(),
+            "libs/dep".into(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(unforced.refused_unreadable.is_some(), "{unforced:?}");
+        let head = head_of(host).await;
+        let other = Path::new(host)
+            .join("libs/other")
+            .to_string_lossy()
+            .into_owned();
+        let other_head = head_of(&other).await;
+        let outcome = git_submodule_remove_core(
+            &AppState::default(),
+            host.to_string(),
+            "libs/dep".into(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.refused_unreadable, None);
+        assert!(!outcome.refused_dirty);
+        assert_eq!(git(host, &["ls-files", "-s", "--", "libs/dep"]).await, "");
+        let modules = std::fs::read_to_string(Path::new(host).join(".gitmodules")).unwrap();
+        assert!(
+            !modules.contains("libs/dep") && modules.contains("libs/other"),
+            "{modules}"
+        );
+        let folder = Path::new(host).join("libs/dep");
+        assert!(!folder.exists() || std::fs::read_dir(&folder).unwrap().next().is_none());
+        assert_eq!(head_of(host).await, head);
+        let listed = git(host, &["ls-files", "-s", "--", "libs/other"]).await;
+        assert!(listed.starts_with("160000 "), "{listed}");
+        assert_eq!(head_of(&other).await, other_head);
+    }
+
+    #[tokio::test]
+    async fn forced_remove_lands_on_a_gitfile_naming_the_parents_git_dir() {
+        let (_dir, host, _dep) = host_with_two_submodules("remove-force-own").await;
+        let own = abs_git_path(&host, "--git-dir").await;
+        point_gitfile(&sub_dir(&host), &own);
+        let refs = git(&host, &["for-each-ref"]).await;
+        forced_remove_lands(&host).await;
+        assert_eq!(git(&host, &["for-each-ref"]).await, refs);
+    }
+
+    #[tokio::test]
+    async fn forced_remove_lands_on_a_gitfile_naming_a_sibling_clone() {
+        let (dir, host, dep) = host_with_two_submodules("remove-force-clone").await;
+        let clone = dir.path().join("clone").to_string_lossy().into_owned();
+        let root = dir.path().to_string_lossy().into_owned();
+        git(&root, &["clone", "-q", &dep, &clone]).await;
+        let clone_git = abs_git_path(&clone, "--git-dir").await;
+        point_gitfile(&sub_dir(&host), &clone_git);
+        let (head, index) = (
+            head_of(&clone).await,
+            git(&clone, &["ls-files", "-s"]).await,
+        );
+        forced_remove_lands(&host).await;
+        assert_eq!(head_of(&clone).await, head);
+        assert_eq!(git(&clone, &["ls-files", "-s"]).await, index);
+        assert!(exists(&clone, "dep.txt"));
+    }
+
+    #[tokio::test]
+    async fn forced_remove_lands_when_the_status_probe_fails() {
+        let (_dir, host, _dep) = host_with_two_submodules("remove-force-status").await;
+        let git_dir = abs_git_path(&sub_dir(&host), "--git-dir").await;
+        std::fs::write(Path::new(&git_dir).join("index"), b"junk").unwrap();
+        forced_remove_lands(&host).await;
+    }
+}
