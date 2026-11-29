@@ -29,17 +29,24 @@ export function useResetToCommit(repo: string) {
  *  outright while tracked changes are outstanding, so the caller's confirm can
  *  promise a clean tree is required rather than pre-flighting one. It also
  *  refuses unless HEAD is still `expectedHead` on `expectedBranch`, the tip and branch
- *  the user confirmed. */
+ *  the user confirmed. With `expectedUpstream` it refuses unless the branch's
+ *  upstream is still that commit when the branch moves (Reset to upstream). */
 export function useHardResetToCommit(repo: string) {
   return useRepoMutation(
     repo,
-    (args: { hash: string; expectedHead: string; expectedBranch: string }) =>
+    (args: {
+      hash: string;
+      expectedHead: string;
+      expectedBranch: string;
+      expectedUpstream?: string;
+    }) =>
       api.gitReset(
         repo,
         args.hash,
         "hard",
         args.expectedHead,
         args.expectedBranch,
+        args.expectedUpstream,
       ),
     {
       // Local history write — never park it offline.

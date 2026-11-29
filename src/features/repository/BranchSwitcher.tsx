@@ -2790,6 +2790,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           hash: tip,
           expectedHead: localTip,
           expectedBranch: branch.name,
+          expectedUpstream: tip,
         });
       } catch (e) {
         onError(e);

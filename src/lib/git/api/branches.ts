@@ -213,10 +213,12 @@ export const gitBranchRewriteStatus = (repoPath: string, branch: string) =>
  *  in `"hard"` mode, which moves the working tree too).
  *
  *  Two measured shas pin it. `expectedTip` is the upstream tip the user was
- *  shown: the backend re-resolves the upstream and refuses if it has moved, so a
- *  background fetch during the confirmation can't redirect the reset.
- *  `expectedLocalTip` is the branch's own tip then: the backend refuses if the
- *  branch itself moved, so a commit landed meanwhile is never dropped. */
+ *  shown: the backend refuses unless the upstream still sits there, checked in
+ *  the same ref transaction that moves the branch, so a background fetch can't
+ *  redirect the reset or slip in before the move. `expectedLocalTip` is the
+ *  branch's own tip then: the backend refuses if the branch itself moved, so a
+ *  commit landed meanwhile is never dropped. A branch that comes into use while
+ *  it moves is moved back, or left reset with what is using it named. */
 export const gitBranchResetToUpstream = (
   repoPath: string,
   branch: string,

@@ -32,6 +32,19 @@ pub(super) async fn worktree_holding_branch_checked(
     Ok(linked_holder_in(&porcelain, repo_path, name).await)
 }
 
+/// Every linked worktree (not `repo_path` itself) holding `name`, in listing order, matched
+/// as [`worktree_holding_branch_checked`] matches; a failed `worktree list` is the `Err`.
+pub(super) async fn linked_holders_checked(repo_path: &str, name: &str) -> AppResult<Vec<String>> {
+    let porcelain = list_worktrees_porcelain(repo_path).await?;
+    let mut holders = Vec::new();
+    for (path, branch) in linked_candidates(&porcelain, repo_path, name) {
+        if holds_branch_checked(repo_path, &branch, name).await? {
+            holders.push(path);
+        }
+    }
+    Ok(holders)
+}
+
 async fn list_worktrees_porcelain(repo_path: &str) -> AppResult<String> {
     let listed = run_git(
         Some(repo_path),
@@ -43,24 +56,30 @@ async fn list_worktrees_porcelain(repo_path: &str) -> AppResult<String> {
 }
 
 /// [`worktree_holding_branch_checked`]'s lookup over a `worktree list --porcelain` text
-/// the caller already read, matching by [`holds_branch`].
+/// the caller already read, matching by [`holds_branch`]. It stops at the first holder,
+/// so a delete's pass spawns no read for the candidates after it.
 async fn linked_holder_in(porcelain: &str, repo_path: &str, name: &str) -> Option<String> {
-    use crate::git::ops::{parse_worktree_branches, parse_worktree_paths};
-    // Both parsers emit one entry per `worktree …` stanza in the same list order,
-    // so the zip is length-safe and pairs each worktree's path with its branch.
-    let candidates: Vec<(String, String)> = parse_worktree_paths(porcelain)
-        .into_iter()
-        .zip(parse_worktree_branches(porcelain))
-        .filter(|(path, branch)| {
-            eq_ignoring_case(branch, name) && !is_this_checkout(repo_path, path)
-        })
-        .collect();
-    for (path, branch) in candidates {
+    for (path, branch) in linked_candidates(porcelain, repo_path, name) {
         if holds_branch(repo_path, &branch, name).await {
             return Some(path);
         }
     }
     None
+}
+
+/// The linked worktrees, in listing order, whose branch equals `name` ignoring case, each
+/// with its branch line; [`holds_branch`] decides which of them hold it.
+fn linked_candidates(porcelain: &str, repo_path: &str, name: &str) -> Vec<(String, String)> {
+    use crate::git::ops::{parse_worktree_branches, parse_worktree_paths};
+    // Both parsers emit one entry per `worktree …` stanza in the same list order,
+    // so the zip is length-safe and pairs each worktree's path with its branch.
+    parse_worktree_paths(porcelain)
+        .into_iter()
+        .zip(parse_worktree_branches(porcelain))
+        .filter(|(path, branch)| {
+            eq_ignoring_case(branch, name) && !is_this_checkout(repo_path, path)
+        })
+        .collect()
 }
 
 /// Whether the listed worktree `path` is `repo_path`'s own checkout.
@@ -80,18 +99,32 @@ fn is_this_checkout(repo_path: &str, path: &str) -> bool {
 /// accepts, and for another spelling a store whose names alias
 /// ([`spelling_reaches_branch`]).
 pub(crate) async fn holds_branch(repo_path: &str, holder: &str, target: &str) -> bool {
+    holds_branch_checked(repo_path, holder, target)
+        .await
+        .unwrap_or(true)
+}
+
+/// [`holds_branch`] with a failed read of either spelling's ref as the `Err`, for a caller
+/// whose hit can authorize a move rather than only refuse one.
+pub(crate) async fn holds_branch_checked(
+    repo_path: &str,
+    holder: &str,
+    target: &str,
+) -> AppResult<bool> {
     if holder == target {
-        return true;
+        return Ok(true);
     }
     if !eq_ignoring_case(holder, target) {
-        return false;
+        return Ok(false);
     }
-    let Ok(exact) = exact_branch_tip(repo_path, holder).await else {
-        return true;
-    };
-    let shown = shown_branch_tip(repo_path, holder).await;
-    let can_alias = exact.is_none() && matches!(shown, Ok(None)) && refs_can_alias(repo_path).await;
-    holder_spelling_holds(exact.as_deref(), &shown, can_alias)
+    let exact = exact_branch_tip(repo_path, holder).await?;
+    let shown = shown_branch_tip(repo_path, holder).await?;
+    let can_alias = exact.is_none() && shown.is_none() && refs_can_alias(repo_path).await;
+    Ok(holder_spelling_holds(
+        exact.as_deref(),
+        &Ok(shown),
+        can_alias,
+    ))
 }
 
 /// [`holds_branch`]'s verdict for a case-only holder spelling. With an exact ref it holds
@@ -129,6 +162,69 @@ pub(crate) async fn branch_operation_refusal(
     operation_refusal(repo_path, &porcelain, &dirs, branch, verb).await
 }
 
+/// What kind of operation an [`OperationHit`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OperationKind {
+    Rebase,
+    /// A `rebase --update-refs` of another branch that will move this one.
+    StackedRebase,
+    Bisect,
+}
+
+/// One rebase, stacked-rebase or bisect hit, with the start point it recorded.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct OperationHit {
+    /// The same sentence [`branch_operation_refusal`] builds for this admin dir.
+    pub(super) refusal: String,
+    /// `None`: no record, unreadable, or not a full oid. A bisect records none.
+    pub(super) start: Option<String>,
+    pub(super) kind: OperationKind,
+    /// The sentence's own `here` or `in the worktree at {path}`.
+    pub(super) place: String,
+}
+
+/// Every admin dir's hit on `branch`, in [`branch_operation_refusal`]'s scan order, its
+/// case-only spellings resolved as that function resolves them; a marker that exists but
+/// can't be read is the `Err`. Only this scan reads a start point, and only for a hit: a
+/// rebase's `orig-head` in its backend's state dir, a stacked rebase's triplet before line.
+pub(super) async fn branch_operation_hits(
+    repo_path: &str,
+    branch: &str,
+    verb: &str,
+) -> AppResult<Vec<OperationHit>> {
+    let dirs = read_git_dirs(repo_path).await?;
+    let porcelain = list_worktrees_porcelain(repo_path).await?;
+    let found = resolving_spellings(repo_path, branch, true, |resolved| {
+        operation_hits_in(&porcelain, &dirs, branch, resolved)
+    })
+    .await?;
+    Ok(found
+        .into_iter()
+        .map(|(operation, place)| {
+            let (kind, start) = match &operation {
+                // Kept only while `head-name` still reads as the scan read it: a rebase that
+                // ended since, and another begun in that dir, would hand over its own start.
+                AdminOperation::Rebasing(state, head_name) => {
+                    let start = read_marker(state.join("orig-head")).ok().flatten();
+                    let still = read_marker(state.join("head-name")).ok().flatten();
+                    (
+                        OperationKind::Rebase,
+                        start.filter(|_| still.as_ref() == Some(head_name)),
+                    )
+                }
+                AdminOperation::Stacked(before) => (OperationKind::StackedRebase, before.clone()),
+                AdminOperation::Bisecting => (OperationKind::Bisect, None),
+            };
+            OperationHit {
+                refusal: operation_sentence(branch, &operation, &place, verb),
+                start: start.filter(|oid| crate::forge::pr_content::is_full_sha(oid)),
+                kind,
+                place,
+            }
+        })
+        .collect())
+}
+
 /// [`operation_refusal_in`] with each case-only spelling it stops at resolved through
 /// [`holds_branch`]. With none recorded, which is the common path, it spawns nothing.
 async fn operation_refusal(
@@ -138,15 +234,33 @@ async fn operation_refusal(
     branch: &str,
     verb: &str,
 ) -> AppResult<Option<String>> {
-    // Capped, since markers are re-read each round and one rewritten meanwhile could
-    // keep minting new spellings; hitting the cap fails closed.
+    resolving_spellings(repo_path, branch, false, |resolved| {
+        operation_refusal_in(porcelain, dirs, branch, verb, resolved)
+    })
+    .await
+}
+
+/// Runs `scan` until it answers, resolving each case-only spelling it stops at through
+/// [`holds_branch`] and scanning again with every verdict so far. Capped, since markers
+/// are re-read each round and one rewritten meanwhile could keep minting new spellings;
+/// hitting the cap fails closed. A failed read resolves as holding, which fails a refusal
+/// closed; a `checked` caller, whose hits can authorize a move, gets the `Err` instead.
+async fn resolving_spellings<T>(
+    repo_path: &str,
+    branch: &str,
+    checked: bool,
+    mut scan: impl FnMut(&[(String, bool)]) -> AppResult<Scanned<T>>,
+) -> AppResult<T> {
     let mut resolved = Vec::new();
     for _ in 0..OPERATION_RESOLVE_ROUNDS {
-        match operation_refusal_in(porcelain, dirs, branch, verb, &resolved)? {
-            OperationCheck::Clear => return Ok(None),
-            OperationCheck::Refuse(refusal) => return Ok(Some(refusal)),
-            OperationCheck::Resolve(spelling) => {
-                let holds = holds_branch(repo_path, &spelling, branch).await;
+        match scan(&resolved)? {
+            Scanned::Done(found) => return Ok(found),
+            Scanned::Resolve(spelling) => {
+                let holds = match holds_branch_checked(repo_path, &spelling, branch).await {
+                    Ok(holds) => holds,
+                    Err(e) if checked => return Err(e),
+                    Err(_) => true,
+                };
                 resolved.push((spelling, holds));
             }
         }
@@ -157,18 +271,27 @@ async fn operation_refusal(
     )))
 }
 
-/// How many scans [`operation_refusal`] runs; each scan that stops on a case-only
+/// How many scans [`resolving_spellings`] runs; each scan that stops on a case-only
 /// spelling resolves it, and the last one gives up after resolving, without another scan.
 const OPERATION_RESOLVE_ROUNDS: usize = 16;
 
-/// What [`operation_refusal_in`] found.
-enum OperationCheck {
-    Clear,
-    Refuse(String),
+/// What an operation scan found.
+enum Scanned<T> {
+    Done(T),
     /// A recorded spelling equal to the branch ignoring case and not in `resolved` yet:
     /// the scan stops there; the caller resolves it through [`holds_branch`] and scans
     /// again with the verdict.
     Resolve(String),
+}
+
+/// What one admin dir records about the branch, before any start point is read.
+enum AdminOperation {
+    /// A rebase whose `head-name` names the branch, with that backend's state dir and the
+    /// `head-name` text read.
+    Rebasing(std::path::PathBuf, String),
+    /// A `rebase --update-refs` triplet names the branch, with its before line.
+    Stacked(Option<String>),
+    Bisecting,
 }
 
 /// The admin dirs [`branch_operation_refusal`] reads markers under: the common dir, and
@@ -214,34 +337,66 @@ fn parse_git_dirs(text: &str) -> AppResult<GitDirs> {
 }
 
 /// [`branch_operation_refusal`] over a `worktree list --porcelain` text and git dirs the
-/// caller already read. A recorded name matches `branch` when it is the same, or a
-/// case-only spelling whose [`holds_branch`] verdict `resolved` carries as true.
+/// caller already read: the first admin dir's hit. A recorded name matches `branch` when
+/// it is the same, or a case-only spelling whose [`holds_branch`] verdict `resolved`
+/// carries as true.
 fn operation_refusal_in(
     porcelain: &str,
     dirs: &GitDirs,
     branch: &str,
     verb: &str,
     resolved: &[(String, bool)],
-) -> AppResult<OperationCheck> {
+) -> AppResult<Scanned<Option<String>>> {
+    for (admin, checkout) in operation_admins(porcelain, &dirs.common)? {
+        match admin_operation(&admin, branch, resolved)? {
+            Scanned::Resolve(spelling) => return Ok(Scanned::Resolve(spelling)),
+            Scanned::Done(None) => {}
+            Scanned::Done(Some(operation)) => {
+                let place = operation_place(&dirs.own_admin, &admin, checkout);
+                let refusal = operation_sentence(branch, &operation, &place, verb);
+                return Ok(Scanned::Done(Some(refusal)));
+            }
+        }
+    }
+    Ok(Scanned::Done(None))
+}
+
+/// [`operation_refusal_in`]'s scan over every admin dir, each hit with its place.
+fn operation_hits_in(
+    porcelain: &str,
+    dirs: &GitDirs,
+    branch: &str,
+    resolved: &[(String, bool)],
+) -> AppResult<Scanned<Vec<(AdminOperation, String)>>> {
+    let mut hits = Vec::new();
+    for (admin, checkout) in operation_admins(porcelain, &dirs.common)? {
+        match admin_operation(&admin, branch, resolved)? {
+            Scanned::Resolve(spelling) => return Ok(Scanned::Resolve(spelling)),
+            Scanned::Done(None) => {}
+            Scanned::Done(Some(operation)) => {
+                hits.push((
+                    operation,
+                    operation_place(&dirs.own_admin, &admin, checkout),
+                ));
+            }
+        }
+    }
+    Ok(Scanned::Done(hits))
+}
+
+/// The admin dirs an operation scan reads, each with its checkout in git's own spelling
+/// when one is known. The main checkout's admin dir is the common dir; each linked one's
+/// sits under `worktrees/`, its `gitdir` file naming the checkout's `.git` (maybe relative).
+fn operation_admins(
+    porcelain: &str,
+    common: &std::path::Path,
+) -> AppResult<Vec<(std::path::PathBuf, Option<String>)>> {
     use crate::git::ops::parse_worktree_paths;
     use crate::git::worktree::canonical_wt_path;
-    let GitDirs { common, own_admin } = dirs;
     // Checkout paths are shown in git's own spelling: the porcelain lists the main
     // checkout first, and a linked one is matched to its entry by canonical path.
     let listed = parse_worktree_paths(porcelain);
-    // git reads the head-name, update-refs and BISECT_START markers back stripping only
-    // the line ending; a branch name may start or end in non-ASCII whitespace, which
-    // `trim` would drop.
-    let read = |path: std::path::PathBuf| -> AppResult<Option<String>> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Ok(Some(text.trim_end_matches(['\r', '\n']).to_string())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    };
-    // The main checkout's admin dir is the common dir; each linked one's sits under
-    // `worktrees/`, its `gitdir` file naming the checkout's `.git` (maybe relative).
-    let mut admins = vec![(common.clone(), listed.first().cloned())];
+    let mut admins = vec![(common.to_path_buf(), listed.first().cloned())];
     match std::fs::read_dir(common.join("worktrees")) {
         Ok(entries) => {
             for entry in entries {
@@ -253,7 +408,7 @@ fn operation_refusal_in(
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(e.into()),
                 }
-                let checkout = read(admin.join("gitdir"))?
+                let checkout = read_marker(admin.join("gitdir"))?
                     .and_then(|dot_git| admin.join(dot_git).parent().map(|p| p.to_path_buf()))
                     .map(|path| {
                         let path = path.to_string_lossy().into_owned();
@@ -270,6 +425,29 @@ fn operation_refusal_in(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    Ok(admins)
+}
+
+/// A marker file's text, `None` when it doesn't exist. git reads the head-name,
+/// update-refs and BISECT_START markers back stripping only the line ending; a branch name
+/// may start or end in non-ASCII whitespace, which `trim` would drop.
+fn read_marker(path: std::path::PathBuf) -> AppResult<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text.trim_end_matches(['\r', '\n']).to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What `admin`'s rebase and bisect markers record about `branch`: the one reader of
+/// those markers, shared by the first-hit and every-hit scans. A rebase outranks a stacked
+/// rebase, which outranks a bisect; every marker is read before the verdict, so a case-only
+/// spelling in any of them stops the scan.
+fn admin_operation(
+    admin: &std::path::Path,
+    branch: &str,
+    resolved: &[(String, bool)],
+) -> AppResult<Scanned<Option<AdminOperation>>> {
     // `Err(spelling)`: a case-only spelling with no verdict yet.
     let matches = |name: &str| -> Result<bool, String> {
         if name == branch {
@@ -285,65 +463,69 @@ fn operation_refusal_in(
         }
     };
     let on_branch = |line: &str| line.strip_prefix("refs/heads/").map_or(Ok(false), matches);
-    for (admin, checkout) in admins {
-        let rebase_merge = admin.join("rebase-merge");
-        // The apply backend's head-name is read only when the merge backend's misses.
-        let mut rebasing = false;
-        for head_name in [
-            rebase_merge.join("head-name"),
-            admin.join("rebase-apply").join("head-name"),
-        ] {
-            if let Some(line) = read(head_name)? {
-                match on_branch(&line) {
-                    Ok(hit) => rebasing = hit,
-                    Err(spelling) => return Ok(OperationCheck::Resolve(spelling)),
-                }
-            }
-            if rebasing {
-                break;
-            }
-        }
-        // Triplets of lines: the ref, then its before and after oids.
-        let mut updating = false;
-        for line in read(rebase_merge.join("update-refs"))?
-            .unwrap_or_default()
-            .lines()
-            .step_by(3)
-        {
-            match on_branch(line) {
-                Ok(false) => {}
+    let rebase_merge = admin.join("rebase-merge");
+    // The apply backend's head-name is read only when the merge backend's misses.
+    let mut rebasing = None;
+    for state in [rebase_merge.clone(), admin.join("rebase-apply")] {
+        if let Some(line) = read_marker(state.join("head-name"))? {
+            match on_branch(&line) {
                 Ok(true) => {
-                    updating = true;
+                    rebasing = Some((state, line));
                     break;
                 }
-                Err(spelling) => return Ok(OperationCheck::Resolve(spelling)),
+                Ok(false) => {}
+                Err(spelling) => return Ok(Scanned::Resolve(spelling)),
             }
         }
-        // `BISECT_START` holds the short name the bisect started on.
-        let bisecting = match read(admin.join("BISECT_START"))?.map(|name| matches(&name)) {
-            None => false,
-            Some(Ok(hit)) => hit,
-            Some(Err(spelling)) => return Ok(OperationCheck::Resolve(spelling)),
-        };
-        if !rebasing && !updating && !bisecting {
-            continue;
-        }
-        let place = if canonical_wt_path(&admin.to_string_lossy()) == *own_admin {
-            "here".to_string()
-        } else {
-            let at = checkout.unwrap_or_else(|| admin.to_string_lossy().into_owned());
-            format!("in the worktree at {at}")
-        };
-        let (what, remedy) = match (rebasing, updating) {
-            (true, _) => ("is being rebased", "finish or abort that rebase"),
-            (false, true) => ("is part of a rebase", "finish or abort that rebase"),
-            (false, false) => ("is being bisected", "end that bisect (git bisect reset)"),
-        };
-        return Ok(OperationCheck::Refuse(format!(
-            "{branch} {what} {place} — {remedy} before {verb} {branch}."
-        )));
     }
-    Ok(OperationCheck::Clear)
+    // Triplets of lines: the ref, then its before and after oids.
+    let mut stacked = None;
+    let update_refs = read_marker(rebase_merge.join("update-refs"))?.unwrap_or_default();
+    let lines: Vec<&str> = update_refs.lines().collect();
+    for triplet in lines.chunks(3) {
+        match on_branch(triplet[0]) {
+            Ok(false) => {}
+            Ok(true) => {
+                stacked = Some(triplet.get(1).map(|before| before.to_string()));
+                break;
+            }
+            Err(spelling) => return Ok(Scanned::Resolve(spelling)),
+        }
+    }
+    // `BISECT_START` holds the short name the bisect started on.
+    let bisecting = match read_marker(admin.join("BISECT_START"))?.map(|name| matches(&name)) {
+        None => false,
+        Some(Ok(hit)) => hit,
+        Some(Err(spelling)) => return Ok(Scanned::Resolve(spelling)),
+    };
+    Ok(Scanned::Done(match (rebasing, stacked) {
+        (Some((state, head_name)), _) => Some(AdminOperation::Rebasing(state, head_name)),
+        (None, Some(before)) => Some(AdminOperation::Stacked(before)),
+        (None, None) if bisecting => Some(AdminOperation::Bisecting),
+        (None, None) => None,
+    }))
+}
+
+/// An operation's `here`, or `in the worktree at {path}` naming its checkout (its admin
+/// dir when none is known).
+fn operation_place(own_admin: &str, admin: &std::path::Path, checkout: Option<String>) -> String {
+    let admin_s = admin.to_string_lossy();
+    if crate::git::worktree::canonical_wt_path(&admin_s) == *own_admin {
+        "here".to_string()
+    } else {
+        let at = checkout.unwrap_or_else(|| admin_s.into_owned());
+        format!("in the worktree at {at}")
+    }
+}
+
+/// The refusal sentence for an operation on `branch` at `place`.
+fn operation_sentence(branch: &str, operation: &AdminOperation, place: &str, verb: &str) -> String {
+    let (what, remedy) = match operation {
+        AdminOperation::Rebasing(..) => ("is being rebased", "finish or abort that rebase"),
+        AdminOperation::Stacked(_) => ("is part of a rebase", "finish or abort that rebase"),
+        AdminOperation::Bisecting => ("is being bisected", "end that bisect (git bisect reset)"),
+    };
+    format!("{branch} {what} {place} — {remedy} before {verb} {branch}.")
 }
 
 /// Arbitrates a `worktree_holding_branch` hit that turns out to be an UPDATE's hidden
@@ -626,6 +808,7 @@ mod tests {
         branch_exists, branch_section, delete, delete_fixture, full_ref_tip, init_repo, is_aliased,
         keep_local_repo, local_tip, run, temp_base,
     };
+    use crate::git::runner::TEST_GIT_HANG_GUARD;
     use std::time::Duration;
 
     fn is_publish_busy<T: std::fmt::Debug>(result: Result<T, AppError>) -> bool {
@@ -1221,5 +1404,186 @@ mod tests {
             assert_eq!(miss, None, "{marker}");
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    /// Every linked worktree on the branch, two of them added with `--force` while this
+    /// checkout is on it too, in listing order and never this checkout; a case twin counts
+    /// exactly when [`holds_branch`] says it holds, as the first-holder probe counts it.
+    #[tokio::test]
+    async fn linked_holders_lists_every_forced_holder() {
+        let (_g, base) = temp_base("linked-holders");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        init_repo(&repo_s, "a.txt").await;
+        run(&repo_s, &["switch", "-q", "-c", "feat"]).await;
+        let wt = |name: &str| base.join(name).to_string_lossy().into_owned();
+        for name in ["wt1", "wt2"] {
+            run(
+                &repo_s,
+                &["worktree", "add", "--force", "-q", &wt(name), "feat"],
+            )
+            .await;
+        }
+        // A real `FEAT` on a case-sensitive store; where refs alias, the add reads `feat`.
+        let _ = run_git_raw(Some(&repo_s), &["branch", "FEAT"], TEST_GIT_HANG_GUARD).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "--force", "-q", &wt("twin"), "FEAT"],
+        )
+        .await;
+        let twin_holds = super::holds_branch(&repo_s, "FEAT", "feat").await;
+
+        let porcelain = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
+        let listed = crate::git::ops::parse_worktree_paths(&porcelain);
+        let folder = |path: &str| {
+            std::path::Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        };
+        let expected: Vec<String> = listed
+            .iter()
+            .filter(|path| match folder(path).as_deref() {
+                Some("wt1" | "wt2") => true,
+                Some("twin") => twin_holds,
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        let holders = super::linked_holders_checked(&repo_s, "feat")
+            .await
+            .unwrap();
+        assert_eq!(holders.len(), 2 + usize::from(twin_holds), "{holders:?}");
+        assert_eq!(holders, expected);
+        assert_eq!(
+            super::worktree_holding_branch_checked(&repo_s, "feat")
+                .await
+                .unwrap()
+                .as_ref(),
+            holders.first(),
+            "the first-holder probe answers the list's first entry"
+        );
+    }
+
+    /// Each operation kind's hit carries the start point its admin dir records, and its
+    /// refusal is the sentence [`branch_operation_refusal`] gives for that admin dir: a
+    /// merge-backend and an apply-backend rebase their `orig-head`, a stacked rebase its
+    /// triplet's before line, a bisect none, an `orig-head` that isn't a full oid none.
+    #[tokio::test]
+    async fn operation_hits_carry_each_kinds_start_point() {
+        use super::{branch_operation_hits, OperationHit, OperationKind};
+        async fn only_hit(repo: &str, branch: &str) -> OperationHit {
+            let mut hits = branch_operation_hits(repo, branch, "resetting")
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1, "{hits:?}");
+            let first = super::branch_operation_refusal(repo, branch, "resetting")
+                .await
+                .unwrap();
+            assert_eq!(first.as_deref(), Some(hits[0].refusal.as_str()));
+            hits.remove(0)
+        }
+        async fn stopped(dir: &str, args: &[&str]) {
+            let out = run_git_raw(Some(dir), args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+            assert_ne!(out.code, 0, "fixture sanity: the {args:?} stops");
+        }
+        let (_g, base) = temp_base("op-hits-start");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        init_repo(&repo_s, "a.txt").await;
+        run(&repo_s, &["branch", "feat"]).await;
+        std::fs::write(repo.join("a.txt"), "main\n").unwrap();
+        run(&repo_s, &["commit", "-qam", "main"]).await;
+        let main = run(&repo_s, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let wt = base.join("wt");
+        let wt_s = wt.to_string_lossy().into_owned();
+        run(&repo_s, &["worktree", "add", "-q", &wt_s, "feat"]).await;
+        // `feat`'s first commit conflicts with `main`'s; its second adds a file.
+        std::fs::write(wt.join("a.txt"), "feat\n").unwrap();
+        run(&wt_s, &["commit", "-qam", "feat one"]).await;
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        run(&wt_s, &["add", "-A"]).await;
+        run(&wt_s, &["commit", "-qm", "feat two"]).await;
+        run(&repo_s, &["branch", "bottom", "feat~1"]).await;
+        let old = local_tip(&repo_s, "feat").await;
+        let bottom_old = local_tip(&repo_s, "bottom").await;
+        let in_wt = |hit: &OperationHit| hit.place.starts_with("in the worktree at ");
+
+        stopped(&wt_s, &["rebase", "-q", "--exec", "false", "HEAD~1"]).await;
+        let merge = only_hit(&repo_s, "feat").await;
+        assert_eq!(merge.kind, OperationKind::Rebase);
+        assert_eq!(merge.start.as_deref(), Some(old.as_str()));
+        assert!(in_wt(&merge), "{merge:?}");
+        run(&wt_s, &["rebase", "--abort"]).await;
+
+        stopped(&wt_s, &["rebase", "--apply", &main]).await;
+        let admin = std::path::PathBuf::from(
+            run(&wt_s, &["rev-parse", "--absolute-git-dir"])
+                .await
+                .trim(),
+        );
+        assert!(
+            admin.join("rebase-apply").is_dir(),
+            "fixture sanity: the apply backend"
+        );
+        let apply = only_hit(&repo_s, "feat").await;
+        assert_eq!(apply.kind, OperationKind::Rebase);
+        assert_eq!(apply.start.as_deref(), Some(old.as_str()));
+        run(&wt_s, &["rebase", "--abort"]).await;
+
+        stopped(&wt_s, &["rebase", "--update-refs", &main]).await;
+        let stacked = only_hit(&repo_s, "bottom").await;
+        assert_eq!(stacked.kind, OperationKind::StackedRebase);
+        assert_eq!(stacked.start.as_deref(), Some(bottom_old.as_str()));
+        assert!(
+            stacked.refusal.contains("is part of a rebase"),
+            "{stacked:?}"
+        );
+        run(&wt_s, &["rebase", "--abort"]).await;
+
+        run(&wt_s, &["bisect", "start", "HEAD", "HEAD~2"]).await;
+        let bisect = only_hit(&repo_s, "feat").await;
+        assert_eq!(bisect.kind, OperationKind::Bisect);
+        assert_eq!(bisect.start, None);
+        assert!(in_wt(&bisect), "{bisect:?}");
+
+        // A rebase recorded here too: both hits, the common dir's first, which is the one
+        // the first-hit scan names.
+        let here = repo.join(".git").join("rebase-merge");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::write(here.join("head-name"), "refs/heads/feat\n").unwrap();
+        for (orig_head, start) in [
+            (format!("{old}\n"), Some(old.clone())),
+            ("a".repeat(64), Some("a".repeat(64))),
+            ("not-an-oid\n".to_string(), None),
+        ] {
+            std::fs::write(here.join("orig-head"), orig_head).unwrap();
+            let hits = branch_operation_hits(&repo_s, "feat", "resetting")
+                .await
+                .unwrap();
+            let kinds: Vec<_> = hits
+                .iter()
+                .map(|hit| (hit.kind, hit.place.as_str()))
+                .collect();
+            assert_eq!(kinds.len(), 2, "{hits:?}");
+            assert_eq!(kinds[0], (OperationKind::Rebase, "here"));
+            assert_eq!(kinds[1].0, OperationKind::Bisect);
+            assert_eq!(hits[0].start, start);
+            assert_eq!(
+                super::branch_operation_refusal(&repo_s, "feat", "resetting")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(hits[0].refusal.as_str())
+            );
+        }
+        std::fs::remove_dir_all(&here).unwrap();
+        run(&wt_s, &["bisect", "reset"]).await;
     }
 }

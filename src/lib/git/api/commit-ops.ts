@@ -12,13 +12,16 @@ export const headBranchPin = (head: BranchHead): string =>
  *  working-tree change; `"hard"` rewrites the working tree too and is refused
  *  outright while tracked changes are outstanding. With `expectedHead` and
  *  `expectedBranch` ({@link headBranchPin}) set, either mode refuses when HEAD is
- *  no longer that commit on that branch; MCP's unpinned route passes neither. */
+ *  no longer that commit on that branch; MCP's unpinned route passes neither.
+ *  `expectedUpstream` (hard mode with both pins only) also refuses unless the
+ *  branch's upstream still sits at that commit while the branch moves. */
 export const gitReset = (
   repoPath: string,
   hash: string,
   mode?: "mixed" | "hard",
   expectedHead?: string,
   expectedBranch?: string,
+  expectedUpstream?: string,
 ) =>
   invoke<void>("git_reset", {
     repoPath,
@@ -26,6 +29,7 @@ export const gitReset = (
     mode: mode ?? null,
     expectedHead: expectedHead ?? null,
     expectedBranch: expectedBranch ?? null,
+    expectedUpstream: expectedUpstream ?? null,
   });
 
 export const gitCheckoutCommit = (repoPath: string, hash: string) =>

@@ -525,6 +525,18 @@ function checkResetArms(src, file, lead) {
     problems.push(
       `${file}: arms out of order (unmeasured, upstream, local, unconfirmed, promotion, reset): ${order}`,
     );
+  // The hard reset pins the upstream tip it confirmed, so a fetch landing after
+  // the re-read refuses in the backend instead of reporting a stale success. Read
+  // over masked code, and the value must be exactly `tip`.
+  const code = maskNonCode(body, false);
+  const reset = code.indexOf("hardReset.mutateAsync({");
+  if (
+    reset < 0 ||
+    !/\bexpectedUpstream:\s*tip\s*[,}]/.test(
+      balanced(code, code.indexOf("{", reset)),
+    )
+  )
+    problems.push(`${file}: the hard reset doesn't pin expectedUpstream: tip`);
   return problems;
 }
 
@@ -1014,6 +1026,30 @@ test("reset to upstream's confirm-time arms keep their order", () => {
     [],
     "control: the branch menu's promotion re-check removed",
   );
+  for (const [src, file] of [
+    [sync, SYNC],
+    [switcher, SWITCHER],
+  ]) {
+    assert.notDeepEqual(
+      checkResetArms(mutate(src, "expectedUpstream: tip,"), file, ") {"),
+      [],
+      `control: ${file}'s hard reset drops its upstream pin`,
+    );
+    for (const [pin, what] of [
+      ["// expectedUpstream: tip,\n", "comments its upstream pin out"],
+      ["expectedUpstream: tip.slice(0, 8),", "pins a part of the tip"],
+    ]) {
+      assert.notDeepEqual(
+        checkResetArms(
+          mutate(src, "expectedUpstream: tip,", pin),
+          file,
+          ") {",
+        ),
+        [],
+        `control: ${file}'s hard reset ${what}`,
+      );
+    }
+  }
 });
 
 test("undo prunes the undone commit's selection without bumping", () => {

@@ -1183,10 +1183,12 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   files; move them aside and run it again. If the branch moved, or you switched onto or
   off it, after you confirmed but before the reset started, or it is checked out in
   another worktree or being rebased or bisected anywhere, the reset leaves it alone and
-  says why. On the branch you're on, the reset checks the branch once more just before
-  it updates your files: if another Git process has committed on it since the reset
-  moved it, the reset stops with your files as they were, and the toast says where the
-  branch points now when it can tell. The
+  says why. A branch you're not on that turns out to be in use at its old tip once the
+  reset moves it is moved back, or left reset with what is using it named; a bisect
+  started meanwhile doesn't stop the reset. On the branch you're on, the reset checks
+  the branch once more just before it updates your files: if another Git process has
+  committed on it since the reset moved it, the reset stops with your files as they
+  were, and the toast says where the branch points now when it can tell. The
   reset of the branch you're on also measures it against its upstream again when you
   confirm: if the upstream moved after the menu opened, or that check can't tell
   whether it still has every commit on the branch, nothing is reset and the toast asks
