@@ -1672,21 +1672,32 @@ mod tests {
     /// `mod child_repo`. Errs, so the scan never runs short, when the file opens a test
     /// module twice, when column-0 text sits inside that module or after it, when its
     /// production text pulls in other source (`include!`, a `path` attribute), or when a file other
-    /// than mod.rs holds a `mod child_repo`.
+    /// than mod.rs holds a `mod child_repo`. The column-0 and other-source checks skip a
+    /// line whose first non-blank text is `//` and that holds neither `"` nor `*/`.
     fn scanned_text(label: &str, source: &str) -> Result<String, String> {
         const TESTS: &str = "\n#[cfg(test)]\nmod tests {";
         let source = source.replace("\r\n", "\n");
+        // A `//`-led line without `"` or `*/` can close no string literal or block comment,
+        // so no code can follow on it; every other non-blank line counts as code.
+        let holds_code = |line: &&str| {
+            let text = line.trim_start();
+            let comment = text.starts_with("//") && !text.contains('"') && !text.contains("*/");
+            !text.is_empty() && !comment
+        };
         let prod = match source.matches(TESTS).count() {
             0 => source.as_str(),
             1 => {
                 let at = source.find(TESTS).unwrap_or(0);
                 let rest = &source[at + TESTS.len()..];
-                // Test bodies hold no column-0 line, so the module's `}` is the only one.
-                let column0: Vec<&str> = rest
-                    .lines()
-                    .filter(|line| !line.is_empty() && !line.starts_with([' ', '\t']))
+                // Test bodies hold no column-0 code line, so the module's `}` is the only one,
+                // and nothing but blank and skipped `//` lines follows it.
+                let code: Vec<&str> = rest.lines().filter(holds_code).collect();
+                let column0: Vec<&str> = code
+                    .iter()
+                    .copied()
+                    .filter(|line| !line.starts_with([' ', '\t']))
                     .collect();
-                if column0 != ["}"] || !rest.trim_end().ends_with("\n}") {
+                if column0 != ["}"] || code.last() != Some(&"}") {
                     return Err(format!(
                         "{label}: column-0 text inside or after its test module"
                     ));
@@ -1695,10 +1706,12 @@ mod tests {
             }
             n => return Err(format!("{label}: {n} test modules")),
         };
-        let cfg_path = prod
-            .lines()
-            .any(|line| line.contains("cfg_attr(") && line.contains("path"));
-        if prod.contains("include!") || prod.contains("#[path") || cfg_path {
+        let pulls = prod.lines().filter(holds_code).any(|line| {
+            line.contains("include!")
+                || line.contains("#[path")
+                || (line.contains("cfg_attr(") && line.contains("path"))
+        });
+        if pulls {
             return Err(format!("{label}: production text pulls in other source"));
         }
         let child_repo = prod.find("\nmod child_repo {");
@@ -1981,6 +1994,36 @@ mod tests {
             Err(closed.to_string()),
             "c4 x2"
         );
+        // A quote-free line comment after the module or inside it keeps the cut; code after
+        // one, a block comment after the module, or a string spanning its `}` fails it.
+        let lf = mod_rs.replace("\r\n", "\n");
+        let inside = lf.replacen(marker, &format!("{marker}\n// inside"), 1);
+        for (noted, name) in [(format!("{mod_rs}// note\n"), "after"), (inside, "inside")] {
+            assert_eq!(
+                scanned_text("mod.rs", &noted).as_deref(),
+                Ok(mod_prod.as_str()),
+                "c4 comment {name}"
+            );
+        }
+        let code_after = format!("{mod_rs}// note\n    fn after() {{}}\n");
+        let block_after = format!("{mod_rs}/* note */\n");
+        let head = &lf[..lf.find(marker).unwrap()];
+        let call = "run_git_raw(Some(dir), &[], DEFAULT_TIMEOUT);";
+        let spanning = format!(
+            "{head}{marker}\n    const S: &str = \"\n}}\n// \"; }} fn after() {{ {call} }}\n"
+        );
+        let rows = [
+            (code_after, "then code"),
+            (block_after, "block"),
+            (spanning, "string"),
+        ];
+        for (noted, name) in rows {
+            assert_eq!(
+                scanned_text("mod.rs", &noted),
+                Err(closed.to_string()),
+                "c4 comment {name}"
+            );
+        }
         // c5: a `mod child_repo` outside mod.rs fails the cut closed.
         assert_eq!(
             scanned_text("refs.rs", "\nmod child_repo {\n}\n"),
@@ -1994,6 +2037,11 @@ mod tests {
             "fn a() {}\ninclude!{\"x.rs\"}\n",
             "fn a() {}\ninclude![\"x.rs\"];\n",
             "fn a() {}\n#[cfg_attr(all(), path = \"x.rs\")]\nmod x;\n",
+            "fn a() {} // include!(\"x.rs\")\n",
+            // A `//`-led line holding `"` counts as code, so these fail closed as well.
+            "fn a() {}\n/// see include!(\"x.rs\")\nfn b() {}\n",
+            "fn a() {}\n// #[path = \"x.rs\"]\nmod x;\n",
+            "fn a() {}\n    // #[cfg_attr(all(), path = \"x.rs\")]\nmod x;\n",
         ];
         for pulled in pulls {
             assert_eq!(
@@ -2002,6 +2050,24 @@ mod tests {
                 "c6 {pulled}"
             );
         }
+        // A string or block comment that closes on a `//`-led line leaves code after it.
+        let escapes = [
+            "const S: &str = \"\n// \"; include!(\"x.rs\");\n",
+            "const S: &str = \"\n// \"; #[path = \"x.rs\"] mod x;\n",
+            "/*\n// */ include!(\"x.rs\");\n",
+            "/*\n// */ include!(\n    \"x.rs\"\n);\n",
+        ];
+        let real = SPAWN_ROSTER[row("list.rs")].1;
+        for escape in escapes {
+            assert_eq!(
+                scanned_text("x.rs", &format!("{escape}{real}")),
+                Err("x.rs: production text pulls in other source".to_string()),
+                "c6 escape {escape}"
+            );
+        }
+        // A quote-free line comment naming the macro pulls nothing in.
+        let doc = "fn a() {}\n/// Do not use include! here.\nfn b() {}\n";
+        assert_eq!(scanned_text("x.rs", doc).as_deref(), Ok(doc), "c6 comment");
         // c7: a listing with a subfolder, a `.rs` name that is not UTF-8, another such name
         // of a different extension and an unlisted `foo.RS` reports all but the third.
         let mut listing: Vec<(std::ffi::OsString, bool)> = SPAWN_ROSTER

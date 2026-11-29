@@ -555,7 +555,9 @@ function pinRefusalStrings(
 }
 
 const mutate = (s, from, to) => {
-  const out = s.replace(from, to);
+  // A string `from` is replaced literally, so a `to` built from a declared value
+  // keeps any `$&`; a RegExp `from` keeps the `$1` references the store table uses.
+  const out = s.replace(from, typeof from === "string" ? () => to : to);
   assert.notEqual(out, s, `mutation did not apply: ${from}`);
   return out;
 };
@@ -725,24 +727,18 @@ function pinNotSubmoduleConflict(rust, ts, others = otherSubmoduleFiles()) {
   assert.equal(spelled.length - 1, 1, `spelled once across ${SUBMODULE_DIR}`);
 }
 
-test("the not-a-submodule-conflict twin matches the backend's string", () => {
-  const rust = read(SUBMODULE_RS);
-  const ts = read(WORKINGTREE);
-  pinNotSubmoduleConflict(rust, ts);
-  const drifted = mutate(
-    rust,
-    '"not a submodule conflict"',
-    '"not a submodule conflict!"',
-  );
+// Breaks each rule of the pin in turn. Every control builds its text from the
+// string `rust` declares, so a rename of both declarations keeps each one applying.
+function breakEachRule(rust, ts) {
+  const declared = RUST_NOT_SUBMODULE.exec(rust);
+  assert.ok(declared, `${SUBMODULE_RS} must declare NOT_SUBMODULE_CONFLICT`);
+  const literal = `"${declared[1]}"`;
+  const drifted = mutate(rust, literal, `"${declared[1]}!"`);
   assert.throws(
     () => pinNotSubmoduleConflict(drifted, ts),
     /the twin spells another string/,
   );
-  const tsDrifted = mutate(
-    ts,
-    '"not a submodule conflict"',
-    '"no submodule conflict"',
-  );
+  const tsDrifted = mutate(ts, literal, `"${declared[1]} drifted"`);
   assert.throws(
     () => pinNotSubmoduleConflict(rust, tsDrifted),
     /the twin spells another string/,
@@ -750,7 +746,7 @@ test("the not-a-submodule-conflict twin matches the backend's string", () => {
   const inlined = mutate(
     rust,
     "InvalidArgument(NOT_SUBMODULE_CONFLICT.into())",
-    'InvalidArgument("not a submodule conflict".into())',
+    `InvalidArgument(${literal}.into())`,
   );
   assert.throws(
     () => pinNotSubmoduleConflict(inlined, ts),
@@ -758,14 +754,26 @@ test("the not-a-submodule-conflict twin matches the backend's string", () => {
   );
   // A second spelling in another file of the module.
   const others = otherSubmoduleFiles();
-  const planted = [
-    `${others[0]}\n"not a submodule conflict"`,
-    ...others.slice(1),
-  ];
+  const planted = [`${others[0]}\n${literal}`, ...others.slice(1)];
   assert.throws(
     () => pinNotSubmoduleConflict(rust, ts, planted),
     /spelled once across/,
   );
+}
+
+test("the not-a-submodule-conflict twin matches the backend's string", () => {
+  const rust = read(SUBMODULE_RS);
+  const ts = read(WORKINGTREE);
+  pinNotSubmoduleConflict(rust, ts);
+  breakEachRule(rust, ts);
+  // Renamed in both texts, the pin and every control behave as on the real pair;
+  // the new name holds `$&`, which a string replacement would expand.
+  const [, value] = RUST_NOT_SUBMODULE.exec(rust);
+  const rename = (text) =>
+    mutate(text, `"${value}"`, `"${value} ($& renamed)"`);
+  const [renamedRust, renamedTs] = [rename(rust), rename(ts)];
+  pinNotSubmoduleConflict(renamedRust, renamedTs);
+  breakEachRule(renamedRust, renamedTs);
 });
 
 const pathRefusal = (why, linkedLeaf = false) => ({
