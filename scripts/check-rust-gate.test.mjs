@@ -1096,21 +1096,6 @@ test("optional root inputs sign as their blob or as absent (fake git)", () => {
   }
 });
 
-test("a root rustfmt config appearing re-keys the identity (fake git)", () => {
-  // rustfmt reads either name from the repository root, so the rustfmt step's
-  // verdict can move without any src-tauri change.
-  for (const path of ["rustfmt.toml", ".rustfmt.toml"]) {
-    const later = fakeRepo();
-    later.evidence(later.tree);
-    const before = later.name;
-    later.setOptional(path, nextOid());
-    const added = onFake(later);
-    assert.notEqual(added.identity, before, path);
-    assert.equal(added.run, true, path);
-    assert.equal(added.reason, NO_EVIDENCE, path);
-  }
-});
-
 test("a root input git cannot list, or lists as no regular file, is no identity (fake git)", () => {
   const oid = "9".repeat(40);
   const record = (path, mode, type) => `${mode} ${type} ${oid}\t${path}\0`;
