@@ -100,8 +100,8 @@ const SEARCH_DEBOUNCE_MS = 200;
 
 /** Paths a would-overwrite note lists before it summarizes the rest; the
  *  backend lists at most PATHS_CAP (its `PICK_PATHS_CAP` in
- *  src-tauri/src/git/submodule.rs; change both together), so a full list can't
- *  give a count. */
+ *  src-tauri/src/git/submodule/pick.rs; change both together), so a full list
+ *  can't give a count. */
 const PATHS_SHOWN = 5;
 const PATHS_CAP = 20;
 

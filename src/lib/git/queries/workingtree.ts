@@ -378,7 +378,7 @@ export function useConflictMarkerScan(
 const SUBMODULE_CONFLICT_POLL_MS = 5000;
 
 /** The submodule read's refusal once the path's conflict holds no gitlink
- *  (`git_submodule_conflict_core`, git/submodule.rs). */
+ *  (`git_submodule_conflict_core`, git/submodule/gitlink_conflict.rs). */
 const NOT_SUBMODULE_CONFLICT = "not a submodule conflict";
 
 /**
