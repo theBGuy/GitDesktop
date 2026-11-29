@@ -80,8 +80,14 @@ mod tests {
         // Real branch names AND rev-expression start points (this validator guards
         // git_create_branch's start_point too) must keep passing.
         for ok in [
-            "feature", "feat/x", "origin/feat", "release-1.0",
-            "main~3", "HEAD", "HEAD@{2}", "abc123def",
+            "feature",
+            "feat/x",
+            "origin/feat",
+            "release-1.0",
+            "main~3",
+            "HEAD",
+            "HEAD@{2}",
+            "abc123def",
         ] {
             assert!(validate_ref_name(ok).is_ok(), "should accept {ok:?}");
         }
@@ -119,7 +125,12 @@ mod tests {
 
     #[test]
     fn session_branch_name_truth_table() {
-        for name in ["gd/session/x", "GD/Session/x", "gd/SESSION/x", "Gd/session/"] {
+        for name in [
+            "gd/session/x",
+            "GD/Session/x",
+            "gd/SESSION/x",
+            "Gd/session/",
+        ] {
             assert!(super::is_session_branch_name(name), "{name}");
             let err = super::refuse_session_branch_name(name).unwrap_err();
             assert!(
@@ -128,7 +139,12 @@ mod tests {
                 ))
             );
         }
-        for name in ["gd/sessions/x", "wip/gd/session/x", "feature/x", "gd/session"] {
+        for name in [
+            "gd/sessions/x",
+            "wip/gd/session/x",
+            "feature/x",
+            "gd/session",
+        ] {
             assert!(!super::is_session_branch_name(name), "{name}");
             assert!(super::refuse_session_branch_name(name).is_ok(), "{name}");
         }

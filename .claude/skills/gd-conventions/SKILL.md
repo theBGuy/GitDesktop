@@ -20,7 +20,16 @@ Where this file and generic best practice disagree, this file wins.
    `mod.rs`: rustfmt follows its `mod` declarations into every child file
    (measured: 6-file collateral). Verify an edit's formatting with
    `rustfmt --edition 2021 --check --config skip_children=true <that file>`
-   and compare flagged hunks to your lines.
+   (stable rustfmt honors it, measured on 1.8.0 and 1.11.0) and compare
+   flagged hunks to your lines. Exception: the files under
+   `src-tauri/src/git/{branches,remote,submodule}/` stay rustfmt-clean (CI
+   runs `rustfmt --edition 2021 --check` on their three `mod.rs`, which
+   follows the `mod` lines, writes nothing and exits 1 on a diff); there a
+   child file is formatted with `rustfmt --edition 2021 <that file>`, and a
+   `mod.rs` takes the hunks of `rustfmt --edition 2021 --check < mod.rs`
+   (stdin: follows nothing, writes nothing, exits 0 even on a diff, so count
+   `Diff in`), applied by Edit, never by a writing rustfmt. A `#[path]`
+   module pointing outside these folders would pull that file into the check.
 3. **`gd/session/*` branches are filtered from every branch surface** and
    never deleted — the user dogfoods agent sessions on them; deleting one
    breaks Resume.
@@ -2428,7 +2437,7 @@ block (`src/test/help-guide-markdown.test.tsx` fails on one).
   files, empty corpora, non-string values, duplicate keys — and FAILS on
   them instead of skipping (not `scripts/check-rust-gate.mjs`: it selects the
   rust-tests matrix, skipping only on a valid exact identity a green run
-  recorded whose head commit matches the identity's eight members,
+  recorded whose head commit matches the identity's ten members,
   absences included, the tested `src-tauri` tree resting on the artifact
   name alone; a failed artifact lookup, or no verified match, runs the
   matrix; a candidate whose head listing cannot be read is rejected).

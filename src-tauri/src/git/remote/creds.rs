@@ -350,12 +350,20 @@ mod tests {
         let clone_s = clone.to_string_lossy().into_owned();
         let url = format!("file://{}", origin.to_string_lossy().replace('\\', "/"));
 
-        run(&base_s, &["init", "-q", "--bare", "-b", "main", "origin.git"]).await;
+        run(
+            &base_s,
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        )
+        .await;
         init_repo(&work_s, "a.txt").await;
         run(&work_s, &["branch", "-M", "main"]).await;
         run(&work_s, &["remote", "add", "origin", &url]).await;
         run(&work_s, &["push", "-q", "-u", "origin", "main"]).await;
-        run(&base_s, &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"]).await;
+        run(
+            &base_s,
+            &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"],
+        )
+        .await;
         run(&clone_s, &["config", "core.autocrlf", "false"]).await;
         run(&clone_s, &["config", "user.email", "t@t.local"]).await;
         run(&clone_s, &["config", "user.name", "T"]).await;

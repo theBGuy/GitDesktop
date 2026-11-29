@@ -117,7 +117,9 @@ pub async fn git_branches(repo_path: String) -> AppResult<Vec<Branch>> {
             upstream_ahead,
             upstream_behind,
             upstream_gone,
-            upstream_remote: upstream_remote.filter(|r| !r.is_empty()).map(str::to_string),
+            upstream_remote: upstream_remote
+                .filter(|r| !r.is_empty())
+                .map(str::to_string),
             upstream_remote_ref: upstream_remote_ref
                 .filter(|r| !r.is_empty())
                 .map(str::to_string),

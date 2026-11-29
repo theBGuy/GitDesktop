@@ -12,7 +12,7 @@ pub(crate) fn eq_ignoring_case(a: &str, b: &str) -> bool {
 
 /// Whether `new` differs from `old` only in letter case. The remote rename refuses such a
 /// rename wherever local refs can alias, since the remote's own folding can't be read, and
-/// [`rename_mode`] reads it to pick the local rename's flag.
+/// `rename_mode` reads it to pick the local rename's flag.
 pub(super) fn is_case_only_rename(old: &str, new: Option<&str>) -> bool {
     new.is_some_and(|new| new != old && eq_ignoring_case(old, new))
 }
@@ -211,8 +211,8 @@ fn case_twin_of<'a>(stored: &'a [String], name: &str, replaces: Option<&str>) ->
 /// caller supplies its hold, and only a call inside the config-write mutex held through
 /// the write makes check-then-create atomic. A failed listing is the `Err`; the disk is
 /// probed only when a stored name folds to `name`. It first refuses any `name` that
-/// [`validate_branch_name`] refuses, so a route that mints through here can't compare a rev
-/// expression's literal spelling while git creates the branch it expands to.
+/// [`validate_branch_name`] refuses, so a route that mints through this check can't compare
+/// a rev expression's literal spelling while git creates the branch it expands to.
 pub(crate) async fn refuse_new_name_twin(
     repo_path: &str,
     name: &str,

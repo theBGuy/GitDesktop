@@ -177,7 +177,11 @@ pub(super) enum StageWrite {
 /// `apply --cached` can't patch over unmerged stages (it answers "does not exist in
 /// index", measured), so the accept has no compare-and-swap: `unchanged` runs again
 /// right before the retry and a moved pointer is left alone.
-pub(super) async fn stage_gitlink_write<F, Fut>(repo_path: &str, info: &str, unchanged: F) -> StageWrite
+pub(super) async fn stage_gitlink_write<F, Fut>(
+    repo_path: &str,
+    info: &str,
+    unchanged: F,
+) -> StageWrite
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = AppResult<bool>>,

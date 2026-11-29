@@ -187,8 +187,7 @@ pub(crate) async fn branch_rewrite_status(
     if counts.code != 0 {
         return Ok(BranchRewriteStatus::unknown());
     }
-    let Some((local_only, remote_only, patch_equal)) =
-        parse_cherry_counts(&counts.stdout_lossy())
+    let Some((local_only, remote_only, patch_equal)) = parse_cherry_counts(&counts.stdout_lossy())
     else {
         return Ok(BranchRewriteStatus::unknown());
     };
@@ -264,9 +263,7 @@ fn divergence_out_of_range(text: &str, max_local: u32, max_total: u32) -> bool {
     let mut nums = text.split_whitespace();
     let mut next = || nums.next()?.parse::<u32>().ok();
     match (next(), next()) {
-        (Some(left), Some(right)) => {
-            left > max_local || left.saturating_add(right) > max_total
-        }
+        (Some(left), Some(right)) => left > max_local || left.saturating_add(right) > max_total,
         _ => true,
     }
 }
@@ -644,11 +641,7 @@ mod tests {
     async fn rewrite_status_counts_genuinely_local_commits() {
         let (_base, base) = temp_base("rewrite-local-work");
         let local_s = server_rebase_fixture(&base).await;
-        std::fs::write(
-            std::path::Path::new(&local_s).join("mine.txt"),
-            "unique\n",
-        )
-        .unwrap();
+        std::fs::write(std::path::Path::new(&local_s).join("mine.txt"), "unique\n").unwrap();
         run(&local_s, &["add", "-A"]).await;
         run(&local_s, &["commit", "-qm", "my own work"]).await;
 
@@ -741,11 +734,7 @@ mod tests {
         // Adopt the rewritten upstream, then commit on top: the branch is now
         // plainly ahead, and its reflog holds the current upstream tip.
         run(&local_s, &["reset", "-q", "--hard", "origin/feature"]).await;
-        std::fs::write(
-            std::path::Path::new(&local_s).join("after.txt"),
-            "after\n",
-        )
-        .unwrap();
+        std::fs::write(std::path::Path::new(&local_s).join("after.txt"), "after\n").unwrap();
         run(&local_s, &["add", "-A"]).await;
         run(&local_s, &["commit", "-qm", "after the rebase"]).await;
 
@@ -777,11 +766,7 @@ mod tests {
         run(&server_s, &["add", "-A"]).await;
         run(&server_s, &["commit", "-qm", "their work"]).await;
         run(&server_s, &["push", "-q", "origin", "feature"]).await;
-        std::fs::write(
-            std::path::Path::new(&local_s).join("mine.txt"),
-            "mine\n",
-        )
-        .unwrap();
+        std::fs::write(std::path::Path::new(&local_s).join("mine.txt"), "mine\n").unwrap();
         run(&local_s, &["add", "-A"]).await;
         run(&local_s, &["commit", "-qm", "my work"]).await;
         run(&local_s, &["fetch", "-q", "origin"]).await;
@@ -888,7 +873,10 @@ mod tests {
             .await
             .trim()
             .to_string();
-        let head_before = run(&local_s, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let head_before = run(&local_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
 
         let local = local_tip(&local_s, "feature").await;
         let state = AppState::default();
@@ -1249,7 +1237,10 @@ mod tests {
         let wt = base.join("wt");
         let wt_s = wt.to_string_lossy().into_owned();
         run(&local_s, &["worktree", "add", "--quiet", &wt_s, "feature"]).await;
-        let before = run(&local_s, &["rev-parse", "feature"]).await.trim().to_string();
+        let before = run(&local_s, &["rev-parse", "feature"])
+            .await
+            .trim()
+            .to_string();
         let target = run(&local_s, &["rev-parse", "origin/feature"])
             .await
             .trim()
@@ -1314,7 +1305,10 @@ mod tests {
             .await
             .trim()
             .to_string();
-        let before = run(&local_s, &["rev-parse", "feature"]).await.trim().to_string();
+        let before = run(&local_s, &["rev-parse", "feature"])
+            .await
+            .trim()
+            .to_string();
 
         // The server pushes again; a background fetch picks it up mid-dialog.
         let server_s = base.join("server").to_string_lossy().into_owned();
@@ -1394,7 +1388,10 @@ mod tests {
             .await
             .trim()
             .to_string();
-        let before = run(&local_s, &["rev-parse", "feature"]).await.trim().to_string();
+        let before = run(&local_s, &["rev-parse", "feature"])
+            .await
+            .trim()
+            .to_string();
 
         let local = local_tip(&local_s, "feature").await;
         let state = AppState::default();
@@ -1450,12 +1447,12 @@ mod tests {
         // A trailing field is ignored — git prints exactly three.
         assert_eq!(parse_cherry_counts("1\t2\t3\t9"), Some((1, 2, 3)));
         for bad in [
-            "",                 // empty (a silenced failure)
-            "0\t3",             // truncated — the fabrication risk
-            "not-a-number",     // wrong shape entirely
-            "0\tx\t4",          // one unreadable field
-            "-1\t2\t3",         // negative can't be a u32 count
-            "0\t3\t",           // trailing separator, third field missing
+            "",             // empty (a silenced failure)
+            "0\t3",         // truncated — the fabrication risk
+            "not-a-number", // wrong shape entirely
+            "0\tx\t4",      // one unreadable field
+            "-1\t2\t3",     // negative can't be a u32 count
+            "0\t3\t",       // trailing separator, third field missing
         ] {
             assert_eq!(
                 parse_cherry_counts(bad),
@@ -1484,7 +1481,10 @@ mod tests {
             "a far-forked branch the remote rebased is the motivating case, not an \
              excluded one"
         );
-        assert!(!divergence_out_of_range("200\t800", 200, 1000), "both at the limits runs");
+        assert!(
+            !divergence_out_of_range("200\t800", 200, 1000),
+            "both at the limits runs"
+        );
         assert!(!divergence_out_of_range("0\t0", 200, 1000), "in sync runs");
 
         // Copy bound: the LOCAL side is the N in "all N commits are already upstream".

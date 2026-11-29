@@ -4,11 +4,11 @@
 // pull_request): its `src-tauri` tree plus the workflow, gate-script and
 // apt-script blobs and the root Rust inputs (`.cargo/config.toml`,
 // `.cargo/config`, `rust-toolchain.toml`, `rust-toolchain`, `.gitattributes`,
-// each its blob or "absent"), as `rust-gate-v1-<digest>-<tree>` with the
-// digest over those eight. `../package.json` (moved by every frontend
-// dependency bump) and the stubbed `../dist` stay outside: they can change
-// what the matrix runs without changing the identity or tripping the paths
-// filter.
+// `rustfmt.toml`, `.rustfmt.toml`, each its blob or "absent"), as
+// `rust-gate-v1-<digest>-<tree>` with the digest over those ten.
+// `../package.json` (moved by every frontend dependency bump) and the stubbed
+// `../dist` stay outside: they can change what the matrix runs without
+// changing the identity or tripping the paths filter.
 // The gate job uploads that name as an artifact; a green run of this workflow
 // holding it is the evidence. One lookup by that exact name
 // (one page of up to 100 artifacts) decides: only an exact identity may skip,
@@ -19,7 +19,7 @@
 // extends evidence: its age is the tested run's, and a failing re-run of that
 // run revokes it. A checkout with no recorded green identity runs the matrix.
 // Trust: an artifact name is self-reported, so evidence counts only from a
-// green run whose GitHub-recorded head commit matches this identity's eight
+// green run whose GitHub-recorded head commit matches this identity's ten
 // members, absences included (one recursive tree listing per candidate, at
 // most MAX_VERIFIED candidates): a PR that edits the gate or workflow cannot
 // mint evidence its later commits or master trust. Code that runs inside the
@@ -61,15 +61,17 @@ export const GATE_PATH = "scripts/check-rust-gate.mjs";
 export const APT_PATH = ".github/scripts/apt-prefer-canonical-mirror.sh";
 /** The blobs the identity requires, first in digest order. */
 export const IDENTITY_MEMBERS = [WORKFLOW_PATH, GATE_PATH, APT_PATH];
-/** Root inputs cargo and rustup read from above `src-tauri`, and the eol
- *  rules `include_str!` source tests see through; each signs as its blob or
- *  as ABSENT, in this order after IDENTITY_MEMBERS. */
+/** Root inputs cargo, rustup and the workflow's rustfmt step read from above
+ *  `src-tauri`, and the eol rules `include_str!` source tests see through; each
+ *  signs as its blob or as ABSENT, in this order after IDENTITY_MEMBERS. */
 export const OPTIONAL_MEMBERS = [
   ".cargo/config.toml",
   ".cargo/config",
   "rust-toolchain.toml",
   "rust-toolchain",
   ".gitattributes",
+  "rustfmt.toml",
+  ".rustfmt.toml",
 ];
 export const DIGEST_MEMBERS = [...IDENTITY_MEMBERS, ...OPTIONAL_MEMBERS];
 /** An optional member git positively lists no entry for. */

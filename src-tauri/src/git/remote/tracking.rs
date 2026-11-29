@@ -315,7 +315,10 @@ mod tests {
     #[test]
     fn parse_upstream_tracking_gone() {
         assert_eq!(
-            parse_upstream_tracking("refs/heads/feature\0refs/heads/feat\0origin\0[gone]", "refs/heads/feature"),
+            parse_upstream_tracking(
+                "refs/heads/feature\0refs/heads/feat\0origin\0[gone]",
+                "refs/heads/feature"
+            ),
             Some((up("feat"), "origin".into(), true))
         );
     }
@@ -323,7 +326,10 @@ mod tests {
     #[test]
     fn parse_upstream_tracking_normal() {
         assert_eq!(
-            parse_upstream_tracking("refs/heads/feature\0refs/heads/feature\0origin\0[ahead 2]", "refs/heads/feature"),
+            parse_upstream_tracking(
+                "refs/heads/feature\0refs/heads/feature\0origin\0[ahead 2]",
+                "refs/heads/feature"
+            ),
             Some((up("feature"), "origin".into(), false))
         );
     }

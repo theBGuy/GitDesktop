@@ -63,8 +63,8 @@ tokio::task_local! {
     static LISTING_REFLOG_HOOK: TestHook;
     /// Awaited in [`git_branches`] after its flag read, before the push-routing read.
     static LISTING_ROUTING_HOOK: TestHook;
-    /// While set, [`section_records_now`] answers [`SECTION_REREAD_FAILURE`] without
-    /// running git, so the leftover-settings drop sees its re-read fail.
+    /// While set, `create_checkout::section_records_now` answers [`SECTION_REREAD_FAILURE`]
+    /// without running git, so the leftover-settings drop sees its re-read fail.
     static SECTION_REREAD_FAILS: ();
 }
 
@@ -134,7 +134,7 @@ pub(crate) mod tests {
         assert_eq!(present, target.is_some(), "the remote-HEAD pin");
     }
 
-    // --- Real-repo test for the `--no-track` seam (temp_dir, git on PATH). ---
+    // --- Real-repo helpers shared by the seam tests (temp_dir, git on PATH). ---
 
     pub(super) async fn run(repo: &str, args: &[&str]) -> String {
         run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
@@ -525,7 +525,13 @@ pub(crate) mod tests {
 
     /// Both twins at their fixture tips, the checkout's HEAD at `head` over a clean tree,
     /// and the loose file still named `feat`, all read through raw git and the disk.
-    pub(super) async fn assert_twins_intact(repo: &str, checkout: &str, seed: &str, tip: &str, head: &str) {
+    pub(super) async fn assert_twins_intact(
+        repo: &str,
+        checkout: &str,
+        seed: &str,
+        tip: &str,
+        head: &str,
+    ) {
         let listed = run(
             repo,
             &[
@@ -555,7 +561,8 @@ pub(crate) mod tests {
         assert!(!loose.iter().any(|n| n == "Feat"), "{loose:?}");
     }
 
-    pub(super) const TWIN_REFUSAL: &str = "Feat and feat differ only in letter case, which this disk \
+    pub(super) const TWIN_REFUSAL: &str =
+        "Feat and feat differ only in letter case, which this disk \
         can't keep apart. Rename one of them, then try again.";
 
     /// Holds `repo`'s config-write mutex from another task until the sender fires.
@@ -579,7 +586,7 @@ pub(crate) mod tests {
         (holder, release_tx)
     }
 
-    /// A [`CONFIG_WRITE_LOCK_EVENTS`] hook that fires the receiver at the first
+    /// A `crate::git::runner::CONFIG_WRITE_LOCK_EVENTS` hook that fires the receiver at the first
     /// "waiting"; dropped unfired, the receiver errs instead of hanging.
     pub(crate) fn on_first_waiting() -> (
         Arc<dyn Fn(&'static str) + Send + Sync>,
@@ -635,10 +642,12 @@ pub(crate) mod tests {
         (get("remote").await, get("merge").await)
     }
 
-    // --- Keep local flag and the remote-default branch-list field. ---
+    // --- Fixtures shared by the Keep local flag and remote-default branch-list tests. ---
 
     /// A repo on an explicitly named `main`, with the identity pinned repo-locally.
-    pub(super) async fn keep_local_repo(tag: &str) -> (tempfile::TempDir, std::path::PathBuf, String) {
+    pub(super) async fn keep_local_repo(
+        tag: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf, String) {
         let (guard, base) = temp_base(tag);
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -660,7 +669,8 @@ pub(crate) mod tests {
     }
 
     /// The new-name refusal for `Feat` beside the stored `feat`.
-    pub(super) const NEW_NAME_TWIN_REFUSAL: &str = "Feat differs from the existing branch feat only in \
+    pub(super) const NEW_NAME_TWIN_REFUSAL: &str =
+        "Feat differs from the existing branch feat only in \
         letter case, which this disk can't keep apart. Use a different name, or rename feat \
         first.";
 

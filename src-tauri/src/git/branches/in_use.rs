@@ -24,7 +24,10 @@ pub(super) async fn worktree_holding_branch(repo_path: &str, name: &str) -> Opti
 
 /// [`worktree_holding_branch`] with a failed `worktree list` reported as an `Err`, for
 /// a caller with no git refusal behind it to fall back on.
-pub(super) async fn worktree_holding_branch_checked(repo_path: &str, name: &str) -> AppResult<Option<String>> {
+pub(super) async fn worktree_holding_branch_checked(
+    repo_path: &str,
+    name: &str,
+) -> AppResult<Option<String>> {
     let porcelain = list_worktrees_porcelain(repo_path).await?;
     Ok(linked_holder_in(&porcelain, repo_path, name).await)
 }

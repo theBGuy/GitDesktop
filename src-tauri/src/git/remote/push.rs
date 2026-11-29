@@ -833,9 +833,8 @@ async fn git_push_with_policy(
             if let Some(r) = &remote {
                 // `validate_ref_name` is the checker, but its message speaks of a
                 // "branch name" — remap it so an invalid remote reads accurately.
-                crate::git::branches::validate_ref_name(r).map_err(|_| {
-                    AppError::InvalidArgument(format!("invalid remote name: {r}"))
-                })?;
+                crate::git::branches::validate_ref_name(r)
+                    .map_err(|_| AppError::InvalidArgument(format!("invalid remote name: {r}")))?;
             }
             let remotes = git_remotes(repo_path.clone()).await?;
             if let Some(r) = &remote {
@@ -1602,7 +1601,12 @@ mod tests {
         // Empty upstream → first-time publish + track.
         assert_eq!(
             build_push_args_today("feature", &up(""), "", false, false, false, None, None),
-            vec!["push", "-u", "origin", "refs/heads/feature:refs/heads/feature"]
+            vec![
+                "push",
+                "-u",
+                "origin",
+                "refs/heads/feature:refs/heads/feature"
+            ]
         );
     }
 
@@ -1831,7 +1835,9 @@ mod tests {
 
     #[test]
     fn unknown_push_option_matches_gits_phrasings_only() {
-        assert!(is_unknown_push_option("error: unknown option `force-if-includes'"));
+        assert!(is_unknown_push_option(
+            "error: unknown option `force-if-includes'"
+        ));
         assert!(is_unknown_push_option(
             "fatal: unknown switch `force-if-includes'"
         ));
@@ -1876,64 +1882,164 @@ mod tests {
 
         let cases = [
             (
-                "default remote", Branch("main".into()), "origin", false, false, None, None,
-                Some("main"), Some("main"), vec!["push", "origin", "refs/heads/x:refs/heads/main"],
-            ),
-            (
-                "explicit equal remote", Branch("main".into()), "origin", false, false,
-                Some("origin"), None, Some("main"), Some("main"),
+                "default remote",
+                Branch("main".into()),
+                "origin",
+                false,
+                false,
+                None,
+                None,
+                Some("main"),
+                Some("main"),
                 vec!["push", "origin", "refs/heads/x:refs/heads/main"],
             ),
             (
-                "same name", Branch("x".into()), "origin", false, false, None, None,
-                Some("x"), None, vec!["push", "origin", "refs/heads/x:refs/heads/x"],
-            ),
-            (
-                "gone", Branch("main".into()), "origin", true, false, None, None,
-                None, None, vec!["push", "-u", "origin", "refs/heads/x:refs/heads/x"],
-            ),
-            (
-                "publish", Branch("main".into()), "origin", false, true, None, None,
-                None, None, vec!["push", "-u", "origin", "refs/heads/x:refs/heads/x"],
-            ),
-            (
-                "different remote", Branch("main".into()), "upstream", false, false,
-                Some("origin"), None, None, None,
-                vec!["push", "origin", "refs/heads/x:refs/heads/x"],
-            ),
-            (
-                "untracked", Untracked, "", false, false, None, None, None, None,
-                vec!["push", "-u", "origin", "refs/heads/x:refs/heads/x"],
-            ),
-            (
-                "non-branch", NotABranch, "origin", false, false, None, None, None, None,
-                vec!["push", "origin", "refs/heads/x:refs/heads/x"],
-            ),
-            (
-                "gone non-branch", NotABranch, "origin", true, false, None, None, None, None,
-                vec!["push", "origin", "refs/heads/x:refs/heads/x"],
-            ),
-            (
-                "publish non-branch", NotABranch, "origin", false, true, None, None, None, None,
-                vec!["push", "-u", "origin", "refs/heads/x:refs/heads/x"],
-            ),
-            (
-                "local upstream", Branch("main".into()), ".", false, false, None, None,
-                Some("main"), None, vec!["push", ".", "refs/heads/x:refs/heads/main"],
-            ),
-            (
-                "explicit destination", Branch("main".into()), "origin", false, false,
-                Some("origin"), Some("main"), None, None,
+                "explicit equal remote",
+                Branch("main".into()),
+                "origin",
+                false,
+                false,
+                Some("origin"),
+                None,
+                Some("main"),
+                Some("main"),
                 vec!["push", "origin", "refs/heads/x:refs/heads/main"],
             ),
             (
-                "explicit destination overrides publish", Branch("main".into()), "origin",
-                true, true, Some("origin"), Some("main"), None, None,
+                "same name",
+                Branch("x".into()),
+                "origin",
+                false,
+                false,
+                None,
+                None,
+                Some("x"),
+                None,
+                vec!["push", "origin", "refs/heads/x:refs/heads/x"],
+            ),
+            (
+                "gone",
+                Branch("main".into()),
+                "origin",
+                true,
+                false,
+                None,
+                None,
+                None,
+                None,
+                vec!["push", "-u", "origin", "refs/heads/x:refs/heads/x"],
+            ),
+            (
+                "publish",
+                Branch("main".into()),
+                "origin",
+                false,
+                true,
+                None,
+                None,
+                None,
+                None,
+                vec!["push", "-u", "origin", "refs/heads/x:refs/heads/x"],
+            ),
+            (
+                "different remote",
+                Branch("main".into()),
+                "upstream",
+                false,
+                false,
+                Some("origin"),
+                None,
+                None,
+                None,
+                vec!["push", "origin", "refs/heads/x:refs/heads/x"],
+            ),
+            (
+                "untracked",
+                Untracked,
+                "",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                vec!["push", "-u", "origin", "refs/heads/x:refs/heads/x"],
+            ),
+            (
+                "non-branch",
+                NotABranch,
+                "origin",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                vec!["push", "origin", "refs/heads/x:refs/heads/x"],
+            ),
+            (
+                "gone non-branch",
+                NotABranch,
+                "origin",
+                true,
+                false,
+                None,
+                None,
+                None,
+                None,
+                vec!["push", "origin", "refs/heads/x:refs/heads/x"],
+            ),
+            (
+                "publish non-branch",
+                NotABranch,
+                "origin",
+                false,
+                true,
+                None,
+                None,
+                None,
+                None,
+                vec!["push", "-u", "origin", "refs/heads/x:refs/heads/x"],
+            ),
+            (
+                "local upstream",
+                Branch("main".into()),
+                ".",
+                false,
+                false,
+                None,
+                None,
+                Some("main"),
+                None,
+                vec!["push", ".", "refs/heads/x:refs/heads/main"],
+            ),
+            (
+                "explicit destination",
+                Branch("main".into()),
+                "origin",
+                false,
+                false,
+                Some("origin"),
+                Some("main"),
+                None,
+                None,
+                vec!["push", "origin", "refs/heads/x:refs/heads/main"],
+            ),
+            (
+                "explicit destination overrides publish",
+                Branch("main".into()),
+                "origin",
+                true,
+                true,
+                Some("origin"),
+                Some("main"),
+                None,
+                None,
                 vec!["push", "origin", "refs/heads/x:refs/heads/main"],
             ),
         ];
-        for (label, upstream, remote, gone, set, requested, destination, tracked, refuse, argv)
-            in cases
+        for (label, upstream, remote, gone, set, requested, destination, tracked, refuse, argv) in
+            cases
         {
             let actual =
                 tracked_push_upstream(&upstream, remote, gone, set, requested, None, destination);
@@ -1981,16 +2087,14 @@ mod tests {
         let state = AppState::default();
 
         for remote in [None, Some("origin".to_string())] {
-            let result = git_push_same_name_core(
-                &state,
-                work.clone(),
-                false,
-                Some("x".into()),
-                remote,
-            )
-            .await;
+            let result =
+                git_push_same_name_core(&state, work.clone(), false, Some("x".into()), remote)
+                    .await;
             let main = run(&origin, &["rev-parse", "refs/heads/main"]).await;
-            assert!(result.is_err(), "named push must refuse a cross-name upstream");
+            assert!(
+                result.is_err(),
+                "named push must refuse a cross-name upstream"
+            );
             assert_eq!(main, old_main);
             let err = result.unwrap_err();
             assert!(
@@ -3804,7 +3908,11 @@ mod tests {
         let base_s = base.to_string_lossy().into_owned();
 
         for name in ["clone1", "clone2"] {
-            run(&base_s, &["-c", "core.autocrlf=false", "clone", "-q", &url, name]).await;
+            run(
+                &base_s,
+                &["-c", "core.autocrlf=false", "clone", "-q", &url, name],
+            )
+            .await;
             let c = base.join(name).to_string_lossy().into_owned();
             run(&c, &["config", "core.autocrlf", "false"]).await;
             run(&c, &["config", "user.email", "t@t.local"]).await;
@@ -3820,14 +3928,21 @@ mod tests {
         run(&clone2_s, &["add", "-A"]).await;
         run(&clone2_s, &["commit", "-qm", "from clone2"]).await;
         run(&clone2_s, &["push", "-q"]).await;
-        let theirs = run(&clone2_s, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let theirs = run(&clone2_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
 
         // clone1 only FETCHES it — the whole point: that alone used to satisfy the
         // lease. Its amend adds a NEW file so the later replay stays conflict-free.
         run(&clone1_s, &["fetch", "-q"]).await;
         std::fs::write(clone1.join("c.txt"), "mine\n").unwrap();
         run(&clone1_s, &["add", "-A"]).await;
-        run(&clone1_s, &["commit", "-q", "--amend", "-m", "amended seed"]).await;
+        run(
+            &clone1_s,
+            &["commit", "-q", "--amend", "-m", "amended seed"],
+        )
+        .await;
 
         let state = AppState::default();
         let err = git_push_core_unpinned(&state, clone1_s.clone(), false, true, None, None, None)
@@ -3838,7 +3953,9 @@ mod tests {
         };
         assert_rejection_reason(stderr, IF_INCLUDES_REJECTION);
         assert_eq!(
-            run(&origin_s, &["rev-parse", "refs/heads/main"]).await.trim(),
+            run(&origin_s, &["rev-parse", "refs/heads/main"])
+                .await
+                .trim(),
             theirs,
             "clone2's commit is still origin's tip"
         );
@@ -3895,7 +4012,10 @@ mod tests {
         std::fs::write(clone.join("c.txt"), "mine\n").unwrap();
         run(&clone_s, &["add", "-A"]).await;
         run(&clone_s, &["commit", "-q", "--amend", "-m", "amended seed"]).await;
-        let amended = run(&clone_s, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let amended = run(&clone_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
         // The discriminating state, in the retry gate's own terms — asserted AFTER
         // the amend, since a ref update would otherwise create the reflog.
         assert!(
@@ -3917,7 +4037,9 @@ mod tests {
             super::PushGuardWire::LeaseOnlyNoReflog
         );
         assert_eq!(
-            run(&origin_s, &["rev-parse", "refs/heads/main"]).await.trim(),
+            run(&origin_s, &["rev-parse", "refs/heads/main"])
+                .await
+                .trim(),
             amended,
             "the amended commit is origin's tip"
         );
@@ -6215,8 +6337,12 @@ mod tests {
 
         // The commit landed under the DESTINATION name, not the local one.
         assert_eq!(
-            run(&fork_s, &["rev-parse", "refs/heads/contrib"]).await.trim(),
-            run(&repo_s, &["rev-parse", "refs/heads/local"]).await.trim()
+            run(&fork_s, &["rev-parse", "refs/heads/contrib"])
+                .await
+                .trim(),
+            run(&repo_s, &["rev-parse", "refs/heads/local"])
+                .await
+                .trim()
         );
         assert!(
             run_git(

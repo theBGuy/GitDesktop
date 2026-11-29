@@ -387,9 +387,15 @@ mod tests {
         .unwrap();
         git(&host, &["commit", "-qm", "add mid"]).await;
 
-        let clone = clone_repo_core(&host, &root.to_string_lossy(), Some("c1".into()), false, &[])
-            .await
-            .unwrap();
+        let clone = clone_repo_core(
+            &host,
+            &root.to_string_lossy(),
+            Some("c1".into()),
+            false,
+            &[],
+        )
+        .await
+        .unwrap();
         assert!(!exists(&clone, "libs/mid/mid.txt"), "clone starts empty");
 
         git_submodule_update_core(&state, clone.clone(), None, false)
@@ -433,9 +439,15 @@ mod tests {
         let mid = seed_repo(root, "mid").await;
         let host = seed_repo(root, "host").await;
         let state = AppState::default();
-        git_submodule_add_core(&state, mid.clone(), "../leaf".into(), Some("deep/leaf".into()), None)
-            .await
-            .unwrap();
+        git_submodule_add_core(
+            &state,
+            mid.clone(),
+            "../leaf".into(),
+            Some("deep/leaf".into()),
+            None,
+        )
+        .await
+        .unwrap();
         git(&mid, &["commit", "-qm", "add leaf"]).await;
         git_submodule_add_core(
             &state,
@@ -449,7 +461,10 @@ mod tests {
         git(&host, &["commit", "-qm", "add mid"]).await;
 
         // The leaf tip moves; mid's RECORDED leaf commit deliberately does not.
-        let recorded_leaf = git(&mid, &["rev-parse", "HEAD:deep/leaf"]).await.trim().to_string();
+        let recorded_leaf = git(&mid, &["rev-parse", "HEAD:deep/leaf"])
+            .await
+            .trim()
+            .to_string();
         std::fs::write(root.join("leaf/leaf.txt"), "v1\n").unwrap();
         git(&leaf, &["add", "-A"]).await;
         git(&leaf, &["commit", "-qm", "v1"]).await;
@@ -461,17 +476,23 @@ mod tests {
         let mid_tip = git(&mid, &["rev-parse", "HEAD"]).await.trim().to_string();
 
         // Both arms of the remote update: one targeted path, and all submodules.
-        for (name, target) in [
-            ("targeted", Some("libs/mid".to_string())),
-            ("all", None),
-        ] {
-            let clone = clone_repo_core(&host, &root.to_string_lossy(), Some(name.into()), false, &[])
-                .await
-                .unwrap();
+        for (name, target) in [("targeted", Some("libs/mid".to_string())), ("all", None)] {
+            let clone = clone_repo_core(
+                &host,
+                &root.to_string_lossy(),
+                Some(name.into()),
+                false,
+                &[],
+            )
+            .await
+            .unwrap();
             git_submodule_update_core(&state, clone.clone(), target, true)
                 .await
                 .unwrap();
-            let child = Path::new(&clone).join("libs/mid").to_string_lossy().into_owned();
+            let child = Path::new(&clone)
+                .join("libs/mid")
+                .to_string_lossy()
+                .into_owned();
             assert_eq!(
                 git(&child, &["rev-parse", "HEAD"]).await.trim(),
                 mid_tip,
@@ -610,7 +631,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!exists(&shallow, "libs/dep/dep.txt"));
-        assert!(Path::new(&shallow).join("libs/dep").is_dir(), "empty gitlink dir");
+        assert!(
+            Path::new(&shallow).join("libs/dep").is_dir(),
+            "empty gitlink dir"
+        );
 
         let deep = clone_repo_core(&host, &parent, Some("recursed".into()), true, &[])
             .await
