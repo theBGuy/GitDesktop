@@ -204,9 +204,10 @@ fn is_ident_start(c: char) -> bool {
 /// with no body). Brackets and parentheses nest, and so do angle brackets outside them (a
 /// `>` after `-` closes none); a `{` or `;` inside any of them belongs to the signature.
 /// Err for a `{` inside them, for one after a type macro's `!`, and when neither comes. A `!`
-/// after `->`, a lifetime or a keyword is the never type and opens the body (`-> ! {`,
-/// `-> &'a ! {`, `-> *const ! {`); after any other identifier, across white space, comments
-/// and newlines, it is a type macro (`ty!{`, `ty ! {`, `ty /* c */ ! {`, `r#mut ! {`).
+/// after an identifier that is no strict keyword (a raw one counts), across white space,
+/// comments and newlines, is a type macro (`ty!{`, `ty ! {`, `ty /* c */ ! {`, `r#mut ! {`);
+/// after anything else (`->`, `&`, a lifetime, a strict keyword) it is the never type and
+/// opens the body (`-> ! {`, `-> &! {`, `-> &'a ! {`, `-> *const ! {`).
 pub(crate) fn fn_body_open(masked: &str, from: usize) -> Result<Option<usize>, &'static str> {
     let bytes = masked.as_bytes();
     let (mut nested, mut angles) = (0isize, 0isize);
@@ -242,14 +243,15 @@ const STRICT_KEYWORDS: [&str; 38] = [
 ];
 
 /// Whether `before`, the text ahead of a `!`, ends in a macro's name: an identifier that is
-/// no lifetime (`'a`) and no strict keyword unless written raw (`r#mut`).
+/// no lifetime (`'a`, `'r#a`) and no strict keyword unless written raw (`r#mut`).
 fn names_a_macro(before: &str) -> bool {
     let before = before.trim_end();
     let lead = before.trim_end_matches(is_ident);
     let name = &before[lead.len()..];
+    let unraw = lead.strip_suffix("r#");
     !name.is_empty()
-        && !lead.ends_with('\'')
-        && (lead.ends_with("r#") || !STRICT_KEYWORDS.contains(&name))
+        && !unraw.unwrap_or(lead).ends_with('\'')
+        && (unraw.is_some() || !STRICT_KEYWORDS.contains(&name))
 }
 
 /// Past the identifier chars from `at`.
@@ -632,6 +634,9 @@ mod tests {
             ("fn f() -> &mut ! {}", Ok(true)),
             ("fn f() -> *const ! {}", Ok(true)),
             ("fn f() -> *mut ! {}", Ok(true)),
+            ("fn f<'r#a>() -> &'r#a ! {}", Ok(true)),
+            ("fn f<'r#a>() -> &'r#a !{}", Ok(true)),
+            ("fn f() -> &! {}", Ok(true)),
             ("fn f() -> ! /* c */ {}", Ok(true)),
             ("fn f<T>() -> ! where T: Send {}", Ok(true)),
             ("fn f()", Err("no body and no `;`")),
