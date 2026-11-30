@@ -21,10 +21,11 @@ pub(crate) struct Lexed<'a> {
 // with `lexRust` (scripts/check-rust-invariants.mjs) except where rustc reads otherwise: a
 // raw identifier, a literal's suffix and an escaped unicode char past 16 units are read
 // whole, a non-ASCII char continues an identifier unless it is Pattern_White_Space, an
-// unclosed `b'` is an error, and a lifetime or label tick is Code (the JS blanks it). A
-// newline takes its construct's class (a line comment's is Code). Input is LF text.
+// unclosed `b'` or `'\` is an error, and a lifetime or label tick is Code (the JS blanks
+// it). A newline takes its construct's class (a line comment's is Code). Input is LF text.
 /// Classifies every byte of `text`. Err names the construct ("block comment", "string",
-/// "raw string") and the 1-based line it opened on when it runs off the end.
+/// "raw string", "char literal", "byte literal") and the 1-based line it opened on when
+/// it runs off the end or never closes.
 pub(crate) fn lex_rust(text: &str) -> Result<Lexed<'_>, String> {
     let bytes = text.as_bytes();
     let mut class = vec![Lex::Code; bytes.len()];
@@ -42,7 +43,13 @@ pub(crate) fn lex_rust(text: &str) -> Result<Lexed<'_>, String> {
             let end = quoted_end(text, i).ok_or_else(|| unterminated(text, "string", i))?;
             Some((end, Lex::Literal))
         } else if bytes[i] == b'\'' {
-            char_end(text, i).map(|end| (end, Lex::Literal))
+            // No lifetime starts with a backslash, so `'\` always opens a char literal.
+            match char_end(text, i) {
+                None if bytes.get(i + 1) == Some(&b'\\') => {
+                    return Err(unterminated(text, "char literal", i));
+                }
+                end => end.map(|end| (end, Lex::Literal)),
+            }
         } else if text[i..].starts_with(is_ident) {
             prefixed_literal(text, i)?.map(|end| (end, Lex::Literal))
         } else {
@@ -91,8 +98,8 @@ impl Lexed<'_> {
     }
 
     /// The offset of every line start: 0, and each byte after a `\n` short of the end.
-    pub(crate) fn line_starts(&self) -> Vec<usize> {
-        self.starts.clone()
+    pub(crate) fn line_starts(&self) -> &[usize] {
+        &self.starts
     }
 
     /// Whether the line starting at `start` is a code line. Its first byte is not white
@@ -133,6 +140,28 @@ impl Lexed<'_> {
         self.starts[later..].iter().copied().find(|&start| {
             self.text.as_bytes().get(start) == Some(&b'}') && self.class(start) == Lex::Code
         })
+    }
+
+    /// The in-code `}` matching the in-code `{` at `open`, counting only in-code braces,
+    /// or None when it never closes.
+    pub(crate) fn matching_close(&self, open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for (at, &b) in self.text.as_bytes().iter().enumerate().skip(open) {
+            if self.class[at] != Lex::Code {
+                continue;
+            }
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     fn blanked(&self, blank: impl Fn(Lex) -> bool) -> String {
@@ -334,8 +363,8 @@ mod tests {
             .collect();
         let starts: String = lexed
             .line_starts()
-            .into_iter()
-            .map(|start| letter(lexed.class(start)))
+            .iter()
+            .map(|&start| letter(lexed.class(start)))
             .collect();
         assert_eq!(starts, want_starts, "line starts of {text:?}");
 
@@ -475,6 +504,16 @@ mod tests {
     }
 
     #[test]
+    fn matching_close_counts_only_code_braces() {
+        let text = "fn f() { let s = \"}\"; /* } */ let c = '}'; { g(); } }\n}";
+        let lexed = lex_rust(text).unwrap();
+        let open = text.find('{').unwrap();
+        assert_eq!(lexed.matching_close(open), Some(text.len() - 3));
+        assert_eq!(lexed.matching_close(text.len() - 1), None);
+        assert_eq!(lex_rust("{ \"}\"").unwrap().matching_close(0), None);
+    }
+
+    #[test]
     fn runaway_constructs_name_themselves_and_their_line() {
         let mut wrong = Vec::new();
         for (text, want) in [
@@ -490,6 +529,15 @@ mod tests {
             ("\n\ncr##\"x\"#", "unterminated raw string opened on line 3"),
             ("let b = b'x;", "unterminated byte literal opened on line 1"),
             ("a\nb'\\x7f", "unterminated byte literal opened on line 2"),
+            ("'\\", "unterminated char literal opened on line 1"),
+            (
+                "a\nlet c = '\\x7f;",
+                "unterminated char literal opened on line 2",
+            ),
+            (
+                "let c = '\\u{1F600};",
+                "unterminated char literal opened on line 1",
+            ),
         ] {
             let got = lex_rust(text).err();
             if got.as_deref() != Some(want) {
@@ -566,7 +614,8 @@ fn planted() {}
             let lexed = lex_rust(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
             let start = lexed
                 .line_starts()
-                .into_iter()
+                .iter()
+                .copied()
                 .find(|&start| text[start..].starts_with(target))
                 .unwrap_or_else(|| panic!("{text:?} has no {target:?} line"));
             let got = lexed.class(start);

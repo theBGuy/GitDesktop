@@ -583,11 +583,12 @@ mod tests {
     }
 
     /// A module's production text, CRLF-normalized: every inline module headed by an in-code
-    /// column-0 `#[cfg(test)]` (further lines that are each one whole attribute may follow
-    /// it) is dropped, from that line through the `}` of its first in-code column-0 `}`
-    /// line, whatever its name, visibility or place in the file; the rest of that line
-    /// stays. An out-of-line `mod x;` and every other cfg(test) item stay. A code line at
-    /// column 0 between the module's header and its close panics, like a lex failure.
+    /// column-0 `#[cfg(test)]` (further lines that are each one whole attribute, or hold
+    /// only comments or white space, may follow it) is dropped, from that line through the
+    /// in-code `}` matching its header's `{`, whatever its name, visibility or place in the
+    /// file; the rest of that line stays. An out-of-line `mod x;` and every other cfg(test)
+    /// item stay. Like a lex failure, it panics on a code line at column 0 between the
+    /// header and the close, and on a close off column 0 or with code after it.
     fn production_text(source: &str) -> String {
         let source = source.replace("\r\n", "\n");
         let lexed = lex_rust(&source).unwrap_or_else(|e| panic!("{e}"));
@@ -598,25 +599,40 @@ mod tests {
             rest.find('\n').map_or(rest, |n| &rest[..n])
         };
         let in_code = |i: usize| lexed.class(starts[i]) == Lex::Code;
+        let no_item = |i: usize| {
+            let rest = &code[starts[i]..];
+            lexed.class(starts[i]) != Lex::Literal
+                && rest.split('\n').next().unwrap_or("").trim().is_empty()
+        };
         let (mut production, mut kept, mut i) = (String::new(), 0, 0);
         while i < starts.len() {
             if in_code(i) && line(i) == "#[cfg(test)]" {
                 let mut header = i + 1;
                 while header < starts.len()
-                    && in_code(header)
-                    && lone_attribute(&code, &masked, starts[header])
+                    && (no_item(header)
+                        || in_code(header) && lone_attribute(&code, &masked, starts[header]))
                 {
                     header += 1;
                 }
                 if header < starts.len() && in_code(header) && inline_mod_header(line(header)) {
+                    let number = |at: usize| source[..at].matches('\n').count() + 1;
+                    let open = starts[header] + line(header).len() - 1;
                     let close = lexed
-                        .column0_close_after(starts[header])
-                        .unwrap_or_else(|| panic!("{}: no column-0 close", line(header)));
+                        .matching_close(open)
+                        .unwrap_or_else(|| panic!("{}: no matching close", line(header)));
                     if let Some(&inner) = starts.iter().find(|&&start| {
                         start > starts[header] && start < close && lexed.starts_code(start)
                     }) {
-                        let number = source[..inner].matches('\n').count() + 1;
+                        let number = number(inner);
                         panic!("column-0 code on line {number} inside `{}`", line(header));
+                    }
+                    let after = code[close + 1..].split('\n').next().unwrap_or("");
+                    if !starts.contains(&close) || !after.trim().is_empty() {
+                        let number = number(close);
+                        panic!(
+                            "`{}` closes on line {number}, not with a lone column-0 `}}`",
+                            line(header)
+                        );
                     }
                     production.push_str(&source[kept..starts[i]]);
                     kept = close + 1;
@@ -632,14 +648,14 @@ mod tests {
 
     /// Each column-0 fn in `text` (any visibility, async or not, on a column-0 code line, a
     /// comment or the close of a literal ahead of it included) with its body: the code view
-    /// (comments blanked, literals kept) from its line through the first later line that
-    /// starts with an in-code `}`, else to the end of the text.
+    /// (comments blanked, literals kept) from its line through the line holding the in-code
+    /// `}` that matches the fn's first in-code `{`. A fn without that close panics.
     fn column0_fns(text: &str) -> Vec<(String, String)> {
         let lexed = lex_rust(text).unwrap_or_else(|e| panic!("{e}"));
         let code = lexed.code_view();
         let line_end = |from: usize| code[from..].find('\n').map_or(code.len(), |n| from + n);
         let mut fns = Vec::new();
-        for start in lexed.line_starts() {
+        for &start in lexed.line_starts() {
             let literal_led = lexed.class(start) == Lex::Literal
                 && !code[start..].starts_with(char::is_whitespace);
             if !(lexed.starts_code(start) || literal_led) {
@@ -659,9 +675,12 @@ mod tests {
             if name.is_empty() || !rest[name.len()..].starts_with(['(', '<']) {
                 continue;
             }
-            let end = lexed
-                .column0_close_after(start)
-                .map_or(code.len(), line_end);
+            let after = start + at + 3 + name.len();
+            let end = (after..code.len())
+                .find(|&k| code.as_bytes()[k] == b'{' && lexed.class(k) == Lex::Code)
+                .and_then(|open| lexed.matching_close(open))
+                .map(line_end)
+                .unwrap_or_else(|| panic!("`fn {name}` has no matching close"));
             fns.push((name, code[start..end].to_string()));
         }
         fns
@@ -1163,12 +1182,91 @@ mod tests {
         if names(&production_text(continued)) != ["kept"] {
             wrong.push("c5 continued string".to_string());
         }
+        // c6: comment-only and blank lines between the attributes and the header are
+        // skipped, so the module still goes.
+        for between in [
+            "/// doc\n",
+            "// note\n",
+            "/* a\n   b */\n",
+            "\n",
+            "// note\n#[allow(dead_code)]\n",
+        ] {
+            let c6 = format!(
+                "#[cfg(test)]\n{between}mod tests {{\n    fn t() {{}}\n}}\nfn kept() {{}}\n"
+            );
+            let text = production_text(&c6);
+            if text != "\nfn kept() {}\n" {
+                wrong.push(format!("c6 {between:?}: {text:?}"));
+            }
+        }
+        // c7: the module ends at the `}` matching its header's `{`, so a column-0 close of
+        // something nested inside it, a close off column 0 and code after the close each
+        // fail the cut closed.
+        for (label, c7) in [
+            (
+                "nested mod",
+                "#[cfg(test)]\nmod tests {\n    mod inner {\n}\n    fn leaked() {}\n}\nfn kept() {}\n",
+            ),
+            (
+                "nested fn",
+                "#[cfg(test)]\nmod tests {\n    fn inner() {\n}\n    fn leaked() {}\n}\nfn kept() {}\n",
+            ),
+            (
+                "code after",
+                "#[cfg(test)]\nmod tests {\n    fn t() {}\n} fn leaked() {}\nfn kept() {}\n",
+            ),
+            (
+                "outer",
+                "mod outer {\n#[cfg(test)]\nmod tests {\n    fn t() {}\n    }\n    fn later() {}\n}\n",
+            ),
+        ] {
+            if let Ok(text) = std::panic::catch_unwind(|| production_text(c7)) {
+                wrong.push(format!("c7 {label}: {text:?}"));
+            }
+        }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// c2: column-0 code between a test module's header and its close fails the cut closed.
+    /// Each column-0 fn's body runs to its own matching close, whose braces count only in
+    /// code.
     #[test]
-    #[should_panic(expected = "column-0 code on line 5 inside `mod tests {`")]
+    fn column0_fns_end_at_their_own_close() {
+        let push =
+            "    run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await\n}\n";
+        let mut wrong = Vec::new();
+        let held = "    let s = \"}\";\n    /* } */\n    let c = '}';\n";
+        for (label, text) in [
+            (
+                "same-line close",
+                format!("fn kept() {{}}\nasync fn pushy() {{\n{push}"),
+            ),
+            (
+                "held braces",
+                format!("async fn pushy() {{\n{held}{push}fn kept() {{}}\n"),
+            ),
+        ] {
+            let got = unrechecked_pushes(&text);
+            if got != ["pushy"] {
+                wrong.push(format!("{label}: {got:?}"));
+            }
+        }
+        let bodies: Vec<(String, String)> =
+            column0_fns("fn a() {}\nfn b() {\n    x();\n} // end\n");
+        if bodies
+            != [
+                ("a".to_string(), "fn a() {}".to_string()),
+                ("b".to_string(), "fn b() {\n    x();\n}       ".to_string()),
+            ]
+        {
+            wrong.push(format!("bodies: {bodies:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// c2: a test module whose matching close sits off column 0 fails the cut closed, so the
+    /// column-0 fn after it is never read as part of the module.
+    #[test]
+    #[should_panic(expected = "`mod tests {` closes on line 4, not with a lone column-0 `}`")]
     fn production_text_refuses_column0_code_inside_a_test_module() {
         production_text("#[cfg(test)]\nmod tests {\n    fn t() {}\n    }\npub fn pushy() {\n    run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await\n}\n");
     }

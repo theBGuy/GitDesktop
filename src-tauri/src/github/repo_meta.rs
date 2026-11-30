@@ -244,20 +244,42 @@ pub(crate) fn transfer_destination(value: &str) -> Option<String> {
 pub(crate) mod tests {
     use super::*;
 
-    /// The body of `fn {name}(`, `//`-led lines dropped. It ends before the first later line
-    /// that starts with an in-code `}`, so a column-0 `}` in a string or comment never cuts it.
+    /// The body of the first in-code `fn {name}(`, comment text removed: a line left with
+    /// only white space is dropped, and one that kept code loses its trailing white space.
+    /// It ends before the first later line that starts with an in-code `}`, so a column-0
+    /// `}` in a string or comment never cuts it.
     pub(crate) fn wiring_body(source: &str, name: &str) -> String {
+        use crate::source_scan::Lex;
         let source = source.replace("\r\n", "\n");
-        let start = source.find(&format!("fn {name}(")).unwrap();
         let lexed = crate::source_scan::lex_rust(&source).unwrap_or_else(|e| panic!("{e}"));
+        let header = format!("fn {name}(");
+        let start = source
+            .match_indices(&header)
+            .map(|(at, _)| at)
+            .find(|&at| (at..at + header.len()).all(|k| lexed.class(k) == Lex::Code))
+            .unwrap_or_else(|| panic!("no `{header}` in code"));
         let end = lexed
             .column0_close_after(start)
             .map_or(source.len(), |close| close - 1);
-        source[start..end]
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut at = start;
+        let mut lines = Vec::new();
+        for line in source[start..end].lines() {
+            let range = at..at + line.len();
+            at += line.len() + 1;
+            if range.clone().all(|k| lexed.class(k) != Lex::Comment) {
+                lines.push(line.to_string());
+                continue;
+            }
+            let kept: String = line
+                .char_indices()
+                .filter(|&(k, _)| lexed.class(range.start + k) != Lex::Comment)
+                .map(|(_, c)| c)
+                .collect();
+            if !kept.trim().is_empty() {
+                lines.push(kept.trim_end().to_string());
+            }
+        }
+        lines.join("\n")
     }
 
     /// Every `.rs` file under `dir`, as (path with `/` separators, text).
@@ -275,9 +297,35 @@ pub(crate) mod tests {
 
     #[test]
     fn wiring_bodies_ignore_commented_out_evictions() {
-        let source =
-            "fn write() {\n    // invalidate_stack_memo_after(&slug, &result);\n    result?;\n}";
-        assert!(!wiring_body(source, "write").contains("invalidate_stack_memo_after("));
+        let marked: Vec<_> = [
+            "// invalidate_stack_memo_after(&slug, &result);",
+            "let _ = 1; // invalidate_stack_memo_after(&slug, &result);",
+            "/*\n    invalidate_stack_memo_after(&slug, &result);\n    */",
+            "let _ = 1; /* invalidate_stack_memo_after(&slug, &result); */",
+        ]
+        .into_iter()
+        .filter(|held| {
+            let source = format!("fn write() {{\n    {held}\n    result?;\n}}");
+            let body = wiring_body(&source, "write");
+            body.contains("invalidate_stack_memo_after(") || !body.contains("result?;")
+        })
+        .collect();
+        assert!(marked.is_empty(), "{marked:?}");
+    }
+
+    #[test]
+    fn wiring_bodies_start_at_a_header_in_code() {
+        let marked: Vec<_> = [
+            "const DECOY: &str = \"\nfn write() {\n    invalidate_stack_memo_after(&slug, &result);\n}\n\";",
+            "/*\nfn write() {\n    invalidate_stack_memo_after(&slug, &result);\n}\n*/",
+        ]
+        .into_iter()
+        .filter(|decoy| {
+            let source = format!("{decoy}\nfn write() {{\n    result?;\n}}\n");
+            wiring_body(&source, "write") != "fn write() {\n    result?;"
+        })
+        .collect();
+        assert!(marked.is_empty(), "{marked:?}");
     }
 
     #[test]
