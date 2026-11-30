@@ -3774,8 +3774,9 @@ export function reportEmptyBranchDeleteScope(hits, corpus) {
 
 // Violations drop exact repeats (a corpus-wide refusal recurs once per scanned file);
 // the allowlisted count and staleness read the raw hits, where distinct sites on one
-// line can report identically.
-export function tallyHits(check) {
+// line can report identically. An entry naming a refused file is never judged stale
+// or retired: an unread file has no hits, and the Rust sources failure explains it.
+export function tallyHits(check, refusedFiles = new Set()) {
   const raw = check.hits.filter((h) => !h.allowlisted);
   const seen = new Set();
   const violations = raw.filter((h) => {
@@ -3785,7 +3786,7 @@ export function tallyHits(check) {
     return true;
   });
   const { failing: stale, retired } = splitStaleEntries(
-    check.allowlist,
+    check.allowlist.filter((e) => !refusedFiles.has(e.file)),
     check.hits,
   );
   return {
@@ -3939,8 +3940,12 @@ function main() {
       process.stderr.write(`    ${v.fix}\n`);
     }
   }
+  const refusedFiles = new Set(refused.map((v) => v.file));
   for (const check of CHECKS) {
-    const { violations, allowlisted, stale, retired } = tallyHits(check);
+    const { violations, allowlisted, stale, retired } = tallyHits(
+      check,
+      refusedFiles,
+    );
     for (const e of retired) {
       process.stdout.write(
         `${check.name}: NOTE src-tauri/src/${e.file} fn ${e.fn} no longer matches (${e.retiring}) — remove its allowlist entry\n`,

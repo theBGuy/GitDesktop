@@ -5952,9 +5952,26 @@ test("tallyHits reports a corpus-wide refusal once, counting allowlisted raw", (
   }
 });
 
+test("tallyHits judges no allowlist entry of a refused file stale", () => {
+  const check = {
+    allowlist: [
+      { file: "b.rs", fn: "f" },
+      { file: "b.rs", fn: "g", retiring: "gone" },
+    ],
+    hits: [],
+  };
+  const judged = tallyHits(check);
+  assert.equal(judged.stale.length, 1);
+  assert.equal(judged.retired.length, 1);
+  const refused = tallyHits(check, new Set(["b.rs"]));
+  assert.equal(refused.stale.length, 0);
+  assert.equal(refused.retired.length, 0);
+  assert.equal(tallyHits(check, new Set(["a.rs"])).stale.length, 1);
+});
+
 // The copy runs main only when its argv path equals its own module path, so the dir
 // is realpath'd and a run that printed nothing fails as a skipped main.
-const runRustSourcesTree = (bBytes) => {
+const runRustSourcesTree = (bBytes, bRel = "b.rs") => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "gd-rust-sources-")));
   try {
     const script = join(dir, "scripts", "check-rust-invariants.mjs");
@@ -5971,7 +5988,8 @@ const runRustSourcesTree = (bBytes) => {
       ),
     );
     writeFileSync(join(src, "a.rs"), "fn a() {}\n");
-    writeFileSync(join(src, "b.rs"), bBytes);
+    mkdirSync(dirname(join(src, bRel)), { recursive: true });
+    writeFileSync(join(src, bRel), bBytes);
     writeFileSync(join(src, "c.rs"), "fn a() {}\n");
     try {
       const stdout = execFileSync(process.execPath, [script], {
@@ -6018,6 +6036,24 @@ test("Rust sources refuse a binary or invalid UTF-8 file on the CLI path", () =>
   const output = `${clean.stdout}${clean.stderr}`;
   assert.notEqual(output, "", "a skipped main prints nothing");
   assert.ok(!output.includes("Rust sources"), output);
+  // git/compare.rs carries allowlist entries in checks D and G.
+  const listed = "  src-tauri/src/git/compare.rs  fn ";
+  const refusedListed = runRustSourcesTree(
+    Buffer.from([0x66, 0x6e, 0xff, 0x0a]),
+    "git/compare.rs",
+  );
+  assert.ok(
+    refusedListed.stderr.includes(
+      "  src-tauri/src/git/compare.rs:0  fn <unreadable>",
+    ),
+    refusedListed.stderr,
+  );
+  assert.ok(!refusedListed.stderr.includes(listed), refusedListed.stderr);
+  const readListed = runRustSourcesTree(
+    Buffer.from("fn b() {}\n"),
+    "git/compare.rs",
+  );
+  assert.ok(readListed.stderr.includes(listed), readListed.stderr);
 });
 
 test("one reader owns the Rust source refusal", () => {
