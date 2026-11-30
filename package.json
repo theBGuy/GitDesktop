@@ -82,7 +82,7 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
-    "@babel/core": "^7.29.13",
+    "@babel/core": "^8.0.10",
     "@biomejs/biome": "2.6.9",
     "@rolldown/plugin-babel": "^0.3.2",
     "@tauri-apps/cli": "^2.12.6",
