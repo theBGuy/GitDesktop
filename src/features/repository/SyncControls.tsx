@@ -769,6 +769,7 @@ export function SyncControls({ repoPath }: { repoPath: string }) {
         hash: tip,
         expectedHead: localTip,
         expectedBranch: branch,
+        expectedUpstream: tip,
       });
       toast.success(`Reset ${branch} to ${upstream}`);
     } catch (e) {

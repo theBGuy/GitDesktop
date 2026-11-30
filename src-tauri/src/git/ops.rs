@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
-use crate::git::commit::{ExpectedRef, SWITCH_ROLLBACK_HINT};
+use crate::git::commit::{left_moved_hint, ExpectedRef};
 use crate::git::history::validate_hash;
 use crate::git::ignored_guard::{self, ignored_files_in_the_way};
 use crate::git::runner::{
@@ -1052,6 +1052,9 @@ fn remove_lines(content: &str, drop: &std::collections::HashSet<u32>) -> String 
 ///
 /// Worktree-correct without extra work: every spawn runs with `repo_path` as its
 /// cwd, so a linked worktree resets ITS own HEAD and ITS own tree.
+///
+/// `expected_upstream` (Reset to upstream on the current branch) is the upstream tip the
+/// user confirmed; the branch moves only while its upstream still holds it.
 #[tauri::command]
 pub async fn git_reset(
     state: State<'_, AppState>,
@@ -1060,15 +1063,33 @@ pub async fn git_reset(
     mode: Option<String>,
     expected_head: Option<String>,
     expected_branch: Option<String>,
+    expected_upstream: Option<String>,
 ) -> AppResult<()> {
     let expected_ref = ExpectedRef::from_wire(expected_branch)?;
-    git_reset_core_expecting(&state, repo_path, hash, mode, expected_head, expected_ref).await
+    git_reset_core_expecting_upstream(
+        &state,
+        repo_path,
+        hash,
+        mode,
+        expected_head,
+        expected_ref,
+        expected_upstream,
+    )
+    .await
 }
 
 /// The refusal a reset gets when HEAD is no longer the tip the user confirmed.
 /// KEEP IN STEP: one wording family with branches/'s ref-move refusals (reset and
 /// delete) and commit.rs's `UNDO_HEAD_MOVED` ("… — nothing was <verb>.").
 const RESET_HEAD_MOVED: &str = "The branch changed since you confirmed — nothing was reset.";
+
+/// The refusal an upstream-pinned reset gets when the upstream no longer holds the tip
+/// the user confirmed, or no longer resolves. KEEP IN STEP with the family above.
+const RESET_UPSTREAM_MOVED: &str = "The upstream moved since you confirmed — nothing was reset.";
+
+/// The refusal for an upstream pin the caller sent outside its contract.
+const RESET_UPSTREAM_PIN_MISUSED: &str =
+    "an upstream pin needs a hard reset of a pinned branch from a pinned tip to that upstream tip";
 
 /// The refusal a reset gets when HEAD sits on another branch (or none) than the one
 /// the user confirmed, even at the same commit. KEEP IN STEP with the family above, and
@@ -1085,8 +1106,8 @@ const RESET_TREE_ROLLED_BACK: &str = "Updating your files failed, so the branch 
                                       Some files may already show the reset's changes.";
 
 /// The ref moved again before the rollback could move it back, so it stays where the
-/// other process put it. `roll_back_reset` appends `SWITCH_ROLLBACK_HINT` to this verdict
-/// and the two below.
+/// other process put it. `roll_back_reset` appends `left_moved_hint` to this verdict and
+/// the two below.
 const RESET_TREE_ROLLBACK_LOST: &str = "Updating your files failed, and another Git process \
                                         moved the branch before it could be moved back.";
 
@@ -1107,17 +1128,19 @@ const RESET_TREE_ROLLBACK_UNREAD: &str =
 // "your files were not updated" apply to these tip refusals; unread-tip rollback
 // outcomes follow `roll_back_reset`'s per-outcome leads, hint and error-detail ordering.
 /// The tip moved again after the reset's swap, so the other process's commit stays.
-fn reset_tip_moved(label: &str, now: &str) -> String {
+fn reset_tip_moved(label: &str, now: &str, old: Option<&str>) -> String {
     format!(
-        "Another Git process moved {label} right after the reset moved it, so your files were not updated. It now points at {}. {SWITCH_ROLLBACK_HINT}",
-        crate::git::commit::short_oid(now)
+        "Another Git process moved {label} right after the reset moved it, so your files were not updated. It now points at {}. {}",
+        crate::git::commit::short_oid(now),
+        left_moved_hint(label, old, "reset")
     )
 }
 
 /// The ref was deleted after the reset's swap, so no current tip can be named.
-fn reset_tip_deleted(label: &str) -> String {
+fn reset_tip_deleted(label: &str, old: Option<&str>) -> String {
     format!(
-        "Another Git process deleted {label} right after the reset moved it, so your files were not updated. {SWITCH_ROLLBACK_HINT}"
+        "Another Git process deleted {label} right after the reset moved it, so your files were not updated. {}",
+        left_moved_hint(label, old, "reset")
     )
 }
 
@@ -1126,23 +1149,25 @@ fn reset_tip_deleted(label: &str) -> String {
 fn reset_tip_unread(
     label: &str,
     target: &str,
+    old: Option<&str>,
     err: &AppError,
     rolled: crate::git::commit::RolledBack,
 ) -> String {
     use crate::git::commit::RolledBack;
     let short = crate::git::commit::short_oid(target);
+    let hint = left_moved_hint(label, old, "reset");
     match rolled {
         RolledBack::Restored => format!(
             "Couldn't confirm where {label} points after the reset moved it, so it was moved back and your files were not updated.\n{err}"
         ),
         RolledBack::Lost => format!(
-            "Couldn't confirm where {label} points after the reset moved it, and another Git process moved it before it could be moved back. Your files were not updated. {SWITCH_ROLLBACK_HINT}\n{err}"
+            "Couldn't confirm where {label} points after the reset moved it, and another Git process moved it before it could be moved back. Your files were not updated. {hint}\n{err}"
         ),
         RolledBack::Stuck(why) => format!(
-            "Couldn't confirm where {label} points after the reset moved it, and it couldn't be moved back: it now points at {short}. Your files were not updated. {SWITCH_ROLLBACK_HINT}\n{err}\n{why}"
+            "Couldn't confirm where {label} points after the reset moved it, and it couldn't be moved back: it now points at {short}. Your files were not updated. {hint}\n{err}\n{why}"
         ),
         RolledBack::Unread(why) => format!(
-            "Couldn't confirm where {label} points after the reset moved it to {short}, and it couldn't be moved back. Your files were not updated. {SWITCH_ROLLBACK_HINT}\n{err}\n{why}"
+            "Couldn't confirm where {label} points after the reset moved it to {short}, and it couldn't be moved back. Your files were not updated. {hint}\n{err}\n{why}"
         ),
     }
 }
@@ -1158,6 +1183,9 @@ tokio::task_local! {
     /// Awaited by the hard reset it is scoped to, after HEAD's re-read and before
     /// `read-tree`, so a test can fail the tree step or move the ref inside that window.
     static RESET_TREE_HOOK: crate::git::commit::PhaseHook;
+    /// Awaited by the hard reset it is scoped to, after its compare-and-swap failed and
+    /// before the re-reads that classify the failure.
+    static RESET_REFUSED_HOOK: crate::git::commit::PhaseHook;
 }
 
 pub(crate) async fn git_reset_core(
@@ -1205,6 +1233,33 @@ pub(crate) async fn git_reset_core_expecting(
     expected_head: Option<String>,
     expected_ref: ExpectedRef,
 ) -> AppResult<()> {
+    git_reset_core_expecting_upstream(
+        state,
+        repo_path,
+        hash,
+        mode,
+        expected_head,
+        expected_ref,
+        None,
+    )
+    .await
+}
+
+/// [`git_reset_core_expecting`] plus an optional upstream pin: the peeled commit the
+/// branch's upstream held when the user confirmed. Pinned, the move is one transaction
+/// that verifies the upstream ref's raw value while the branch moves (the same text the
+/// non-current arm sends), so a fetch moving the upstream refuses the reset. The pin is
+/// honoured only on a hard reset of an `ExpectedRef::Branch` with `expected_head`, which
+/// keeps the branch's update a compare-and-swap; anything else refuses at entry.
+pub(crate) async fn git_reset_core_expecting_upstream(
+    state: &AppState,
+    repo_path: String,
+    hash: String,
+    mode: Option<String>,
+    expected_head: Option<String>,
+    expected_ref: ExpectedRef,
+    expected_upstream: Option<String>,
+) -> AppResult<()> {
     validate_hash(&hash)?;
     let hard = match mode.as_deref() {
         None | Some("mixed") => false,
@@ -1213,6 +1268,19 @@ pub(crate) async fn git_reset_core_expecting(
             return Err(AppError::InvalidArgument(format!(
                 "unknown reset mode: {other}"
             )))
+        }
+    };
+    // Before the mixed arm returns, so a mixed reset never silently drops the pin.
+    let upstream_pin = match (expected_upstream.as_deref(), &expected_ref) {
+        (None, _) => None,
+        (Some(tip), ExpectedRef::Branch(name)) if hard && expected_head.is_some() => {
+            validate_hash(tip)?;
+            Some((tip, name.as_str()))
+        }
+        (Some(_), _) => {
+            return Err(AppError::InvalidArgument(
+                RESET_UPSTREAM_PIN_MISUSED.to_string(),
+            ))
         }
     };
     if !hard {
@@ -1231,6 +1299,33 @@ pub(crate) async fn git_reset_core_expecting(
     // Identity before tree state: a dirty-tree refusal would mislead when the real
     // problem is a tip the user never saw.
     check_reset_pin(&repo_path, expected_head.as_deref(), &expected_ref).await?;
+    // The raw value is what the swap verifies: an annotated tag's ref holds the tag
+    // object, not the commit the user confirmed.
+    let upstream = match upstream_pin {
+        Some((tip, name)) => {
+            let moved = || AppError::Git {
+                code: 1,
+                stderr: RESET_UPSTREAM_MOVED.to_string(),
+            };
+            let Some(upstream_ref) =
+                crate::git::branches::upstream_full_ref(&repo_path, name).await?
+            else {
+                return Err(moved());
+            };
+            let Some(raw) =
+                crate::git::branches::upstream_raw_at(&repo_path, &upstream_ref, tip).await?
+            else {
+                return Err(moved());
+            };
+            let Some(check) =
+                crate::git::branches::upstream_check(&repo_path, name, &upstream_ref, &raw).await?
+            else {
+                return Err(moved());
+            };
+            Some((tip, upstream_ref, raw, check))
+        }
+        None => None,
+    };
     ensure_clean_tree(&repo_path).await?;
     if op_state(&repo_path).await?.mid_op() {
         return Err(AppError::InvalidArgument(
@@ -1248,6 +1343,12 @@ pub(crate) async fn git_reset_core_expecting(
     .stdout_lossy()
     .trim()
     .to_string();
+    // The pin names the commit this reset lands on; any other target is a caller error.
+    if upstream.as_ref().is_some_and(|(tip, ..)| peeled != *tip) {
+        return Err(AppError::InvalidArgument(
+            RESET_UPSTREAM_PIN_MISUSED.to_string(),
+        ));
+    }
     refuse_untracked_reset_collisions(&repo_path, &peeled).await?;
     let cas = expected_ref.cas_ref(&repo_path).await?;
     // The swapped ref's own value, never HEAD's dereferenced one. `None` is an unborn
@@ -1260,10 +1361,45 @@ pub(crate) async fn git_reset_core_expecting(
     #[cfg(test)]
     crate::git::commit::run_phase_hook(&RESET_PHASE_HOOK).await;
     let message = format!("reset: moving to {hash}");
-    let out = cas
-        .swap(&repo_path, &message, &peeled, old.as_deref())
-        .await?;
+    let out = match (&upstream, &cas, old.as_deref()) {
+        (Some((.., check)), crate::git::commit::CasRef::Branch(full), Some(old)) => {
+            crate::git::branches::upstream_verified_move(
+                &repo_path, &message, full, &peeled, old, check,
+            )
+            .await?
+        }
+        // Unreachable: the entry check admits a pin only with a branch and an old tip.
+        (Some(_), ..) => {
+            return Err(AppError::InvalidArgument(
+                RESET_UPSTREAM_PIN_MISUSED.to_string(),
+            ))
+        }
+        (None, ..) => {
+            cas.swap(&repo_path, &message, &peeled, old.as_deref())
+                .await?
+        }
+    };
     if out.code != 0 {
+        #[cfg(test)]
+        crate::git::commit::run_phase_hook(&RESET_REFUSED_HOOK).await;
+        // The re-reads only classify a move they confirm; one that fails itself keeps the
+        // swap's own error.
+        let failed = || AppError::Git {
+            code: out.code,
+            stderr: out.full_failure_text(),
+        };
+        if let Some((_, upstream_ref, raw, _)) = &upstream {
+            match crate::git::branches::ref_oid_checked(&repo_path, upstream_ref).await {
+                Ok(now) if now.as_ref() != Some(raw) => {
+                    return Err(AppError::Git {
+                        code: 1,
+                        stderr: RESET_UPSTREAM_MOVED.to_string(),
+                    })
+                }
+                Ok(_) => {}
+                Err(_) => return Err(failed()),
+            }
+        }
         return Err(cas
             .refusal(
                 &repo_path,
@@ -1273,7 +1409,8 @@ pub(crate) async fn git_reset_core_expecting(
                 RESET_HEAD_MOVED,
                 RESET_BRANCH_SWITCHED,
             )
-            .await?);
+            .await
+            .unwrap_or_else(|_| failed()));
     }
     #[cfg(test)]
     crate::git::commit::run_phase_hook(&RESET_SWAPPED_HOOK).await;
@@ -1292,11 +1429,17 @@ pub(crate) async fn git_reset_core_expecting(
     // the window shrinks, but never closes. A raced tip belongs to the other process.
     let tip_refusal = match cas.oid(&repo_path).await {
         Ok(Some(now)) if now == peeled => None,
-        Ok(Some(now)) => Some(reset_tip_moved(cas.label(), &now)),
-        Ok(None) => Some(reset_tip_deleted(cas.label())),
+        Ok(Some(now)) => Some(reset_tip_moved(cas.label(), &now, old.as_deref())),
+        Ok(None) => Some(reset_tip_deleted(cas.label(), old.as_deref())),
         Err(e) => {
             let rolled = cas.roll_back(&repo_path, old.as_deref(), Some(&peeled)).await;
-            Some(reset_tip_unread(cas.label(), &peeled, &e, rolled))
+            Some(reset_tip_unread(
+                cas.label(),
+                &peeled,
+                old.as_deref(),
+                &e,
+                rolled,
+            ))
         }
     };
     if let Some(stderr) = tip_refusal {
@@ -1341,17 +1484,16 @@ async fn roll_back_reset(
     git_text: &str,
 ) -> AppError {
     use crate::git::commit::RolledBack;
+    let hint = left_moved_hint(cas.label(), old, "reset");
     let message = match cas.roll_back(repo_path, old, Some(peeled)).await {
         RolledBack::Restored => format!("{RESET_TREE_ROLLED_BACK}\n{git_text}"),
-        RolledBack::Lost => {
-            format!("{RESET_TREE_ROLLBACK_LOST} {SWITCH_ROLLBACK_HINT}\n{git_text}")
-        }
+        RolledBack::Lost => format!("{RESET_TREE_ROLLBACK_LOST} {hint}\n{git_text}"),
         RolledBack::Stuck(why) => format!(
-            "{} {SWITCH_ROLLBACK_HINT}\n{git_text}\n{why}",
+            "{} {hint}\n{git_text}\n{why}",
             reset_tree_rollback_failed(peeled)
         ),
         RolledBack::Unread(why) => {
-            format!("{RESET_TREE_ROLLBACK_UNREAD} {SWITCH_ROLLBACK_HINT}\n{git_text}\n{why}")
+            format!("{RESET_TREE_ROLLBACK_UNREAD} {hint}\n{git_text}\n{why}")
         }
     };
     AppError::Git {
@@ -10997,6 +11139,405 @@ mod tests {
         assert_eq!(git(&repo, &["status", "--porcelain"]).await, "");
     }
 
+    /// An upstream-pinned hard reset of HEAD's branch from `seen` to `target`.
+    async fn reset_hard_pinned(
+        state: &AppState,
+        repo: &str,
+        target: &str,
+        seen: &str,
+        upstream: &str,
+    ) -> AppResult<()> {
+        git_reset_core_expecting_upstream(
+            state,
+            repo.to_string(),
+            target.to_string(),
+            Some("hard".into()),
+            Some(seen.to_string()),
+            ExpectedRef::Branch(head_branch(repo).await),
+            Some(upstream.to_string()),
+        )
+        .await
+    }
+
+    /// A repo whose branch tracks `merge` in this repository (`remote .`), with the target
+    /// one commit below the branch's tip: returns (dir, repo, branch, target, tip).
+    async fn locally_tracking_repo(
+        marker: &str,
+        merge: &str,
+    ) -> (tempfile::TempDir, String, String, String, String) {
+        let (dir, repo) = setup_repo(marker).await;
+        let target = rev(&repo, "HEAD").await;
+        commit_file(&repo, dir.path(), "a.txt", "v1\n", "second").await;
+        let tip = rev(&repo, "HEAD").await;
+        assert_ne!(
+            rev(&repo, &format!("{target}^{{tree}}")).await,
+            rev(&repo, &format!("{tip}^{{tree}}")).await,
+            "fixture: the two tips have different trees"
+        );
+        let branch = head_branch(&repo).await;
+        git(&repo, &["config", &format!("branch.{branch}.remote"), "."]).await;
+        git(&repo, &["config", &format!("branch.{branch}.merge"), merge]).await;
+        (dir, repo, branch, target, tip)
+    }
+
+    fn assert_upstream_moved(result: AppResult<()>) {
+        match result {
+            Err(AppError::Git { stderr, .. }) => assert_eq!(stderr, RESET_UPSTREAM_MOVED),
+            other => panic!("expected the upstream-moved refusal, got {other:?}"),
+        }
+    }
+
+    fn assert_pin_misused(result: AppResult<()>, case: &str) {
+        match result {
+            Err(AppError::InvalidArgument(msg)) => {
+                assert_eq!(msg, RESET_UPSTREAM_PIN_MISUSED, "{case}")
+            }
+            other => panic!("{case}: expected the pin-contract refusal, got {other:?}"),
+        }
+    }
+
+    /// The upstream moves after the pin checks and before the swap: the transaction's
+    /// `verify` line refuses it, so HEAD, the branch and the tree stay where they were.
+    #[tokio::test]
+    async fn reset_hard_refuses_an_upstream_moved_under_its_hold() {
+        let (dir, repo, _, target, tip) =
+            locally_tracking_repo("reset-up-raced", "refs/heads/up").await;
+        git(&repo, &["branch", "up", &target]).await;
+        let racer =
+            crate::git::commit::racing_git(&repo, &[&["update-ref", "refs/heads/up", &tip]]);
+        let state = AppState::default();
+
+        let result = RESET_PHASE_HOOK
+            .scope(
+                racer,
+                reset_hard_pinned(&state, &repo, &target, &tip, &target),
+            )
+            .await;
+
+        assert_upstream_moved(result);
+        assert_eq!(rev(&repo, "HEAD").await, tip);
+        assert_eq!(tree_text(dir.path(), "a.txt"), "v1\n");
+        assert_eq!(git(&repo, &["status", "--porcelain"]).await, "");
+        assert_eq!(rev(&repo, "refs/heads/up").await, tip, "the racer ran");
+    }
+
+    /// The branch tracks `origin/HEAD`, a symbolic ref to `origin/main`: the transaction
+    /// verifies `origin/HEAD` as configured, so a retarget of it after the pin checks refuses.
+    #[tokio::test]
+    async fn reset_hard_verifies_a_symbolic_upstream_as_configured() {
+        let (dir, repo, branch, target, tip) =
+            locally_tracking_repo("reset-up-symbolic", "refs/heads/HEAD").await;
+        git(&repo, &["remote", "add", "origin", &repo]).await;
+        git(
+            &repo,
+            &["config", &format!("branch.{branch}.remote"), "origin"],
+        )
+        .await;
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &target]).await;
+        git(&repo, &["update-ref", "refs/remotes/origin/next", &tip]).await;
+        git(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        )
+        .await;
+        let racer = crate::git::commit::racing_git(
+            &repo,
+            &[&[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/next",
+            ]],
+        );
+        let state = AppState::default();
+
+        let result = RESET_PHASE_HOOK
+            .scope(
+                racer,
+                reset_hard_pinned(&state, &repo, &target, &tip, &target),
+            )
+            .await;
+
+        assert_upstream_moved(result);
+        assert_eq!(rev(&repo, "HEAD").await, tip);
+        assert_eq!(tree_text(dir.path(), "a.txt"), "v1\n");
+        assert_eq!(git(&repo, &["status", "--porcelain"]).await, "");
+    }
+
+    /// The branch tracks `sym` in this repository (`remote .`), a symbolic ref to `up`: the
+    /// transaction verifies `sym` as configured, so a retarget of it after the pin checks
+    /// refuses.
+    #[tokio::test]
+    async fn reset_hard_verifies_a_symbolic_local_upstream_as_configured() {
+        let (dir, repo, _, target, tip) =
+            locally_tracking_repo("reset-up-local-symbolic", "refs/heads/sym").await;
+        git(&repo, &["branch", "up", &target]).await;
+        git(&repo, &["branch", "next", &tip]).await;
+        git(&repo, &["symbolic-ref", "refs/heads/sym", "refs/heads/up"]).await;
+        let racer = crate::git::commit::racing_git(
+            &repo,
+            &[&["symbolic-ref", "refs/heads/sym", "refs/heads/next"]],
+        );
+        let state = AppState::default();
+
+        let result = RESET_PHASE_HOOK
+            .scope(
+                racer,
+                reset_hard_pinned(&state, &repo, &target, &tip, &target),
+            )
+            .await;
+
+        assert_upstream_moved(result);
+        assert_eq!(rev(&repo, "HEAD").await, tip);
+        assert_eq!(tree_text(dir.path(), "a.txt"), "v1\n");
+        assert_eq!(git(&repo, &["status", "--porcelain"]).await, "");
+    }
+
+    /// The transaction fails because git can't read its config, and so does the re-read that
+    /// classifies the failure: git's own error, never an upstream move that didn't happen.
+    #[tokio::test]
+    async fn reset_hard_keeps_gits_error_when_its_upstream_reread_fails() {
+        let (dir, repo, _, target, tip) =
+            locally_tracking_repo("reset-up-bad-config", "refs/heads/up").await;
+        git(&repo, &["branch", "up", &target]).await;
+        let config = std::path::Path::new(&repo).join(".git").join("config");
+        let saved = std::fs::read(&config).unwrap();
+        let broken = config.clone();
+        let phase: crate::git::commit::PhaseHook = std::sync::Arc::new(move || {
+            let broken = broken.clone();
+            Box::pin(async move { std::fs::write(&broken, "[broken\n").unwrap() })
+        });
+        let state = AppState::default();
+
+        let result = RESET_PHASE_HOOK
+            .scope(
+                phase,
+                reset_hard_pinned(&state, &repo, &target, &tip, &target),
+            )
+            .await;
+        std::fs::write(&config, saved).unwrap();
+
+        match result {
+            Err(AppError::Git { stderr, .. }) => {
+                assert!(stderr.contains("bad config"), "{stderr}")
+            }
+            other => panic!("expected git's own error, got {other:?}"),
+        }
+        assert_eq!(rev(&repo, "HEAD").await, tip);
+        assert_eq!(tree_text(dir.path(), "a.txt"), "v1\n");
+    }
+
+    /// The transaction fails on a stale branch lock and the re-read that would classify it
+    /// fails on a broken config: the refusal is the transaction's, not the re-read's.
+    #[tokio::test]
+    async fn reset_hard_keeps_the_transactions_error_over_a_failed_reread() {
+        let (_dir, repo, _, target, tip) =
+            locally_tracking_repo("reset-up-refused-reread", "refs/heads/up").await;
+        git(&repo, &["branch", "up", &target]).await;
+        let git_dir = std::path::Path::new(&repo).join(".git");
+        let lock = git_dir.join(format!("{}.lock", head_ref(&repo).await));
+        let config = git_dir.join("config");
+        let saved = std::fs::read(&config).unwrap();
+        let placed = lock.clone();
+        let phase: crate::git::commit::PhaseHook = std::sync::Arc::new(move || {
+            let placed = placed.clone();
+            Box::pin(async move { std::fs::write(&placed, "").unwrap() })
+        });
+        let broken = config.clone();
+        let refused: crate::git::commit::PhaseHook = std::sync::Arc::new(move || {
+            let broken = broken.clone();
+            Box::pin(async move { std::fs::write(&broken, "[broken\n").unwrap() })
+        });
+        let state = AppState::default();
+
+        let result = RESET_PHASE_HOOK
+            .scope(
+                phase,
+                RESET_REFUSED_HOOK.scope(
+                    refused,
+                    reset_hard_pinned(&state, &repo, &target, &tip, &target),
+                ),
+            )
+            .await;
+        std::fs::write(&config, saved).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+
+        match result {
+            Err(AppError::Git { stderr, .. }) => assert!(
+                stderr.contains(".lock") && !stderr.contains("bad config"),
+                "{stderr}"
+            ),
+            other => panic!("expected the transaction's error, got {other:?}"),
+        }
+        assert_eq!(rev(&repo, "HEAD").await, tip);
+    }
+
+    /// Unpinned, the swap fails on a stale branch lock and the re-read that would classify it
+    /// fails on a broken config: the refusal is the swap's, not the re-read's.
+    #[tokio::test]
+    async fn reset_hard_unpinned_keeps_the_swaps_error_over_a_failed_reread() {
+        let (dir, repo) = setup_repo("reset-hard-refused-reread").await;
+        let target = rev(&repo, "HEAD").await;
+        commit_file(&repo, dir.path(), "a.txt", "v1\n", "second").await;
+        let tip = rev(&repo, "HEAD").await;
+        let git_dir = std::path::Path::new(&repo).join(".git");
+        let lock = git_dir.join(format!("{}.lock", head_ref(&repo).await));
+        let config = git_dir.join("config");
+        let saved = std::fs::read(&config).unwrap();
+        let placed = lock.clone();
+        let phase: crate::git::commit::PhaseHook = std::sync::Arc::new(move || {
+            let placed = placed.clone();
+            Box::pin(async move { std::fs::write(&placed, "").unwrap() })
+        });
+        let broken = config.clone();
+        let refused: crate::git::commit::PhaseHook = std::sync::Arc::new(move || {
+            let broken = broken.clone();
+            Box::pin(async move { std::fs::write(&broken, "[broken\n").unwrap() })
+        });
+        let state = AppState::default();
+        let pin = ExpectedRef::Branch(head_branch(&repo).await);
+
+        let result = RESET_PHASE_HOOK
+            .scope(
+                phase,
+                RESET_REFUSED_HOOK.scope(refused, reset_hard_on(&state, &repo, &target, &tip, pin)),
+            )
+            .await;
+        std::fs::write(&config, saved).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+
+        match result {
+            Err(AppError::Git { stderr, .. }) => assert!(
+                stderr.contains(".lock") && !stderr.contains("bad config"),
+                "{stderr}"
+            ),
+            other => panic!("expected the swap's error, got {other:?}"),
+        }
+        assert_eq!(rev(&repo, "HEAD").await, tip);
+    }
+
+    /// An upstream already moved when the call arrives refuses as moved, ahead of the
+    /// dirty-tree refusal: the tip the user confirmed is the real problem.
+    #[tokio::test]
+    async fn reset_hard_refuses_an_upstream_moved_before_the_call() {
+        let (dir, repo, _, target, tip) =
+            locally_tracking_repo("reset-up-gone", "refs/heads/up").await;
+        git(&repo, &["branch", "up", &tip]).await;
+        std::fs::write(dir.path().join("a.txt"), "dirty\n").unwrap();
+        let state = AppState::default();
+
+        let result = reset_hard_pinned(&state, &repo, &target, &tip, &target).await;
+
+        assert_upstream_moved(result);
+        assert_eq!(rev(&repo, "HEAD").await, tip);
+        assert_eq!(tree_text(dir.path(), "a.txt"), "dirty\n");
+    }
+
+    /// The pin is honoured only on a hard reset of a pinned branch from a pinned tip, and
+    /// is refused before anything runs otherwise; a mixed reset never drops it silently.
+    #[tokio::test]
+    async fn reset_upstream_pin_needs_a_hard_branch_reset() {
+        let (_dir, repo, branch, target, tip) =
+            locally_tracking_repo("reset-up-contract", "refs/heads/up").await;
+        git(&repo, &["branch", "up", &target]).await;
+        let state = AppState::default();
+        let cases: [(&str, &str, ExpectedRef, Option<String>); 3] = [
+            (
+                "mixed",
+                "mixed",
+                ExpectedRef::Branch(branch.clone()),
+                Some(tip.clone()),
+            ),
+            (
+                "detached pin",
+                "hard",
+                ExpectedRef::Detached,
+                Some(tip.clone()),
+            ),
+            (
+                "no head pin",
+                "hard",
+                ExpectedRef::Branch(branch.clone()),
+                None,
+            ),
+        ];
+
+        for (case, mode, on, seen) in cases {
+            let result = git_reset_core_expecting_upstream(
+                &state,
+                repo.clone(),
+                target.clone(),
+                Some(mode.into()),
+                seen,
+                on,
+                Some(target.clone()),
+            )
+            .await;
+            assert_pin_misused(result, case);
+            assert_eq!(rev(&repo, "HEAD").await, tip, "{case}");
+            assert_eq!(head_branch(&repo).await, branch, "{case}");
+            assert_eq!(git(&repo, &["status", "--porcelain"]).await, "", "{case}");
+        }
+    }
+
+    /// An annotated-tag upstream holds the tag object, so the pin compares its peeled
+    /// commit and the transaction verifies the raw value: the reset lands, and a tag
+    /// re-pointed before the swap refuses it.
+    #[tokio::test]
+    async fn reset_hard_follows_an_annotated_tag_upstream() {
+        let (dir, repo, _, target, tip) =
+            locally_tracking_repo("reset-up-tag", "refs/tags/up").await;
+        git(&repo, &["tag", "-a", "-m", "up", "up", &target]).await;
+        assert_ne!(
+            rev(&repo, "refs/tags/up").await,
+            target,
+            "fixture: an annotated tag"
+        );
+        let state = AppState::default();
+
+        reset_hard_pinned(&state, &repo, &target, &tip, &target)
+            .await
+            .expect("the reset to the tag's commit lands");
+        assert_eq!(rev(&repo, "HEAD").await, target);
+        assert_eq!(tree_text(dir.path(), "a.txt"), "v0\n");
+
+        let (_dir, repo, _, target, tip) =
+            locally_tracking_repo("reset-up-tag-raced", "refs/tags/up").await;
+        git(&repo, &["tag", "-a", "-m", "up", "up", &target]).await;
+        let racer =
+            crate::git::commit::racing_git(&repo, &[&["tag", "-f", "-a", "-m", "up2", "up", &tip]]);
+        let result = RESET_PHASE_HOOK
+            .scope(
+                racer,
+                reset_hard_pinned(&state, &repo, &target, &tip, &target),
+            )
+            .await;
+        assert_upstream_moved(result);
+        assert_eq!(rev(&repo, "HEAD").await, tip);
+        assert_eq!(git(&repo, &["status", "--porcelain"]).await, "");
+    }
+
+    /// The pin names the commit the reset lands on: another target is refused before any
+    /// write, even with the upstream really at the pinned commit.
+    #[tokio::test]
+    async fn reset_upstream_pin_must_name_the_reset_target() {
+        let (dir, repo, branch, target, tip) =
+            locally_tracking_repo("reset-up-target", "refs/heads/up").await;
+        git(&repo, &["branch", "up", &tip]).await;
+        let state = AppState::default();
+
+        let result = reset_hard_pinned(&state, &repo, &target, &tip, &tip).await;
+
+        assert_pin_misused(result, "a pin naming another commit");
+        assert_eq!(rev(&repo, "HEAD").await, tip);
+        assert_eq!(head_branch(&repo).await, branch);
+        assert_eq!(tree_text(dir.path(), "a.txt"), "v1\n");
+        assert_eq!(git(&repo, &["status", "--porcelain"]).await, "");
+    }
+
     fn assert_reset_switched(result: AppResult<()>, case: &str) {
         match result {
             Err(AppError::Git { stderr, .. }) => {
@@ -11015,13 +11556,13 @@ mod tests {
                 "Couldn't confirm where {label} points after the reset moved it, so it was moved back and your files were not updated.\ngit operation timed out after 30s"
             );
             let lost = format!(
-                "Couldn't confirm where {label} points after the reset moved it, and another Git process moved it before it could be moved back. Your files were not updated. Check the branch in a terminal; the reflog has every tip.\ngit operation timed out after 30s"
+                "Couldn't confirm where {label} points after the reset moved it, and another Git process moved it before it could be moved back. Your files were not updated. {label} pointed at fedcba98 before the reset. Check the branch in a terminal.\ngit operation timed out after 30s"
             );
             let stuck = format!(
-                "Couldn't confirm where {label} points after the reset moved it, and it couldn't be moved back: it now points at 1234567. Your files were not updated. Check the branch in a terminal; the reflog has every tip.\ngit operation timed out after 30s\nref lock held"
+                "Couldn't confirm where {label} points after the reset moved it, and it couldn't be moved back: it now points at 1234567. Your files were not updated. {label} pointed at fedcba98 before the reset. Check the branch in a terminal.\ngit operation timed out after 30s\nref lock held"
             );
             let unread = format!(
-                "Couldn't confirm where {label} points after the reset moved it to 1234567, and it couldn't be moved back. Your files were not updated. Check the branch in a terminal; the reflog has every tip.\ngit operation timed out after 30s\nrollback timed out"
+                "Couldn't confirm where {label} points after the reset moved it to 1234567, and it couldn't be moved back. Your files were not updated. {label} pointed at fedcba98 before the reset. Check the branch in a terminal.\ngit operation timed out after 30s\nrollback timed out"
             );
             for (rolled, expected) in [
                 (RolledBack::Restored, restored),
@@ -11030,7 +11571,7 @@ mod tests {
                 (RolledBack::Unread("rollback timed out".into()), unread),
             ] {
                 assert_eq!(
-                    reset_tip_unread(label, "1234567890abcdef", &err, rolled),
+                    reset_tip_unread(label, "1234567890abcdef", Some("fedcba98"), &err, rolled),
                     expected
                 );
             }
@@ -11073,7 +11614,7 @@ mod tests {
         );
         match result {
             Err(AppError::Git { stderr, .. }) => {
-                assert_eq!(stderr, reset_tip_moved(&branch, &racer));
+                assert_eq!(stderr, reset_tip_moved(&branch, &racer, Some(&tip)));
             }
             other => panic!("expected the raced-tip refusal, got {other:?}"),
         }
@@ -11109,7 +11650,7 @@ mod tests {
 
         match result {
             Err(AppError::Git { stderr, .. }) => {
-                assert_eq!(stderr, reset_tip_deleted(&branch));
+                assert_eq!(stderr, reset_tip_deleted(&branch, Some(&tip)));
             }
             other => panic!("expected the deleted-tip refusal, got {other:?}"),
         }
@@ -11197,6 +11738,43 @@ mod tests {
         );
         assert_eq!(git(&repo, &["status", "--porcelain"]).await, "");
         assert_eq!(orig_head(&repo).await, None);
+    }
+
+    /// Detached, a read of what is checked out that fails right after the swap leaves HEAD
+    /// moved, and the copy names the commit it left in full.
+    #[tokio::test]
+    async fn reset_hard_detached_names_the_old_commit_when_the_checkout_cannot_be_read() {
+        let (dir, repo) = setup_repo("reset-hard-detached-unread").await;
+        let base = rev(&repo, "HEAD").await;
+        commit_file(&repo, dir.path(), "a.txt", "v1\n", "second").await;
+        let tip = rev(&repo, "HEAD").await;
+        git(&repo, &["checkout", "-q", "--detach"]).await;
+        let config = std::path::Path::new(&repo).join(".git/config");
+        let saved = std::fs::read(&config).unwrap();
+        let broken = config.clone();
+        let swapped: crate::git::commit::PhaseHook = std::sync::Arc::new(move || {
+            let broken = broken.clone();
+            Box::pin(async move { std::fs::write(&broken, "[broken\n").unwrap() })
+        });
+        let state = AppState::default();
+
+        let result = RESET_SWAPPED_HOOK
+            .scope(
+                swapped,
+                reset_hard_on(&state, &repo, &base, &tip, ExpectedRef::Detached),
+            )
+            .await;
+        std::fs::write(&config, saved).unwrap();
+
+        match result {
+            Err(AppError::Git { stderr, .. }) => assert!(
+                stderr.starts_with("Couldn't confirm what is checked out after the reset")
+                    && stderr.contains(&format!("HEAD pointed at {tip} before the reset.")),
+                "{stderr}"
+            ),
+            other => panic!("expected the unconfirmed-checkout refusal, got {other:?}"),
+        }
+        assert_eq!(rev(&repo, "HEAD").await, base);
     }
 
     /// Parity with git's own `reset --hard`, measured on twin repos (git 2.51.1): both clear
@@ -11395,7 +11973,17 @@ mod tests {
         let message = reset_message(result);
         assert_eq!(
             message.lines().next(),
-            Some(format!("{RESET_TREE_ROLLBACK_LOST} {SWITCH_ROLLBACK_HINT}").as_str())
+            Some(
+                format!(
+                    "{RESET_TREE_ROLLBACK_LOST} {}",
+                    left_moved_hint(&head_branch(&repo).await, Some(&tip), "reset")
+                )
+                .as_str()
+            )
+        );
+        assert!(
+            message.contains(&tip),
+            "names the old commit in full: {message}"
         );
         assert_eq!(
             rev(&repo, &branch).await,
@@ -11439,13 +12027,18 @@ mod tests {
             message.lines().next(),
             Some(
                 format!(
-                    "{} {SWITCH_ROLLBACK_HINT}",
-                    reset_tree_rollback_failed(&base)
+                    "{} {}",
+                    reset_tree_rollback_failed(&base),
+                    left_moved_hint(&head_branch(&repo).await, Some(&tip), "reset")
                 )
                 .as_str()
             )
         );
         assert!(message.contains(&base[..7]));
+        assert!(
+            message.contains(&tip),
+            "names the old commit in full: {message}"
+        );
         assert!(!message.contains(RESET_TREE_ROLLBACK_LOST));
         assert_eq!(rev(&repo, &full).await, base);
         for lock in &locks {

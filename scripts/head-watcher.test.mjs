@@ -525,7 +525,39 @@ function checkResetArms(src, file, lead) {
     problems.push(
       `${file}: arms out of order (unmeasured, upstream, local, unconfirmed, promotion, reset): ${order}`,
     );
+  // The hard reset pins the upstream tip it confirmed, so a fetch landing after
+  // the re-read refuses in the backend instead of reporting a stale success. Read
+  // over masked code: the pin is exactly `expectedUpstream: tip`, the object's
+  // last top-level entry, in an object with no spread and no computed key, so
+  // nothing after it can override it.
+  const code = maskNonCode(body, false);
+  const reset = code.indexOf("hardReset.mutateAsync({");
+  const object = reset < 0 ? "" : balanced(code, code.indexOf("{", reset));
+  if (
+    reset < 0 ||
+    /\.\.\.|\[/.test(object) ||
+    !/^expectedUpstream:\s*tip$/.test(lastEntry(object))
+  )
+    problems.push(`${file}: the hard reset doesn't pin expectedUpstream: tip`);
   return problems;
+}
+
+/** The last top-level entry of an object literal's masked text, trimmed. */
+function lastEntry(object) {
+  const entries = [""];
+  let depth = 0;
+  for (const ch of object.replace(/^\{/, "").replace(/\}$/, "")) {
+    if (ch === "{" || ch === "(") depth++;
+    else if (ch === "}" || ch === ")") depth--;
+    if (ch === "," && depth === 0) entries.push("");
+    else entries[entries.length - 1] += ch;
+  }
+  return (
+    entries
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .at(-1) ?? ""
+  );
 }
 
 /** `src` with `snippet` (present exactly once) replaced, for a control. */
@@ -1014,6 +1046,48 @@ test("reset to upstream's confirm-time arms keep their order", () => {
     [],
     "control: the branch menu's promotion re-check removed",
   );
+  const pinMissing = (problems) =>
+    problems.some((p) => p.includes("doesn't pin expectedUpstream: tip"));
+  for (const [src, file] of [
+    [sync, SYNC],
+    [switcher, SWITCHER],
+  ]) {
+    assert.ok(
+      pinMissing(
+        checkResetArms(mutate(src, "expectedUpstream: tip,"), file, ") {"),
+      ),
+      `control: ${file}'s hard reset drops its upstream pin`,
+    );
+    for (const [pin, what] of [
+      ["// expectedUpstream: tip,\n", "comments its upstream pin out"],
+      ["expectedUpstream: tip.slice(0, 8),", "pins a part of the tip"],
+      ["expectedUpstream: tip, ...options,", "spreads after its pin"],
+      [
+        "expectedUpstream: tip, expectedUpstream: undefined,",
+        "repeats the key after its pin",
+      ],
+      [
+        'expectedUpstream: tip, "expectedUpstream": undefined,',
+        "repeats the key quoted after its pin",
+      ],
+      [
+        "expectedUpstream: tip, [k]: undefined,",
+        "computes a key after its pin",
+      ],
+      ["extra: { expectedUpstream: tip },", "pins only in a nested object"],
+    ]) {
+      assert.ok(
+        pinMissing(
+          checkResetArms(
+            mutate(src, "expectedUpstream: tip,", pin),
+            file,
+            ") {",
+          ),
+        ),
+        `control: ${file}'s hard reset ${what}`,
+      );
+    }
+  }
 });
 
 test("undo prunes the undone commit's selection without bumping", () => {
