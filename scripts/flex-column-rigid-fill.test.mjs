@@ -15,16 +15,21 @@
 //   expression keyword (the masker's own rule). A tag with no closer throws.
 // - Class tokens (`readClass`): the cooked text of each string literal and
 //   template segment in a tag's top-level `className`, split on white
-//   space; a variant-prefixed token is not read, nor one with `!` at both
-//   ends (Tailwind 4.3.5 emits no rule for it and tailwind-merge groups it
-//   with nothing, measured). A token is CONDITIONAL when
-//   its guard (Worlds) is non-empty. It renders as written at the root, as a
-//   root `cn`/`clsx`/`twMerge` call's argument, as a `?:` result and as a
-//   final `&&`/`||`/`??` operand. In a `||`/`??` left operand (a test) and
-//   in an opaque position (a `!` operand, any other call's callee or
-//   arguments, the object of a member read or an element access, a merged
-//   array's member, an arrow, a template's `${...}`), each token takes a
-//   fresh variable of its own. A ternary's test, a non-final `&&` operand,
+//   space. A token is CONDITIONAL when its guard (Worlds) is non-empty. A
+//   merge callee is the member its import binds (`cn as cx`, a namespace's
+//   `u.cn`, clsx's default export) from the module that exports it (`cn`
+//   src/lib/utils, `clsx` clsx, `twMerge` tailwind-merge; from any other,
+//   another call), or a name the file neither imports nor binds (a name it
+//   binds anywhere, a local `const cn` or a parameter, is another call).
+//   A token renders as written at the root, as the argument of a
+//   `cn`/`clsx`/`twMerge` call where the root renders or a member of an
+//   array there, as a `?:` result and as a final `&&`/`||`/`??` operand; a
+//   merge call inside that call renders its own resolution's survivors
+//   (Worlds). In a `||`/`??` left
+//   operand (a test) and in an opaque position (a `!` operand, any other
+//   call's callee or arguments, the object of a member read or an element
+//   access, an arrow, a template's `${...}`), each token takes a fresh
+//   variable of its own. A ternary's test, a non-final `&&` operand,
 //   an object's value, an element access's key and a comparison's operands
 //   never render. A `cn`/`clsx` object's key (quoted, plain or shorthand:
 //   there `{ className }` is the class `className`) renders where its value
@@ -58,34 +63,37 @@
 //   holding that or a `;`-ended character reference. By place (`readClass`):
 //   an object reads only as a `cn`/`clsx` value (an argument, or a merged
 //   array's member) or inside another call's arguments, and an array only
-//   as a `cn`/`clsx` value; a string, template, object or array literal
+//   as a `cn`/`clsx`/`twMerge` value; a forward inside a merge call nested
+//   in the root's throws; a string, template, object or array literal
 //   before `.`, and an object or array literal before `[`, throw; inside a
 //   `${...}` an arrow, array or object throws, and so does a `!` or a
 //   comparison the `${...}` renders as text (a ternary's test it doesn't);
 //   a template token glued to a `${...}` value the scan doesn't read throws.
-// - Resolution (`twResolve`, one world's present tokens): within the groups
-//   the guard reads (display, sr, not-sr, position, overflow, overflow-x,
-//   overflow-y, flex-direction, min-h, h, size; the value sets and
-//   `conflictingClassGroups` of tailwind-merge 3.7.1, checked against the
-//   installed package when node_modules exists), a value one
-//   `cn(…)`/`twMerge(…)` call builds (`cn` imported from src/lib/utils) is
-//   walked from its end: a kept member drops earlier members of its group
-//   and of the groups it conflicts with (a later `sr-only` drops position,
-//   size, h, overflow(-x/-y) and `not-sr-only`), and a member the MERGE dropped
-//   drops nothing. A token only tailwind-merge's postfix fallback groups
-//   (`min-h-full/50`, `mergeGroup`) merges as its base and sets nothing on the
-//   box, since Tailwind 4.3.5 emits no rule for it. Only for same-group or
-//   TW_SHARED pairs: an important `!`
-//   member (either end) beats a plain one either way, dropping it from the
-//   box but not from the rendered string (`.rendered`, tailwind-merge's
-//   output, which a forward hands on), so it still drops others there; any
-//   other class string (a literal, a
-//   template, a non-merging call), and a TW_SHARED pair both kept (size and
-//   h), leaves the stylesheet's order to decide, so
-//   each of a differing pair is conditional; two kept position utilities
-//   instead have one winner, the one Tailwind 4.3.5 emits later (POS_ORDER).
-//   Property: a relief token counts only when no other token can override
-//   it on the box.
+// - Resolution (`realWorld`, one world's present tokens), by the installed
+//   tools: a value rendered through a `cn(...)`/`twMerge(...)` call that the
+//   root renders (bare, as a `?:` result or a final `&&`/`||`/`??` operand,
+//   through parentheses or `x!`; in a `||`/`??` test, in a world of a
+//   variable of its own), in each world where that call renders, renders
+//   what tailwind-merge returns for its tokens in order; any other class
+//   string renders as written (`.rendered`, what a forward hands on). The
+//   rendered tokens without a variant (a `:` outside `[...]`/`(...)`) are
+//   compiled by tailwindcss's `compile()` over src/App.css, its `@import`s,
+//   `@theme` and `@utility` rules included, and `build()`, a scan's tags in
+//   one build (`compile`). The build with no tokens files each own class
+//   block it already holds (`@source inline`) under that class; each block
+//   a later build adds is filed under the token its class selector names,
+//   escapes decoded, and a build commits only once every block is filed. A
+//   build that changes the stylesheet with no block added, a block setting
+//   a read property anywhere but a compiled token's own class block in the
+//   utilities layer, and a rule a later build lacks throw. Skipped: the base
+//   layer (preflight's `hr { height: 0 }`), `@keyframes` frames, and a block
+//   nested under a class whose one selector starts `&::`, `& >`, `& +`,
+//   `& ~` or `& ` with no second `&` (it styles a pseudo-element or another
+//   element). Per property the box takes an `!important` declaration over a
+//   plain one, then the later one in the stylesheet (`overflow` sets both
+//   axes). The box reads `height` (or `block-size`), `min-height` (or
+//   `min-block-size`), `overflow-x`/`-y`, `display`, `position` and
+//   `flex-direction`; F35 samples the tool behaviour the verdicts rest on.
 // - Worlds (`worldResolve`): a conditional token's guard is the conjunction
 //   of the tests it sits behind, read off the AST: `T && L`: T true;
 //   `T ? A : B`: T true in A, false in B; `T || L`: T false; `T ?? L`: `T??`
@@ -94,16 +102,20 @@
 //   `!` (each `!` flipping it), so `open`, `(open)`, `open!` and `!open` are
 //   one plain-reference variable (as is `a?.b`) per className value; `true`
 //   and a non-zero number hold, and `false`, `null`, `undefined`, `0` and
-//   `0n` mean the token never renders. Any
+//   `0n` mean the token never renders (`undefined` read as a variable where
+//   the file binds that name). Any
 //   other test is a variable of its own, shared only by its ternary's two
 //   arms. A forwarded caller token keeps its guard plus the forward's own,
 //   and the caller's variables join the root's: in each root world it
 //   renders exactly where the caller's rendered string holds it in the world
 //   those variables pick, so the root's merge resolves the whole sequence
 //   (root tokens before the forward, the caller's survivors, the root's
-//   later tokens) and a member either merge dropped relieves nothing. Each
-//   assignment of the variables that guard a read-group token is one
-//   world; more than 10 such variables throws.
+//   later tokens) and a member either merge dropped relieves nothing. A merge
+//   call nested in the root's resolves the same way: its tokens render in
+//   each root world exactly where its own rendered string holds them. Each
+//   assignment of the variables that guard a token that matters to the box
+//   (one that sets it, a `space-y-*`, or one a merge drops such a token for)
+//   is one world; more than 10 such variables throws.
 // - Component roots: a column-0 `export function`, `export default function`,
 //   `function`, `export const Name =` or `const Name =` (async, generic and
 //   typed forms included; a declared return type is skipped, its object
@@ -125,37 +137,19 @@
 //   tokens whenever the mount passes one, unless it spreads the rest of a
 //   parameter pattern that took `className` out. A component with no root
 //   found is read by its mount's tokens alone.
-// - RIGID: in some world the class set holds `h-full` or `size-full`
-//   (stylesheet-conditional counts), no unconditional `min-h-0`, it is not
-//   certainly a scroll container, and it may be in flow
-//   (read after resolution, so a merged later display member drops `hidden`
-//   and an unmerged one makes it conditional). Overflow is read per axis
-//   (`scrolls`): `overflow-*` sets both, `overflow-x-*`/`-y-*` one,
-//   `sr-only` both `hidden` and `not-sr-only` both `visible`; on each axis
-//   an important rule beats a plain one, then the group Tailwind 4.3.5
-//   emits later wins (sr, not-sr, overflow, overflow-x, overflow-y), and a
-//   stylesheet-conditional member leaves every value ranked above the first
-//   certain one possible. The box scrolls when one axis must be `auto`,
-//   `scroll` or `hidden` (CSS then computes the other's `visible` to `auto`
-//   and `clip` to `hidden`), so a kept unconditional `sr-only` relieves
-//   unless `not-sr-only` or `visible`/`clip` on both axes at least as
-//   important resets it. A plain fill
-//   yields to a kept unconditional important `sr-only` or `not-sr-only`,
-//   whose `height` is `!important`; an important fill keeps its height, since
-//   Tailwind 4.3.5 emits `.h-full!` and `.size-full!` after both.
-// - In flow, per world: no unconditional `hidden`, and some possible
-//   `position` other than `absolute` or `fixed`, read like an overflow axis:
-//   the position group, `sr-only` (absolute) and `not-sr-only` (static), an
-//   important rule beating a plain one, then the rule Tailwind 4.3.5 emits
-//   later (`.sr-only`, `.not-sr-only`, the position group; within each every
-//   `!x` first, then each `x` followed by its `x!`), `static` when none is
-//   certain.
+// - RIGID: in some world the box's `height` computes to `100%` (`h-full`,
+//   `size-full`, `h-[100%]`), its `min-height` doesn't compute to zero
+//   (`computesToZero`), it is no scroll container (neither axis `auto`,
+//   `scroll` or `hidden`; CSS computes the other axis's `visible` to `auto`
+//   and `clip` to `hidden` beside one, so `clip` alone relieves nothing),
+//   and it is in flow.
+// - In flow, per world: `display` other than `none`, and `position` other
+//   than `absolute` or `fixed`.
 // - Transparent nodes, climbed through for parents and expanded for roots and
 //   siblings: fragments, `Fragment`, `React.Fragment`, `Suspense`, `Activity`,
 //   names ending `Context`, `Provider` or `ErrorBoundary`, and a lowercase tag
-//   with an unconditional `contents` in its resolved class set (`!` markers
-//   stripped; read with no mount, as RIGID reads it: a merged later display
-//   member drops it, an unmerged one makes it conditional).
+//   whose box computes `display: contents` in every world (read with no
+//   mount, as RIGID reads it).
 // - Siblings: the other child slots of the first non-transparent ancestor (one
 //   direct child tag, or one top-level `{…}` child expression whose alternates
 //   are one slot). A slot counts when it can paint in flow: a tag with a class
@@ -169,10 +163,10 @@
 //   self-closing `<span … />` with no
 //   spread, no `style`, a `className` absent or one string literal, and every
 //   token on the closed non-box list (NON_BOX) doesn't count; a parent's
-//   `space-y-*` makes every child count.
+//   `space-y-*` rendered in any world makes every child count.
 // - FAIL: rigid, at least one counted sibling, and the ancestor resolves to a
-//   flex column in some world (`flex`/`inline-flex` with
-//   `flex-col(-reverse)`, stylesheet-conditional counts), or there is no such
+//   flex column in some world (`display` `flex`/`inline-flex` with
+//   `flex-direction` `column(-reverse)`), or there is no such
 //   ancestor (a multi-child fragment handed to code the scan can't follow:
 //   fail closed).
 // ALLOWLIST rows are per-file counts with a rationale; a drifted count or a
@@ -184,14 +178,19 @@
 // one joins this list or the model, never neither):
 //  1. Classes from constants, props, a template's `${...}` values or a
 //     spread's object (only string literals and `cn`/`clsx` object keys in
-//     the expression are read); a call's result (only a root
-//     `cn`/`clsx`/`twMerge` call passes its arguments through; every other
-//     call's literals read as conditional); and an element access's result.
-//  2. Variant-prefixed classes (`md:min-h-0`), and how a variant member
-//     overrides a base one at that breakpoint or state.
-//  3. tailwind-merge groups the guard doesn't read, a custom merge config,
-//     and conflicts the merge leaves to the stylesheet across groups it
-//     doesn't read (`max-h-*` against `h-full`, `inset-*`, `basis-*`).
+//     the expression are read); a call's result (only a `cn`/`clsx`/`twMerge`
+//     call where the root renders, or nested in one, passes its arguments
+//     through; every other call's literals read as conditional); and an
+//     element access's result.
+//  2. Variant-prefixed classes (`md:min-h-0`): merged, never compiled, so
+//     how one overrides a base class at that breakpoint or state is unread.
+//  3. A custom merge config (`extendTailwindMerge`); properties the box
+//     doesn't read (`max-h-*` against `h-full`, `inset-*`, `flex-basis`,
+//     `flex-flow`); CSS App.css writes outside its utilities; animated
+//     values (`@keyframes`, whatever the fill mode); a value that computes
+//     to `100%` or zero only in the browser (`h-[calc(100%)]`,
+//     `min-h-(--x)`); and whether a `100%` height resolves (a parent of no
+//     definite height).
 //  4. A component that lays `children` out in an inner column (only its root
 //     is read).
 //  5. A root returned any other way (`memo` / `forwardRef` call forms), or
@@ -225,7 +224,11 @@
 // 17. A call or getter between two reads of the same plain reference can
 //     change its value, and the scan reads each plain reference as one
 //     variable per className value.
+// 18. The scope of a merge name's local binding: one bound anywhere in the
+//     file (a parameter, a local of another function) makes every call to it
+//     another call; a bodiless signature's parameter binds nothing.
 import assert from "node:assert/strict";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { posix } from "node:path";
 import { performance } from "node:perf_hooks";
 import { test } from "node:test";
@@ -245,32 +248,91 @@ import {
   srcEntries,
 } from "./lib/ts-mask.mjs";
 
-/** The installed TypeScript, which parses each `{...}` className, or null
- *  where node_modules is absent (the guards job runs this file without it):
- *  every test that scans then skips (node:test reads `skip` when `test()`
- *  runs, so this settles before the first call). */
+/** The installed typescript (which parses each `{...}` className),
+ *  tailwind-merge and tailwindcss (which resolve each box), or null where
+ *  node_modules is absent (the guards job runs this file without it): every
+ *  test that scans then skips (node:test reads `skip` when `test()` runs, so
+ *  this settles before the first call). */
 let ts = null;
+let twMerge = null;
+let tailwind = null;
 let scanSkip = false;
 try {
   ts = (await import("typescript")).default;
+  ({ twMerge } = await import("tailwind-merge"));
+  tailwind = await import("tailwindcss");
 } catch (err) {
   if (process.env.GD_EXPECT_DEPS || err?.code !== "ERR_MODULE_NOT_FOUND")
     throw err;
   scanSkip =
-    "needs node_modules (typescript), frontend.yml's installed step is the enforced run";
+    "needs node_modules (typescript, tailwind-merge, tailwindcss), frontend.yml's installed step is the enforced run";
 }
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TESTS = "src/test/";
 const VENDORED = "src/components/ui/";
+/** ROOT with forward slashes, the form Tailwind joins stylesheet paths in. */
+const SLASHED = ROOT.replace(/\\/g, "/");
+
+/** App.css's `@import`s, read as Tailwind's own loader reads them: an id
+ *  starting `./` or `../` from the importing sheet's folder; a package from
+ *  the nearest `node_modules` above it that holds one (pnpm's links
+ *  followed), at its `exports` entry's `style`, then `default`, condition,
+ *  or, without `exports`, the subpath, its `style` field or index.css. Any
+ *  miss throws. */
+function loadStylesheet(id, base) {
+  const sheet = (file) => {
+    const path = realpathSync(file).replace(/\\/g, "/");
+    return {
+      path,
+      base: posix.dirname(path),
+      content: readFileSync(path, "utf8"),
+    };
+  };
+  if (/^\.\.?\//.test(id)) return sheet(posix.join(base, id));
+  const parts = id.split("/");
+  const n = id.startsWith("@") ? 2 : 1;
+  const name = parts.slice(0, n).join("/");
+  const sub = parts.slice(n).join("/");
+  const pick = (e) =>
+    typeof e === "string"
+      ? e
+      : e && typeof e === "object"
+        ? pick(e.style ?? e.default)
+        : null;
+  for (let dir = base; dir.includes("/"); dir = posix.dirname(dir)) {
+    const pkgDir = `${dir}/node_modules/${name}`;
+    if (!existsSync(`${pkgDir}/package.json`)) continue;
+    const pkg = JSON.parse(readFileSync(`${pkgDir}/package.json`, "utf8"));
+    const ex = pkg.exports;
+    let rel = sub || pkg.style || "index.css";
+    if (ex !== undefined) {
+      const subpaths =
+        typeof ex === "object" &&
+        Object.keys(ex).some((k) => k.startsWith("."));
+      rel = pick(subpaths ? ex[sub ? `./${sub}` : "."] : sub ? null : ex);
+    }
+    if (typeof rel === "string") return sheet(posix.join(pkgDir, rel));
+    break;
+  }
+  throw new Error(`App.css: no stylesheet for @import "${id}" from ${base}`);
+}
+
+/** The one tailwindcss compiler of the run, over src/App.css (null when
+ *  the scan skips). */
+const TAILWIND = scanSkip
+  ? null
+  : await tailwind.compile(readFileSync(`${SLASHED}src/App.css`, "utf8"), {
+      base: `${SLASHED}src`,
+      loadStylesheet: async (id, base) => loadStylesheet(id, base),
+      loadModule: async (id) => {
+        throw new Error(`App.css loads a module (${id}) the scan doesn't`);
+      },
+    });
 
 /** Reviewed findings, `{ count, rationale }` per file. */
 const ALLOWLIST = {};
 
-const FILL = /^(?:h-full|size-full)$/;
-/** Overflow relieves through `scrolls`, read per axis, and position
- *  through `inFlowWorld`. */
-const RELIEF = /^min-h-0$/;
 /** A child expression that paints nothing in a flex column: React renders
  *  these literals as nothing, and a flex container drops white-space-only
  *  text. */
@@ -293,206 +355,349 @@ const NON_BOX = (tok) =>
 const MESSAGE = (rel, line, name, n) =>
   `${rel}:${line}: ${name} takes its parent's whole height (h-full) beside ${n} in-flow sibling(s) in a flex column; give it, or its component's root, min-h-0 (flex-1 min-h-0 to take the rest), or mount it alone in a min-h-0 flex-1 box`;
 
-/** A token's utility, or "" when a variant prefix guards it (a `:` outside
- *  `[…]`/`(…)`); an important `!` is stripped. */
-function readToken(tok) {
+/** Whether a variant prefix guards a token (a `:` outside `[...]`/`(...)`). */
+const hasVariant = (tok) => {
   let depth = 0;
   for (const c of tok) {
     if (c === "[" || c === "(") depth++;
     else if ((c === "]" || c === ")") && depth > 0) depth--;
-    else if (c === ":" && depth === 0) return "";
+    else if (c === ":" && depth === 0) return true;
   }
-  // `!` at both ends: Tailwind 4.3.5 emits no rule for it.
-  if (/^!.*!$/.test(tok)) return "";
+  return false;
+};
+
+/** A token's utility for the reads made on tokens rather than on the box
+ *  (a host's `space-y-*`): "" under a variant or with `!` at both ends
+ *  (Tailwind 4.3.5 emits no rule for it); an important `!` is stripped. */
+function readToken(tok) {
+  if (hasVariant(tok) || /^!.*!$/.test(tok)) return "";
   return tok.replace(/^!|!$/g, "");
 }
 
-/** tailwind-merge 3.7.1's default class groups (`getDefaultConfig`) holding a
- *  utility this guard reads, each with every value the group accepts; the
- *  agreement test below re-checks them against the installed package. */
-const isNum = (v) => v !== "" && !Number.isNaN(Number(v));
-const SIZING = (v) =>
-  /^\d+(?:\.\d+)?\/\d+(?:\.\d+)?$/.test(v) ||
-  /^(?:auto|full|dvw|dvh|lvw|lvh|svw|svh|min|max|fit|px)$/.test(v) ||
-  isNum(v) ||
-  /^\[.+\]$/.test(v) ||
-  /^\(.+\)$/.test(v);
-const OVERFLOW = /^(?:auto|hidden|clip|visible|scroll)$/;
-const TW_GROUPS = [
-  [
-    "display",
-    (u) =>
-      /^(?:block|inline-block|inline|flex|inline-flex|table|inline-table|table-caption|table-cell|table-column|table-column-group|table-footer-group|table-header-group|table-row-group|table-row|flow-root|grid|inline-grid|contents|list-item|hidden)$/.test(
-        u,
-      ),
-  ],
-  ["sr", (u) => u === "sr-only"],
-  ["not-sr", (u) => u === "not-sr-only"],
-  ["position", (u) => /^(?:static|fixed|absolute|relative|sticky)$/.test(u)],
-  ["overflow-x", (u) => /^overflow-x-/.test(u) && OVERFLOW.test(u.slice(11))],
-  ["overflow-y", (u) => /^overflow-y-/.test(u) && OVERFLOW.test(u.slice(11))],
-  ["overflow", (u) => /^overflow-/.test(u) && OVERFLOW.test(u.slice(9))],
-  [
-    "flex-direction",
-    (u) => /^flex-(?:row|row-reverse|col|col-reverse)$/.test(u),
-  ],
-  [
-    "min-h",
-    (u) =>
-      u.startsWith("min-h-") &&
-      (/^(?:screen|lh|none)$/.test(u.slice(6)) || SIZING(u.slice(6))),
-  ],
-  [
-    "h",
-    (u) =>
-      u.startsWith("h-") &&
-      (/^(?:screen|lh)$/.test(u.slice(2)) || SIZING(u.slice(2))),
-  ],
-  ["size", (u) => u.startsWith("size-") && SIZING(u.slice(5))],
-];
-/** The groups a later kept member of a group also drops
- *  (`conflictingClassGroups`, read groups only). */
-const TW_CONFLICTS = {
-  overflow: ["overflow-x", "overflow-y"],
-  size: ["h"],
-  sr: [
-    ...["not-sr", "position", "size", "h"],
-    ...["overflow", "overflow-x", "overflow-y"],
-  ],
-  "not-sr": ["sr"],
+/** The CSS properties the box reads (`overflow` read as both axes). */
+const READ = new Set([
+  ...["height", "min-height", "overflow", "overflow-x", "overflow-y"],
+  ...["display", "position", "flex-direction"],
+]);
+/** Logical properties read as the physical one they set in a horizontal
+ *  writing mode. */
+const ALIAS = { "block-size": "height", "min-block-size": "min-height" };
+/** A declaration's `[property, value, important]` entries the box reads. */
+const readDecl = (d) => {
+  const m = /^([\w-]+)\s*:\s*([^]*?)\s*(!\s*important)?$/i.exec(d);
+  if (!m) return [];
+  const p = ALIAS[m[1].toLowerCase()] ?? m[1].toLowerCase();
+  if (!READ.has(p)) return [];
+  const imp = !!m[3];
+  if (p !== "overflow") return [[p, m[2], imp]];
+  const [x, y = x] = m[2].split(/\s+/);
+  return [
+    ["overflow-x", x, imp],
+    ["overflow-y", y, imp],
+  ];
 };
-/** Group pairs whose utilities set one CSS property the guard reads, read
- *  symmetrically: where the merge keeps both, the stylesheet decides. The
- *  overflow groups set their axes apart, which `scrolls` resolves. */
-const TW_SHARED = { size: ["h"] };
-/** The rules setting `position` in the order Tailwind 4.3.5 emits them
- *  (measured), each one class so the later wins: `.sr-only` (absolute),
- *  `.not-sr-only` (static), then the position group; within each, every
- *  `!x` first, then each `x` followed by its `x!`. */
-const POS_ORDER = ["absolute", "fixed", "relative", "static", "sticky"];
-const POS_GROUPS = [["sr-only"], ["not-sr-only"], POS_ORDER];
-const POS_RULES = POS_GROUPS.reduce((n, g) => n + 3 * g.length, 0);
-const posRank = (tok) => {
-  let base = 0;
-  for (const values of POS_GROUPS) {
-    const r = values.indexOf(readToken(tok));
-    if (r >= 0) {
-      if (tok.startsWith("!")) return base + r;
-      return base + values.length + 2 * r + (tok.endsWith("!") ? 1 : 0);
+/** The class a selector names when it is one class and nothing else, its
+ *  CSS escapes decoded (a hex escape and the space ending it, or one
+ *  escaped character); else null. */
+const className = (sel) => {
+  if (sel.length < 2 || sel[0] !== ".") return null;
+  let out = "";
+  for (let i = 1; i < sel.length; i++) {
+    if (sel[i] === "\\") {
+      const hex = /^[0-9a-f]{1,6}/i.exec(sel.slice(i + 1, i + 7))?.[0];
+      if (hex) {
+        const cp = Number.parseInt(hex, 16);
+        out +=
+          cp > 0 && cp <= 0x10ffff
+            ? String.fromCodePoint(cp)
+            : String.fromCharCode(0xfffd);
+        i += hex.length + (sel[i + 1 + hex.length] === " " ? 1 : 0);
+      } else if (i + 1 < sel.length) out += sel[++i];
+      else return null;
+    } else if (/[\w-]/.test(sel[i]) || sel.charCodeAt(i) >= 128) out += sel[i];
+    else return null;
+  }
+  return out;
+};
+/** Compiled CSS as its declaration blocks in stylesheet order, each with
+ *  its preludes (at-rules and selectors, outermost first), declarations and
+ *  `key`; quoted strings, escapes and comments read as CSS reads them. */
+function cssBlocks(css) {
+  const out = [];
+  const stack = [];
+  const re = /[{};"'\\]|\/\*/g;
+  let from = 0;
+  let buf = "";
+  for (let m = re.exec(css); m; m = re.exec(css)) {
+    const c = m[0];
+    if (c === "/*") {
+      buf += css.slice(from, m.index);
+      const e = css.indexOf("*/", m.index + 2);
+      re.lastIndex = from = e < 0 ? css.length : e + 2;
+      continue;
     }
-    base += 3 * values.length;
-  }
-  return -1;
-};
-
-const twGroup = (tok) => {
-  const u = readToken(tok);
-  return u ? TW_GROUPS.find(([, test]) => test(u))?.[0] : undefined;
-};
-const important = (tok) => /^!|!$/.test(tok);
-/** The group tailwind-merge files a token under: the part before its last
- *  top-level `/` when that is a read utility (its postfix fallback), else
- *  the whole utility's. Tailwind 4.3.5 emits no rule for a token only the
- *  fallback groups (`min-h-full/50`; integer fractions such as `h-1/2` are
- *  values and emit, measured), so such a token merges and sets nothing. */
-const mergeGroup = (tok) => {
-  const u = readToken(tok);
-  let depth = 0;
-  let at = -1;
-  for (let i = 0; i < u.length; i++) {
-    if (u[i] === "[" || u[i] === "(") depth++;
-    else if ((u[i] === "]" || u[i] === ")") && depth > 0) depth--;
-    else if (u[i] === "/" && depth === 0) at = i;
-  }
-  return (at > 0 && twGroup(u.slice(0, at))) || twGroup(tok);
-};
-
-/** The tokens of one box after its class string resolves, every input token
- *  present (one world), `merged` when tailwind-merge built it (`cn`). Merged,
- *  walking from the end, a kept member drops earlier members of its group or
- *  of a group it conflicts with; a dropped member drops nothing. Unmerged, or
- *  for a TW_SHARED pair both kept, the stylesheet's order decides: of two
- *  position utilities the later-emitted stays, any other differing pair
- *  becomes conditional. An important (`!`) member beats a plain one in any
- *  order. */
-function twResolve(tokens, merged) {
-  const info = tokens.map((t) => ({
-    g: twGroup(t.tok),
-    mg: mergeGroup(t.tok),
-    imp: important(t.tok),
-    u: readToken(t.tok),
-  }));
-  const removes = (b, a) => b.mg === a.mg || TW_CONFLICTS[b.mg]?.includes(a.mg);
-  const shares = (b, a) =>
-    b.g === a.g ||
-    TW_SHARED[b.g]?.includes(a.g) ||
-    TW_SHARED[a.g]?.includes(b.g);
-  const res = [];
-  for (let i = tokens.length - 1; i >= 0; i--) {
-    const a = info[i];
-    let cond = false;
-    let dropped = false;
-    let byMerge = false;
-    info.forEach((b, j) => {
-      if (j === i || !a.mg || !b.mg) return;
-      const drop =
-        b.imp === a.imp && merged && j > i && !res[j].byMerge && removes(b, a);
-      // A member only the postfix fallback groups takes part in the merge alone.
-      if (!a.g || !b.g) {
-        if (drop) {
-          dropped = true;
-          byMerge = true;
-        }
-        return;
+    if (c === "\\" || c === '"' || c === "'") {
+      let j = m.index + 1;
+      if (c === "\\") j++;
+      else {
+        while (j < css.length && css[j] !== c) j += css[j] === "\\" ? 2 : 1;
+        j++;
       }
-      if (!shares(b, a) && !drop) return;
-      if (b.imp !== a.imp ? b.imp : drop) {
-        dropped = true;
-        if (b.imp === a.imp) byMerge = true;
-      } else if (b.imp !== a.imp) {
-        return;
-      } else if (!merged && a.g === "position" && b.g === "position") {
-        if (b.u !== a.u && posRank(tokens[j].tok) > posRank(tokens[i].tok))
-          dropped = true;
-      } else if (!(merged && j < i && removes(a, b)) && b.u !== a.u) {
-        cond = true;
-      }
-    });
-    res[i] = { dropped, cond, byMerge };
+      re.lastIndex = j;
+      continue;
+    }
+    const text = (buf + css.slice(from, m.index)).trim();
+    buf = "";
+    from = m.index + 1;
+    if (c === "{") {
+      const b = { chain: [...(stack.at(-1)?.chain ?? []), text], decls: [] };
+      out.push(b);
+      stack.push(b);
+    } else {
+      if (text && stack.length) stack.at(-1).decls.push(text);
+      if (c === "}" && !stack.pop()) throw new Error("unbalanced compiled CSS");
+    }
   }
-  const out = tokens.flatMap((t, i) =>
-    res[i].dropped ? [] : [res[i].cond ? { ...t, cond: true } : t],
-  );
-  out.rendered = tokens.filter((_, i) => !res[i].byMerge);
+  if (stack.length) throw new Error("unbalanced compiled CSS");
+  for (const b of out)
+    b.key = `${b.chain.join(" > ")} { ${b.decls.join("; ")} }`;
   return out;
 }
+/** A build's CSS, its blocks counted by key, and each key's place. */
+const indexCss = (css) => {
+  const blocks = cssBlocks(css);
+  const count = new Map();
+  const rank = new Map();
+  blocks.forEach((b, i) => {
+    count.set(b.key, (count.get(b.key) ?? 0) + 1);
+    rank.set(b.key, i);
+  });
+  return { css, blocks, count, rank };
+};
+/** Whether a selector nested under a class styles another element: one
+ *  selector (no top-level comma once parenthesized groups are set aside)
+ *  starting `&::`, `& >`, `& +`, `& ~` or `& `, with no second `&`. */
+const otherElement = (p) =>
+  !p.startsWith("@") &&
+  !p.replace(/\([^()]*\)/g, "").includes(",") &&
+  /^&(?:::|\s*[>+~]|\s)/.test(p) &&
+  !p.slice(1).includes("&");
+/** A resolver over one tailwindcss compiler and merge function: the
+ *  stylesheet it last built (`indexCss`), the box rules each class already
+ *  owns in the build with no tokens (`base`), each compiled token's box
+ *  rules (`{ key, decls }`), and each world's resolution. */
+const resolver = (compiler, merge = twMerge) => ({
+  compiler,
+  merge,
+  built: null,
+  base: null,
+  rules: new Map(),
+  worlds: new Map(),
+});
+/** The run's resolver (null when the scan skips). */
+const TOOLS = TAILWIND && resolver(TAILWIND);
+/** The token whose own box rules block `b` holds, with its declarations
+ *  the box reads, or null when it holds none: no read property, an
+ *  `@keyframes` frame (an animation, never the static box) or a block that
+ *  styles another element under a class `owns` accepts. Any other block
+ *  that sets a read property throws, naming the class it decodes to. */
+function ownerOf(b, owns, where) {
+  const decls = b.decls.flatMap(readDecl);
+  if (!decls.length || b.chain[0].startsWith("@keyframes")) return null;
+  const own =
+    b.chain[0] === "@layer utilities" ? className(b.chain[1] ?? "") : null;
+  const owned = own !== null && owns(own);
+  if (owned && b.chain.slice(2).some(otherElement)) return null;
+  if (owned && b.chain.length === 2) return [own, decls];
+  const err = new ScanError(
+    `${where ? `${where}: ` : ""}Tailwind sets ${decls[0][0]} under \`${b.chain.join(" > ")}\`, which the scan doesn't read`,
+  );
+  err.token = own;
+  throw err;
+}
+/** Compiles the tokens of `toks` not compiled yet in one `build()` of
+ *  `tc`'s compiler and files each block the build added under the token
+ *  its class selector names (escapes decoded, so no spelling is guessed),
+ *  each token starting from what it owns in the build with no tokens. A
+ *  build that changes the stylesheet with no block added, or a block
+ *  `ownerOf` refuses, throws, and nothing is committed until every block is
+ *  filed (the compiler keeps a refused build's tokens, so a later build
+ *  throws again). `where` names the writer in a refusal. */
+function compile(toks, tc = TOOLS, where = "") {
+  const fresh = new Set(toks.filter((t) => !tc.rules.has(t) && !hasVariant(t)));
+  if (fresh.size === 0) return;
+  let { built, base } = tc;
+  if (!built) {
+    // The base layer (preflight's `hr { height: 0 }`) styles elements, not
+    // a class.
+    built = indexCss(tc.compiler.build([]));
+    base = new Map();
+    for (const b of built.blocks) {
+      if (b.chain[0] !== "@layer utilities") continue;
+      const own = ownerOf(b, () => true, where);
+      if (own)
+        base.set(own[0], [
+          ...(base.get(own[0]) ?? []),
+          { key: b.key, decls: own[1] },
+        ]);
+    }
+  }
+  const css = tc.compiler.build([...fresh]);
+  const got = new Map([...fresh].map((t) => [t, [...(base.get(t) ?? [])]]));
+  if (css !== built.css) {
+    const next = indexCss(css);
+    const left = new Map(built.count);
+    const added = next.blocks.filter((b) => {
+      const n = left.get(b.key) ?? 0;
+      left.set(b.key, n - 1);
+      return n <= 0;
+    });
+    if (added.length === 0)
+      throw new ScanError(
+        `${where ? `${where}: ` : ""}Tailwind's stylesheet changed for \`${[...fresh].join(" ")}\` with no rule added`,
+      );
+    for (const b of added) {
+      const own = ownerOf(b, (c) => fresh.has(c), where);
+      if (own) got.get(own[0]).push({ key: b.key, decls: own[1] });
+    }
+    built = next;
+  }
+  tc.built = built;
+  tc.base = base;
+  for (const [t, r] of got) tc.rules.set(t, r);
+}
+/** A token's rules that set the box (`compile`). */
+const rulesOf = (tok, tc = TOOLS) => {
+  compile([tok], tc);
+  return tc.rules.get(tok) ?? [];
+};
 
-/** More variables than this on read-group tokens throws, bounding a
- *  resolution at 2^10 `twResolve` calls (the corpus peaks at 5, one writer
- *  in src/features/repository/CleanupBranchesDialog.tsx, measured
- *  2026-11-29). */
+/** One world of a box under resolver `tc`, every token in `present`
+ *  rendering: `rendered`, the tokens tailwind-merge returns when `merged`
+ *  (else all of them), and `box`, each read property's winning value over
+ *  the rendered tokens that carry no variant (Resolution). Cached by merge
+ *  flag and token list. */
+function realWorld(present, merged, tc = TOOLS) {
+  const toks = present.map((t) => t.tok);
+  const key = `${merged ? "m" : "u"} ${toks.join(" ")}`;
+  let hit = tc.worlds.get(key);
+  if (!hit) {
+    let keep = toks.map((_, i) => i);
+    if (merged) {
+      // tailwind-merge keeps a class's last occurrence: count back from the end.
+      const left = new Map();
+      for (const t of tc.merge(toks.join(" ")).split(" "))
+        if (t) left.set(t, (left.get(t) ?? 0) + 1);
+      keep = [];
+      for (let i = toks.length - 1; i >= 0; i--) {
+        const n = left.get(toks[i]) ?? 0;
+        if (n > 0) {
+          left.set(toks[i], n - 1);
+          keep.unshift(i);
+        }
+      }
+      if ([...left.values()].some((n) => n > 0))
+        throw new ScanError(
+          `tailwind-merge returned a class it wasn't given for "${toks.join(" ")}"`,
+        );
+    }
+    const live = [
+      ...new Set(keep.map((i) => toks[i]).filter((t) => !hasVariant(t))),
+    ];
+    const rules = live.map((t) => rulesOf(t, tc));
+    const win = {};
+    live.forEach((tok, k) => {
+      for (const r of rules[k]) {
+        const rank = tc.built.rank.get(r.key);
+        if (rank === undefined)
+          throw new ScanError(
+            `\`${tok}\`'s rule is missing from the compiled stylesheet`,
+          );
+        for (const [p, v, imp] of r.decls) {
+          const cur = win[p];
+          if (
+            !cur ||
+            (imp && !cur.imp) ||
+            (imp === cur.imp && rank >= cur.rank)
+          )
+            win[p] = { v, imp, rank };
+        }
+      }
+    });
+    const box = {};
+    for (const p in win) box[p] = win[p].v;
+    hit = { keep, box };
+    tc.worlds.set(key, hit);
+  }
+  return { rendered: hit.keep.map((k) => present[k]), box: hit.box };
+}
+
+/** Whether a `min-height` value computes to zero: a zero number, bare or
+ *  with a CSS length unit or `%` (`0`, `0px`, `-0px`, `.0rem`, `0dvh`;
+ *  `min-h-0` emits `0px`), a zero multiple of a variable
+ *  (`calc(var(--spacing) * 0)`, an arbitrary value's) or a zero fraction of
+ *  a non-zero integer (`calc(0/50 * 100%)`, `min-h-0/50`). Any other value
+ *  (another unit such as `0fr` or `0deg`, `calc(0px)`, a `var()` alone)
+ *  relieves nothing. */
+const computesToZero = (v) =>
+  v !== undefined &&
+  (/^[+-]?(?:0+\.?0*|\.0+)(?:px|r?em|r?ex|r?ch|r?ic|r?cap|r?lh|[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc|%)?$/i.test(
+    v,
+  ) ||
+    /^calc\(\s*var\(--[\w-]+(?:\s*,[^()]*)?\)\s*\*\s*0+(?:\.0*)?\s*\)$/.test(
+      v,
+    ) ||
+    /^calc\(\s*0+\s*\/\s*0*[1-9]\d*\s*\*\s*100%\s*\)$/.test(v));
+
+/** More variables than this on tokens that matter to the box throws,
+ *  bounding a resolution at 2^10 `realWorld` calls (the corpus peaks at 5,
+ *  measured 2026-11-30). */
 const WORLD_CAP = 10;
 let freshVars = 0;
 /** A variable no other guard shares: sound, since it only adds worlds. */
 const freshVar = () => [`?${freshVars++}`, true];
 /** A token's guard, or a fresh variable for a conditional token that carries
- *  none (a caller's stylesheet-conditional token). */
+ *  none. */
 const guardOf = (t) =>
   t.cond ? (t.guard?.length ? t.guard : [freshVar()]) : [];
 
 /** `tokens` resolved once per assignment of the variables that guard a
- *  read-group token (`.worlds`, each a `twResolve` output), and combined in
- *  input order: there a token is `cond` when it carries a guard, or is absent
- *  or stylesheet-conditional in some world. `site` (`rel:line`) names the
- *  writer in the cap's refusal. */
+ *  token that matters to the box (`.worlds`, each a `realWorld`), and combined in
+ *  input order: there a token is `cond` when it carries a guard or some
+ *  world's merge drops it. `merged` is a flag, or the guards of the merging
+ *  calls the value renders through (`readClass`'s `merges`): a world merges
+ *  where one of them holds. `site` (`rel:line`) names the writer in the
+ *  cap's refusal. */
 function worldResolve(tokens, merged, site = "") {
   const guards = tokens.map((t) => (t.gate ? t.guard : guardOf(t)));
   const vars = [];
+  const note = (v) => {
+    if (!vars.includes(v)) vars.push(v);
+  };
+  compile(
+    tokens.map((t) => t.tok),
+    TOOLS,
+    site,
+  );
+  // A token matters when it sets the box, is read itself (`space-y-*`) or
+  // can make a merge drop one that sets it; the rest never change a box.
+  const boxy = tokens.map(
+    (t) => !hasVariant(t.tok) && rulesOf(t.tok).length > 0,
+  );
   tokens.forEach((t, i) => {
-    if (!mergeGroup(t.tok)) return;
-    for (const v of [...guards[i].map(([v]) => v), ...(t.gate?.vars ?? [])])
-      if (!vars.includes(v)) vars.push(v);
+    const own = [...guards[i].map(([v]) => v), ...(t.gate?.vars ?? [])];
+    if (hasVariant(t.tok) || own.length === 0) return;
+    const matters =
+      boxy[i] ||
+      /^space-y-/.test(readToken(t.tok)) ||
+      tokens.some(
+        (x, j) =>
+          boxy[j] && !twMerge(`${x.tok} ${t.tok}`).split(" ").includes(x.tok),
+      );
+    if (matters) for (const v of own) note(v);
   });
+  const merges = Array.isArray(merged) ? merged : merged ? [[]] : [];
+  for (const g of merges) for (const [v] of g) note(v);
   if (vars.length > WORLD_CAP) {
     throw new ScanError(
       `${site}: a className holds more than ${WORLD_CAP} conditions the guard reads`,
@@ -509,12 +714,17 @@ function worldResolve(tokens, merged, site = "") {
         ? [{ ...t, cond: false, ix: i }]
         : [],
     );
-    worlds.push(twResolve(present, merged));
+    worlds.push(
+      realWorld(
+        present,
+        merges.some((g) => g.every(holds)),
+      ),
+    );
   }
   const out = tokens.flatMap((t, i) => {
-    const seen = worlds.map((w) => w.find((x) => x.ix === i));
-    if (!worlds.some((w) => w.rendered.some((x) => x.ix === i))) return [];
-    const cond = guards[i].length > 0 || seen.some((x) => !x || x.cond);
+    const kept = worlds.map((w) => w.rendered.some((x) => x.ix === i));
+    if (!kept.includes(true)) return [];
+    const cond = guards[i].length > 0 || kept.includes(false);
     return [{ ...t, cond, guard: guards[i], src: i }];
   });
   out.worlds = worlds;
@@ -539,100 +749,37 @@ const gateOf = (mount, src) => ({
   },
 });
 
-const anyRead = (set, re, uncond = false) =>
-  set.some((t) => (!uncond || !t.cond) && re.test(readToken(t.tok)));
-const worldsOf = (set) => set.worlds ?? [set];
-/** The values a property may take in world `w`, from `decls` ranked by the
- *  cascade: a stylesheet-conditional member may not apply, so each one
- *  ranked above the first certain member stays possible, and `initial`
- *  when none is certain. */
-function possible(decls, initial) {
-  decls.sort((a, b) => b.rank - a.rank);
-  const out = new Set();
-  for (const d of decls) {
-    out.add(d.v);
-    if (!d.t.cond) {
-      for (const e of decls) if (e.rank === d.rank) out.add(e.v);
-      return out;
-    }
-  }
-  return out.add(initial);
-}
-/** In flow: no unconditional `hidden`, and some possible `position` that
- *  isn't `absolute` or `fixed` (an important rule beats a plain one, then
- *  the later-emitted rule wins, POS_GROUPS). */
-const inFlowWorld = (w) => {
-  if (anyRead(w, /^hidden$/, true)) return false;
-  const decls = w.flatMap((t) => {
-    const u = readToken(t.tok);
-    const r = posRank(t.tok);
-    if (!u || r < 0) return [];
-    const v = { "sr-only": "absolute", "not-sr-only": "static" }[u] ?? u;
-    return [{ v, rank: important(t.tok) ? r + POS_RULES : r, t }];
-  });
-  return [...possible(decls, "static")].some(
-    (v) => v !== "absolute" && v !== "fixed",
-  );
+/** A class set's worlds; a set nothing writes is one empty box. */
+const worldsOf = (set) => {
+  if (set.worlds) return set.worlds;
+  if (set.length) throw new Error("a class set read without its worlds");
+  return [{ rendered: [], box: {} }];
 };
+/** Whether a box is a scroll container (its automatic minimum height then
+ *  0): CSS Overflow 3 computes `visible` to `auto` and `clip` to `hidden`
+ *  beside an axis that is neither, so one `auto`, `scroll` or `hidden` axis
+ *  makes one. */
+const scrolls = (box) =>
+  [box["overflow-x"], box["overflow-y"]].some((v) =>
+    ["auto", "scroll", "hidden"].includes(v),
+  );
+const inFlowWorld = ({ box }) =>
+  box.display !== "none" && !["absolute", "fixed"].includes(box.position);
 const inFlow = (set) => worldsOf(set).some(inFlowWorld);
-/** The groups setting `overflow-x`/`-y` in Tailwind 4.3.5's emit order
- *  (measured): `.sr-only` sets both `hidden`, `.not-sr-only` both
- *  `visible`, and every rule of a group, important ones included, precedes
- *  the next group's: an important rule beats a plain one, and between equals
- *  the later group wins. */
-const AXIS_ORDER = ["sr", "not-sr", "overflow", "overflow-x", "overflow-y"];
-const axisValue = (t, axis) => {
-  const g = twGroup(t.tok);
-  const u = readToken(t.tok);
-  if (g === "sr") return "hidden";
-  if (g === "not-sr") return "visible";
-  if (g === "overflow") return u.slice(9);
-  return g === `overflow-${axis}` ? u.slice(11) : null;
-};
-/** The values `axis` may take in world `w` (`possible`). */
-const axisValues = (w, axis) =>
-  possible(
-    w.flatMap((t) => {
-      const v = axisValue(t, axis);
-      const k = AXIS_ORDER.indexOf(twGroup(t.tok));
-      if (v === null) return [];
-      return [{ v, rank: important(t.tok) ? k + AXIS_ORDER.length : k, t }];
-    }),
-    "visible",
-  );
-/** Whether the box is a scroll container in world `w` (its automatic
- *  minimum height then 0) whatever the conditional members do: CSS Overflow
- *  3 computes `visible` to `auto` and `clip` to `hidden` when the other axis
- *  is neither, so only both axes able to stay `visible` or `clip` fail. */
-const scrolls = (w) =>
-  !["x", "y"].every((axis) =>
-    [...axisValues(w, axis)].some((v) => v === "visible" || v === "clip"),
-  );
-/** A fill that sets the box's height: an important `sr-only`/`not-sr-only`
- *  sets `height: 1px`/`auto` `!important`, which beats a plain fill, while
- *  Tailwind 4.3.5 emits every fill spelling after both, so an important fill
- *  wins. */
-const fills = (w) => {
-  const pinned = w.some(
-    (t) =>
-      !t.cond &&
-      important(t.tok) &&
-      /^(?:not-)?sr-only$/.test(readToken(t.tok)),
-  );
-  return w.some(
-    (t) => FILL.test(readToken(t.tok)) && (important(t.tok) || !pinned),
-  );
-};
 // A box out of flow takes no space in the column, so it can't overflow it.
 const isRigid = (set) =>
   worldsOf(set).some(
     (w) =>
-      fills(w) && !anyRead(w, RELIEF, true) && !scrolls(w) && inFlowWorld(w),
+      w.box.height === "100%" &&
+      !computesToZero(w.box["min-height"]) &&
+      !scrolls(w.box) &&
+      inFlowWorld(w),
   );
 const isColumn = (set) =>
   worldsOf(set).some(
-    (w) =>
-      anyRead(w, /^(?:inline-)?flex$/) && anyRead(w, /^flex-col(?:-reverse)?$/),
+    ({ box }) =>
+      ["flex", "inline-flex"].includes(box.display) &&
+      ["column", "column-reverse"].includes(box["flex-direction"]),
   );
 
 const skipWs = (s, i) => {
@@ -1031,7 +1178,8 @@ function refuseUnlisted(f, { sf, root, v }) {
   visit(root);
 }
 
-/** Literal keyword tests: [truthy, nullish]. */
+/** Literal keyword tests: [truthy, nullish]; `undefined` only where the
+ *  file binds no such name (`bindsUndefined`). */
 const CONSTANT_TESTS = new Map([
   ["true", [true, false]],
   ["false", [false, false]],
@@ -1040,14 +1188,150 @@ const CONSTANT_TESTS = new Map([
 ]);
 /** The callees whose arguments a root call passes through as classes. */
 const MERGE_CALLEES = new Set(["cn", "clsx", "twMerge"]);
-/** The merge callees that read an object's keys and an array's members. */
+/** The merge callees that read an object's keys. */
 const OBJECT_MERGES = new Set(["cn", "clsx"]);
+/** The merge callees that flatten an array's members as arguments. */
+const ARRAY_MERGES = new Set(["cn", "clsx", "twMerge"]);
 const GLUED = " glued to a `${...}` value that adds text";
 const GLUED_UNREAD = " glued to a `${...}` value the scan doesn't read";
 const GLUED_FORWARD = " glued to a forward of the caller's className";
 const IN_SUBSTITUTION = " inside a `${...}`";
 const STRAY_OBJECT = " outside a `cn`/`clsx` value or another call's arguments";
-const STRAY_ARRAY = " outside a `cn`/`clsx` value";
+const STRAY_ARRAY = " outside a `cn`/`clsx`/`twMerge` value";
+const NESTED_FORWARD = " inside a merge call nested in the root's";
+
+/** The module each merge callee is imported from. */
+const MERGE_OWNERS = {
+  cn: "src/lib/utils",
+  clsx: "clsx",
+  twMerge: "tailwind-merge",
+};
+/** The module an import specifier names: an `@/` or relative one as its
+ *  src/ path, a package's as written. */
+const moduleOf = (f, from) =>
+  from.startsWith("@/")
+    ? `src/${from.slice(2)}`
+    : from.startsWith(".")
+      ? posix.normalize(posix.join(posix.dirname(f.rel), from))
+      : from;
+
+/** The merge function a call's callee names, `{ name, from }`: an
+ *  identifier's or a namespace import's (`u.cn`) member when its own module
+ *  exports it (`cn as cx` is `cn`; clsx's default export is `clsx`), an
+ *  identifier the file neither imports nor binds as its own text with no
+ *  `from`, else no name (a name the file binds itself is another call).
+ *  The one reading for class extraction and for whether a call merges. */
+function mergeCallee(f, callee) {
+  let imp = null;
+  if (ts.isIdentifier(callee)) {
+    if (bindsLocally(f, callee.text)) return { name: "", from: null };
+    imp = f.imports?.get(callee.text);
+    if (!imp) return { name: callee.text, from: null };
+  } else if (
+    ts.isPropertyAccessExpression(callee) &&
+    !callee.questionDotToken &&
+    ts.isIdentifier(callee.expression) &&
+    ts.isIdentifier(callee.name)
+  ) {
+    const ns = bindsLocally(f, callee.expression.text)
+      ? null
+      : f.imports?.get(callee.expression.text);
+    if (ns?.name === "*") imp = { name: callee.name.text, from: ns.from };
+  }
+  if (!imp) return { name: "", from: null };
+  const mod = moduleOf(f, imp.from);
+  const name = imp.name === "default" && mod === "clsx" ? "clsx" : imp.name;
+  return MERGE_OWNERS[name] === mod
+    ? { name, from: imp.from }
+    : { name: "", from: null };
+}
+
+/** Whether call `n` runs tailwind-merge: an imported `cn` or `twMerge`
+ *  (`mergeCallee`). */
+function mergesCall(f, n) {
+  if (n.questionDotToken) return false;
+  const { name, from } = mergeCallee(f, n.expression);
+  return from !== null && (name === "cn" || name === "twMerge");
+}
+
+/** The names the file declares as values (a parameter of a function with a
+ *  body, a destructured or declared name, a function, class, enum or
+ *  namespace, an import), and
+ *  those it declares other than by an import (`local`), in any scope. Read
+ *  once per file, on demand. */
+function bindersOf(f) {
+  if (f.binders) return f.binders;
+  const sf = ts.createSourceFile(
+    "file.tsx",
+    f.text,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  const K = ts.SyntaxKind;
+  const IMPORTS = new Set([
+    K.ImportClause,
+    K.ImportSpecifier,
+    K.NamespaceImport,
+  ]);
+  const BINDERS = new Set([
+    ...IMPORTS,
+    ...[K.VariableDeclaration, K.Parameter, K.BindingElement],
+    ...[K.FunctionDeclaration, K.FunctionExpression, K.ClassDeclaration],
+    ...[K.ClassExpression, K.ImportEqualsDeclaration, K.EnumDeclaration],
+    K.ModuleDeclaration,
+  ]);
+  const all = new Set();
+  const local = new Set();
+  const visit = (n) => {
+    if (
+      ts.isIdentifier(n) &&
+      BINDERS.has(n.parent?.kind) &&
+      n.parent.name === n &&
+      !(n.parent.kind === K.Parameter && !n.parent.parent.body)
+    ) {
+      all.add(n.text);
+      if (!IMPORTS.has(n.parent.kind)) local.add(n.text);
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  f.binders = { all, local };
+  return f.binders;
+}
+/** Whether the file declares a value named `undefined`, which shadows the
+ *  global a test would fold. */
+const bindsUndefined = (f) => bindersOf(f).all.has("undefined");
+/** Whether the file binds `name` other than by an import, in any scope (a
+ *  local `const cn`, a parameter, a shadowing declaration): a call to it is
+ *  then not the merge. The whole-file parse runs only where the name stands
+ *  anywhere but before `(` (`function cn(` included) outside an import. */
+/** Whether the word before `at`, past white space and an optional `*`, is
+ *  `function`. */
+const afterFunction = (code, at) => {
+  let j = at;
+  while (j > 0 && /\s/.test(code[j - 1])) j--;
+  if (code[j - 1] === "*") {
+    j--;
+    while (j > 0 && /\s/.test(code[j - 1])) j--;
+  }
+  return (
+    code.slice(j - 8, j) === "function" && !/[\w$]/.test(code[j - 9] ?? "")
+  );
+};
+function bindsLocally(f, name) {
+  const re = new RegExp(
+    `(?<![\\w$.])${name.replace(/\$/g, "\\$")}(?![\\w$])`,
+    "g",
+  );
+  const code = f.masked.replace(IMPORT, (m) => " ".repeat(m.length));
+  for (const m of code.matchAll(re)) {
+    const after = code.slice(m.index + name.length).match(/^\s*(.?)/)[1];
+    const call = after === "(" && !afterFunction(code, m.index);
+    if (!call) return bindersOf(f).local.has(name);
+  }
+  return false;
+}
 const MEMBER_OBJECT = " as a member object or call receiver";
 const ELEMENT_OBJECT = " as an element-access object";
 
@@ -1058,9 +1342,12 @@ const ELEMENT_OBJECT = " as an element-access object";
  *  template segment's token at the segment's first character; a forward's
  *  guard is null where it never renders. A node's `mode`: `value` renders as
  *  written, `test` and `opaque` give each token a fresh variable, `drop`
- *  never renders. Its place: `merged` is a `cn`/`clsx` value (an argument or
- *  a merged array's member, through `?:` results and final operands), `args`
- *  sits inside another call's arguments, `sub` inside a `${...}`. */
+ *  never renders. Its place: `merged` is a `cn`/`clsx` value and `arrays` a
+ *  `cn`/`clsx`/`twMerge` value (an argument or a member of an array there,
+ *  through `?:` results and final operands), `args` sits inside another
+ *  call's arguments, `sub` inside a `${...}`, `nest` inside a merge call
+ *  nested in the root's. A nested merge call's spans form one
+ *  `{ at, nest: { merge, spans } }` entry, resolved on its own. */
 function readClass(f, { sf, root, v }, writer) {
   const K = ts.SyntaxKind;
   const TIERS = new Map([
@@ -1088,8 +1375,9 @@ function readClass(f, { sf, root, v }, writer) {
     K.ArrayLiteralExpression,
   ]);
   const TABLES = new Set([K.ObjectLiteralExpression, K.ArrayLiteralExpression]);
-  const spans = [];
+  let spans = [];
   const forwards = [];
+  const mergedBy = [];
   const at = (n) => n.getStart(sf) + v;
   const refuse = (n, detail) => {
     throw unreadable(f, at(n), `\`${kindName(n.kind)}\`${detail}`);
@@ -1123,9 +1411,15 @@ function readClass(f, { sf, root, v }, writer) {
     ...st,
     mode: st.mode === "drop" ? "drop" : "opaque",
     merged: false,
+    arrays: false,
   });
   /** A place that never renders. */
-  const unseen = (st) => ({ ...st, mode: "drop", merged: false });
+  const unseen = (st) => ({
+    ...st,
+    mode: "drop",
+    merged: false,
+    arrays: false,
+  });
   const behind = (st, add) =>
     add === null
       ? { ...st, mode: "drop" }
@@ -1154,9 +1448,11 @@ function readClass(f, { sf, root, v }, writer) {
     const constant =
       ts.isNumericLiteral(n) || ts.isBigIntLiteral(n)
         ? [!zero(n), false]
-        : CONSTANT_TESTS.get(
-            ts.isIdentifier(n) ? n.text : ts.tokenToString(n.kind),
-          );
+        : ts.isIdentifier(n)
+          ? n.text !== "undefined" || !bindsUndefined(f)
+            ? CONSTANT_TESTS.get(n.text)
+            : undefined
+          : CONSTANT_TESTS.get(ts.tokenToString(n.kind));
     if (constant) return constant[nullish ? 1 : 0] === p ? [] : null;
     const key = plain(n) ? n.getText(sf).replace(/\s+/g, "") : `@${at(node)}`;
     return [[`${f.rel}:${writer}:${key}${nullish ? "??" : ""}`, p]];
@@ -1246,7 +1542,7 @@ function readClass(f, { sf, root, v }, writer) {
       case K.BigIntLiteral:
         return ADDS;
       case K.Identifier:
-        return n.text === "undefined" ? ADDS : OPAQUE;
+        return n.text === "undefined" && !bindsUndefined(f) ? ADDS : OPAQUE;
       case K.PrefixUnaryExpression:
         return n.operator === K.ExclamationToken ? OPAQUE : ADDS;
       default:
@@ -1369,6 +1665,7 @@ function readClass(f, { sf, root, v }, writer) {
             ? "test"
             : cur.mode,
       merged: false,
+      arrays: false,
     });
     if (!placed(st)) {
       walk(n.left, ahead(st, kind));
@@ -1430,6 +1727,7 @@ function readClass(f, { sf, root, v }, writer) {
   const walk = (n, st) => {
     const forward = forwardOf(n);
     if (forward) {
+      if (st.nest && st.mode !== "drop") refuse(n, NESTED_FORWARD);
       const guard = st.mode === "drop" ? null : guardIn(st);
       forwards.push({
         at: at(forward),
@@ -1469,19 +1767,38 @@ function readClass(f, { sf, root, v }, writer) {
       case K.BinaryExpression:
         return binary(n, st);
       case K.CallExpression: {
-        const callee = ts.isIdentifier(n.expression) ? n.expression.text : "";
+        const callee = mergeCallee(f, n.expression).name;
         const merges = MERGE_CALLEES.has(callee);
         const merged = OBJECT_MERGES.has(callee);
-        if (merges && placed(st) && st.callOpen && !n.questionDotToken) {
-          for (const arg of n.arguments) {
-            walk(arg, { ...st, callOpen: false, merged });
+        const arrays = ARRAY_MERGES.has(callee);
+        if (merges && placed(st) && !n.questionDotToken) {
+          const inner = { ...st, callOpen: false, merged, arrays };
+          if (st.callOpen) {
+            // The value renders through this merge where the call renders.
+            if (mergesCall(f, n)) mergedBy.push(guardIn(st));
+            for (const arg of n.arguments) walk(arg, inner);
+            return;
           }
+          // A merge call inside the root's merges on its own first, so only
+          // its survivors reach the root's (flattening it is not the same).
+          const outer = spans;
+          spans = [];
+          for (const arg of n.arguments) walk(arg, { ...inner, nest: true });
+          const nested = spans.sort((a, b) => a.at - b.at);
+          spans = outer;
+          const nest = { merge: mergesCall(f, n), spans: nested };
+          spans.push({ at: at(n), nest });
           return;
         }
         walk(n.expression, opaque(st));
         // A merge call's arguments stay its values; another call's are opaque.
         for (const arg of n.arguments) {
-          walk(arg, { ...opaque(st), merged, args: st.args || !merges });
+          walk(arg, {
+            ...opaque(st),
+            merged,
+            arrays,
+            args: st.args || !merges,
+          });
         }
         return;
       }
@@ -1501,10 +1818,9 @@ function readClass(f, { sf, root, v }, writer) {
         return object(n, st);
       case K.ArrayLiteralExpression:
         if (st.sub) refuse(n, IN_SUBSTITUTION);
-        if (!st.merged) refuse(n, STRAY_ARRAY);
-        for (const element of n.elements) {
-          walk(element, { ...opaque(st), merged: true });
-        }
+        if (!st.arrays) refuse(n, STRAY_ARRAY);
+        // A merge flattens an array's members as it does its arguments.
+        for (const element of n.elements) walk(element, st);
         return;
       case K.ArrowFunction:
         if (st.sub) refuse(n, IN_SUBSTITUTION);
@@ -1524,11 +1840,17 @@ function readClass(f, { sf, root, v }, writer) {
     mode: "value",
     callOpen: true,
     merged: false,
+    arrays: false,
     args: false,
     sub: false,
+    nest: false,
   });
   const bySource = (a, b) => a.at - b.at;
-  return { spans: spans.sort(bySource), forwards: forwards.sort(bySource) };
+  return {
+    spans: spans.sort(bySource),
+    forwards: forwards.sort(bySource),
+    merges: mergedBy,
+  };
 }
 
 /** The opening tag [from, end)'s top-level `{...x}` attributes, as className
@@ -1582,8 +1904,7 @@ function classInfo(f, node) {
       if (end > v && end <= e) {
         const parsed = parseClassExpr(f, v, end);
         refuseUnlisted(f, parsed);
-        ({ spans, forwards } = readClass(f, parsed, m.index));
-        merge = mergesClasses(f, masked, v, end);
+        ({ spans, forwards, merges: merge } = readClass(f, parsed, m.index));
       }
     }
     if (end <= v || end > e) {
@@ -1592,15 +1913,22 @@ function classInfo(f, node) {
       );
     }
     values++;
-    const own = [];
-    for (const { s: lit, cond, at, guard = [] } of spans) {
-      if (guard === null) continue;
-      for (const tok of lit.split(/\s+/)) {
-        if (tok) own.push({ tok, cond, at, guard });
-      }
-    }
-    tokens.push(...own);
     const site = `${f.rel}:${lineOf(text, m.index)}`;
+    const tokensOf = (list) =>
+      list.flatMap(({ s: lit, cond, at, guard = [], nest }) => {
+        if (nest) {
+          // Each survivor keeps its guard and renders in the root world
+          // whose values pick a nested world that holds it.
+          const inner = worldResolve(tokensOf(nest.spans), nest.merge, site);
+          return inner.map((t) => ({ ...t, at, gate: gateOf(inner, t.src) }));
+        }
+        if (guard === null) return [];
+        return lit
+          .split(/\s+/)
+          .flatMap((tok) => (tok ? [{ tok, cond, at, guard }] : []));
+      });
+    const own = tokensOf(spans);
+    tokens.push(...own);
     writers.push({ at: m.index, tokens: own, forwards, merge, site });
   }
   const spread = hasSpread(masked, s, e);
@@ -1617,22 +1945,6 @@ function classInfo(f, node) {
     style,
   };
   return node.cls;
-}
-
-/** Whether the `{…}` value at [v, end) is one call to tailwind-merge: `cn`
- *  imported from src/lib/utils, or `twMerge` from the package. */
-function mergesClasses(f, masked, v, end) {
-  const call = /^\{\s*([\w$]+)\s*\(/.exec(masked.slice(v, end));
-  if (!call) return false;
-  const close = matchBrace(masked, v + call[0].length - 1);
-  if (close < 0 || masked.slice(close + 1, end - 1).trim() !== "") return false;
-  const imp = f.imports.get(call[1]);
-  if (!imp) return false;
-  if (imp.from === "tailwind-merge") return imp.name === "twMerge";
-  const target = imp.from.startsWith("@/")
-    ? `src/${imp.from.slice(2)}`
-    : posix.normalize(posix.join(posix.dirname(f.rel), imp.from));
-  return imp.name === "cn" && target === "src/lib/utils";
 }
 
 /** The className the tag's LAST writer gives its box, `mount` being the
@@ -1690,13 +2002,11 @@ function transparent(f, node) {
   ) {
     return true;
   }
-  // Read on the resolved set, so a later display member that a merge keeps
-  // (or the stylesheet may apply) leaves the tag a box; read bare, so an
-  // important marker on either end still counts.
+  // Read on the resolved box with no mount: `contents` in every world.
   return (
     /^[a-z]/.test(n) &&
-    (effectiveClass(classInfo(f, node), null) ?? []).some(
-      (t) => !t.cond && readToken(t.tok) === "contents",
+    worldsOf(effectiveClass(classInfo(f, node), null) ?? []).every(
+      (w) => w.box.display === "contents",
     )
   );
 }
@@ -1971,7 +2281,8 @@ function bindingsOf(f) {
 const IMPORT = /\bimport\s+(type\s+)?([\w$\s,{}*]*?)\s*from\s*(["'])/g;
 
 /** Local name -> { from, name } for each value import (`default` for a
- *  default import); the specifier is read from the raw text. */
+ *  default import, `*` for a namespace); the specifier is read from the raw
+ *  text. */
 function importsOf(text, masked) {
   const map = new Map();
   for (const m of masked.matchAll(IMPORT)) {
@@ -1987,6 +2298,8 @@ function importsOf(text, masked) {
     }
     const def = /^\s*([\w$]+)/.exec(m[2].replace(/\{[^}]*\}/, ""));
     if (def) map.set(def[1], { from, name: "default" });
+    const ns = /\*\s*as\s+([\w$]+)/.exec(m[2]);
+    if (ns) map.set(ns[1], { from, name: "*" });
   }
   return map;
 }
@@ -2210,6 +2523,29 @@ function siblingSlots(f, slots, path, node) {
 /** Findings, rigid nodes by tag name and corpus counts. */
 function scan(files, { exempt = true } = {}) {
   const ix = index(files);
+  // Every build regenerates the whole stylesheet, so the class tokens of
+  // every tag compile in one; a tag that can't be read throws in the walk.
+  const toks = [];
+  const fileOf = new Map();
+  for (const f of ix.parsed) {
+    for (const node of f.nodes) {
+      try {
+        for (const { tok } of classInfo(f, node).tokens) {
+          toks.push(tok);
+          if (!fileOf.has(tok)) fileOf.set(tok, f.rel);
+        }
+      } catch (err) {
+        if (!(err instanceof ScanError)) throw err;
+      }
+    }
+  }
+  try {
+    compile(toks);
+  } catch (err) {
+    const rel = err instanceof ScanError && fileOf.get(err.token);
+    if (rel) throw new ScanError(`${rel}: ${err.message}`);
+    throw err;
+  }
   const findings = [];
   const rigidByTag = new Map();
   let rigid = 0;
@@ -2241,7 +2577,11 @@ function scan(files, { exempt = true } = {}) {
       const hostSets = anc ? classSets(ix, f, anc) : [];
       const ctx = {
         exempt,
-        spaceY: hostSets.some((s) => anyRead(s, /^space-y-/, true)),
+        spaceY: hostSets.some((s) =>
+          worldsOf(s).some((w) =>
+            w.rendered.some((t) => /^space-y-/.test(readToken(t.tok))),
+          ),
+        ),
       };
       const n = siblingSlots(f, host.slots, path, node).filter((s) =>
         slotCounts(ix, f, s, ctx),
@@ -3021,7 +3361,7 @@ test("F13: each unreadable construct fails closed with its own message", {
     kind(k, " outside a `cn`/`clsx` value or another call's arguments");
   const strayArray = kind(
     "ArrayLiteralExpression",
-    " outside a `cn`/`clsx` value",
+    " outside a `cn`/`clsx`/`twMerge` value",
   );
   const member = (k) => kind(k, " as a member object or call receiver");
   const table = (k) => kind(k, " as an element-access object");
@@ -3384,14 +3724,6 @@ test("F20: each value arm of a child expression is a slot alternative", {
   }
 });
 
-/** `twResolve` over a space-separated class string, `?` marking a
- *  stylesheet-conditional token. */
-const resolve = (classes, merged) =>
-  twResolve(
-    classes.split(" ").map((tok) => ({ tok, cond: false })),
-    merged,
-  ).map((t) => t.tok + (t.cond ? "?" : ""));
-
 test("F21: an h-full box that is itself out of flow is not rigid", {
   skip: scanSkip,
 }, () => {
@@ -3408,7 +3740,8 @@ test("F21: an h-full box that is itself out of flow is not rigid", {
     6,
   );
   fails(CN + host('<div className={cn("hidden h-full", "flex")}>b</div>'), 6);
-  fails(host('<div className="hidden flex h-full">b</div>'));
+  // Unmerged, Tailwind 4.3.5 emits `.hidden` after `.flex`: no display.
+  passes(host('<div className="hidden flex h-full">b</div>'));
   fails(host('<div className="md:hidden h-full">b</div>'));
   fails(paneMount("flex", 'cn("hidden h-full", className)'), 6);
   // A later `sr-only` drops the merge's earlier fill; a later `not-sr-only`
@@ -3473,39 +3806,6 @@ test("F21: an h-full box that is itself out of flow is not rigid", {
   passes(
     host('<div className={`h-full absolute ${open ? "fixed" : ""}`}>b</div>'),
   );
-  // The model's outputs, `?` marking a stylesheet-conditional token.
-  for (const [classes, modes, want] of [
-    ["h-full sr-only", "cn", ["sr-only"]],
-    ["absolute sr-only", "cn", ["sr-only"]],
-    ["size-full sr-only", "cn", ["sr-only"]],
-    ["overflow-auto sr-only", "cn", ["sr-only"]],
-    ["sr-only h-full", "both", ["sr-only", "h-full"]],
-    ["h-full sr-only", "literal", ["h-full", "sr-only"]],
-    ["sr-only absolute", "both", ["sr-only", "absolute"]],
-    ["not-sr-only absolute", "both", ["not-sr-only", "absolute"]],
-    ["absolute not-sr-only", "both", ["absolute", "not-sr-only"]],
-    ["sr-only not-sr-only", "cn", ["not-sr-only"]],
-    ["not-sr-only sr-only", "cn", ["sr-only"]],
-    ["sr-only not-sr-only", "literal", ["sr-only", "not-sr-only"]],
-    ["not-sr-only sr-only", "literal", ["not-sr-only", "sr-only"]],
-    ["h-full sr-only not-sr-only", "cn", ["h-full", "not-sr-only"]],
-    ["sr-only !h-full", "both", ["sr-only", "!h-full"]],
-    ["!sr-only h-full", "both", ["!sr-only", "h-full"]],
-    ["size-4 h-full", "cn", ["size-4?", "h-full?"]],
-    ["overflow-y-auto overflow-hidden", "cn", ["overflow-hidden"]],
-    ["h-4 size-4 h-full", "cn", ["size-4?", "h-full?"]],
-    // Two kept position utilities: the later-emitted rule wins.
-    ["absolute relative", "literal", ["relative"]],
-    ["relative absolute", "literal", ["relative"]],
-    ["fixed sticky", "literal", ["sticky"]],
-    ["absolute fixed", "literal", ["fixed"]],
-    ["!sticky absolute!", "literal", ["absolute!"]],
-    ["!absolute !relative", "literal", ["!relative"]],
-    ["relative absolute", "cn", ["absolute"]],
-  ]) {
-    for (const merged of modes === "both" ? [true, false] : [modes === "cn"])
-      assert.deepEqual(resolve(classes, merged), want, `${classes} ${modes}`);
-  }
 });
 
 test("F22: contents is read after resolution, as a box's other classes are", {
@@ -3517,8 +3817,8 @@ test("F22: contents is read after resolution, as a box's other classes are", {
     6,
   );
   fails(paneMount("block h-full", 'cn("contents", className)'), 6);
-  // Unmerged, the stylesheet decides, so the tag may be a box.
-  fails(host('<div className="contents block h-full">b</div>'));
+  // Unmerged, Tailwind 4.3.5 emits `.contents` after `.block`: no box.
+  passes(host('<div className="contents block h-full">b</div>'));
   // A merged LAST `contents` still has no box: its children are climbed to.
   fails(
     CN +
@@ -3616,8 +3916,6 @@ test("F26: a reassigned let or var binding is read as an unknown child", {
   passes(bind("let", "  if (hint == null) void 0;\n"));
 });
 
-/** The installed tailwind-merge, or null where node_modules is absent (the
- *  guards job runs this file without it). */
 test("F27: each className construct the AST reader models reads per world", {
   skip: scanSkip,
 }, () => {
@@ -3651,8 +3949,9 @@ test("F27: each className construct the AST reader models reads per world", {
       'cn(["h-full", open ?.5 : "min-h-0"])',
       'cn("h-full min-h-0", ["p-2", open ?.5 : "x"])',
     ],
-    // Only a root merge call passes its arguments through: other calls,
-    // receivers, arrays and arrows hold conditional literals.
+    // Merge calls (the root's, and those nested in it, which render their
+    // own survivors) and the arrays they take pass their literals through;
+    // any other call, a receiver or an arrow holds conditional literals.
     ['cn("h-full", t("min-h-0"))', 'cn("h-full min-h-0", t("p-2"))'],
     ['cn("h-full", fn?.("min-h-0"))', 'cn("h-full min-h-0", fn?.("p-2"))'],
     [
@@ -4039,159 +4338,564 @@ test("F32: a `/` token Tailwind emits no rule for only merges", {
   );
 });
 
-let TW_MERGE = null;
-let skip = false;
-try {
-  ({ twMerge: TW_MERGE } = await import("tailwind-merge"));
-} catch (err) {
-  if (process.env.GD_EXPECT_DEPS || err?.code !== "ERR_MODULE_NOT_FOUND")
-    throw err;
-  skip =
-    "needs node_modules — frontend.yml's installed step is the enforced run";
-}
-
-test("the modelled groups agree with the installed tailwind-merge", {
-  skip,
+test("F33: a merge's survivors alone set the box, read through aliases, arrays and nested calls", {
+  skip: scanSkip,
 }, () => {
-  const probes = [
-    ...["block", "flex", "inline-flex", "grid", "hidden", "contents"],
-    ...["sr-only", "not-sr-only", "absolute", "relative", "fixed", "sticky"],
-    ...[
-      "overflow-auto",
-      "overflow-hidden",
-      "overflow-visible",
-      "overflow-clip",
-    ],
-    ...["overflow-y-auto", "overflow-y-scroll", "overflow-y-visible"],
-    ...["overflow-y-hidden", "overflow-y-clip", "overflow-scroll"],
-    ...["overflow-x-hidden", "overflow-x-clip", "overflow-x-visible"],
-    ...["overflow-x-scroll", "!overflow-x-auto!", "!overflow-auto!"],
-    ...["!min-h-0!", "!min-h-full!", "!sr-only!", "!relative!"],
-    ...["min-h-full/50", "min-h-screen/50", "min-h-[0]/50", "h-full/50"],
-    ...["overflow-visible/50", "overflow-y-visible/50", "relative/50"],
-    ...["flex/50", "sr-only/50", "h-1/2/3", "min-h-0/50"],
-    ...[
-      "overflow-x-auto",
-      "flex-col",
-      "flex-row",
-      "flex-col-reverse",
-      "flex-1",
-    ],
-    ...["min-h-0", "min-h-full", "min-h-screen", "min-h-none", "min-h-lh"],
-    ...["min-h-[10px]", "min-h-(--x)", "min-h-4", "min-h-0.5", "min-h-1/2"],
-    ...["min-h-dvh", "min-h-fit", "min-h-px", "h-full", "h-auto", "h-4"],
-    ...["h-px", "h-[3px]", "h-(--h)", "h-screen", "h-1/2", "h-fit", "h-lh"],
-    ...["h-svh", "size-full", "size-4", "size-auto", "w-full", "max-h-full"],
-    ...["h-foo", "min-h-foo", "overflow-foo", "md:min-h-full", "md:h-full"],
-  ];
-  const grouped = probes.filter((p) => twGroup(p));
-  assert.ok(grouped.length > 40, `${grouped.length} grouped probes`);
-  const misses = [];
-  for (const x of probes) {
-    for (const y of probes) {
-      if (x === y) continue;
-      const kept = new Set(TW_MERGE(`${x} ${y}`).split(" "));
-      const mine = new Set(
-        twResolve(
-          [
-            { tok: x, cond: false },
-            { tok: y, cond: false },
-          ],
-          true,
-        ).map((t) => t.tok),
-      );
-      for (const t of [x, y]) {
-        if (twGroup(t) && kept.has(t) !== mine.has(t))
-          misses.push(`${x} ${y}: ${t}`);
-      }
-    }
-  }
-  assert.deepEqual(misses, []);
-  // tailwind-merge keeps both members across importance; the stylesheet's
-  // `!important` decides, which the model applies.
-  assert.equal(TW_MERGE("min-h-0 !min-h-full"), "min-h-0 !min-h-full");
-  assert.deepEqual(
-    twResolve(
-      [
-        { tok: "min-h-0", cond: false },
-        { tok: "!min-h-full", cond: false },
-      ],
-      true,
-    ).map((t) => t.tok),
-    ["!min-h-full"],
-  );
-  const disagree = (classes) => {
-    const kept = new Set(TW_MERGE(classes).split(" "));
-    const mine = new Set(
-      resolve(classes, true).map((t) => t.replace(/\?$/, "")),
+  const merged = (args) => CN + host(`<div className={cn(${args})}>b</div>`);
+  const value = (head, e) => head + host(`<div className={${e}}>b</div>`);
+  const column = (parent) =>
+    CN +
+    host('<div className="h-full">b</div>').replace(
+      'className="flex h-full min-h-0 flex-col"',
+      `className={cn(${parent})}`,
     );
-    return classes
-      .split(" ")
-      .filter((t) => twGroup(t) && kept.has(t) !== mine.has(t))
-      .map((t) => `${classes}: ${t}`);
-  };
-  // Ordered triples: a member the merge drops removes nothing before it.
-  const trio = [
-    ...["sr-only", "not-sr-only", "absolute", "relative", "h-full", "h-4"],
-    ...["size-4", "size-full", "overflow-auto", "overflow-y-auto", "min-h-0"],
-    ...["flex", "hidden", "overflow-x-auto", "overflow-visible"],
-    ...["overflow-y-visible"],
-  ];
-  const triples = trio.flatMap((x) =>
-    trio.flatMap((y) =>
-      trio.flatMap((z) =>
-        x === y || y === z || x === z ? [] : [`${x} ${y} ${z}`],
-      ),
-    ),
-  );
-  assert.equal(triples.length, 3360);
-  assert.deepEqual(triples.flatMap(disagree), []);
-  // tailwind-merge merges `!x` and `x!` as one importance, as `important`
-  // reads them (across importance it keeps both, as the min-h pair shows).
-  const spellings = [
-    ...["!absolute", "absolute!", "!relative", "relative!", "!h-full"],
-    ...["h-full!", "!sr-only", "sr-only!", "not-sr-only!", "!h-4", "fixed!"],
-    ...["overflow-auto!", "!overflow-visible", "overflow-x-auto!"],
-    ...["overflow-y-visible!", "!overflow-y-auto", "!static", "static!"],
-    ...["!fixed", "!not-sr-only", "min-h-full/50!", "!min-h-full/50"],
-  ];
+  const ALIAS = 'import { cn as cx } from "@/lib/utils";\n';
+  const TM = 'import { twMerge as tm } from "tailwind-merge";\n';
+  const TW = 'import { twMerge } from "tailwind-merge";\n';
+  const CX = 'import { clsx as cx } from "clsx";\n';
+  const NS = 'import * as u from "@/lib/utils";\n';
+  const shadowed = (e) =>
+    CN +
+    host(`<div className={${e}}>b</div>`).replace(
+      "{ children }: { children?: React.ReactNode }",
+      "{ undefined }: { undefined: boolean }",
+    );
   assert.deepEqual(
-    spellings.flatMap((x) =>
-      spellings.flatMap((y) => (x === y ? [] : disagree(`${x} ${y}`))),
-    ),
-    [],
-  );
-  // The importance arm drops a member from the box but not from the string,
-  // so it still removes others, as in tailwind-merge.
-  assert.deepEqual(disagree("min-h-full min-h-0 !min-h-full"), [
-    "min-h-full min-h-0 !min-h-full: min-h-0",
-  ]);
-  // What a merge renders (`.rendered`, what a forward hands on) is
-  // tailwind-merge's output, read-group members in order.
-  const unrendered = (classes) => {
-    const ours = (list) => list.filter((t) => mergeGroup(t)).join(" ");
-    const mine = twResolve(
-      classes.split(" ").map((tok) => ({ tok, cond: false })),
-      true,
-    ).rendered.map((t) => t.tok);
-    const kept = TW_MERGE(classes).split(" ");
-    return ours(mine) === ours(kept) ? [] : [classes];
-  };
-  const pairs = (list) =>
-    list.flatMap((x) => list.flatMap((y) => (x === y ? [] : [`${x} ${y}`])));
-  assert.deepEqual(
-    [
-      ...pairs(probes),
-      ...triples,
-      ...pairs(spellings),
-      ...["h-full absolute! !relative", "min-h-full min-h-0 !min-h-full"],
-      ...["h-full min-h-0! min-h-full/50!", "h-full min-h-0! min-h-full/50"],
-      ...[
-        "h-full absolute sr-only/50",
-        "h-full hidden flex/50",
-        "min-h-0 min-h-1/2",
+    verdicts([
+      // A member the merge dropped sets nothing, however important.
+      [merged('"h-full", "h-4!", "h-full/50!"'), "fails"],
+      [merged('"h-4!", "h-full/50!", "h-full"'), "fails"],
+      [merged('"h-full", "size-4!", "size-full/50!"'), "fails"],
+      [merged('"size-full", "size-4!", "size-auto/50!"'), "fails"],
+      [merged('"size-full", "h-4!", "h-full/50!"'), "fails"],
+      [merged('"h-full", "h-4!", "sr-only/50!"'), "fails"],
+      [merged('"h-full", "h-4!", "size-auto/50!"'), "fails"],
+      [merged('"h-full", "!h-4", "!h-full/50"'), "fails"],
+      [
+        column(
+          '"flex h-full min-h-0", "flex-col", "flex-row!", "flex-row/50!"',
+        ),
+        "fails",
       ],
-    ].flatMap(unrendered),
+      [merged('"h-full min-h-0", "min-h-4!", "min-h-full/50!"'), "passes"],
+      [
+        merged(
+          '"h-full overflow-auto", "overflow-visible!", "overflow-visible/50!"',
+        ),
+        "passes",
+      ],
+      [
+        merged(
+          '"h-full overflow-y-auto", "overflow-y-visible!", "overflow-y-visible/50!"',
+        ),
+        "passes",
+      ],
+      [
+        merged(
+          '"h-full overflow-x-auto", "overflow-x-visible!", "overflow-visible/50!"',
+        ),
+        "passes",
+      ],
+      [merged('"sr-only", "sr-only!", "sr-only/50!", "h-full"'), "passes"],
+      [merged('"h-full absolute", "static!", "static/50!"'), "passes"],
+      [merged('"h-full hidden", "block!", "block/50!"'), "passes"],
+      // A kept important member still beats a plain one.
+      [merged('"h-full min-h-0", "min-h-4!"'), "fails"],
+      [merged('"h-full", open && "h-4!", "h-full/50!"'), "fails"],
+      // A merge callee is the member its import binds.
+      [value(ALIAS, 'cx("h-full min-h-0")'), "passes"],
+      [value(ALIAS, 'cx("h-full")'), "fails"],
+      [value(TM, 'tm("h-full min-h-0")'), "passes"],
+      [value(CX, 'cx("h-full min-h-0")'), "passes"],
+      [value(NS, 'u.cn("h-full min-h-0")'), "passes"],
+      [value(NS, 'u.cn("h-full")'), "fails"],
+      [value(NS, 'u.cn("h-full min-h-full", "min-h-0")'), "passes"],
+      // A merge flattens an array's members as it does its arguments.
+      [merged('["h-full min-h-0"]'), "passes"],
+      [merged('["h-full", "min-h-0"]'), "passes"],
+      [merged('"h-full", ["min-h-0"]'), "passes"],
+      [value(CN, 'clsx(["h-full min-h-0"])'), "passes"],
+      [value(TW, 'twMerge(["h-full", "min-h-0"])'), "passes"],
+      [merged('["h-full"]'), "fails"],
+      [value(TW, 'twMerge(["h-full"])'), "fails"],
+      [merged('"h-full", t(cn(["min-h-0"]))'), "fails"],
+      // A nested merge resolves on its own, and only its survivors merge on.
+      [merged('"h-full", cn("min-h-0")'), "passes"],
+      [merged('"h-full", clsx("min-h-0")'), "passes"],
+      [merged('"h-full", open && cn("min-h-0")'), "fails"],
+      [merged('"h-full", cn("absolute", "sr-only"), "not-sr-only"'), "fails"],
+      [
+        merged('"h-full", cn("absolute", open && "sr-only"), "not-sr-only"'),
+        "fails",
+      ],
+      [
+        merged(
+          '"h-full", cn("min-h-0", open && "min-h-full"), open && "min-h-0"',
+        ),
+        "passes",
+      ],
+      [merged('"h-full", "absolute", "sr-only", "not-sr-only"'), "passes"],
+      // A file binding `undefined` makes it a variable.
+      [shadowed('cn("h-full", undefined ? "p-2" : "min-h-0")'), "fails"],
+      [shadowed('cn("h-full", undefined || "min-h-0")'), "fails"],
+      [shadowed('cn("h-full", undefined ?? "min-h-0")'), "fails"],
+      [merged('"h-full", undefined ? "p-2" : "min-h-0"'), "passes"],
+    ]),
     [],
+  );
+  const refused = (text, re) =>
+    assert.throws(
+      () => check(text),
+      (e) => e instanceof ScanError && re.test(e.message),
+    );
+  refused(
+    paneMount("p-2", 'cn("h-full", cn("min-h-0", className))'),
+    /inside a merge call nested in the root's/,
+  );
+  refused(shadowed("`h-full${undefined}`"), /the scan doesn't read/);
+});
+
+test("F34: a merge reads per world from its own module, and only emitted rules set the box", {
+  skip: scanSkip,
+}, () => {
+  const merged = (args) => CN + host(`<div className={cn(${args})}>b</div>`);
+  const value = (head, e) => head + host(`<div className={${e}}>b</div>`);
+  const box = (cls) => host(`<div className="${cls}">b</div>`);
+  const header = (cls) =>
+    CN +
+    host('<div className="h-full">b</div>').replace(
+      '<header className="border-b">',
+      `<header className={${cls}}>`,
+    );
+  const CLSX = 'import clsx from "clsx";\n';
+  const CLSXN = 'import { clsx } from "clsx";\n';
+  const colOf = (args) =>
+    CN +
+    host('<div className="h-full">b</div>').replace(
+      'className="flex h-full min-h-0 flex-col"',
+      `className={cn(${args})}`,
+    );
+  const spaced = (args) =>
+    colOf(args).replace(
+      '      <header className="border-b">title</header>\n',
+      "      <span />\n",
+    );
+  const column =
+    CLSX +
+    host('<div className="h-full">b</div>').replace(
+      'className="flex h-full min-h-0 flex-col"',
+      'className={clsx("h-full min-h-0 flex-col", { flex: true })}',
+    );
+  assert.deepEqual(
+    verdicts([
+      // clsx's default export is clsx, however it is reached.
+      [column, "fails"],
+      [value(CLSX, 'clsx("h-full min-h-0")'), "passes"],
+      [value(CLSX, 'clsx("h-full", { hidden: true })'), "passes"],
+      [value(CLSX, 'clsx(["h-full", "min-h-0"])'), "passes"],
+      [value('import cx from "clsx";\n', 'cx("h-full min-h-0")'), "passes"],
+      [
+        value('import * as c from "clsx";\n', 'c.default("h-full min-h-0")'),
+        "passes",
+      ],
+      // A merge name imported from another module is any other call.
+      [
+        value(
+          'import { cn as cx } from "./fake";\n',
+          'cx("h-full", "min-h-0")',
+        ),
+        "fails",
+      ],
+      [
+        value('import * as x from "./fake";\n', 'x.cn("h-full", "min-h-0")'),
+        "fails",
+      ],
+      // A forward that never renders in a nested merge is read as nothing.
+      [
+        paneMount("p-2", 'cn("h-full min-h-0", cn(className ? "p-2" : "p-4"))'),
+        "passes",
+      ],
+      [
+        paneMount("p-2", 'cn("h-full min-h-0", cn(className && "p-2"))'),
+        "passes",
+      ],
+      [
+        paneMount("p-2", 'cn("h-full min-h-0", cn({ "p-2": className }))'),
+        "passes",
+      ],
+      [
+        paneMount(
+          "p-2",
+          'cn("h-full min-h-0", cn(className === "x" && "p-2"))',
+        ),
+        "passes",
+      ],
+      // A nested merge's own flag, position and order.
+      [value(CLSXN, 'clsx("h-full", clsx("min-h-4", "min-h-0"))'), "fails"],
+      [
+        merged('"h-full", clsx("absolute", "sr-only"), "not-sr-only"'),
+        "passes",
+      ],
+      [paneMount("min-h-0", 'cn("h-full", className, cn("min-h-4"))'), "fails"],
+      [
+        paneMount("min-h-4", 'cn("h-full", className, cn("min-h-0"))'),
+        "passes",
+      ],
+      [merged('"h-full", cn(`min-h-0 ${x ? "min-h-4" : ""}`)'), "fails"],
+      // A declared `undefined` is a variable too.
+      [
+        `${CN}const undefined = true;\n${host('<div className={cn("h-full", undefined ? "p-2" : "min-h-0")}>b</div>')}`,
+        "fails",
+      ],
+      // An important member Tailwind emits no rule for overrides nothing.
+      ...["!h-1.3", "h-1.3!", "!size-1.3", "!h-01", "h-1.50!", "!h-1e3"].map(
+        (t) => [merged(`"h-full ${t}"`), "fails"],
+      ),
+      ...["!h-0x10", "!h-01/2"].map((t) => [merged(`"h-full ${t}"`), "fails"]),
+      [merged('"size-full !h-1.3"'), "fails"],
+      [box("h-full !h-1.3"), "fails"],
+      [merged('"h-full min-h-0 !min-h-1.3"'), "passes"],
+      [merged('"h-full min-h-0 !min-h-[_]"'), "passes"],
+      [merged('"h-full !h-1.5"'), "passes"],
+      [merged('"h-full !h-1/2"'), "passes"],
+      // line-clamp drops display and overflow, and sets both itself.
+      [merged('"h-full overflow-auto", "line-clamp-none"'), "fails"],
+      [merged('"h-full hidden", "line-clamp-none"'), "fails"],
+      [header('cn("hidden", "line-clamp-2")'), "fails"],
+      [header('cn("line-clamp-2", "hidden")'), "passes"],
+      [merged('"h-full overflow-auto", "line-clamp-2"'), "passes"],
+      [merged('"h-full overflow-auto", "line-clamp-1.5"'), "fails"],
+      [merged('"h-full line-clamp-2"'), "passes"],
+      [merged('"h-full overflow-y-auto", "line-clamp-none"'), "passes"],
+      [box("h-full line-clamp-2 overflow-visible"), "fails"],
+      [box("h-full hidden line-clamp-none"), "passes"],
+      [box("h-full hidden !line-clamp-none"), "fails"],
+      // A merge call reached through `?:`, `&&`, parentheses or `!` merges
+      // in the worlds where it renders.
+      [
+        value(
+          CN,
+          'open ? cn("h-full overflow-y-auto", "overflow-visible") : "h-full min-h-0"',
+        ),
+        "fails",
+      ],
+      [
+        value(CN, 'open && cn("h-full overflow-y-auto", "overflow-visible")'),
+        "fails",
+      ],
+      [
+        value(CN, '(cn("h-full overflow-y-auto", "overflow-visible"))'),
+        "fails",
+      ],
+      [value(CN, 'cn("h-full overflow-y-auto", "overflow-visible")!'), "fails"],
+      [value(CN, '(cn("h-full min-h-4", "min-h-0"))'), "passes"],
+      [value(CN, 'open ? cn("h-full min-h-4", "min-h-0") : "p-2"'), "passes"],
+      [value(CN, 'open ? cn("p-2") : "h-full h-4"'), "fails"],
+      [
+        paneMount(
+          "overflow-visible",
+          'open ? cn("h-full overflow-y-auto", className) : "h-full min-h-0"',
+        ),
+        "fails",
+      ],
+      [
+        paneMount(
+          "p-2",
+          'open ? cn("h-full overflow-y-auto", className) : "h-full min-h-0"',
+        ),
+        "passes",
+      ],
+      // A merge call in a `||`/`??` test merges only where it renders, and
+      // a nested guard holds only where all its tests do.
+      [value(CN, 'cn(a && "p-2") || "h-full h-auto"'), "fails"],
+      [value(CN, 'cn("p-2") || "p-4"'), "passes"],
+      [value(CN, 'a ? (b ? cn("p-2") : "h-full h-auto") : ""'), "fails"],
+      [
+        value(CN, 'a ? (b ? cn("p-2") : "h-full min-h-4 min-h-0") : "p-2"'),
+        "fails",
+      ],
+      [
+        value(CN, 'open ? cn("h-full min-h-4", "min-h-0") : cn("p-2")'),
+        "passes",
+      ],
+      // A relative import reaches src/lib/utils; a name nothing imports or
+      // binds is read as written.
+      [
+        value(
+          'import { cn } from "../../lib/utils";\n',
+          'cn("h-full min-h-4", "min-h-0")',
+        ),
+        "passes",
+      ],
+      [value("", 'cn("h-full min-h-4", "min-h-0")'), "fails"],
+      // A merge name the file binds itself is another call.
+      [
+        value(
+          'import { clsx } from "clsx";\nimport { twMerge } from "tailwind-merge";\nconst cn = (...a: string[]) => twMerge(clsx(a));\n',
+          'cn("h-full overflow-y-auto", "overflow-visible")',
+        ),
+        "fails",
+      ],
+      [
+        value(
+          "const cn = (a: string, _b?: string) => a;\n",
+          'cn("h-full", "min-h-0")',
+        ),
+        "fails",
+      ],
+      [
+        value(
+          'import { extendTailwindMerge } from "tailwind-merge";\nconst twMerge = extendTailwindMerge({});\n',
+          'twMerge("h-full overflow-y-auto", "overflow-visible")',
+        ),
+        "fails",
+      ],
+      // The compiled box: a later `h-4` sets the height `size-full` set, a
+      // zero fraction or `[0px]` is a zero `min-height`, an `h-[100%]` fills,
+      // and `line-clamp-*` hides its own overflow where it wins the axis
+      // (Tailwind 4.3.5 emits `.overflow-visible` after it).
+      [merged('"size-full", "h-4"'), "passes"],
+      [merged('"h-full", "min-h-0/50"'), "passes"],
+      [merged('"h-full", "min-h-[0px]"'), "passes"],
+      [merged('"h-full", "h-[100%]"'), "fails"],
+      [box("h-full overflow-visible line-clamp-2"), "fails"],
+      [paneMount("line-clamp-2", 'cn("h-full", className)'), "passes"],
+      // A variant member is merged but never compiled.
+      [box("h-full md:min-h-0"), "fails"],
+      [merged('"h-full min-h-0", "md:min-h-4"'), "passes"],
+      // A keyframe animates; it never sets the static box.
+      [box("h-full animate-accordion-down"), "fails"],
+      [box("h-full min-h-0 animate-accordion-down"), "passes"],
+      [box("h-full min-h-0 animate-collapsible-up"), "passes"],
+      // A zero `min-height` takes a length unit or `%`, a zero fraction a
+      // non-zero denominator, a zero multiple exactly zero.
+      [merged('"h-full", "min-h-[0%]"'), "passes"],
+      [merged('"h-full", "min-h-[-0px]"'), "passes"],
+      [merged('"h-full", "min-h-[0dvh]"'), "passes"],
+      [merged('"h-full", "min-h-[calc(var(--spacing)*0)]"'), "passes"],
+      [merged('"h-full", "min-h-[calc(var(--spacing)*0.5)]"'), "fails"],
+      [merged('"h-full", "min-h-0/0"'), "fails"],
+      ...["0foo", "0fr", "0deg", "0s", "0x"].map((v) => [
+        merged(`"h-full", "min-h-[${v}]"`),
+        "fails",
+      ]),
+      // `block-size` and `min-block-size` fill the height slots.
+      [box("block-full"), "fails"],
+      [box("h-full min-block-0"), "passes"],
+      [box("h-full block-auto"), "passes"],
+      // A two-value `overflow` sets each axis.
+      [box("h-full [overflow:visible_auto]"), "passes"],
+      // A merged forward keeps each token's last occurrence.
+      [
+        CN +
+          host(
+            '<Pane className={cn("relative sr-only relative")} />',
+            'function Pane({ className }: { className?: string }) {\n  return <div className={cn(className, "h-full overflow-visible")}>pane</div>;\n}',
+          ),
+        "fails",
+      ],
+      // A host's `space-y-*` counts in any world it renders in.
+      [
+        spaced(
+          '"flex h-full min-h-0 flex-col space-y-2", dense && "space-y-1"',
+        ),
+        "fails",
+      ],
+      [spaced('"flex h-full min-h-0 flex-col", open && "space-y-2"'), "fails"],
+      [spaced('"flex h-full min-h-0 flex-col !space-y-2!"'), "passes"],
+      [spaced('"flex h-full min-h-0 flex-col"'), "passes"],
+      // A column reads `inline-flex` and `flex-col-reverse` too.
+      [colOf('"inline-flex h-full min-h-0 flex-col-reverse"'), "fails"],
+      [colOf('"flex h-full min-h-0 flex-row"'), "passes"],
+      // Conditions on tokens that never touch the box add no worlds.
+      [
+        value(
+          CN,
+          `cn("h-full", ${[...Array(11).keys()].map((i) => `a${i} && "font-bold"`).join(", ")})`,
+        ),
+        "fails",
+      ],
+      // A parameter of a bodiless signature binds nothing.
+      [
+        value(
+          `${CN}type F = (cn: string) => void;\ninterface I {\n  f(cn: string): void;\n}\ndeclare function g(cn: string): void;\n`,
+          'cn("h-full", "min-h-0")',
+        ),
+        "passes",
+      ],
+      // A local function named `cn`, however far from `function`.
+      [
+        value(
+          "function                cn(a: string, _b?: string) {\n  return a;\n}\n",
+          'cn("h-full", "min-h-0")',
+        ),
+        "fails",
+      ],
+    ]),
+    [],
+  );
+  // Eleven conditions on tokens that set the box still refuse.
+  assert.throws(
+    () =>
+      check(
+        value(
+          CN,
+          `cn("h-full", ${[...Array(11).keys()].map((i) => `a${i} && "min-h-${i + 1}"`).join(", ")})`,
+        ),
+      ),
+    (e) => e instanceof ScanError && /more than 10 conditions/.test(e.message),
+  );
+  // A declaration in the component's body shadows the imported `cn`.
+  fails(
+    CN +
+      host('<div className={cn("h-full", "min-h-0")}>b</div>').replace(
+        "  return (",
+        "  const cn = (a: string, _b?: string) => a;\n  return (",
+      ),
+    7,
+  );
+  const refused = (text) =>
+    assert.throws(
+      () => check(text),
+      (e) =>
+        e instanceof ScanError &&
+        /inside a merge call nested in the root's/.test(e.message),
+    );
+  refused(paneMount("p-2", 'cn("h-full", cn(className || "p-2"))'));
+  refused(paneMount("p-2", 'cn("h-full", cn(open ? className : "p-2"))'));
+});
+
+test("F35: the tool behaviour the verdicts rest on, a version canary", {
+  skip: scanSkip,
+}, () => {
+  const box = (cls) => host(`<div className="${cls}">b</div>`);
+  const merged = (args) => CN + host(`<div className={cn(${args})}>b</div>`);
+  const header = (cls) =>
+    CN +
+    host('<div className="h-full">b</div>').replace(
+      '<header className="border-b">',
+      `<header className={${cls}}>`,
+    );
+  // A tailwind-merge or tailwindcss upgrade that changes one of these
+  // behaviours turns its row red. The rows are a sample: F21, F22, F28 and
+  // F31 read emit order too.
+  assert.deepEqual(
+    verdicts([
+      // tailwind-merge 3.7.1: a later `sr-only` drops a position member.
+      [merged('"h-full! overflow-visible! relative", "sr-only"'), "passes"],
+      // Tailwind 4.3.5 emits `.hidden` after `.flex`.
+      [box("hidden flex h-full"), "passes"],
+      // Merged, `line-clamp-*` drops an earlier display member; it declares
+      // `overflow: hidden`.
+      [header('cn("hidden", "line-clamp-2")'), "fails"],
+      [box("h-full line-clamp-2"), "passes"],
+      // An important declaration beats a later plain one.
+      [box("h-full !overflow-auto overflow-visible"), "passes"],
+      // tailwind-merge files `min-h-full/50` under `min-h`, dropping
+      // `min-h-0`; Tailwind emits no rule for it.
+      [merged('"h-full min-h-0", "min-h-full/50"'), "fails"],
+    ]),
+    [],
+  );
+});
+
+test("F36: the resolver refuses what it can't attribute, each on its own compiler", {
+  skip: scanSkip,
+}, async () => {
+  // A refusal leaves its compiler holding the refused tokens, so each case
+  // gets a resolver of its own.
+  const real = async (extra) =>
+    resolver(
+      await tailwind.compile(
+        `@import "tailwindcss/utilities.css" layer(utilities);\n${extra}`,
+        { base: `${SLASHED}src`, loadStylesheet },
+      ),
+    );
+  const fake = (build, merge) => resolver({ build }, merge);
+  const refuses = (run, re) =>
+    assert.throws(run, (e) => e instanceof ScanError && re.test(e.message));
+  const tok = (t) => ({ tok: t, cond: false });
+  // A class the build with no tokens already emits owns its rules there.
+  // A utility with declarations of its own keeps its nested rules nested;
+  // one without is emitted flattened (`.odd > *`), which no class owns.
+  const inline = await real(
+    '@source inline("h-full");\n@utility kids { color: red; & > * { height: 100%; } &::before { height: 100%; } }',
+  );
+  assert.equal(realWorld([tok("h-full")], false, inline).box.height, "100%");
+  // A nested block styling a child or a pseudo-element is skipped.
+  assert.deepEqual(rulesOf("kids", inline), []);
+  // Under an at-rule, a second selector, a second `&`, a state or
+  // flattened, a read property throws, and again on the next build
+  // (nothing was committed).
+  const media = await real(
+    "@utility odd { @media (width >= 1px) { height: 100%; } }",
+  );
+  refuses(
+    () => compile(["odd"], media),
+    /sets height under `@layer utilities > @media \(width >= 1px\) > \.odd`/,
+  );
+  refuses(() => compile(["odd"], media), /sets height under/);
+  for (const rule of [
+    "color: red; &, & > * { height: 100%; }",
+    "color: red; & > a, b { height: 100%; }",
+    "color: red; & + & { height: 100%; }",
+    "color: red; &:where(.dark, .dark *) { height: 100%; }",
+    "color: red; &:not(.x, .y) { height: 100%; }",
+    "& > * { height: 100%; }",
+  ]) {
+    const one = await real(`@utility odd { ${rule} }`);
+    refuses(() => compile(["odd"], one), /sets height under/);
+  }
+  // Outside the utilities layer, and in the build with no tokens.
+  refuses(
+    () =>
+      compile(
+        ["a"],
+        fake((c) =>
+          c.length ? "@layer components { .a { height: 100%; } }" : "",
+        ),
+      ),
+    /sets height under `@layer components > \.a`/,
+  );
+  refuses(
+    () =>
+      compile(
+        ["a"],
+        fake(
+          () => "@layer utilities { .odd { @media (x) { height: 100%; } } }",
+        ),
+      ),
+    /sets height under `@layer utilities > \.odd > @media \(x\)`/,
+  );
+  // A changed stylesheet with no block added.
+  refuses(
+    () =>
+      compile(
+        ["a"],
+        fake((c) =>
+          c.length ? "@layer utilities {} " : "@layer utilities {}",
+        ),
+      ),
+    /changed for `a` with no rule added/,
+  );
+  // A rule a later build lacks.
+  const latest = (c) =>
+    `@layer utilities { ${c.map((x) => `.${x} { height: 100%; }`).join(" ")} }`;
+  const moving = fake(latest);
+  compile(["a"], moving);
+  compile(["b"], moving);
+  refuses(
+    () => realWorld([tok("a"), tok("b")], false, moving),
+    /`a`'s rule is missing/,
+  );
+  // A merge that returns a class it wasn't given.
+  refuses(
+    () =>
+      realWorld(
+        [tok("a")],
+        true,
+        fake(latest, () => "a z"),
+      ),
+    /a class it wasn't given/,
   );
 });

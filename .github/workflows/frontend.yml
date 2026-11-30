@@ -88,8 +88,8 @@ jobs:
       # seed factory, both over a real react-query cache.
       # markdown-url-attrs-allowlist reads dompurify's dist tag and attribute lists.
       # flex-column-rigid-fill parses className expressions with the installed
-      # typescript and checks its tailwind-merge conflict model against the
-      # installed package.
+      # typescript and resolves each box with the installed tailwind-merge and
+      # tailwindcss (compiling src/App.css).
       # check-enforced-node-suites.mjs fails any suite reading
       # process.env.GD_EXPECT_DEPS that this list leaves out.
       # This installed job is their one enforced run, and GD_EXPECT_DEPS turns an
