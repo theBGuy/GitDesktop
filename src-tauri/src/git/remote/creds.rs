@@ -260,7 +260,7 @@ mod tests {
         run, seeded_origin, temp_base,
     };
     use crate::git::runner::{TestGitEnv, TEST_GIT_HANG_GUARD};
-    use crate::source_scan::{lex_rust, Lex};
+    use crate::source_scan::{fn_body_open, lex_rust, Lex, Lexed};
 
     // --- The credential runner: auth-class fallback, rechecks, upstream repair, roster. ---
 
@@ -586,9 +586,10 @@ mod tests {
     /// column-0 `#[cfg(test)]` (further lines that are each one whole attribute, or hold
     /// only comments or white space, may follow it) is dropped, from that line through the
     /// in-code `}` matching its header's `{`, whatever its name, visibility or place in the
-    /// file; the rest of that line stays. An out-of-line `mod x;` and every other cfg(test)
-    /// item stay. Like a lex failure, it panics on a code line at column 0 between the
-    /// header and the close, and on a close off column 0 or with code after it.
+    /// file; the rest of that line stays, and the cut keeps its newlines, so every kept line
+    /// keeps its file line number. An out-of-line `mod x;` and every other cfg(test) item
+    /// stay. Like a lex failure, it panics on a code line at column 0 between the header and
+    /// the close, and on a close off column 0 or with code after it.
     fn production_text(source: &str) -> String {
         let source = source.replace("\r\n", "\n");
         let lexed = lex_rust(&source).unwrap_or_else(|e| panic!("{e}"));
@@ -635,6 +636,8 @@ mod tests {
                         );
                     }
                     production.push_str(&source[kept..starts[i]]);
+                    production
+                        .push_str(&"\n".repeat(source[starts[i]..close].matches('\n').count()));
                     kept = close + 1;
                     i = starts.partition_point(|&start| start < kept);
                     continue;
@@ -649,10 +652,24 @@ mod tests {
     /// Each column-0 fn in `text` (any visibility, async or not, on a column-0 code line, a
     /// comment or the close of a literal ahead of it included) with its body: the code view
     /// (comments blanked, literals kept) from its line through the line holding the in-code
-    /// `}` that matches the fn's first in-code `{`. A fn without that close panics.
-    fn column0_fns(text: &str) -> Vec<(String, String)> {
-        let lexed = lex_rust(text).unwrap_or_else(|e| panic!("{e}"));
+    /// `}` that matches its body's `{` (`fn_body_open`). `file` labels its panics.
+    fn column0_fns(file: &str, text: &str) -> Vec<(String, String)> {
+        let lexed = lex_rust(text).unwrap_or_else(|e| panic!("{file}: {e}"));
         let code = lexed.code_view();
+        column0_fn_spans(&lexed, file)
+            .into_iter()
+            .map(|(name, body)| (name, code[body].to_string()))
+            .collect()
+    }
+
+    /// `column0_fns` as byte ranges of `lexed`. A fn with a brace in its signature, a `;`
+    /// before any body (a declaration), no matching close, or code after the close on its
+    /// line panics with `file` and its line: rustfmt ends a fn's line at its close, so the
+    /// line then holds a second fn.
+    fn column0_fn_spans(lexed: &Lexed, file: &str) -> Vec<(String, std::ops::Range<usize>)> {
+        let code = lexed.code_view();
+        let masked = lexed.masked_view();
+        let number = |at: usize| code[..at].matches('\n').count() + 1;
         let line_end = |from: usize| code[from..].find('\n').map_or(code.len(), |n| from + n);
         let mut fns = Vec::new();
         for &start in lexed.line_starts() {
@@ -675,13 +692,22 @@ mod tests {
             if name.is_empty() || !rest[name.len()..].starts_with(['(', '<']) {
                 continue;
             }
-            let after = start + at + 3 + name.len();
-            let end = (after..code.len())
-                .find(|&k| code.as_bytes()[k] == b'{' && lexed.class(k) == Lex::Code)
-                .and_then(|open| lexed.matching_close(open))
-                .map(line_end)
-                .unwrap_or_else(|| panic!("`fn {name}` has no matching close"));
-            fns.push((name, code[start..end].to_string()));
+            let refused =
+                |why: &str| format!("{file}: `fn {name}` on line {}: {why}", number(start));
+            let open = match fn_body_open(&masked, start + at + 3 + name.len()) {
+                Ok(Some(open)) => open,
+                Ok(None) => panic!("{}", refused("a `;` comes before any body")),
+                Err(why) => panic!("{}", refused(why)),
+            };
+            let close = lexed
+                .matching_close(open)
+                .unwrap_or_else(|| panic!("{}", refused("no matching close")));
+            let end = line_end(close);
+            if !code[close + 1..end].trim().is_empty() {
+                let why = format!("code follows its close on line {}", number(close));
+                panic!("{}", refused(&why));
+            }
+            fns.push((name, start..end));
         }
         fns
     }
@@ -725,18 +751,41 @@ mod tests {
             && !body.contains("run_git_mutating_with_creds(")
     }
 
-    /// R2's predicate: a body naming `"push"` that spawns through a runner which never
-    /// re-reads a branch's refusal.
-    fn pushes_unrechecked(body: &str) -> bool {
-        body.contains("\"push\"")
-            && (body.contains("run_git_mutating_with_creds(")
-                || body.contains("run_git_with_creds_once("))
+    /// R2's predicate over the fn body at `body`: a literal token (a maximal Literal run)
+    /// whose text between its quotes is exactly `push`, plain or raw with any hashes, and a
+    /// call in code of a runner which never re-reads a branch's refusal. Text inside a
+    /// longer literal counts for neither, and escapes are not decoded: a `push` spelled with
+    /// one (`"pu\x73h"`, `"\u{70}ush"`, a `\`-newline continuation) is not seen.
+    fn pushes_unrechecked(lexed: &Lexed, masked: &str, body: std::ops::Range<usize>) -> bool {
+        let mut pushes = false;
+        let mut at = body.start;
+        while at < body.end && !pushes {
+            let from = at;
+            while at < body.end && lexed.class(at) == Lex::Literal {
+                at += 1;
+            }
+            if at == from {
+                at += 1;
+                continue;
+            }
+            let token = &lexed.text[from..at];
+            let unraw = token
+                .strip_prefix('r')
+                .map_or(token, |raw| raw.trim_matches('#'));
+            pushes = unraw.strip_prefix('"').and_then(|v| v.strip_suffix('"')) == Some("push");
+        }
+        let calls = &masked[body];
+        pushes
+            && (calls.contains("run_git_mutating_with_creds(")
+                || calls.contains("run_git_with_creds_once("))
     }
 
-    fn unrechecked_pushes(text: &str) -> Vec<String> {
-        column0_fns(text)
+    fn unrechecked_pushes(file: &str, text: &str) -> Vec<String> {
+        let lexed = lex_rust(text).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let masked = lexed.masked_view();
+        column0_fn_spans(&lexed, file)
             .into_iter()
-            .filter(|(_, body)| pushes_unrechecked(body))
+            .filter(|(_, body)| pushes_unrechecked(&lexed, &masked, body.clone()))
             .map(|(name, _)| name)
             .collect()
     }
@@ -745,11 +794,12 @@ mod tests {
     /// branch, and every other fn pairing `"push"` with a plain credentialed runner is one
     /// of the four `EXEMPT` ref pushes no branch refusal governs, over the production text
     /// of each file that calls one. Out of reach: a push in a file outside this list, an
-    /// argv built in a helper the scanned fn calls, and any indented fn (an impl-block
-    /// method, or one inside an inline module).
+    /// argv built in a helper the scanned fn calls, a value built by `concat!`,
+    /// `stringify!` or a `const`, and any indented fn (an impl-block method, or one inside
+    /// an inline module).
     #[test]
     fn branch_pushes_rerun_the_publishing_refusal_at_spawn() {
-        use crate::github::repo_meta::tests::wiring_body;
+        use crate::github::repo_meta::tests::{wiring_body, wiring_body_in};
         const EXEMPT: [&str; 4] = [
             "git_push_tag_core",
             "git_delete_tag_core",
@@ -875,16 +925,16 @@ mod tests {
             ("bitbucket.rs", bitbucket.clone()),
         ];
         let roster = [
-            (&ops, "push_pr_head", "head", 1),
-            (&pr, "gh_publish_push", "branch", 1),
-            (&pr, "gh_pr_create_core", "&head", 2),
-            (&gitlab, "publish_repo", "&branch", 1),
-            (&gitlab, "create_mr", "head", 1),
-            (&bitbucket, "create_pr", "head", 1),
-            (&bitbucket, "publish_repo", "&branch", 1),
+            ("ops.rs", &ops, "push_pr_head", "head", 1),
+            ("pr.rs", &pr, "gh_publish_push", "branch", 1),
+            ("pr.rs", &pr, "gh_pr_create_core", "&head", 2),
+            ("gitlab.rs", &gitlab, "publish_repo", "&branch", 1),
+            ("gitlab.rs", &gitlab, "create_mr", "head", 1),
+            ("bitbucket.rs", &bitbucket, "create_pr", "head", 1),
+            ("bitbucket.rs", &bitbucket, "publish_repo", "&branch", 1),
         ];
-        for (text, name, branch, count) in roster {
-            let body = wiring_body(text, name);
+        for (file, text, name, branch, count) in roster {
+            let body = wiring_body_in(file, text, name);
             assert!(roster_holds(&body, branch, count), "{name}:\n{body}");
         }
         // The branches/ entries must name every file in that folder, so a new seam cannot
@@ -949,11 +999,12 @@ mod tests {
             on_disk_remote,
             "the roster's remote/ entries plus EXCLUDED differ from the files in src/git/remote"
         );
-        let excluded_clean = |text: &str| column0_fns(&production_text(text)).is_empty();
+        let excluded_clean =
+            |file: &str, text: &str| column0_fns(file, &production_text(text)).is_empty();
         for name in EXCLUDED {
             let text = std::fs::read_to_string(git_dir.join("remote").join(name)).unwrap();
             assert!(
-                excluded_clean(&text),
+                excluded_clean(name, &text),
                 "src/git/remote/{name} holds a column-0 fn: move {name} from EXCLUDED to the roster"
             );
         }
@@ -979,8 +1030,8 @@ mod tests {
         let flag = |files: &[(&str, String)]| {
             let mut flagged = Vec::new();
             for (file, text) in files {
-                assert!(!column0_fns(text).is_empty(), "{file}: no fn read");
-                flagged.extend(unrechecked_pushes(text));
+                assert!(!column0_fns(file, text).is_empty(), "{file}: no fn read");
+                flagged.extend(unrechecked_pushes(file, text));
             }
             flagged
         };
@@ -1004,7 +1055,7 @@ mod tests {
             "m1: R1"
         );
         assert!(
-            unrechecked_pushes(&m1).contains(&"push_pr_head".to_string()),
+            unrechecked_pushes("m1", &m1).contains(&"push_pr_head".to_string()),
             "m1: R2"
         );
         // m2: a PR create re-checking the base instead of the head.
@@ -1019,10 +1070,10 @@ mod tests {
         // m3: a new push on the plain runner.
         let m3 =
             "async fn x() { run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await }";
-        assert_eq!(unrechecked_pushes(m3), ["x"], "m3: R2");
+        assert_eq!(unrechecked_pushes("m3", m3), ["x"], "m3: R2");
         // m4: an exempt body alone reads as exempt.
         let m4 = format!("{}\n}}\n", wiring_body(&ops, "git_push_tag_core"));
-        let m4_flagged = unrechecked_pushes(&m4);
+        let m4_flagged = unrechecked_pushes("m4", &m4);
         assert_eq!(m4_flagged, ["git_push_tag_core"], "m4");
         assert!(
             m4_flagged
@@ -1077,7 +1128,7 @@ mod tests {
         let mod_text = std::fs::read_to_string(git_dir.join("remote/mod.rs")).unwrap();
         let m10 = format!("fn planted() {{}}\n{mod_text}");
         assert_ne!(m10, mod_text, "m10 changed nothing");
-        assert!(!excluded_clean(&m10), "m10");
+        assert!(!excluded_clean("m10", &m10), "m10");
         // m11: two remote/ files' texts swapped under their labels are both reported.
         let mut m11 = files.clone();
         let (push, creds) = (at("remote/push.rs"), at("remote/creds.rs"));
@@ -1097,29 +1148,29 @@ mod tests {
         ] {
             let text = production_text(&format!("{source}{PLANTED}"));
             assert!(
-                unrechecked_pushes(&text).contains(&"planted".to_string()),
+                unrechecked_pushes(label, &text).contains(&"planted".to_string()),
                 "{label}"
             );
         }
         // g2: a column-0 `}` inside a string or comment ends no body, and a column-0 fn
         // spelled inside a comment or literal is no fn.
         let g2a = "async fn x() {\n    let s = \"\n}\n\";\n    run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await\n}\n";
-        assert_eq!(unrechecked_pushes(g2a), ["x"], "g2a");
+        assert_eq!(unrechecked_pushes("g2a", g2a), ["x"], "g2a");
         let g2b = g2a.replace("let s = \"\n}\n\";", "/*\n}\n*/");
         assert_ne!(g2b, g2a, "g2b changed nothing");
-        assert_eq!(unrechecked_pushes(&g2b), ["x"], "g2b");
+        assert_eq!(unrechecked_pushes("g2b", &g2b), ["x"], "g2b");
         for prefix in [
             "/*\nfn phantom() {}\n*/\n",
             "#[doc = \"\nfn phantom() {}\n\"]\nconst D: () = ();\n",
             "const S: &str = \"\nfn phantom() {}\n\";\n",
         ] {
             assert!(
-                excluded_clean(&format!("{prefix}{mod_text}")),
+                excluded_clean("g2c", &format!("{prefix}{mod_text}")),
                 "g2c: {prefix}"
             );
         }
         let names = |text: &str| -> Vec<String> {
-            column0_fns(text)
+            column0_fns("fixture", text)
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect()
@@ -1131,7 +1182,7 @@ mod tests {
     #[test]
     fn production_text_drops_exactly_the_test_modules() {
         let names = |text: &str| -> Vec<String> {
-            column0_fns(text)
+            column0_fns("fixture", text)
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect()
@@ -1195,7 +1246,8 @@ mod tests {
                 "#[cfg(test)]\n{between}mod tests {{\n    fn t() {{}}\n}}\nfn kept() {{}}\n"
             );
             let text = production_text(&c6);
-            if text != "\nfn kept() {}\n" {
+            let blank = "\n".repeat(c6.matches('\n').count() - 1);
+            if text != format!("{blank}fn kept() {{}}\n") {
                 wrong.push(format!("c6 {between:?}: {text:?}"));
             }
         }
@@ -1245,13 +1297,13 @@ mod tests {
                 format!("async fn pushy() {{\n{held}{push}fn kept() {{}}\n"),
             ),
         ] {
-            let got = unrechecked_pushes(&text);
+            let got = unrechecked_pushes(label, &text);
             if got != ["pushy"] {
                 wrong.push(format!("{label}: {got:?}"));
             }
         }
         let bodies: Vec<(String, String)> =
-            column0_fns("fn a() {}\nfn b() {\n    x();\n} // end\n");
+            column0_fns("fixture", "fn a() {}\nfn b() {\n    x();\n} // end\n");
         if bodies
             != [
                 ("a".to_string(), "fn a() {}".to_string()),
@@ -1260,6 +1312,191 @@ mod tests {
         {
             wrong.push(format!("bodies: {bodies:?}"));
         }
+        // A brace in the signature (in its brackets, parentheses or angles, or after a type
+        // macro's tight `!`), a `;` before any body and a second fn on the close's line each
+        // fail closed instead of reading another body or missing the push. A type macro
+        // spaced or commented before its `!` is read as the body (rustfmt tightens it).
+        let sig = "a brace in its signature";
+        let decl = "a `;` comes before any body";
+        for (label, header, want) in [
+            ("array length", "async fn pushy(_: [u8; { 1 + 1 }]) {", sig),
+            (
+                "const generic return",
+                "async fn pushy() -> Foo<{ 1 }> {",
+                sig,
+            ),
+            (
+                "where clause",
+                "async fn pushy<T>(t: T) where T: Tr<{ 1 }> {",
+                sig,
+            ),
+            (
+                "block at eol",
+                "async fn pushy(_: [u8; {\n    1\n}\n]) {",
+                sig,
+            ),
+            (
+                "block, then a comment",
+                "async fn pushy(_: [u8; { 1 } /*\n*/ ]) {",
+                sig,
+            ),
+            (
+                "block, then a line comment",
+                "async fn pushy(\n    _: [u8; {\n        1\n    } // c\n    ],\n) {",
+                sig,
+            ),
+            ("type macro", "async fn pushy() -> ty! {\n    u8\n}\n{", sig),
+            ("glued type macro", "fn pushy() -> m!{u8} {", sig),
+            (
+                "where, multi-line",
+                "async fn pushy<T>()\nwhere\n    T: Tr<{\n        1\n    }\n    >,\n{",
+                sig,
+            ),
+            ("bodyless, then a fn", "fn a(); fn pushy() {", decl),
+            (
+                "extern decl",
+                "extern \"C\" {\nfn ext();\n}\nasync fn pushy() {",
+                decl,
+            ),
+            ("trait decl", "trait T {\nfn d();\nfn pushy() {", decl),
+            (
+                "two fns on a line",
+                "fn a() {} async fn pushy() {",
+                "code follows",
+            ),
+        ] {
+            let text = format!("{header}\n{push}");
+            let got = std::panic::catch_unwind(|| unrechecked_pushes("fixture", &text));
+            match got.map_err(|e| e.downcast_ref::<String>().cloned()) {
+                Err(Some(message))
+                    if message.starts_with("fixture: `fn ") && message.contains(want) => {}
+                other => wrong.push(format!("{label}: {other:?}")),
+            }
+        }
+        let second = "fn a() {\n}\nfn pushy(_: [u8; {\n1\n}\n]) {";
+        let got = std::panic::catch_unwind(|| {
+            unrechecked_pushes("fixture", &format!("{second}\n{push}"))
+        });
+        if got
+            .map_err(|e| e.downcast_ref::<String>().cloned())
+            .err()
+            .flatten()
+            != Some(format!("fixture: `fn pushy` on line 3: {sig}"))
+        {
+            wrong.push("second fn's signature brace".to_string());
+        }
+        for (label, header) in [
+            ("never type", "fn pushy() -> ! {"),
+            (
+                "nested generics and a where clause",
+                "fn pushy<T: Iterator<Item = u8>>(t: T) -> Vec<u8>\nwhere\n    T: Send,\n{",
+            ),
+            ("shift in an array length", "fn pushy(_: [u8; 1 << 2]) {"),
+        ] {
+            let got = unrechecked_pushes(label, &format!("{header}\n{push}"));
+            if got != ["pushy"] {
+                wrong.push(format!("{label}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "fixture: `fn b` on line 2: code follows its close on line 2")]
+    fn column0_fns_refuse_code_after_a_close() {
+        column0_fns("fixture", "fn a() {}\nfn b() {} fn c() {\n    push();\n}\n");
+    }
+
+    /// A refusal past a test module the cut dropped names the file and the fn's file line.
+    #[test]
+    #[should_panic(expected = "x.rs: `fn b` on line 6: code follows its close on line 6")]
+    fn column0_refusals_name_the_file_and_its_line() {
+        let source =
+            "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\nfn b() {} fn c() {\n}\n";
+        column0_fns("x.rs", &production_text(source));
+    }
+
+    /// Runner names and `"push"` count only in code and as a whole string token, so text
+    /// inside a longer literal neither flags a fn nor hides a real push.
+    #[test]
+    fn unrechecked_pushes_read_only_code_calls_and_whole_push_tokens() {
+        let call = "run_git_mutating_with_creds(s, r, &[], &[\"push\"], T)";
+        let mut wrong = Vec::new();
+        for (label, text, want) in [
+            (
+                "comment-led line in a raw string",
+                format!("fn help() {{ let _ = r#\"\n// {call}\n\"#; }}\n"),
+                &[][..],
+            ),
+            (
+                "one-line raw string",
+                format!("fn help() {{ let _ = r#\"{call}\"#; }}\n"),
+                &[],
+            ),
+            (
+                "runner name in a string",
+                "fn named() {\n    let _ = \"run_git_mutating_with_creds(\";\n    git(&[\"push\"]);\n}\n"
+                    .to_string(),
+                &[],
+            ),
+            (
+                "push inside a longer literal",
+                "fn mixed() {\n    let _ = r#\"say \"push\" here\"#;\n    run_git_mutating_with_creds(s, r, &[], &[\"fetch\"], T).await\n}\n"
+                    .to_string(),
+                &[],
+            ),
+            (
+                "real push",
+                format!("fn real() {{\n    {call}.await\n}}\n"),
+                &["real"],
+            ),
+            (
+                "real push beside a decoy",
+                format!("fn both() {{\n    let _ = r#\"{call}\"#;\n    {call}.await\n}}\n"),
+                &["both"],
+            ),
+        ] {
+            let got = unrechecked_pushes(label, &text);
+            if got != want {
+                wrong.push(format!("{label}: {got:?}"));
+            }
+        }
+        // A token's value counts once its raw prefix with its hashes and then its quotes are
+        // stripped: a raw `push` flags; a prefix, suffix, escaped quote or second quote keeps
+        // the token out; and the run is the whole literal, wherever it sits. Escapes are not
+        // decoded, so a `push` spelled with one is not seen (see `pushes_unrechecked`).
+        let argv = |argv: &str| {
+            format!(
+                "fn p() {{\n    run_git_mutating_with_creds(s, r, &[], &[{argv}], T).await\n}}\n"
+            )
+        };
+        let beside = |line: &str| {
+            format!("fn p() {{\n    {line}\n    run_git_mutating_with_creds(s, r, &[], &[\"fetch\"], T).await\n}}\n")
+        };
+        for (label, text, want) in [
+            ("raw", argv("r\"push\""), &["p"][..]),
+            ("raw, one hash", argv("r#\"push\"#"), &["p"]),
+            ("raw, two hashes", argv("r##\"push\"##"), &["p"]),
+            ("last of a line", beside("let a = [\"o\",\"push\"];"), &["p"]),
+            ("after a char quote", beside("let _ = ('\"', \"push\");"), &["p"]),
+            (
+                "after a lifetime",
+                "fn p<'a>() {\n    let _: &'a str = \"push\";\n    run_git_mutating_with_creds(s, r, &[], &[\"fetch\"], T).await\n}\n"
+                    .to_string(),
+                &["p"],
+            ),
+            ("byte string", argv("b\"push\""), &[]),
+            ("suffix", beside("m!(\"push\"x);"), &[]),
+            ("escaped quote before", beside("let _ = \"say \\\"push\";"), &[]),
+            ("escaped quotes around", beside("let _ = \"\\\"push\\\"\";"), &[]),
+            ("raw, quoted inside", beside("let _ = r#\"\"push\"\"#;"), &[]),
+            ("comment", beside("// \"push\""), &[]),
+        ] {
+            let got = unrechecked_pushes(label, &text);
+            if got != want {
+                wrong.push(format!("{label}: {got:?}"));
+            }
+        }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
@@ -1267,8 +1504,18 @@ mod tests {
     /// column-0 fn after it is never read as part of the module.
     #[test]
     #[should_panic(expected = "`mod tests {` closes on line 4, not with a lone column-0 `}`")]
-    fn production_text_refuses_column0_code_inside_a_test_module() {
+    fn production_text_refuses_a_test_module_closing_off_column_0() {
         production_text("#[cfg(test)]\nmod tests {\n    fn t() {}\n    }\npub fn pushy() {\n    run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await\n}\n");
+    }
+
+    /// A column-0 close of something nested inside a test module fails the cut closed at
+    /// that line, before the module's own close is read.
+    #[test]
+    #[should_panic(expected = "column-0 code on line 4 inside `mod tests {`")]
+    fn production_text_refuses_column0_code_inside_a_test_module() {
+        production_text(
+            "#[cfg(test)]\nmod tests {\n    mod inner {\n}\n    fn leaked() {}\n}\nfn kept() {}\n",
+        );
     }
 
     /// `push -u` that loses `.git/config.lock` exits 0 with the push landed and the

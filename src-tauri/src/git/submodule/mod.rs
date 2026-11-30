@@ -1768,8 +1768,9 @@ mod tests {
     /// when it opens a test module twice, when the in-code `}` matching that module's `{`
     /// is missing or off column 0, when column-0 text sits inside the module or code
     /// follows it, when its production text pulls in other source (`include!`, a `path`
-    /// attribute), or when a file other than mod.rs holds a `mod child_repo`. Every check reads code through the lexer's
-    /// mask, so a comment or literal neither trips one nor hides code from it.
+    /// attribute), or when a file other than mod.rs holds a `mod child_repo`. Every check
+    /// reads code through the lexer's mask, so a comment or literal neither trips one nor
+    /// hides code from it.
     fn scanned_text(label: &str, source: &str) -> Result<String, String> {
         let source = source.replace("\r\n", "\n");
         let lexed = lex_rust(&source).map_err(|error| format!("{label}: {error}"))?;
@@ -1789,7 +1790,7 @@ mod tests {
             [(marker, header)] => {
                 let close = lexed
                     .matching_close(header + "mod tests ".len())
-                    .ok_or_else(|| format!("{label}: its test module has no column-0 close"))?;
+                    .ok_or_else(|| format!("{label}: its test module has no matching close"))?;
                 let inside = starts
                     .iter()
                     .any(|&start| start > header && start < close && lexed.starts_code(start));
@@ -2154,8 +2155,8 @@ mod tests {
             "c4 x2"
         );
         // A comment after the module or inside it keeps the cut, whatever it holds; code
-        // after one fails it, and a string that holds the module's only column-0 `}` leaves
-        // the module unclosed.
+        // after one fails it, and a string that holds the module's only column-0 `}` moves
+        // its close into the code after the string, which fails it too.
         let lf = mod_rs.replace("\r\n", "\n");
         let inside = lf.replacen(marker, &format!("{marker}\n// inside"), 1);
         for (noted, name) in [

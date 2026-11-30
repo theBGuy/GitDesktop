@@ -244,23 +244,58 @@ pub(crate) fn transfer_destination(value: &str) -> Option<String> {
 pub(crate) mod tests {
     use super::*;
 
-    /// The body of the first in-code `fn {name}(`, comment text removed: a line left with
-    /// only white space is dropped, and one that kept code loses its trailing white space.
-    /// It ends before the first later line that starts with an in-code `}`, so a column-0
-    /// `}` in a string or comment never cuts it.
+    /// The body of the first in-code `fn {name}(` that has one, comment text removed: a line
+    /// left with only white space is dropped, and one that kept code loses its trailing white
+    /// space. A header a `;` ends before any body (a trait or extern declaration) is skipped.
+    /// It ends before the in-code `}` matching the body's `{` (`fn_body_open`; before that
+    /// close's line when only white space leads it), so a `}` in a string or comment never
+    /// cuts it. A brace in the signature, a missing close, code after the close on its line
+    /// (a second fn there) and no header with a body each panic, led by the call site that
+    /// read the text; `wiring_body_in` names its file instead.
+    #[track_caller]
     pub(crate) fn wiring_body(source: &str, name: &str) -> String {
-        use crate::source_scan::Lex;
+        let file = format!("text read at {}", std::panic::Location::caller());
+        wiring_body_in(&file, source, name)
+    }
+
+    /// `wiring_body` with its panics led by `file`, the file `source` was read from.
+    pub(crate) fn wiring_body_in(file: &str, source: &str, name: &str) -> String {
+        use crate::source_scan::{fn_body_open, Lex};
         let source = source.replace("\r\n", "\n");
-        let lexed = crate::source_scan::lex_rust(&source).unwrap_or_else(|e| panic!("{e}"));
+        let lexed = crate::source_scan::lex_rust(&source).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let (code, masked) = (lexed.code_view(), lexed.masked_view());
+        let number = |at: usize| code[..at].matches('\n').count() + 1;
         let header = format!("fn {name}(");
-        let start = source
-            .match_indices(&header)
-            .map(|(at, _)| at)
-            .find(|&at| (at..at + header.len()).all(|k| lexed.class(k) == Lex::Code))
-            .unwrap_or_else(|| panic!("no `{header}` in code"));
-        let end = lexed
-            .column0_close_after(start)
-            .map_or(source.len(), |close| close - 1);
+        let mut body = None;
+        for (at, _) in source.match_indices(&header) {
+            if !(at..at + header.len()).all(|k| lexed.class(k) == Lex::Code) {
+                continue;
+            }
+            match fn_body_open(&masked, at + header.len() - 1) {
+                Ok(Some(open)) => {
+                    body = Some((at, open));
+                    break;
+                }
+                Ok(None) => {}
+                Err(why) => panic!("{file}: `{header}` on line {}: {why}", number(at)),
+            }
+        }
+        let (start, open) =
+            body.unwrap_or_else(|| panic!("{file}: no `{header}` with a body in code"));
+        let close = lexed
+            .matching_close(open)
+            .unwrap_or_else(|| panic!("{file}: `{header}` has no matching close"));
+        let line_start = code[..close].rfind('\n').map_or(0, |n| n + 1);
+        let line_end = code[close..].find('\n').map_or(code.len(), |n| close + n);
+        if !code[close + 1..line_end].trim().is_empty() {
+            let number = number(close);
+            panic!("{file}: `{header}`: code follows its close on line {number}");
+        }
+        let end = if line_start > start && code[line_start..close].trim().is_empty() {
+            line_start - 1
+        } else {
+            code[..close].trim_end().len()
+        };
         let mut at = start;
         let mut lines = Vec::new();
         for line in source[start..end].lines() {
@@ -347,6 +382,158 @@ pub(crate) mod tests {
     fn wiring_bodies_end_at_their_own_close() {
         let source = "fn first() {\n    let _ = stringify!(r#r\"\\\"\");\n}\n// \"\nfn second() {\n    forbidden();\n}\n";
         assert!(!wiring_body(source, "first").contains("forbidden()"));
+        let mut wrong = Vec::new();
+        let evict = "invalidate_stack_memo_after(&slug, &result);";
+        for (label, source, want) in [
+            (
+                "one-line fn",
+                format!("fn write() {{ inner() }}\nfn other() {{\n    {evict}\n}}\n"),
+                "fn write() { inner()",
+            ),
+            (
+                "trait declaration, then its impl",
+                format!(
+                    "pub trait Forge {{\n    fn write(&self);\n}}\n\nimpl Forge for X {{\n    fn write(&self) {{\n        inner();\n    }}\n\n    fn other(&self) {{\n        {evict}\n    }}\n}}\n"
+                ),
+                "fn write(&self) {\n        inner();",
+            ),
+            (
+                "extern declaration, then a later body",
+                format!(
+                    "extern \"C\" {{\n    fn write(x: u8);\n}}\nfn other() {{\n    {evict}\n}}\nfn write(x: u8) {{\n    inner();\n}}\n"
+                ),
+                "fn write(x: u8) {\n    inner();",
+            ),
+            (
+                "never type",
+                format!("fn write() -> ! {{\n    {evict}\n}}\n"),
+                "fn write() -> ! {\n    invalidate_stack_memo_after(&slug, &result);",
+            ),
+            (
+                "where clause",
+                format!("fn write(t: u8)\nwhere\n    u8: Copy,\n{{\n    {evict}\n}}\n"),
+                "fn write(t: u8)\nwhere\n    u8: Copy,\n{\n    invalidate_stack_memo_after(&slug, &result);",
+            ),
+            (
+                "closure return type",
+                format!("fn write() -> impl Fn(u8) -> u8 {{\n    {evict}\n    |x| x\n}}\n"),
+                "fn write() -> impl Fn(u8) -> u8 {\n    invalidate_stack_memo_after(&slug, &result);\n    |x| x",
+            ),
+            (
+                "indented method",
+                format!(
+                    "impl X {{\n    fn write() {{\n        inner();\n    }}\n    fn other() {{\n        {evict}\n    }}\n}}\n"
+                ),
+                "fn write() {\n        inner();",
+            ),
+        ] {
+            let body = wiring_body(&source, "write");
+            if body != want {
+                wrong.push(format!("{label}: {body:?}"));
+            }
+        }
+        // A brace in the signature (a type macro's only after a tight `!`), a name whose
+        // every header is a declaration and a second fn on the close's line each fail closed
+        // instead of reading another body. A type macro spaced or commented before its `!` is
+        // read as the body (rustfmt tightens it).
+        let sig = "a brace in its signature";
+        let none = "no `fn write(` with a body in code";
+        for (label, source, want) in [
+            (
+                "signature brace",
+                format!("fn write(_: [u8; {{ 1 }}]) {{\n    {evict}\n}}\n"),
+                sig,
+            ),
+            (
+                "signature block at eol",
+                format!("fn write(_: [u8; {{\n    1\n}}\n]) {{\n    {evict}\n}}\n"),
+                sig,
+            ),
+            (
+                "signature block, then a line comment",
+                format!("fn write(\n    _: [u8; {{\n        1\n    }} // c\n    ],\n) {{\n    {evict}\n}}\n"),
+                sig,
+            ),
+            (
+                "extern declaration only",
+                format!("extern \"C\" {{\n    fn write(x: u8);\n}}\nfn other() {{\n    {evict}\n}}\n"),
+                none,
+            ),
+            (
+                "column-0 trait declaration only",
+                format!("trait T {{\nfn write(&self);\n}}\nfn other() {{\n    {evict}\n}}\n"),
+                none,
+            ),
+            (
+                "two fns on a line",
+                format!("fn write() {{ inner() }} fn other() {{\n    {evict}\n}}\n"),
+                "code follows",
+            ),
+        ] {
+            let got = std::panic::catch_unwind(|| wiring_body(&source, "write"));
+            match got.map_err(|e| e.downcast_ref::<String>().cloned()) {
+                Err(Some(message))
+                    if message.starts_with("text read at ") && message.contains(want) => {}
+                other => wrong.push(format!("{label}: {other:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "`fn write(`: code follows its close on line 1")]
+    fn wiring_bodies_refuse_code_after_a_close() {
+        wiring_body(
+            "fn write() { inner() } fn other() {\n    evict();\n}\n",
+            "write",
+        );
+    }
+
+    /// A refusal names the file it read, or the call site that handed it the text.
+    #[test]
+    fn wiring_body_refusals_name_their_file() {
+        let source = "fn other() {}\nfn write(_: [u8; { 1 }]) {\n    evict();\n}\n";
+        let message = |read: fn(&str) -> String| {
+            std::panic::catch_unwind(|| read(source))
+                .err()
+                .and_then(|e| e.downcast_ref::<String>().cloned())
+        };
+        let named = message(|text| wiring_body_in("x.rs", text, "write"));
+        let want = "x.rs: `fn write(` on line 2: a brace in its signature";
+        assert_eq!(named.as_deref(), Some(want));
+        let line = line!() + 1;
+        let site = message(|text| wiring_body(text, "write"))
+            .unwrap_or_default()
+            .replace('\\', "/");
+        let lead = format!("text read at {}:{line}:", file!().replace('\\', "/"));
+        assert!(
+            site.starts_with(&lead)
+                && site.ends_with(": `fn write(` on line 2: a brace in its signature"),
+            "{site:?}"
+        );
+        for (source, want) in [
+            (
+                "fn write() {\n    \"x\n}\n",
+                "x.rs: unterminated string opened on line 2",
+            ),
+            (
+                "fn other() {}\n",
+                "x.rs: no `fn write(` with a body in code",
+            ),
+            (
+                "fn write() {\n    evict();\n",
+                "x.rs: `fn write(` has no matching close",
+            ),
+            (
+                "fn write() { inner() } fn other() {\n}\n",
+                "x.rs: `fn write(`: code follows its close on line 1",
+            ),
+        ] {
+            let got = std::panic::catch_unwind(|| wiring_body_in("x.rs", source, "write"))
+                .err()
+                .and_then(|e| e.downcast_ref::<String>().cloned());
+            assert_eq!(got.as_deref(), Some(want), "{source:?}");
+        }
     }
 
     pub(crate) fn assert_stack_eviction_wiring() {
@@ -393,6 +580,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[track_caller]
     fn assert_eviction_wiring(source: &str, functions: &[&str]) {
         for name in functions {
             let body = wiring_body(source, name);

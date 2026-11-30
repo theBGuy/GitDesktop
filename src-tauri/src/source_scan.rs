@@ -20,9 +20,11 @@ pub(crate) struct Lexed<'a> {
 // Alignment invariant: comment and literal token boundaries follow rustc_lexer. They agree
 // with `lexRust` (scripts/check-rust-invariants.mjs) except where rustc reads otherwise: a
 // raw identifier, a literal's suffix and an escaped unicode char past 16 units are read
-// whole, a non-ASCII char continues an identifier unless it is Pattern_White_Space, an
-// unclosed `b'` or `'\` is an error, and a lifetime or label tick is Code (the JS blanks
-// it). A newline takes its construct's class (a line comment's is Code). Input is LF text.
+// whole, a non-ASCII char continues an identifier unless it is Pattern_White_Space, a `b'`
+// or `'\` the char reader cannot close is an error (it still reads the invalid `'\'x` as a
+// closed char), and a lifetime or label is Code whole (the JS blanks its tick alone, then
+// reads a `(b|c)?r#*"` word after it as a raw-string opener). A newline takes its
+// construct's class (a line comment's is Code). Input is LF text.
 /// Classifies every byte of `text`. Err names the construct ("block comment", "string",
 /// "raw string", "char literal", "byte literal") and the 1-based line it opened on when
 /// it runs off the end or never closes.
@@ -43,12 +45,23 @@ pub(crate) fn lex_rust(text: &str) -> Result<Lexed<'_>, String> {
             let end = quoted_end(text, i).ok_or_else(|| unterminated(text, "string", i))?;
             Some((end, Lex::Literal))
         } else if bytes[i] == b'\'' {
-            // No lifetime starts with a backslash, so `'\` always opens a char literal.
+            // No lifetime starts with a backslash, so `'\` always opens a char literal. A
+            // lifetime or label (`'r#` raw ones as rustc_lexer reads them) is one token, so
+            // no literal prefix is read after its tick.
             match char_end(text, i) {
+                Some(end) => Some((end, Lex::Literal)),
                 None if bytes.get(i + 1) == Some(&b'\\') => {
                     return Err(unterminated(text, "char literal", i));
                 }
-                end => end.map(|end| (end, Lex::Literal)),
+                None if text[i + 1..].starts_with("r#")
+                    && text[i + 3..].starts_with(is_ident_start) =>
+                {
+                    Some((ident_end(text, i + 3), Lex::Code))
+                }
+                None if text[i + 1..].starts_with(is_ident_start) => {
+                    Some((ident_end(text, i + 1), Lex::Code))
+                }
+                None => None,
             }
         } else if text[i..].starts_with(is_ident) {
             prefixed_literal(text, i)?.map(|end| (end, Lex::Literal))
@@ -134,14 +147,6 @@ impl Lexed<'_> {
         self.blanked(|lex| lex != Lex::Code)
     }
 
-    /// Start of the first line after byte `from` whose first byte is an in-code `}`.
-    pub(crate) fn column0_close_after(&self, from: usize) -> Option<usize> {
-        let later = self.starts.partition_point(|&start| start <= from);
-        self.starts[later..].iter().copied().find(|&start| {
-            self.text.as_bytes().get(start) == Some(&b'}') && self.class(start) == Lex::Code
-        })
-    }
-
     /// The in-code `}` matching the in-code `{` at `open`, counting only in-code braces,
     /// or None when it never closes.
     pub(crate) fn matching_close(&self, open: usize) -> Option<usize> {
@@ -192,6 +197,41 @@ pub(crate) fn is_ident(c: char) -> bool {
 
 fn is_ident_start(c: char) -> bool {
     is_ident(c) && !c.is_ascii_digit()
+}
+
+/// Where the body of a fn opens, read over `masked` (a `masked_view`) from the end of the
+/// fn's name: Ok(Some) at the body's `{`, Ok(None) when a `;` comes first (a declaration
+/// with no body). Brackets and parentheses nest, and so do angle brackets outside them (a
+/// `>` after `-` closes none); a `{` or `;` inside any of them belongs to the signature.
+/// Err for a `{` inside them, for one after a `!` that directly follows an identifier
+/// (`ty!{`, `ty! {`), and when neither comes. A type macro spaced or commented before its `!`
+/// (`ty ! {`, `ty /* c */ ! {`, or `ty` with `!` on the next line) is read as the body;
+/// rustfmt rewrites each of those to the refused tight form.
+pub(crate) fn fn_body_open(masked: &str, from: usize) -> Result<Option<usize>, &'static str> {
+    let bytes = masked.as_bytes();
+    let (mut nested, mut angles) = (0isize, 0isize);
+    for (at, &b) in bytes.iter().enumerate().skip(from) {
+        match b {
+            b'(' | b'[' => nested += 1,
+            b')' | b']' => nested -= 1,
+            b'<' if nested == 0 => angles += 1,
+            b'>' if nested == 0 && bytes[at - 1] != b'-' => angles -= 1,
+            b';' if nested == 0 && angles == 0 => return Ok(None),
+            b'{' => {
+                let type_macro = masked[..at]
+                    .trim_end()
+                    .strip_suffix('!')
+                    .and_then(|before| before.chars().last())
+                    .is_some_and(is_ident);
+                if nested != 0 || angles != 0 || type_macro {
+                    return Err("a brace in its signature");
+                }
+                return Ok(Some(at));
+            }
+            _ => {}
+        }
+    }
+    Err("no body and no `;`")
 }
 
 /// Past the identifier chars from `at`.
@@ -449,6 +489,21 @@ mod tests {
         code_only("let r#r = r#_x;");
     }
 
+    /// A lifetime or label is one Code token, so a literal prefix after its tick opens no
+    /// literal; the decoy's line 2 sits inside the string that follows `'r`.
+    #[test]
+    fn lifetimes_are_code_whole() {
+        check(&[r#"stringify!('r"\"")"#], &["cccccccccccccllllc"]);
+        check(
+            &[r#"x('r"\""#, "fn planted() {}", r#"");"#],
+            &["ccccllll", "llllllllllllllll", "lcc"],
+        );
+        check(&[r#"x('br"x")"#], &["ccccclllc"]);
+        check(&[r#"x('cr"x")"#], &["ccccclllc"]);
+        check(&[r#"x('r#a"x")"#], &["cccccclllc"]);
+        check(&[r#"x('r#r"\"")"#], &["ccccccllllc"]);
+    }
+
     #[test]
     fn non_ascii_chars_continue_identifiers_unless_they_are_white_space() {
         let accent = char::from_u32(0x301).unwrap();
@@ -476,7 +531,6 @@ mod tests {
         assert_eq!(empty.class(0), Lex::Code);
         assert_eq!(empty.code_view(), "");
         assert_eq!(empty.masked_view(), "");
-        assert_eq!(empty.column0_close_after(0), None);
         assert_eq!(lex_rust("x\ny").unwrap().line_starts(), [0, 2]);
         assert_eq!(lex_rust("x\ny\n").unwrap().line_starts(), [0, 2]);
         assert_eq!(lex_rust("x\n\ny").unwrap().line_starts(), [0, 2, 3]);
@@ -492,18 +546,6 @@ mod tests {
     }
 
     #[test]
-    fn column0_close_skips_comments_literals_and_indented_braces() {
-        let text = "mod m {\n    let s = \"\n}\n\";\n    /*\n}\n*/\n    }\n}\nfn after() {}\n}\n";
-        let lexed = lex_rust(text).unwrap();
-        let close = text.find("\n}\nfn after").unwrap() + 1;
-        let last = text.rfind("\n}\n").unwrap() + 1;
-        assert_eq!(lexed.column0_close_after(0), Some(close));
-        assert_eq!(lexed.column0_close_after(close - 1), Some(close));
-        assert_eq!(lexed.column0_close_after(close), Some(last));
-        assert_eq!(lexed.column0_close_after(last), None);
-    }
-
-    #[test]
     fn matching_close_counts_only_code_braces() {
         let text = "fn f() { let s = \"}\"; /* } */ let c = '}'; { g(); } }\n}";
         let lexed = lex_rust(text).unwrap();
@@ -511,6 +553,41 @@ mod tests {
         assert_eq!(lexed.matching_close(open), Some(text.len() - 3));
         assert_eq!(lexed.matching_close(text.len() - 1), None);
         assert_eq!(lex_rust("{ \"}\"").unwrap().matching_close(0), None);
+    }
+
+    /// Each row is a header read from its name's end: a body opening at its trailing `{}`,
+    /// a declaration with none, or the refusal.
+    #[test]
+    fn fn_body_open_reads_past_the_signature_only() {
+        let mut wrong = Vec::new();
+        for (text, want) in [
+            ("fn f() -> ! {}", Ok(true)),
+            (
+                "fn f<T: Iterator<Item = u8>>(t: T) -> Vec<u8>\nwhere\n    T: Send,\n{}",
+                Ok(true),
+            ),
+            ("fn f(_: [u8; 1 << 2]) {}", Ok(true)),
+            ("fn f() -> impl Fn(u8) -> u8 {}", Ok(true)),
+            ("fn f(s: &str /* { */, t: [u8; b\"{\".len()]) {}", Ok(true)),
+            ("fn f(x: [u8; 2]);\nfn g() {}", Ok(false)),
+            ("fn f<'a>(x: &'a u8) -> Foo<'a>;\nfn g() {}", Ok(false)),
+            ("fn f(_: [u8; { 1 }]) {}", Err("a brace in its signature")),
+            ("fn f() -> Foo<{ 1 }> {}", Err("a brace in its signature")),
+            (
+                "fn f() -> ty! {\n    u8\n}\n{}",
+                Err("a brace in its signature"),
+            ),
+            ("fn f() -> m!{u8} {}", Err("a brace in its signature")),
+            ("fn f()", Err("no body and no `;`")),
+        ] {
+            let lexed = lex_rust(text).unwrap();
+            let want = want.map(|body| body.then(|| text.len() - 2));
+            let got = fn_body_open(&lexed.masked_view(), 4);
+            if got != want {
+                wrong.push(format!("{text:?}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
