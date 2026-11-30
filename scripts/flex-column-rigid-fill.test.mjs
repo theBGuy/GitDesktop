@@ -93,7 +93,12 @@
 //   plain one, then the later one in the stylesheet (`overflow` sets both
 //   axes). The box reads `height` (or `block-size`), `min-height` (or
 //   `min-block-size`), `overflow-x`/`-y`, `display`, `position` and
-//   `flex-direction`; F35 samples the tool behaviour the verdicts rest on.
+//   `flex-direction`, each value canonical (`valueOf`): a height it can't
+//   classify is dropped, a min-height only when invalid (`-10px`, `none`)
+//   and otherwise kept as relieving nothing, a keyword is lowercased and
+//   folded (`block flex` to `flex`, `-webkit-sticky` to `sticky`, `overlay`
+//   to `auto`), and a keyword value it can't classify throws. F35 samples
+//   the tool behaviour the verdicts rest on.
 // - Worlds (`worldResolve`): a conditional token's guard is the conjunction
 //   of the tests it sits behind, read off the AST: `T && L`: T true;
 //   `T ? A : B`: T true in A, false in B; `T || L`: T false; `T ?? L`: `T??`
@@ -114,8 +119,9 @@
 //   call nested in the root's resolves the same way: its tokens render in
 //   each root world exactly where its own rendered string holds them. Each
 //   assignment of the variables that guard a token that matters to the box
-//   (one that sets it, a `space-y-*`, or one a merge drops such a token for)
-//   is one world; more than 10 such variables throws.
+//   (one that sets it, a `space-y-*`, or one a merge drops any other token
+//   for, since a nested or forwarded value's rendered set feeds the
+//   caller's) is one world; more than 10 such variables throws.
 // - Component roots: a column-0 `export function`, `export default function`,
 //   `function`, `export const Name =` or `const Name =` (async, generic and
 //   typed forms included; a declared return type is skipped, its object
@@ -300,9 +306,8 @@ function loadStylesheet(id, base) {
       : e && typeof e === "object"
         ? pick(e.style ?? e.default)
         : null;
-  for (let dir = base; dir.includes("/"); dir = posix.dirname(dir)) {
-    const pkgDir = `${dir}/node_modules/${name}`;
-    if (!existsSync(`${pkgDir}/package.json`)) continue;
+  const pkgDir = packageDir(name, base);
+  if (pkgDir) {
     const pkg = JSON.parse(readFileSync(`${pkgDir}/package.json`, "utf8"));
     const ex = pkg.exports;
     let rel = sub || pkg.style || "index.css";
@@ -313,9 +318,22 @@ function loadStylesheet(id, base) {
       rel = pick(subpaths ? ex[sub ? `./${sub}` : "."] : sub ? null : ex);
     }
     if (typeof rel === "string") return sheet(posix.join(pkgDir, rel));
-    break;
   }
   throw new Error(`App.css: no stylesheet for @import "${id}" from ${base}`);
+}
+/** The nearest `node_modules/<name>` at or above folder `base` that `exists`
+ *  finds a package.json in, else null. A POSIX or UNC path ends at `/`,
+ *  whose dirname is itself; a drive root ends with no `/` left. */
+function packageDir(name, base, exists = existsSync) {
+  for (
+    let dir = base, prev;
+    dir !== prev && dir.includes("/");
+    prev = dir, dir = posix.dirname(dir)
+  ) {
+    const pkgDir = `${dir}/node_modules/${name}`;
+    if (exists(`${pkgDir}/package.json`)) return pkgDir;
+  }
+  return null;
 }
 
 /** The one tailwindcss compiler of the run, over src/App.css (null when
@@ -382,15 +400,106 @@ const READ = new Set([
 /** Logical properties read as the physical one they set in a horizontal
  *  writing mode. */
 const ALIAS = { "block-size": "height", "min-block-size": "min-height" };
-/** A declaration's `[property, value, important]` entries the box reads. */
-const readDecl = (d) => {
+const CSS_WIDE = /^(?:inherit|initial|unset|revert|revert-layer)$/;
+/** A value a variable or function fills in at computed time. */
+const SUBSTITUTED = /\b(?:var|env|attr)\(/i;
+/** A non-negative length or percentage, or a signed zero. */
+const LENGTH =
+  /^(?:\+?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:px|r?em|r?ex|r?ch|r?ic|r?cap|r?lh|[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc|%)|[+-]?(?:0+\.?0*|\.0+)(?:px|r?em|r?ex|r?ch|r?ic|r?cap|r?lh|[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc|%)?)$/i;
+const MATH =
+  /^(?:-webkit-)?(?:calc|min|max|clamp|round|mod|rem|abs|sign|fit-content|anchor-size)\(.*\)$/i;
+const SIZE =
+  /^(?:auto|min-content|max-content|fit-content|stretch|-webkit-fill-available)$/;
+/** One-keyword `display` values, and two-keyword forms folded to the name
+ *  the reads compare (Tailwind emits `display: block flex` verbatim). */
+const DISPLAY_ONE =
+  /^(?:none|contents|block|inline|flow-root|flex|grid|table|list-item|inline-(?:block|flex|grid|table)|-webkit-(?:inline-)?box|table-(?:row|cell|caption|column|row-group|column-group|header-group|footer-group))$/;
+const DISPLAY_FOLD = {
+  flow: "block",
+  "block flow": "block",
+  "flow block": "block",
+  "block flex": "flex",
+  "flex block": "flex",
+  "inline flex": "inline-flex",
+  "flex inline": "inline-flex",
+};
+/** A canonical `display` value, or null. A multi-keyword one takes each of
+ *  an outer, an inner and `list-item` at most once, in any order (CSS
+ *  Display 3); `run-in`, `ruby` and `math` aren't read. */
+const displayOf = (v) => {
+  if (DISPLAY_ONE.test(v)) return v;
+  if (DISPLAY_FOLD[v]) return DISPLAY_FOLD[v];
+  const w = v.split(" ");
+  const outer = w.filter((x) => x === "block" || x === "inline");
+  const inner = w.filter((x) =>
+    ["flow", "flow-root", "flex", "grid", "table"].includes(x),
+  );
+  const item = w.filter((x) => x === "list-item");
+  const ok =
+    w.length >= 2 &&
+    outer.length <= 1 &&
+    inner.length <= 1 &&
+    outer.length + inner.length + item.length === w.length &&
+    (item.length === 1
+      ? inner.every((x) => x.startsWith("flow"))
+      : inner.length === 1);
+  return ok ? v : null;
+};
+const KEYWORDS = {
+  position: ["static", "relative", "absolute", "fixed", "sticky"],
+  "overflow-x": ["visible", "hidden", "clip", "scroll", "auto"],
+  "flex-direction": ["row", "row-reverse", "column", "column-reverse"],
+};
+const KEYWORD_ALIAS = { "-webkit-sticky": "sticky", overlay: "auto" };
+/** A read property's value as the box compares it, or null where the
+ *  browser drops the declaration. A height the scan can't classify is
+ *  dropped, since that can only add rigidity; a min-height is dropped only
+ *  when certainly invalid (negative, `none`), since dropping a valid one
+ *  could leave an earlier zero relieving a rigid box, so any other is kept
+ *  as a value that relieves nothing. An unclassified keyword dropped by
+ *  mistake could hide a box, so it throws. */
+const valueOf = (p, v, where, token) => {
+  if (SUBSTITUTED.test(v)) return v;
+  const lc = v.toLowerCase().replace(/\s+/g, " ");
+  if (CSS_WIDE.test(lc)) return lc;
+  if (p === "height" || p === "min-height") {
+    if (LENGTH.test(v) || MATH.test(v)) return v;
+    if (SIZE.test(lc)) return lc;
+    if (p === "height") return null;
+    return lc === "none" || (v.startsWith("-") && LENGTH.test(v.slice(1)))
+      ? null
+      : v;
+  }
+  const kw = KEYWORD_ALIAS[lc] ?? lc;
+  const got =
+    p === "display"
+      ? displayOf(kw)
+      : KEYWORDS[p.startsWith("overflow") ? "overflow-x" : p].includes(kw)
+        ? kw
+        : null;
+  if (got !== null) return got;
+  const err = new ScanError(
+    `${where ? `${where}: ` : ""}Tailwind sets \`${p}: ${v}\`, a value the scan can't classify`,
+  );
+  err.token = token;
+  throw err;
+};
+/** A declaration's `[property, value, important]` entries the box reads,
+ *  each value canonical (`valueOf`); `where` and `token` name a refusal's
+ *  writer and class. */
+const readDecl = (d, where = "", token = null) => {
   const m = /^([\w-]+)\s*:\s*([^]*?)\s*(!\s*important)?$/i.exec(d);
   if (!m) return [];
   const p = ALIAS[m[1].toLowerCase()] ?? m[1].toLowerCase();
   if (!READ.has(p)) return [];
   const imp = !!m[3];
-  if (p !== "overflow") return [[p, m[2], imp]];
-  const [x, y = x] = m[2].split(/\s+/);
+  if (p !== "overflow") {
+    const v = valueOf(p, m[2], where, token);
+    return v === null ? [] : [[p, v, imp]];
+  }
+  const parts = SUBSTITUTED.test(m[2]) ? [m[2]] : m[2].split(/\s+/);
+  if (parts.length > 2) valueOf("overflow", m[2], where, token);
+  const [x, y = x] = parts.map((v) => valueOf("overflow-x", v, where, token));
   return [
     ["overflow-x", x, imp],
     ["overflow-y", y, imp],
@@ -399,7 +508,7 @@ const readDecl = (d) => {
 /** The class a selector names when it is one class and nothing else, its
  *  CSS escapes decoded (a hex escape and the space ending it, or one
  *  escaped character); else null. */
-const className = (sel) => {
+const selectorClass = (sel) => {
   if (sel.length < 2 || sel[0] !== ".") return null;
   let out = "";
   for (let i = 1; i < sel.length; i++) {
@@ -485,13 +594,15 @@ const otherElement = (p) =>
 /** A resolver over one tailwindcss compiler and merge function: the
  *  stylesheet it last built (`indexCss`), the box rules each class already
  *  owns in the build with no tokens (`base`), each compiled token's box
- *  rules (`{ key, decls }`), and each world's resolution. */
+ *  rules (`{ key, decls }`), the keys of every rule filed so far, and each
+ *  world's resolution. */
 const resolver = (compiler, merge = twMerge) => ({
   compiler,
   merge,
   built: null,
   base: null,
   rules: new Map(),
+  filed: new Set(),
   worlds: new Map(),
 });
 /** The run's resolver (null when the scan skips). */
@@ -502,12 +613,14 @@ const TOOLS = TAILWIND && resolver(TAILWIND);
  *  styles another element under a class `owns` accepts. Any other block
  *  that sets a read property throws, naming the class it decodes to. */
 function ownerOf(b, owns, where) {
-  const decls = b.decls.flatMap(readDecl);
-  if (!decls.length || b.chain[0].startsWith("@keyframes")) return null;
   const own =
-    b.chain[0] === "@layer utilities" ? className(b.chain[1] ?? "") : null;
+    b.chain[0] === "@layer utilities" ? selectorClass(b.chain[1] ?? "") : null;
+  // A skipped block's values are never classified, so they never throw.
+  if (b.chain[0].startsWith("@keyframes")) return null;
   const owned = own !== null && owns(own);
   if (owned && b.chain.slice(2).some(otherElement)) return null;
+  const decls = b.decls.flatMap((d) => readDecl(d, where, own));
+  if (!decls.length) return null;
   if (owned && b.chain.length === 2) return [own, decls];
   const err = new ScanError(
     `${where ? `${where}: ` : ""}Tailwind sets ${decls[0][0]} under \`${b.chain.join(" > ")}\`, which the scan doesn't read`,
@@ -519,8 +632,9 @@ function ownerOf(b, owns, where) {
  *  `tc`'s compiler and files each block the build added under the token
  *  its class selector names (escapes decoded, so no spelling is guessed),
  *  each token starting from what it owns in the build with no tokens. A
- *  build that changes the stylesheet with no block added, or a block
- *  `ownerOf` refuses, throws, and nothing is committed until every block is
+ *  build that changes the stylesheet with no block added, that drops a rule
+ *  filed before, or that adds a block `ownerOf` refuses, throws, and
+ *  nothing is committed until every block is
  *  filed (the compiler keeps a refused build's tokens, so a later build
  *  throws again). `where` names the writer in a refusal. */
 function compile(toks, tc = TOOLS, where = "") {
@@ -560,11 +674,22 @@ function compile(toks, tc = TOOLS, where = "") {
       const own = ownerOf(b, (c) => fresh.has(c), where);
       if (own) got.get(own[0]).push({ key: b.key, decls: own[1] });
     }
+    // The rules and worlds cached so far rest on every filed rule staying
+    // in each later build (Tailwind's build() accumulates; F35 pins it).
+    for (const [k, n] of left) {
+      if (n > 0 && !next.rank.has(k) && tc.filed.has(k))
+        throw new ScanError(
+          `${where ? `${where}: ` : ""}Tailwind's stylesheet dropped a rule it emitted before: \`${k}\``,
+        );
+    }
     built = next;
   }
   tc.built = built;
   tc.base = base;
-  for (const [t, r] of got) tc.rules.set(t, r);
+  for (const [t, r] of got) {
+    tc.rules.set(t, r);
+    for (const x of r) tc.filed.add(x.key);
+  }
 }
 /** A token's rules that set the box (`compile`). */
 const rulesOf = (tok, tc = TOOLS) => {
@@ -609,6 +734,8 @@ function realWorld(present, merged, tc = TOOLS) {
     live.forEach((tok, k) => {
       for (const r of rules[k]) {
         const rank = tc.built.rank.get(r.key);
+        // An invariant assertion: `compile` refuses a build that drops a
+        // filed rule, so no compiler, fake or real, reaches it.
         if (rank === undefined)
           throw new ScanError(
             `\`${tok}\`'s rule is missing from the compiled stylesheet`,
@@ -680,7 +807,8 @@ function worldResolve(tokens, merged, site = "") {
     site,
   );
   // A token matters when it sets the box, is read itself (`space-y-*`) or
-  // can make a merge drop one that sets it; the rest never change a box.
+  // can make a merge drop any other token: a nested or forwarded value's
+  // rendered set feeds the caller's gate, where the box tokens live.
   const boxy = tokens.map(
     (t) => !hasVariant(t.tok) && rulesOf(t.tok).length > 0,
   );
@@ -692,7 +820,9 @@ function worldResolve(tokens, merged, site = "") {
       /^space-y-/.test(readToken(t.tok)) ||
       tokens.some(
         (x, j) =>
-          boxy[j] && !twMerge(`${x.tok} ${t.tok}`).split(" ").includes(x.tok),
+          j !== i &&
+          !hasVariant(x.tok) &&
+          !twMerge(`${x.tok} ${t.tok}`).split(" ").includes(x.tok),
       );
     if (matters) for (const v of own) note(v);
   });
@@ -1302,10 +1432,6 @@ function bindersOf(f) {
 /** Whether the file declares a value named `undefined`, which shadows the
  *  global a test would fold. */
 const bindsUndefined = (f) => bindersOf(f).all.has("undefined");
-/** Whether the file binds `name` other than by an import, in any scope (a
- *  local `const cn`, a parameter, a shadowing declaration): a call to it is
- *  then not the merge. The whole-file parse runs only where the name stands
- *  anywhere but before `(` (`function cn(` included) outside an import. */
 /** Whether the word before `at`, past white space and an optional `*`, is
  *  `function`. */
 const afterFunction = (code, at) => {
@@ -1319,6 +1445,10 @@ const afterFunction = (code, at) => {
     code.slice(j - 8, j) === "function" && !/[\w$]/.test(code[j - 9] ?? "")
   );
 };
+/** Whether the file binds `name` other than by an import, in any scope (a
+ *  local `const cn`, a parameter, a shadowing declaration): a call to it is
+ *  then not the merge. The whole-file parse runs only where the name stands
+ *  anywhere but before `(` (`function cn(` included) outside an import. */
 function bindsLocally(f, name) {
   const re = new RegExp(
     `(?<![\\w$.])${name.replace(/\$/g, "\\$")}(?![\\w$])`,
@@ -2524,18 +2654,16 @@ function siblingSlots(f, slots, path, node) {
 function scan(files, { exempt = true } = {}) {
   const ix = index(files);
   // Every build regenerates the whole stylesheet, so the class tokens of
-  // every tag compile in one; a tag that can't be read throws in the walk.
+  // every tag compile in one. This reads every tag's class, those the walk
+  // skips (a transparent tag, a vendored one) included, so an unreadable
+  // one throws here.
   const toks = [];
   const fileOf = new Map();
   for (const f of ix.parsed) {
     for (const node of f.nodes) {
-      try {
-        for (const { tok } of classInfo(f, node).tokens) {
-          toks.push(tok);
-          if (!fileOf.has(tok)) fileOf.set(tok, f.rel);
-        }
-      } catch (err) {
-        if (!(err instanceof ScanError)) throw err;
+      for (const { tok } of classInfo(f, node).tokens) {
+        toks.push(tok);
+        if (!fileOf.has(tok)) fileOf.set(tok, f.rel);
       }
     }
   }
@@ -3594,6 +3722,38 @@ test("F13: each unreadable construct fails closed with its own message", {
     // A `[&...]` variant, and a name with no `;`, are no references.
     [VARIANT, plainClass(VARIANT), null],
     ["p-2&nbsp h-full", plainClass("p-2&nbsp h-full"), null],
+    // The pre-pass reads the tags the walk skips: a by-name transparent one
+    // and a vendored one.
+    [
+      "a Provider's className",
+      () =>
+        check(
+          host(
+            '<LayoutProvider className={prefix + "h-full"}>b</LayoutProvider>',
+          ),
+        ),
+      holds(5, binary("+")),
+    ],
+    [
+      "a vendored inner node's className",
+      () =>
+        problems(
+          withFiles([
+            [REL, host("<b />")],
+            [
+              "src/components/ui/zz.tsx",
+              'export function Zz() {\n  return (\n    <div>\n      <span className={prefix + "h-full"} />\n    </div>\n  );\n}\n',
+            ],
+          ]),
+        ),
+      `src/components/ui/zz.tsx:4: a className holds ${binary("+")}, which the scan can't read`,
+    ],
+    [
+      "a Provider's readable className",
+      () =>
+        passes(host('<LayoutProvider className="h-full">b</LayoutProvider>')),
+      null,
+    ],
     ...[
       "cn(a < b, c > d)",
       "cn(x < 1, y > 2)",
@@ -4767,7 +4927,20 @@ test("F34: a merge reads per world from its own module, and only emitted rules s
 
 test("F35: the tool behaviour the verdicts rest on, a version canary", {
   skip: scanSkip,
-}, () => {
+}, async () => {
+  // Tailwind 4.3.5's build() keeps every rule it emitted before, which the
+  // cached rules and worlds rest on (`compile` refuses a build that doesn't).
+  const grows = await tailwind.compile(
+    '@import "tailwindcss/utilities.css" layer(utilities);',
+    { base: `${SLASHED}src`, loadStylesheet },
+  );
+  const first = indexCss(grows.build(["h-full", "overflow-auto"]));
+  const next = indexCss(grows.build(["min-h-full"]));
+  assert.deepEqual(
+    [...first.count.keys()].filter((k) => !next.count.has(k)),
+    [],
+  );
+  assert.ok(next.blocks.length > first.blocks.length);
   const box = (cls) => host(`<div className="${cls}">b</div>`);
   const merged = (args) => CN + host(`<div className={cn(${args})}>b</div>`);
   const header = (cls) =>
@@ -4878,16 +5051,33 @@ test("F36: the resolver refuses what it can't attribute, each on its own compile
       ),
     /changed for `a` with no rule added/,
   );
-  // A rule a later build lacks.
+  // A build that drops a rule filed before, and again on the next build;
+  // a world resolved before the refusal still reads the committed sheet.
   const latest = (c) =>
     `@layer utilities { ${c.map((x) => `.${x} { height: 100%; }`).join(" ")} }`;
   const moving = fake(latest);
   compile(["a"], moving);
-  compile(["b"], moving);
-  refuses(
-    () => realWorld([tok("a"), tok("b")], false, moving),
-    /`a`'s rule is missing/,
+  refuses(() => compile(["b"], moving), /dropped a rule it emitted before/);
+  refuses(() => compile(["b"], moving), /dropped a rule/);
+  const stale = fake(latest);
+  assert.equal(realWorld([tok("a")], false, stale).box.height, "100%");
+  refuses(() => compile(["b"], stale), /dropped a rule/);
+  assert.equal(realWorld([tok("a")], false, stale).box.height, "100%");
+  assert.equal(
+    stale.built.rank.has("@layer utilities > .a { height: 100% }"),
+    true,
   );
+  // A build that keeps every rule it emitted commits each one.
+  const seen = new Set();
+  const growing = fake((c) => {
+    for (const x of c) seen.add(x);
+    return latest([...seen]);
+  });
+  compile(["a"], growing);
+  compile(["b"], growing);
+  assert.deepEqual(realWorld([tok("a"), tok("b")], false, growing).box, {
+    height: "100%",
+  });
   // A merge that returns a class it wasn't given.
   refuses(
     () =>
@@ -4898,4 +5088,129 @@ test("F36: the resolver refuses what it can't attribute, each on its own compile
       ),
     /a class it wasn't given/,
   );
+  // A keyword value the scan can't classify, and an overflow of three
+  // values, name the writer and the class.
+  for (const [cls, what] of [
+    ["[display:bogus]!", "display: bogus"],
+    ["[overflow:auto_auto_auto]", "overflow: auto auto auto"],
+    ["[position:upward]", "position: upward"],
+    ["[flex-direction:sideways]", "flex-direction: sideways"],
+  ]) {
+    const one = await real("");
+    assert.throws(
+      () => compile([cls], one, "w"),
+      (e) =>
+        e instanceof ScanError &&
+        e.token === cls &&
+        e.message ===
+          `w: Tailwind sets \`${what}\`, a value the scan can't classify`,
+    );
+  }
+  // A skipped block's values aren't classified: a keyframe, and a rule an
+  // owned class gives another element.
+  for (const skipped of [
+    "@layer utilities { .a { color: red; } } @keyframes a { to { display: run-in; } }",
+    "@layer utilities { .a { color: red; & > * { display: run-in; } } }",
+  ]) {
+    const one = fake((c) => (c.length ? skipped : ""));
+    compile(["a"], one, "w");
+    assert.deepEqual(rulesOf("a", one), []);
+  }
+});
+
+test("F37: each value the box reads is the one the browser keeps", {
+  skip: scanSkip,
+}, () => {
+  const box = (cls) => host(`<div className="${cls}">b</div>`);
+  const column = (cls) => host('<div className="h-full">b</div>', "", cls);
+  assert.deepEqual(
+    verdicts([
+      // A height the browser drops leaves the one before it in force.
+      [box("h-full [height:bogus]!"), "fails"],
+      [box("h-full [height:-10px]!"), "fails"],
+      [box("h-full [height:auto]!"), "passes"],
+      // Emitted after `h-full`, so it needs no `!` to win.
+      [box("h-full [block-size:bogus]"), "fails"],
+      // A min-height is dropped only when invalid, so an earlier zero
+      // relieves the box only past a value the browser certainly drops.
+      [box("h-full min-h-0 [min-height:-webkit-fit-content]!"), "fails"],
+      [box("h-full min-h-0 [min-height:calc-size(auto,size)]!"), "fails"],
+      [box("h-full min-h-0 [min-height:-10px]!"), "passes"],
+      [box("h-full [min-height:bogus]!"), "fails"],
+      // A false alarm, kept: the browser drops `bogus` and min-h-0 relieves.
+      [box("h-full min-h-0 [min-height:bogus]!"), "fails"],
+      // Two-keyword display values, emitted verbatim and in any case.
+      [column("[display:block_flex] flex-col"), "fails"],
+      [column("[display:inline_flex] flex-col"), "fails"],
+      [column("[display:Flex_Block] flex-col"), "fails"],
+      [column("[display:block_flow] flex-col"), "passes"],
+      [column("[display:block_flex] flex-row"), "passes"],
+      // Legacy aliases the browser keeps.
+      [box("h-full [overflow-y:overlay]"), "passes"],
+      [box("absolute h-full [position:-webkit-sticky]!"), "fails"],
+      [box("hidden h-full [display:inline_list-item]!"), "fails"],
+    ]),
+    [],
+  );
+});
+
+test("F38: a conditional token that can make a merge drop any token adds worlds", {
+  skip: scanSkip,
+}, () => {
+  const one = (e) => CN + host(`<div className={${e}}>b</div>`);
+  const forward = (caller, root) =>
+    CN +
+    host(
+      `<Pane className={${caller}} />`,
+      `function Pane({ className }: { className?: string }) {\n  return <div className={${root}}>pane</div>;\n}`,
+    );
+  // `overflow-visible/50` emits no rule but drops `overflow-y-auto`, and
+  // `line-clamp-1.5`, where it renders, drops `overflow-visible/50`.
+  const drop = '"overflow-visible/50", open && "line-clamp-1.5"';
+  const both = '"overflow-visible/50 line-clamp-1.5"';
+  assert.deepEqual(
+    verdicts([
+      [
+        one(
+          'cn("h-full overflow-y-auto overflow-visible/50", open && "line-clamp-1.5")',
+        ),
+        "fails",
+      ],
+      [one(`cn("h-full overflow-y-auto", ${both})`), "passes"],
+      [one(`cn("h-full overflow-y-auto", cn(${drop}))`), "fails"],
+      [one(`cn("h-full overflow-y-auto", cn(${both}))`), "passes"],
+      [
+        forward(`cn(${drop})`, 'cn("h-full overflow-y-auto", className)'),
+        "fails",
+      ],
+      [
+        forward(`cn(${both})`, 'cn("h-full overflow-y-auto", className)'),
+        "passes",
+      ],
+      [forward(`cn(${drop})`, 'cn("h-full min-h-0", className)'), "passes"],
+    ]),
+    [],
+  );
+});
+
+test("F39: the stylesheet package lookup ends at every root", () => {
+  const walk = (base, at = "") => {
+    let steps = 0;
+    const dir = packageDir("x", base, (p) => {
+      if (++steps > 64) throw new Error(`no end from ${base}`);
+      return p === `${at}/node_modules/x/package.json`;
+    });
+    return [dir, steps];
+  };
+  // A miss visits `/` once from a POSIX or UNC base, and stops at a drive
+  // root.
+  assert.deepEqual(walk("/home/u/repo/src"), [null, 5]);
+  assert.deepEqual(walk("C:/u/repo/src"), [null, 3]);
+  assert.deepEqual(walk("//srv/share/repo"), [null, 5]);
+  assert.deepEqual(walk("/home/u/repo/src", "/home/u/repo/src"), [
+    "/home/u/repo/src/node_modules/x",
+    1,
+  ]);
+  assert.deepEqual(walk("/home/u/repo/src", "/"), ["//node_modules/x", 5]);
+  assert.deepEqual(walk("C:/u/repo/src", "C:/u"), ["C:/u/node_modules/x", 3]);
 });
