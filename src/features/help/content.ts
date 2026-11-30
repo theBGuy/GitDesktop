@@ -1185,13 +1185,15 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   another worktree or being rebased or bisected anywhere, the reset leaves it alone and
   says why. A branch you're not on that turns out to be in use at its old tip once the
   reset moves it is moved back, or left reset with what is using it named; a bisect
-  started meanwhile doesn't stop the reset. On the branch you're on, the reset checks
-  the branch once more just before it updates your files: if another Git process has
-  committed on it since the reset moved it, the reset stops with your files as they
-  were, and the toast says where the branch points now when it can tell. The
-  reset of the branch you're on also measures it against its upstream again when you
-  confirm: if the upstream moved after the menu opened, or that check can't tell
-  whether it still has every commit on the branch, nothing is reset and the toast asks
+  started meanwhile doesn't stop the reset. If the reset can't check what is using the
+  branch, or can't move it back, it stops and says where things stand. On the
+  branch you're on, the reset checks the branch once more just before it
+  updates your files: if another Git process has committed on it since the
+  reset moved it, the reset stops with your files as they were, and the toast
+  says where the branch points now when it can tell. The reset of the branch
+  you're on also measures it against its upstream again when you confirm: if
+  the upstream moved after the menu opened, or that check can't tell whether it
+  still has every commit on the branch, nothing is reset and the toast asks
   you to reopen the branch menu. This is the "just merged a PR — bring the
   default branch current before I switch back" flow; every branch's row shows its own
   push/pull state (↑/↓ vs. its upstream) after a fetch, so the branches with commits

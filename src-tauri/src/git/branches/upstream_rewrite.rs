@@ -443,30 +443,34 @@ pub(super) async fn branch_reset_to_upstream_within(
     let Some(upstream_raw) = upstream_raw_at(repo_path, &upstream_ref, &tip).await? else {
         return Err(upstream_moved());
     };
+    let full_ref = format!("refs/heads/{branch}");
+    let Some(check) = upstream_check(repo_path, branch, &upstream_ref, &upstream_raw).await? else {
+        return Err(upstream_moved());
+    };
     #[cfg(test)]
     crate::git::commit::run_phase_hook(&UPSTREAM_RESET_PHASE_HOOK).await;
     // The reflog line is the one `branch -f` writes, so recovery reads the same.
     let message = format!("branch: Reset to {tip}");
-    let full_ref = format!("refs/heads/{branch}");
     let out = upstream_verified_move(
         repo_path,
         &message,
         &full_ref,
         &tip,
         expected_local_tip,
-        &upstream_ref,
-        &upstream_raw,
+        &check,
     )
     .await?;
     if out.code != 0 {
-        // A failed transaction reads as moved only when the upstream or the branch really
-        // moved; a stale ref `.lock`, or a re-read git can't run, keeps git's own error.
-        if ref_oid_checked(repo_path, &upstream_ref).await?.as_deref()
-            != Some(upstream_raw.as_str())
-        {
+        #[cfg(test)]
+        crate::git::commit::run_phase_hook(&UPSTREAM_RESET_REFUSED_HOOK).await;
+        // A failed transaction reads as moved only when a re-read confirms the upstream or the
+        // branch moved; a stale ref `.lock`, or a re-read that fails itself, keeps git's error.
+        let upstream_now = ref_oid_checked(repo_path, &upstream_ref).await;
+        if matches!(&upstream_now, Ok(now) if now.as_deref() != Some(upstream_raw.as_str())) {
             return Err(upstream_moved());
         }
-        if branch_tip_sha(repo_path, branch).await?.as_deref() != Some(expected_local_tip) {
+        let branch_now = branch_tip_sha(repo_path, branch).await;
+        if matches!(&branch_now, Ok(now) if now.as_deref() != Some(expected_local_tip)) {
             return Err(moved());
         }
         return Err(AppError::Git {
@@ -659,21 +663,20 @@ pub(crate) async fn upstream_raw_at(
     }
 }
 
-/// Moves `full_ref` from `old` to `new` in one `update-ref --stdin` transaction whose `verify`
-/// line holds `upstream_ref`'s lock at `upstream_raw` while the branch moves, so a fetch that
-/// moved the upstream fails the whole transaction with the branch unmoved. Both reset arms
-/// send this exact text; the caller validates `new` and `old` and reads `upstream_raw` with
-/// [`upstream_raw_at`]. One index.lock retry, as `run_git_raw_index_retry` does.
+/// Moves `full_ref` from `old` to `new` in one `update-ref --stdin` transaction whose `check`
+/// lines ([`upstream_check`]) hold the upstream at the value the user confirmed while the
+/// branch moves, so a fetch that moved the upstream fails the whole transaction with the
+/// branch unmoved. Both reset arms send it under their working-tree hold; the caller validates
+/// `new` and `old`. One index.lock retry, as `run_git_raw_index_retry` does.
 pub(crate) async fn upstream_verified_move(
     repo_path: &str,
     message: &str,
     full_ref: &str,
     new: &str,
     old: &str,
-    upstream_ref: &str,
-    upstream_raw: &str,
+    check: &str,
 ) -> AppResult<GitOutput> {
-    let input = format!("verify {upstream_ref} {upstream_raw}\nupdate {full_ref} {new} {old}\n");
+    let input = format!("{check}update {full_ref} {new} {old}\n");
     let args = ["update-ref", "-m", message, "--stdin"];
     let out = run_git_raw_input(Some(repo_path), &args, Some(&input), DEFAULT_TIMEOUT).await?;
     if out.code != 0 && out.stderr.contains("index.lock") {
@@ -681,6 +684,159 @@ pub(crate) async fn upstream_verified_move(
         return run_git_raw_input(Some(repo_path), &args, Some(&input), DEFAULT_TIMEOUT).await;
     }
     Ok(out)
+}
+
+/// The lines that hold `upstream_ref` at `raw`, or `None` when its chain changed mid-read. A
+/// dereferencing `verify` logs a zero-oid line into a symbolic ref's reflog, and any check of the
+/// ref HEAD names logs one into HEAD's. So that ref, read one level (git 2.39+; older git reads
+/// to its chain's end), takes `verify HEAD` undereferenced under HEAD.lock and is left unlocked:
+/// a same-commit retarget of it or of HEAD, or a write to it from a linked worktree, goes through.
+/// On git 2.46+ each other link but `HEAD` takes `symref-verify` under its lock, then the end its
+/// value undereferenced, so a same-commit turn of the end into a symbolic ref goes through; older
+/// git keeps the `verify`, or on 2.39-2.45 for HEAD's alias the end's value beside HEAD's. A
+/// switch of HEAD onto one of these refs just before the move can log one zero-oid line into
+/// HEAD's; the branch still lands on the confirmed commit. Read under the hold, as `raw` is.
+pub(crate) async fn upstream_check(
+    repo_path: &str,
+    branch: &str,
+    upstream_ref: &str,
+    raw: &str,
+) -> AppResult<Option<String>> {
+    let full_ref = branch_full_ref(branch)?;
+    // One version read for both gates, so the HEAD read and the arm it feeds agree.
+    let git = installed_git().await;
+    let at_least = |min: (u32, u32)| git.is_some_and(|version| version >= min);
+    let head = symbolic_target(repo_path, "HEAD", at_least((2, 39))).await?;
+    #[cfg(test)]
+    crate::git::commit::run_phase_hook(&UPSTREAM_CHECK_HEAD_HOOK).await;
+    let names_head = |name: &str| head.as_deref() == Some(name) && name != full_ref;
+    let value = |name: &str| {
+        if names_head(name) {
+            format!("option no-deref\nverify HEAD {raw}\n")
+        } else {
+            format!("verify {name} {raw}\n")
+        }
+    };
+    if at_least((2, 46)) {
+        let Some((links, end)) = symref_chain(repo_path, upstream_ref).await? else {
+            return Ok(None);
+        };
+        // HEAD's referent takes `verify HEAD` and git refuses any other check of HEAD beside it,
+        // so a link named HEAD gets none of its own; a chain through the branch being moved git
+        // refuses itself ("multiple updates").
+        let mut check = String::new();
+        for (link, next) in &links {
+            if link == "HEAD" {
+                // The referent's check covers HEAD only while HEAD names what `head` read.
+                if head.as_deref() != Some(next.as_str()) {
+                    return Ok(None);
+                }
+            } else if names_head(link) {
+                check.push_str(&value(link));
+            } else {
+                check.push_str(&format!("option no-deref\nsymref-verify {link} {next}\n"));
+            }
+        }
+        // Undereferenced, so the end turning symbolic in the gap logs nothing.
+        check.push_str(&if names_head(&end) {
+            value(&end)
+        } else {
+            format!("option no-deref\nverify {end} {raw}\n")
+        });
+        return Ok(Some(check));
+    }
+    if names_head(upstream_ref) {
+        // A chain ending at the branch being moved is refused by git either way ("multiple
+        // updates"), so it keeps the `verify`.
+        if let Some(end) = symbolic_target(repo_path, upstream_ref, false).await? {
+            if end != full_ref {
+                return Ok(Some(format!(
+                    "option no-deref\nverify HEAD {raw}\nverify {end} {raw}\n"
+                )));
+            }
+        }
+    }
+    Ok(Some(value(upstream_ref)))
+}
+
+/// git's bound on a symbolic chain (`SYMREF_MAXDEPTH`, refs/refs-internal.h, v2.51.1): a
+/// resolve reads at most this many refs, so the last of them must be plain.
+const SYMREF_MAXDEPTH: usize = 5;
+
+/// `name`'s symbolic links, each with the ref it names, read one level at a time, and the plain
+/// ref the chain ends at (`name` itself when it isn't symbolic). A chain past git's depth keeps
+/// git's error; `None` when git answers for `name` whole, the chain having changed between
+/// reads.
+async fn symref_chain(
+    repo_path: &str,
+    name: &str,
+) -> AppResult<Option<(Vec<(String, String)>, String)>> {
+    let mut links = Vec::new();
+    let mut at = name.to_string();
+    while let Some(next) = symbolic_target(repo_path, &at, true).await? {
+        if links.len() + 1 == SYMREF_MAXDEPTH {
+            // Past git's depth this read keeps git's error; an answer, resolved or no longer
+            // symbolic, means the chain changed since this walk began.
+            symbolic_target(repo_path, name, false).await?;
+            return Ok(None);
+        }
+        links.push((at, next.clone()));
+        at = next;
+    }
+    Ok(Some((links, at)))
+}
+
+/// The ref `name` points at when it is symbolic (one level with `one_level`), `None` when it
+/// isn't (`symbolic-ref -q`'s exit 1); any other failure keeps git's error.
+async fn symbolic_target(
+    repo_path: &str,
+    name: &str,
+    one_level: bool,
+) -> AppResult<Option<String>> {
+    let mut args = vec!["symbolic-ref", "-q"];
+    if one_level {
+        args.push("--no-recurse");
+    }
+    args.push(name);
+    let out = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+    match out.code {
+        0 => Ok(Some(stdout_line(out)?)),
+        1 => Ok(None),
+        code => Err(AppError::Git {
+            code,
+            stderr: out.full_failure_text(),
+        }),
+    }
+}
+
+/// Whether this git is at least `min` ([`installed_git`]), for tests gated on the arms
+/// [`upstream_check`] picks: 2.39 for `symbolic-ref --no-recurse`, 2.46 for `symref-verify`.
+#[cfg(test)]
+async fn git_at_least(min: (u32, u32)) -> bool {
+    installed_git().await.is_some_and(|version| version >= min)
+}
+
+/// This git's major and minor, read once; `None`, read as too old, when git can't report them.
+/// A failed read is retried by the next call.
+async fn installed_git() -> Option<(u32, u32)> {
+    static VERSION: tokio::sync::OnceCell<Option<(u32, u32)>> = tokio::sync::OnceCell::const_new();
+    let read = VERSION
+        .get_or_try_init(|| async {
+            let out = run_git_raw(None, &["version"], DEFAULT_TIMEOUT).await?;
+            Ok::<_, AppError>(if out.code == 0 {
+                git_version(&out.stdout_lossy())
+            } else {
+                None
+            })
+        })
+        .await;
+    read.ok().copied().flatten()
+}
+
+/// `git version`'s major and minor.
+fn git_version(stdout: &str) -> Option<(u32, u32)> {
+    let mut parts = stdout.trim().strip_prefix("git version ")?.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 /// How one use of the branch found after the swap judges the move it raced.
@@ -773,23 +929,28 @@ fn holder_hit(who: &str, tip: &IndexTip) -> String {
     format!("{who}, {saw}")
 }
 
-/// Every use of `branch` the pre-swap guards would refuse, re-read after the move from `old`
-/// to `new`: an update marker, every linked holder, this checkout, every rebase. A bisect
-/// records only the branch name and never writes it, so it casts no vote. Unseen, inherently:
-/// a use that appears after these reads; a
-/// `git switch` that read the old tip but hasn't yet published its HEAD on the branch when
-/// its checkout is read, so the reset can stand under it; and an index a holder writes after
-/// its read (a checkout read before it writes one matches neither tip).
+/// Every use of `branch` the pre-swap guards would refuse, re-read into `hits` after the move
+/// from `old` to `new`: an update marker, every linked holder, this checkout, every rebase. A
+/// bisect records only the branch name and never writes it, so it casts no vote. Unseen,
+/// inherently: a use that appears after these reads; a `git switch` that read the old tip but
+/// hasn't yet published its HEAD on the branch when its checkout is read, so the reset can
+/// stand under it; and an index a holder writes after its read (a checkout read before it
+/// writes one matches neither tip).
+///
+/// A read that fails is the `Err` (the first one), and the uses read around it stay in `hits`:
+/// one that fails at once (a git exit, a spawn refusal) lets the rest be read, while a timeout
+/// stops them, since every read runs under the repo hold.
 async fn post_swap_hits(
     state: &AppState,
     repo_path: &str,
     branch: &str,
     new: &str,
     old: &str,
-) -> AppResult<Vec<(String, Verdict)>> {
+    hits: &mut Vec<(String, Verdict)>,
+) -> AppResult<()> {
     #[cfg(test)]
     crate::git::commit::run_phase_hook(&UPSTREAM_RESET_PROBE_HOOK).await;
-    let mut hits = Vec::new();
+    let mut failed = None;
     // This probe fails open, so a marker it can't read counts as no update; the backstop is
     // the update itself, whose throwaway merge re-checks its pinned tip under this checkout's
     // hold before the branch moves (update.rs `verify_pin_and_merge`).
@@ -804,7 +965,15 @@ async fn post_swap_hits(
         ));
     }
     for path in linked_holders_checked(repo_path, branch).await? {
-        let tip = index_tip(&path, new, old).await?;
+        let tip = match index_tip(&path, new, old).await {
+            Ok(tip) => tip,
+            Err(e) => {
+                let who = format!("the worktree at {path}, which couldn't be read");
+                hits.push((who, Verdict::Leave));
+                keep_reading(&mut failed, e)?;
+                continue;
+            }
+        };
         let who = holder_hit(&format!("the worktree at {path}"), &tip);
         let verdict = match tip {
             IndexTip::New => Verdict::Keep,
@@ -817,19 +986,39 @@ async fn post_swap_hits(
         };
         hits.push((who, verdict));
     }
-    if let Some(current) = current_branch_name(repo_path).await? {
-        if holds_branch_checked(repo_path, &current, branch).await? {
-            let tip = index_tip(repo_path, new, old).await?;
-            let who = holder_hit("this checkout", &tip);
-            let verdict = match tip {
-                IndexTip::New => Verdict::Keep,
-                IndexTip::Old => Verdict::RollBack(checked_out_here(branch)),
-                IndexTip::Neither => Verdict::Leave,
-            };
-            hits.push((who, verdict));
-        }
+    let here = match current_branch_name(repo_path).await {
+        Ok(Some(current)) => holds_branch_checked(repo_path, &current, branch).await,
+        Ok(None) => Ok(false),
+        Err(e) => Err(e),
+    };
+    match here {
+        Ok(true) => match index_tip(repo_path, new, old).await {
+            Ok(tip) => {
+                let who = holder_hit("this checkout", &tip);
+                let verdict = match tip {
+                    IndexTip::New => Verdict::Keep,
+                    IndexTip::Old => Verdict::RollBack(checked_out_here(branch)),
+                    IndexTip::Neither => Verdict::Leave,
+                };
+                hits.push((who, verdict));
+            }
+            Err(e) => {
+                let who = "this checkout, which couldn't be read".to_string();
+                hits.push((who, Verdict::Leave));
+                keep_reading(&mut failed, e)?;
+            }
+        },
+        Ok(false) => {}
+        Err(e) => keep_reading(&mut failed, e)?,
     }
-    for hit in branch_operation_hits(repo_path, branch, "resetting").await? {
+    let operations = match branch_operation_hits(repo_path, branch, "resetting").await {
+        Ok(operations) => operations,
+        Err(e) => {
+            keep_reading(&mut failed, e)?;
+            Vec::new()
+        }
+    };
+    for hit in operations {
         let op = match hit.kind {
             OperationKind::Bisect => continue,
             OperationKind::Rebase => "a rebase",
@@ -848,13 +1037,23 @@ async fn post_swap_hits(
             None => (format!("{who}, which records no start tip"), Verdict::Leave),
         });
     }
-    Ok(hits)
+    failed.map_or(Ok(()), Err)
+}
+
+/// Keeps a failed read's error as the `Err` the reads end with, the first one kept; a timeout
+/// ends them at once.
+fn keep_reading(failed: &mut Option<AppError>, e: AppError) -> AppResult<()> {
+    if matches!(e, AppError::Timeout(_)) {
+        return Err(failed.take().unwrap_or(e));
+    }
+    failed.get_or_insert(e);
+    Ok(())
 }
 
 /// Judges the move of `full_ref` from `old` to `new` that just landed by what each use found
 /// after it saw: none or all new → kept; only old → moved back by compare-and-swap and refused
 /// with the first one's copy; any mix, or any use that saw neither → left moved and refused
-/// naming every use. A failed read moves nothing further.
+/// naming every use. A failed read moves nothing further and names the uses that were read.
 async fn settle_after_swap(
     state: &AppState,
     repo_path: &str,
@@ -863,28 +1062,34 @@ async fn settle_after_swap(
     new: &str,
     old: &str,
 ) -> AppResult<()> {
-    use crate::git::commit::{short_oid, CasRef, RolledBack, SWITCH_ROLLBACK_HINT};
-    let hits = match post_swap_hits(state, repo_path, branch, new, old).await {
-        Ok(hits) => hits,
-        // Names the commit the reset wrote, never where the branch is now: another writer
-        // may have moved it since.
-        Err(e) => {
-            return Err(AppError::Git {
-                code: 1,
-                stderr: format!(
-                    "Couldn't confirm that nothing started using {branch} while it was reset, \
-                     so the reset moved it to {} and made no further move. \
-                     {SWITCH_ROLLBACK_HINT}\n{e}",
-                    short_oid(new)
-                ),
-            })
-        }
-    };
+    use crate::git::commit::{left_moved_hint, short_oid, CasRef, RolledBack};
+    // Every verdict below that leaves the branch off `old` names it in full.
+    let hint = left_moved_hint(branch, Some(old), "reset");
+    let mut hits = Vec::new();
+    let read = post_swap_hits(state, repo_path, branch, new, old, &mut hits).await;
     let who = hits
         .iter()
         .map(|(who, _)| who.as_str())
         .collect::<Vec<_>>()
         .join("; ");
+    // Names the commit the reset wrote, never where the branch is now: another writer may
+    // have moved it since. The uses read are named, never acted on: one that couldn't be read
+    // may sit on the new tip.
+    if let Err(e) = read {
+        let found = if who.is_empty() {
+            String::new()
+        } else {
+            format!(" It found: {who}.")
+        };
+        return Err(AppError::Git {
+            code: 1,
+            stderr: format!(
+                "Couldn't confirm that nothing started using {branch} while it was reset, so \
+                 the reset moved it to {} and made no further move.{found} {hint}\n{e}",
+                short_oid(new)
+            ),
+        });
+    }
     let (mut first_rollback, mut keep, mut leave) = (None, false, false);
     for (_, verdict) in hits {
         match verdict {
@@ -903,8 +1108,7 @@ async fn settle_after_swap(
                 code: 1,
                 stderr: format!(
                     "{branch} came into use while it was reset, so the reset moved it to {}, \
-                     made no further move, and left it for you to check: {who}. \
-                     {SWITCH_ROLLBACK_HINT}",
+                     made no further move, and left it for you to check: {who}. {hint}",
                     short_oid(new)
                 ),
             })
@@ -918,7 +1122,7 @@ async fn settle_after_swap(
     let unread = |why: String| {
         format!(
             "{branch} came into use while it was reset, and it couldn't be moved back. \
-             {SWITCH_ROLLBACK_HINT}\n{why}"
+             {hint}\n{why}"
         )
     };
     let stderr = match CasRef::Branch(full_ref.to_string())
@@ -931,12 +1135,12 @@ async fn settle_after_swap(
             Err(e) => unread(e.to_string()),
             Ok(_) => format!(
                 "{branch} came into use while it was reset, and another Git process moved it \
-                 before it could be moved back. {SWITCH_ROLLBACK_HINT}"
+                 before it could be moved back. {hint}"
             ),
         },
         RolledBack::Stuck(why) => format!(
             "{branch} came into use while it was reset, and it couldn't be moved back: it now \
-             points at {}. {SWITCH_ROLLBACK_HINT}\n{why}",
+             points at {}. {hint}\n{why}",
             short_oid(new)
         ),
         RolledBack::Unread(why) => unread(why),
@@ -952,6 +1156,11 @@ tokio::task_local! {
     static UPSTREAM_RESET_SWAPPED_HOOK: crate::git::commit::PhaseHook;
     /// Awaited by the non-current reset as its post-swap probes start.
     static UPSTREAM_RESET_PROBE_HOOK: crate::git::commit::PhaseHook;
+    /// Awaited by the non-current reset after its swap failed, before the re-reads that
+    /// classify the failure.
+    static UPSTREAM_RESET_REFUSED_HOOK: crate::git::commit::PhaseHook;
+    /// Awaited by [`upstream_check`] after its HEAD read, before its chain walk.
+    static UPSTREAM_CHECK_HEAD_HOOK: crate::git::commit::PhaseHook;
 }
 
 #[cfg(test)]
@@ -2217,7 +2426,7 @@ mod tests {
 
     // --- Races between the non-current reset's checks, its swap and its post-swap reads. ---
 
-    use crate::git::commit::{racing_git, PhaseHook, SWITCH_ROLLBACK_HINT};
+    use crate::git::commit::{left_moved_hint, racing_git, PhaseHook, SWITCH_ROLLBACK_HINT};
 
     fn owned(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| arg.to_string()).collect()
@@ -2249,6 +2458,15 @@ mod tests {
 
     fn idle() -> PhaseHook {
         Arc::new(|| Box::pin(async {}))
+    }
+
+    /// Writes a stale ref lock at `lock` when it runs.
+    fn place_lock(lock: &std::path::Path) -> PhaseHook {
+        let lock = lock.to_path_buf();
+        Arc::new(move || {
+            let lock = lock.clone();
+            Box::pin(async move { std::fs::write(&lock, "").unwrap() })
+        })
     }
 
     /// The reset with `phase` run before its swap and `swapped` right after it.
@@ -2529,7 +2747,8 @@ mod tests {
             matches!(&err, AppError::Git { stderr, .. }
                 if stderr.starts_with(
                     "feature came into use while it was reset, and another Git process moved it"
-                ) && stderr.ends_with(SWITCH_ROLLBACK_HINT)),
+                ) && stderr.ends_with(SWITCH_ROLLBACK_HINT)
+                  && stderr.contains(&local)),
             "{err:?}"
         );
         assert_eq!(local_tip(&repo, "feature").await, third);
@@ -3181,8 +3400,9 @@ mod tests {
         let err = result.expect_err("a stuck rollback refuses");
         let lead = format!(
             "feature came into use while it was reset, and it couldn't be moved back: it now \
-             points at {}. {SWITCH_ROLLBACK_HINT}\n",
-            crate::git::commit::short_oid(&target)
+             points at {}. {}\n",
+            crate::git::commit::short_oid(&target),
+            left_moved_hint("feature", Some(&local), "reset")
         );
         assert!(
             matches!(&err, AppError::Git { stderr, .. }
@@ -3277,5 +3497,724 @@ mod tests {
             .await
             .expect_err("a missing branch is a failed read");
         assert!(matches!(&err, AppError::Git { .. }), "{err:?}");
+    }
+
+    fn git_stderr(err: &AppError) -> &str {
+        match err {
+            AppError::Git { stderr, .. } => stderr,
+            other => panic!("expected a git error, got {other:?}"),
+        }
+    }
+
+    /// The transaction fails on a stale branch lock and the re-read that would classify it
+    /// fails on a broken config: the refusal is the transaction's, not the re-read's.
+    #[tokio::test]
+    async fn reset_to_upstream_keeps_the_transactions_error_over_a_failed_reread() {
+        let (_base, base) = temp_base("reset-race-refused-reread");
+        let (repo, local, target) = idle_feature(&base).await;
+        let git_dir = std::path::Path::new(&repo).join(".git");
+        let (lock, config) = (
+            git_dir.join("refs/heads/feature.lock"),
+            git_dir.join("config"),
+        );
+        let saved = std::fs::read(&config).unwrap();
+        let placed = lock.clone();
+        let phase: PhaseHook = Arc::new(move || {
+            let placed = placed.clone();
+            Box::pin(async move { std::fs::write(&placed, "").unwrap() })
+        });
+        let broken = config.clone();
+        let refused: PhaseHook = Arc::new(move || {
+            let broken = broken.clone();
+            Box::pin(async move { std::fs::write(&broken, "[broken\n").unwrap() })
+        });
+        let result = UPSTREAM_RESET_REFUSED_HOOK
+            .scope(
+                refused,
+                reset_racing(&repo, "feature", &target, &local, phase, idle()),
+            )
+            .await;
+        std::fs::write(&config, saved).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        let err = result.expect_err("a locked branch refuses");
+        let stderr = git_stderr(&err);
+        assert!(
+            stderr.contains("feature.lock") && !stderr.contains("bad config"),
+            "{stderr}"
+        );
+        assert_eq!(local_tip(&repo, "feature").await, local);
+    }
+
+    /// No reflog records the branch, so the copy of a move that stays names the old commit
+    /// in full and promises no reflog.
+    #[tokio::test]
+    async fn reset_to_upstream_names_the_old_commit_when_no_reflog_records_it() {
+        let (_base, base) = temp_base("reset-race-no-reflog");
+        let (repo, local, target) = idle_feature(&base).await;
+        run(&repo, &["config", "core.logAllRefUpdates", "false"]).await;
+        let _ =
+            std::fs::remove_file(std::path::Path::new(&repo).join(".git/logs/refs/heads/feature"));
+        let wt = base.join("wt").to_string_lossy().into_owned();
+        let phase = racing_git(&repo, &[&["worktree", "add", "-q", &wt, "feature"]]);
+        let lock = std::path::Path::new(&repo).join(".git/refs/heads/feature.lock");
+        let placed = lock.clone();
+        let swapped: PhaseHook = Arc::new(move || {
+            let placed = placed.clone();
+            Box::pin(async move { std::fs::write(&placed, "").unwrap() })
+        });
+        let result = reset_racing(&repo, "feature", &target, &local, phase, swapped).await;
+        std::fs::remove_file(&lock).unwrap();
+        let logged = run_git_raw(
+            Some(&repo),
+            &["reflog", "exists", "refs/heads/feature"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_ne!(logged.code, 0, "premise: no reflog records the branch");
+        let err = result.expect_err("a stuck rollback refuses");
+        let stderr = git_stderr(&err);
+        assert!(
+            stderr.contains(&local) && !stderr.contains("the reflog has every tip"),
+            "{stderr}"
+        );
+        assert_eq!(local_tip(&repo, "feature").await, target);
+    }
+
+    /// A holder that can't be read hides no use read around it, in either listing order:
+    /// the copy names each one, and nothing moves further.
+    #[tokio::test]
+    async fn reset_to_upstream_names_every_use_when_a_holder_cannot_be_read() {
+        for (old_name, gone_name) in [("a-old", "b-gone"), ("b-old", "a-gone")] {
+            let (_base, base) = temp_base(&format!("reset-race-partial-{old_name}"));
+            let (repo, local, target) = idle_feature(&base).await;
+            let old_wt = base.join(old_name).to_string_lossy().into_owned();
+            let gone = base.join(gone_name);
+            let gone_s = gone.to_string_lossy().into_owned();
+            let phase = racing_git(&repo, &[&["worktree", "add", "-q", &old_wt, "feature"]]);
+            let add = racing_git(
+                &repo,
+                &[&["worktree", "add", "-f", "-q", &gone_s, "feature"]],
+            );
+            let swapped: PhaseHook = Arc::new(move || {
+                let (add, gone) = (Arc::clone(&add), gone.clone());
+                Box::pin(async move {
+                    add().await;
+                    std::fs::remove_dir_all(&gone).unwrap();
+                })
+            });
+            let result = reset_racing(&repo, "feature", &target, &local, phase, swapped).await;
+            let listed = listed_path(&repo, &old_wt).await;
+            // The gone folder can't be canonicalized, so its listed spelling comes from its
+            // sibling's: git lists both under the same base.
+            let cut = listed
+                .rfind(['/', '\\'])
+                .expect("a listed path has a parent");
+            let gone_listed = format!("{}{gone_name}", &listed[..=cut]);
+            let err = result.expect_err("an unreadable holder refuses");
+            let stderr = git_stderr(&err);
+            assert!(
+                stderr.starts_with("Couldn't confirm that nothing started using feature")
+                    && stderr.contains(" It found: ")
+                    && stderr.contains(&format!(
+                        "the worktree at {listed}, which has the old tip checked out"
+                    ))
+                    && stderr.contains(&format!(
+                        "the worktree at {gone_listed}, which couldn't be read"
+                    ))
+                    && stderr.contains(&local),
+                "{old_name}: {stderr}"
+            );
+            assert_eq!(local_tip(&repo, "feature").await, target, "{old_name}");
+            assert_eq!(
+                newest_feature_reflog(&repo).await,
+                format!("branch: Reset to {target}")
+            );
+        }
+    }
+
+    /// HEAD on the local upstream: checking the upstream leaves HEAD's reflog alone, so a
+    /// later `HEAD@{1}` names a real commit, and an upstream that moves still refuses.
+    #[tokio::test]
+    async fn reset_to_upstream_checks_heads_referent_without_logging_head() {
+        let (_base, base) = temp_base("reset-race-head-upstream");
+        let (repo, local, target) = idle_feature(&base).await;
+        run(&repo, &["branch", "up-head", &target]).await;
+        run(
+            &repo,
+            &["branch", "--set-upstream-to", "up-head", "feature"],
+        )
+        .await;
+        run(&repo, &["switch", "-q", "up-head"]).await;
+        let head_log = std::path::Path::new(&repo).join(".git/logs/HEAD");
+        let before = std::fs::read(&head_log).unwrap();
+        reset_racing(&repo, "feature", &target, &local, idle(), idle())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&head_log).unwrap(), before, "HEAD's reflog");
+        assert_eq!(local_tip(&repo, "feature").await, target);
+        run(&repo, &["checkout", "-q", "--detach"]).await;
+        assert_eq!(run(&repo, &["rev-parse", "HEAD@{1}"]).await.trim(), target);
+
+        let (_base, base) = temp_base("reset-race-head-upstream-moved");
+        let (repo, local, target) = idle_feature(&base).await;
+        run(&repo, &["branch", "up-head", &target]).await;
+        run(
+            &repo,
+            &["branch", "--set-upstream-to", "up-head", "feature"],
+        )
+        .await;
+        run(&repo, &["switch", "-q", "up-head"]).await;
+        let phase = racing_git(&repo, &[&["update-ref", "refs/heads/up-head", &local]]);
+        let err = reset_racing(&repo, "feature", &target, &local, phase, idle())
+            .await
+            .expect_err("an upstream that moved refuses");
+        assert!(
+            matches!(&err, AppError::InvalidArgument(m) if m.contains("upstream moved")),
+            "{err:?}"
+        );
+        assert_eq!(local_tip(&repo, "feature").await, local);
+    }
+
+    /// A symbolic local upstream whose target HEAD names: the move checks the alias's target
+    /// and the target's value, logs neither the alias nor HEAD, and refuses a retarget of the
+    /// alias (even onto the same commit) or a move of its target.
+    #[tokio::test]
+    async fn reset_to_upstream_checks_a_symbolic_upstream_without_logging_it() {
+        let (_base, base) = temp_base("reset-race-symref-upstream");
+        let (repo, local, target) = idle_feature(&base).await;
+        for (key, value) in [
+            ("branch.feature.remote", "."),
+            ("branch.feature.merge", "refs/heads/up-alias"),
+        ] {
+            run(&repo, &["config", key, value]).await;
+        }
+        run(&repo, &["branch", "up-sym", &target]).await;
+        run(&repo, &["branch", "up-same", &target]).await;
+        run(
+            &repo,
+            &["symbolic-ref", "refs/heads/up-alias", "refs/heads/up-sym"],
+        )
+        .await;
+        run(&repo, &["switch", "-q", "up-sym"]).await;
+        let logs = std::path::Path::new(&repo).join(".git/logs");
+        let read_logs = || {
+            (
+                std::fs::read(logs.join("refs/heads/up-alias")).ok(),
+                std::fs::read(logs.join("HEAD")).unwrap(),
+            )
+        };
+
+        // Each row reports rather than panics, so one run shows every row that fails.
+        let mut wrong = Vec::new();
+        let before = read_logs();
+        assert!(before.0.is_some(), "fixture sanity: the alias has a reflog");
+        let result = reset_racing(&repo, "feature", &target, &local, idle(), idle()).await;
+        let after = read_logs();
+        if result.is_err() || local_tip(&repo, "feature").await != target {
+            wrong.push(format!("the reset: {result:?}"));
+        }
+        if after.0 != before.0 {
+            wrong.push("the alias's reflog changed".to_string());
+        }
+        if after.1 != before.1 {
+            wrong.push("HEAD's reflog changed".to_string());
+        }
+        run(&repo, &["update-ref", "refs/heads/feature", &local]).await;
+
+        let retarget = racing_git(
+            &repo,
+            &[&["symbolic-ref", "refs/heads/up-alias", "refs/heads/up-same"]],
+        );
+        let result = reset_racing(&repo, "feature", &target, &local, retarget, idle()).await;
+        if !matches!(&result, Err(AppError::Git { stderr, .. }) if stderr.contains("up-alias"))
+            || local_tip(&repo, "feature").await != local
+        {
+            wrong.push(format!("the retarget: {result:?}"));
+        }
+        run(
+            &repo,
+            &["symbolic-ref", "refs/heads/up-alias", "refs/heads/up-sym"],
+        )
+        .await;
+        run(&repo, &["update-ref", "refs/heads/feature", &local]).await;
+
+        let moved = racing_git(&repo, &[&["update-ref", "refs/heads/up-sym", &local]]);
+        let result = reset_racing(&repo, "feature", &target, &local, moved, idle()).await;
+        if !matches!(&result, Err(AppError::InvalidArgument(m)) if m.contains("upstream moved"))
+            || local_tip(&repo, "feature").await != local
+        {
+            wrong.push(format!("the target move: {result:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// HEAD on a symbolic local upstream: the move checks HEAD undereferenced and the alias's
+    /// target, logs none of HEAD, the alias and its target, and refuses a move of the target.
+    /// A retarget of the alias onto a ref at the same commit goes through, and the branch
+    /// still lands on the confirmed commit.
+    #[tokio::test]
+    async fn reset_to_upstream_checks_a_symbolic_upstream_head_sits_on() {
+        let (_base, base) = temp_base("reset-race-symref-head");
+        let (repo, local, target) = idle_feature(&base).await;
+        for (key, value) in [
+            ("branch.feature.remote", "."),
+            ("branch.feature.merge", "refs/heads/up-alias"),
+        ] {
+            run(&repo, &["config", key, value]).await;
+        }
+        run(&repo, &["branch", "up-sym", &target]).await;
+        run(&repo, &["branch", "up-same", &target]).await;
+        run(
+            &repo,
+            &["symbolic-ref", "refs/heads/up-alias", "refs/heads/up-sym"],
+        )
+        .await;
+        run(&repo, &["switch", "-q", "up-alias"]).await;
+        let git_dir = std::path::Path::new(&repo).join(".git");
+        assert_eq!(
+            std::fs::read_to_string(git_dir.join("HEAD"))
+                .unwrap()
+                .trim(),
+            "ref: refs/heads/up-alias",
+            "fixture sanity: HEAD names the alias"
+        );
+        let names = ["HEAD", "refs/heads/up-alias", "refs/heads/up-sym"];
+        let read_logs = || names.map(|name| std::fs::read(git_dir.join("logs").join(name)).ok());
+
+        // Each row reports rather than panics, so one run shows every row that fails.
+        let mut wrong = Vec::new();
+        let before = read_logs();
+        assert!(
+            before.iter().all(Option::is_some),
+            "fixture sanity: each ref has a reflog"
+        );
+        let result = reset_racing(&repo, "feature", &target, &local, idle(), idle()).await;
+        if result.is_err() || local_tip(&repo, "feature").await != target {
+            wrong.push(format!("the reset: {result:?}"));
+        }
+        for ((name, was), now) in names.iter().zip(&before).zip(read_logs()) {
+            if *was != now {
+                wrong.push(format!("{name}'s reflog changed"));
+            }
+        }
+        run(&repo, &["update-ref", "refs/heads/feature", &local]).await;
+
+        let moved = racing_git(&repo, &[&["update-ref", "refs/heads/up-sym", &local]]);
+        let result = reset_racing(&repo, "feature", &target, &local, moved, idle()).await;
+        if !matches!(&result, Err(AppError::InvalidArgument(m)) if m.contains("upstream moved"))
+            || local_tip(&repo, "feature").await != local
+        {
+            wrong.push(format!("the target move: {result:?}"));
+        }
+        run(&repo, &["update-ref", "refs/heads/up-sym", &target]).await;
+
+        let lock = git_dir.join("refs/heads/up-sym.lock");
+        let result =
+            reset_racing(&repo, "feature", &target, &local, place_lock(&lock), idle()).await;
+        std::fs::remove_file(&lock).unwrap();
+        if !matches!(&result, Err(AppError::Git { stderr, .. }) if stderr.contains("up-sym.lock"))
+            || local_tip(&repo, "feature").await != local
+        {
+            wrong.push(format!("the held target lock: {result:?}"));
+        }
+
+        let retarget = racing_git(
+            &repo,
+            &[&["symbolic-ref", "refs/heads/up-alias", "refs/heads/up-same"]],
+        );
+        let result = reset_racing(&repo, "feature", &target, &local, retarget, idle()).await;
+        if result.is_err() || local_tip(&repo, "feature").await != target {
+            wrong.push(format!("the same-commit retarget: {result:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// HEAD on an alias of a plain local upstream names the alias, not the upstream, so the
+    /// move verifies the upstream by name, under its own lock.
+    #[tokio::test]
+    async fn reset_to_upstream_locks_a_plain_upstream_heads_alias_points_at() {
+        let (_base, base) = temp_base("reset-race-alias-head");
+        let (repo, local, target) = idle_feature(&base).await;
+        run(&repo, &["branch", "up-main", &target]).await;
+        run(
+            &repo,
+            &["branch", "--set-upstream-to", "up-main", "feature"],
+        )
+        .await;
+        run(
+            &repo,
+            &["symbolic-ref", "refs/heads/up-alias", "refs/heads/up-main"],
+        )
+        .await;
+        run(&repo, &["switch", "-q", "up-alias"]).await;
+        let lock = std::path::Path::new(&repo).join(".git/refs/heads/up-main.lock");
+        let placed = lock.clone();
+        let phase: PhaseHook = Arc::new(move || {
+            let placed = placed.clone();
+            Box::pin(async move { std::fs::write(&placed, "").unwrap() })
+        });
+        let result = reset_racing(&repo, "feature", &target, &local, phase, idle()).await;
+        std::fs::remove_file(&lock).unwrap();
+        let err = result.expect_err("a locked upstream refuses");
+        assert!(git_stderr(&err).contains("up-main.lock"), "{err:?}");
+        assert_eq!(local_tip(&repo, "feature").await, local);
+    }
+
+    /// The refs of a [`chained_upstream`], and the extra link its three-link form adds.
+    const UP_A: &str = "refs/heads/up-a";
+    const UP_B: &str = "refs/heads/up-b";
+    const UP_C: &str = "refs/heads/up-c";
+    const UP_END: &str = "refs/heads/up-end";
+
+    /// A chained local upstream (a -> b -> end at `target`, tracking a), plus `up-same` at
+    /// `target` for a same-commit retarget; returns the git dir.
+    async fn chained_upstream(repo: &str, target: &str) -> std::path::PathBuf {
+        for (key, value) in [
+            ("branch.feature.remote", "."),
+            ("branch.feature.merge", "refs/heads/up-a"),
+        ] {
+            run(repo, &["config", key, value]).await;
+        }
+        run(repo, &["branch", "up-end", target]).await;
+        run(repo, &["branch", "up-same", target]).await;
+        for (alias, to) in [("up-b", "up-end"), ("up-a", "up-b")] {
+            let (alias, to) = (format!("refs/heads/{alias}"), format!("refs/heads/{to}"));
+            run(repo, &["symbolic-ref", &alias, &to]).await;
+        }
+        std::path::Path::new(repo).join(".git")
+    }
+
+    /// Resets `feature` with nothing racing it and puts it back, reporting a failed reset and
+    /// each of `names` whose reflog changed.
+    async fn quiet_reset_rows(
+        repo: &str,
+        (target, local): (&str, &str),
+        names: &[&str],
+        wrong: &mut Vec<String>,
+    ) {
+        let logs = std::path::Path::new(repo).join(".git/logs");
+        let read_logs = || {
+            names
+                .iter()
+                .map(|name| std::fs::read(logs.join(name)).ok())
+                .collect::<Vec<_>>()
+        };
+        let before = read_logs();
+        assert!(
+            before.iter().all(Option::is_some),
+            "fixture sanity: each ref has a reflog"
+        );
+        let result = reset_racing(repo, "feature", target, local, idle(), idle()).await;
+        if result.is_err() || local_tip(repo, "feature").await != target {
+            wrong.push(format!("the reset: {result:?}"));
+        }
+        for ((name, was), now) in names.iter().zip(&before).zip(read_logs()) {
+            if *was != now {
+                wrong.push(format!("{name}'s reflog changed"));
+            }
+        }
+        run(repo, &["update-ref", "refs/heads/feature", local]).await;
+    }
+
+    /// Reports the reset unless a lock held on `name` refuses it with `feature` unmoved.
+    async fn held_lock_row(
+        repo: &str,
+        (target, local): (&str, &str),
+        name: &str,
+        wrong: &mut Vec<String>,
+    ) {
+        let lock = std::path::Path::new(repo).join(format!(".git/{name}.lock"));
+        let result = reset_racing(repo, "feature", target, local, place_lock(&lock), idle()).await;
+        std::fs::remove_file(&lock).unwrap();
+        let file = format!("{}.lock", name.rsplit('/').next().unwrap());
+        if !matches!(&result, Err(AppError::Git { stderr, .. }) if stderr.contains(&file))
+            || local_tip(repo, "feature").await != local
+        {
+            wrong.push(format!("the held {name} lock: {result:?}"));
+        }
+        run(repo, &["update-ref", "refs/heads/feature", local]).await;
+    }
+
+    /// What a link of a [`chained_upstream`] (`link`, naming `to`) must refuse: a retarget onto
+    /// a ref at the same commit between the check's read and the move, and a held lock.
+    /// Restores the chain and `feature` after each row.
+    async fn link_rows(
+        repo: &str,
+        tips: (&str, &str),
+        (link, to): (&str, &str),
+        wrong: &mut Vec<String>,
+    ) {
+        let (target, local) = tips;
+        let retarget = racing_git(repo, &[&["symbolic-ref", link, "refs/heads/up-same"]]);
+        let result = reset_racing(repo, "feature", target, local, retarget, idle()).await;
+        let short = link.rsplit('/').next().unwrap();
+        if !matches!(&result, Err(AppError::Git { stderr, .. }) if stderr.contains(short))
+            || local_tip(repo, "feature").await != local
+        {
+            wrong.push(format!("{link}'s retarget: {result:?}"));
+        }
+        run(repo, &["symbolic-ref", link, to]).await;
+        run(repo, &["update-ref", "refs/heads/feature", local]).await;
+        held_lock_row(repo, tips, link, wrong).await;
+    }
+
+    /// A chained local upstream HEAD doesn't name: the move checks each link and the end under
+    /// its lock, logs none of HEAD and the chain's three refs, and refuses a same-commit
+    /// retarget of either link.
+    #[tokio::test]
+    async fn reset_to_upstream_checks_each_link_of_a_chained_upstream() {
+        if !git_at_least((2, 46)).await {
+            return; // The link checks are `symref-verify`, git 2.46+.
+        }
+        let (_base, base) = temp_base("reset-race-symref-links");
+        let (repo, local, target) = idle_feature(&base).await;
+        chained_upstream(&repo, &target).await;
+        let tips = (target.as_str(), local.as_str());
+        let names = ["HEAD", UP_A, UP_B, UP_END];
+
+        // Each row reports rather than panics, so one run shows every row that fails.
+        let mut wrong = Vec::new();
+        quiet_reset_rows(&repo, tips, &names, &mut wrong).await;
+        link_rows(&repo, tips, (UP_A, UP_B), &mut wrong).await;
+        link_rows(&repo, tips, (UP_B, UP_END), &mut wrong).await;
+        held_lock_row(&repo, tips, UP_END, &mut wrong).await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// HEAD on a chained alias of a local upstream (HEAD -> a -> b -> end, tracking a): the
+    /// move checks HEAD undereferenced, each later link (git 2.46+) and the end of the chain
+    /// under its lock, and logs none of the four refs.
+    #[tokio::test]
+    async fn reset_to_upstream_locks_the_end_of_a_chained_upstream_head_sits_on() {
+        let (_base, base) = temp_base("reset-race-symref-chain");
+        let (repo, local, target) = idle_feature(&base).await;
+        let git_dir = chained_upstream(&repo, &target).await;
+        let tips = (target.as_str(), local.as_str());
+        run(&repo, &["switch", "-q", "up-a"]).await;
+        assert_eq!(
+            std::fs::read_to_string(git_dir.join("HEAD"))
+                .unwrap()
+                .trim(),
+            "ref: refs/heads/up-a",
+            "fixture sanity: HEAD names the chain's first link"
+        );
+        let names = ["HEAD", UP_A, UP_B, UP_END];
+
+        let mut wrong = Vec::new();
+        quiet_reset_rows(&repo, tips, &names, &mut wrong).await;
+        held_lock_row(&repo, tips, UP_END, &mut wrong).await;
+        if git_at_least((2, 46)).await {
+            link_rows(&repo, tips, (UP_B, UP_END), &mut wrong).await;
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// HEAD on a later link of a chained upstream, the last of two links and the middle and
+    /// last of three: logs none of the chain's refs or HEAD, and the first link, which HEAD
+    /// doesn't name, still refuses a same-commit retarget and a held lock.
+    #[tokio::test]
+    async fn reset_to_upstream_logs_nothing_when_head_names_a_later_link() {
+        if !git_at_least((2, 46)).await {
+            return; // The link checks are `symref-verify`, git 2.46+.
+        }
+        let (_base, base) = temp_base("reset-race-symref-later");
+        let (repo, local, target) = idle_feature(&base).await;
+        chained_upstream(&repo, &target).await;
+        let tips = (target.as_str(), local.as_str());
+        let mut wrong = Vec::new();
+        switch_onto(&repo, "up-b").await;
+        let names = ["HEAD", UP_A, UP_B, UP_END];
+        quiet_reset_rows(&repo, tips, &names, &mut wrong).await;
+        link_rows(&repo, tips, (UP_A, UP_B), &mut wrong).await;
+
+        // up-a -> up-b -> up-c -> up-end, HEAD on up-b and then on up-c.
+        run(&repo, &["symbolic-ref", UP_C, UP_END]).await;
+        run(&repo, &["symbolic-ref", UP_B, UP_C]).await;
+        let names = ["HEAD", UP_A, UP_B, UP_C, UP_END];
+        for at in ["up-b", "up-c"] {
+            let before = wrong.len();
+            switch_onto(&repo, at).await;
+            quiet_reset_rows(&repo, tips, &names, &mut wrong).await;
+            for row in &mut wrong[before..] {
+                *row = format!("HEAD on {at} of three: {row}");
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A chain through a link named `HEAD` (a -> HEAD -> end, tracking a): HEAD's own check
+    /// covers it, so the reset goes through, logs none of the three, and refuses a held
+    /// HEAD.lock and a same-commit retarget or held lock of the first link.
+    #[tokio::test]
+    async fn reset_to_upstream_leaves_a_link_named_head_to_heads_check() {
+        if !git_at_least((2, 46)).await {
+            return; // The link checks are `symref-verify`, git 2.46+.
+        }
+        let (_base, base) = temp_base("reset-race-symref-head-link");
+        let (repo, local, target) = idle_feature(&base).await;
+        chained_upstream(&repo, &target).await;
+        let tips = (target.as_str(), local.as_str());
+        run(&repo, &["symbolic-ref", UP_A, "HEAD"]).await;
+        run(&repo, &["switch", "-q", "up-end"]).await;
+        let mut wrong = Vec::new();
+        quiet_reset_rows(&repo, tips, &["HEAD", UP_A, UP_END], &mut wrong).await;
+        held_lock_row(&repo, tips, "HEAD", &mut wrong).await;
+        link_rows(&repo, tips, (UP_A, "HEAD"), &mut wrong).await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Switches HEAD onto `branch`, a symbolic one included, which HEAD then names as is.
+    async fn switch_onto(repo: &str, branch: &str) {
+        run(repo, &["switch", "-q", branch]).await;
+        let head = std::fs::read_to_string(std::path::Path::new(repo).join(".git/HEAD")).unwrap();
+        assert_eq!(
+            head.trim(),
+            format!("ref: refs/heads/{branch}"),
+            "fixture sanity: HEAD names {branch}"
+        );
+    }
+
+    /// Each line of `names`' reflogs whose new value is the zero oid, as a check's log line
+    /// has (a ref deleted under HEAD would log one too).
+    fn zero_oid_lines(repo: &str, names: &[&str]) -> Vec<String> {
+        let logs = std::path::Path::new(repo).join(".git/logs");
+        let mut found = Vec::new();
+        for name in names {
+            let text = std::fs::read_to_string(logs.join(name)).unwrap_or_default();
+            for line in text.lines() {
+                let new = line.split(' ').nth(1).unwrap_or_default();
+                if !new.is_empty() && new.bytes().all(|b| b == b'0') {
+                    found.push(format!("{name}: {line}"));
+                }
+            }
+        }
+        found
+    }
+
+    /// The fixture of [`reset_to_upstream_leaves_a_link_named_head_to_heads_check`] with HEAD
+    /// retargeted to `up-same` between the check's HEAD read and its walk: the walk no longer
+    /// matches the read, so the reset refuses as moved, unmoved and logging nothing.
+    #[tokio::test]
+    async fn reset_to_upstream_refuses_a_head_retarget_before_the_chain_walk() {
+        if !git_at_least((2, 46)).await {
+            return; // The link checks are `symref-verify`, git 2.46+.
+        }
+        let (_base, base) = temp_base("reset-race-symref-head-walk");
+        let (repo, local, target) = idle_feature(&base).await;
+        chained_upstream(&repo, &target).await;
+        run(&repo, &["symbolic-ref", UP_A, "HEAD"]).await;
+        switch_onto(&repo, "up-end").await;
+        let retarget = racing_git(&repo, &[&["symbolic-ref", "HEAD", "refs/heads/up-same"]]);
+        let state = AppState::default();
+        let result = UPSTREAM_CHECK_HEAD_HOOK
+            .scope(
+                retarget,
+                branch_reset_to_upstream(&state, &repo, "feature", &target, &local),
+            )
+            .await;
+        let names = ["HEAD", UP_A, UP_END, "refs/heads/up-same"];
+        assert!(
+            matches!(&result, Err(AppError::InvalidArgument(message))
+                if message.starts_with("feature's upstream moved since this was measured")),
+            "{result:?}, logged: {:?}",
+            zero_oid_lines(&repo, &names)
+        );
+        assert_eq!(local_tip(&repo, "feature").await, local);
+        assert_eq!(zero_oid_lines(&repo, &names), Vec::<String>::new());
+    }
+
+    /// The reset of HEAD's own branch maps a changed chain to its own moved refusal: `main`
+    /// tracks a -> HEAD -> main, and HEAD is retargeted onto a ref at main's tip between the
+    /// check's HEAD read and its walk.
+    #[tokio::test]
+    async fn reset_of_heads_branch_refuses_a_head_retarget_before_the_chain_walk() {
+        if !git_at_least((2, 46)).await {
+            return; // The link checks are `symref-verify`, git 2.46+.
+        }
+        let (_base, base) = temp_base("reset-race-symref-ops-walk");
+        let (repo, _, _) = idle_feature(&base).await;
+        let tip = local_tip(&repo, "main").await;
+        for (key, value) in [("branch.main.remote", "."), ("branch.main.merge", UP_A)] {
+            run(&repo, &["config", key, value]).await;
+        }
+        run(&repo, &["symbolic-ref", UP_A, "HEAD"]).await;
+        run(&repo, &["branch", "at-main", &tip]).await;
+        let retarget = racing_git(&repo, &[&["symbolic-ref", "HEAD", "refs/heads/at-main"]]);
+        let state = AppState::default();
+        let result = UPSTREAM_CHECK_HEAD_HOOK
+            .scope(
+                retarget,
+                crate::git::ops::git_reset_core_expecting_upstream(
+                    &state,
+                    repo.clone(),
+                    tip.clone(),
+                    Some("hard".into()),
+                    Some(tip.clone()),
+                    crate::git::commit::ExpectedRef::Branch("main".into()),
+                    Some(tip.clone()),
+                ),
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(AppError::Git { stderr, .. })
+                if stderr.starts_with("The upstream moved since you confirmed")),
+            "{result:?}"
+        );
+        assert_eq!(local_tip(&repo, "main").await, tip);
+        let names = ["HEAD", UP_A, "refs/heads/main", "refs/heads/at-main"];
+        assert_eq!(zero_oid_lines(&repo, &names), Vec::<String>::new());
+    }
+
+    /// A plain chain whose end turns symbolic, onto a ref at the same commit, between the
+    /// check's read and the move: the end's check is undereferenced, so the reset goes through
+    /// and no reflog gains a zero-oid line.
+    #[tokio::test]
+    async fn reset_to_upstream_logs_nothing_when_the_end_turns_symbolic() {
+        if !git_at_least((2, 46)).await {
+            return; // The link checks are `symref-verify`, git 2.46+.
+        }
+        let (_base, base) = temp_base("reset-race-symref-end-turns");
+        let (repo, local, target) = idle_feature(&base).await;
+        chained_upstream(&repo, &target).await;
+        let turn = racing_git(
+            &repo,
+            &[
+                &["update-ref", "-d", UP_END],
+                &["symbolic-ref", UP_END, "refs/heads/up-same"],
+            ],
+        );
+        let result = reset_racing(&repo, "feature", &target, &local, turn, idle()).await;
+        let names = ["HEAD", UP_A, UP_B, UP_END, "refs/heads/up-same"];
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(local_tip(&repo, "feature").await, target);
+        assert_eq!(zero_oid_lines(&repo, &names), Vec::<String>::new());
+    }
+
+    #[test]
+    fn keep_reading_stops_at_a_timeout_with_the_first_error() {
+        let git = |code| AppError::Git {
+            code,
+            stderr: format!("read {code}"),
+        };
+        let mut failed = None;
+        let stopped = keep_reading(&mut failed, AppError::Timeout(30));
+        assert!(
+            matches!(stopped, Err(AppError::Timeout(30))),
+            "a first timeout: {stopped:?}"
+        );
+        let mut failed = Some(git(1));
+        let stopped = keep_reading(&mut failed, AppError::Timeout(30));
+        assert!(
+            matches!(stopped, Err(AppError::Git { code: 1, .. })),
+            "a timeout after a failure: {stopped:?}"
+        );
+        let mut failed = None;
+        assert!(keep_reading(&mut failed, git(1)).is_ok());
+        assert!(keep_reading(&mut failed, git(2)).is_ok());
+        assert!(
+            matches!(failed, Some(AppError::Git { code: 1, .. })),
+            "the first failure is kept: {failed:?}"
+        );
     }
 }

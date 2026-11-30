@@ -611,11 +611,14 @@ impl CasRef {
                 } else {
                     ""
                 };
+                let hint = old.map_or(String::new(), |old| {
+                    format!(" {}", left_moved_hint("HEAD", Some(old), op))
+                });
                 return Err(AppError::Git {
                     code: 1,
                     stderr: format!(
                         "Couldn't confirm what is checked out after the {op}; HEAD was moved \
-                         to {}{files}.\n{e}",
+                         to {}{files}.{hint}\n{e}",
                         new.map_or("", short_oid)
                     ),
                 });
@@ -623,11 +626,12 @@ impl CasRef {
             (Self::Branch(_), _) => self.roll_back(repo_path, old, new).await,
         };
         let label = self.label();
+        let hint = left_moved_hint(label, old, op);
         let stderr = match rolled {
             RolledBack::Restored => switched.to_string(),
             RolledBack::Lost => format!(
                 "The checked-out branch changed, and another Git process moved {label} before \
-                 it could be moved back. {SWITCH_ROLLBACK_HINT}"
+                 it could be moved back. {hint}"
             ),
             RolledBack::Stuck(why) => {
                 let now = match new {
@@ -636,12 +640,12 @@ impl CasRef {
                 };
                 format!(
                     "The checked-out branch changed, and {label} couldn't be moved back: {now}. \
-                     {SWITCH_ROLLBACK_HINT}\n{why}"
+                     {hint}\n{why}"
                 )
             }
             RolledBack::Unread(why) => format!(
                 "The checked-out branch changed, and {label} couldn't be moved back. \
-                 {SWITCH_ROLLBACK_HINT}\n{why}"
+                 {hint}\n{why}"
             ),
         };
         Err(AppError::Git { code: 1, stderr })
@@ -703,11 +707,21 @@ pub(crate) fn short_oid(oid: &str) -> &str {
     &oid[..oid.len().min(7)]
 }
 
-/// The recovery hint every failed-rollback verdict for a caught switch ends its lead with.
-/// ops.rs's failed tree-step rollback verdicts and the reset tip refusals that don't confirm
-/// a move-back append it too.
-pub(crate) const SWITCH_ROLLBACK_HINT: &str =
-    "Check the branch in a terminal; the reflog has every tip.";
+/// The recovery hint every verdict that leaves a ref off its `old` commit after `op` moved it
+/// ends its lead with (a failed move back after a caught switch, ops.rs's failed tree-step
+/// rollbacks and unconfirmed reset tips, the reset to upstream's post-move refusals). It names
+/// that commit in full: git may have logged nothing that records it (`core.logAllRefUpdates`
+/// off with no reflog for the ref), and a one-line reflog doesn't list it. `label` names the
+/// ref (a branch, or HEAD), since the hint can follow a list of uses it must not read as one of.
+pub(crate) fn left_moved_hint(label: &str, old: Option<&str>, op: &str) -> String {
+    match old {
+        Some(old) => format!("{label} pointed at {old} before the {op}. {SWITCH_ROLLBACK_HINT}"),
+        None => format!("{label} didn't exist before the {op}. {SWITCH_ROLLBACK_HINT}"),
+    }
+}
+
+/// The tail of [`left_moved_hint`].
+pub(crate) const SWITCH_ROLLBACK_HINT: &str = "Check the branch in a terminal.";
 
 /// Records `old` in ORIG_HEAD after a reset-style move, as `git reset` does. Best-effort, as
 /// in git: the move already landed, so a failed write never fails it.
@@ -3226,12 +3240,16 @@ mod tests {
             "re-attachment must preserve the racer's detached HEAD"
         );
         assert_eq!(head(&repo).await, racer_landed(&landed));
-        assert_eq!(ref_oid(&repo, "refs/heads/twin").await.unwrap(), Some(b));
+        assert_eq!(
+            ref_oid(&repo, "refs/heads/twin").await.unwrap(),
+            Some(b.clone())
+        );
         assert_undo_refused(
             result,
             &format!(
                 "The checked-out branch changed, and another Git process moved HEAD before \
-                 it could be moved back. {SWITCH_ROLLBACK_HINT}"
+                 it could be moved back. {}",
+                left_moved_hint("HEAD", Some(&b), "undo")
             ),
         );
         assert_eq!(ref_oid(&repo, "ORIG_HEAD").await.unwrap(), None);

@@ -217,8 +217,11 @@ export const gitBranchRewriteStatus = (repoPath: string, branch: string) =>
  *  the same ref transaction that moves the branch, so a background fetch can't
  *  redirect the reset or slip in before the move. `expectedLocalTip` is the
  *  branch's own tip then: the backend refuses if the branch itself moved, so a
- *  commit landed meanwhile is never dropped. A branch that comes into use while
- *  it moves is moved back, or left reset with what is using it named. */
+ *  commit landed meanwhile is never dropped. After the move it resolves, naming
+ *  nothing, when every use that appeared meanwhile saw the new tip; uses that saw
+ *  only the old tip move it back and reject, and any other use rejects named. When
+ *  a use can't be checked or the move back fails, it rejects with the branch left
+ *  at the new tip, or where another writer put it. */
 export const gitBranchResetToUpstream = (
   repoPath: string,
   branch: string,

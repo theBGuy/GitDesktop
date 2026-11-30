@@ -104,8 +104,9 @@ pub(crate) async fn holds_branch(repo_path: &str, holder: &str, target: &str) ->
         .unwrap_or(true)
 }
 
-/// [`holds_branch`] with a failed read of either spelling's ref as the `Err`, for a caller
-/// whose hit can authorize a move rather than only refuse one.
+/// [`holds_branch`] with a failed ref listing or git spawn as the `Err`, for a caller whose
+/// hit can authorize a move rather than only refuse one. A ref git can't read still counts
+/// toward holding, as in `holds_branch`: a spurious refusal or move back, never a missed holder.
 pub(crate) async fn holds_branch_checked(
     repo_path: &str,
     holder: &str,
