@@ -370,8 +370,7 @@ pub(crate) fn forget_runtime_candidates() {
 /// or agent.rs's `resolve_cache`: a forget in one test would empty a slot another asserts
 /// on.
 #[cfg(test)]
-pub(crate) static LOOKUP_MEMO_TEST_LOCK: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
+pub(crate) static LOOKUP_MEMO_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Seeds runtime slot `i` as freshly resolved to `value`.
 #[cfg(test)]
@@ -382,7 +381,11 @@ pub(crate) fn seed_runtime_candidate(i: usize, value: Option<(PathBuf, String)>)
 /// Whether every runtime slot is empty, read raw: an expired entry still counts as held.
 #[cfg(test)]
 pub(crate) fn runtime_candidates_empty() -> bool {
-    candidate_cache().lock().unwrap().iter().all(Option::is_none)
+    candidate_cache()
+        .lock()
+        .unwrap()
+        .iter()
+        .all(Option::is_none)
 }
 
 /// Resolves preference slot `i` for real: 0 is Docker on PATH, 1 is Podman on PATH,
@@ -763,8 +766,13 @@ pub async fn agent_container_prepare(
     std::fs::write(ctx.path().join("Dockerfile"), &dockerfile)?;
     let ctx_str = ctx.path().to_string_lossy().into_owned();
 
-    let mut build_args: Vec<String> =
-        vec!["build".into(), "-t".into(), IMAGE.into(), "--label".into(), label];
+    let mut build_args: Vec<String> = vec![
+        "build".into(),
+        "-t".into(),
+        IMAGE.into(),
+        "--label".into(),
+        label,
+    ];
     // Rebuild ("update") pulls a fresh base + reinstalls the CLIs rather than
     // reusing cached layers, so newer CLI / Node releases are actually picked up.
     if force {
@@ -1499,8 +1507,13 @@ pub(crate) async fn container_shell_command(
     // Test shell matches the environment a container session for this repo runs in.
     let image = resolve_session_image(&bin_path, worktree_path).await;
     let mount = format!("{}:/workspace", to_mount_source(worktree_path, &rt));
-    let mut args: Vec<String> =
-        vec!["run".into(), "-it".into(), "--rm".into(), "--name".into(), name];
+    let mut args: Vec<String> = vec![
+        "run".into(),
+        "-it".into(),
+        "--rm".into(),
+        "--name".into(),
+        name,
+    ];
     // Publish the user's chosen dev-server ports to the host's loopback so a server
     // started in the container is reachable at `localhost:<host>` from the host
     // browser (it must bind `0.0.0.0` inside — e.g. Vite `--host`). Bound to
@@ -1810,10 +1823,7 @@ pub(crate) fn build_run_args_full(
     // once, not every turn. Sits beside the home mount (`~/.npm` ≠ the agent dotdir).
     if let Some(src) = npm_cache_src {
         args.push("-v".into());
-        args.push(format!(
-            "{}:/home/node/.npm",
-            to_mount_source(src, runtime)
-        ));
+        args.push(format!("{}:/home/node/.npm", to_mount_source(src, runtime)));
     }
     args.extend([
         // Hardening: drop Linux capabilities (a userland Node process needs
@@ -1945,7 +1955,8 @@ mod tests {
 
     #[test]
     fn private_temp_script_keeps_suffix_body_and_mode() {
-        let planted = std::env::temp_dir().join(format!("gd-task-task-abc-{}.mjs", std::process::id()));
+        let planted =
+            std::env::temp_dir().join(format!("gd-task-task-abc-{}.mjs", std::process::id()));
         let mut cleanup = PrivateTempCleanup(Vec::new());
         let owned = plant(&mut cleanup, &planted, false);
         let mut stale = PrivateTempCleanup(Vec::new());
@@ -2027,12 +2038,30 @@ mod tests {
         assert!(args.iter().any(|a| a.ends_with(":/home/node/.claude")));
         // Codex mounts its home at ~/.codex instead.
         let codex = build_run_args(
-            "docker", "codex", "/repos/wt", &home, "n", IMAGE, None, None, &[], &inner,
+            "docker",
+            "codex",
+            "/repos/wt",
+            &home,
+            "n",
+            IMAGE,
+            None,
+            None,
+            &[],
+            &inner,
         );
         assert!(codex.iter().any(|a| a.ends_with(":/home/node/.codex")));
         // opencode mounts its XDG data dir.
         let oc = build_run_args(
-            "docker", "opencode", "/repos/wt", &home, "n", IMAGE, None, None, &[], &inner,
+            "docker",
+            "opencode",
+            "/repos/wt",
+            &home,
+            "n",
+            IMAGE,
+            None,
+            None,
+            &[],
+            &inner,
         );
         assert!(oc
             .iter()
@@ -2049,7 +2078,18 @@ mod tests {
     fn copilot_passes_token_env_by_name_only() {
         let home = PathBuf::from("/data/agent-home/s1/copilot");
         let inner = vec!["-p".to_string(), "hi".to_string()];
-        let cp = build_run_args("docker", "copilot", "/repos/wt", &home, "n", IMAGE, None, None, &[], &inner);
+        let cp = build_run_args(
+            "docker",
+            "copilot",
+            "/repos/wt",
+            &home,
+            "n",
+            IMAGE,
+            None,
+            None,
+            &[],
+            &inner,
+        );
         // Token is passed through by NAME (no `=value`) so it never lands in argv.
         let e = cp.iter().position(|a| a == "-e").expect("has -e");
         assert_eq!(cp[e + 1], "COPILOT_GITHUB_TOKEN");
@@ -2060,7 +2100,18 @@ mod tests {
         let img = cp.iter().position(|a| a == IMAGE).unwrap();
         assert_eq!(cp[img + 1], "copilot");
         // Other agents get no token env passthrough.
-        let claude = build_run_args("docker", "claude", "/repos/wt", &home, "n", IMAGE, None, None, &[], &inner);
+        let claude = build_run_args(
+            "docker",
+            "claude",
+            "/repos/wt",
+            &home,
+            "n",
+            IMAGE,
+            None,
+            None,
+            &[],
+            &inner,
+        );
         assert!(!claude.iter().any(|a| a == "COPILOT_GITHUB_TOKEN"));
     }
 
@@ -2074,17 +2125,50 @@ mod tests {
             "/home/u/.agents/skills"
         };
         // Claude reads only ~/.claude/skills; the mount is read-only.
-        let cl = build_run_args("docker", "claude", "/repos/wt", &home, "n", IMAGE, Some(src), None, &[], &inner);
+        let cl = build_run_args(
+            "docker",
+            "claude",
+            "/repos/wt",
+            &home,
+            "n",
+            IMAGE,
+            Some(src),
+            None,
+            &[],
+            &inner,
+        );
         assert!(cl
             .iter()
             .any(|a| a.ends_with(":/home/node/.claude/skills:ro")));
         // Every other agent reads the vendor-neutral ~/.agents/skills.
-        let cx = build_run_args("docker", "codex", "/repos/wt", &home, "n", IMAGE, Some(src), None, &[], &inner);
+        let cx = build_run_args(
+            "docker",
+            "codex",
+            "/repos/wt",
+            &home,
+            "n",
+            IMAGE,
+            Some(src),
+            None,
+            &[],
+            &inner,
+        );
         assert!(cx
             .iter()
             .any(|a| a.ends_with(":/home/node/.agents/skills:ro")));
         // No source → no skills mount at all.
-        let none = build_run_args("docker", "claude", "/repos/wt", &home, "n", IMAGE, None, None, &[], &inner);
+        let none = build_run_args(
+            "docker",
+            "claude",
+            "/repos/wt",
+            &home,
+            "n",
+            IMAGE,
+            None,
+            None,
+            &[],
+            &inner,
+        );
         assert!(!none.iter().any(|a| a.contains("/skills:ro")));
     }
 
@@ -2121,7 +2205,16 @@ mod tests {
             .any(|m| m == "OPENCODE_CONFIG=/home/node/.local/share/opencode/opencode-mcp.json"));
         // None → neither appears.
         let none = build_run_args(
-            "docker", "opencode", "/repos/wt", &home, "n", IMAGE, None, None, &[], &inner,
+            "docker",
+            "opencode",
+            "/repos/wt",
+            &home,
+            "n",
+            IMAGE,
+            None,
+            None,
+            &[],
+            &inner,
         );
         assert!(!none.iter().any(|m| m.ends_with(":/home/node/.npm")));
         assert!(!none.iter().any(|m| m.starts_with("OPENCODE_CONFIG=")));
@@ -2139,7 +2232,10 @@ mod tests {
         );
         assert_eq!(
             container_mcp_config("copilot").unwrap(),
-            ("mcp-config.json", "/home/node/.copilot/mcp-config.json".to_string())
+            (
+                "mcp-config.json",
+                "/home/node/.copilot/mcp-config.json".to_string()
+            )
         );
         assert_eq!(
             container_mcp_config("opencode").unwrap(),
@@ -2156,9 +2252,31 @@ mod tests {
     fn linux_podman_adds_keep_id_docker_does_not() {
         let home = PathBuf::from("/data/agent-home/s1/claude");
         let inner = vec!["-p".to_string()];
-        let podman = build_run_args("podman", "claude", "/repos/wt", &home, "n", IMAGE, None, None, &[], &inner);
+        let podman = build_run_args(
+            "podman",
+            "claude",
+            "/repos/wt",
+            &home,
+            "n",
+            IMAGE,
+            None,
+            None,
+            &[],
+            &inner,
+        );
         assert!(podman.iter().any(|a| a == "--userns=keep-id"));
-        let docker = build_run_args("docker", "claude", "/repos/wt", &home, "n", IMAGE, None, None, &[], &inner);
+        let docker = build_run_args(
+            "docker",
+            "claude",
+            "/repos/wt",
+            &home,
+            "n",
+            IMAGE,
+            None,
+            None,
+            &[],
+            &inner,
+        );
         assert!(!docker.iter().any(|a| a == "--userns=keep-id"));
     }
 
@@ -2167,7 +2285,10 @@ mod tests {
         // The preferred candidate, ready and holding the image, wins outright.
         assert_eq!(choose(&[(true, true), (true, true)]), Choice::WithImage(0));
         // A stopped engine yields to a running one, image or not.
-        assert_eq!(choose(&[(false, false), (true, true)]), Choice::WithImage(1));
+        assert_eq!(
+            choose(&[(false, false), (true, true)]),
+            Choice::WithImage(1)
+        );
         assert_eq!(
             choose(&[(false, false), (true, false)]),
             Choice::ReadyNoImage(1)
@@ -2260,7 +2381,11 @@ mod tests {
             .iter()
             .map(|s| s.as_ref().map(|(_, v)| v.is_some()))
             .collect();
-        assert_eq!(seeded, [Some(false), Some(true)], "each slot holds its seeded value");
+        assert_eq!(
+            seeded,
+            [Some(false), Some(true)],
+            "each slot holds its seeded value"
+        );
         forget_runtime_candidates();
         assert!(runtime_candidates_empty(), "a runtime slot stayed cached");
     }
@@ -2281,8 +2406,8 @@ mod tests {
         let a = test_container_name("C:\\repos\\wt");
         assert!(a.starts_with("gd-test-"));
         assert_eq!(a.len(), "gd-test-".len() + 16); // 16 hex chars
-        // Deterministic across calls, and Windows/POSIX + case variants collapse
-        // to the same name (so re-opening Test finds the same container).
+                                                    // Deterministic across calls, and Windows/POSIX + case variants collapse
+                                                    // to the same name (so re-opening Test finds the same container).
         assert_eq!(a, test_container_name("C:\\repos\\wt"));
         assert_eq!(a, test_container_name("c:/repos/wt"));
         // Different worktrees get different names.
@@ -2311,7 +2436,7 @@ mod tests {
         assert!(df.contains("@anthropic-ai/claude-code"));
         assert!(df.contains("@openai/codex"));
         assert!(df.contains("ca-certificates")); // TLS roots, else the agents fail
-        // A codex-only image omits the claude package + its dotdir.
+                                                 // A codex-only image omits the claude package + its dotdir.
         let codex_only = render_dockerfile("22", &["codex".into()]).unwrap();
         assert!(codex_only.contains("FROM node:22-slim"));
         assert!(codex_only.contains("@openai/codex"));
@@ -2754,7 +2879,7 @@ mod tests {
         assert!(t.starts_with("gitdesktop-agent-custom:"));
         assert_eq!(t.len(), "gitdesktop-agent-custom:".len() + 16); // 16 hex chars
         assert_eq!(t, derived_tag("sha256:abc", df)); // deterministic
-        // A changed Dockerfile OR a rebuilt base (new id) yields a different tag.
+                                                      // A changed Dockerfile OR a rebuilt base (new id) yields a different tag.
         assert_ne!(
             t,
             derived_tag("sha256:abc", "FROM gitdesktop-agent:latest\nRUN y\n")
@@ -2768,10 +2893,22 @@ mod tests {
         let inner = vec!["-p".to_string()];
         let tag = "gitdesktop-agent-custom:00ff00ff00ff00ff";
         let a = build_run_args(
-            "docker", "claude", "/repos/wt", &home, "n", tag, None, None, &[], &inner,
+            "docker",
+            "claude",
+            "/repos/wt",
+            &home,
+            "n",
+            tag,
+            None,
+            None,
+            &[],
+            &inner,
         );
         // The given (custom) image tag is what runs, and the CLI command follows it.
-        let img = a.iter().position(|x| x == tag).expect("custom image present");
+        let img = a
+            .iter()
+            .position(|x| x == tag)
+            .expect("custom image present");
         assert_eq!(a[img + 1], "claude");
         assert!(!a.iter().any(|x| x == IMAGE)); // the base tag is not used
     }

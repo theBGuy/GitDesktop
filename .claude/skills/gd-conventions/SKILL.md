@@ -15,21 +15,14 @@ Where this file and generic best practice disagree, this file wins.
    Fix at the feature/call-site level. That folder's `README.md` inventories
    the sanctioned local modifications (a re-vendor silently reverts them);
    any future sanctioned edit updates it in the same change.
-2. **Never repo-wide `cargo fmt`** in `src-tauri` (~35 files of collateral).
-   New files only: `rustfmt --edition 2021 <that file>` — and never on a
-   `mod.rs`: rustfmt follows its `mod` declarations into every child file
-   (measured: 6-file collateral). Verify an edit's formatting with
-   `rustfmt --edition 2021 --check --config skip_children=true <that file>`
-   (stable rustfmt honors it, measured on 1.8.0 and 1.11.0) and compare
-   flagged hunks to your lines. Exception: the files under
-   `src-tauri/src/git/{branches,remote,submodule}/` stay rustfmt-clean (CI
-   runs `rustfmt --edition 2021 --check` on their three `mod.rs`, which
-   follows the `mod` lines, writes nothing and exits 1 on a diff); there a
-   child file is formatted with `rustfmt --edition 2021 <that file>`, and a
-   `mod.rs` takes the hunks of `rustfmt --edition 2021 --check < mod.rs`
-   (stdin: follows nothing, writes nothing, exits 0 even on a diff, so count
-   `Diff in`), applied by Edit, never by a writing rustfmt. A `#[path]`
-   module pointing outside these folders would pull that file into the check.
+2. **Rust stays `cargo fmt`-clean.** Run
+   `cargo fmt --manifest-path src-tauri/Cargo.toml` in your own task
+   worktree, never in the shared main checkout, where other sessions'
+   uncommitted work sits; there, run it with `--check` and format only the
+   files you edited with
+   `rustfmt --edition 2021 --config skip_children=true <file>`. CI checks
+   the whole crate; `cargo fmt` leaves the vendored
+   `src-tauri/vendor/portable-pty` package alone.
 3. **`gd/session/*` branches are filtered from every branch surface** and
    never deleted — the user dogfoods agent sessions on them; deleting one
    breaks Resume.
@@ -50,6 +43,7 @@ pnpm build                             # tsc + bundle — the frontend gate
 pnpm exec tsc -b --noEmit              # typecheck alone — plain `tsc --noEmit` is a NO-OP here (project refs); only -b checks
 pnpm exec biome check ./src/           # lint/format CHECK (no mutation)
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo fmt --manifest-path src-tauri/Cargo.toml --check   # the crate stays rustfmt-clean, as CI's whole-crate step checks
 cd site && pnpm build                  # when the marketing site changed
 pnpm run checks                        # guard scripts + self-tests — CI quality.yml guards job
 # while iterating: SCOPED tests (rules below)
@@ -61,9 +55,9 @@ pnpm test:vitest:full                  # frontend changed (Vitest component test
 pnpm test:all:full                     # both
 ```
 
-Frontend changes run the first pair; Rust changes add clippy; both run the
-scoped tests while iterating and the matching full suite once at the end. Not
-"done" until all of it is green.
+Frontend changes run the first pair; Rust changes add clippy and the
+`cargo fmt --check` line; both run the scoped tests while iterating and the
+matching full suite once at the end. Not "done" until all of it is green.
 
 ### Scoped while iterating, full once at the end
 

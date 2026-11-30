@@ -161,7 +161,8 @@ pub(crate) async fn github_host_for_repo(repo_path: &str) -> String {
         return "github.com".to_string();
     };
     let host = crate::forge::remote_host(&url).unwrap_or_else(|| "github.com".to_string());
-    let authority = crate::forge::remote_authority(&url).unwrap_or_else(|| "github.com".to_string());
+    let authority =
+        crate::forge::remote_authority(&url).unwrap_or_else(|| "github.com".to_string());
     // Only the ported spelling is gated — it is the one this function SYNTHESIZES, and a
     // rejected one must fall back rather than be probed. The parsed host passes through as
     // read: substituting a default would report a different host's session as this repo's.
@@ -828,7 +829,9 @@ fn is_host_or_url_token(word: &str) -> bool {
     let host = bare.contains('.')
         && bare.split('.').all(|label| {
             !label.is_empty()
-                && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
         });
     // Unlike TS's transport-position masking, Rust's undotted hosts need known-host
     // or login-report context; bracketed IPv6 spans count anywhere in a token.
@@ -837,8 +840,7 @@ fn is_host_or_url_token(word: &str) -> bool {
         .skip(1)
         .filter_map(|value| value.split_once(']'))
         .any(|(address, _)| {
-            address.contains(':')
-                && address.bytes().all(|c| c.is_ascii_hexdigit() || c == b':')
+            address.contains(':') && address.bytes().all(|c| c.is_ascii_hexdigit() || c == b':')
         });
     // Go errors wrap URLs in quotes; status text can wrap them in parentheses.
     let url = word
@@ -4078,7 +4080,11 @@ check your internet connection or https://githubstatus.com";
             "dial tcp [2001:db8::429]:443: connect: connection refused",
             "connect to [2001:db8::429]: connection refused",
         ] {
-            assert_eq!(classify_glab_failure(error), GlabFailure::Offline, "{error}");
+            assert_eq!(
+                classify_glab_failure(error),
+                GlabFailure::Offline,
+                "{error}"
+            );
         }
         assert_eq!(
             classify_glab_failure("dial tcp [2001:db8::429]:443: HTTP 429"),
@@ -4090,18 +4096,34 @@ check your internet connection or https://githubstatus.com";
     fn glab_host_and_url_tokens_do_not_vote_for_auth_or_throttle() {
         // SYNTHETIC: host labels, ports and URL paths cannot supply a verdict.
         for (cell, expected) in [
-            ("x gitlab-429.acme.com: 401 unauthorized", GlabFailure::Broken),
-            ("x: not logged in to gitlab-429.acme.com", GlabFailure::NotConnected),
+            (
+                "x gitlab-429.acme.com: 401 unauthorized",
+                GlabFailure::Broken,
+            ),
+            (
+                "x: not logged in to gitlab-429.acme.com",
+                GlabFailure::NotConnected,
+            ),
             ("dial tcp 10.0.0.1:429: refused", GlabFailure::Offline),
-            ("get https://gitlab.com/api/v4/projects/429/...: 401", GlabFailure::Broken),
+            (
+                "get https://gitlab.com/api/v4/projects/429/...: 401",
+                GlabFailure::Broken,
+            ),
             ("x gitlab.firma.no token rejected", GlabFailure::Broken),
-            ("gitlab-429.acme.com: 429 rate limit exceeded", GlabFailure::RateLimited),
+            (
+                "gitlab-429.acme.com: 429 rate limit exceeded",
+                GlabFailure::RateLimited,
+            ),
             ("http 429", GlabFailure::RateLimited),
             ("status (429)", GlabFailure::RateLimited),
             ("429 Too Many Requests", GlabFailure::RateLimited),
             ("x: not logged in to gitlab.com", GlabFailure::NotConnected),
         ] {
-            assert_eq!(classify_glab_failure(&cell.to_lowercase()), expected, "{cell}");
+            assert_eq!(
+                classify_glab_failure(&cell.to_lowercase()),
+                expected,
+                "{cell}"
+            );
         }
     }
 
@@ -4174,7 +4196,11 @@ check your internet connection or https://githubstatus.com";
             "x timeout.acme.com: 401 unauthorized",
             "x timeout.acme.com:8443: 401 unauthorized",
         ] {
-            assert_eq!(classify_glab_failure(report), GlabFailure::Broken, "{report}");
+            assert_eq!(
+                classify_glab_failure(report),
+                GlabFailure::Broken,
+                "{report}"
+            );
         }
     }
 
@@ -4195,7 +4221,11 @@ check your internet connection or https://githubstatus.com";
                 GlabFailure::Broken,
                 "{text} / {host}"
             );
-            assert_eq!(classify_glab_failure(text), GlabFailure::RateLimited, "{text}");
+            assert_eq!(
+                classify_glab_failure(text),
+                GlabFailure::RateLimited,
+                "{text}"
+            );
         }
         assert_eq!(
             classify_glab_failure_for_host("x gitlab-429: too many requests", "gitlab-429"),
@@ -4284,12 +4314,24 @@ check your internet connection or https://githubstatus.com";
                 r#"post "https://gateway/oauth/token": bad gateway"#,
                 GlabFailure::Offline,
             ),
-            ("deadline", "context deadline exceeded", GlabFailure::Offline),
-            ("proxy", "407 proxy authentication required", GlabFailure::Offline),
+            (
+                "deadline",
+                "context deadline exceeded",
+                GlabFailure::Offline,
+            ),
+            (
+                "proxy",
+                "407 proxy authentication required",
+                GlabFailure::Offline,
+            ),
             ("requests", "too many requests", GlabFailure::RateLimited),
             ("token", "no token", GlabFailure::NotConnected),
         ] {
-            assert_eq!(classify_glab_failure_for_host(text, host), expected, "{text}");
+            assert_eq!(
+                classify_glab_failure_for_host(text, host),
+                expected,
+                "{text}"
+            );
             assert_eq!(classify_glab_failure(text), expected, "{text}");
         }
     }
@@ -4374,14 +4416,19 @@ check your internet connection or https://githubstatus.com";
             GhFailure::Transport
         ));
         assert!(matches!(
-            classify_gh_failure("HTTP 501: Not Implemented (https://example.com/acme/network-tools)"),
+            classify_gh_failure(
+                "HTTP 501: Not Implemented (https://example.com/acme/network-tools)"
+            ),
             GhFailure::Answered
         ));
         for stderr in [
             "http 429: connection throttled (https://example.com/acme/network-tools)",
             "rate limit exceeded on proxy-401.example: connection throttled",
         ] {
-            assert!(matches!(classify_gh_failure(stderr), GhFailure::RateLimited));
+            assert!(matches!(
+                classify_gh_failure(stderr),
+                GhFailure::RateLimited
+            ));
         }
         assert!(matches!(
             classify_gh_failure("http 404: Not Found (https://example.com/acme/network-tools)"),
@@ -4453,7 +4500,11 @@ check your internet connection or https://githubstatus.com";
             "timeout.acme.com:8443:443",
         ] {
             assert!(!is_host_or_url_token(token), "{token}");
-            assert_eq!(classify_glab_failure(token), GlabFailure::Offline, "{token}");
+            assert_eq!(
+                classify_glab_failure(token),
+                GlabFailure::Offline,
+                "{token}"
+            );
             assert_eq!(
                 classify_gh_text_report(1, token, "github.com").state,
                 SessionState::Offline,

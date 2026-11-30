@@ -400,7 +400,10 @@ fn http_error_with_resolver(
 
 fn jira_body_read_error(e: reqwest::Error) -> AppError {
     if is_transport_failure(&e) {
-        AppError::Jira(transport_failure_message("could not read Jira response", &e))
+        AppError::Jira(transport_failure_message(
+            "could not read Jira response",
+            &e,
+        ))
     } else {
         jira_unreadable("the response", format!("could not read Jira response: {e}"))
     }
@@ -805,13 +808,9 @@ async fn resolve_base(
     let (status, body) = raw_request(&direct, reqwest::Method::GET, "myself", None).await?;
     match decide_after_direct(status) {
         DirectProbeStep::UseDirect => {
-            let me: JiraUser = serde_json::from_str(&body)
-                .map_err(|e| {
-                    jira_unreadable(
-                        "your account",
-                        format!("could not parse Jira account: {e}"),
-                    )
-                })?;
+            let me: JiraUser = serde_json::from_str(&body).map_err(|e| {
+                jira_unreadable("your account", format!("could not parse Jira account: {e}"))
+            })?;
             Ok((direct.base, account_info_from_myself(me, email)))
         }
         DirectProbeStep::Fail => Err(http_error(status, &body)),
@@ -827,13 +826,9 @@ async fn resolve_base(
             let (g_status, g_body) =
                 raw_request(&gateway, reqwest::Method::GET, "myself", None).await?;
             if (200..300).contains(&g_status) {
-                let me: JiraUser = serde_json::from_str(&g_body)
-                    .map_err(|e| {
-                        jira_unreadable(
-                            "your account",
-                            format!("could not parse Jira account: {e}"),
-                        )
-                    })?;
+                let me: JiraUser = serde_json::from_str(&g_body).map_err(|e| {
+                    jira_unreadable("your account", format!("could not parse Jira account: {e}"))
+                })?;
                 Ok((gateway.base, account_info_from_myself(me, email)))
             } else {
                 // Both bases failed — surface the gateway status (the token can't reach
@@ -4621,7 +4616,10 @@ mod tests {
         assert_eq!(w.started, "2026-02-01T09:00:00.000+0000");
         assert!(w.comment_md.contains("Worked on it"));
         assert_eq!(w.created_at, "2026-02-01T09:05:00.000+0000");
-        assert_eq!(w.updated_at.as_deref(), Some("2026-02-01T09:06:00.000+0000"));
+        assert_eq!(
+            w.updated_at.as_deref(),
+            Some("2026-02-01T09:06:00.000+0000")
+        );
     }
 
     #[test]

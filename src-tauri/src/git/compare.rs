@@ -432,8 +432,7 @@ pub async fn git_branch_tips(
     repo_path: String,
     branches: Vec<String>,
 ) -> AppResult<std::collections::HashMap<String, String>> {
-    let wanted: std::collections::HashSet<&str> =
-        branches.iter().map(String::as_str).collect();
+    let wanted: std::collections::HashSet<&str> = branches.iter().map(String::as_str).collect();
     let out = run_git(
         Some(&repo_path),
         &[
@@ -656,7 +655,12 @@ async fn reuse_persistent_review_worktree(path_str: &str, sha: &str) -> bool {
     // in) and still exits 0, so it would survive every reuse and contaminate later
     // reviews. A tree we failed to clean is one we cannot vouch for — refusing here
     // sends the caller to a full rebuild, which is the cheap safe direction.
-    let cleaned = run_git_raw(Some(path_str), &["clean", "-ffdx", "-q"], WORKTREE_OP_TIMEOUT).await;
+    let cleaned = run_git_raw(
+        Some(path_str),
+        &["clean", "-ffdx", "-q"],
+        WORKTREE_OP_TIMEOUT,
+    )
+    .await;
     matches!(&cleaned, Ok(out) if out.code == 0)
 }
 
@@ -1204,7 +1208,16 @@ async fn run_grep(
 ) -> AppResult<Option<String>> {
     let max_hits_arg = max_hits.to_string();
     let with_m = [
-        "grep", "-I", "-n", "-F", "-m", &max_hits_arg, "--no-color", "-e", pattern, at_ref,
+        "grep",
+        "-I",
+        "-n",
+        "-F",
+        "-m",
+        &max_hits_arg,
+        "--no-color",
+        "-e",
+        pattern,
+        at_ref,
     ];
     let out = run_git_raw(Some(repo_path), &with_m, DEFAULT_TIMEOUT).await?;
     match out.code {
@@ -1222,7 +1235,14 @@ async fn run_grep(
     // git < 2.38: retry without `-m`. Same args minus the `-m <n>` pair — output is
     // identical, just an uncapped capture (still trimmed by the caller's line/byte caps).
     let without_m = [
-        "grep", "-I", "-n", "-F", "--no-color", "-e", pattern, at_ref,
+        "grep",
+        "-I",
+        "-n",
+        "-F",
+        "--no-color",
+        "-e",
+        pattern,
+        at_ref,
     ];
     let out = run_git_raw(Some(repo_path), &without_m, DEFAULT_TIMEOUT).await?;
     match out.code {
@@ -1277,14 +1297,20 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
         run(&repo_s, &["add", "-A"]).await;
         run(&repo_s, &["commit", "-qm", "seed"]).await;
-        let head = run(&repo_s, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let head = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
 
         // No `origin` remote exists, so a real fetch would error/fail — a `true`
         // result can only mean the local-presence short-circuit fired.
         let ok = git_fetch_objects(repo_s.clone(), vec![head])
             .await
             .expect("present-object path never errors");
-        assert!(ok, "a locally-present sha skips the fetch and reports success");
+        assert!(
+            ok,
+            "a locally-present sha skips the fetch and reports success"
+        );
 
         // A never-seen sha is NOT local, so it falls through to the fetch, which fails
         // with no origin — returning false (not an error).
@@ -1769,7 +1795,10 @@ mod tests {
         .unwrap();
         assert_eq!(filtered.files.len(), 5);
         assert!(
-            !filtered.files.iter().any(|f| f.path.contains("package-lock")),
+            !filtered
+                .files
+                .iter()
+                .any(|f| f.path.contains("package-lock")),
             "the excluded file is absent from the file list"
         );
         assert!(
@@ -2058,7 +2087,7 @@ mod tests {
         // Older/alternate phrasing.
         assert!(is_unknown_option("error: unknown switch `m'"));
         assert!(is_unknown_option("USAGE: GIT GREP ...")); // case-insensitive
-        // A genuine grep failure must NOT be mistaken for a version issue.
+                                                           // A genuine grep failure must NOT be mistaken for a version issue.
         assert!(!is_unknown_option(
             "fatal: ambiguous argument 'nope': unknown revision or path not in the working tree"
         ));
@@ -2114,7 +2143,10 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
 
         let removed = super::sweep_review_husks_in(&base).unwrap();
-        assert_eq!(removed, 1, "exactly the one empty gd-review-* husk is removed");
+        assert_eq!(
+            removed, 1,
+            "exactly the one empty gd-review-* husk is removed"
+        );
         assert!(!empty_husk.exists(), "empty gd-review-* husk was removed");
         assert!(live.exists(), "non-empty gd-review-* (live review) is kept");
         assert!(persistent.exists(), "the reused review worktree is kept");
@@ -2219,7 +2251,9 @@ mod tests {
         );
         assert_eq!(run(&first, &["rev-parse", "HEAD"]).await.trim(), sha1);
         assert_eq!(
-            run(&first, &["rev-parse", "--abbrev-ref", "HEAD"]).await.trim(),
+            run(&first, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .trim(),
             "HEAD",
             "the review checkout is detached"
         );
@@ -2235,10 +2269,15 @@ mod tests {
             .await
             .unwrap()
             .expect("the released worktree is handed out again");
-        assert_eq!(second, first, "the same path, re-pointed rather than re-minted");
+        assert_eq!(
+            second, first,
+            "the same path, re-pointed rather than re-minted"
+        );
         assert_eq!(run(&second, &["rev-parse", "HEAD"]).await.trim(), sha2);
         assert!(is_registered_worktree(&repo, &second).await);
-        git_remove_worktree_core(&state, repo, second).await.unwrap();
+        git_remove_worktree_core(&state, repo, second)
+            .await
+            .unwrap();
     }
 
     /// A re-review of the SAME sha re-checks the tree out rather than trusting it: a
@@ -2260,7 +2299,8 @@ mod tests {
             .expect("a review worktree is handed out");
         let tracked = std::path::Path::new(&first).join("one.txt");
         // EOL-normalized: `core.autocrlf` checks the file out CRLF on this host.
-        let content = |p: &std::path::Path| std::fs::read_to_string(p).unwrap().replace("\r\n", "\n");
+        let content =
+            |p: &std::path::Path| std::fs::read_to_string(p).unwrap().replace("\r\n", "\n");
         assert_eq!(content(&tracked), "one\n");
         git_remove_worktree_core(&state, repo.clone(), first.clone())
             .await
@@ -2295,7 +2335,9 @@ mod tests {
             !nested.exists(),
             "an untracked nested git repo is cleaned too — single-force `clean` skips it"
         );
-        git_remove_worktree_core(&state, repo, second).await.unwrap();
+        git_remove_worktree_core(&state, repo, second)
+            .await
+            .unwrap();
     }
 
     /// Releasing the persistent worktree leaves the checkout AND its registration on
@@ -2318,7 +2360,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(std::path::Path::new(&path).exists(), "the directory survives");
+        assert!(
+            std::path::Path::new(&path).exists(),
+            "the directory survives"
+        );
         let git_dir = run_git_raw(
             Some(&path),
             &["rev-parse", "--git-dir"],
@@ -2326,7 +2371,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(git_dir.code, 0, "it is still a worktree: {}", git_dir.stderr);
+        assert_eq!(
+            git_dir.code, 0,
+            "it is still a worktree: {}",
+            git_dir.stderr
+        );
         assert!(
             is_registered_worktree(&repo, &path).await,
             "its administrative entry is left intact"
@@ -2450,7 +2499,9 @@ mod tests {
             .unwrap()
             .expect("its own release frees it");
         assert_eq!(reused, held);
-        git_remove_worktree_core(&state, repo, reused).await.unwrap();
+        git_remove_worktree_core(&state, repo, reused)
+            .await
+            .unwrap();
     }
 
     /// A persistent path that EXISTS but is not a worktree — a plain directory a
@@ -2479,7 +2530,10 @@ mod tests {
             "rebuilt in place rather than falling back to a mint"
         );
         assert_eq!(run(&path, &["rev-parse", "HEAD"]).await.trim(), sha1);
-        assert!(!debris.exists(), "the planted debris was cleared by the rebuild");
+        assert!(
+            !debris.exists(),
+            "the planted debris was cleared by the rebuild"
+        );
         assert!(is_registered_worktree(&repo, &path).await);
         git_remove_worktree_core(&state, repo, path).await.unwrap();
     }
@@ -2576,8 +2630,14 @@ mod tests {
 
         let removed = sweep_stale_persistent_reviews_in(&scan, now_epoch_ms()).unwrap();
 
-        assert_eq!(removed, 2, "the idle unclaimed checkout and the dangling one");
-        assert!(!aged.exists(), "a week-idle unclaimed review worktree is reclaimed");
+        assert_eq!(
+            removed, 2,
+            "the idle unclaimed checkout and the dangling one"
+        );
+        assert!(
+            !aged.exists(),
+            "a week-idle unclaimed review worktree is reclaimed"
+        );
         assert!(!aged_sidecar.exists(), "its sidecar goes with it");
         assert!(
             !dangling.exists(),
@@ -2628,7 +2688,9 @@ mod tests {
         assert!(!super::is_review_worktree_temp_path(
             &temp.join("gd-resolve-abc123-42")
         ));
-        assert!(!super::is_review_worktree_temp_path(&temp.join("random-dir")));
+        assert!(!super::is_review_worktree_temp_path(
+            &temp.join("random-dir")
+        ));
         // A gd-review-* name OUTSIDE the temp dir → false (a user's Documents, say).
         assert!(!super::is_review_worktree_temp_path(std::path::Path::new(
             "C:\\Users\\me\\Documents\\gd-review-evil"

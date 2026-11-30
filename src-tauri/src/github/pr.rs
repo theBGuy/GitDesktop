@@ -471,11 +471,7 @@ pub async fn gh_accounts() -> AppResult<GhAccounts> {
 /// switching works on Enterprise servers, not just github.com.
 #[tauri::command]
 pub async fn gh_switch_account(host: String, login: String) -> AppResult<()> {
-    if login.is_empty()
-        || !login
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
+    if login.is_empty() || !login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(AppError::InvalidArgument(format!("invalid login: {login}")));
     }
     // A hostname: letters, digits, dots, hyphens (no slashes, spaces, or flags).
@@ -4221,8 +4217,7 @@ fn select_fork_pr_match(matches: Vec<ForkPrMatch>) -> Option<ForkPrMatch> {
 fn fork_head_identity(pr: &RawForkPr) -> Option<(String, String)> {
     let owner = pr.head_repository_owner.as_ref()?.login.clone();
     let name = pr.head_repository.as_ref()?.name.clone();
-    (!owner.is_empty() && !name.is_empty() && !pr.head_ref_name.is_empty())
-        .then_some((owner, name))
+    (!owner.is_empty() && !name.is_empty() && !pr.head_ref_name.is_empty()).then_some((owner, name))
 }
 
 /// The open fork PR whose head `branch` already contains, or `None`.
@@ -4236,12 +4231,7 @@ pub(crate) async fn detect_fork_pr_for_branch(
 ) -> AppResult<Option<ForkPrMatch>> {
     crate::git::branches::validate_ref_name(branch)?;
     let head_ref = format!("refs/heads/{branch}");
-    let out = run_git_raw(
-        Some(repo_path),
-        &["rev-parse", &head_ref],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
+    let out = run_git_raw(Some(repo_path), &["rev-parse", &head_ref], DEFAULT_TIMEOUT).await?;
     if out.code != 0 {
         return Ok(None); // no such local branch
     }
@@ -4322,9 +4312,7 @@ pub(crate) async fn detect_fork_pr_for_branch(
     let head_repo_host = fork_head_host(origin_url.as_deref());
 
     let mut survivors: Vec<ForkPrMatch> = Vec::new();
-    for ((pr, head_repo_owner, head_repo_name), is_present) in
-        candidates.into_iter().zip(present)
-    {
+    for ((pr, head_repo_owner, head_repo_name), is_present) in candidates.into_iter().zip(present) {
         if !is_present {
             continue;
         }
@@ -5057,7 +5045,14 @@ pub async fn gh_repo_fork(repo_path: String, contribute_to_parent: bool) -> AppR
     // PARENT repo — pinning it would break fork creation.
     let parent = run_gh(
         Some(&repo_path),
-        &["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"],
+        &[
+            "repo",
+            "view",
+            "--json",
+            "nameWithOwner",
+            "-q",
+            ".nameWithOwner",
+        ],
         GH_TIMEOUT,
     )
     .await?
@@ -5492,11 +5487,21 @@ struct PrStackProbe {
 impl PrStackProbe {
     /// Probed successfully; this PR is in no stack.
     fn unstacked() -> Self {
-        Self { stack: None, members: Vec::new(), unknown: false, members_unknown: false }
+        Self {
+            stack: None,
+            members: Vec::new(),
+            unknown: false,
+            members_unknown: false,
+        }
     }
     /// The probe failed (spawn, non-zero exit, unparseable body, or timeout).
     fn unknown() -> Self {
-        Self { stack: None, members: Vec::new(), unknown: true, members_unknown: false }
+        Self {
+            stack: None,
+            members: Vec::new(),
+            unknown: true,
+            members_unknown: false,
+        }
     }
     /// Membership is settled; `members` is hop 2's outcome, where a timeout or a
     /// failed fetch leaves the member list unknown rather than empty. Pure —
@@ -5509,7 +5514,12 @@ impl PrStackProbe {
             Ok(Some(members)) => (members, false),
             Ok(None) | Err(_) => (Vec::new(), true),
         };
-        Self { stack: Some(stack), members, unknown: false, members_unknown }
+        Self {
+            stack: Some(stack),
+            members,
+            unknown: false,
+            members_unknown,
+        }
     }
 }
 
@@ -5548,9 +5558,15 @@ async fn gh_pr_stack(repo_path: &str, slug: &str, number: u64) -> PrStackProbe {
 
     // Membership is settled from here — hop 2 can only add the member list or
     // mark it unknown.
-    let members =
-        tokio::time::timeout(STACKS_TIMEOUT, gh_stack_members(repo_path, slug, id)).await;
-    PrStackProbe::stacked(PrStackInfo { id: id.to_string(), position, size }, members)
+    let members = tokio::time::timeout(STACKS_TIMEOUT, gh_stack_members(repo_path, slug, id)).await;
+    PrStackProbe::stacked(
+        PrStackInfo {
+            id: id.to_string(),
+            position,
+            size,
+        },
+        members,
+    )
 }
 
 /// One stack's members bottom→top, or `None` when the fetch failed (spawn,
@@ -5562,7 +5578,9 @@ async fn gh_stack_members(
     stack_number: u64,
 ) -> Option<Vec<PrStackMember>> {
     let endpoint = format!("repos/{slug}/stacks/{stack_number}");
-    let out = run_gh_raw(Some(repo_path), &["api", &endpoint], GH_TIMEOUT).await.ok()?;
+    let out = run_gh_raw(Some(repo_path), &["api", &endpoint], GH_TIMEOUT)
+        .await
+        .ok()?;
     stack_members_from_output(&out)
 }
 
@@ -5621,7 +5639,11 @@ fn stack_write_outcome_from(body: &str, op: &str) -> AppResult<StackWriteOutcome
             "the {op} response carried no stack number"
         )));
     };
-    let members: Vec<u64> = entry.pull_requests.iter().filter_map(|p| p.number).collect();
+    let members: Vec<u64> = entry
+        .pull_requests
+        .iter()
+        .filter_map(|p| p.number)
+        .collect();
     if members.is_empty() {
         return Err(AppError::Gh(format!(
             "the {op} response listed no stack members"
@@ -5762,12 +5784,9 @@ pub async fn gh_pr_list_page(
         // BOUNDED, not merely concurrent: the join removes the serial cost, the
         // timeout removes the stall. A decoration must never hold the list — but a
         // timed-out probe is UNKNOWN, so it collapses to `None`, not an empty map.
-        tokio::time::timeout(
-            STACKS_TIMEOUT,
-            gh_open_stack_memberships(&repo_path, &slug),
-        )
-        .await
-        .unwrap_or_default()
+        tokio::time::timeout(STACKS_TIMEOUT, gh_open_stack_memberships(&repo_path, &slug))
+            .await
+            .unwrap_or_default()
     });
     let mut prs: Vec<PrInfo> = serde_json::from_str(&out?.stdout_lossy())
         .map_err(|e| gh_unreadable("pull requests", format!("could not parse gh pr list: {e}")))?;
@@ -6144,10 +6163,7 @@ fn rollup_state_to_ci(state: Option<&str>) -> String {
 fn parse_pr_url_repo(url: &str) -> AppResult<(String, String, String)> {
     let host = host_from_url(url)
         .ok_or_else(|| AppError::InvalidArgument(format!("not a PR url: {url}")))?;
-    let after = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(url);
+    let after = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     // Drop the authority; keep the path.
     let path = after.split_once('/').map(|(_, p)| p).unwrap_or("");
     let mut segs = path.split('/');
@@ -6803,7 +6819,9 @@ pub(crate) fn validate_graphql_embed(value: &str, what: &str) -> AppResult<()> {
     if ok {
         Ok(())
     } else {
-        Err(AppError::InvalidArgument(format!("invalid {what}: {value}")))
+        Err(AppError::InvalidArgument(format!(
+            "invalid {what}: {value}"
+        )))
     }
 }
 
@@ -6815,7 +6833,9 @@ pub async fn gh_repo_labels(repo_path: String, lens: Option<String>) -> AppResul
     // upstream's labels. `gh_lens_slug` returns "owner/repo".
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let Some((owner, name)) = slug.split_once('/') else {
-        return Err(AppError::Gh("could not determine the repository owner".into()));
+        return Err(AppError::Gh(
+            "could not determine the repository owner".into(),
+        ));
     };
     validate_graphql_embed(owner, "repository owner")?;
     validate_graphql_embed(name, "repository name")?;
@@ -6868,7 +6888,9 @@ pub async fn gh_branch_protections(repo_path: String) -> AppResult<Vec<GhBranchP
     // upstream's branch protections. `gh_origin_slug` returns "owner/repo".
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let Some((owner, name)) = slug.split_once('/') else {
-        return Err(AppError::Gh("could not determine the repository owner".into()));
+        return Err(AppError::Gh(
+            "could not determine the repository owner".into(),
+        ));
     };
     validate_graphql_embed(owner, "repository owner")?;
     validate_graphql_embed(name, "repository name")?;
@@ -6976,7 +6998,9 @@ pub async fn gh_pr_poll(repo_path: String) -> AppResult<Vec<PrPollInfo>> {
     // would poll the upstream's PRs. Pinned, the poller reads the fork's own PRs.
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let Some((owner, name)) = slug.split_once('/') else {
-        return Err(AppError::Gh("could not determine the repository owner".into()));
+        return Err(AppError::Gh(
+            "could not determine the repository owner".into(),
+        ));
     };
     validate_graphql_embed(owner, "repository owner")?;
     validate_graphql_embed(name, "repository name")?;
@@ -6988,19 +7012,18 @@ pub async fn gh_pr_poll(repo_path: String) -> AppResult<Vec<PrPollInfo>> {
         GH_NETWORK_TIMEOUT,
     )
     .await?;
-    let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
-        gh_unreadable(
-            "pull requests",
-            format!("could not parse the PR poll: {e}"),
-        )
-    })?;
+    let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy())
+        .map_err(|e| gh_unreadable("pull requests", format!("could not parse the PR poll: {e}")))?;
     let nodes = value
         .pointer("/data/repository/pullRequests/nodes")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
     let str_at = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_str()).unwrap_or("").to_string()
+        v.pointer(p)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
     };
     let mut prs: Vec<PrPollInfo> = nodes
         .iter()
@@ -7131,7 +7154,9 @@ fn pr_head_ref_from_value(value: &serde_json::Value) -> PrHeadRef {
 pub async fn gh_pr_head_ref(repo_path: String, number: u64) -> AppResult<PrHeadRef> {
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let Some((owner, name)) = slug.split_once('/') else {
-        return Err(AppError::Gh("could not determine the repository owner".into()));
+        return Err(AppError::Gh(
+            "could not determine the repository owner".into(),
+        ));
     };
     validate_graphql_embed(owner, "repository owner")?;
     validate_graphql_embed(name, "repository name")?;
@@ -7367,7 +7392,11 @@ fn real_check_time(s: &str) -> bool {
 /// A `gh pr view` date, cleared to `""` when absent or the Go-zero sentinel (see
 /// `real_check_time`) so the frontend's `date &&` guards skip it.
 fn real_time_or_empty(s: String) -> String {
-    if real_check_time(&s) { s } else { String::new() }
+    if real_check_time(&s) {
+        s
+    } else {
+        String::new()
+    }
 }
 
 #[derive(Deserialize)]
@@ -8720,7 +8749,8 @@ pub async fn gh_pr_view(
     } else {
         None
     };
-    let graphql_files = raw.files
+    let graphql_files = raw
+        .files
         .into_iter()
         .map(|f| PrFileOut {
             path: f.path,
@@ -9014,7 +9044,9 @@ pub async fn reviewer_candidates(
         crate::github::issue::gh_assignable_users(repo_path.to_string(), lens.map(str::to_string))
             .await?;
     let exclude = match number {
-        Some(n) => pr_author_login(repo_path, n, lens).await.unwrap_or_default(),
+        Some(n) => pr_author_login(repo_path, n, lens)
+            .await
+            .unwrap_or_default(),
         None => current_login(repo_path).await.unwrap_or_default(),
     };
     Ok(reviewer_list_from(logins, &exclude, truncated))
@@ -9353,8 +9385,7 @@ pub async fn gh_pr_diff(repo_path: String, number: u64, lens: Option<String>) ->
         }
         Err(e) => return Err(e),
     };
-    let (text, _) =
-        crate::git::diff::truncate_at_char_boundary(out.stdout_lossy(), 2_000_000);
+    let (text, _) = crate::git::diff::truncate_at_char_boundary(out.stdout_lossy(), 2_000_000);
     Ok(text)
 }
 
@@ -9363,7 +9394,9 @@ pub async fn gh_pr_diff(repo_path: String, number: u64, lens: Option<String>) ->
 /// values before any network call rather than passing a guessed path to gh.
 fn validate_commit_oid(oid: &str) -> AppResult<()> {
     if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(AppError::InvalidArgument(format!("invalid commit id: {oid}")));
+        return Err(AppError::InvalidArgument(format!(
+            "invalid commit id: {oid}"
+        )));
     }
     Ok(())
 }
@@ -9606,7 +9639,9 @@ async fn head_ref_oid(repo_path: &str, number: u64, lens: Option<&str>) -> AppRe
     .await?;
     let oid = out.stdout_lossy().trim().to_string();
     if oid.is_empty() {
-        return Err(AppError::Gh("could not resolve the pull request head commit".into()));
+        return Err(AppError::Gh(
+            "could not resolve the pull request head commit".into(),
+        ));
     }
     Ok(oid)
 }
@@ -9684,7 +9719,11 @@ pub async fn review_submit(
         "comment" => "COMMENT",
         "approve" => "APPROVE",
         "request_changes" => "REQUEST_CHANGES",
-        other => return Err(AppError::InvalidArgument(format!("invalid verdict: {other}"))),
+        other => {
+            return Err(AppError::InvalidArgument(format!(
+                "invalid verdict: {other}"
+            )))
+        }
     };
     // The head is read at submit time, like `thread_create`, so inline comments anchor
     // to the head the forge names then.
@@ -10254,18 +10293,17 @@ fn external_reviews_truncated(pr: Option<&serde_json::Value>) -> bool {
 /// replies with no opener.
 fn external_items_from_thread_nodes(nodes: &[serde_json::Value]) -> Vec<ExternalReviewItem> {
     let str_at = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_str()).unwrap_or("").to_string()
+        v.pointer(p)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
     };
-    let is_bot = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_str()) == Some("Bot")
-    };
+    let is_bot =
+        |v: &serde_json::Value, p: &str| v.pointer(p).and_then(|x| x.as_str()) == Some("Bot");
 
     let mut items: Vec<ExternalReviewItem> = Vec::new();
     for t in nodes {
-        let Some(comments) = t
-            .pointer("/comments/nodes")
-            .and_then(|v| v.as_array())
-        else {
+        let Some(comments) = t.pointer("/comments/nodes").and_then(|v| v.as_array()) else {
             continue;
         };
         // Convert to `u64` BEFORE the `originalLine` fallback — a present-but-null
@@ -10353,11 +10391,13 @@ pub async fn gh_pr_external_reviews(
     let pr = value.pointer("/data/repository/pullRequest");
 
     let str_at = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_str()).unwrap_or("").to_string()
+        v.pointer(p)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
     };
-    let is_bot = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_str()) == Some("Bot")
-    };
+    let is_bot =
+        |v: &serde_json::Value, p: &str| v.pointer(p).and_then(|x| x.as_str()) == Some("Bot");
 
     let mut items: Vec<ExternalReviewItem> = Vec::new();
 
@@ -10575,11 +10615,13 @@ where
     GFut: std::future::Future<Output = AppResult<String>>,
 {
     let str_at = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_str()).unwrap_or("").to_string()
+        v.pointer(p)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
     };
-    let bool_at = |v: &serde_json::Value, p: &str| {
-        v.pointer(p).and_then(|x| x.as_bool()).unwrap_or(false)
-    };
+    let bool_at =
+        |v: &serde_json::Value, p: &str| v.pointer(p).and_then(|x| x.as_bool()).unwrap_or(false);
     // One review-thread comment node → the neutral `PrThreadOut`. Shared with the
     // >50-reply top-up so both map identically.
     let map_comment = |c: &serde_json::Value| PrThreadOut {
@@ -10607,12 +10649,13 @@ where
     let mut replies_truncated = false;
     // Bounded at 5 pages (500 threads) — a larger PR truncates rather than looping.
     for _ in 0..5 {
-        let value: serde_json::Value = serde_json::from_str(&fetch_page(cursor).await?).map_err(|e| {
-            gh_unreadable(
-                "the review threads",
-                format!("could not parse the PR review threads: {e}"),
-            )
-        })?;
+        let value: serde_json::Value =
+            serde_json::from_str(&fetch_page(cursor).await?).map_err(|e| {
+                gh_unreadable(
+                    "the review threads",
+                    format!("could not parse the PR review threads: {e}"),
+                )
+            })?;
 
         let review_threads = value.pointer("/data/repository/pullRequest/reviewThreads");
         if let Some(nodes) = review_threads
@@ -11861,32 +11904,28 @@ pub(crate) fn scrape_pr_ref(stdout: &str) -> (u64, String) {
 mod tests {
     use super::hostile_input::hostile_text;
     use super::{
-        apply_stack_join, classify_gh_merge_refusal, classify_merge_async, escape_head_branch_path,
-        external_items_from_thread_nodes, external_reviews_truncated, fallback_auth_outcome,
-        flatten_slurped_pages, fork_head_identity, gh_api_error_message, gh_api_write_result,
-        gh_pr_list_args, closed_pr_list_query, closed_pr_pages_with, parse_closed_pr_page,
-        closed_pr_page_args, pr_list_route, PrListRoute,
-        gh_pr_discard_pending_review, gh_repo_url, host_from_url, is_canonical_github_remote,
-        is_diff_too_large, is_object_id, map_timeline_node, parse_actions_run_job,
-        parse_auth_accounts, parse_pr_url_repo, parse_publish_owners, pr_edit_payload,
-        pr_head_ref_from_value, pr_head_ref_query, pr_poll_query,
-        pull_stack_ref,
-        real_check_time,
-        real_time_or_empty, reconstruct_pr_diff, reject_upstream_create_metadata,
-        rest_comment_to_out, rest_commit_to_out, rest_pull_to_pr_info, rest_review_to_out,
-        rollup_state_to_ci, scrape_pr_ref, split_commit_message, stack_members_from,
-        stack_members_from_output, PrStackProbe,
-        map_gh_mergeability, stack_memberships_from, stack_write_args, stack_write_outcome_from,
-        PR_LIST_FIELDS, PR_VIEW_FIELDS, PRS_FOR_BRANCH_FIELDS, upstream_pulls_args, GhPrFile,
-        EMPTY_BLOB_SHA, head_owner_login,
-        GhPrRestComment,
-        GhPrRestCommit, GhPrRestCommitGitAuthor, GhPrRestCommitInner, GhPrRestPull, GhPrRestReview,
-        GhStackEntry, MergeAsyncOutcome, MergeAsyncStatus, PrDetails, PrInfo, PrMergeOutcome,
-        GhMergeabilityRow, PrMergeability, PrPollInfo, PrStackInfo, PrStackMember,
-        ForgeTimelineEventOut,
-        batch_check_present, build_divergence_compare_path, fork_head_host,
-        oid_outside_origin_graph, origin_tracking_tips, select_fork_pr_match, validate_branch,
-        ForkPrMatch, RawDivergenceRefs, RawForkPr, RawLogin, RawPr, RawReview,
+        apply_stack_join, batch_check_present, build_divergence_compare_path,
+        classify_gh_merge_refusal, classify_merge_async, closed_pr_list_query, closed_pr_page_args,
+        closed_pr_pages_with, escape_head_branch_path, external_items_from_thread_nodes,
+        external_reviews_truncated, fallback_auth_outcome, flatten_slurped_pages, fork_head_host,
+        fork_head_identity, gh_api_error_message, gh_api_write_result,
+        gh_pr_discard_pending_review, gh_pr_list_args, gh_repo_url, head_owner_login,
+        host_from_url, is_canonical_github_remote, is_diff_too_large, is_object_id,
+        map_gh_mergeability, map_timeline_node, oid_outside_origin_graph, origin_tracking_tips,
+        parse_actions_run_job, parse_auth_accounts, parse_closed_pr_page, parse_pr_url_repo,
+        parse_publish_owners, pr_edit_payload, pr_head_ref_from_value, pr_head_ref_query,
+        pr_list_route, pr_poll_query, pull_stack_ref, real_check_time, real_time_or_empty,
+        reconstruct_pr_diff, reject_upstream_create_metadata, rest_comment_to_out,
+        rest_commit_to_out, rest_pull_to_pr_info, rest_review_to_out, rollup_state_to_ci,
+        scrape_pr_ref, select_fork_pr_match, split_commit_message, stack_members_from,
+        stack_members_from_output, stack_memberships_from, stack_write_args,
+        stack_write_outcome_from, upstream_pulls_args, validate_branch, ForgeTimelineEventOut,
+        ForkPrMatch, GhMergeabilityRow, GhPrFile, GhPrRestComment, GhPrRestCommit,
+        GhPrRestCommitGitAuthor, GhPrRestCommitInner, GhPrRestPull, GhPrRestReview, GhStackEntry,
+        MergeAsyncOutcome, MergeAsyncStatus, PrDetails, PrInfo, PrListRoute, PrMergeOutcome,
+        PrMergeability, PrPollInfo, PrStackInfo, PrStackMember, PrStackProbe, RawDivergenceRefs,
+        RawForkPr, RawLogin, RawPr, RawReview, EMPTY_BLOB_SHA, PRS_FOR_BRANCH_FIELDS,
+        PR_LIST_FIELDS, PR_VIEW_FIELDS,
     };
     use crate::error::AppError;
     use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
@@ -12418,7 +12457,10 @@ mod tests {
         )
         .to_string();
         let first = message.lines().next().unwrap();
-        assert!(first.contains("alice/demo was created and pushed"), "{first}");
+        assert!(
+            first.contains("alice/demo was created and pushed"),
+            "{first}"
+        );
         assert!(!first.contains("may have"), "{first}");
         assert!(message.ends_with("HTTP 503\nupstream unavailable"));
     }
@@ -12437,9 +12479,15 @@ mod tests {
         let AppError::Gh(message) = error else {
             panic!("a publish timeout must carry partial-publish guidance");
         };
-        assert_eq!(message.lines().next(), Some("GitHub CLI timed out after 120s."));
+        assert_eq!(
+            message.lines().next(),
+            Some("GitHub CLI timed out after 120s.")
+        );
         let hedge = message.lines().last().unwrap();
-        assert!(hedge.contains("alice/demo may have been created"), "{hedge}");
+        assert!(
+            hedge.contains("alice/demo may have been created"),
+            "{hedge}"
+        );
         assert!(hedge.contains("Check your repositories on GitHub before retrying"));
         assert!(!message.contains("was created"), "{message}");
     }
@@ -12454,7 +12502,10 @@ mod tests {
         assert_eq!(message.lines().next(), Some("name already exists"));
         assert!(message.starts_with(&format!("{reason}\n")));
         let hedge = message.lines().last().unwrap();
-        assert!(hedge.contains("alice/demo may have been created"), "{hedge}");
+        assert!(
+            hedge.contains("alice/demo may have been created"),
+            "{hedge}"
+        );
         assert!(hedge.contains("Check your repositories on GitHub before retrying"));
         assert!(!message.contains("was created"), "{message}");
     }
@@ -12852,7 +12903,9 @@ mod tests {
     /// push at an arbitrary remote ref, `*` would mirror-push every branch.
     #[test]
     fn validate_branch_rejects_refspec_metacharacters() {
-        for bad in ["a:b", "a*b", "a?", "a[b", "a b", "a\\b", "a\u{7}b", "", "-x"] {
+        for bad in [
+            "a:b", "a*b", "a?", "a[b", "a b", "a\\b", "a\u{7}b", "", "-x",
+        ] {
             assert!(
                 validate_branch(bad).is_err(),
                 "expected {bad:?} to be rejected"
@@ -13315,8 +13368,7 @@ mod tests {
         assert!(v.get("comments_unknown").is_none());
 
         // Unstacked: an explicit null plus an empty array, never a missing key.
-        let v =
-            serde_json::to_value(details_with_stack(None, Vec::new(), false, false)).unwrap();
+        let v = serde_json::to_value(details_with_stack(None, Vec::new(), false, false)).unwrap();
         assert!(v["stack"].is_null());
         assert_eq!(v["stackMembers"], serde_json::json!([]));
         assert_eq!(v["stackUnknown"], false);
@@ -13331,9 +13383,13 @@ mod tests {
 
         // Member fetch failed: an empty `stackMembers` beside a known `stack` reads
         // exactly like a one-PR stack, so `membersUnknown` must always be present.
-        let stack = PrStackInfo { id: "133465".to_string(), position: 1, size: 2 };
-        let v = serde_json::to_value(details_with_stack(Some(stack), Vec::new(), false, true))
-            .unwrap();
+        let stack = PrStackInfo {
+            id: "133465".to_string(),
+            position: 1,
+            size: 2,
+        };
+        let v =
+            serde_json::to_value(details_with_stack(Some(stack), Vec::new(), false, true)).unwrap();
         assert_eq!(v["stackMembers"], serde_json::json!([]));
         assert_eq!(v["stackUnknown"], false);
         assert_eq!(v["membersUnknown"], true);
@@ -13538,7 +13594,13 @@ mod tests {
         assert_eq!(result.threads.len(), 5);
         assert_eq!(
             requested,
-            vec![None, Some("1".into()), Some("2".into()), Some("3".into()), Some("4".into())]
+            vec![
+                None,
+                Some("1".into()),
+                Some("2".into()),
+                Some("3".into()),
+                Some("4".into())
+            ]
         );
     }
 
@@ -13571,7 +13633,8 @@ mod tests {
             } else {
                 base.clone()
             };
-            let (rows, unknown, truncated) = super::gh_files_top_up_or_unknown(base.clone(), top_up);
+            let (rows, unknown, truncated) =
+                super::gh_files_top_up_or_unknown(base.clone(), top_up);
             assert_eq!(rows, expected);
             assert_eq!((unknown, truncated), (false, false));
         }
@@ -13622,7 +13685,10 @@ mod tests {
         assert!(serde_json::to_value(&row).unwrap()["stack"].is_null());
         // A list row carries no member list, so it has no `membersUnknown` either —
         // that flag belongs to the detail payload alone.
-        assert!(serde_json::to_value(&row).unwrap().get("membersUnknown").is_none());
+        assert!(serde_json::to_value(&row)
+            .unwrap()
+            .get("membersUnknown")
+            .is_none());
 
         let joined: PrInfo = serde_json::from_str(
             r#"{"number":7,"url":"u","title":"t","baseRefName":"main","headRefName":"f",
@@ -13650,7 +13716,10 @@ mod tests {
         assert_eq!(pull_stack_ref(r#"{"number":22}"#), None);
         // An incomplete triple is NOT a stack — the merge path must not cascade on
         // a membership the detail view couldn't render.
-        assert_eq!(pull_stack_ref(r#"{"stack":{"number":22,"position":1}}"#), None);
+        assert_eq!(
+            pull_stack_ref(r#"{"stack":{"number":22,"position":1}}"#),
+            None
+        );
         assert_eq!(pull_stack_ref(r#"{"stack":{"position":1,"size":2}}"#), None);
         assert_eq!(pull_stack_ref(r#"{"stack":{}}"#), None);
         // Garbage in, no verdict out.
@@ -13857,7 +13926,8 @@ mod tests {
         );
 
         // Readable but missing the number: still an error, never a zero stack.
-        let Err(err) = stack_write_outcome_from(r#"{"pull_requests":[{"number":21}]}"#, "stack add")
+        let Err(err) =
+            stack_write_outcome_from(r#"{"pull_requests":[{"number":21}]}"#, "stack add")
         else {
             panic!("a numberless stack must not yield an outcome");
         };
@@ -14702,7 +14772,10 @@ mod tests {
             r#"{"errors":[{"message":"Base branch was invalid"}]}"#,
             1,
         );
-        assert_eq!(echoed, "gh: Validation Failed (HTTP 422) — Base branch was invalid");
+        assert_eq!(
+            echoed,
+            "gh: Validation Failed (HTTP 422) — Base branch was invalid"
+        );
 
         // Unparseable stdout degrades to today's stderr-only message.
         assert_eq!(
@@ -14720,10 +14793,7 @@ mod tests {
             r#"{"errors":[{"message":"First."},{"message":"Second."}]}"#,
             1,
         );
-        assert_eq!(
-            multi,
-            "gh: Validation Failed (HTTP 422) — First. — Second."
-        );
+        assert_eq!(multi, "gh: Validation Failed (HTTP 422) — First. — Second.");
     }
 
     /// The list join's tri-state. A FAILED probe must mark every row unknown: an
@@ -14791,7 +14861,11 @@ mod tests {
     #[tokio::test]
     async fn stack_probe_marks_members_unknown_only_when_the_member_fetch_failed() {
         use crate::github::runner::GhOutput;
-        let info = || PrStackInfo { id: "22".to_string(), position: 1, size: 2 };
+        let info = || PrStackInfo {
+            id: "22".to_string(),
+            position: 1,
+            size: 2,
+        };
         let output = |code: i32, body: &str| GhOutput {
             stdout: body.as_bytes().to_vec(),
             stderr: String::new(),
@@ -14889,7 +14963,10 @@ mod tests {
         )
         .unwrap();
         assert!(!same.cross_repository);
-        assert_eq!(serde_json::to_value(&same).unwrap()["crossRepository"], false);
+        assert_eq!(
+            serde_json::to_value(&same).unwrap()["crossRepository"],
+            false
+        );
     }
 
     /// `head_sha` reads gh's `headRefOid` but ships as `headSha`, so both directions
@@ -14914,7 +14991,10 @@ mod tests {
     #[test]
     fn pr_list_fields_request_the_fork_marker() {
         let fields: Vec<&str> = PR_LIST_FIELDS.split(',').collect();
-        assert!(fields.contains(&"isCrossRepository"), "got: {PR_LIST_FIELDS}");
+        assert!(
+            fields.contains(&"isCrossRepository"),
+            "got: {PR_LIST_FIELDS}"
+        );
         // So must the head sha: `head_sha` defaults to "" too.
         assert!(fields.contains(&"headRefOid"), "got: {PR_LIST_FIELDS}");
         // The line-continuation join must not have leaked whitespace into a field name.
@@ -15136,7 +15216,10 @@ mod tests {
         );
         // `missing` for an object this clone never fetched.
         assert_eq!(
-            batch_check_present(&format!("{sha} commit 131\n{other}^{{commit}} missing\n"), 2),
+            batch_check_present(
+                &format!("{sha} commit 131\n{other}^{{commit}} missing\n"),
+                2
+            ),
             Some(vec![true, false])
         );
         // `ambiguous` — git's answer for a short rev with several candidates. Our
@@ -15163,7 +15246,11 @@ mod tests {
             format!("{sha} commit"),
             "refs/heads/main commit 131".to_string(),
         ] {
-            assert_eq!(batch_check_present(&bad, 1), Some(vec![false]), "line: {bad}");
+            assert_eq!(
+                batch_check_present(&bad, 1),
+                Some(vec![false]),
+                "line: {bad}"
+            );
         }
     }
 
@@ -15189,8 +15276,14 @@ mod tests {
         assert_eq!(pick(vec![m(1, "contrib", 3)]), Some(1));
         // The deeper head wins regardless of list order — a newer shadowing PR sits
         // first in the response and must not win on position.
-        assert_eq!(pick(vec![m(9, "attacker", 40), m(3, "contrib", 2)]), Some(3));
-        assert_eq!(pick(vec![m(3, "contrib", 2), m(9, "attacker", 40)]), Some(3));
+        assert_eq!(
+            pick(vec![m(9, "attacker", 40), m(3, "contrib", 2)]),
+            Some(3)
+        );
+        assert_eq!(
+            pick(vec![m(3, "contrib", 2), m(9, "attacker", 40)]),
+            Some(3)
+        );
         // Tied at the minimum across DIFFERENT forks: no answer, rather than aiming a
         // push at whichever one happened to sort first.
         assert_eq!(pick(vec![m(9, "attacker", 2), m(3, "contrib", 2)]), None);
@@ -15242,11 +15335,17 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "one\n").unwrap();
         run(&repo_s, &["add", "-A"]).await;
         run(&repo_s, &["commit", "-qm", "c1"]).await;
-        let upstream_oid = run(&repo_s, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let upstream_oid = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
         std::fs::write(repo.join("a.txt"), "two\n").unwrap();
         run(&repo_s, &["add", "-A"]).await;
         run(&repo_s, &["commit", "-qm", "c2"]).await;
-        let local_oid = run(&repo_s, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let local_oid = run(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
 
         let outside = |oid: String, tips: Vec<String>| {
             let repo_s = repo_s.clone();
@@ -15374,13 +15473,23 @@ mod tests {
         // `is_canonical_github_remote_admits_only_the_literal_host` below, which
         // pins that it takes the OTHER branch without needing a live `gh` call.
         for (tag, remote, want) in [
-            ("https", "https://github.com/theBGuy/biome.git", "https://github.com/theBGuy/biome"),
-            ("scp", "git@github.com:theBGuy/biome.git", "https://github.com/theBGuy/biome"),
+            (
+                "https",
+                "https://github.com/theBGuy/biome.git",
+                "https://github.com/theBGuy/biome",
+            ),
+            (
+                "scp",
+                "git@github.com:theBGuy/biome.git",
+                "https://github.com/theBGuy/biome",
+            ),
         ] {
             let (_dir, repo_s) = repo_with_origin(tag, remote).await;
             assert_eq!(gh_repo_url(repo_s.clone(), None).await.unwrap(), want);
             assert_eq!(
-                gh_repo_url(repo_s.clone(), Some("origin".into())).await.unwrap(),
+                gh_repo_url(repo_s.clone(), Some("origin".into()))
+                    .await
+                    .unwrap(),
                 want
             );
         }
@@ -15388,7 +15497,8 @@ mod tests {
         // No `upstream` remote exists — the lens arm still goes through
         // `gh_lens_slug`, which resolves the remote via `git remote get-url` first;
         // that fails (AppError::Git) before any `gh` spawn.
-        let (_dir, repo_s) = repo_with_origin("no-upstream", "https://github.com/theBGuy/biome.git").await;
+        let (_dir, repo_s) =
+            repo_with_origin("no-upstream", "https://github.com/theBGuy/biome.git").await;
         let err = gh_repo_url(repo_s.clone(), Some("upstream".into()))
             .await
             .unwrap_err();
@@ -15411,7 +15521,10 @@ mod tests {
             "git@github.com:theBGuy/biome.git",
             "ssh://git@github.com/theBGuy/biome.git",
         ] {
-            assert!(is_canonical_github_remote(remote), "{remote} should be canonical");
+            assert!(
+                is_canonical_github_remote(remote),
+                "{remote} should be canonical"
+            );
         }
         for remote in [
             // GitHub Enterprise — cannot be confirmed as GHE without asking `gh`.
@@ -15424,7 +15537,10 @@ mod tests {
             // "gh:"`) — `git remote get-url` returns the UNREWRITTEN value.
             "gh:theBGuy/biome",
         ] {
-            assert!(!is_canonical_github_remote(remote), "{remote} should NOT be canonical");
+            assert!(
+                !is_canonical_github_remote(remote),
+                "{remote} should NOT be canonical"
+            );
         }
     }
 
@@ -15589,7 +15705,10 @@ mod tests {
         assert!(q.contains("pullRequest(number:42)"), "got: {q}");
         assert!(q.contains(" headRefName "), "got: {q}");
         assert!(q.contains("headRepository{ nameWithOwner }"), "got: {q}");
-        assert!(q.contains(r#"repository(owner:"owner", name:"repo")"#), "got: {q}");
+        assert!(
+            q.contains(r#"repository(owner:"owner", name:"repo")"#),
+            "got: {q}"
+        );
     }
 
     #[test]
@@ -15611,13 +15730,15 @@ mod tests {
         assert_eq!(head.head_repo_full_name, "");
 
         // A PR GitHub didn't return at all degrades the same way, both fields.
-        let missing = serde_json::json!({"data": {"repository": {"pullRequest": serde_json::Value::Null}}});
+        let missing =
+            serde_json::json!({"data": {"repository": {"pullRequest": serde_json::Value::Null}}});
         let head = pr_head_ref_from_value(&missing);
         assert_eq!(head.head_ref_name, "");
         assert_eq!(head.head_repo_full_name, "");
 
         // And so does an envelope carrying only errors.
-        let errors = serde_json::json!({"errors": [{"message": "Could not resolve to a Repository"}]});
+        let errors =
+            serde_json::json!({"errors": [{"message": "Could not resolve to a Repository"}]});
         let head = pr_head_ref_from_value(&errors);
         assert_eq!(head.head_ref_name, "");
         assert_eq!(head.head_repo_full_name, "");
@@ -15633,10 +15754,7 @@ mod tests {
             }}}
         })))
         .expect("PrHeadRef serializes");
-        assert_eq!(
-            v.get("headRefName").and_then(|x| x.as_str()),
-            Some("topic")
-        );
+        assert_eq!(v.get("headRefName").and_then(|x| x.as_str()), Some("topic"));
         assert_eq!(
             v.get("headRepoFullName").and_then(|x| x.as_str()),
             Some("contrib/repo")
@@ -15691,8 +15809,14 @@ mod tests {
         ] {
             assert!(v.get(key).is_some(), "{key} missing from: {v}");
         }
-        assert_eq!(v.get("lastReviewId").and_then(|x| x.as_str()), Some("PRR_kwDO"));
-        assert_eq!(v.get("checksUnconfirmed").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(
+            v.get("lastReviewId").and_then(|x| x.as_str()),
+            Some("PRR_kwDO")
+        );
+        assert_eq!(
+            v.get("checksUnconfirmed").and_then(|x| x.as_bool()),
+            Some(true)
+        );
     }
 
     #[test]
@@ -15988,8 +16112,7 @@ mod tests {
 
         // A mixed-case host folds down, so the `github.com` default check (which
         // decides whether `--hostname` is passed to gh) recognizes it.
-        let (host, _, _) =
-            parse_pr_url_repo("https://GitHub.COM/biomejs/biome/pull/1").unwrap();
+        let (host, _, _) = parse_pr_url_repo("https://GitHub.COM/biomejs/biome/pull/1").unwrap();
         assert_eq!(host, "github.com");
 
         // A `-`-led host would ride the `--hostname` argv slot → Err, and a host
@@ -16182,11 +16305,7 @@ mod tests {
 
     #[test]
     fn reconstructs_added_file() {
-        let out = reconstruct_pr_diff(&[file(
-            "added",
-            "new.txt",
-            Some("@@ -0,0 +1 @@\n+hello\n"),
-        )]);
+        let out = reconstruct_pr_diff(&[file("added", "new.txt", Some("@@ -0,0 +1 @@\n+hello\n"))]);
         assert!(out.contains("diff --git a/new.txt b/new.txt\n"));
         assert!(out.contains("new file mode 100644\n"));
         assert!(out.contains("--- /dev/null\n"));
@@ -16195,11 +16314,8 @@ mod tests {
 
     #[test]
     fn reconstructs_removed_file() {
-        let out = reconstruct_pr_diff(&[file(
-            "removed",
-            "gone.txt",
-            Some("@@ -1 +0,0 @@\n-bye\n"),
-        )]);
+        let out =
+            reconstruct_pr_diff(&[file("removed", "gone.txt", Some("@@ -1 +0,0 @@\n-bye\n"))]);
         assert!(out.contains("diff --git a/gone.txt b/gone.txt\n"));
         assert!(out.contains("deleted file mode 100644\n"));
         assert!(out.contains("--- a/gone.txt\n"));
@@ -16521,10 +16637,12 @@ github.acme.com
   ✓ Logged in to github.com as alice (oauth_token)
   X Timeout trying to log in to github.acme.com account bob (keyring)";
         let err = fallback_auth_outcome(1, timed_out).err().expect("rejects");
-        assert_eq!(err.to_string(), "Couldn't reach GitHub to check the sign-in.");
+        assert_eq!(
+            err.to_string(),
+            "Couldn't reach GitHub to check the sign-in."
+        );
         // A genuine sign-out still resolves false.
-        let signed_out =
-            "You are not logged into any GitHub hosts. To log in, run: gh auth login";
+        let signed_out = "You are not logged into any GitHub hosts. To log in, run: gh auth login";
         let (authed, accounts) = fallback_auth_outcome(1, signed_out).unwrap();
         assert!(!authed);
         assert!(accounts.is_empty());
@@ -16548,9 +16666,13 @@ github.acme.com
         ] {
             assert!(!fallback_auth_outcome(1, report).unwrap().0, "{report}");
         }
-        let report = "X Failed to log in to timeout.acme.corp account proxy (keyring)\nconnection refused";
+        let report =
+            "X Failed to log in to timeout.acme.corp account proxy (keyring)\nconnection refused";
         let err = fallback_auth_outcome(1, report).err().expect("rejects");
-        assert_eq!(err.to_string(), "Couldn't reach GitHub to check the sign-in.");
+        assert_eq!(
+            err.to_string(),
+            "Couldn't reach GitHub to check the sign-in."
+        );
     }
 
     #[test]
@@ -17811,7 +17933,10 @@ github.acme.com
             "submittedAt": "0001-01-01T00:00:00Z",
         }))
         .expect("Go-zero submittedAt must deserialize");
-        assert_eq!(sentinel.submitted_at.as_deref(), Some("0001-01-01T00:00:00Z"));
+        assert_eq!(
+            sentinel.submitted_at.as_deref(),
+            Some("0001-01-01T00:00:00Z")
+        );
         assert_eq!(mapped(sentinel), "");
 
         // A submitted review's real timestamp passes straight through.
@@ -17861,7 +17986,10 @@ github.acme.com
             "LOCKED_EVENT",
             "UNLOCKED_EVENT",
         ] {
-            assert!(item_types.contains(&item_type), "itemTypes missing {item_type}");
+            assert!(
+                item_types.contains(&item_type),
+                "itemTypes missing {item_type}"
+            );
         }
         assert!(query.contains("timelineItems(last:100,"));
 
@@ -17937,7 +18065,12 @@ github.acme.com
             "createdAt": "d",
             "label": {"name": "bug", "color": "d73a4a"},
         })) {
-            Some(ForgeTimelineEventOut::Labeled { label, color, added, .. }) => {
+            Some(ForgeTimelineEventOut::Labeled {
+                label,
+                color,
+                added,
+                ..
+            }) => {
                 assert_eq!((label, color, added), ("bug".into(), "d73a4a".into(), true));
             }
             _ => panic!("expected Labeled"),
@@ -18108,7 +18241,11 @@ github.acme.com
                 "__typename": "DisconnectedEvent", "actor": {"login": "a"}, "createdAt": "d",
                 "source": {"__typename": "Issue", "number": 7, "title": "the issue"},
             })),
-            Some(ForgeTimelineEventOut::Connected { source_number: 7, added: false, .. })
+            Some(ForgeTimelineEventOut::Connected {
+                source_number: 7,
+                added: false,
+                ..
+            })
         ));
 
         // Pin / unpin, lock / unlock.
@@ -18302,8 +18439,7 @@ github.acme.com
     #[test]
     fn scrape_pr_ref_reads_the_last_url_line() {
         // gh prints the new PR's URL as the last stdout line.
-        let (number, url) =
-            scrape_pr_ref("Warning: something\nhttps://github.com/o/r/pull/42\n");
+        let (number, url) = scrape_pr_ref("Warning: something\nhttps://github.com/o/r/pull/42\n");
         assert_eq!(number, 42);
         assert_eq!(url, "https://github.com/o/r/pull/42");
         // No URL line → number 0, empty url (create still returns Ok elsewhere).

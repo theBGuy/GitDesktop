@@ -203,10 +203,7 @@ pub struct SecurityChange {
 /// order (parents before children) so e.g. secret scanning is enabled before
 /// push protection. Stops at the first failure (earlier changes stay applied).
 #[tauri::command]
-pub async fn gh_security_apply(
-    repo_path: String,
-    changes: Vec<SecurityChange>,
-) -> AppResult<()> {
+pub async fn gh_security_apply(repo_path: String, changes: Vec<SecurityChange>) -> AppResult<()> {
     // Pin the origin slug once and thread it through every toggle so a fork
     // edits its OWN security settings, not the parent's.
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
@@ -258,7 +255,11 @@ async fn apply_feature(repo_path: &str, slug: &str, feature: &str, enabled: bool
         }
         "code_scanning" => {
             // Default setup; the PATCH is async (GitHub kicks off a CodeQL run).
-            let state = if enabled { "configured" } else { "not-configured" };
+            let state = if enabled {
+                "configured"
+            } else {
+                "not-configured"
+            };
             let body = json!({ "state": state });
             run_gh_input(
                 Some(repo_path),

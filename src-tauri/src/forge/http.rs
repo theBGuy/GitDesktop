@@ -152,12 +152,20 @@ pub async fn load_credentials() -> AppResult<BbCredentials> {
 
     // Fast path: cached credential → no keyring read → no macOS prompt. Poison recovery
     // (`into_inner`) is safe — nothing fallible runs under these guards.
-    if let Some(creds) = CREDENTIAL_CACHE.read().unwrap_or_else(|p| p.into_inner()).clone() {
+    if let Some(creds) = CREDENTIAL_CACHE
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
         return Ok(creds);
     }
     // Serialize the cold load so concurrent first-callers don't each read the keyring.
     let _guard = CREDENTIAL_LOAD_LOCK.lock().await;
-    if let Some(creds) = CREDENTIAL_CACHE.read().unwrap_or_else(|p| p.into_inner()).clone() {
+    if let Some(creds) = CREDENTIAL_CACHE
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
         return Ok(creds); // another caller warmed the cache while we waited
     }
     // Fail closed under test: reaching the keyring read means no override is
@@ -399,12 +407,9 @@ async fn bb_get_status(
     if json {
         req = req.header(reqwest::header::ACCEPT, "application/json");
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| {
-            AppError::Bitbucket(transport_failure_message("Bitbucket request failed", &e))
-        })?;
+    let resp = req.send().await.map_err(|e| {
+        AppError::Bitbucket(transport_failure_message("Bitbucket request failed", &e))
+    })?;
     let status = resp.status().as_u16();
     let body = resp.text().await.map_err(bb_body_read_error)?;
     Ok((status, body))

@@ -96,7 +96,8 @@ pub(crate) const ITEMS_PAGE_SIZE: usize = 100;
 /// The most items one load returns: the page cap times a full page.
 pub(crate) const ITEMS_MAX: usize = PAGE_CAP * ITEMS_PAGE_SIZE;
 
-pub(crate) const DRAFT_CONTENT_SELECTION: &str = "id title body createdAt updatedAt assignees(first:20){ nodes{ login avatarUrl } }";
+pub(crate) const DRAFT_CONTENT_SELECTION: &str =
+    "id title body createdAt updatedAt assignees(first:20){ nodes{ login avatarUrl } }";
 
 pub(crate) fn board_item_selection(rich: bool) -> String {
     let values = field_value_selection(rich);
@@ -761,7 +762,15 @@ mod tests {
         let draft = &items[4]["content"];
         assert_keys(
             draft,
-            &["kind", "id", "title", "body", "assignees", "createdAt", "updatedAt"],
+            &[
+                "kind",
+                "id",
+                "title",
+                "body",
+                "assignees",
+                "createdAt",
+                "updatedAt",
+            ],
         );
         assert_eq!(draft["kind"], "draft");
         assert_eq!(draft["body"], "**Draft**\n\nMarkdown");
@@ -783,7 +792,10 @@ mod tests {
     #[test]
     fn item_parse_errors_keep_the_board_read_surface() {
         for (node, detail) in [
-            (item("  ", "ISSUE", content("Issue")), "missing project item id"),
+            (
+                item("  ", "ISSUE", content("Issue")),
+                "missing project item id",
+            ),
             (json!({}), "missing field `id`"),
         ] {
             let error = parse_page(&page(json!([node]), false, None)).err().unwrap();
@@ -801,11 +813,7 @@ mod tests {
             ("PULL_REQUEST", "PullRequest"),
             ("DRAFT_ISSUE", "DraftIssue"),
         ] {
-            for dates in [
-                None,
-                Some(Value::Null),
-                Some(json!("2026-09-16T12:00:00Z")),
-            ] {
+            for dates in [None, Some(Value::Null), Some(json!("2026-09-16T12:00:00Z"))] {
                 let mut node = item("one", item_type, content(typename));
                 if let Some(date) = &dates {
                     node["createdAt"] = date.clone();
@@ -1291,8 +1299,10 @@ mod tests {
             json!({"data": {"node": {"items": {"nodes": []}}}}).to_string(),
             page(json!([]), true, None),
         ] {
-            let result =
-                load_items("project", None, None, None, None, |_, _| ready(Ok(output.clone()))).await;
+            let result = load_items("project", None, None, None, None, |_, _| {
+                ready(Ok(output.clone()))
+            })
+            .await;
             let Err(AppError::Gh(message)) = result else {
                 panic!("expected unreadable error")
             };

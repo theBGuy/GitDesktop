@@ -106,9 +106,34 @@ fn is_reserved_device_name(name: &str) -> bool {
 /// than test them (git takes pathspec patterns, not a predicate). The matcher
 /// stays the authority; the drift-pin test keeps this array in step with it.
 pub(crate) const RESERVED_DEVICE_NAMES: [&str; 28] = [
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "com\u{b9}",
-    "com\u{b2}", "com\u{b3}", "lpt\u{b9}", "lpt\u{b2}", "lpt\u{b3}",
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    "com1",
+    "com2",
+    "com3",
+    "com4",
+    "com5",
+    "com6",
+    "com7",
+    "com8",
+    "com9",
+    "lpt1",
+    "lpt2",
+    "lpt3",
+    "lpt4",
+    "lpt5",
+    "lpt6",
+    "lpt7",
+    "lpt8",
+    "lpt9",
+    "com\u{b9}",
+    "com\u{b2}",
+    "com\u{b3}",
+    "lpt\u{b9}",
+    "lpt\u{b2}",
+    "lpt\u{b3}",
 ];
 
 /// True when ANY component of `path` is a reserved device name. A reserved
@@ -234,7 +259,11 @@ pub(crate) fn trim_ignore_pattern(pattern: &str) -> &str {
     while end > 0 && bytes[end - 1] == b' ' {
         // An odd run of preceding backslashes escapes it; an even run is itself
         // escaped backslashes and leaves the space bare.
-        let slashes = bytes[..end - 1].iter().rev().take_while(|&&c| c == b'\\').count();
+        let slashes = bytes[..end - 1]
+            .iter()
+            .rev()
+            .take_while(|&&c| c == b'\\')
+            .count();
         if slashes % 2 == 1 {
             break;
         }
@@ -291,7 +320,9 @@ pub async fn append_to_gitignore(repo_path: String, patterns: Vec<String>) -> Ap
         content.push_str(&p);
         content.push('\n');
     }
-    tokio::fs::write(&path, content).await.map_err(AppError::Io)?;
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(AppError::Io)?;
     Ok(added)
 }
 
@@ -315,7 +346,9 @@ pub async fn read_text_file(path: String) -> AppResult<String> {
 pub async fn delete_repo_folder(path: String) -> AppResult<()> {
     let dir = PathBuf::from(&path);
     if !dir.is_dir() {
-        return Err(AppError::InvalidArgument(format!("not a directory: {path}")));
+        return Err(AppError::InvalidArgument(format!(
+            "not a directory: {path}"
+        )));
     }
     if !dir.join(".git").exists() {
         return Err(AppError::InvalidArgument(format!(
@@ -824,11 +857,7 @@ async fn launch_custom_command(command: &str, path: &str) -> AppResult<()> {
     let bin_path = first_token_is_pathlike(first).then_some(first.as_str());
     let resolved = crate::agent::resolve_named(&[first.as_str()], bin_path)
         .await
-        .ok_or_else(|| {
-            AppError::InvalidArgument(format!(
-                "terminal command not found: {first}"
-            ))
-        })?;
+        .ok_or_else(|| AppError::InvalidArgument(format!("terminal command not found: {first}")))?;
     // A relative path-like token (`./bin/wt`) was exists-checked against the APP's cwd
     // but returned verbatim; `current_dir(repo)` below would make the OS exec it
     // against the REPO dir. Pin it so checked path == executed path (`ensure_absolute`).
@@ -892,7 +921,11 @@ fn launch_terminal_windows(kind: &str, program: &str, path: &str) -> AppResult<(
     // GUI terminals (Windows Terminal, Git Bash/mintty, ghostty) create their
     // own window; they take the working dir as an argument.
     let gui = |exe: &str, args: &[String]| -> AppResult<()> {
-        Command::new(exe).args(args).spawn().map(|_| ()).map_err(AppError::Io)
+        Command::new(exe)
+            .args(args)
+            .spawn()
+            .map(|_| ())
+            .map_err(AppError::Io)
     };
     let or = |fallback: &str| -> String {
         if program.is_empty() {
@@ -1054,7 +1087,11 @@ fn detect_terminals_sync() -> Vec<DetectedTerminal> {
         "Command Prompt",
         Path::new(&sysroot).join("System32\\cmd.exe"),
     );
-    add("git-bash", "Git Bash", Path::new(&pf).join("Git\\git-bash.exe"));
+    add(
+        "git-bash",
+        "Git Bash",
+        Path::new(&pf).join("Git\\git-bash.exe"),
+    );
     add(
         "git-bash",
         "Git Bash",
@@ -1314,8 +1351,8 @@ pub async fn detect_editors() -> AppResult<Vec<DetectedEditor>> {
 fn detect_editors_sync() -> Vec<DetectedEditor> {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
-    let pf86 = std::env::var("ProgramFiles(x86)")
-        .unwrap_or_else(|_| "C:\\Program Files (x86)".into());
+    let pf86 =
+        std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| "C:\\Program Files (x86)".into());
 
     let mut found: Vec<DetectedEditor> = Vec::new();
     let mut add = |name: &str, path: PathBuf| {
@@ -1353,10 +1390,7 @@ fn detect_editors_sync() -> Vec<DetectedEditor> {
             "Sublime Text",
             Path::new(&pf).join("Sublime Text 3\\sublime_text.exe"),
         ),
-        (
-            "Notepad++",
-            Path::new(&pf).join("Notepad++\\notepad++.exe"),
-        ),
+        ("Notepad++", Path::new(&pf).join("Notepad++\\notepad++.exe")),
         (
             "Notepad++",
             Path::new(&pf86).join("Notepad++\\notepad++.exe"),
@@ -2001,27 +2035,56 @@ mod tests {
     #[test]
     fn is_reserved_device_name_matches_dos_devices_only() {
         for name in [
-            "nul", "NUL.txt", "Com3.log", "con", "PRN", "aux", "com1", "COM9", "lpt1", "LPT9",
+            "nul",
+            "NUL.txt",
+            "Com3.log",
+            "con",
+            "PRN",
+            "aux",
+            "com1",
+            "COM9",
+            "lpt1",
+            "LPT9",
             "nul.tar.gz",
             // Win32 strips trailing dots and spaces off the final component, so
             // these spell the device too (measured).
-            "nul ", "nul .txt", "nul.",
+            "nul ",
+            "nul .txt",
+            "nul.",
             // Latin-1 superscript ordinals are devices too (measured: `com¹`
             // resolves to `\\.\com¹` and survives a plain-path delete).
-            "com\u{b9}", "LPT\u{b3}.txt", "com\u{b2}  ",
+            "com\u{b9}",
+            "LPT\u{b3}.txt",
+            "com\u{b2}  ",
         ] {
             assert!(is_reserved_device_name(name), "{name:?} is a device name");
         }
         for name in [
-            "nully", "null", "com0", "com10", "lpt10", "lpt0", "console", "prnt", "auxiliary",
-            "com", "lpt", "", "a.nul",
+            "nully",
+            "null",
+            "com0",
+            "com10",
+            "lpt10",
+            "lpt0",
+            "console",
+            "prnt",
+            "auxiliary",
+            "com",
+            "lpt",
+            "",
+            "a.nul",
             // Only TRAILING spaces are stripped — an interior one is part of the name.
-            "nul x", "nul x.txt",
+            "nul x",
+            "nul x.txt",
             // U+2074 is outside Latin-1 and reserves nothing (measured: `com⁴` is
             // an ordinary file); an ordinal is one char, so a suffix disqualifies.
-            "com\u{2074}", "com\u{b9}x",
+            "com\u{2074}",
+            "com\u{b9}x",
         ] {
-            assert!(!is_reserved_device_name(name), "{name:?} is an ordinary name");
+            assert!(
+                !is_reserved_device_name(name),
+                "{name:?} is an ordinary name"
+            );
         }
     }
 
@@ -2031,7 +2094,9 @@ mod tests {
         assert!(path_has_reserved_component(Path::new("con/x.txt")));
         assert!(path_has_reserved_component(Path::new("a/nul.txt/deep.bin")));
         assert!(path_has_reserved_component(Path::new("nul")));
-        assert!(path_has_reserved_component(Path::new("a/com\u{b9}/b/c.txt")));
+        assert!(path_has_reserved_component(Path::new(
+            "a/com\u{b9}/b/c.txt"
+        )));
         // The matcher's near-misses stay ordinary at every depth.
         assert!(!path_has_reserved_component(Path::new("console/x")));
         assert!(!path_has_reserved_component(Path::new("com10/x")));
@@ -2058,7 +2123,10 @@ mod tests {
                 !RESERVED_DEVICE_NAMES.contains(&name),
                 "{name:?} must not be listed"
             );
-            assert!(!is_reserved_device_name(name), "{name:?} is an ordinary name");
+            assert!(
+                !is_reserved_device_name(name),
+                "{name:?} is an ordinary name"
+            );
         }
 
         // Matcher → array, across the candidate space below: a matcher that starts
@@ -2181,10 +2249,9 @@ mod tests {
         let (_tmp, dir) = gitignore_test_repo();
         let repo = dir.to_string_lossy().into_owned();
 
-        let added =
-            append_to_gitignore(repo, vec!["target/".to_string(), "*.log".to_string()])
-                .await
-                .unwrap();
+        let added = append_to_gitignore(repo, vec!["target/".to_string(), "*.log".to_string()])
+            .await
+            .unwrap();
         // A fresh .gitignore: both patterns are appended.
         assert_eq!(added, 2);
 
@@ -2205,10 +2272,9 @@ mod tests {
         assert_eq!(first, 1);
 
         // Re-add the same line plus a new one: only the new line counts.
-        let second =
-            append_to_gitignore(repo, vec!["target/".to_string(), "dist/".to_string()])
-                .await
-                .unwrap();
+        let second = append_to_gitignore(repo, vec!["target/".to_string(), "dist/".to_string()])
+            .await
+            .unwrap();
         assert_eq!(second, 1);
 
         let path = dir.join(".gitignore");
@@ -2222,17 +2288,19 @@ mod tests {
         let (_tmp, dir) = gitignore_test_repo();
         let repo = dir.to_string_lossy().into_owned();
 
-        append_to_gitignore(repo.clone(), vec!["target/".to_string(), "*.log".to_string()])
-            .await
-            .unwrap();
+        append_to_gitignore(
+            repo.clone(),
+            vec!["target/".to_string(), "*.log".to_string()],
+        )
+        .await
+        .unwrap();
         let path = dir.join(".gitignore");
         let before = std::fs::read_to_string(&path).unwrap();
 
         // An all-duplicates batch appends nothing and leaves the file byte-identical.
-        let added =
-            append_to_gitignore(repo, vec!["target/".to_string(), "*.log".to_string()])
-                .await
-                .unwrap();
+        let added = append_to_gitignore(repo, vec!["target/".to_string(), "*.log".to_string()])
+            .await
+            .unwrap();
         assert_eq!(added, 0);
         let after = std::fs::read_to_string(&path).unwrap();
         assert_eq!(before, after);

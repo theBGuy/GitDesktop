@@ -208,12 +208,14 @@ pub async fn gh_repo_visibility(repo_path: String) -> AppResult<crate::forge::Re
     }
     // Only trust a parent slug when both halves are present; a fork with an
     // unreadable parent still reports `is_fork` truthfully with `parent: None`.
-    let parent = parsed.parent.and_then(|p| match (p.owner.and_then(|o| o.login), p.name) {
-        (Some(login), Some(name)) if !login.is_empty() && !name.is_empty() => {
-            Some(format!("{login}/{name}"))
-        }
-        _ => None,
-    });
+    let parent = parsed
+        .parent
+        .and_then(|p| match (p.owner.and_then(|o| o.login), p.name) {
+            (Some(login), Some(name)) if !login.is_empty() && !name.is_empty() => {
+                Some(format!("{login}/{name}"))
+            }
+            _ => None,
+        });
     Ok(crate::forge::RepoVisibilityRaw {
         visibility: parsed.visibility,
         is_fork: parsed.is_fork,
@@ -312,7 +314,12 @@ fn build_hook_body(input: &WebhookInput, include_name: bool) -> serde_json::Valu
         "content_type": input.content_type,
         "insecure_ssl": if input.insecure_ssl { "1" } else { "0" },
     });
-    if let Some(secret) = input.secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(secret) = input
+        .secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         config["secret"] = json!(secret);
     }
     let mut body = json!({
@@ -381,11 +388,7 @@ fn created_webhook(reply: &str) -> AppResult<Webhook> {
 }
 
 #[tauri::command]
-pub async fn gh_hook_update(
-    repo_path: String,
-    id: u64,
-    input: WebhookInput,
-) -> AppResult<Webhook> {
+pub async fn gh_hook_update(repo_path: String, id: u64, input: WebhookInput) -> AppResult<Webhook> {
     validate_hook_input(&input)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let body = build_hook_body(&input, false);
@@ -510,10 +513,7 @@ pub struct HookDelivery {
 
 /// A webhook's recent deliveries (GitHub returns the latest ~30, newest first).
 #[tauri::command]
-pub async fn gh_hook_deliveries(
-    repo_path: String,
-    hook_id: u64,
-) -> AppResult<Vec<HookDelivery>> {
+pub async fn gh_hook_deliveries(repo_path: String, hook_id: u64) -> AppResult<Vec<HookDelivery>> {
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let out = run_gh(
         Some(&repo_path),

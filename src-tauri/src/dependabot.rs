@@ -30,7 +30,9 @@ pub async fn dependabot_set(repo_path: String, content: String) -> AppResult<()>
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir).await.map_err(AppError::Io)?;
     }
-    tokio::fs::write(&path, content).await.map_err(AppError::Io)?;
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(AppError::Io)?;
     Ok(())
 }
 

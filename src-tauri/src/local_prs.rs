@@ -723,7 +723,9 @@ pub(crate) mod tests {
         let _override = StoreDirOverride::set(tmp.path());
         let repo = "C:/local-prs/locked-round-trip/.git";
 
-        let created = create(repo, "Title", "Body", "main", "feature").await.unwrap();
+        let created = create(repo, "Title", "Body", "main", "feature")
+            .await
+            .unwrap();
         let id = created["id"].as_str().unwrap().to_string();
 
         add_comment(repo, &id, "looks good").await.unwrap();
@@ -905,7 +907,10 @@ pub(crate) mod tests {
         let legacy = r"C:\ProjectRepos\demo\harbor";
         let identity = "C:/ProjectRepos/demo/harbor/.git";
         let mut store = Map::new();
-        store.insert(legacy.to_string(), json!([{ "id": "pr-1" }, { "id": "pr-2" }]));
+        store.insert(
+            legacy.to_string(),
+            json!([{ "id": "pr-1" }, { "id": "pr-2" }]),
+        );
 
         assert!(fold_legacy_key(&mut store, identity, legacy));
         // Legacy key gone, identity key now holds both records.
@@ -932,7 +937,7 @@ pub(crate) mod tests {
         assert!(fold_legacy_key(&mut store, identity, legacy));
         let arr = store[identity].as_array().unwrap();
         assert_eq!(arr.len(), 2); // shared (kept once) + wt-only
-        // Identity's own copy of the shared id won — not the legacy one.
+                                  // Identity's own copy of the shared id won — not the legacy one.
         assert_eq!(arr[0]["from"], "identity");
         assert_eq!(arr[1]["id"], "wt-only");
         assert!(!store.contains_key(legacy));
@@ -944,7 +949,11 @@ pub(crate) mod tests {
         let identity = "C:/ProjectRepos/demo/harbor/.git";
         let mut store = Map::new();
         store.insert(identity.to_string(), json!([{ "id": "pr-1" }]));
-        assert!(!fold_legacy_key(&mut store, identity, r"C:\ProjectRepos\demo\harbor"));
+        assert!(!fold_legacy_key(
+            &mut store,
+            identity,
+            r"C:\ProjectRepos\demo\harbor"
+        ));
         // Unchanged.
         assert_eq!(store[identity].as_array().unwrap().len(), 1);
         assert_eq!(store.len(), 1);

@@ -2930,10 +2930,8 @@ test("the P-pin reader throws on a missing or duplicated job, step id or key", (
   }
 });
 
-const FMT_NAME =
-  "Check formatting of git/branches, git/remote and git/submodule";
-const FMT_RUN =
-  "rustfmt --edition 2021 --check src-tauri/src/git/branches/mod.rs src-tauri/src/git/remote/mod.rs src-tauri/src/git/submodule/mod.rs";
+const FMT_NAME = "Check formatting of the src-tauri crate";
+const FMT_RUN = "cargo fmt --manifest-path src-tauri/Cargo.toml --check";
 const FMT_COMPONENTS = "${{ matrix.fmt && 'rustfmt' || '' }}";
 
 /** Each matrix row that sets `fmt`, as its `fmt` value and its platform. */
@@ -2976,9 +2974,10 @@ function fmtRows(text) {
 /** The rustfmt step keys on the matrix `fmt` key, never a runner name, so
  *  renaming a leg's image can't silently stop it. Exactly one row sets the
  *  key, a Linux one (an LF checkout), and the toolchain step installs rustfmt
- *  on that row alone. The step runs after the toolchain install, with exactly
- *  its four keys (no `continue-on-error`), and one plain-scalar command: in a
- *  folded block a `#` line is command text and could comment out the paths. */
+ *  on that row alone, from stable and with no `if:` that could skip it. The
+ *  step runs after the toolchain install, with exactly its four keys (no
+ *  `continue-on-error`), a 2-minute bound, and one plain-scalar command: in a
+ *  folded block a `#` line is command text and could comment out `--check`. */
 function pinFmtStep(text) {
   const where = "job test";
   const steps = stepsOf(jobOf(text, "test"), where);
@@ -2998,8 +2997,19 @@ function pinFmtStep(text) {
     FMT_RUN,
     "fmt step command",
   );
+  assert.equal(
+    get(fmt.step, "timeout-minutes", FMT_NAME).value,
+    "2",
+    "fmt step timeout-minutes",
+  );
   const install = stepWith(steps, "name", "Install Rust", where);
   assert.ok(install.index < fmt.index, "fmt step after Install Rust");
+  assert.equal(
+    get(install.step, "uses", "Install Rust").value,
+    "dtolnay/rust-toolchain@stable",
+    "Install Rust uses",
+  );
+  assert.ok(!install.step.has("if"), "Install Rust if");
   const inputs = entries(
     get(install.step, "with", "Install Rust").children,
     "Install Rust with",
@@ -3024,7 +3034,9 @@ test("P11 the rustfmt step runs on the one matrix row that sets fmt", () => {
   const FMT_LEG = `          - platform: ubuntu-26.04\n            clippy: true\n${FMT_ROW}`;
   const RUN_LINE = `        run: ${FMT_RUN}\n`;
   // The step's whole block, comment included, up to the blank line after it.
-  const stepStart = WORKFLOW.indexOf("      # File mode on each mod.rs");
+  const stepStart = WORKFLOW.indexOf(
+    "      # cargo fmt checks the root package only",
+  );
   const stepEnd = WORKFLOW.indexOf("\n\n", stepStart) + 2;
   assert.ok(stepStart >= 0 && stepEnd > stepStart, "the fmt step block");
   const block = WORKFLOW.slice(stepStart, stepEnd);
@@ -3063,23 +3075,14 @@ test("P11 the rustfmt step runs on the one matrix row that sets fmt", () => {
       /0 steps with name: /,
     ],
     [
-      swap(
-        WORKFLOW,
-        RUN_LINE,
-        RUN_LINE.replace(" src-tauri/src/git/remote/mod.rs", ""),
-      ),
+      swap(WORKFLOW, RUN_LINE, RUN_LINE.replace(" --check", "")),
       /fmt step command/,
     ],
     [
       swap(
         WORKFLOW,
         RUN_LINE,
-        `        run: >-\n          rustfmt --edition 2021 --check\n          # x\n${FMT_RUN.split(
-          " ",
-        )
-          .slice(4)
-          .map((path) => `          ${path}\n`)
-          .join("")}`,
+        `        run: >-\n          cargo fmt --manifest-path src-tauri/Cargo.toml\n          # x\n          --check\n`,
       ),
       /fmt step command/,
     ],
@@ -3092,9 +3095,30 @@ test("P11 the rustfmt step runs on the one matrix row that sets fmt", () => {
       /fmt step after Install Rust/,
     ],
     [swap(WORKFLOW, FMT_COMPONENTS, "rustfmt"), /toolchain components/],
+    [
+      swap(
+        WORKFLOW,
+        "        if: matrix.fmt\n        timeout-minutes: 2\n",
+        "        if: matrix.fmt\n        timeout-minutes: 20\n",
+      ),
+      /fmt step timeout-minutes/,
+    ],
+    [
+      swap(
+        WORKFLOW,
+        "        uses: dtolnay/rust-toolchain@stable\n",
+        "        uses: dtolnay/rust-toolchain@nightly\n",
+      ),
+      /Install Rust uses/,
+    ],
+    [
+      swap(WORKFLOW, install, `${install}        if: false\n`),
+      /Install Rust if/,
+    ],
   ];
   assert.doesNotThrow(() => pinFmtStep(linuxMove));
   for (const [broken, pattern] of controls) {
+    assert.notEqual(broken, WORKFLOW, String(pattern));
     assert.throws(() => pinFmtStep(broken), pattern);
   }
 });

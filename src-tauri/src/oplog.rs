@@ -2273,18 +2273,18 @@ pub(crate) mod tests {
         // Nothing to do on either arm: a pick is in progress (so the pause stands), and
         // the pending op is genuinely interrupted (so it stays pending).
         let returned = reconcile_at(
-                &path,
-                repo,
-                true,
-                true,
-                "feature",
-                &LiveOps {
-                    cherry_picking: true,
-                    pick_in_progress: LIVE,
-                    ..quiet_ops()
-                },
-            )
-            .unwrap();
+            &path,
+            repo,
+            true,
+            true,
+            "feature",
+            &LiveOps {
+                cherry_picking: true,
+                pick_in_progress: LIVE,
+                ..quiet_ops()
+            },
+        )
+        .unwrap();
         assert_eq!(returned.len(), 1);
         assert_eq!(returned[0].id, "interrupted");
 
@@ -3064,11 +3064,18 @@ pub(crate) mod tests {
         let repo = repo.as_str();
         seed_entries(
             repo,
-            vec![drop_record("stale-drop", "2026-01-01T00:00:00.000Z", "paused")],
+            vec![drop_record(
+                "stale-drop",
+                "2026-01-01T00:00:00.000Z",
+                "paused",
+            )],
         );
 
         let returned = reconcile(repo, false, false, "main", &quiet_ops()).unwrap();
-        assert!(returned.is_empty(), "a pause is not an interrupt: {returned:?}");
+        assert!(
+            returned.is_empty(),
+            "a pause is not an interrupt: {returned:?}"
+        );
         assert_eq!(stored_entry(repo, "stale-drop")["status"], "concluded");
     }
 
@@ -3081,22 +3088,25 @@ pub(crate) mod tests {
             let (_repo_dir, repo) = scratch_repo_key("live-pull-drop");
             seed_entries(
                 &repo,
-                vec![drop_record("live-drop", "2026-01-01T00:00:00.000Z", "paused")],
+                vec![drop_record(
+                    "live-drop",
+                    "2026-01-01T00:00:00.000Z",
+                    "paused",
+                )],
             );
 
-            let returned =
-                reconcile(
-                    &repo,
-                    true,
-                    false,
-                    "main",
-                    &LiveOps {
-                        rebasing: flag,
-                        rebase_in_progress: probe(probe_live),
-                        ..quiet_ops()
-                    },
-                )
-                .unwrap();
+            let returned = reconcile(
+                &repo,
+                true,
+                false,
+                "main",
+                &LiveOps {
+                    rebasing: flag,
+                    rebase_in_progress: probe(probe_live),
+                    ..quiet_ops()
+                },
+            )
+            .unwrap();
             assert!(returned.is_empty());
             assert_eq!(
                 stored_entry(&repo, "live-drop")["status"],

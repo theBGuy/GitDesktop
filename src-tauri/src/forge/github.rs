@@ -110,8 +110,14 @@ pub async fn list_prs(
     lens: Option<String>,
     filter: Option<crate::forge::model::RemoteListFilter>,
 ) -> AppResult<Vec<crate::github::pr::PrInfo>> {
-    crate::github::pr::gh_pr_list(repo_path.to_string(), state.to_string(), limit, lens, filter)
-        .await
+    crate::github::pr::gh_pr_list(
+        repo_path.to_string(),
+        state.to_string(),
+        limit,
+        lens,
+        filter,
+    )
+    .await
 }
 
 /// [`list_prs`] plus whether the read stopped at its page cap.
@@ -1039,8 +1045,7 @@ const GH_AUTH_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Per-host cache of `(probe time, authenticated)` for [`gh_authenticated`]. Bounded
 /// by the number of distinct hosts (tiny) — a stale entry is overwritten, not evicted.
-type GhAuthCache =
-    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>>;
+type GhAuthCache = std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>>;
 static GH_AUTH_CACHE: std::sync::OnceLock<GhAuthCache> = std::sync::OnceLock::new();
 
 fn gh_auth_cache() -> &'static GhAuthCache {
@@ -1115,10 +1120,20 @@ fn search_repo_from_value(item: &Value) -> Option<ForgeSearchRepo> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        name: item.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+        name: item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         full_name,
-        private: item.get("private").and_then(Value::as_bool).unwrap_or(false),
-        archived: item.get("archived").and_then(Value::as_bool).unwrap_or(false),
+        private: item
+            .get("private")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        archived: item
+            .get("archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         fork: item.get("fork").and_then(Value::as_bool).unwrap_or(false),
         clone_url: str_field("clone_url").unwrap_or_default(),
         ssh_url: str_field("ssh_url").unwrap_or_default(),
@@ -1168,7 +1183,10 @@ pub async fn search_repos(query: &str, sort: &str, page: u32) -> AppResult<Forge
             format!("could not parse GitHub search results: {e}"),
         )
     })?;
-    let total_count = value.get("total_count").and_then(Value::as_u64).unwrap_or(0);
+    let total_count = value
+        .get("total_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let repos = value
         .get("items")
         .and_then(Value::as_array)
@@ -1248,7 +1266,10 @@ pub async fn fork_repo(owner: &str, name: &str) -> AppResult<ForgeForkResult> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let web_url = repo.get("html_url").and_then(Value::as_str).map(str::to_string);
+    let web_url = repo
+        .get("html_url")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     // Fork creation is async (202) — poll until cloneable; a timeout isn't an error.
     let ready = poll_fork_ready(&full_name).await;
     Ok(ForgeForkResult {
@@ -1323,7 +1344,12 @@ pub async fn star_repo(owner: &str, name: &str, star: bool) -> AppResult<()> {
     validate_repo_name(name)?;
     let endpoint = format!("user/starred/{owner}/{name}");
     let method = if star { "PUT" } else { "DELETE" };
-    let result = run_gh(None, &["api", "--method", method, &endpoint], GH_NETWORK_TIMEOUT).await;
+    let result = run_gh(
+        None,
+        &["api", "--method", method, &endpoint],
+        GH_NETWORK_TIMEOUT,
+    )
+    .await;
     invalidate_repo_meta_after(&format!("{owner}/{name}"), &result);
     let result = result.map_err(|e| {
         crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
@@ -1394,7 +1420,10 @@ fn fork_entry_from_value(item: &Value) -> Option<ForgeForkEntry> {
         web_url: str_field("html_url").unwrap_or_default(),
         active_at: str_field("pushed_at"),
         stars: item.get("stargazers_count").and_then(Value::as_u64),
-        is_private: item.get("private").and_then(Value::as_bool).unwrap_or(false),
+        is_private: item
+            .get("private")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         default_branch: str_field("default_branch"),
     })
 }
@@ -1623,7 +1652,10 @@ mod tests {
 
     #[test]
     fn fork_args_pin_the_argv_without_any_remote_flag() {
-        assert_eq!(fork_args("o/r"), vec!["repo", "fork", "o/r", "--clone=false"]);
+        assert_eq!(
+            fork_args("o/r"),
+            vec!["repo", "fork", "o/r", "--clone=false"]
+        );
         // gh 2.88+ makes --remote/--remote-name a parse error next to a repo
         // argument, so no --remote flag may ever join this argv.
         assert!(!fork_args("o/r").iter().any(|a| a.starts_with("--remote")));
@@ -1632,8 +1664,14 @@ mod tests {
     #[test]
     fn github_sort_args_map_each_sort() {
         assert_eq!(github_sort_args("best"), Vec::<&str>::new());
-        assert_eq!(github_sort_args("stars"), vec!["-f", "sort=stars", "-f", "order=desc"]);
-        assert_eq!(github_sort_args("updated"), vec!["-f", "sort=updated", "-f", "order=desc"]);
+        assert_eq!(
+            github_sort_args("stars"),
+            vec!["-f", "sort=stars", "-f", "order=desc"]
+        );
+        assert_eq!(
+            github_sort_args("updated"),
+            vec!["-f", "sort=updated", "-f", "order=desc"]
+        );
     }
 
     #[test]
@@ -1742,7 +1780,12 @@ mod tests {
     fn rank_forks_caps_the_list_keeping_the_most_recent() {
         // 12 dated forks, ascending — the cap must keep the newest ten, newest first.
         let mut forks: Vec<ForgeForkEntry> = (1..=12)
-            .map(|i| fork_at(&format!("o/f{i}"), Some(&format!("2026-08-{i:02}T00:00:00Z"))))
+            .map(|i| {
+                fork_at(
+                    &format!("o/f{i}"),
+                    Some(&format!("2026-08-{i:02}T00:00:00Z")),
+                )
+            })
             .collect();
         // Two undated ones must not survive the cap ahead of a dated fork.
         forks.push(fork_at("o/undated-a", None));
@@ -1784,7 +1827,10 @@ mod tests {
         );
         // A ported GHES keys on the authority — git won't match a portless key.
         let ported = github_credential_entries("github.example.com:8443", "/abs/gh");
-        assert_eq!(ported[0], "credential.https://github.example.com:8443.helper=");
+        assert_eq!(
+            ported[0],
+            "credential.https://github.example.com:8443.helper="
+        );
         assert_eq!(
             ported[1],
             "credential.https://github.example.com:8443.helper=!\"/abs/gh\" auth git-credential"
@@ -1839,7 +1885,10 @@ mod tests {
         auth_cache_put("ghes-k.example.com", false);
         let key = gh_authenticated_for(&authority, &host).await.unwrap();
         let entries = github_credential_entries(&key, "/abs/gh");
-        assert_eq!(entries[0], "credential.https://ghes-k.example.com:8443.helper=");
+        assert_eq!(
+            entries[0],
+            "credential.https://ghes-k.example.com:8443.helper="
+        );
     }
 
     #[test]
@@ -1859,7 +1908,10 @@ mod tests {
         auth_cache_put("cache-a.example.com", true);
         assert_eq!(auth_cache_get("cache-a.example.com", BIG), Some(true));
         auth_cache_put("cache-a-false.example.com", false);
-        assert_eq!(auth_cache_get("cache-a-false.example.com", BIG), Some(false));
+        assert_eq!(
+            auth_cache_get("cache-a-false.example.com", BIG),
+            Some(false)
+        );
     }
 
     #[test]
@@ -1953,7 +2005,9 @@ mod tests {
     }
 
     /// `gh_status`'s signed-in status for one repo-view result.
-    fn status_after_view(view: AppResult<crate::github::runner::GhOutput>) -> AppResult<ForgeStatus> {
+    fn status_after_view(
+        view: AppResult<crate::github::runner::GhOutput>,
+    ) -> AppResult<ForgeStatus> {
         let (repo, host, probe_error) = crate::github::pr::repo_view_outcome(view)?;
         Ok(from_gh_status(GhStatus {
             installed: true,

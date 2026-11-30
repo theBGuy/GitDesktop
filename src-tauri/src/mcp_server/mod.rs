@@ -383,7 +383,9 @@ impl GitDesktopMcp {
     /// telling the user how to create one in GitDesktop (the same call-time pattern the
     /// Bitbucket-issue tools use — registration stays static).
     async fn jira_link(&self) -> Result<crate::jira_links::JiraLinkEntry, McpError> {
-        let mut link = crate::jira_links::get_link(&self.repo).await.map_err(app_err)?;
+        let mut link = crate::jira_links::get_link(&self.repo)
+            .await
+            .map_err(app_err)?;
         if link.is_none() {
             // A link stored against the pre-canonicalization spelling — see
             // [`Self::raw_repo`]. Only consulted when the canonical probe found nothing,

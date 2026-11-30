@@ -290,13 +290,8 @@ pub async fn gh_discussion_list(
         // Ask for only what's still needed, capped at GraphQL's per-page max.
         let remaining = target.saturating_sub(raw_nodes.len() as u32);
         let page = remaining.min(DISCUSSION_PAGE_MAX);
-        let args = discussion_list_args(
-            &owner,
-            &name,
-            page,
-            category.as_deref(),
-            cursor.as_deref(),
-        );
+        let args =
+            discussion_list_args(&owner, &name, page, category.as_deref(), cursor.as_deref());
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT).await?;
         let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
@@ -325,11 +320,7 @@ pub async fn gh_discussion_list(
             .and_then(|d| d.pointer("/pageInfo/endCursor"))
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-        if raw_nodes.len() as u32 >= target
-            || !has_next
-            || end_cursor.is_empty()
-            || !got_nodes
-        {
+        if raw_nodes.len() as u32 >= target || !has_next || end_cursor.is_empty() || !got_nodes {
             break;
         }
         cursor = Some(end_cursor.to_string());
@@ -530,10 +521,7 @@ struct RawDiscussion {
 /// A discussion's full thread: body + top-level comments, each with its nested
 /// replies (GitHub discussions are exactly two levels deep).
 #[tauri::command]
-pub async fn gh_discussion_view(
-    repo_path: String,
-    number: u64,
-) -> AppResult<DiscussionDetails> {
+pub async fn gh_discussion_view(repo_path: String, number: u64) -> AppResult<DiscussionDetails> {
     let (owner, name) = owner_name(&repo_path).await?;
     let out = run_gh(
         Some(&repo_path),
@@ -754,10 +742,7 @@ fn add_comment_input(discussion_id: &str, body: &str, reply_to_id: Option<&str>)
 }
 
 #[tauri::command]
-pub async fn gh_discussion_mark_answer(
-    repo_path: String,
-    comment_id: String,
-) -> AppResult<()> {
+pub async fn gh_discussion_mark_answer(repo_path: String, comment_id: String) -> AppResult<()> {
     run_mutation(
         &repo_path,
         &[
@@ -774,10 +759,7 @@ pub async fn gh_discussion_mark_answer(
 }
 
 #[tauri::command]
-pub async fn gh_discussion_unmark_answer(
-    repo_path: String,
-    comment_id: String,
-) -> AppResult<()> {
+pub async fn gh_discussion_unmark_answer(repo_path: String, comment_id: String) -> AppResult<()> {
     run_mutation(
         &repo_path,
         &[
@@ -819,10 +801,7 @@ fn update_comment_input(comment_id: &str, body: &str) -> String {
 }
 
 #[tauri::command]
-pub async fn gh_discussion_delete_comment(
-    repo_path: String,
-    comment_id: String,
-) -> AppResult<()> {
+pub async fn gh_discussion_delete_comment(repo_path: String, comment_id: String) -> AppResult<()> {
     run_mutation(
         &repo_path,
         &[
@@ -853,7 +832,14 @@ pub async fn gh_discussion_set_upvote(
     };
     run_mutation(
         &repo_path,
-        &["api", "graphql", "-f", mutation, "-f", &format!("id={subject_id}")],
+        &[
+            "api",
+            "graphql",
+            "-f",
+            mutation,
+            "-f",
+            &format!("id={subject_id}"),
+        ],
     )
     .await?;
     Ok(())
@@ -865,10 +851,7 @@ const REACTIONS_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){
 /// id). Reuses the issue reaction shape so the same ReactionBar + add/remove
 /// mutations apply.
 #[tauri::command]
-pub async fn gh_discussion_reactions(
-    repo_path: String,
-    number: u64,
-) -> AppResult<IssueReactions> {
+pub async fn gh_discussion_reactions(repo_path: String, number: u64) -> AppResult<IssueReactions> {
     let (owner, name) = owner_name(&repo_path).await?;
     let out = run_gh(
         Some(&repo_path),
@@ -892,8 +875,7 @@ pub async fn gh_discussion_reactions(
     let discussion = value.pointer("/data/repository/discussion");
 
     let body = map_reaction_groups(discussion.and_then(|d| d.get("reactionGroups")));
-    let mut comments: HashMap<String, Vec<crate::github::issue::Reaction>> =
-        HashMap::new();
+    let mut comments: HashMap<String, Vec<crate::github::issue::Reaction>> = HashMap::new();
     let mut record = |node: &serde_json::Value| {
         if let Some(id) = node.get("id").and_then(serde_json::Value::as_str) {
             let reactions = map_reaction_groups(node.get("reactionGroups"));
@@ -908,10 +890,7 @@ pub async fn gh_discussion_reactions(
     {
         for node in nodes {
             record(node);
-            if let Some(replies) = node
-                .pointer("/replies/nodes")
-                .and_then(|n| n.as_array())
-            {
+            if let Some(replies) = node.pointer("/replies/nodes").and_then(|n| n.as_array()) {
                 for reply in replies {
                     record(reply);
                 }
@@ -953,10 +932,7 @@ pub async fn gh_discussion_lock(
 }
 
 #[tauri::command]
-pub async fn gh_discussion_unlock(
-    repo_path: String,
-    discussion_id: String,
-) -> AppResult<()> {
+pub async fn gh_discussion_unlock(repo_path: String, discussion_id: String) -> AppResult<()> {
     run_mutation(
         &repo_path,
         &[
@@ -1007,10 +983,7 @@ pub async fn gh_discussion_close(
 }
 
 #[tauri::command]
-pub async fn gh_discussion_reopen(
-    repo_path: String,
-    discussion_id: String,
-) -> AppResult<()> {
+pub async fn gh_discussion_reopen(repo_path: String, discussion_id: String) -> AppResult<()> {
     run_mutation(
         &repo_path,
         &[
@@ -1028,10 +1001,7 @@ pub async fn gh_discussion_reopen(
 
 /// Permanently deletes a discussion.
 #[tauri::command]
-pub async fn gh_discussion_delete(
-    repo_path: String,
-    discussion_id: String,
-) -> AppResult<()> {
+pub async fn gh_discussion_delete(repo_path: String, discussion_id: String) -> AppResult<()> {
     run_mutation(
         &repo_path,
         &[
@@ -1346,10 +1316,15 @@ mod tests {
     #[test]
     fn discussion_list_args_pins_every_field_flag() {
         let args = discussion_list_args("o", "r", 50, Some("DIC_kwABC"), None);
-        let cat = args.iter().position(|a| a == "category=DIC_kwABC").expect("category present");
+        let cat = args
+            .iter()
+            .position(|a| a == "category=DIC_kwABC")
+            .expect("category present");
         assert_eq!(args[cat - 1], "-f", "category must ride -f: {args:?}");
         assert!(
-            !args.windows(2).any(|w| w[0] == "-F" && w[1].starts_with("category=")),
+            !args
+                .windows(2)
+                .any(|w| w[0] == "-F" && w[1].starts_with("category=")),
             "category must never ride -F (magic-@ file-read): {args:?}"
         );
 
@@ -1365,7 +1340,10 @@ mod tests {
 
         // The cursor is likewise `-f` (server-opaque text) and absent on the first page.
         let paged = discussion_list_args("o", "r", 50, None, Some("cursor123"));
-        let after = paged.iter().position(|a| a == "after=cursor123").expect("after present");
+        let after = paged
+            .iter()
+            .position(|a| a == "after=cursor123")
+            .expect("after present");
         assert_eq!(paged[after - 1], "-f", "after must ride -f: {paged:?}");
         assert!(!discussion_list_args("o", "r", 50, None, None)
             .iter()
@@ -1377,7 +1355,10 @@ mod tests {
         // value into a non-string JSON type, which `String!` rejects.
         let args = discussion_list_args("o", "r", 50, None, None);
         for (field, want) in [("owner=o", "-f"), ("name=r", "-f"), ("first=50", "-F")] {
-            let i = args.iter().position(|a| a == field).unwrap_or_else(|| panic!("{field} present"));
+            let i = args
+                .iter()
+                .position(|a| a == field)
+                .unwrap_or_else(|| panic!("{field} present"));
             assert_eq!(args[i - 1], want, "{field}: {args:?}");
         }
 

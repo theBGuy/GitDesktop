@@ -219,7 +219,8 @@ pub async fn my_work() -> AppResult<MyWorkPage> {
 mod tests {
     use super::{
         merge_legs, parse_my_work, MyWorkItem, MyWorkLeg, MyWorkPage, INVOLVES_ISSUES_ARGS,
-        INVOLVES_PRS_ARGS, MY_WORK_ISSUE_FIELDS, MY_WORK_LIMIT, MY_WORK_PR_FIELDS, REVIEW_REQUESTED_ARGS,
+        INVOLVES_PRS_ARGS, MY_WORK_ISSUE_FIELDS, MY_WORK_LIMIT, MY_WORK_PR_FIELDS,
+        REVIEW_REQUESTED_ARGS,
     };
     use serde_json::{json, Value};
 

@@ -77,8 +77,7 @@ pub(crate) async fn gh_origin_slug(repo_path: &str) -> AppResult<String> {
 /// plus the cross-repo branch delete in `pr.rs`, interpolate API-produced values.
 pub(crate) async fn gh_lens_slug(repo_path: &str, lens: Option<&str>) -> AppResult<String> {
     let remote = lens_remote(lens)?;
-    let url =
-        crate::git::remote::git_remote_url(repo_path.to_string(), remote.to_string()).await?;
+    let url = crate::git::remote::git_remote_url(repo_path.to_string(), remote.to_string()).await?;
     slug_from_remote_url(remote, &url)
 }
 

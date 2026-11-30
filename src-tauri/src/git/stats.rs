@@ -307,11 +307,10 @@ pub async fn git_repo_stats(repo_path: String) -> AppResult<RepoStats> {
         .collect();
 
     let root = PathBuf::from(&repo_path);
-    let (scan, git_dir_bytes) = tokio::task::spawn_blocking(move || {
-        (scan_tree(&root, files), dir_size(&git_dir))
-    })
-    .await
-    .map_err(|e| AppError::Io(std::io::Error::other(e)))?;
+    let (scan, git_dir_bytes) =
+        tokio::task::spawn_blocking(move || (scan_tree(&root, files), dir_size(&git_dir)))
+            .await
+            .map_err(|e| AppError::Io(std::io::Error::other(e)))?;
 
     Ok(RepoStats {
         commit_count: tally.commit_count,
@@ -436,13 +435,7 @@ pub async fn git_contributor_activity(
     weeks: u32,
 ) -> AppResult<Vec<ContributorChurn>> {
     let since = format!("--since={weeks} weeks ago");
-    let args = insights_log_args(
-        "--pretty=format:%x01%aN%x00%aE",
-        None,
-        true,
-        weeks,
-        &since,
-    );
+    let args = insights_log_args("--pretty=format:%x01%aN%x00%aE", None, true, weeks, &since);
     // `git log` refuses an unborn HEAD, which has no history to chart; any other
     // failed run is an Err, never an empty window.
     let Some(out) = read_unless_unborn(&repo_path, &args, STATS_TIMEOUT).await? else {
@@ -773,7 +766,13 @@ mod tests {
         assert_eq!(t.contributor_count, 2);
         assert_eq!(t.top_contributors[0].name, "Bea");
         assert_eq!(t.top_contributors[0].commits, 2);
-        assert_eq!(t.last_commit_date.as_deref(), Some("2026-06-10T10:00:00+00:00"));
-        assert_eq!(t.first_commit_date.as_deref(), Some("2026-06-08T10:00:00+00:00"));
+        assert_eq!(
+            t.last_commit_date.as_deref(),
+            Some("2026-06-10T10:00:00+00:00")
+        );
+        assert_eq!(
+            t.first_commit_date.as_deref(),
+            Some("2026-06-08T10:00:00+00:00")
+        );
     }
 }

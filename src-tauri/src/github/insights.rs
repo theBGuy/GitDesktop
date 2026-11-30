@@ -169,12 +169,7 @@ pub async fn gh_repo_stats(repos: Vec<String>) -> AppResult<Vec<RepoStat>> {
     // Keep partial `data` despite a nonzero exit: unresolved GraphQL refs can
     // coexist with usable results. Without a data object, classify the failure.
     let arg = format!("query={query}");
-    let out = run_gh_raw(
-        None,
-        &["api", "graphql", "-f", &arg],
-        GH_NETWORK_TIMEOUT,
-    )
-    .await?;
+    let out = run_gh_raw(None, &["api", "graphql", "-f", &arg], GH_NETWORK_TIMEOUT).await?;
 
     repo_stats_outcome(Ok(out))
 }

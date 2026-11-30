@@ -313,7 +313,12 @@ fn check_run_apps(payload: &Value) -> Vec<CheckApp> {
         if out.iter().any(|a| a.id == id) {
             continue;
         }
-        let field = |key| app.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        let field = |key| {
+            app.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
         out.push(CheckApp {
             id,
             name: field("name"),
@@ -596,7 +601,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.to_string().contains("cannot be addressed as an endpoint"),
+            err.to_string()
+                .contains("cannot be addressed as an endpoint"),
             "must fail on the brace guard, not on the unresolvable repo: {err}"
         );
     }

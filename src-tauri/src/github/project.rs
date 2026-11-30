@@ -948,9 +948,8 @@ mod tests {
         // Same drift risk on the item read, whose pointer is built per `kind`.
         for field in ["issue", "pullRequest"] {
             let query = item_projects_query(field);
-            assert!(query.contains(
-                "projectItems(first:20, includeArchived:true){ pageInfo{ hasNextPage }"
-            ));
+            assert!(query
+                .contains("projectItems(first:20, includeArchived:true){ pageInfo{ hasNextPage }"));
             for segment in ["repository", field, "projectItems"] {
                 assert!(
                     query.contains(&format!("{segment}(")),

@@ -846,8 +846,12 @@ pub async fn git_diff_contents(old: String, new: String) -> AppResult<String> {
     let old_path = dir.path().join("ours");
     let new_path = dir.path().join("proposed");
     let result = async {
-        tokio::fs::write(&old_path, &old).await.map_err(AppError::Io)?;
-        tokio::fs::write(&new_path, &new).await.map_err(AppError::Io)?;
+        tokio::fs::write(&old_path, &old)
+            .await
+            .map_err(AppError::Io)?;
+        tokio::fs::write(&new_path, &new)
+            .await
+            .map_err(AppError::Io)?;
         let out = run_git_raw(
             None,
             &[
@@ -1833,7 +1837,10 @@ mod tests {
         // Pins the premise: without a live conflict here the post-state asserts
         // nothing.
         let before = stdout_of(&repo, &["ls-files", "-u"]).await;
-        assert!(before.contains("file.txt"), "fixture not conflicted: {before}");
+        assert!(
+            before.contains("file.txt"),
+            "fixture not conflicted: {before}"
+        );
 
         let state = AppState::default();
         crate::git::stage::git_stage_core(
@@ -1881,9 +1888,13 @@ mod tests {
         .await
         .unwrap();
 
-        let nested = git_conflict_sides(repo.clone(), "docs/file.txt".into(), vec!["file.txt".into()])
-            .await
-            .unwrap();
+        let nested = git_conflict_sides(
+            repo.clone(),
+            "docs/file.txt".into(),
+            vec!["file.txt".into()],
+        )
+        .await
+        .unwrap();
         assert!(
             nested.ai_ignored.ignored,
             "a bare name matches at any depth"
@@ -1891,15 +1902,17 @@ mod tests {
 
         // ...while a leading `/` anchors to the repo root: the nested copy is
         // free, the root one is still flagged.
-        let anchored_nested =
-            git_conflict_sides(repo.clone(), "docs/file.txt".into(), vec!["/file.txt".into()])
-                .await
-                .unwrap();
+        let anchored_nested = git_conflict_sides(
+            repo.clone(),
+            "docs/file.txt".into(),
+            vec!["/file.txt".into()],
+        )
+        .await
+        .unwrap();
         assert!(!anchored_nested.ai_ignored.ignored);
-        let anchored_root =
-            git_conflict_sides(repo, "file.txt".into(), vec!["/file.txt".into()])
-                .await
-                .unwrap();
+        let anchored_root = git_conflict_sides(repo, "file.txt".into(), vec!["/file.txt".into()])
+            .await
+            .unwrap();
         assert!(anchored_root.ai_ignored.ignored);
     }
 

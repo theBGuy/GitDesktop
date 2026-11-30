@@ -112,7 +112,11 @@ fn stored_login_cache_get(host: &str, ttl: LoginTtl) -> Option<bool> {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let entry = guard.get(host)?;
-    let window = if entry.failed { ttl.failed } else { ttl.measured };
+    let window = if entry.failed {
+        ttl.failed
+    } else {
+        ttl.measured
+    };
     (entry.probed_at.elapsed() < window).then_some(entry.stored)
 }
 
@@ -3731,15 +3735,27 @@ mod tests {
 
     impl RecordingEnv {
         fn get(&self, key: &str) -> Option<&str> {
-            self.set.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+            self.set
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
         }
     }
 
     #[test]
     fn an_unported_remote_offers_its_host_once() {
-        assert_eq!(gh_host_candidates("https://github.com/o/r.git"), ["github.com"]);
-        assert_eq!(gh_host_candidates("git@ghe.acme.com:o/r.git"), ["ghe.acme.com"]);
-        assert_eq!(gh_host_candidates("ssh://git@ghe.acme.com/o/r.git"), ["ghe.acme.com"]);
+        assert_eq!(
+            gh_host_candidates("https://github.com/o/r.git"),
+            ["github.com"]
+        );
+        assert_eq!(
+            gh_host_candidates("git@ghe.acme.com:o/r.git"),
+            ["ghe.acme.com"]
+        );
+        assert_eq!(
+            gh_host_candidates("ssh://git@ghe.acme.com/o/r.git"),
+            ["ghe.acme.com"]
+        );
     }
 
     /// gh registers a ported instance under its full authority but an unported one under
@@ -3970,10 +3986,7 @@ mod tests {
         let mut env = RecordingEnv::default();
         apply_gh_env(&mut env, None);
         assert_eq!(env.get("NO_COLOR"), Some("1"), "{env:?}");
-        assert!(
-            env.unset.iter().any(|k| k == "CLICOLOR_FORCE"),
-            "{env:?}"
-        );
+        assert!(env.unset.iter().any(|k| k == "CLICOLOR_FORCE"), "{env:?}");
     }
 
     /// Stand-in children for the stdin exchange: unix runs `sh`, Windows a `.cmd` in

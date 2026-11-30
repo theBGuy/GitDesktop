@@ -227,7 +227,9 @@ impl GitDesktopMcp {
 
 /// Emits a plain-text success result for the (many) core commands that return `()`.
 fn ok_text(msg: impl Into<String>) -> Result<CallToolResult, McpError> {
-    Ok(CallToolResult::success(vec![ContentBlock::text(msg.into())]))
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        msg.into(),
+    )]))
 }
 
 // ---- Parameter structs ----------------------------------------------------
@@ -429,7 +431,9 @@ struct PullArgs {
 fn ensure_pull_decision(decision: &str) -> Result<(), McpError> {
     if decision != "keep" && decision != "drop" {
         return Err(McpError::invalid_params(
-            format!("unknown pull decision {decision:?}; the rebase guard takes \"keep\" or \"drop\""),
+            format!(
+                "unknown pull decision {decision:?}; the rebase guard takes \"keep\" or \"drop\""
+            ),
             None,
         ));
     }
@@ -1023,7 +1027,10 @@ impl GitDesktopMcp {
                 if decision == "drop" {
                     self.ensure_destructive()?;
                 }
-                Some((decision, ensure_expected_drop_shas(args.expected_drop_shas)?))
+                Some((
+                    decision,
+                    ensure_expected_drop_shas(args.expected_drop_shas)?,
+                ))
             }
             None => None,
         };
@@ -1032,11 +1039,9 @@ impl GitDesktopMcp {
         // Only a rebase-mode pull runs the guard at all, so only it can report that
         // the guard found nothing — the other modes never asked.
         let rebasing = mode == "rebase";
-        let drop = match crate::git::remote::git_pull_core(&self.state, self.repo.clone(), mode)
-            .await
-        {
-            Ok(()) => {
-                return ok_text(match (&answer, rebasing) {
+        let drop =
+            match crate::git::remote::git_pull_core(&self.state, self.repo.clone(), mode).await {
+                Ok(()) => return ok_text(match (&answer, rebasing) {
                     (None, _) => "pulled",
                     (Some(_), true) => {
                         "pulled — no decision was needed (the rebase guard found nothing at risk)"
@@ -1045,11 +1050,10 @@ impl GitDesktopMcp {
                         "pulled — this wasn't a rebase-mode pull, so the guard never ran and your \
                          answer was not used."
                     }
-                })
-            }
-            Err(AppError::PullRebaseWouldDrop(drop)) => drop,
-            Err(other) => return Err(app_err(other)),
-        };
+                }),
+                Err(AppError::PullRebaseWouldDrop(drop)) => drop,
+                Err(other) => return Err(app_err(other)),
+            };
         let Some((decision, echoed)) = answer else {
             return ok_text(would_drop_report(&drop));
         };
@@ -1838,7 +1842,10 @@ mod tests {
         );
         assert_gated!(h.fetch(), "--allow-git-write");
         assert_gated!(
-            h.stash_push(Parameters(StashPushArgs { paths: vec![], literal: true })),
+            h.stash_push(Parameters(StashPushArgs {
+                paths: vec![],
+                literal: true
+            })),
             "--allow-git-write"
         );
         assert_gated!(h.stash_pop(), "--allow-git-write");
@@ -2065,9 +2072,10 @@ mod tests {
         let absent: PushArgs = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(absent.remote, None);
 
-        let explicit: PushArgs =
-            serde_json::from_value(serde_json::json!({ "branch": "feature", "remote": "upstream" }))
-                .unwrap();
+        let explicit: PushArgs = serde_json::from_value(
+            serde_json::json!({ "branch": "feature", "remote": "upstream" }),
+        )
+        .unwrap();
         assert_eq!(explicit.remote.as_deref(), Some("upstream"));
     }
 
@@ -2113,8 +2121,9 @@ mod tests {
         use crate::git::pull_guard::{DroppedCommit, WouldDrop};
 
         let report = would_drop_report(&WouldDrop {
-            message: "Pulling with rebase would drop 2 commits that origin/main no longer contains."
-                .into(),
+            message:
+                "Pulling with rebase would drop 2 commits that origin/main no longer contains."
+                    .into(),
             branch: "main".into(),
             upstream: "origin/main".into(),
             branch_tip: "1111111111111111111111111111111111111111".into(),
@@ -3000,10 +3009,16 @@ mod tests {
                 }))
                 .await;
             let main = git(&origin, &["rev-parse", "refs/heads/main"]).await;
-            assert!(result.is_err(), "MCP named push must refuse a cross-name upstream");
+            assert!(
+                result.is_err(),
+                "MCP named push must refuse a cross-name upstream"
+            );
             assert_eq!(main, old_main);
             let text = result.unwrap_err().to_string();
-            assert!(text.contains("Push blocked — x tracks origin/main"), "{text}");
+            assert!(
+                text.contains("Push blocked — x tracks origin/main"),
+                "{text}"
+            );
             assert!(text.contains("set_upstream: true"), "{text}");
         }
 
@@ -3017,11 +3032,17 @@ mod tests {
             .expect("the remedy publishes under the local name");
         assert_eq!(text_of(&result), "pushed");
         assert_eq!(git(&origin, &["rev-parse", "refs/heads/x"]).await, tip);
-        assert_eq!(git(&origin, &["rev-parse", "refs/heads/main"]).await, old_main);
         assert_eq!(
-            git(&work, &["rev-parse", "--symbolic-full-name", "x@{upstream}"])
-                .await
-                .trim(),
+            git(&origin, &["rev-parse", "refs/heads/main"]).await,
+            old_main
+        );
+        assert_eq!(
+            git(
+                &work,
+                &["rev-parse", "--symbolic-full-name", "x@{upstream}"]
+            )
+            .await
+            .trim(),
             "refs/remotes/origin/x",
         );
     }
@@ -3475,7 +3496,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("keep: the commits are replayed"), "{text}");
-        assert!(text.contains("drop: the commits leave the branch"), "{text}");
+        assert!(
+            text.contains("drop: the commits leave the branch"),
+            "{text}"
+        );
         assert!(
             text.contains(&format!(
                 r#"pull {{"mode": "rebase", "decision": "keep", "expectedDropShas": ["{victim}"]}}"#
@@ -3495,7 +3519,10 @@ mod tests {
             vec!["V the victim", "base"],
             "the refusal touched nothing"
         );
-        assert!(git(&clone, &["status", "--porcelain"]).await.trim().is_empty());
+        assert!(git(&clone, &["status", "--porcelain"])
+            .await
+            .trim()
+            .is_empty());
     }
 
     /// The at-risk commit as the guard's report would print it — what an answering
@@ -3763,7 +3790,10 @@ mod tests {
             }))
             .await
             .expect_err("only keep and drop decide anything");
-        assert!(err.to_string().contains("unknown pull decision"), "got: {err}");
+        assert!(
+            err.to_string().contains("unknown pull decision"),
+            "got: {err}"
+        );
     }
 
     /// With the gates OPEN, a gd/session/* target is still refused BEFORE any git runs —

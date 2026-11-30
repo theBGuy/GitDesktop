@@ -137,7 +137,8 @@ Linux, macOS, and Windows.
 
 ## Signal standards
 
-- Biome enforces formatting and import order — do not flag style it already
+- Biome enforces frontend formatting and import order, and rustfmt (`cargo fmt
+  --check` in CI) enforces Rust layout — do not flag style either one already
   handles, and treat line-ending (CRLF) noise in Windows checkouts as
   environmental, not a defect.
 - Flag a repeated issue once, as a class with one example, not once per file.

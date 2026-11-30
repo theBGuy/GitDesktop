@@ -99,7 +99,9 @@ pub enum AppError {
     Glab(String),
     #[error("{0}")]
     Bitbucket(String),
-    #[error("No Bitbucket account is connected. Add your Atlassian API token in Settings → Accounts.")]
+    #[error(
+        "No Bitbucket account is connected. Add your Atlassian API token in Settings → Accounts."
+    )]
     BitbucketNotConfigured,
     #[error("{0}")]
     Jira(String),
@@ -213,8 +215,7 @@ fn git_message(code: i32, stderr: &str) -> String {
 fn busy_message(holder: &str) -> String {
     let mut chars = holder.chars();
     let Some(first) = chars.next() else {
-        return "Another Git operation is still running — try again when it finishes."
-            .to_string();
+        return "Another Git operation is still running — try again when it finishes.".to_string();
     };
     format!(
         "{}{} is still running — try again when it finishes.",

@@ -23,7 +23,8 @@ expected to respect its Design Principles.
 
 ## Prerequisites
 
-- **Rust** toolchain (stable) — <https://rustup.rs>
+- **Rust** toolchain (stable) with the rustfmt component
+  (`rustup component add rustfmt`) — <https://rustup.rs>
 - **Node 24.15+ or 26+** (Node 25 is not supported)
 - **pnpm** (`corepack enable` will use the version pinned in `package.json`)
 - Tauri's platform build dependencies — see the
@@ -49,6 +50,7 @@ Other useful commands:
 ```sh
 pnpm build                                        # typecheck (tsc) + bundle the frontend
 pnpm lint                                         # Biome — formats and lints ./src and ./site (a --write rewrite)
+cargo fmt --manifest-path src-tauri/Cargo.toml    # formats the Rust crate (CI runs it with --check)
 pnpm test                                         # Vitest component tests (jsdom)
 cargo test --manifest-path src-tauri/Cargo.toml   # Rust unit tests
 ```
@@ -84,6 +86,13 @@ for every worktree that no longer exists.
 
 We use **Biome** for both formatting and linting the frontend — there is no
 separate Prettier/ESLint step. Run `pnpm lint` before committing.
+
+Rust is formatted with **rustfmt**: run `cargo fmt --manifest-path
+src-tauri/Cargo.toml` before committing Rust changes. CI checks the whole
+crate and fails a PR that isn't `cargo fmt`-clean. In a checkout that other
+sessions or agents also work in, run it with `--check` and format only the
+files you edited with
+`rustfmt --edition 2021 --config skip_children=true <file>`.
 
 ## Project layout
 
@@ -290,7 +299,9 @@ the utmost care.
 1. Branch off `master`.
 2. Keep PRs small and focused; one logical change per PR is easiest to review.
 3. Link the issue it addresses (`Closes #123`).
-4. Run `pnpm lint`, `pnpm test` and, if you touched Rust, `cargo test --manifest-path src-tauri/Cargo.toml`.
+4. Run `pnpm lint`, `pnpm test` and, if you touched Rust,
+   `cargo fmt --manifest-path src-tauri/Cargo.toml` and
+   `cargo test --manifest-path src-tauri/Cargo.toml`.
    When other sessions or agents share the machine, run the full suites through
    `pnpm test:all:full` instead, or a per-suite wrapper (`pnpm test:vitest:full`
    or `pnpm test:rust:full`).

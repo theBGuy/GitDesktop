@@ -353,10 +353,7 @@ impl AppState {
     /// already ended or never started, so its permit must never reach a run registering
     /// under that id.
     pub fn register_agent_cancel(&self, id: &str) -> Arc<Notify> {
-        let mut map = self
-            .agent_cancels
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut map = self.agent_cancels.lock().unwrap_or_else(|p| p.into_inner());
         match map.entry(id.to_string()) {
             Entry::Occupied(mut e) => {
                 if e.get().is_stale_tombstone() {
@@ -390,10 +387,7 @@ impl AppState {
     /// never started), which would grow the map unbounded — so in that case only,
     /// schedule `sweep_unadopted_tombstone` to reclaim it.
     pub fn cancel_agent(&self, id: &str) {
-        let mut map = self
-            .agent_cancels
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut map = self.agent_cancels.lock().unwrap_or_else(|p| p.into_inner());
         let (notify, created) = match map.entry(id.to_string()) {
             // A live run already registered here → fire its handle (do NOT sweep: the
             // command's RAII guard removes the entry when it returns).

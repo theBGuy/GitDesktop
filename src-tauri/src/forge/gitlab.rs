@@ -30,12 +30,12 @@ use crate::forge::my_work::{
 };
 use crate::forge::pr_content::{head_proof_verdict, HeadProof};
 use crate::forge::session::{classify_glab_failure_for_host, mask_host_tokens, GlabFailure};
+use crate::forge::Forge;
 use crate::forge::{
     c_quote_label, c_quote_path, cap_readme, paren_parts, validate_owner, validate_repo_name,
     IssueCloseOutcome, IssueReopenOutcome, LandedWrite, FORK_LIST_CAP, FORK_POLL_ATTEMPTS,
     FORK_POLL_DELAY, README_CANDIDATES,
 };
-use crate::forge::Forge;
 use crate::github::actions::{CiRunPage, RunDetail, RunFilters, RunJob, WorkflowRun};
 use crate::github::issue::{IssueDetails, IssueInfo, IssueReactions, Milestone, Reaction};
 use crate::github::pr::{
@@ -241,13 +241,12 @@ pub async fn list_repos() -> AppResult<ForgeRepoList> {
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let projects: Vec<GlabProject> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "your projects",
-                format!("could not parse your GitLab projects: {e}"),
-            )
-        })?;
+    let projects: Vec<GlabProject> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "your projects",
+            format!("could not parse your GitLab projects: {e}"),
+        )
+    })?;
     Ok(ForgeRepoList {
         // A GitLab username IS the personal namespace's full path. Groups you own are a
         // separate namespace and aren't resolved here, so Fork still shows on those.
@@ -263,7 +262,9 @@ pub async fn list_repos() -> AppResult<ForgeRepoList> {
 pub async fn owned_namespaces() -> AppResult<Vec<String>> {
     // A GitLab username IS the personal namespace's full path. Groups you own are a
     // separate namespace and aren't resolved here, so Fork still shows on those.
-    Ok(namespace_set([viewer_username(&account_hostname().await).await]))
+    Ok(namespace_set([
+        viewer_username(&account_hostname().await).await
+    ]))
 }
 
 // ── My work (cross-repo inbox) ────────────────────────────────────────────────
@@ -401,13 +402,12 @@ async fn my_work_leg(
     is_pull_request: bool,
 ) -> AppResult<MyWorkLeg> {
     let out = run_glab_api_for_host(hostname, &[endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let raw: Vec<serde_json::Value> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "your work items",
-                format!("could not parse your GitLab work items: {e}"),
-            )
-        })?;
+    let raw: Vec<serde_json::Value> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "your work items",
+            format!("could not parse your GitLab work items: {e}"),
+        )
+    })?;
     let capped = raw.len() >= GITLAB_MY_WORK_PER_PAGE;
     Ok(MyWorkLeg {
         items: raw
@@ -432,13 +432,12 @@ async fn my_work_for_host(hostname: &str) -> AppResult<Vec<MyWorkLeg>> {
     // their timeout — not the short probe timeout `viewer_username` uses, which
     // can afford to fail open.
     let out = run_glab_api_for_host(hostname, &["user"], GLAB_NETWORK_TIMEOUT).await?;
-    let user: GlabUser = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "your identity",
-                format!("could not read your GitLab identity: {e}"),
-            )
-        })?;
+    let user: GlabUser = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "your identity",
+            format!("could not read your GitLab identity: {e}"),
+        )
+    })?;
     // Fails this HOST rather than skipping it: the instance answered, so its items
     // are real and their loss must show up as `truncated`, not vanish silently.
     let reviewer = reviewer_filter(&user.username)?;
@@ -540,13 +539,12 @@ pub async fn pr_head_ref(repo_path: &str, number: u64) -> AppResult<PrHeadRef> {
     let path = project_path(repo_path).await?;
     let endpoint = format!("projects/{}/merge_requests/{number}", encode_project(&path));
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the merge request branch",
-                format!("could not parse the MR head branch: {e}"),
-            )
-        })?;
+    let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the merge request branch",
+            format!("could not parse the MR head branch: {e}"),
+        )
+    })?;
     let source = value
         .get("source_project_id")
         .and_then(serde_json::Value::as_u64);
@@ -984,21 +982,17 @@ fn apply_mr_stacks(prs: &mut [PrInfo]) {
     let rows: Vec<(u64, &str, &str)> = prs
         .iter()
         .filter(|p| !p.cross_repository)
-        .map(|p| {
-            (
-                p.number,
-                p.head_ref_name.as_str(),
-                p.base_ref_name.as_str(),
-            )
-        })
+        .map(|p| (p.number, p.head_ref_name.as_str(), p.base_ref_name.as_str()))
         .collect();
     let stacks = infer_mr_stacks(&rows);
     for pr in prs.iter_mut() {
-        pr.stack = stacks.get(&pr.number).map(|(id, position, size)| PrStackInfo {
-            id: id.clone(),
-            position: *position,
-            size: *size,
-        });
+        pr.stack = stacks
+            .get(&pr.number)
+            .map(|(id, position, size)| PrStackInfo {
+                id: id.clone(),
+                position: *position,
+                size: *size,
+            });
     }
 }
 
@@ -1946,13 +1940,12 @@ pub async fn prs_for_branch(repo_path: &str, head: &str) -> AppResult<Vec<PrInfo
         encode_query_value(head)
     );
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let mrs: Vec<GlabMr> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "merge requests",
-                format!("could not parse GitLab merge requests: {e}"),
-            )
-        })?;
+    let mrs: Vec<GlabMr> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "merge requests",
+            format!("could not parse GitLab merge requests: {e}"),
+        )
+    })?;
     Ok(mrs.into_iter().map(from_glab_mr).collect())
 }
 
@@ -2474,13 +2467,12 @@ pub async fn poll_prs(repo_path: &str) -> AppResult<Vec<PrPollInfo>> {
     let endpoint =
         format!("projects/{enc}/merge_requests?state=all&order_by=updated_at&per_page=20");
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let mrs: Vec<GlabPollMr> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the merge request status",
-                format!("could not parse the GitLab MR poll: {e}"),
-            )
-        })?;
+    let mrs: Vec<GlabPollMr> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the merge request status",
+            format!("could not parse the GitLab MR poll: {e}"),
+        )
+    })?;
     Ok(mrs.into_iter().map(from_glab_poll_mr).collect())
 }
 
@@ -2601,7 +2593,8 @@ fn mr_cross_repository(source: Option<u64>, target: Option<u64>) -> bool {
 impl GlabHeadPipeline {
     /// The owner when it differs from the MR target; either id unknown keeps the target route.
     fn cross_project_id(&self, target_project_id: Option<u64>) -> Option<u64> {
-        self.project_id.filter(|id| target_project_id.is_some_and(|target| target != *id))
+        self.project_id
+            .filter(|id| target_project_id.is_some_and(|target| target != *id))
     }
 }
 
@@ -3612,7 +3605,7 @@ fn map_issue_system_note(
                 reason: String::new(),
                 actor,
                 date,
-            })
+            });
         }
         "unlocked the discussion in this issue" | "unlocked this issue" => {
             return Some(ForgeTimelineEventOut::Locked {
@@ -4013,13 +4006,12 @@ pub async fn commit_diff(repo_path: &str, sha: &str) -> AppResult<String> {
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let changes: Vec<GlabChange> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the commit diff",
-                format!("could not parse GitLab commit diff: {e}"),
-            )
-        })?;
+    let changes: Vec<GlabChange> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the commit diff",
+            format!("could not parse GitLab commit diff: {e}"),
+        )
+    })?;
     let mut diff = String::new();
     for c in &changes {
         diff.push_str(&reconstruct_file_diff(c));
@@ -4188,13 +4180,12 @@ async fn commit_parent_sha(repo_path: &str, enc: &str, sha: &str) -> AppResult<S
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let c: GlabCommitParents = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the commit",
-                format!("could not parse the GitLab commit: {e}"),
-            )
-        })?;
+    let c: GlabCommitParents = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the commit",
+            format!("could not parse the GitLab commit: {e}"),
+        )
+    })?;
     c.parent_ids.into_iter().next().ok_or_else(|| {
         AppError::InvalidArgument(
             "can't anchor a comment on this commit — it has no parent commit to diff against."
@@ -5986,14 +5977,22 @@ mod attach_tests {
              again. (GitLab CLI timed out after 150s.)"
         );
         assert_eq!(
-            verdict(AppError::WriteTimedOut(hedge.clone()), "request changes", ""),
+            verdict(
+                AppError::WriteTimedOut(hedge.clone()),
+                "request changes",
+                ""
+            ),
             "GitLab didn't answer in time on the request changes step, so it may or may not \
              have gone through: check the merge request on GitLab before running the request \
              changes action again."
         );
         assert!(!staged.contains(&hedge), "{staged}");
         assert_eq!(
-            verdict(AppError::Glab("GitLab API error (500): boom".into()), "approve", landed),
+            verdict(
+                AppError::Glab("GitLab API error (500): boom".into()),
+                "approve",
+                landed
+            ),
             "The review was posted, but the approve step failed: the 3 review note(s) were \
              already posted successfully — do NOT resubmit them; only re-run the approve action \
              on GitLab. (GitLab API error (500): boom)"
@@ -7425,8 +7424,12 @@ async fn mr_reviewers(repo_path: &str, enc: &str, number: u64) -> AppResult<Vec<
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| gl_unreadable("reviewers", format!("could not parse GitLab reviewers: {e}")))
+    serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "reviewers",
+            format!("could not parse GitLab reviewers: {e}"),
+        )
+    })
 }
 
 /// The signed-in user's id + username (`glab api user`).
@@ -7520,8 +7523,12 @@ pub async fn pr_approvals(repo_path: &str, number: u64) -> AppResult<ApprovalSta
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let a: GlabApprovals = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| gl_unreadable("approvals", format!("could not parse GitLab approvals: {e}")))?;
+    let a: GlabApprovals = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "approvals",
+            format!("could not parse GitLab approvals: {e}"),
+        )
+    })?;
     let me = current_user(repo_path).await?;
     let viewer_requested_changes = mr_reviewers(repo_path, &enc, number)
         .await?
@@ -8273,13 +8280,12 @@ pub async fn mr_merge_state(repo_path: &str, number: u64) -> AppResult<GitLabMrM
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let mr: GlabMrMergeState = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the merge state",
-                format!("could not parse GitLab merge state: {e}"),
-            )
-        })?;
+    let mr: GlabMrMergeState = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the merge state",
+            format!("could not parse GitLab merge state: {e}"),
+        )
+    })?;
     Ok(merge_state_from(mr))
 }
 
@@ -8356,13 +8362,12 @@ pub async fn mr_mergeability(repo_path: &str, number: u64) -> AppResult<PrMergea
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let mr: GlabMrMergeability = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the merge status",
-                format!("could not parse GitLab merge status: {e}"),
-            )
-        })?;
+    let mr: GlabMrMergeability = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the merge status",
+            format!("could not parse GitLab merge status: {e}"),
+        )
+    })?;
     Ok(map_gl_mergeability(
         &mr.state,
         mr.has_conflicts,
@@ -8377,10 +8382,7 @@ pub async fn mr_mergeability(repo_path: &str, number: u64) -> AppResult<PrMergea
 /// `with_merge_status_recheck` is valid HERE (the list endpoints document it, the
 /// show endpoint does not): it requests — without guaranteeing — an asynchronous
 /// recalculation, so rows sitting on a stale `unchecked` start recomputing.
-pub async fn mr_list_mergeability(
-    repo_path: &str,
-    state: &str,
-) -> AppResult<HashMap<u64, String>> {
+pub async fn mr_list_mergeability(repo_path: &str, state: &str) -> AppResult<HashMap<u64, String>> {
     // Only "open" reaches any provider — `forge_pr_list_mergeability` short-circuits
     // every other filter to an empty map, because a closed/merged row has no live
     // mergeability to report.
@@ -8392,13 +8394,12 @@ pub async fn mr_list_mergeability(
         "projects/{enc}/merge_requests?state=opened&per_page=100&with_merge_status_recheck=true"
     );
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let rows: Vec<GlabMrMergeability> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "merge requests",
-                format!("could not parse GitLab merge requests: {e}"),
-            )
-        })?;
+    let rows: Vec<GlabMrMergeability> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "merge requests",
+            format!("could not parse GitLab merge requests: {e}"),
+        )
+    })?;
     let mut out_map: HashMap<u64, String> = HashMap::new();
     for r in rows {
         let m = map_gl_mergeability(
@@ -9218,13 +9219,12 @@ pub async fn move_issue(repo_path: &str, number: u64, destination: &str) -> AppR
             "could not resolve the destination project \u{201c}{destination}\u{201d}: {e}"
         ))
     })?;
-    let target: GlabMoveTarget = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the destination project",
-                format!("could not parse the destination project: {e}"),
-            )
-        })?;
+    let target: GlabMoveTarget = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the destination project",
+            format!("could not parse the destination project: {e}"),
+        )
+    })?;
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/issues/{number}/move");
     let target_arg = format!("to_project_id={}", target.id);
@@ -9244,13 +9244,12 @@ pub async fn move_issue(repo_path: &str, number: u64, destination: &str) -> AppR
         ),
         other => other,
     })?;
-    let issue: GlabMovedIssue = serde_json::from_str(&moved.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the moved issue",
-                format!("could not parse the moved issue: {e}"),
-            )
-        })?;
+    let issue: GlabMovedIssue = serde_json::from_str(&moved.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the moved issue",
+            format!("could not parse the moved issue: {e}"),
+        )
+    })?;
     Ok(issue.web_url)
 }
 
@@ -9272,8 +9271,8 @@ pub async fn member_projects(repo_path: &str) -> AppResult<Vec<String>> {
     struct GlabProjectPath {
         path_with_namespace: String,
     }
-    let projects: Vec<GlabProjectPath> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
+    let projects: Vec<GlabProjectPath> =
+        serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
             gl_unreadable(
                 "the projects",
                 format!("could not parse the GitLab projects: {e}"),
@@ -9313,8 +9312,8 @@ pub async fn list_milestones(repo_path: &str) -> AppResult<Vec<Milestone>> {
     let endpoint =
         format!("projects/{enc}/milestones?state=active&include_ancestor_groups=true&per_page=100");
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let milestones: Vec<GlabMilestone> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
+    let milestones: Vec<GlabMilestone> =
+        serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
             gl_unreadable(
                 "milestones",
                 format!("could not parse GitLab milestones: {e}"),
@@ -9866,7 +9865,10 @@ where
     for page in 1..=MAX_DISCUSSION_PAGES {
         let batch: Vec<GlabDiscussion> = match fetch_page(page).await.and_then(|body| {
             serde_json::from_str(&body).map_err(|e| {
-                gl_unreadable("the MR discussions", format!("could not parse discussions: {e}"))
+                gl_unreadable(
+                    "the MR discussions",
+                    format!("could not parse discussions: {e}"),
+                )
             })
         }) {
             Ok(batch) => batch,
@@ -10114,13 +10116,12 @@ async fn mr_diff_refs(repo_path: &str, enc: &str, number: u64) -> AppResult<Glab
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let mr: GlabMrDiffRefs = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the merge request",
-                format!("could not parse the GitLab merge request: {e}"),
-            )
-        })?;
+    let mr: GlabMrDiffRefs = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the merge request",
+            format!("could not parse the GitLab merge request: {e}"),
+        )
+    })?;
     mr.diff_refs.ok_or_else(|| {
         AppError::Glab("this merge request has no diff refs to anchor a comment against.".into())
     })
@@ -10896,13 +10897,12 @@ pub async fn repo_visibility(repo_path: &str) -> AppResult<crate::forge::RepoVis
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let p: GlabProjectVisibility = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the project",
-                format!("could not parse the GitLab project: {e}"),
-            )
-        })?;
+    let p: GlabProjectVisibility = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the project",
+            format!("could not parse the GitLab project: {e}"),
+        )
+    })?;
     let is_fork = p.forked_from_project.is_some();
     let parent = p
         .forked_from_project
@@ -10955,8 +10955,8 @@ pub async fn repo_star_status(repo_path: &str) -> AppResult<bool> {
             encode_query_value(name)
         );
         let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-        let starred: Vec<GlabStarredProject> = serde_json::from_str(&out.stdout_lossy())
-            .map_err(|e| {
+        let starred: Vec<GlabStarredProject> =
+            serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
                 gl_unreadable(
                     "starred projects",
                     format!("could not parse GitLab starred projects: {e}"),
@@ -11772,8 +11772,12 @@ pub async fn run_page(
         }
     }
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let pipelines: Vec<GlabPipeline> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| gl_unreadable("pipelines", format!("could not parse GitLab pipelines: {e}")))?;
+    let pipelines: Vec<GlabPipeline> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "pipelines",
+            format!("could not parse GitLab pipelines: {e}"),
+        )
+    })?;
     let has_more = pipelines.len() == per_page as usize;
     Ok(CiRunPage {
         runs: pipelines.into_iter().map(from_glab_pipeline).collect(),
@@ -11805,13 +11809,12 @@ pub async fn view_run(repo_path: &str, run_id: u64) -> AppResult<RunDetail> {
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let p: GlabPipeline = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the pipeline",
-                format!("could not parse GitLab pipeline: {e}"),
-            )
-        })?;
+    let p: GlabPipeline = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the pipeline",
+            format!("could not parse GitLab pipeline: {e}"),
+        )
+    })?;
 
     // Jobs — GitLab returns newest-first; reverse to execution order (stage order),
     // matching how view_pr reorders commits oldest-first.
@@ -12320,8 +12323,12 @@ pub async fn view_release(repo_path: &str, tag: &str) -> AppResult<ReleaseDetail
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let r: GlabRelease = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| gl_unreadable("the release", format!("could not parse GitLab release: {e}")))?;
+    let r: GlabRelease = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the release",
+            format!("could not parse GitLab release: {e}"),
+        )
+    })?;
     Ok(release_details(r))
 }
 
@@ -12477,13 +12484,12 @@ pub async fn delete_release_asset(repo_path: &str, tag: &str, asset_name: &str) 
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let links: Vec<Link> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "release assets",
-                format!("could not parse GitLab release assets: {e}"),
-            )
-        })?;
+    let links: Vec<Link> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "release assets",
+            format!("could not parse GitLab release assets: {e}"),
+        )
+    })?;
     let link = links
         .into_iter()
         .find(|l| l.name == asset_name)
@@ -12559,14 +12565,12 @@ fn access_error_detail(error: &AppError) -> String {
 /// `Ok(Some(level))` when it answered, `Ok(None)` on a 404 (GitLab saying the
 /// viewer is genuinely not a member), `Err(reason)` when it couldn't answer.
 async fn membership_access_level(repo_path: &str, enc: &str) -> Result<Option<u8>, String> {
-    let user = current_user(repo_path)
-        .await
-        .map_err(|e| {
-            format!(
-                "could not identify the signed-in GitLab user: {}",
-                access_error_detail(&e),
-            )
-        })?;
+    let user = current_user(repo_path).await.map_err(|e| {
+        format!(
+            "could not identify the signed-in GitLab user: {}",
+            access_error_detail(&e),
+        )
+    })?;
     let endpoint = format!("projects/{enc}/members/all/{}", user.id);
     let out = run_glab_raw(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT)
         .await
@@ -12583,7 +12587,10 @@ async fn membership_access_level(repo_path: &str, enc: &str) -> Result<Option<u8
         }
         let msg = out.stderr.trim();
         return Err(if msg.is_empty() {
-            format!("glab exited with code {} reading project membership", out.code)
+            format!(
+                "glab exited with code {} reading project membership",
+                out.code
+            )
         } else {
             msg.lines().collect::<Vec<_>>().join(" ")
         });
@@ -12604,13 +12611,12 @@ async fn effective_access_level(repo_path: &str, enc: &str) -> AppResult<Effecti
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let p: GlabProjectPermissions = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the project",
-                format!("could not parse the GitLab project: {e}"),
-            )
-        })?;
+    let p: GlabProjectPermissions = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the project",
+            format!("could not parse the GitLab project: {e}"),
+        )
+    })?;
     let mut level = p
         .permissions
         .map(|perms| {
@@ -12801,13 +12807,12 @@ pub async fn repo_settings(repo_path: &str) -> AppResult<GitLabRepoSettings> {
         GLAB_NETWORK_TIMEOUT,
     )
     .await?;
-    let p: GlabProjectSettings = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the project",
-                format!("could not parse the GitLab project: {e}"),
-            )
-        })?;
+    let p: GlabProjectSettings = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the project",
+            format!("could not parse the GitLab project: {e}"),
+        )
+    })?;
     Ok(settings_from_project(p))
 }
 
@@ -12877,13 +12882,12 @@ pub async fn update_repo_settings(
         LandedWrite::Saved("project settings"),
     )
     .await?;
-    let p: GlabProjectSettings = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the updated project",
-                format!("could not parse the updated project: {e}"),
-            )
-        })?;
+    let p: GlabProjectSettings = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the updated project",
+            format!("could not parse the updated project: {e}"),
+        )
+    })?;
     Ok(settings_from_project(p))
 }
 
@@ -13060,7 +13064,10 @@ async fn rewrite_origin_after(
         let display_url = displayed_origin_url(&new_url);
         let e = e
             .to_string()
-            .replace(&origin.stored_url, &displayed_origin_url(&origin.stored_url))
+            .replace(
+                &origin.stored_url,
+                &displayed_origin_url(&origin.stored_url),
+            )
             .replace(
                 &origin.expanded_url,
                 &displayed_origin_url(&origin.expanded_url),
@@ -13328,8 +13335,10 @@ async fn member_pages(repo_path: &str, enc: &str, path: &str) -> AppResult<Vec<G
     for page in 1..=10 {
         let endpoint = format!("projects/{enc}/{path}?per_page=100&page={page}");
         let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-        let batch: Vec<GlabProjectMember> = serde_json::from_str(&out.stdout_lossy())
-            .map_err(|e| gl_unreadable("members", format!("could not parse GitLab members: {e}")))?;
+        let batch: Vec<GlabProjectMember> =
+            serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+                gl_unreadable("members", format!("could not parse GitLab members: {e}"))
+            })?;
         let done = batch.len() < 100;
         members.extend(batch);
         if done {
@@ -13396,13 +13405,12 @@ pub async fn add_member(repo_path: &str, username: &str, access_level: u8) -> Ap
         id: u64,
         username: String,
     }
-    let users: Vec<GlabUser> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the user lookup",
-                format!("could not parse the GitLab user lookup: {e}"),
-            )
-        })?;
+    let users: Vec<GlabUser> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the user lookup",
+            format!("could not parse the GitLab user lookup: {e}"),
+        )
+    })?;
     let user = users
         .into_iter()
         .find(|u| u.username.eq_ignore_ascii_case(username))
@@ -13703,8 +13711,8 @@ pub async fn hook_events(repo_path: &str, hook_id: &str) -> AppResult<Vec<GitLab
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/hooks/{hook_id}/events?per_page=20");
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let events: Vec<serde_json::Value> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
+    let events: Vec<serde_json::Value> =
+        serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
             gl_unreadable(
                 "the delivery log",
                 format!("could not parse the delivery log: {e}"),
@@ -13809,13 +13817,12 @@ pub async fn list_variables(repo_path: &str) -> AppResult<Vec<GitLabVariable>> {
     for page in 1..=10 {
         let endpoint = format!("projects/{enc}/variables?per_page=100&page={page}");
         let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-        let batch: Vec<GlabVariable> = serde_json::from_str(&out.stdout_lossy())
-            .map_err(|e| {
-                gl_unreadable(
-                    "variables",
-                    format!("could not parse GitLab variables: {e}"),
-                )
-            })?;
+        let batch: Vec<GlabVariable> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+            gl_unreadable(
+                "variables",
+                format!("could not parse GitLab variables: {e}"),
+            )
+        })?;
         let done = batch.len() < 100;
         vars.extend(batch);
         if done {
@@ -14227,13 +14234,12 @@ async fn time_stats(
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/{}/{number}/time_stats", target.segment());
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let s: GlabTimeStats = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "time stats",
-                format!("could not parse GitLab time stats: {e}"),
-            )
-        })?;
+    let s: GlabTimeStats = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "time stats",
+            format!("could not parse GitLab time stats: {e}"),
+        )
+    })?;
     Ok(from_glab_time_stats(s))
 }
 
@@ -14269,13 +14275,12 @@ async fn write_time(
     if suffix == "add_spent_time" {
         return added_time_stats(&out.stdout_lossy());
     }
-    let s: GlabTimeStats = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "time stats",
-                format!("could not parse GitLab time stats: {e}"),
-            )
-        })?;
+    let s: GlabTimeStats = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "time stats",
+            format!("could not parse GitLab time stats: {e}"),
+        )
+    })?;
     Ok(from_glab_time_stats(s))
 }
 
@@ -14424,13 +14429,12 @@ pub async fn issue_links(repo_path: &str, number: u64) -> AppResult<Vec<GitLabLi
     let enc = encode_project(&project_path(repo_path).await?);
     let endpoint = format!("projects/{enc}/issues/{number}/links");
     let out = run_glab(Some(repo_path), &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let links: Vec<GlabLinkedIssue> = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "issue links",
-                format!("could not parse GitLab issue links: {e}"),
-            )
-        })?;
+    let links: Vec<GlabLinkedIssue> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "issue links",
+            format!("could not parse GitLab issue links: {e}"),
+        )
+    })?;
     Ok(links.into_iter().map(from_glab_linked_issue).collect())
 }
 
@@ -14535,7 +14539,10 @@ fn gl_search_repo_from_value(item: &serde_json::Value) -> Option<ForgeSearchRepo
         full_name,
         // visibility public|internal|private — anything but public shows the lock.
         private: item.get("visibility").and_then(Value::as_str) != Some("public"),
-        archived: item.get("archived").and_then(Value::as_bool).unwrap_or(false),
+        archived: item
+            .get("archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         // Presence of forked_from_project → this is a fork.
         fork: item
             .get("forked_from_project")
@@ -14568,13 +14575,12 @@ pub async fn search_repos(query: &str, sort: &str, page: u32) -> AppResult<Forge
         )
     };
     let out = run_glab(None, &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the project search results",
-                format!("could not parse GitLab project search: {e}"),
-            )
-        })?;
+    let value: serde_json::Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the project search results",
+            format!("could not parse GitLab project search: {e}"),
+        )
+    })?;
     let items = value.as_array().cloned().unwrap_or_default();
     let returned = items.len();
     let repos = items.iter().filter_map(gl_search_repo_from_value).collect();
@@ -14650,15 +14656,16 @@ pub async fn fork_repo(owner: &str, name: &str) -> AppResult<ForgeForkResult> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let web_url = fork.get("web_url").and_then(Value::as_str).map(str::to_string);
+    let web_url = fork
+        .get("web_url")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     // Readiness: the fork's `import_status` starts non-"finished" while GitLab copies
     // the repository. Poll by numeric id (5×2s). A missing id → treat the initial
     // status as authoritative.
     let ready = match fork.get("id").and_then(Value::as_u64) {
         Some(id) => poll_fork_ready(id).await,
-        None => {
-            fork.get("import_status").and_then(Value::as_str) == Some("finished")
-        }
+        None => fork.get("import_status").and_then(Value::as_str) == Some("finished"),
     };
     Ok(ForgeForkResult {
         full_name,
@@ -14681,7 +14688,8 @@ async fn poll_fork_ready(id: u64) -> bool {
         if let Ok(out) = run_glab_raw(None, &["api", &endpoint], GLAB_TIMEOUT).await {
             if out.code == 0 {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&out.stdout_lossy()) {
-                    if v.get("import_status").and_then(serde_json::Value::as_str) == Some("finished")
+                    if v.get("import_status").and_then(serde_json::Value::as_str)
+                        == Some("finished")
                     {
                         return true;
                     }
@@ -14735,13 +14743,12 @@ pub async fn starred(owner: &str, name: &str) -> AppResult<bool> {
     let enc = encode_query_value(name);
     let endpoint = format!("projects?starred=true&search={enc}&per_page=100");
     let out = run_glab(None, &["api", &endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let value: Value = serde_json::from_str(&out.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "starred projects",
-                format!("could not parse starred projects: {e}"),
-            )
-        })?;
+    let value: Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "starred projects",
+            format!("could not parse starred projects: {e}"),
+        )
+    })?;
     let hit = value
         .as_array()
         .map(|arr| {
@@ -14843,13 +14850,12 @@ pub async fn fork_activity(repo_path: &str) -> AppResult<ForgeForkActivity> {
         run_glab(Some(repo_path), &project_args, GLAB_NETWORK_TIMEOUT),
         run_glab(Some(repo_path), &forks_args, GLAB_NETWORK_TIMEOUT),
     );
-    let list: serde_json::Value = serde_json::from_str(&forks?.stdout_lossy())
-        .map_err(|e| {
-            gl_unreadable(
-                "the fork list",
-                format!("could not parse the GitLab fork list: {e}"),
-            )
-        })?;
+    let list: serde_json::Value = serde_json::from_str(&forks?.stdout_lossy()).map_err(|e| {
+        gl_unreadable(
+            "the fork list",
+            format!("could not parse the GitLab fork list: {e}"),
+        )
+    })?;
     let forks: Vec<ForgeForkEntry> = list
         .as_array()
         .map(|items| items.iter().filter_map(fork_entry_from_project).collect())
@@ -15635,11 +15641,7 @@ mod tests {
                 "newgroup/proj",
                 "git@[2001:db8::1]:newgroup/proj.git",
             ),
-            (
-                "gl:group/proj.git",
-                "group/renamed",
-                "gl:group/renamed.git",
-            ),
+            ("gl:group/proj.git", "group/renamed", "gl:group/renamed.git"),
             (
                 "git@gitlab_work:g/p.git",
                 "g/renamed",
@@ -15824,11 +15826,19 @@ mod tests {
         let (_dir, repo) = origin_test_repo("git+ssh://git@[2001:db8::1]:2222/g/p.git").await;
         origin_test_git(
             &repo,
-            &["config", "--add", "remote.origin.url", "https://second/g/p.git"],
+            &[
+                "config",
+                "--add",
+                "remote.origin.url",
+                "https://second/g/p.git",
+            ],
         )
         .await;
         let origin = project_origin_before_move(&repo).await.unwrap();
-        assert_eq!(origin.stored_url, "git+ssh://git@[2001:db8::1]:2222/g/p.git");
+        assert_eq!(
+            origin.stored_url,
+            "git+ssh://git@[2001:db8::1]:2222/g/p.git"
+        );
         assert_eq!(origin.expanded_url, origin.stored_url);
         rewrite_origin_after(
             &AppState::default(),
@@ -15890,7 +15900,10 @@ mod tests {
         assert!(error.contains("Transferred on GitLab"));
         assert!(error.contains("set it to https://host/other/renamed.git manually"));
         assert!(!error.contains("TEST_TOKEN"));
-        assert_eq!(std::fs::read(dir.path().join(".git/config")).unwrap(), before);
+        assert_eq!(
+            std::fs::read(dir.path().join(".git/config")).unwrap(),
+            before
+        );
     }
 
     /// The compare-and-set write rides the config-write retry: a first-attempt loss
@@ -16030,7 +16043,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(std::fs::read(dir.path().join(".git/config")).unwrap(), before);
+        assert_eq!(
+            std::fs::read(dir.path().join(".git/config")).unwrap(),
+            before
+        );
     }
 
     #[tokio::test]
@@ -16134,7 +16150,10 @@ mod tests {
             ),
             (
                 "503",
-                exit(1, r#"Post "https://gitlab.com/oauth/token": Service Unavailable"#),
+                exit(
+                    1,
+                    r#"Post "https://gitlab.com/oauth/token": Service Unavailable"#,
+                ),
                 Err(unreachable),
             ),
             (
@@ -16188,9 +16207,15 @@ mod tests {
             Some("GitLab CLI timed out after 120s."),
         );
         let hedge = message.lines().last().unwrap();
-        assert!(hedge.contains("project demo may have been created"), "{hedge}");
+        assert!(
+            hedge.contains("project demo may have been created"),
+            "{hedge}"
+        );
         assert!(hedge.contains("Check your GitLab projects before retrying"));
-        assert!(!message.to_ascii_lowercase().contains("was created"), "{message}");
+        assert!(
+            !message.to_ascii_lowercase().contains("was created"),
+            "{message}"
+        );
         assert!(matches!(
             gl_publish_create_error("demo", AppError::GlabNotFound),
             AppError::GlabNotFound,
@@ -16376,7 +16401,10 @@ mod tests {
             let first = message.lines().next().unwrap();
             assert!(first.contains("WAS created"), "{first}");
             assert!(first.contains("alice/demo"), "{first}");
-            assert_eq!(message, format!("Publishing didn't finish, but {hint}.\n{detail}"));
+            assert_eq!(
+                message,
+                format!("Publishing didn't finish, but {hint}.\n{detail}")
+            );
         }
     }
 
@@ -16526,8 +16554,16 @@ mod tests {
         }
 
         for (tag, remote, want) in [
-            ("https", "https://gitlab.com/group/sub/repo.git", "https://gitlab.com/group/sub/repo"),
-            ("scp", "git@gitlab.com:group/sub/repo.git", "https://gitlab.com/group/sub/repo"),
+            (
+                "https",
+                "https://gitlab.com/group/sub/repo.git",
+                "https://gitlab.com/group/sub/repo",
+            ),
+            (
+                "scp",
+                "git@gitlab.com:group/sub/repo.git",
+                "https://gitlab.com/group/sub/repo",
+            ),
             (
                 "self-managed",
                 "https://gitlab.acme.corp:8443/team/svc.git",
@@ -16605,7 +16641,9 @@ mod tests {
             "glab: map[message:map[value:[is invalid]]]"
         ));
         assert!(is_mask_rejection("value is invalid"));
-        assert!(is_mask_rejection("masked variables must be at least 8 characters"));
+        assert!(is_mask_rejection(
+            "masked variables must be at least 8 characters"
+        ));
         assert!(!is_mask_rejection(
             "glab: map[message:map[key:[has already been taken]]]"
         ));
@@ -16664,10 +16702,7 @@ mod tests {
         let rows = chain_of(&[(7, "feat-a", "main"), (8, "feat-b", "feat-a")]);
         assert_eq!(
             rows,
-            vec![
-                (7, "mr-7".to_string(), 1, 2),
-                (8, "mr-7".to_string(), 2, 2),
-            ]
+            vec![(7, "mr-7".to_string(), 1, 2), (8, "mr-7".to_string(), 2, 2),]
         );
         // Three deep, and list order must not matter.
         let rows = chain_of(&[
@@ -16753,7 +16788,10 @@ mod tests {
         // …and the real chain still marks, bottom→top.
         let bottom = prs[1].stack.as_ref().expect("MR 7 is the chain bottom");
         let top = prs[2].stack.as_ref().expect("MR 8 is the chain top");
-        assert_eq!((bottom.id.as_str(), bottom.position, bottom.size), ("mr-7", 1, 2));
+        assert_eq!(
+            (bottom.id.as_str(), bottom.position, bottom.size),
+            ("mr-7", 1, 2)
+        );
         assert_eq!((top.id.as_str(), top.position, top.size), ("mr-7", 2, 2));
     }
 
@@ -16771,7 +16809,10 @@ mod tests {
 
         let (stack, members) = mr_stack_from_rows(&open, 2);
         let stack = stack.expect("MR 2 is in a chain");
-        assert_eq!((stack.id.as_str(), stack.position, stack.size), ("mr-1", 2, 2));
+        assert_eq!(
+            (stack.id.as_str(), stack.position, stack.size),
+            ("mr-1", 2, 2)
+        );
         // Only the SAME chain's rows, sorted bottom→top — never the other chain's.
         assert_eq!(
             members.iter().map(|m| m.number).collect::<Vec<_>>(),
@@ -17929,7 +17970,11 @@ mod tests {
         // is exhausted and newer than both, so it must not set the boundary.
         let leg_pages = |first: u64, newest: u32| closed_state_pages("opened", first, 500, newest);
         let (leg0, leg1) = (leg_pages(1, 5000), leg_pages(2001, 4800));
-        let leg2 = walk_page(&(0..10).map(|i| (3001 + i, 5100 - i as u32)).collect::<Vec<_>>());
+        let leg2 = walk_page(
+            &(0..10)
+                .map(|i| (3001 + i, 5100 - i as u32))
+                .collect::<Vec<_>>(),
+        );
         let walk = walk_legs_bounded_with(
             &walk_plan(3),
             Some(2000),
@@ -18676,14 +18721,20 @@ mod tests {
             assert!(!glab_output_is_404("", transport), "{transport}");
         }
         assert!(glab_output_is_404("404 Not Found", ""));
-        assert!(glab_output_is_404("", r#"{"message":"404 File Not Found"}"#));
+        assert!(glab_output_is_404(
+            "",
+            r#"{"message":"404 File Not Found"}"#
+        ));
     }
 
     #[test]
     fn glab_output_404_distinguishes_absence_from_other_failures() {
         // glab's 404 shapes (stderr line and/or JSON body).
         assert!(glab_output_is_404("404 Not Found", ""));
-        assert!(glab_output_is_404("", "{\"message\":\"404 File Not Found\"}"));
+        assert!(glab_output_is_404(
+            "",
+            "{\"message\":\"404 File Not Found\"}"
+        ));
         // Auth / rate-limit / 5xx must surface, not read as "no README".
         assert!(!glab_output_is_404("401 Unauthorized", ""));
         assert!(!glab_output_is_404("429 Too Many Requests", ""));
@@ -18735,7 +18786,10 @@ mod tests {
             "web_url": "https://gitlab.com/grp/pretty-name"
         });
         let r = gl_search_repo_from_value(&item).expect("parses");
-        assert_eq!(r.name, "pretty-name", "name must be the slug, not the display name");
+        assert_eq!(
+            r.name, "pretty-name",
+            "name must be the slug, not the display name"
+        );
         assert_eq!(r.owner, "grp");
         assert_eq!(r.full_name, "grp/pretty-name");
         // The load-bearing identity every by-owner/name command relies on.
@@ -18779,7 +18833,10 @@ mod tests {
         );
         // A ported instance keys on the authority — git won't match a portless key.
         let ported = gitlab_credential_entries("gitlab.example.com:8443", "/abs/glab");
-        assert_eq!(ported[0], "credential.https://gitlab.example.com:8443.helper=");
+        assert_eq!(
+            ported[0],
+            "credential.https://gitlab.example.com:8443.helper="
+        );
         assert_eq!(
             ported[1],
             "credential.https://gitlab.example.com:8443.helper=!\"/abs/glab\" auth git-credential"
@@ -18795,22 +18852,26 @@ mod tests {
         // The trap `clone_credential_config` threads: glab's `hosts:` keys are
         // port-stripped, so the gate needs the bare host while the key needs the port.
         let url = "https://gitlab.example.com:8443/g/s/r.git";
-        assert_eq!(crate::forge::remote_host(url).as_deref(), Some("gitlab.example.com"));
+        assert_eq!(
+            crate::forge::remote_host(url).as_deref(),
+            Some("gitlab.example.com")
+        );
         assert_eq!(
             crate::forge::remote_authority(url).as_deref(),
             Some("gitlab.example.com:8443"),
         );
         let entries =
             gitlab_credential_entries(&crate::forge::remote_authority(url).unwrap(), "/abs/glab");
-        assert_eq!(entries[0], "credential.https://gitlab.example.com:8443.helper=");
+        assert_eq!(
+            entries[0],
+            "credential.https://gitlab.example.com:8443.helper="
+        );
     }
 
     #[test]
     fn a_crafted_authority_emits_no_entries_at_all() {
         // Fail OPEN to ambient rather than installing an attacker's `!`-shell helper.
-        assert!(
-            gitlab_credential_entries("gitlab.com:443.helper=!evil #", "/abs/glab").is_empty()
-        );
+        assert!(gitlab_credential_entries("gitlab.com:443.helper=!evil #", "/abs/glab").is_empty());
         assert!(gitlab_credential_entries("gitlab.com;evil", "/abs/glab").is_empty());
     }
 
@@ -18845,7 +18906,10 @@ mod tests {
         match map_approval_note("approved this merge request", a(), d()) {
             Some(ForgeTimelineEventOut::Approved { actor, .. }) => {
                 // The username fills both id and label; the avatar rides along.
-                assert_eq!((actor.id.as_str(), actor.label.as_str()), ("theBGuy", "theBGuy"));
+                assert_eq!(
+                    (actor.id.as_str(), actor.label.as_str()),
+                    ("theBGuy", "theBGuy")
+                );
                 assert_eq!(actor.avatar_url, "https://gl/u/theBGuy.png");
             }
             _ => panic!("expected Approved"),
@@ -18881,9 +18945,11 @@ mod tests {
         };
         // `resource_label_events` returns `color` with a leading `#`; the
         // `Labeled.color` contract is bare hex.
-        match map_label_event(ev(r##"{"action":"add","created_at":"2026-06-30T00:35:46.215Z",
+        match map_label_event(ev(
+            r##"{"action":"add","created_at":"2026-06-30T00:35:46.215Z",
             "user":{"username":"theBGuy"},
-            "label":{"name":"enhancement","color":"#5cb85c"}}"##)) {
+            "label":{"name":"enhancement","color":"#5cb85c"}}"##,
+        )) {
             Some(ForgeTimelineEventOut::Labeled {
                 label,
                 color,
@@ -18921,11 +18987,11 @@ mod tests {
             );
         }
         // `action` absent entirely (serde default) is the same skip.
-        assert!(map_label_event(ev(
-            r##"{"created_at":"2026-06-30T00:35:46.215Z",
-                "label":{"name":"enhancement","color":"#5cb85c"}}"##
-        ))
-        .is_none());
+        assert!(
+            map_label_event(ev(r##"{"created_at":"2026-06-30T00:35:46.215Z",
+                "label":{"name":"enhancement","color":"#5cb85c"}}"##))
+            .is_none()
+        );
     }
 
     #[test]
@@ -18977,11 +19043,16 @@ mod tests {
         }
         assert!(matches!(
             map_issue_system_note("mentioned in issue #150", a(), d()),
-            Some(ForgeTimelineEventOut::CrossReferenced { source_number: 150, .. })
+            Some(ForgeTimelineEventOut::CrossReferenced {
+                source_number: 150,
+                ..
+            })
         ));
         // Cross-PROJECT mentions carry a project path the neutral shape can't
         // express — they must NOT match as a same-project reference.
-        assert!(map_issue_system_note("mentioned in merge request group/proj!7", a(), d()).is_none());
+        assert!(
+            map_issue_system_note("mentioned in merge request group/proj!7", a(), d()).is_none()
+        );
         assert!(map_issue_system_note("mentioned in issue group/proj#7", a(), d()).is_none());
         // A non-numeric tail is not a reference.
         assert!(map_issue_system_note("mentioned in issue #abc", a(), d()).is_none());
@@ -19005,7 +19076,10 @@ mod tests {
                 "body {body}"
             );
         }
-        for body in ["unlocked the discussion in this issue", "unlocked this issue"] {
+        for body in [
+            "unlocked the discussion in this issue",
+            "unlocked this issue",
+        ] {
             assert!(
                 matches!(
                     map_issue_system_note(body, a(), d()),
@@ -19031,7 +19105,8 @@ mod tests {
         };
         match map_issue_milestone_event(ev(r#"{"action":"add",
             "created_at":"2026-08-23T00:00:00Z","user":{"username":"theBGuy"},
-            "milestone":{"title":"v1.0"}}"#)) {
+            "milestone":{"title":"v1.0"}}"#))
+        {
             Some(ForgeTimelineEventOut::Milestoned {
                 milestone,
                 added,
@@ -19594,7 +19669,10 @@ mod tests {
         assert_eq!(pipeline_status_to_ci(Some("RUNNING")), "pending");
         assert_eq!(pipeline_status_to_ci(Some("PENDING")), "pending");
         assert_eq!(pipeline_status_to_ci(Some("PREPARING")), "pending");
-        assert_eq!(pipeline_status_to_ci(Some("WAITING_FOR_RESOURCE")), "pending");
+        assert_eq!(
+            pipeline_status_to_ci(Some("WAITING_FOR_RESOURCE")),
+            "pending"
+        );
         // Case-insensitive; unknown → pending (never a false green).
         assert_eq!(pipeline_status_to_ci(Some("running")), "pending");
         assert_eq!(pipeline_status_to_ci(Some("SOMETHING_NEW")), "pending");
@@ -19613,10 +19691,9 @@ mod tests {
         assert_eq!(path, "gitlab-org/gitlab");
 
         // Multi-level (nested sub-group) path is normal for GitLab.
-        let (host, path) = parse_mr_url_project(
-            "https://gitlab.example.com/group/sub/project/-/merge_requests/3",
-        )
-        .unwrap();
+        let (host, path) =
+            parse_mr_url_project("https://gitlab.example.com/group/sub/project/-/merge_requests/3")
+                .unwrap();
         assert_eq!(host, "gitlab.example.com");
         assert_eq!(path, "group/sub/project");
 
@@ -19800,9 +19877,14 @@ mod tests {
 
         // merge_error wins the detail slot; an empty one falls back to the status.
         assert_eq!(
-            map_gl_mergeability("opened", Some(true), "broken_status", Some("Merge conflict"))
-                .detail
-                .as_deref(),
+            map_gl_mergeability(
+                "opened",
+                Some(true),
+                "broken_status",
+                Some("Merge conflict")
+            )
+            .detail
+            .as_deref(),
             Some("Merge conflict")
         );
         assert_eq!(
@@ -19862,7 +19944,9 @@ mod tests {
             let mr: GlabMrChanges =
                 serde_json::from_str(&format!("{{ {base}, {fields} }}")).unwrap();
             assert_eq!(
-                mr.head_pipeline.unwrap().cross_project_id(mr.target_project_id),
+                mr.head_pipeline
+                    .unwrap()
+                    .cross_project_id(mr.target_project_id),
                 expected,
                 "{fields}"
             );
@@ -20625,9 +20709,13 @@ mod tests {
             && body.contains("Some(&glab_fields_json(&fields))")
             && !body.contains("merge_commit_message")
             && !body.contains("squash_commit_message")
-            && ["project_merge_shape(", "merge_shape_unknown", "gl_message_slots_ok("]
-                .iter()
-                .all(|c| body.find(c).is_some_and(|at| at < first_run))
+            && [
+                "project_merge_shape(",
+                "merge_shape_unknown",
+                "gl_message_slots_ok(",
+            ]
+            .iter()
+            .all(|c| body.find(c).is_some_and(|at| at < first_run))
     }
 
     #[test]
@@ -20990,10 +21078,17 @@ mod tests {
             AppError::Glab(t) => t,
             other => panic!("{other:?}"),
         };
-        let blocked = "GitLab is blocking this merge — the merge request isn't in a mergeable state yet.";
+        let blocked =
+            "GitLab is blocking this merge — the merge request isn't in a mergeable state yet.";
         let r405 = "glab: 405 Method Not Allowed (HTTP 405)";
-        assert_eq!(text(reword_merge_refusal(AppError::Glab(r405.into()), false)), blocked);
-        assert_eq!(text(reword_merge_refusal(AppError::Glab(r405.into()), true)), r405);
+        assert_eq!(
+            text(reword_merge_refusal(AppError::Glab(r405.into()), false)),
+            blocked
+        );
+        assert_eq!(
+            text(reword_merge_refusal(AppError::Glab(r405.into()), true)),
+            r405
+        );
         assert_eq!(
             text(reword_merge_refusal(AppError::Glab("glab: HTTP 409".into()), false)),
             "This merge request got new commits after it was loaded, so nothing was merged. Check them and merge again."
@@ -21270,8 +21365,7 @@ mod tests {
 
         // A real answer, however short, still reads.
         assert!(pipeline_jobs_from("[]").unwrap().is_empty());
-        let jobs =
-            pipeline_jobs_from(r#"[{"id":7,"status":"failed","name":"test"}]"#).unwrap();
+        let jobs = pipeline_jobs_from(r#"[{"id":7,"status":"failed","name":"test"}]"#).unwrap();
         assert_eq!((jobs[0].id, jobs[0].status.as_str()), (7, "failed"));
     }
 
@@ -21286,13 +21380,16 @@ mod tests {
 
     #[test]
     fn pipeline_checks_body_preserves_failed_and_empty_reads() {
-        for body in ["", "<html>502 Bad Gateway</html>", r#"{"message":"404 Not found"}"#] {
+        for body in [
+            "",
+            "<html>502 Bad Gateway</html>",
+            r#"{"message":"404 Not found"}"#,
+        ] {
             assert!(checks_from_body(body, 42, false).is_err(), "{body}");
         }
         assert!(checks_from_body("[]", 42, false).unwrap().is_empty());
         let checks =
-            checks_from_body(r#"[{"id":7,"status":"failed","name":"test"}]"#, 42, false)
-                .unwrap();
+            checks_from_body(r#"[{"id":7,"status":"failed","name":"test"}]"#, 42, false).unwrap();
         assert_eq!(checks[0].name, "test");
         assert_eq!(checks[0].status, "FAILURE");
         assert_eq!(checks[0].run_id.as_deref(), Some("42"));
@@ -21353,11 +21450,8 @@ mod tests {
             assert!(outcome.is_err());
             assert!(discussions.is_empty());
             assert_eq!(requested, [1]);
-            let ((discussions, outcome), requested) = walk_discussions(vec![
-                Some(discussions_page(DISCUSSIONS_PER_PAGE)),
-                failure,
-            ])
-            .await;
+            let ((discussions, outcome), requested) =
+                walk_discussions(vec![Some(discussions_page(DISCUSSIONS_PER_PAGE)), failure]).await;
             assert!(outcome.is_err());
             assert_eq!(discussions.len(), DISCUSSIONS_PER_PAGE);
             assert_eq!(discussions[0].id, "0");
@@ -21443,8 +21537,11 @@ mod tests {
         assert_eq!(requested, [1, 2]);
 
         // An unreadable later page is the same failure, never a 100-job pipeline.
-        let (jobs, _) =
-            walk_jobs(vec![Some(jobs_page(1, 100)), Some("<html>502</html>".into())]).await;
+        let (jobs, _) = walk_jobs(vec![
+            Some(jobs_page(1, 100)),
+            Some("<html>502</html>".into()),
+        ])
+        .await;
         assert!(jobs.is_err());
 
         // Through the checks fold, a failed later page reads as unknown checks.
@@ -21517,9 +21614,7 @@ mod tests {
         assert!(capped.ends_with("tailtail"));
         let output = append_jobs_read_limit(capped.clone(), true);
         assert!(output.starts_with(&capped));
-        assert!(output.ends_with(
-            "\nThis pipeline may have more jobs than the newest 300 checked."
-        ));
+        assert!(output.ends_with("\nThis pipeline may have more jobs than the newest 300 checked."));
     }
 
     #[test]
@@ -21611,8 +21706,7 @@ mod tests {
     #[test]
     fn mr_reviewer_verdict_failures_are_unknown() {
         // SYNTHETIC: a failed read, a known empty list and an approved reviewer.
-        let (states, unknown) =
-            reviewer_states_or_unknown(Err(AppError::Glab("HTTP 502".into())));
+        let (states, unknown) = reviewer_states_or_unknown(Err(AppError::Glab("HTTP 502".into())));
         assert!(states.is_empty());
         assert!(unknown);
         let (states, unknown) = reviewer_states_or_unknown(Ok(Vec::new()));
@@ -21629,15 +21723,19 @@ mod tests {
 
     #[test]
     fn mr_comments_body_preserves_failed_and_empty_reads() {
-        for body in ["", "<html>502 Bad Gateway</html>", r#"{"message":"404 Not found"}"#] {
+        for body in [
+            "",
+            "<html>502 Bad Gateway</html>",
+            r#"{"message":"404 Not found"}"#,
+        ] {
             let (comments, unknown, truncated) = comments_or_unknown(mr_comments_from(body, None));
             assert!(comments.is_empty(), "{body}");
             assert_eq!((unknown, truncated), (true, false), "{body}");
         }
         // A failed fetch folds the same way as an unreadable body.
-        let (comments, unknown, truncated) = comments_or_unknown(Err::<(Vec<PrThreadOut>, bool), _>(
-            AppError::Glab("HTTP 502".into()),
-        ));
+        let (comments, unknown, truncated) = comments_or_unknown(
+            Err::<(Vec<PrThreadOut>, bool), _>(AppError::Glab("HTTP 502".into())),
+        );
         assert!(comments.is_empty());
         assert_eq!((unknown, truncated), (true, false));
 
@@ -23097,7 +23195,10 @@ mod tests {
     #[test]
     fn write_access_from_level_maps_push_triage_and_role() {
         let role = |level| write_access_from_level(level).2;
-        assert_eq!(write_access_from_level(50), (true, true, Some("owner".into())));
+        assert_eq!(
+            write_access_from_level(50),
+            (true, true, Some("owner".into()))
+        );
         assert_eq!(
             write_access_from_level(40),
             (true, true, Some("maintainer".into()))
@@ -23137,13 +23238,7 @@ mod tests {
         // label, which the floor can understate — goes unknown, with the reason.
         assert_eq!(
             fields(20, Some("502 Bad Gateway")),
-            (
-                None,
-                Some(true),
-                None,
-                None,
-                Some("502 Bad Gateway".into())
-            )
+            (None, Some(true), None, None, Some("502 Bad Gateway".into()))
         );
         // Nothing resolved and no answer from the fallback: both axes unknown.
         assert_eq!(
@@ -23151,7 +23246,10 @@ mod tests {
             (None, None, None, None, Some("502 Bad Gateway".into()))
         );
         // An answered fallback (404 = not a member) is an affirmative "no".
-        assert_eq!(fields(0, None), (Some(false), Some(false), None, None, None));
+        assert_eq!(
+            fields(0, None),
+            (Some(false), Some(false), None, None, None)
+        );
     }
 
     #[test]

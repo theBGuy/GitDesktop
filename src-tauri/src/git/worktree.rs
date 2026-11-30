@@ -316,7 +316,9 @@ pub(crate) async fn git_worktree_add_user_core(
         return Err(AppError::InvalidArgument("a branch is required".into()));
     }
     if path.is_empty() {
-        return Err(AppError::InvalidArgument("a worktree path is required".into()));
+        return Err(AppError::InvalidArgument(
+            "a worktree path is required".into(),
+        ));
     }
     // A leading '-' would be parsed as a git option, not a path/branch.
     if path.starts_with('-') || branch.starts_with('-') {
@@ -494,17 +496,8 @@ pub async fn git_worktree_unlock(
 /// `.git/worktrees/<id>/gitdir`). Run from anywhere in the repo; it re-derives
 /// the paths. Safe + idempotent — a no-op when the links are already correct.
 #[tauri::command]
-pub async fn git_worktree_repair(
-    state: State<'_, AppState>,
-    repo_path: String,
-) -> AppResult<()> {
-    run_git_worktree_admin(
-        &state,
-        &repo_path,
-        &["worktree", "repair"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
+pub async fn git_worktree_repair(state: State<'_, AppState>, repo_path: String) -> AppResult<()> {
+    run_git_worktree_admin(&state, &repo_path, &["worktree", "repair"], DEFAULT_TIMEOUT).await?;
     Ok(())
 }
 
@@ -912,12 +905,7 @@ pub(crate) async fn worktree_commit_all(
             stderr: commit.full_failure_text(),
         });
     }
-    let head = run_git(
-        Some(worktree_path),
-        &["rev-parse", "HEAD"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
+    let head = run_git(Some(worktree_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
     Ok(Some(head.stdout_lossy().trim().to_string()))
 }
 
@@ -2058,7 +2046,10 @@ branch refs/heads/live
         let got = parse_worktree_list(porcelain);
         let paths: Vec<&str> = got.iter().map(|w| w.path.as_str()).collect();
         assert_eq!(paths, ["C:/repos/app", "C:/repos/app-live"]);
-        assert_eq!(got[1].branch, "live", "a skipped stanza's branch never leaks");
+        assert_eq!(
+            got[1].branch, "live",
+            "a skipped stanza's branch never leaks"
+        );
     }
 
     #[test]
@@ -2111,10 +2102,11 @@ prunable gitdir file points to non-existent location
     #[test]
     fn is_session_worktree_matches_registry_branch_and_app_data() {
         use std::collections::HashSet;
-        let registry: HashSet<String> =
-            [normalize_wt_path("C:\\Users\\me\\AppData\\Local\\app\\worktrees\\h\\sess1")]
-                .into_iter()
-                .collect();
+        let registry: HashSet<String> = [normalize_wt_path(
+            "C:\\Users\\me\\AppData\\Local\\app\\worktrees\\h\\sess1",
+        )]
+        .into_iter()
+        .collect();
         let app_root = Some("c:/users/me/appdata/local/app/worktrees");
 
         // 1) exact registry path match (note: stored with backslashes, git emits slashes)
@@ -2458,15 +2450,9 @@ prunable gitdir file points to non-existent location
         let taken = std::path::Path::new(&repo).join("taken");
         std::fs::create_dir(&taken).unwrap();
         std::fs::write(taken.join("keep.txt"), "keep\n").unwrap();
-        let result = git_worktree_add_user_core(
-            &AppState::default(),
-            &repo,
-            "taken",
-            "fresh",
-            true,
-            None,
-        )
-        .await;
+        let result =
+            git_worktree_add_user_core(&AppState::default(), &repo, "taken", "fresh", true, None)
+                .await;
         assert!(
             matches!(&result, Err(AppError::InvalidArgument(message)) if
                 message.contains("already exists — choose a new folder")),
@@ -2782,7 +2768,11 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("force-locked").await;
         let wt = base.path().join("locked-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-lock", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-lock", &wt_s, "HEAD"],
+        )
+        .await;
         run(&repo_s, &["worktree", "lock", &wt_s]).await;
 
         let state = AppState::default();
@@ -2813,7 +2803,11 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("dirty").await;
         let wt = base.path().join("dirty-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-dirty", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-dirty", &wt_s, "HEAD"],
+        )
+        .await;
         std::fs::write(wt.join("scratch.txt"), "wip\n").unwrap();
 
         let state = AppState::default();
@@ -2841,7 +2835,11 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("locked-clean").await;
         let wt = base.path().join("clean-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-clean", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-clean", &wt_s, "HEAD"],
+        )
+        .await;
         run(&repo_s, &["worktree", "lock", &wt_s]).await;
 
         let state = AppState::default();
@@ -2892,12 +2890,14 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("deregistered").await;
         let wt = base.path().join("orphan-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-orphan", &wt_s, "HEAD"]).await;
-        // Reproduce git's ordering: admin entry gone, checkout still on disk.
-        std::fs::remove_dir_all(
-            std::path::Path::new(&repo_s).join(".git").join("worktrees"),
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-orphan", &wt_s, "HEAD"],
         )
-        .expect("drop the worktree admin dir");
+        .await;
+        // Reproduce git's ordering: admin entry gone, checkout still on disk.
+        std::fs::remove_dir_all(std::path::Path::new(&repo_s).join(".git").join("worktrees"))
+            .expect("drop the worktree admin dir");
 
         let state = AppState::default();
         remove_worktree(&state, &repo_s, &wt_s, None, false, None)
@@ -2920,7 +2920,11 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("prunable-half").await;
         let wt = base.path().join("half-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-half", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-half", &wt_s, "HEAD"],
+        )
+        .await;
         std::fs::remove_file(wt.join(".git")).expect("break the gitdir link");
         assert!(
             registry(&repo_s).await.contains("prunable"),
@@ -2946,7 +2950,11 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("prunable-gone").await;
         let wt = base.path().join("gone-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-gone", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-gone", &wt_s, "HEAD"],
+        )
+        .await;
         std::fs::remove_dir_all(&wt).expect("drop the whole checkout");
         assert!(
             registry(&repo_s).await.contains("prunable"),
@@ -2979,7 +2987,11 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("last-activity").await;
         let wt = base.path().join("age-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-age", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-age", &wt_s, "HEAD"],
+        )
+        .await;
 
         let now = i64::try_from(
             std::time::SystemTime::now()
@@ -3119,7 +3131,10 @@ prunable gitdir file points to non-existent location
         assert!(log.contains("session turn"), "turn commit lost: {log}");
         // And the turn's own output rode along in the turn's commit, not a later one.
         let files = run(&repo_s, &["show", "--name-only", "--format=", &hash]).await;
-        assert!(files.contains("agent.txt"), "turn's output missing: {files}");
+        assert!(
+            files.contains("agent.txt"),
+            "turn's output missing: {files}"
+        );
     }
 
     /// The bug this split fixes: while a removal holds the worktree-admin lock, a
@@ -3155,7 +3170,11 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("commit-vs-removal").await;
         let wt = base.path().join("busy-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-busy", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-busy", &wt_s, "HEAD"],
+        )
+        .await;
 
         let state = AppState::default();
         let working_tree = state.working_tree_lock(&repo_s).await;
@@ -3190,7 +3209,11 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("prune-if-free").await;
         let wt = base.path().join("stale-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-stale", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-stale", &wt_s, "HEAD"],
+        )
+        .await;
         std::fs::remove_dir_all(&wt).expect("drop the checkout behind git's back");
 
         let state = AppState::default();
@@ -3813,7 +3836,11 @@ prunable gitdir file points to non-existent location
         let (base, repo_s) = setup_repo("tip-gate-checked-out").await;
         let wt = base.path().join("live-wt");
         let wt_s = wt.to_string_lossy().into_owned();
-        run(&repo_s, &["worktree", "add", "-b", "feat-live", &wt_s, "HEAD"]).await;
+        run(
+            &repo_s,
+            &["worktree", "add", "-b", "feat-live", &wt_s, "HEAD"],
+        )
+        .await;
         let tip = validated_branch_tip(&repo_s, "feat-live").await.unwrap();
 
         assert_eq!(
@@ -4720,7 +4747,11 @@ prunable gitdir file points to non-existent location
         let (base, repo) = setup_repo("case-exact").await;
         let review = base.path().join("review").to_string_lossy().into_owned();
         let upper = base.path().join("Review").to_string_lossy().into_owned();
-        run(&repo, &["worktree", "add", "-q", "-b", "rv", &review, "HEAD"]).await;
+        run(
+            &repo,
+            &["worktree", "add", "-q", "-b", "rv", &review, "HEAD"],
+        )
+        .await;
         assert!(registered_worktree(&repo, &review).await.unwrap().is_some());
         let folds = std::path::Path::new(&upper).exists();
         let hit = registered_worktree(&repo, &upper).await.unwrap();

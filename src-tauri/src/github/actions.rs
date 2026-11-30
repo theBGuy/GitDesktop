@@ -555,8 +555,7 @@ async fn workflow_name_index(repo_path: &str, slug: &str) -> HashMap<u64, String
     }
     match fetch_workflows(repo_path, slug).await {
         Ok(list) => {
-            let names: HashMap<u64, String> =
-                list.into_iter().map(|w| (w.id, w.name)).collect();
+            let names: HashMap<u64, String> = list.into_iter().map(|w| (w.id, w.name)).collect();
             workflow_names_put(repo_path, slug, names.clone());
             names
         }
@@ -2455,14 +2454,10 @@ mod tests {
         assert_eq!(first.started_at, "2026-09-03T01:54:57Z");
         assert_eq!(first.updated_at, "2026-09-03T01:55:13Z");
         assert_eq!(
-            first.url,
-            "https://github.com/theBGuy/GitDesktop/actions/runs/33705563157",
+            first.url, "https://github.com/theBGuy/GitDesktop/actions/runs/33705563157",
             "url must be the BROWSER url, never REST's api `url`"
         );
-        assert_eq!(
-            first.head_sha,
-            "195b9e99c92fe7814cd9b063cf0ddeda1f3d4d19"
-        );
+        assert_eq!(first.head_sha, "195b9e99c92fe7814cd9b063cf0ddeda1f3d4d19");
 
         // An explicitly-nulled row: `#[serde(default)]` alone covers a MISSING key, not
         // an explicit null, so without the null-tolerant ids this row would fail the
@@ -2691,8 +2686,9 @@ mod tests {
         );
 
         // A later success replaces the error entry in place.
-        let names: HashMap<u64, String> =
-            [(307_406_754u64, "changelog".to_string())].into_iter().collect();
+        let names: HashMap<u64, String> = [(307_406_754u64, "changelog".to_string())]
+            .into_iter()
+            .collect();
         workflow_names_put(repo, slug, names.clone());
         assert_eq!(
             workflow_names_get(repo, slug, past_the_error_window),
@@ -3014,7 +3010,10 @@ mod tests {
             args.iter().any(|a| a == "exclude_pull_requests=true"),
             "{args:?}"
         );
-        assert!(args.iter().any(|a| a == "repos/o/r/actions/runs"), "{args:?}");
+        assert!(
+            args.iter().any(|a| a == "repos/o/r/actions/runs"),
+            "{args:?}"
+        );
 
         // The branch field appears only when a branch is given, and only as a `-f`.
         assert!(!args.iter().any(|a| a.starts_with("branch=")), "{args:?}");
@@ -3565,7 +3564,8 @@ mod tests {
         )
         .starts_with("This workflow can't be run manually"));
 
-        let unrelated = "HTTP 404: Not Found (https://api.github.com/repos/o/r/actions/workflows/1/dispatches)";
+        let unrelated =
+            "HTTP 404: Not Found (https://api.github.com/repos/o/r/actions/workflows/1/dispatches)";
         assert_eq!(humanize_dispatch_error(unrelated, "master"), unrelated);
         assert!(!out.starts_with(DISPATCH_INPUTS_REJECTED_LEAD));
     }

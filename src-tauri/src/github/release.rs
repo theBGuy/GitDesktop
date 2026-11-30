@@ -82,8 +82,7 @@ pub struct ReleaseDetails {
     pub assets: Vec<ReleaseAsset>,
 }
 
-const LIST_FIELDS: &str =
-    "tagName,name,isDraft,isPrerelease,isLatest,publishedAt";
+const LIST_FIELDS: &str = "tagName,name,isDraft,isPrerelease,isLatest,publishedAt";
 
 /// Repository releases, newest first (gh's default order).
 pub async fn gh_release_list(repo_path: String) -> AppResult<Vec<ReleaseInfo>> {
@@ -154,13 +153,11 @@ struct RawRelease {
     assets: Vec<RawAsset>,
 }
 
-const VIEW_FIELDS: &str = "tagName,name,body,author,publishedAt,isDraft,isPrerelease,targetCommitish,url,assets";
+const VIEW_FIELDS: &str =
+    "tagName,name,body,author,publishedAt,isDraft,isPrerelease,targetCommitish,url,assets";
 
 /// Full details for one release, by its tag.
-pub async fn gh_release_view(
-    repo_path: String,
-    tag: String,
-) -> AppResult<ReleaseDetails> {
+pub async fn gh_release_view(repo_path: String, tag: String) -> AppResult<ReleaseDetails> {
     validate_tag(&tag)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let out = run_gh(
@@ -361,14 +358,7 @@ pub async fn gh_release_edit(
 ) -> AppResult<()> {
     validate_tag(&tag)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    let args = release_edit_args(
-        &slug,
-        &tag,
-        title.trim(),
-        prerelease,
-        draft,
-        latest,
-    );
+    let args = release_edit_args(&slug, &tag, title.trim(), prerelease, draft, latest);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let saved = |e: AppError| {
         crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Saved("release"))
@@ -418,9 +408,8 @@ pub async fn gh_release_generate_notes(
     // Empty previous_tag = GitHub auto-detects; validate only when supplied,
     // with distinct wording — the dialog has BOTH tag fields.
     if !prev.is_empty() {
-        crate::git::ops::validate_tag_name(prev).map_err(|_| {
-            AppError::InvalidArgument(format!("invalid previous tag: {prev}"))
-        })?;
+        crate::git::ops::validate_tag_name(prev)
+            .map_err(|_| AppError::InvalidArgument(format!("invalid previous tag: {prev}")))?;
     }
     // `gh api` has no `-R`; build the literal `repos/<slug>` path so a fork
     // generates notes for its OWN releases, not the parent's.
@@ -429,14 +418,7 @@ pub async fn gh_release_generate_notes(
     let tag_arg = format!("tag_name={tag}");
     let target_arg = format!("target_commitish={}", target.trim());
     let prev_arg = format!("previous_tag_name={prev}");
-    let mut args: Vec<&str> = vec![
-        "api",
-        "--method",
-        "POST",
-        &notes_path,
-        "-f",
-        &tag_arg,
-    ];
+    let mut args: Vec<&str> = vec!["api", "--method", "POST", &notes_path, "-f", &tag_arg];
     // Only needed when the tag doesn't exist yet (a new release).
     if !target.trim().is_empty() {
         args.push("-f");
@@ -467,11 +449,7 @@ fn release_delete_args<'a>(slug: &'a str, tag: &'a str, cleanup_tag: bool) -> Ve
 }
 
 /// Deletes a release. `cleanup_tag` also deletes the underlying git tag.
-pub async fn gh_release_delete(
-    repo_path: String,
-    tag: String,
-    cleanup_tag: bool,
-) -> AppResult<()> {
+pub async fn gh_release_delete(repo_path: String, tag: String, cleanup_tag: bool) -> AppResult<()> {
     validate_tag(&tag)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let args = release_delete_args(&slug, &tag, cleanup_tag);
@@ -519,7 +497,9 @@ pub async fn gh_release_delete_asset(
 ) -> AppResult<()> {
     validate_tag(&tag)?;
     if asset_name.trim().is_empty() {
-        return Err(AppError::InvalidArgument("an asset name is required".into()));
+        return Err(AppError::InvalidArgument(
+            "an asset name is required".into(),
+        ));
     }
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     run_gh(
@@ -565,14 +545,19 @@ fn patch_updater_notes(manifest: &str, notes: &str) -> AppResult<String> {
     // rewriting a same-named asset that isn't an updater manifest (a repo's own
     // version pointer, say) would destroy it. Failing on this path deletes nothing.
     if !obj.get("version").is_some_and(serde_json::Value::is_string)
-        || !obj.get("platforms").is_some_and(serde_json::Value::is_object)
+        || !obj
+            .get("platforms")
+            .is_some_and(serde_json::Value::is_object)
     {
         return Err(AppError::Gh(format!(
             "{UPDATER_MANIFEST} isn't a Tauri updater manifest (needs a string \
              `version` and an object `platforms`) — it was left unchanged."
         )));
     }
-    obj.insert("notes".to_string(), serde_json::Value::String(notes.to_string()));
+    obj.insert(
+        "notes".to_string(),
+        serde_json::Value::String(notes.to_string()),
+    );
     serde_json::to_string_pretty(&value)
         .map_err(|e| AppError::Gh(format!("could not write {UPDATER_MANIFEST}: {e}")))
 }
@@ -928,7 +913,10 @@ mod tests {
     #[test]
     fn release_delete_args_appends_cleanup_tag_only_when_asked() {
         let plain = release_delete_args("o/r", "v1.0.0", false);
-        assert_eq!(plain, ["release", "delete", "v1.0.0", "--repo", "o/r", "--yes"]);
+        assert_eq!(
+            plain,
+            ["release", "delete", "v1.0.0", "--repo", "o/r", "--yes"]
+        );
 
         let cleanup = release_delete_args("o/r", "v1.0.0", true);
         assert_eq!(cleanup[..plain.len()], plain[..]);
@@ -943,7 +931,15 @@ mod tests {
         let no_intent = release_edit_args("o/r", "v1.0.0", "", false, true, None);
         assert_eq!(
             no_intent,
-            ["release", "edit", "v1.0.0", "--repo", "o/r", "--prerelease=false", "--draft=true"]
+            [
+                "release",
+                "edit",
+                "v1.0.0",
+                "--repo",
+                "o/r",
+                "--prerelease=false",
+                "--draft=true"
+            ]
         );
         assert!(
             !no_intent.iter().any(|a| a.starts_with("--latest")),
@@ -958,7 +954,10 @@ mod tests {
 
         // Neither `--prerelease` nor `--draft` ever appears as a bare flag.
         for args in [&no_intent, &publish_as_latest, &publish_not_latest] {
-            assert!(!args.iter().any(|a| a == "--prerelease" || a == "--draft"), "{args:?}");
+            assert!(
+                !args.iter().any(|a| a == "--prerelease" || a == "--draft"),
+                "{args:?}"
+            );
         }
 
         let titled = release_edit_args("o/r", "v1.0.0", "New Title", false, false, None);
@@ -1014,9 +1013,7 @@ mod tests {
         assert!(patch_updater_notes(r#"{"foo":1}"#, "x").is_err());
         // Right keys, wrong types.
         assert!(patch_updater_notes(r#"{"version":1,"platforms":{}}"#, "x").is_err());
-        assert!(
-            patch_updater_notes(r#"{"version":"1.0.0","platforms":[]}"#, "x").is_err()
-        );
+        assert!(patch_updater_notes(r#"{"version":"1.0.0","platforms":[]}"#, "x").is_err());
     }
 
     /// A timed-out upload keeps kind `timeout` (its hedge, then its CLI line) under the

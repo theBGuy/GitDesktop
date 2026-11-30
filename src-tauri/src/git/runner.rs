@@ -1171,7 +1171,12 @@ mod lock_tests {
     async fn one_repo_path_shares_one_working_tree_mutex() {
         let state = AppState::default();
         let repo = "C:/repos/same-mutex";
-        let _held = state.working_tree_lock(repo).await.lock().lock_owned().await;
+        let _held = state
+            .working_tree_lock(repo)
+            .await
+            .lock()
+            .lock_owned()
+            .await;
 
         assert!(
             state
@@ -1323,7 +1328,11 @@ mod stdin_tests {
             assert_eq!(out.status.code(), Some(if suppress { 1 } else { 0 }));
             assert_eq!(
                 out.stdout,
-                if suppress { b"".as_slice() } else { b"visible\n" },
+                if suppress {
+                    b"".as_slice()
+                } else {
+                    b"visible\n"
+                },
             );
             assert!(
                 out.stderr.is_empty(),

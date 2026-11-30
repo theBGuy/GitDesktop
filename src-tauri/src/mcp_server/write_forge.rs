@@ -1073,10 +1073,9 @@ impl GitDesktopMcp {
         Parameters(args): Parameters<CreatePullRequestStackArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_remote_write()?;
-        let outcome =
-            crate::forge::forge_stack_create(self.repo.clone(), args.pull_requests, None)
-                .await
-                .map_err(app_err)?;
+        let outcome = crate::forge::forge_stack_create(self.repo.clone(), args.pull_requests, None)
+            .await
+            .map_err(app_err)?;
         json_result(&serde_json::json!({
             "stack": outcome.stack_number,
             "members": outcome.members,
@@ -1481,7 +1480,9 @@ impl GitDesktopMcp {
         crate::forge::forge_ci_run_cancel(self.repo.clone(), args.run_id.as_string())
             .await
             .map_err(app_err)?;
-        json_result(&serde_json::json!({ "run_id": args.run_id.as_string(), "action": "cancelled" }))
+        json_result(
+            &serde_json::json!({ "run_id": args.run_id.as_string(), "action": "cancelled" }),
+        )
     }
 
     #[tool(
@@ -1762,9 +1763,14 @@ impl GitDesktopMcp {
         ensure_issue_number(&self.repo, args.number)
             .await
             .map_err(app_err)?;
-        crate::forge::forge_issue_set_milestone(self.repo.clone(), args.number, args.milestone, None)
-            .await
-            .map_err(app_err)?;
+        crate::forge::forge_issue_set_milestone(
+            self.repo.clone(),
+            args.number,
+            args.milestone,
+            None,
+        )
+        .await
+        .map_err(app_err)?;
         json_result(&serde_json::json!({ "issue": args.number, "milestone": args.milestone }))
     }
 
@@ -2057,9 +2063,7 @@ mod tests {
     #[test]
     fn close_issue_reply_reports_what_the_close_did() {
         use crate::forge::{CloseReason, IssueCloseOutcome};
-        let reply = |status: &str, reason: serde_json::Value| {
-            serde_json::json!({ "issue": 7, "status": status, "reason": reason })
-        };
+        let reply = |status: &str, reason: serde_json::Value| serde_json::json!({ "issue": 7, "status": status, "reason": reason });
         assert_eq!(
             close_issue_reply(7, IssueCloseOutcome::Closed(Some(CloseReason::NotPlanned))),
             reply("closed", "not_planned".into())
@@ -3014,9 +3018,7 @@ mod tests {
                 pull_requests: vec![3],
             }))
         );
-        assert_gated!(
-            h.dissolve_pull_request_stack(Parameters(StackNumberArg { stack_number: 1 }))
-        );
+        assert_gated!(h.dissolve_pull_request_stack(Parameters(StackNumberArg { stack_number: 1 })));
         assert_gated!(
             h.set_pull_request_draft(Parameters(SetPullRequestDraftArgs {
                 number: 1,
