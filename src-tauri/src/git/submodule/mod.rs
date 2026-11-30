@@ -1774,7 +1774,8 @@ mod tests {
     fn scanned_text(label: &str, source: &str) -> Result<String, String> {
         let source = source.replace("\r\n", "\n");
         let lexed = lex_rust(&source).map_err(|error| format!("{label}: {error}"))?;
-        let line = |start: usize| source[start..].split('\n').next().unwrap_or("");
+        let code = lexed.code_view();
+        let line = |start: usize| code[start..].split('\n').next().unwrap_or("").trim_end();
         let starts = lexed.line_starts();
         let markers: Vec<(usize, usize)> = starts
             .windows(2)
@@ -1815,7 +1816,6 @@ mod tests {
         if pulls_other_source(&lexed.masked_view()[..prod.len()]) {
             return Err(format!("{label}: production text pulls in other source"));
         }
-        let code = lexed.code_view();
         if label != "mod.rs" {
             if child_repo_header(&lexed, &code).is_some_and(|at| at < prod.len()) {
                 return Err(format!("{label} holds a `mod child_repo`"));
@@ -2187,6 +2187,21 @@ mod tests {
             Err(closed.to_string()),
             "c4 string"
         );
+        // A comment or trailing white space after the attribute or the header still marks
+        // the test module, so its spawn stays out of the scan.
+        for (attribute, header) in [
+            ("#[cfg(test)]", "mod tests { // fixtures"),
+            ("#[cfg(test)]", "mod tests {/* c */"),
+            ("#[cfg(test)]", "mod tests { "),
+            ("#[cfg(test)] // note", "mod tests {"),
+        ] {
+            let text = format!("fn a() {{}}\n{attribute}\n{header}\n    fn t() {{ {call} }}\n}}\n");
+            assert_eq!(
+                scanned_text("x.rs", &text).as_deref(),
+                Ok("fn a() {}"),
+                "c4 marker {attribute:?} {header:?}"
+            );
+        }
         // c5: a `mod child_repo` outside mod.rs fails the cut closed.
         assert_eq!(
             scanned_text("refs.rs", "\nmod child_repo {\n}\n"),

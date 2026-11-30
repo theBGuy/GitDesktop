@@ -203,10 +203,10 @@ fn is_ident_start(c: char) -> bool {
 /// fn's name: Ok(Some) at the body's `{`, Ok(None) when a `;` comes first (a declaration
 /// with no body). Brackets and parentheses nest, and so do angle brackets outside them (a
 /// `>` after `-` closes none); a `{` or `;` inside any of them belongs to the signature.
-/// Err for a `{` inside them, for one after a `!` that directly follows an identifier
-/// (`ty!{`, `ty! {`), and when neither comes. A type macro spaced or commented before its `!`
-/// (`ty ! {`, `ty /* c */ ! {`, or `ty` with `!` on the next line) is read as the body;
-/// rustfmt rewrites each of those to the refused tight form.
+/// Err for a `{` inside them, for one after a type macro's `!`, and when neither comes. A `!`
+/// after `->`, a lifetime or a keyword is the never type and opens the body (`-> ! {`,
+/// `-> &'a ! {`, `-> *const ! {`); after any other identifier, across white space, comments
+/// and newlines, it is a type macro (`ty!{`, `ty ! {`, `ty /* c */ ! {`, `r#mut ! {`).
 pub(crate) fn fn_body_open(masked: &str, from: usize) -> Result<Option<usize>, &'static str> {
     let bytes = masked.as_bytes();
     let (mut nested, mut angles) = (0isize, 0isize);
@@ -221,8 +221,7 @@ pub(crate) fn fn_body_open(masked: &str, from: usize) -> Result<Option<usize>, &
                 let type_macro = masked[..at]
                     .trim_end()
                     .strip_suffix('!')
-                    .and_then(|before| before.chars().last())
-                    .is_some_and(is_ident);
+                    .is_some_and(names_a_macro);
                 if nested != 0 || angles != 0 || type_macro {
                     return Err("a brace in its signature");
                 }
@@ -232,6 +231,25 @@ pub(crate) fn fn_body_open(masked: &str, from: usize) -> Result<Option<usize>, &
         }
     }
     Err("no body and no `;`")
+}
+
+/// The strict keywords: none can name a macro unless written raw.
+const STRICT_KEYWORDS: [&str; 38] = [
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while",
+];
+
+/// Whether `before`, the text ahead of a `!`, ends in a macro's name: an identifier that is
+/// no lifetime (`'a`) and no strict keyword unless written raw (`r#mut`).
+fn names_a_macro(before: &str) -> bool {
+    let before = before.trim_end();
+    let lead = before.trim_end_matches(is_ident);
+    let name = &before[lead.len()..];
+    !name.is_empty()
+        && !lead.ends_with('\'')
+        && (lead.ends_with("r#") || !STRICT_KEYWORDS.contains(&name))
 }
 
 /// Past the identifier chars from `at`.
@@ -578,6 +596,44 @@ mod tests {
                 Err("a brace in its signature"),
             ),
             ("fn f() -> m!{u8} {}", Err("a brace in its signature")),
+            (
+                "fn f() -> ty ! {\n    u8\n}\n{}",
+                Err("a brace in its signature"),
+            ),
+            (
+                "fn f() -> ty /* c */ ! {\n    u8\n}\n{}",
+                Err("a brace in its signature"),
+            ),
+            (
+                "fn f() -> ty\n! {\n    u8\n}\n{}",
+                Err("a brace in its signature"),
+            ),
+            (
+                "fn f() -> ty // c\n    ! {\n    u8\n}\n{}",
+                Err("a brace in its signature"),
+            ),
+            (
+                "fn f() -> m::ret ! { () }\n{}",
+                Err("a brace in its signature"),
+            ),
+            (
+                "fn f() -> r#ret ! { () }\n{}",
+                Err("a brace in its signature"),
+            ),
+            (
+                "fn f() -> r#mut ! { () }\n{}",
+                Err("a brace in its signature"),
+            ),
+            ("fn f() ->! {}", Ok(true)),
+            ("fn f() -> &'static ! {}", Ok(true)),
+            ("fn f() -> &'static !{}", Ok(true)),
+            ("fn f<'a>() -> &'a ! {}", Ok(true)),
+            ("fn f<'a>() -> &'a mut ! {}", Ok(true)),
+            ("fn f() -> &mut ! {}", Ok(true)),
+            ("fn f() -> *const ! {}", Ok(true)),
+            ("fn f() -> *mut ! {}", Ok(true)),
+            ("fn f() -> ! /* c */ {}", Ok(true)),
+            ("fn f<T>() -> ! where T: Send {}", Ok(true)),
             ("fn f()", Err("no body and no `;`")),
         ] {
             let lexed = lex_rust(text).unwrap();

@@ -583,7 +583,8 @@ mod tests {
     }
 
     /// A module's production text, CRLF-normalized: every inline module headed by an in-code
-    /// column-0 `#[cfg(test)]` (further lines that are each one whole attribute, or hold
+    /// column-0 `#[cfg(test)]` (attribute and header each read with comments and trailing
+    /// white space aside; further lines that are each one whole attribute, or hold
     /// only comments or white space, may follow it) is dropped, from that line through the
     /// in-code `}` matching its header's `{`, whatever its name, visibility or place in the
     /// file; the rest of that line stays, and the cut keeps its newlines, so every kept line
@@ -599,6 +600,10 @@ mod tests {
             let rest = &source[starts[i]..];
             rest.find('\n').map_or(rest, |n| &rest[..n])
         };
+        let code_line = |i: usize| {
+            let rest = &code[starts[i]..];
+            rest.find('\n').map_or(rest, |n| &rest[..n]).trim_end()
+        };
         let in_code = |i: usize| lexed.class(starts[i]) == Lex::Code;
         let no_item = |i: usize| {
             let rest = &code[starts[i]..];
@@ -607,7 +612,7 @@ mod tests {
         };
         let (mut production, mut kept, mut i) = (String::new(), 0, 0);
         while i < starts.len() {
-            if in_code(i) && line(i) == "#[cfg(test)]" {
+            if in_code(i) && code_line(i) == "#[cfg(test)]" {
                 let mut header = i + 1;
                 while header < starts.len()
                     && (no_item(header)
@@ -615,9 +620,10 @@ mod tests {
                 {
                     header += 1;
                 }
-                if header < starts.len() && in_code(header) && inline_mod_header(line(header)) {
+                if header < starts.len() && in_code(header) && inline_mod_header(code_line(header))
+                {
                     let number = |at: usize| source[..at].matches('\n').count() + 1;
-                    let open = starts[header] + line(header).len() - 1;
+                    let open = starts[header] + code_line(header).len() - 1;
                     let close = lexed
                         .matching_close(open)
                         .unwrap_or_else(|| panic!("{}: no matching close", line(header)));
@@ -1276,6 +1282,31 @@ mod tests {
                 wrong.push(format!("c7 {label}: {text:?}"));
             }
         }
+        // c8: a comment or trailing white space after the attribute or the header still
+        // marks the module, and an out-of-line `mod tests;` stays.
+        for (attribute, header) in [
+            ("#[cfg(test)]", "mod tests { // fixtures"),
+            ("#[cfg(test)]", "mod tests {/* c */"),
+            ("#[cfg(test)]", "mod tests { "),
+            ("#[cfg(test)]", "pub(crate) mod tests { // c"),
+            ("#[cfg(test)] // note", "mod tests {"),
+        ] {
+            let c8 = format!("{attribute}\n{header}\n    fn t() {{}}\n}}\nfn kept() {{}}\n");
+            if production_text(&c8) != "\n\n\n\nfn kept() {}\n" {
+                wrong.push(format!(
+                    "c8 {attribute:?} {header:?}: {:?}",
+                    production_text(&c8)
+                ));
+            }
+        }
+        for c8 in [
+            "#[cfg(test)]\nmod tests;\nfn kept() {}\n",
+            "#[cfg(test)] // note\nmod tests; // c\nfn kept() {}\n",
+        ] {
+            if production_text(c8) != c8 {
+                wrong.push(format!("c8 {c8:?}: {:?}", production_text(c8)));
+            }
+        }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
@@ -1313,9 +1344,9 @@ mod tests {
             wrong.push(format!("bodies: {bodies:?}"));
         }
         // A brace in the signature (in its brackets, parentheses or angles, or after a type
-        // macro's tight `!`), a `;` before any body and a second fn on the close's line each
-        // fail closed instead of reading another body or missing the push. A type macro
-        // spaced or commented before its `!` is read as the body (rustfmt tightens it).
+        // macro's `!`, spaced, commented or not), a `;` before any body and a second fn on
+        // the close's line each fail closed instead of reading another body or missing the
+        // push.
         let sig = "a brace in its signature";
         let decl = "a `;` comes before any body";
         for (label, header, want) in [

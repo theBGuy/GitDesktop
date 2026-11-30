@@ -246,7 +246,8 @@ pub(crate) mod tests {
 
     /// The body of the first in-code `fn {name}(` that has one, comment text removed: a line
     /// left with only white space is dropped, and one that kept code loses its trailing white
-    /// space. A header a `;` ends before any body (a trait or extern declaration) is skipped.
+    /// space. A line that starts inside a literal and is led by `//` is dropped too. A header
+    /// a `;` ends before any body (a trait or extern declaration) is skipped.
     /// It ends before the in-code `}` matching the body's `{` (`fn_body_open`; before that
     /// close's line when only white space leads it), so a `}` in a string or comment never
     /// cuts it. A brace in the signature, a missing close, code after the close on its line
@@ -301,6 +302,10 @@ pub(crate) mod tests {
         for line in source[start..end].lines() {
             let range = at..at + line.len();
             at += line.len() + 1;
+            // Marker searches read this body, so a quoted `//`-led line must not supply one.
+            if lexed.class(range.start) == Lex::Literal && line.trim_start().starts_with("//") {
+                continue;
+            }
             if range.clone().all(|k| lexed.class(k) != Lex::Comment) {
                 lines.push(line.to_string());
                 continue;
@@ -346,6 +351,41 @@ pub(crate) mod tests {
         })
         .collect();
         assert!(marked.is_empty(), "{marked:?}");
+    }
+
+    /// A `//`-led line inside a literal reads as no marker: it neither hides the real
+    /// eviction behind a quoted one nor supplies the `.await;` a missing one needs.
+    #[test]
+    fn wiring_bodies_drop_quoted_comment_lines() {
+        let write = |quoted: &str, evict: &str| {
+            format!(
+                "async fn write() -> Result<(), String> {{\n    let n = {quoted};\n    let result = run_gh_write().await;\n{evict}    result?;\n    Ok(())\n}}\n"
+            )
+        };
+        let evict = "    invalidate_repo_meta_after(&slug, &result);\n";
+        for quoted in [
+            "r#\"\n// invalidate_repo_meta_after(&slug, &result);\n\"#",
+            "\"\n// invalidate_repo_meta_after(&slug, &result);\n\"",
+            "b\"\n// invalidate_repo_meta_after(\n\"",
+        ] {
+            assert_eviction_wiring(&write(quoted, evict), &["write"]);
+        }
+        let stack = "fn write() {\n    let q = r#\"\n// invalidate_stack_memo_after(&slug, &result);\n\"#;\n    let result = run().await;\n    invalidate_stack_memo_after(&slug, &result);\n    result?;\n}\n";
+        assert_eq!(
+            wiring_body(stack, "write"),
+            "fn write() {\n    let q = r#\"\n\"#;\n    let result = run().await;\n    invalidate_stack_memo_after(&slug, &result);\n    result?;"
+        );
+        let faked = write(
+            "r#\"\n// x.await;\ninvalidate_repo_meta_after(&slug, &result); result?\n\"#",
+            "",
+        );
+        let got = std::panic::catch_unwind(|| assert_eviction_wiring(&faked, &["write"]))
+            .err()
+            .and_then(|e| e.downcast_ref::<String>().cloned());
+        assert_eq!(
+            got.as_deref(),
+            Some("write: evict immediately after the attempt")
+        );
     }
 
     #[test]
@@ -432,10 +472,9 @@ pub(crate) mod tests {
                 wrong.push(format!("{label}: {body:?}"));
             }
         }
-        // A brace in the signature (a type macro's only after a tight `!`), a name whose
-        // every header is a declaration and a second fn on the close's line each fail closed
-        // instead of reading another body. A type macro spaced or commented before its `!` is
-        // read as the body (rustfmt tightens it).
+        // A brace in the signature (a type macro's after its `!`, spaced, commented or not),
+        // a name whose every header is a declaration and a second fn on the close's line each
+        // fail closed instead of reading another body.
         let sig = "a brace in its signature";
         let none = "no `fn write(` with a body in code";
         for (label, source, want) in [
@@ -527,6 +566,10 @@ pub(crate) mod tests {
             (
                 "fn write() { inner() } fn other() {\n}\n",
                 "x.rs: `fn write(`: code follows its close on line 1",
+            ),
+            (
+                "fn a() {}\n\nfn write() -> ret /* type */ ! { () }\n{\n    evict();\n}\n",
+                "x.rs: `fn write(` on line 3: a brace in its signature",
             ),
         ] {
             let got = std::panic::catch_unwind(|| wiring_body_in("x.rs", source, "write"))
