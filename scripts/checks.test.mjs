@@ -16,6 +16,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -93,6 +94,7 @@ import {
 } from "./check-reused-view-pending.mjs";
 import {
   bindingInitializer,
+  braceBody,
   checkBareBranchRevs,
   checkCompareEndpoints,
   checkDiffExternalDrivers,
@@ -106,6 +108,7 @@ import {
   checkSyncCommands,
   checkTestHangGuard,
   checkTestMarkerBranches,
+  decodeRustSource,
   enclosingFn,
   fnAttributes,
   GH_EXIT_ABSENCE_ALLOWLIST,
@@ -121,6 +124,7 @@ import {
   reportEmptyHangGuardScope,
   splitStaleEntries,
   staleAllowlistEntries,
+  tallyHits,
   TEST_HANG_GUARD_ALLOWLIST,
   TEST_HANG_GUARD_NOTE,
   TEST_MARKER_ALLOWLIST,
@@ -5855,6 +5859,237 @@ test("marker branches fail closed on a corpus row holding a NUL byte", () => {
   assert.equal(hits[0].file, "helpers.rs");
   assert.equal(hits[0].fn, "<unreadable>");
   assert.match(hits[0].fix, /binary bytes in helpers\.rs/);
+});
+
+test("decodeRustSource refuses a NUL byte as binary bytes", () => {
+  const nul = String.fromCharCode(0);
+  for (const bytes of [
+    Buffer.from(`fn a() {}${nul}`),
+    Buffer.from([0]),
+    Buffer.from(`${nul}fn a() {}`),
+  ]) {
+    assert.deepEqual(decodeRustSource(bytes), { error: "binary bytes" });
+  }
+});
+
+test("decodeRustSource refuses invalid UTF-8, the NUL test first", () => {
+  for (const bytes of [
+    Buffer.from([0x66, 0x6e, 0xff]),
+    Buffer.from([0xe2, 0x82]),
+    Buffer.from([0xed, 0xa0, 0x80]),
+  ]) {
+    assert.deepEqual(decodeRustSource(bytes), { error: "invalid UTF-8" });
+  }
+  assert.deepEqual(decodeRustSource(Buffer.from([0x66, 0x00, 0xff])), {
+    error: "binary bytes",
+  });
+});
+
+test("decodeRustSource decodes valid text as a utf8 read does, CRLF folded", () => {
+  assert.deepEqual(decodeRustSource(Buffer.from("fn a() {}\r\nfn b() {}\n")), {
+    src: "fn a() {}\nfn b() {}\n",
+  });
+  const bom = decodeRustSource(Buffer.from([0xef, 0xbb, 0xbf, 0x66]));
+  assert.equal(bom.src.length, 2);
+  assert.equal(bom.src.charCodeAt(0), 0xfeff);
+  assert.deepEqual(decodeRustSource(Buffer.alloc(0)), { src: "" });
+  const text = `fn caf${String.fromCharCode(0xe9)}() {}`;
+  assert.deepEqual(decodeRustSource(Buffer.from(text)), { src: text });
+});
+
+test("marker branches fail closed on a corpus row marked unreadable", () => {
+  const corpus = crossFileHelper("TestRootOverride::set(root);");
+  corpus[1] = { file: corpus[1].file, src: "", unreadable: "invalid UTF-8" };
+  const hits = markerBranchHits(crossFileHolder, "", corpus);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].file, "helpers.rs");
+  assert.equal(hits[0].fn, "<unreadable>");
+  assert.match(hits[0].fix, /invalid UTF-8 in helpers\.rs/);
+  corpus[1] = { file: corpus[1].file, src: "", unreadable: 1 };
+  const typed = markerBranchHits(crossFileHolder, "", corpus);
+  assert.equal(typed.length, 1);
+  assert.match(typed[0].fix, /^check I cannot read the Rust corpus/);
+});
+
+test("tallyHits reports a corpus-wide refusal once, counting allowlisted raw", () => {
+  const corpus = [
+    { file: "a.rs", src: "fn a() {}\n" },
+    { file: "b.rs", src: `fn b() {}\n${String.fromCharCode(0)}` },
+    { file: "c.rs", src: "fn c() {}\n" },
+  ];
+  const hits = [];
+  for (const row of corpus) {
+    checkTestMarkerBranches(
+      row.file,
+      row.src,
+      row.src.split("\n"),
+      hits,
+      corpus,
+    );
+  }
+  assert.equal(hits.length, 3);
+  const { violations } = tallyHits({ allowlist: TEST_MARKER_ALLOWLIST, hits });
+  assert.equal(violations.length, 1);
+  assert.equal(violations[0].file, "b.rs");
+
+  const hit = { file: "x.rs", line: 3, fn: "f", fix: "same" };
+  const twin = { ...hit, allowlisted: true };
+  const allowed = tallyHits({
+    allowlist: [{ file: "x.rs", fn: "f" }],
+    hits: [twin, { ...twin }],
+  });
+  assert.equal(allowed.allowlisted, 2);
+  assert.equal(allowed.violations.length, 0);
+  const open = { ...hit, allowlisted: false };
+  for (const other of [
+    { ...open, line: 4 },
+    { ...open, fix: "other" },
+  ]) {
+    assert.equal(
+      tallyHits({ allowlist: [], hits: [open, other] }).violations.length,
+      2,
+    );
+  }
+});
+
+test("tallyHits judges no allowlist entry of a refused file stale", () => {
+  const check = {
+    allowlist: [
+      { file: "b.rs", fn: "f" },
+      { file: "b.rs", fn: "g", retiring: "gone" },
+    ],
+    hits: [],
+  };
+  const judged = tallyHits(check);
+  assert.equal(judged.stale.length, 1);
+  assert.equal(judged.retired.length, 1);
+  const refused = tallyHits(check, new Set(["b.rs"]));
+  assert.equal(refused.stale.length, 0);
+  assert.equal(refused.retired.length, 0);
+  assert.equal(tallyHits(check, new Set(["a.rs"])).stale.length, 1);
+});
+
+// The copy runs main only when its argv path equals its own module path, so the dir
+// is realpath'd and a run that printed nothing fails as a skipped main.
+const runRustSourcesTree = (bBytes, bRel = "b.rs") => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gd-rust-sources-")));
+  try {
+    const script = join(dir, "scripts", "check-rust-invariants.mjs");
+    const src = join(dir, "src-tauri", "src");
+    mkdirSync(dirname(script), { recursive: true });
+    mkdirSync(src, { recursive: true });
+    writeFileSync(
+      script,
+      readFileSync(
+        join(
+          dirname(fileURLToPath(import.meta.url)),
+          "check-rust-invariants.mjs",
+        ),
+      ),
+    );
+    writeFileSync(join(src, "a.rs"), "fn a() {}\n");
+    mkdirSync(dirname(join(src, bRel)), { recursive: true });
+    writeFileSync(join(src, bRel), bBytes);
+    writeFileSync(join(src, "c.rs"), "fn a() {}\n");
+    try {
+      const stdout = execFileSync(process.execPath, [script], {
+        stdio: "pipe",
+      });
+      return { status: 0, stdout: String(stdout), stderr: "" };
+    } catch (error) {
+      return {
+        status: error.status,
+        stdout: String(error.stdout),
+        stderr: String(error.stderr),
+      };
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+test("Rust sources refuse a binary or invalid UTF-8 file on the CLI path", () => {
+  const refusedLine = "  src-tauri/src/b.rs:0  fn <unreadable>";
+  for (const [name, bytes] of [
+    ["NUL", Buffer.from(`fn b() {}${String.fromCharCode(0)}\n`)],
+    ["invalid UTF-8", Buffer.from([0x66, 0x6e, 0xff, 0x0a])],
+  ]) {
+    const run = runRustSourcesTree(bytes);
+    assert.equal(run.status, 1, name);
+    assert.ok(
+      run.stderr.includes("Rust sources: FAIL (3 files, 1 unreadable)\n"),
+      `${name}: ${run.stderr}`,
+    );
+    assert.equal(
+      run.stderr.split("\n").filter((line) => line === refusedLine).length,
+      2,
+      `${name}: one line in Rust sources, one in check I: ${run.stderr}`,
+    );
+    assert.ok(
+      run.stderr.includes(
+        "I. test-held update-marker branch names: FAIL (3 files, 1 violation(s)",
+      ),
+      `${name}: ${run.stderr}`,
+    );
+  }
+  const clean = runRustSourcesTree(Buffer.from("fn b() {}\n"));
+  const output = `${clean.stdout}${clean.stderr}`;
+  assert.notEqual(output, "", "a skipped main prints nothing");
+  assert.ok(!output.includes("Rust sources"), output);
+  // git/compare.rs carries allowlist entries in checks D and G.
+  const listed = "  src-tauri/src/git/compare.rs  fn ";
+  const refusedListed = runRustSourcesTree(
+    Buffer.from([0x66, 0x6e, 0xff, 0x0a]),
+    "git/compare.rs",
+  );
+  assert.ok(
+    refusedListed.stderr.includes(
+      "  src-tauri/src/git/compare.rs:0  fn <unreadable>",
+    ),
+    refusedListed.stderr,
+  );
+  assert.ok(!refusedListed.stderr.includes(listed), refusedListed.stderr);
+  const readListed = runRustSourcesTree(
+    Buffer.from("fn b() {}\n"),
+    "git/compare.rs",
+  );
+  assert.ok(readListed.stderr.includes(listed), readListed.stderr);
+});
+
+test("one reader owns the Rust source refusal", () => {
+  const text = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "check-rust-invariants.mjs"),
+    "utf8",
+  ).replace(/\r\n/g, "\n");
+  const reader = "function readRustSource(path) {";
+  const pinned = (script) => {
+    const at = script.split("readFileSync(").length - 1;
+    const head = script.indexOf(reader);
+    if (at !== 1 || head < 0) return false;
+    const open = head + reader.length - 1;
+    const body = braceBody(script, open);
+    const close = open + 1 + body.length;
+    const call = script.indexOf("readFileSync(");
+    return (
+      body.trim() !== "" && script[close] === "}" && call > open && call < close
+    );
+  };
+  assert.ok(pinned(text));
+  const corpusHead = "function markerCorpus(file, src) {";
+  assert.ok(text.includes(corpusHead));
+  const counted = text.replace(
+    corpusHead,
+    `${corpusHead}\n  readFileSync(path, "utf8");`,
+  );
+  assert.equal(pinned(counted), false, "a second read stays unpinned");
+  const readerBody = "  return decodeRustSource(readFileSync(path));\n}\n";
+  assert.ok(text.includes(readerBody));
+  const moved = text.replace(
+    readerBody,
+    "  return decodeRustSource(readBytes(path));\n}\nconst readBytes = (p) => readFileSync(p);\n",
+  );
+  assert.equal(moved.split("readFileSync(").length - 1, 1);
+  assert.equal(pinned(moved), false, "a read moved out of the reader");
 });
 
 test("marker branches key other-file helpers on the file's text, not its path", () => {
