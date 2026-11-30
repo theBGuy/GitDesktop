@@ -246,6 +246,7 @@ import { posix } from "node:path";
 import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 
 import {
   CLOSE,
@@ -5226,7 +5227,7 @@ test("F36: the resolver refuses what it can't attribute, each on its own compile
 
 test("F37: each value the box reads is the one the browser keeps", {
   skip: scanSkip,
-}, () => {
+}, async () => {
   const box = (cls) => host(`<div className="${cls}">b</div>`);
   const column = (cls) => host('<div className="h-full">b</div>', "", cls);
   assert.deepEqual(
@@ -5279,16 +5280,61 @@ test("F37: each value the box reads is the one the browser keeps", {
     [],
   );
   // A value that fails is read in linear time, however its tokens overlap.
-  for (const v of [
+  // A backtracking regex blocks the thread it runs on, so no timer there can
+  // fire: the values run in a worker the main thread can terminate.
+  const values = [
     `calc(${"1".repeat(40)}x)`,
     `calc(1px${" ".repeat(40)}!)`,
     `calc(${"1rem(".repeat(40)}!)`,
     `calc(${"1e+2".repeat(40)}!)`,
-  ]) {
-    const start = performance.now();
-    assert.equal(MATH_TOKENS.test(v), false);
-    assert.ok(performance.now() - start < 100, v);
-  }
+  ];
+  const results = await new Promise((resolve, reject) => {
+    const got = [];
+    const worker = new Worker(
+      [
+        'const { parentPort, workerData: d } = require("node:worker_threads");',
+        "const re = new RegExp(d.source, d.flags);",
+        "for (const v of d.values) parentPort.postMessage(re.test(v));",
+      ].join("\n"),
+      {
+        eval: true,
+        workerData: {
+          source: MATH_TOKENS.source,
+          flags: MATH_TOKENS.flags,
+          values,
+        },
+      },
+    );
+    const timer = setTimeout(() => {
+      worker.terminate();
+      reject(
+        new Error(
+          `MATH_TOKENS ran 10 s on ${JSON.stringify(values[got.length])}: catastrophic backtracking`,
+        ),
+      );
+    }, 10_000);
+    worker.on("message", (r) => {
+      got.push(r);
+      if (got.length === values.length) {
+        clearTimeout(timer);
+        resolve(got);
+      }
+    });
+    worker.once("error", (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    worker.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(
+        new Error(`stress worker exited ${code} after ${got.length} values`),
+      );
+    });
+  });
+  assert.deepEqual(
+    results,
+    values.map(() => false),
+  );
 });
 
 test("F38: a conditional token that can make a merge drop any token adds worlds", {
