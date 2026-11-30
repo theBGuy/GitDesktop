@@ -94,8 +94,10 @@
 //   axes). The box reads `height` (or `block-size`), `min-height` (or
 //   `min-block-size`), `overflow-x`/`-y`, `display`, `position` and
 //   `flex-direction`, each value canonical (`valueOf`): a height it can't
-//   classify is dropped, a min-height only when invalid (`-10px`, `none`)
-//   and otherwise kept as relieving nothing, a keyword is lowercased and
+//   classify (a math one with a token CSS math doesn't take included) is
+//   dropped, a plain percentage reads as its number (`100.0%` as `100%`), a
+//   min-height is dropped only when invalid (`-10px`, `none`) and
+//   otherwise kept as relieving nothing, a keyword is lowercased and
 //   folded (`block flex` to `flex`, `-webkit-sticky` to `sticky`, `overlay`
 //   to `auto`), and a keyword value it can't classify throws. F35 samples
 //   the tool behaviour the verdicts rest on.
@@ -119,9 +121,12 @@
 //   call nested in the root's resolves the same way: its tokens render in
 //   each root world exactly where its own rendered string holds them. Each
 //   assignment of the variables that guard a token that matters to the box
-//   (one that sets it, a `space-y-*`, or one a merge drops any other token
-//   for, since a nested or forwarded value's rendered set feeds the
-//   caller's) is one world; more than 10 such variables throws.
+//   is one world; more than 10 such variables throws. A token matters when
+//   it sets the box or is a `space-y-*`, and, where some world merges, when
+//   it can drop a token that matters; in a value that feeds a caller's merge
+//   (nested, forwarded, or a mount's), dropping any token counts, and a
+//   feeding value no world merges keeps its inner merges' variables. A
+//   box's own class read feeds nothing.
 // - Component roots: a column-0 `export function`, `export default function`,
 //   `function`, `export const Name =` or `const Name =` (async, generic and
 //   typed forms included; a declared return type is skipped, its object
@@ -131,8 +136,9 @@
 //   blocks don't count), or the expression body of the arrow. A transparent
 //   root contributes each child as a root. A mount has one class set per root
 //   (recursive, cycle-guarded); a same-file definition wins, then the one the
-//   file's import names (`@/` or relative; a package import resolves to
-//   none), else every exported definition of that name.
+//   file's import names (`@/` or relative, normalised, a `.js`, `.jsx`,
+//   `.ts` or `.tsx` extension dropped; a package import resolves to none),
+//   else every exported definition of that name.
 // - A root's className is its LAST writer in attribute order: an explicit
 //   `className` (its own tokens, plus the mount's at each place its `{…}`
 //   names `className` or reads it off `props` (`.`, `?.`, through `!` or
@@ -169,7 +175,8 @@
 //   self-closing `<span … />` with no
 //   spread, no `style`, a `className` absent or one string literal, and every
 //   token on the closed non-box list (NON_BOX) doesn't count; a parent's
-//   `space-y-*` rendered in any world makes every child count.
+//   `space-y-*` rendered in a world where that box is a flex column makes
+//   every child count.
 // - FAIL: rigid, at least one counted sibling, and the ancestor resolves to a
 //   flex column in some world (`display` `flex`/`inline-flex` with
 //   `flex-direction` `column(-reverse)`), or there is no such
@@ -405,9 +412,21 @@ const CSS_WIDE = /^(?:inherit|initial|unset|revert|revert-layer)$/;
 const SUBSTITUTED = /\b(?:var|env|attr)\(/i;
 /** A non-negative length or percentage, or a signed zero. */
 const LENGTH =
-  /^(?:\+?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:px|r?em|r?ex|r?ch|r?ic|r?cap|r?lh|[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc|%)|[+-]?(?:0+\.?0*|\.0+)(?:px|r?em|r?ex|r?ch|r?ic|r?cap|r?lh|[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc|%)?)$/i;
+  /^(?:\+?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:px|r?em|r?ex|r?ch|r?ic|r?cap|r?lh|[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc|%)|[+-]?(?:0+(?:\.0+)?|\.0+)(?:px|r?em|r?ex|r?ch|r?ic|r?cap|r?lh|[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc|%)?)$/i;
 const MATH =
   /^(?:-webkit-)?(?:calc|min|max|clamp|round|mod|rem|abs|sign|fit-content|anchor-size)\(.*\)$/i;
+/** A math value built only of tokens CSS math takes: white space, the math
+ *  functions, constants, operators, commas, parentheses and numbers with an
+ *  optional length unit or `%`. Each token is atomic (a lookahead its
+ *  backreference consumes), so a value that fails is never re-split and the
+ *  test stays linear. The first alternative that matches wins: the functions
+ *  come before the operators, or `-webkit-calc(` would read as `-`. At a
+ *  digit or `.` only a number matches, taking its exponent and unit
+ *  greedily (`1rem(` is `1rem` then `(`) except where only the shorter read
+ *  continues (`1|infinity`, `1|e|+|2e-2`), so it accepts exactly the values
+ *  a free split of the same tokens does. */
+const MATH_TOKENS =
+  /^(?:(?=(\s+|(?:-webkit-)?(?:calc|min|max|clamp|mod|rem|abs|sign)\(|(?:e|pi|infinity|nan)(?![\w-])|[-+*/(),]|(?:\d+(?:\.\d+)?|\.\d+)(?:e(?:-?\d+|\+\d+(?!e-?\d)))?(?![\d.])(?:px|r?em|r?ex|r?ch|r?ic|r?cap|r?lh|[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in(?!finity)|pt|pc|%)?))\1)+$/i;
 const SIZE =
   /^(?:auto|min-content|max-content|fit-content|stretch|-webkit-fill-available)$/;
 /** One-keyword `display` values, and two-keyword forms folded to the name
@@ -428,7 +447,7 @@ const DISPLAY_FOLD = {
  *  Display 3); `run-in`, `ruby` and `math` aren't read. */
 const displayOf = (v) => {
   if (DISPLAY_ONE.test(v)) return v;
-  if (DISPLAY_FOLD[v]) return DISPLAY_FOLD[v];
+  if (Object.hasOwn(DISPLAY_FOLD, v)) return DISPLAY_FOLD[v];
   const w = v.split(" ");
   const outer = w.filter((x) => x === "block" || x === "inline");
   const inner = w.filter((x) =>
@@ -439,6 +458,7 @@ const displayOf = (v) => {
     w.length >= 2 &&
     outer.length <= 1 &&
     inner.length <= 1 &&
+    item.length <= 1 &&
     outer.length + inner.length + item.length === w.length &&
     (item.length === 1
       ? inner.every((x) => x.startsWith("flow"))
@@ -456,21 +476,25 @@ const KEYWORD_ALIAS = { "-webkit-sticky": "sticky", overlay: "auto" };
  *  dropped, since that can only add rigidity; a min-height is dropped only
  *  when certainly invalid (negative, `none`), since dropping a valid one
  *  could leave an earlier zero relieving a rigid box, so any other is kept
- *  as a value that relieves nothing. An unclassified keyword dropped by
- *  mistake could hide a box, so it throws. */
+ *  as a value that relieves nothing. A plain percentage reads as its number
+ *  (`100.0%` as `100%`), and a math height only when MATH_TOKENS reads it.
+ *  An unclassified keyword dropped by mistake could hide a box, so it
+ *  throws. */
 const valueOf = (p, v, where, token) => {
   if (SUBSTITUTED.test(v)) return v;
   const lc = v.toLowerCase().replace(/\s+/g, " ");
   if (CSS_WIDE.test(lc)) return lc;
   if (p === "height" || p === "min-height") {
-    if (LENGTH.test(v) || MATH.test(v)) return v;
+    if (LENGTH.test(v) && v.endsWith("%")) return `${+v.slice(0, -1)}%`;
+    if (LENGTH.test(v)) return v;
+    if (MATH.test(v) && (p === "min-height" || MATH_TOKENS.test(v))) return v;
     if (SIZE.test(lc)) return lc;
     if (p === "height") return null;
     return lc === "none" || (v.startsWith("-") && LENGTH.test(v.slice(1)))
       ? null
       : v;
   }
-  const kw = KEYWORD_ALIAS[lc] ?? lc;
+  const kw = Object.hasOwn(KEYWORD_ALIAS, lc) ? KEYWORD_ALIAS[lc] : lc;
   const got =
     p === "display"
       ? displayOf(kw)
@@ -633,7 +657,8 @@ function ownerOf(b, owns, where) {
  *  its class selector names (escapes decoded, so no spelling is guessed),
  *  each token starting from what it owns in the build with no tokens. A
  *  build that changes the stylesheet with no block added, that drops a rule
- *  filed before, or that adds a block `ownerOf` refuses, throws, and
+ *  filed before or owned in the build with no tokens, or that adds a block
+ *  `ownerOf` refuses, throws, and
  *  nothing is committed until every block is
  *  filed (the compiler keeps a refused build's tokens, so a later build
  *  throws again). `where` names the writer in a refusal. */
@@ -656,6 +681,8 @@ function compile(toks, tc = TOOLS, where = "") {
         ]);
     }
   }
+  const ownBase = new Set([...base.values()].flat().map((r) => r.key));
+  const guarded = (k) => tc.filed.has(k) || ownBase.has(k);
   const css = tc.compiler.build([...fresh]);
   const got = new Map([...fresh].map((t) => [t, [...(base.get(t) ?? [])]]));
   if (css !== built.css) {
@@ -674,10 +701,11 @@ function compile(toks, tc = TOOLS, where = "") {
       const own = ownerOf(b, (c) => fresh.has(c), where);
       if (own) got.get(own[0]).push({ key: b.key, decls: own[1] });
     }
-    // The rules and worlds cached so far rest on every filed rule staying
-    // in each later build (Tailwind's build() accumulates; F35 pins it).
+    // The rules and worlds cached so far rest on every filed rule, and each
+    // rule a class owns in the build with no tokens, staying in each later
+    // build (Tailwind's build() accumulates; F35 pins it).
     for (const [k, n] of left) {
-      if (n > 0 && !next.rank.has(k) && tc.filed.has(k))
+      if (n > 0 && !next.rank.has(k) && guarded(k))
         throw new ScanError(
           `${where ? `${where}: ` : ""}Tailwind's stylesheet dropped a rule it emitted before: \`${k}\``,
         );
@@ -735,7 +763,8 @@ function realWorld(present, merged, tc = TOOLS) {
       for (const r of rules[k]) {
         const rank = tc.built.rank.get(r.key);
         // An invariant assertion: `compile` refuses a build that drops a
-        // filed rule, so no compiler, fake or real, reaches it.
+        // filed rule or one a class owns in the build with no tokens, so no
+        // compiler, fake or real, reaches it.
         if (rank === undefined)
           throw new ScanError(
             `\`${tok}\`'s rule is missing from the compiled stylesheet`,
@@ -768,10 +797,10 @@ function realWorld(present, merged, tc = TOOLS) {
  *  relieves nothing. */
 const computesToZero = (v) =>
   v !== undefined &&
-  (/^[+-]?(?:0+\.?0*|\.0+)(?:px|r?em|r?ex|r?ch|r?ic|r?cap|r?lh|[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc|%)?$/i.test(
+  (/^[+-]?(?:0+(?:\.0+)?|\.0+)(?:px|r?em|r?ex|r?ch|r?ic|r?cap|r?lh|[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc|%)?$/i.test(
     v,
   ) ||
-    /^calc\(\s*var\(--[\w-]+(?:\s*,[^()]*)?\)\s*\*\s*0+(?:\.0*)?\s*\)$/.test(
+    /^calc\(\s*var\(--[\w-]+(?:\s*,[^()]*)?\)\s*\*\s*0+(?:\.0+)?\s*\)$/.test(
       v,
     ) ||
     /^calc\(\s*0+\s*\/\s*0*[1-9]\d*\s*\*\s*100%\s*\)$/.test(v));
@@ -794,8 +823,9 @@ const guardOf = (t) =>
  *  world's merge drops it. `merged` is a flag, or the guards of the merging
  *  calls the value renders through (`readClass`'s `merges`): a world merges
  *  where one of them holds. `site` (`rel:line`) names the writer in the
- *  cap's refusal. */
-function worldResolve(tokens, merged, site = "") {
+ *  cap's refusal; `feeds` is false for a box's own class read, whose
+ *  resolution feeds no caller's merge. */
+function worldResolve(tokens, merged, site = "", feeds = true) {
   const guards = tokens.map((t) => (t.gate ? t.guard : guardOf(t)));
   const vars = [];
   const note = (v) => {
@@ -806,27 +836,40 @@ function worldResolve(tokens, merged, site = "") {
     TOOLS,
     site,
   );
-  // A token matters when it sets the box, is read itself (`space-y-*`) or
-  // can make a merge drop any other token: a nested or forwarded value's
-  // rendered set feeds the caller's gate, where the box tokens live.
+  // A token matters when it sets the box, is read itself (`space-y-*`) or,
+  // where some world merges, can drop a token that matters; when the list
+  // `feeds` a caller's merge (a nested or forwarded value, a mount), any
+  // token it can drop matters, since the caller's box tokens live there.
   const boxy = tokens.map(
     (t) => !hasVariant(t.tok) && rulesOf(t.tok).length > 0,
   );
-  tokens.forEach((t, i) => {
-    const own = [...guards[i].map(([v]) => v), ...(t.gate?.vars ?? [])];
-    if (hasVariant(t.tok) || own.length === 0) return;
-    const matters =
-      boxy[i] ||
-      /^space-y-/.test(readToken(t.tok)) ||
-      tokens.some(
+  const merges = Array.isArray(merged) ? merged : merged ? [[]] : [];
+  const rel = tokens.map(
+    (t, i) => boxy[i] || /^space-y-/.test(readToken(t.tok)),
+  );
+  for (let grew = merges.length > 0; grew; ) {
+    grew = false;
+    tokens.forEach((t, i) => {
+      if (rel[i] || hasVariant(t.tok)) return;
+      rel[i] = tokens.some(
         (x, j) =>
           j !== i &&
+          (feeds || rel[j]) &&
           !hasVariant(x.tok) &&
           !twMerge(`${x.tok} ${t.tok}`).split(" ").includes(x.tok),
       );
-    if (matters) for (const v of own) note(v);
+      grew ||= rel[i];
+    });
+  }
+  tokens.forEach((t, i) => {
+    const own = [...guards[i].map(([v]) => v), ...(t.gate?.vars ?? [])];
+    if (!hasVariant(t.tok) && rel[i]) for (const v of own) note(v);
   });
-  const merges = Array.isArray(merged) ? merged : merged ? [[]] : [];
+  // A feeding list no world merges drops nothing itself, but the caller's
+  // gate is rebuilt over this list's variables, so an inner merge's gate
+  // variables must stay.
+  if (feeds && merges.length === 0)
+    for (const t of tokens) for (const v of t.gate?.vars ?? []) note(v);
   for (const g of merges) for (const [v] of g) note(v);
   if (vars.length > WORLD_CAP) {
     throw new ScanError(
@@ -2086,7 +2129,7 @@ function classInfo(f, node) {
  *  caller passes one it replaces every earlier writer, unless it spreads
  *  `rest`, the props pattern's rest after it took `className` out. Null when
  *  nothing writes. */
-function effectiveClass(info, mount, rest = null) {
+function effectiveClass(info, mount, rest = null, feeds = true) {
   let eff = null;
   for (const w of info.writers) {
     if (!w.spread) {
@@ -2114,7 +2157,7 @@ function effectiveClass(info, mount, rest = null) {
         }
         toks = [...merged, ...toks.filter((t) => t.at > from)];
       }
-      eff = worldResolve(toks, w.merge, w.site);
+      eff = worldResolve(toks, w.merge, w.site, feeds);
     } else if (mount && !(rest && w.name === rest)) eff = mount;
   }
   return eff;
@@ -2135,7 +2178,7 @@ function transparent(f, node) {
   // Read on the resolved box with no mount: `contents` in every world.
   return (
     /^[a-z]/.test(n) &&
-    worldsOf(effectiveClass(classInfo(f, node), null) ?? []).every(
+    worldsOf(effectiveClass(classInfo(f, node), null, null, false) ?? []).every(
       (w) => w.box.display === "contents",
     )
   );
@@ -2443,11 +2486,16 @@ function resolveComps(ix, f, name) {
   if (local) return local.roots.length ? [local] : [];
   const imp = f.imports.get(name);
   if (!imp) return ix.byName.get(name) ?? [];
-  let base;
-  if (imp.from.startsWith("@/")) base = `src/${imp.from.slice(2)}`;
-  else if (imp.from.startsWith(".")) {
-    base = posix.normalize(posix.join(posix.dirname(f.rel), imp.from));
-  } else return [];
+  if (!imp.from.startsWith("@/") && !imp.from.startsWith(".")) return [];
+  // Normalised, extension dropped: a default import that misses its file
+  // falls back to no definition at all.
+  const base = posix
+    .normalize(
+      imp.from.startsWith("@/")
+        ? `src/${imp.from.slice(2)}`
+        : posix.join(posix.dirname(f.rel), imp.from),
+    )
+    .replace(/\.(?:[jt]sx?)$/, "");
   const target = [base, `${base}.tsx`, `${base}/index.tsx`]
     .map((p) => ix.byRel.get(p))
     .find(Boolean);
@@ -2519,7 +2567,13 @@ function index(files) {
  *  root of `stack`'s last component. */
 function classSets(ix, f, node, mount = null, stack = []) {
   const rest = stack.at(-1)?.restWithoutClass ?? null;
-  const own = effectiveClass(classInfo(f, node), mount, rest);
+  // A lowercase tag's class set is its own box; a component's feeds its roots.
+  const own = effectiveClass(
+    classInfo(f, node),
+    mount,
+    rest,
+    !/^[a-z]/.test(node.name),
+  );
   const set = own ?? [];
   if (/^[a-z]/.test(node.name) || transparent(f, node)) return [set];
   const comps = resolveComps(ix, f, node.name);
@@ -2705,9 +2759,13 @@ function scan(files, { exempt = true } = {}) {
       const hostSets = anc ? classSets(ix, f, anc) : [];
       const ctx = {
         exempt,
+        // Each set is one host box, so its spacing counts only in a world
+        // where that box is the column.
         spaceY: hostSets.some((s) =>
-          worldsOf(s).some((w) =>
-            w.rendered.some((t) => /^space-y-/.test(readToken(t.tok))),
+          worldsOf(s).some(
+            (w) =>
+              (!anc || isColumn({ worlds: [w] })) &&
+              w.rendered.some((t) => /^space-y-/.test(readToken(t.tok))),
           ),
         ),
       };
@@ -2944,6 +3002,34 @@ test("F1: an import picks the definition among same-named ones", {
   assert.match(problems(files("@/features/zz/Pane"))[0], /Host\.tsx:6: <Pane>/);
   assert.deepEqual(problems(files("../yy/Pane")), []);
   assert.deepEqual(problems(files("@base-ui/react/pane")), []);
+});
+
+test("F1: a default import finds its file through any spelling of its path", {
+  skip: scanSkip,
+}, () => {
+  const files = (from, root = "flex h-full flex-col") =>
+    withFiles([
+      [REL, `import Pane from "${from}";\n${host("<Pane />")}`],
+      [
+        "src/features/yy/Pane.tsx",
+        `export default function Pane() {\n  return <div className="${root}">pane</div>;\n}`,
+      ],
+    ]);
+  for (const from of [
+    "@/features/yy/Pane",
+    "../yy/Pane.js",
+    "@/features/yy/Pane.jsx",
+    "@/features/./yy/Pane",
+    "@/features/zz/../yy/Pane",
+  ]) {
+    const got = problems(files(from));
+    assert.equal(got.length, 1, from);
+    assert.match(got[0], /Host\.tsx:6: <Pane>/);
+  }
+  assert.deepEqual(
+    problems(files("../yy/Pane.js", "flex h-full min-h-0 flex-col")),
+    [],
+  );
 });
 
 test("F1: min-h-0 on the root, a flex-1 min-h-0 root or a min-h-0 flex-1 wrapper passes", {
@@ -4640,6 +4726,13 @@ test("F34: a merge reads per world from its own module, and only emitted rules s
       '      <header className="border-b">title</header>\n',
       "      <span />\n",
     );
+  const spacedBy = (cls) =>
+    host('<div className="h-full">b</div>')
+      .replace('className="flex h-full min-h-0 flex-col"', `className={${cls}}`)
+      .replace(
+        '      <header className="border-b">title</header>\n',
+        "      <span />\n",
+      );
   const column =
     CLSX +
     host('<div className="h-full">b</div>').replace(
@@ -4854,7 +4947,12 @@ test("F34: a merge reads per world from its own module, and only emitted rules s
           ),
         "fails",
       ],
-      // A host's `space-y-*` counts in any world it renders in.
+      // A host's `space-y-*` counts in any world it renders in where the
+      // host is the column.
+      [spacedBy('open ? "flex flex-col" : "grid space-y-2"'), "passes"],
+      [spaced('"flex flex-col", open && "grid space-y-2"'), "passes"],
+      [spacedBy('open ? "flex flex-col space-y-2" : "grid"'), "fails"],
+      [spacedBy('open ? "flex flex-col" : "flex flex-col space-y-2"'), "fails"],
       [
         spaced(
           '"flex h-full min-h-0 flex-col space-y-2", dense && "space-y-1"',
@@ -5078,6 +5176,10 @@ test("F36: the resolver refuses what it can't attribute, each on its own compile
   assert.deepEqual(realWorld([tok("a"), tok("b")], false, growing).box, {
     height: "100%",
   });
+  // A rule a class owns in the build with no tokens stays too, before its
+  // class is compiled.
+  const owned = fake((c) => latest(c.length ? c : ["a"]));
+  refuses(() => compile(["b"], owned), /dropped a rule it emitted before/);
   // A merge that returns a class it wasn't given.
   refuses(
     () =>
@@ -5088,13 +5190,17 @@ test("F36: the resolver refuses what it can't attribute, each on its own compile
       ),
     /a class it wasn't given/,
   );
-  // A keyword value the scan can't classify, and an overflow of three
-  // values, name the writer and the class.
+  // A keyword value the scan can't classify (a repeated `list-item`, an
+  // inherited object key included), and an overflow of three values, name
+  // the writer and the class.
   for (const [cls, what] of [
     ["[display:bogus]!", "display: bogus"],
     ["[overflow:auto_auto_auto]", "overflow: auto auto auto"],
     ["[position:upward]", "position: upward"],
     ["[flex-direction:sideways]", "flex-direction: sideways"],
+    ["[display:flex_list-item_list-item]", "display: flex list-item list-item"],
+    ["[display:flow_list-item_list-item]", "display: flow list-item list-item"],
+    ["[display:constructor]", "display: constructor"],
   ]) {
     const one = await real("");
     assert.throws(
@@ -5149,17 +5255,49 @@ test("F37: each value the box reads is the one the browser keeps", {
       [box("h-full [overflow-y:overlay]"), "passes"],
       [box("absolute h-full [position:-webkit-sticky]!"), "fails"],
       [box("hidden h-full [display:inline_list-item]!"), "fails"],
+      [box("hidden h-full [display:flow-root_list-item]!"), "fails"],
+      // A math height the browser takes, and one with a token it doesn't.
+      [box("h-full [height:calc(bogus)]!"), "fails"],
+      [box("h-full [height:calc(100%-2rem)]!"), "passes"],
+      [box("h-full [height:calc(1px+2px)]!"), "passes"],
+      [box(`h-full [height:calc(${"1".repeat(40)}x)]!`), "fails"],
+      // `-webkit-calc(` is a function, at the top and nested.
+      [box("h-full [height:-webkit-calc(100%-1px)]!"), "passes"],
+      [box("h-full [height:min(100%,-webkit-calc(100%-1px))]!"), "passes"],
+      [box("h-full [height:calc(-webkit-calc(100%-1px)*1)]!"), "passes"],
+      // A plain percentage reads as its number, and a trailing dot is no
+      // number.
+      [box("[height:100.0%]"), "fails"],
+      [box("[height:1e2%]"), "fails"],
+      [box("[height:99.9%]"), "passes"],
+      [box("h-full [height:100.%]!"), "fails"],
+      [box("h-full [min-height:0.]"), "fails"],
+      [box("h-full min-h-[0.]"), "fails"],
+      [box("h-full min-h-[calc(var(--spacing)*0.)]"), "fails"],
+      [box("h-full min-h-[calc(var(--spacing)*0)]"), "passes"],
     ]),
     [],
   );
+  // A value that fails is read in linear time, however its tokens overlap.
+  for (const v of [
+    `calc(${"1".repeat(40)}x)`,
+    `calc(1px${" ".repeat(40)}!)`,
+    `calc(${"1rem(".repeat(40)}!)`,
+    `calc(${"1e+2".repeat(40)}!)`,
+  ]) {
+    const start = performance.now();
+    assert.equal(MATH_TOKENS.test(v), false);
+    assert.ok(performance.now() - start < 100, v);
+  }
 });
 
 test("F38: a conditional token that can make a merge drop any token adds worlds", {
   skip: scanSkip,
 }, () => {
-  const one = (e) => CN + host(`<div className={${e}}>b</div>`);
-  const forward = (caller, root) =>
-    CN +
+  const CLSX = 'import { clsx } from "clsx";\n';
+  const one = (e, head = CN) => head + host(`<div className={${e}}>b</div>`);
+  const forward = (caller, root, head = CN) =>
+    head +
     host(
       `<Pane className={${caller}} />`,
       `function Pane({ className }: { className?: string }) {\n  return <div className={${root}}>pane</div>;\n}`,
@@ -5168,6 +5306,10 @@ test("F38: a conditional token that can make a merge drop any token adds worlds"
   // `line-clamp-1.5`, where it renders, drops `overflow-visible/50`.
   const drop = '"overflow-visible/50", open && "line-clamp-1.5"';
   const both = '"overflow-visible/50 line-clamp-1.5"';
+  const eleven = Array.from(
+    { length: 11 },
+    (_, i) => `f${i + 1} && "p-4"`,
+  ).join(", ");
   assert.deepEqual(
     verdicts([
       [
@@ -5188,9 +5330,54 @@ test("F38: a conditional token that can make a merge drop any token adds worlds"
         "passes",
       ],
       [forward(`cn(${drop})`, 'cn("h-full min-h-0", className)'), "passes"],
+      // A box's own list feeds no merge, so a drop of a token that matters
+      // to nothing adds no world.
+      [one(`clsx("p-2", ${eleven})`, CLSX), "passes"],
+      // A clsx between two merges keeps the inner merge's worlds.
+      [
+        one(`cn("h-full overflow-y-auto", clsx(cn(${drop})))`, CN + CLSX),
+        "fails",
+      ],
+      [
+        one(`cn("h-full overflow-y-auto", clsx(cn(${both})))`, CN + CLSX),
+        "passes",
+      ],
+      [one(`cn("h-full min-h-0", clsx(cn(${drop})))`, CN + CLSX), "passes"],
+      [
+        forward(
+          `clsx(cn(${drop}))`,
+          'cn("h-full overflow-y-auto", className)',
+          CN + CLSX,
+        ),
+        "fails",
+      ],
+      [
+        forward(
+          `clsx(cn(${both}))`,
+          'cn("h-full overflow-y-auto", className)',
+          CN + CLSX,
+        ),
+        "passes",
+      ],
+      [
+        one(`cn("h-full overflow-y-auto", clsx(clsx(cn(${drop}))))`, CN + CLSX),
+        "fails",
+      ],
     ]),
     [],
   );
+  // Eleven merge-only conditions in a list that feeds a merged one still
+  // refuse.
+  for (const text of [
+    forward(`cn("p-2", ${eleven})`, 'cn("h-full min-h-0", className)'),
+    one(`cn("h-full min-h-0", clsx(cn("p-2", ${eleven})))`, CN + CLSX),
+  ]) {
+    assert.throws(
+      () => check(text),
+      (e) =>
+        e instanceof ScanError && /more than 10 conditions/.test(e.message),
+    );
+  }
 });
 
 test("F39: the stylesheet package lookup ends at every root", () => {
