@@ -210,18 +210,23 @@ export const gitBranchRewriteStatus = (repoPath: string, branch: string) =>
 /** Points `branch` at its upstream's tip without checking it out. Refuses when
  *  the branch is checked out anywhere (naming the worktree, or pointing at the
  *  sync controls for the current branch — that arm takes `gitReset` (commit-ops.ts)
- *  in `"hard"` mode, which moves the working tree too).
+ *  in `"hard"` mode, which moves the working tree too), and when it is being
+ *  rebased or bisected anywhere, listed for a stacked rebase, or being updated.
  *
  *  Two measured shas pin it. `expectedTip` is the upstream tip the user was
  *  shown: the backend refuses unless the upstream still sits there, checked in
  *  the same ref transaction that moves the branch, so a background fetch can't
  *  redirect the reset or slip in before the move. `expectedLocalTip` is the
  *  branch's own tip then: the backend refuses if the branch itself moved, so a
- *  commit landed meanwhile is never dropped. After the move it resolves, naming
- *  nothing, when every use that appeared meanwhile saw the new tip; uses that saw
- *  only the old tip move it back and reject, and any other use rejects named. When
- *  a use can't be checked or the move back fails, it rejects with the branch left
- *  at the new tip, or where another writer put it. */
+ *  commit landed meanwhile is never dropped. After the move, a bisect casts no
+ *  vote of its own (it records only the branch name); a worktree it hasn't yet
+ *  detached still counts as a checkout. The call resolves, naming nothing, when
+ *  every other use that appeared meanwhile saw the new tip. When all of them
+ *  saw the old tip, it moves the branch back and rejects. Any other mix (old
+ *  beside new, or a use that saw neither tip or records none) rejects naming
+ *  every use and leaves the reset in place. When a use can't be checked or the
+ *  move back fails, it rejects with the branch left at the new tip, or where
+ *  another writer put it. */
 export const gitBranchResetToUpstream = (
   repoPath: string,
   branch: string,

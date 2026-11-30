@@ -690,7 +690,8 @@ pub(crate) async fn upstream_verified_move(
 /// dereferencing `verify` logs a zero-oid line into a symbolic ref's reflog, and any check of the
 /// ref HEAD names logs one into HEAD's. So that ref, read one level (git 2.39+; older git reads
 /// to its chain's end), takes `verify HEAD` undereferenced under HEAD.lock and is left unlocked:
-/// a same-commit retarget of it or of HEAD, or a write to it from a linked worktree, goes through.
+/// a same-commit retarget of it or of HEAD, or a write to it from a linked worktree, goes through,
+/// and a same-commit switch or detach of HEAD leaves its value unchecked for the move.
 /// On git 2.46+ each other link but `HEAD` takes `symref-verify` under its lock, then the end its
 /// value undereferenced, so a same-commit turn of the end into a symbolic ref goes through; older
 /// git keeps the `verify`, or on 2.39-2.45 for HEAD's alias the end's value beside HEAD's. A
@@ -810,7 +811,8 @@ async fn symbolic_target(
 }
 
 /// Whether this git is at least `min` ([`installed_git`]), for tests gated on the arms
-/// [`upstream_check`] picks: 2.39 for `symbolic-ref --no-recurse`, 2.46 for `symref-verify`.
+/// [`upstream_check`] picks: 2.39, from which HEAD is read one level, and 2.46 for
+/// `symref-verify`.
 #[cfg(test)]
 async fn git_at_least(min: (u32, u32)) -> bool {
     installed_git().await.is_some_and(|version| version >= min)
@@ -937,9 +939,11 @@ fn holder_hit(who: &str, tip: &IndexTip) -> String {
 /// stand under it; and an index a holder writes after its read (a checkout read before it
 /// writes one matches neither tip).
 ///
-/// A read that fails is the `Err` (the first one), and the uses read around it stay in `hits`:
-/// one that fails at once (a git exit, a spawn refusal) lets the rest be read, while a timeout
-/// stops them, since every read runs under the repo hold.
+/// A read that fails is the `Err` (the first one), and the uses read around it stay in `hits`.
+/// A failed read of a holder's checkout, of this checkout or of the rebases lets the rest be
+/// read. A failed worktree listing, or a failed ref read while matching a linked worktree whose
+/// branch differs from this one only in case, ends the scan before any checkout or rebase is
+/// read. A timeout ends it wherever it comes, since every read runs under the repo hold.
 async fn post_swap_hits(
     state: &AppState,
     repo_path: &str,
@@ -3676,11 +3680,14 @@ mod tests {
         assert_eq!(local_tip(&repo, "feature").await, local);
     }
 
-    /// A symbolic local upstream whose target HEAD names: the move checks the alias's target
-    /// and the target's value, logs neither the alias nor HEAD, and refuses a retarget of the
-    /// alias (even onto the same commit) or a move of its target.
+    /// A symbolic local upstream whose target HEAD names (git 2.46+): the move checks the
+    /// alias's target and the target's value, logs neither the alias nor HEAD, and refuses a
+    /// retarget of the alias (even onto the same commit) or a move of its target.
     #[tokio::test]
     async fn reset_to_upstream_checks_a_symbolic_upstream_without_logging_it() {
+        if !git_at_least((2, 46)).await {
+            return; // The alias check is `symref-verify`, git 2.46+.
+        }
         let (_base, base) = temp_base("reset-race-symref-upstream");
         let (repo, local, target) = idle_feature(&base).await;
         for (key, value) in [
@@ -3749,10 +3756,11 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// HEAD on a symbolic local upstream: the move checks HEAD undereferenced and the alias's
-    /// target, logs none of HEAD, the alias and its target, and refuses a move of the target.
-    /// A retarget of the alias onto a ref at the same commit goes through, and the branch
-    /// still lands on the confirmed commit.
+    /// HEAD on a symbolic local upstream: from git 2.39, which reads HEAD one level, the move
+    /// checks HEAD undereferenced and the alias's target and logs none of HEAD, the alias and
+    /// its target (older git logs into HEAD's and the alias's). On every version it refuses a
+    /// move of the target and a held lock on it, and a retarget of the alias onto a ref at the
+    /// same commit goes through, the branch still landing on the confirmed commit.
     #[tokio::test]
     async fn reset_to_upstream_checks_a_symbolic_upstream_head_sits_on() {
         let (_base, base) = temp_base("reset-race-symref-head");
@@ -3779,8 +3787,18 @@ mod tests {
             "ref: refs/heads/up-alias",
             "fixture sanity: HEAD names the alias"
         );
-        let names = ["HEAD", "refs/heads/up-alias", "refs/heads/up-sym"];
-        let read_logs = || names.map(|name| std::fs::read(git_dir.join("logs").join(name)).ok());
+        // Older git checks the alias dereferenced, which logs into HEAD's and the alias's.
+        let names: &[&str] = if git_at_least((2, 39)).await {
+            &["HEAD", "refs/heads/up-alias", "refs/heads/up-sym"]
+        } else {
+            &["refs/heads/up-sym"]
+        };
+        let read_logs = || {
+            names
+                .iter()
+                .map(|name| std::fs::read(git_dir.join("logs").join(name)).ok())
+                .collect::<Vec<_>>()
+        };
 
         // Each row reports rather than panics, so one run shows every row that fails.
         let mut wrong = Vec::new();
@@ -3830,10 +3848,14 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// HEAD on an alias of a plain local upstream names the alias, not the upstream, so the
-    /// move verifies the upstream by name, under its own lock.
+    /// HEAD on an alias of a plain local upstream names the alias, not the upstream (git 2.39+,
+    /// which reads HEAD one level), so the move verifies the upstream by name, under its own
+    /// lock.
     #[tokio::test]
     async fn reset_to_upstream_locks_a_plain_upstream_heads_alias_points_at() {
+        if !git_at_least((2, 39)).await {
+            return; // Older git reads HEAD to the upstream and leaves it unlocked.
+        }
         let (_base, base) = temp_base("reset-race-alias-head");
         let (repo, local, target) = idle_feature(&base).await;
         run(&repo, &["branch", "up-main", &target]).await;
@@ -3878,9 +3900,8 @@ mod tests {
         }
         run(repo, &["branch", "up-end", target]).await;
         run(repo, &["branch", "up-same", target]).await;
-        for (alias, to) in [("up-b", "up-end"), ("up-a", "up-b")] {
-            let (alias, to) = (format!("refs/heads/{alias}"), format!("refs/heads/{to}"));
-            run(repo, &["symbolic-ref", &alias, &to]).await;
+        for (alias, to) in [(UP_B, UP_END), (UP_A, UP_B)] {
+            run(repo, &["symbolic-ref", alias, to]).await;
         }
         std::path::Path::new(repo).join(".git")
     }
@@ -3983,8 +4004,9 @@ mod tests {
     }
 
     /// HEAD on a chained alias of a local upstream (HEAD -> a -> b -> end, tracking a): the
-    /// move checks HEAD undereferenced, each later link (git 2.46+) and the end of the chain
-    /// under its lock, and logs none of the four refs.
+    /// move checks HEAD undereferenced (git 2.39+), each later link (git 2.46+) and the end of
+    /// the chain under its lock. From git 2.39 it logs none of the four refs; older git checks
+    /// the first link dereferenced, which logs into HEAD's and each link's but not the end's.
     #[tokio::test]
     async fn reset_to_upstream_locks_the_end_of_a_chained_upstream_head_sits_on() {
         let (_base, base) = temp_base("reset-race-symref-chain");
@@ -3999,10 +4021,14 @@ mod tests {
             "ref: refs/heads/up-a",
             "fixture sanity: HEAD names the chain's first link"
         );
-        let names = ["HEAD", UP_A, UP_B, UP_END];
+        let names: &[&str] = if git_at_least((2, 39)).await {
+            &["HEAD", UP_A, UP_B, UP_END]
+        } else {
+            &[UP_END]
+        };
 
         let mut wrong = Vec::new();
-        quiet_reset_rows(&repo, tips, &names, &mut wrong).await;
+        quiet_reset_rows(&repo, tips, names, &mut wrong).await;
         held_lock_row(&repo, tips, UP_END, &mut wrong).await;
         if git_at_least((2, 46)).await {
             link_rows(&repo, tips, (UP_B, UP_END), &mut wrong).await;
@@ -4069,8 +4095,8 @@ mod tests {
         run(repo, &["switch", "-q", branch]).await;
         let head = std::fs::read_to_string(std::path::Path::new(repo).join(".git/HEAD")).unwrap();
         assert_eq!(
-            head.trim(),
-            format!("ref: refs/heads/{branch}"),
+            head.trim().strip_prefix("ref: refs/heads/"),
+            Some(branch),
             "fixture sanity: HEAD names {branch}"
         );
     }
