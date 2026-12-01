@@ -3045,12 +3045,15 @@ function pinFmtStep(text) {
     assert.ok(!scope.has("env"), `${name} env`);
     assert.ok(!scope.has("defaults"), `${name} defaults`);
   }
-  const before = steps
-    .slice(0, fmt.index)
-    .map((step) => step.get("uses")?.value ?? "(no uses)");
+  // By action name: GitHub resolves owner/repo case-insensitively and
+  // Dependabot bumps the refs; `Install Rust uses` pins the toolchain's ref.
+  const before = steps.slice(0, fmt.index).map((step) => {
+    const uses = usesOf(step, where);
+    return uses === "" ? "(no uses)" : uses.split("@")[0].toLowerCase();
+  });
   assert.deepEqual(
     before,
-    ["actions/checkout@v7", "dtolnay/rust-toolchain@stable"],
+    ["actions/checkout", "dtolnay/rust-toolchain"],
     `steps before the fmt step: ${before.join(", ")}`,
   );
 }
@@ -3156,7 +3159,13 @@ test("P11 the rustfmt step runs on the one matrix row that sets fmt", () => {
         "      # cargo fmt checks the root package only",
         `      - name: x\n        run: echo RUSTFMT=true >> "$GITHUB_ENV"\n\n      # cargo fmt checks the root package only`,
       ),
-      /steps before the fmt step: actions\/checkout@v7, dtolnay\/rust-toolchain@stable, \(no uses\)/,
+      /steps before the fmt step: actions\/checkout, dtolnay\/rust-toolchain, \(no uses\)/,
+    ],
+    [
+      inJob(WORKFLOW, "test", (body) =>
+        swap(body, checkoutOf(body), "      - uses: actions/cache@v4\n"),
+      ),
+      /steps before the fmt step: actions\/cache, dtolnay\/rust-toolchain/,
     ],
     [
       swap(
@@ -3179,7 +3188,18 @@ test("P11 the rustfmt step runs on the one matrix row that sets fmt", () => {
       /Install Rust if/,
     ],
   ];
-  assert.doesNotThrow(() => pinFmtStep(linuxMove));
+  // A bumped, respelled or quoted checkout is the same checkout.
+  const variants = (text) => [
+    text,
+    withCheckoutRef(text, "v99"),
+    respelledAll(text),
+    withCheckoutRef(respelledAll(text), "v99"),
+    quotedCheckout(text, "test", "'"),
+    quotedCheckout(text, "test", '"'),
+  ];
+  for (const text of [...variants(WORKFLOW), ...variants(linuxMove)]) {
+    assert.doesNotThrow(() => pinFmtStep(text));
+  }
   for (const [broken, pattern] of controls) {
     assert.notEqual(broken, WORKFLOW, String(pattern));
     assert.throws(() => pinFmtStep(broken), pattern);
