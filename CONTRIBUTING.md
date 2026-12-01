@@ -143,7 +143,7 @@ already paid to close once. Run them before pushing:
 # IPC surface drift · skill-mirror drift ·
 # Tauri npm/crate parity · lockfile singleton dedupe · AppImage env twins ·
 # installed-only suites enforced · record-scoped pending reads ·
-# workflow Node setup and job timeouts · guard self-tests
+# workflow Node setup, job timeouts and inline programs · guard self-tests
 pnpm run checks
 ```
 
@@ -168,7 +168,10 @@ in no CI job), and that the detail views one mounted instance reuses across
 records don't read a write's pending state from a mutation observer (which
 would show one record's in-flight write on the next), and that every job
 that runs steps carries a `timeout-minutes` bound and a job running Node
-sets it up from `.node-version` first.
+sets it up from `.node-version` first, and that no workflow step carries an
+inline interpreter program (`node -e`, `python -c`, a multi-statement
+`bash -c`, an interpreter `shell:`, `actions/github-script`), since no
+linter, test or review tool reads logic written inline in YAML.
 
 The Rust invariants, one letter per check in
 [`check-rust-invariants.mjs`](scripts/check-rust-invariants.mjs):
@@ -197,9 +200,11 @@ an entry that no longer suppresses anything (its site gone, or its command back
 in live use) fails the gate as a stale allowlist entry, so the PR that removes
 the site removes its entry too. An AppImage exemption is live only while its
 variable is allowed by the guard and absent from the child-environment tables;
-otherwise it fails as stale. The workflow map waives only a container job or a
-composite action running Node, never a setup-node mistake or a missing bound,
-and an entry goes stale once its site no longer fails a rule it may waive.
+otherwise it fails as stale. The workflow check carries two maps: `EXEMPT`
+waives only a container job or a composite action running Node, never a
+setup-node mistake or a missing bound, and `INLINE_EXEMPT` waives an inline
+program at one named step. An entry in either goes stale once its site no
+longer fails a rule it may waive.
 
 Skill-mirror drift declares its skips rather than allowlisting sites: the ones
 rewritten per harness, and the ones living in a single tree, each entry naming

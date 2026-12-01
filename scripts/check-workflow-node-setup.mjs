@@ -50,6 +50,74 @@
 // version (any ref counts, as Dependabot moves it; an `@v1` predating
 // node-version-file is out of reach). The 1..360 range
 // follows hosted runners, so a self-hosted job's longer bound is refused.
+//
+// Inline programs: no step carries an interpreter program, since logic inline
+// in YAML is invisible to every linter, test and review lane; the remedy is a
+// script file with a test, run from the step. Read: each run step's text (a
+// workflow job's or a local composite's), its resolved `shell:` and any
+// `uses: actions/github-script`. In run text an interpreter word (the words
+// INTERPRETER_WORD matches: node, nodejs, bun, tsx, ts-node, python and its
+// versioned names, py, perl, ruby, php, deno, osascript, pwsh, powershell,
+// bash, sh, zsh and cmd, each also with `.exe`, in any letter case: `PYTHON`,
+// `Node.EXE`) fails on an eval flag in its
+// own option run (the tokens up to its first operand), a program on standard
+// input (a here-document, a lone `-`, a pipe into it with no operand) or, for
+// the shells, a quoted multi-statement program (`;`, `|` or `&`, or a quote
+// left open on its line). A `shell:` passes only as bash, sh, pwsh, powershell
+// or cmd with no interpreter word or inline program in its template. A
+// command, option or program that a `${{ }}` expression supplies is not read
+// (an expression reads as one plain word). Each walk reads at most 32 tokens
+// and fails past that, which bounds the scan.
+//
+// The scan reads no shell grammar, so neither list below can be proven
+// complete: each holds the KNOWN cases, measured, and the tests
+// `inline: by-design false reds` and `inline: the misses the header lists`
+// hold a row per listed class.
+// False reds by design (reword the text, or name the step and give
+// INLINE_EXEMPT a reason; before a node script put `--`, for PowerShell use
+// `-File`): a mention in a quoted string or a comment; an option directly
+// before a script path, which lends the path to it; an interpreter's name as
+// another command's argument, followed by that command's own option
+// (`Stop-Process -Name node -Force`); a `|` that is no pipe (a case pattern
+// `node|bun)`, a regex group `(node|python)`, a table row `| node | 20 |`); a
+// one-dash option cluster holding the eval letter (`ruby -Itest`); a
+// one-statement quoted shell program followed on its line by another quoted
+// word after a `;`, `|` or `&` (`sh -c 'npm test' && echo 'done'`); a quoted
+// redirection target holding one of `;|&)}` (`| node 2> 'a;b' x.js`); a piped
+// interpreter whose script follows a process substitution's body that runs
+// past its line (the walk ends with the line); and a stray backtick earlier on
+// the line (in a string, or a PowerShell escape), which makes a later backtick
+// substitution read as open.
+// Known misses: `env:`, `matrix:` and `with:` values, any other action's
+// inputs, a script the step writes and then runs, a reusable workflow in
+// another repository; process substitution (`node <(curl ...)`), a pipe into
+// one (`| tee >(node)`), one glued into an option's value
+// (`node --require=<(cmd) -e x`), a redirection glued to its closing `)`
+// (`| node 2> >(cat)> out.txt`) and a flag after a body that runs past its
+// line; an interpreter not in the list (`lua -e x`), and a command word,
+// option or program the shell assembles (`$NODE -e x`, `node $'-e' 'x'`,
+// `node $FLAG 'x'`, `bash -c $'a\nb'`); `eval`, `npx -c`,
+// a shell reading a here-document, `curl | sh` (a shell program inside a
+// shell step), cmd reading a pipe (`| cmd`), PowerShell reading its program
+// from standard input (`| pwsh -Command -`, `| pwsh -File -`, a bare
+// `| pwsh`) and a PowerShell script block (`pwsh -Command { a; b }`);
+// `php --run` / `-B` / `-R` / `-E` and `cmd /k`; cmd's glued forms
+// (`cmd /c"echo a & echo b"`, `cmd /d/c "echo a & echo b"`); a data-URL
+// module (`node --import 'data:text/javascript,...'`); `/dev/stdin` or
+// `/dev/fd/0` as the script operand, with or without a here-document
+// (`node /dev/stdin <<EOF`); the subcommand forms of standard input
+// (`bun run -`); between a pipe and the interpreter, a wrapper word
+// (`| env node`, `| sudo node`, `| timeout 10 node`,
+// `curl ... | sudo -E python3`), a subshell or group (`| (node)`,
+// `| { node; }`), a comment line, or an assignment whose quoted value holds a
+// blank; a comment after a piped interpreter (`| node # c`); and a word the
+// scan splits or reads where a shell would not: a quoted word ahead of the
+// flag holding a blank, a line break or one of `;|&)}`
+// (`node --title 'a b' -e x`) or reading as a bare redirection operator
+// (`node --title '>' -e x`), and, on a line where an odd number of backticks
+// (PowerShell escapes) stands before the interpreter, a backtick inside a
+// word ahead of the flag or opening the flag itself
+// (`Write-Output `$x; node `-e x`).
 import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
@@ -60,7 +128,18 @@ import { fileURLToPath } from "node:url";
 // goes stale once its site no longer fails one of them.
 export const EXEMPT = new Map();
 
+// Step site (`<file>#<job>#<step name>` or `<action path>#<step name>`) -> why
+// that step may carry an inline program. Waives only the four inline rules at
+// that step, and goes stale once the step no longer fails one of them.
+export const INLINE_EXEMPT = new Map();
+
 const WAIVABLE = new Set(["composite-node", "container-node"]);
+const INLINE_WAIVABLE = new Set([
+  "inline-interpreter",
+  "inline-shell-program",
+  "interpreter-shell",
+  "inline-github-script",
+]);
 const LITERAL = new Set(["plain", "single", "double"]);
 // Scalar styles whose text an `if:` condition is read from.
 const CONDITION_STYLES = new Set([...LITERAL, "folded", "literal"]);
@@ -74,6 +153,20 @@ const setupFix = (step) =>
   `add \`uses: actions/setup-node@<ref>\` with \`node-version-file: .node-version\` after checkout and before step ${step}`;
 const GATE_FIX =
   "gate it with `if: steps.<setup-node id>.outcome == 'success'`, or make it non-gating with `continue-on-error: true`";
+const exemptHint = (site) =>
+  site === null
+    ? "give the step a unique literal `name:` first, then add it to INLINE_EXEMPT with a reason"
+    : `add \`${site}\` to INLINE_EXEMPT with a reason`;
+const INLINE_FIXES = {
+  "inline-interpreter":
+    "move the logic to `scripts/check-<name>.mjs` with fixtures in `scripts/check-<name>.test.mjs` and run that file from the step; if this is only a mention in a string or a comment, reword it; or ",
+  "inline-shell-program":
+    "move the commands to a script file under `.github/scripts/` and run that file; if this is only a mention in a string or a comment, reword it; or ",
+  "interpreter-shell":
+    "use a plain shell and run a script file from the step, or ",
+  "inline-github-script":
+    "move the logic to a script file with a test and run it from a `run:` step, or ",
+};
 
 // A node-family word counts anywhere it stands alone, so the guard errs only
 // toward a false red. A `$`/`${` reference is excluded: a variable is never
@@ -90,15 +183,16 @@ const SCRIPT_WORD = /[.](?:mjs|cjs|js)(?![A-Za-z0-9])/i;
 // blank, so a literal command word beside one stands alone. This guard ends
 // one at its first `}}` (the runner skips one inside a '...' string) and
 // leaves an unclosed one as is. A loop, as a regex retried at every unclosed
-// `${{` re-scans the rest.
-function plainExpressions(text) {
+// `${{` re-scans the rest. The inline-program scan fills with a word instead,
+// so an expression reads as an operand or an option's value.
+function plainExpressions(text, fill = " ") {
   let out = "";
   let from = 0;
   for (;;) {
     const open = text.indexOf("${{", from);
     const close = open < 0 ? -1 : text.indexOf("}}", open + 3);
     if (close < 0) return out + text.slice(from);
-    out += `${text.slice(from, open)} `;
+    out += `${text.slice(from, open)}${fill}`;
     from = close + 2;
   }
 }
@@ -106,6 +200,458 @@ function plainExpressions(text) {
 export function runsNode(text) {
   const script = plainExpressions(text);
   return NODE_COMMAND.test(script) || SCRIPT_WORD.test(script);
+}
+
+// The existing word boundary plus `.` on the left, so `./x.sh` and `x.py` are
+// paths, not interpreter words.
+const INTERPRETER_WORD =
+  /(?<![\w$.-])(?<!\$\{)(?:ts-node|nodejs|node|python(?:\d+(?:\.\d+)*)?|py|perl|ruby|php|deno|bun|tsx|osascript|pwsh|powershell|bash|zsh|sh|cmd)(?:\.exe)?(?![\w.-])/gi;
+const INTERPRETER_TEST = new RegExp(INTERPRETER_WORD.source, "i");
+const FAMILIES = new Map([
+  ["node", "node"],
+  ["nodejs", "node"],
+  ["bun", "node"],
+  ["tsx", "node"],
+  ["ts-node", "node"],
+  ["py", "python"],
+  ["perl", "perl"],
+  ["ruby", "ruby"],
+  ["osascript", "osascript"],
+  ["php", "php"],
+  ["deno", "deno"],
+  ["pwsh", "powershell"],
+  ["powershell", "powershell"],
+  ["bash", "sh"],
+  ["sh", "sh"],
+  ["zsh", "sh"],
+  ["cmd", "cmd"],
+]);
+// Families that read a program from standard input when given no operand.
+const STDIN_FAMILIES = new Set([
+  "node",
+  "python",
+  "perl",
+  "ruby",
+  "php",
+  "osascript",
+]);
+const SHELL_PROGRAM_FAMILIES = new Set(["sh", "cmd", "powershell"]);
+// GitHub's shell keywords that are shells; any other `shell:` is flagged.
+const PLAIN_SHELLS = new Set(["bash", "sh", "pwsh", "powershell", "cmd"]);
+// Tokens one walk reads before it fails closed; it bounds the scan's time.
+const WALK_CAP = 32;
+const PIPE_LOOKBACK = 256;
+const CONTINUATION = new Set(["\\", "`", "^"]);
+// Characters that end a command inside a token.
+const TERMINATOR = /[;|&)}]/;
+// A redirection operator, the `&` of `>&`, `<&` and `&>` included, so a
+// terminator is looked for only in the target after it.
+const REDIRECTION = /^(?:\d*(?:<<<|<<-?|<>|<&|>&|>>|>\||<|>)|&>>?)/;
+const INTERPRETER = "inline-interpreter";
+const SHELL_PROGRAM = "inline-shell-program";
+
+function familyOf(word) {
+  const name = word.toLowerCase().replace(/\.exe$/, "");
+  return name.startsWith("python") ? "python" : FAMILIES.get(name);
+}
+
+// What an option means to its interpreter: "eval" carries a program, "program"
+// takes the next word as one, "stop" ends the interpreter's own options.
+// Each rule is a superset of the spellings measured to run on Node 24, bun,
+// Python 3.10, perl, ruby, bash, cmd, pwsh 7 and Windows PowerShell 5.1.
+function optionRule(family, head) {
+  switch (family) {
+    case "node": {
+      if (/^-[A-Za-z]*[ep][A-Za-z]*$/.test(head)) return "eval";
+      const name = head.split("=")[0].replace(/_/g, "-");
+      return head.startsWith("--") &&
+        (name === "--eval" || name === "--print" || name === "--input-type")
+        ? "eval"
+        : null;
+    }
+    case "python": {
+      if (head.startsWith("--")) return null;
+      // `-W` and `-X` take the rest as their value; `-m` runs a module.
+      for (const char of head.slice(1)) {
+        if (char === "c") return "eval";
+        if (char === "m") return "stop";
+        if (char === "W" || char === "X") return null;
+      }
+      return null;
+    }
+    case "perl":
+      return !head.startsWith("--") && /[eE]/.test(head) ? "eval" : null;
+    case "ruby":
+    case "osascript":
+      return !head.startsWith("--") && head.includes("e") ? "eval" : null;
+    case "php":
+      return head.startsWith("-r") ? "eval" : null;
+    case "powershell": {
+      // PowerShell takes any unambiguous prefix of a parameter name.
+      const name = head.replace(/^(?:--|-|\/)/, "").toLowerCase();
+      if (!/^[a-z]+$/.test(name)) return null;
+      if ("encodedcommand".startsWith(name) || name === "ec") return "eval";
+      if ("commandwithargs".startsWith(name) || name === "cwa") {
+        return "program";
+      }
+      return "file".startsWith(name) ? "stop" : null;
+    }
+    case "sh":
+      return /^-[A-Za-z]*c[A-Za-z]*$/.test(head) ? "program" : null;
+    case "cmd":
+      return head.toLowerCase() === "/c" ? "program" : null;
+    default:
+      return null;
+  }
+}
+
+function isOption(family, head) {
+  return (
+    head[0] === "-" ||
+    (family === "sh" && head[0] === "+") ||
+    (family === "powershell" && /^\/[A-Za-z]+$/.test(head)) ||
+    (family === "cmd" && head[0] === "/")
+  );
+}
+
+// Finds an inline interpreter program in run text, at most one per rule (the
+// first in the text). Lexical and shell-agnostic, as the step's shell is
+// unknown for most steps: comments are never skipped, and quotes only inside a
+// process substitution's body, on its own line.
+export function inlinePrograms(text) {
+  const source = plainExpressions(text, "0");
+  const n = source.length;
+  const blank = (char) => char === " " || char === "\t";
+  const space = (char) => blank(char) || char === "\n";
+  const restBlank = (from) => {
+    let at = from;
+    while (at < n && blank(source[at])) at++;
+    return at >= n || source[at] === "\n";
+  };
+  // A trailing `\`, `^` or backtick continues the line; a backtick glued to a
+  // word closes a command substitution instead.
+  const continuation = (pos) =>
+    CONTINUATION.has(source[pos]) &&
+    restBlank(pos + 1) &&
+    (source[pos] !== "`" || pos === 0 || space(source[pos - 1]));
+  const continued = (at) => {
+    let back = at - 1;
+    while (back >= 0 && blank(source[back])) back--;
+    return back >= 0 && continuation(back);
+  };
+
+  // Per position: the last `"` and `'` at or after it on its line, and the
+  // next `;`, `|` or `&`. Built once, so the program test is constant time.
+  let lastDouble;
+  let lastSingle;
+  let nextSpecial;
+  const quotedProgram = (start) => {
+    const at = source[start] === "$" ? start + 1 : start;
+    const quote = source[at];
+    if (quote !== '"' && quote !== "'") return false;
+    if (!lastDouble) {
+      lastDouble = new Int32Array(n + 1);
+      lastSingle = new Int32Array(n + 1);
+      nextSpecial = new Int32Array(n + 1);
+      let double = -1;
+      let single = -1;
+      let special = n;
+      lastDouble[n] = -1;
+      lastSingle[n] = -1;
+      nextSpecial[n] = n;
+      for (let k = n - 1; k >= 0; k--) {
+        const char = source[k];
+        if (char === "\n") {
+          double = -1;
+          single = -1;
+        } else if (char === '"' && double < 0) double = k;
+        else if (char === "'" && single < 0) single = k;
+        if (char === ";" || char === "|" || char === "&") special = k;
+        lastDouble[k] = double;
+        lastSingle[k] = single;
+        nextSpecial[k] = special;
+      }
+    }
+    const close = (quote === '"' ? lastDouble : lastSingle)[at + 1];
+    return close < 0 || nextSpecial[at + 1] < close;
+  };
+
+  // Whether the word sits inside an open backtick substitution: an odd number
+  // of backticks before it on its line. Counted in one pass over the text, so
+  // constant time per word.
+  let lineTicks;
+  const openTicks = (pos) => {
+    if (!lineTicks) {
+      lineTicks = new Uint32Array(n + 1);
+      let count = 0;
+      for (let k = 0; k < n; k++) {
+        lineTicks[k] = count;
+        if (source[k] === "\n") count = 0;
+        else if (source[k] === "`") count++;
+      }
+      lineTicks[n] = count;
+    }
+    return lineTicks[pos] % 2 === 1;
+  };
+
+  // Whether a `|` (not `||`; `|&` counts) feeds the word, past its glued path,
+  // blanks, line breaks, line continuations and `NAME=value` words; a long
+  // scan answers yes. A continuation is a `\` directly before a line break, or
+  // a backtick there with a blank or the pipe before it (PowerShell).
+  const joined = (at) =>
+    source[at + 1] === "\n" &&
+    (source[at] === "\\" ||
+      (source[at] === "`" && at > 0 && /[ \t|]/.test(source[at - 1])));
+  const piped = (start) => {
+    const limit = start - PIPE_LOOKBACK;
+    let at = start - 1;
+    while (at >= 0 && !/[ \t\n|;&(){}]/.test(source[at])) {
+      if (--at < limit) return true;
+    }
+    for (;;) {
+      while (at >= 0 && (space(source[at]) || joined(at))) {
+        if (--at < limit) return true;
+      }
+      if (at < 0 || /[|;&(){}]/.test(source[at])) break;
+      let word = at;
+      while (word >= 0 && !space(source[word])) {
+        if (--word < limit) return true;
+      }
+      if (!/^[A-Za-z_]\w*\+?=/.test(source.slice(word + 1, at + 1))) break;
+      at = word;
+    }
+    if (source[at] === "|") return source[at - 1] !== "|";
+    return (
+      source[at] === "&" && source[at - 1] === "|" && source[at - 2] !== "|"
+    );
+  };
+
+  let at = 0;
+  let tokens = 0;
+  // The next token's start, or -1 once the walk's line ends unbroken.
+  const nextToken = () => {
+    while (at < n) {
+      const char = source[at];
+      if (blank(char)) at++;
+      else if (char === "\n") {
+        if (!continued(at)) return -1;
+        at++;
+      } else if (continuation(at)) at++;
+      else break;
+    }
+    if (at >= n) return -1;
+    const start = at;
+    while (at < n && !space(source[at])) at++;
+    return start;
+  };
+
+  const walk = (start, word, family) => {
+    const stdin = STDIN_FAMILIES.has(family);
+    const hit = (rule, message) => ({ rule, message });
+    const cap = () =>
+      hit(INTERPRETER, `gives \`${word}\` more options than this guard reads`);
+    const ended = () =>
+      stdin && piped(start)
+        ? hit(INTERPRETER, `feeds \`${word}\` its program from a pipe`)
+        : null;
+    const lone = () =>
+      hit(
+        INTERPRETER,
+        `feeds \`${word}\` its program from standard input (\`-\`)`,
+      );
+    at = start + word.length;
+    tokens = 0;
+    while (at < n && (source[at] === '"' || source[at] === "'")) at++;
+    if (at < n && !space(source[at]) && !continuation(at)) return ended();
+    const substituted = openTicks(start);
+    // Skips a process substitution whole, through the `)` that closes it on
+    // its own logical line; a quoted or escaped parenthesis counts for
+    // nothing, and the closing `)` ends no command. A line that ends first
+    // ends the walk, as comments and other quoting forms in a body are not
+    // read. Answers "end", "cap" or "".
+    const substitution = (from) => {
+      let depth = 0;
+      let quote = "";
+      for (let pos = from; ; ) {
+        for (; pos < at; pos++) {
+          const char = source[pos];
+          if (substituted && char === "`") return "end";
+          if (quote) {
+            if (char === quote) quote = "";
+            else if (char === "\\" && quote === '"') pos++;
+          } else if (char === "'" || char === '"') quote = char;
+          else if (char === "\\") pos++;
+          else if (char === "(") depth++;
+          else if (char === ")" && --depth === 0) {
+            const rest = source.slice(pos + 1, at);
+            return (substituted && rest.includes("`")) ||
+              TERMINATOR.test(rest.replace(/["'\\`^]/g, ""))
+              ? "end"
+              : "";
+          }
+        }
+        pos = nextToken();
+        if (pos < 0) return "end";
+        if (++tokens > WALK_CAP) return "cap";
+      }
+    };
+    const stopped = (done) => (done === "cap" ? cap() : ended());
+    let pending = false;
+    let skip = false;
+    let dashes = false;
+    for (;;) {
+      const token = nextToken();
+      if (token < 0) return ended();
+      if (++tokens > WALK_CAP) return cap();
+      // Inside an open backtick substitution, a backtick in a token closes it:
+      // what follows belongs to the outer command, as after a `)`.
+      const raw = source.slice(token, at);
+      const tick = substituted ? raw.indexOf("`") : -1;
+      const clean = (tick < 0 ? raw : raw.slice(0, tick)).replace(
+        /["'\\`^]/g,
+        "",
+      );
+      const opens = /^[<>]\(/.test(raw);
+      if (skip) {
+        skip = false;
+        const done = opens
+          ? substitution(token)
+          : tick >= 0 || TERMINATOR.test(clean)
+            ? "end"
+            : "";
+        if (done) return stopped(done);
+        continue;
+      }
+      // A process substitution is a pending option's value, else a file
+      // operand, never a redirection.
+      if (pending && opens) {
+        pending = false;
+        const done = substitution(token);
+        if (done) return stopped(done);
+        continue;
+      }
+      if (!pending && /^[<>]\(/.test(clean)) return null;
+      const redirect = REDIRECTION.exec(clean);
+      if (redirect) {
+        if (stdin && /^\d*<</.test(clean)) {
+          return hit(
+            INTERPRETER,
+            `feeds \`${word}\` its program from a here-document`,
+          );
+        }
+        // A terminator after the operator (its own `&` aside) ends the command.
+        const target = clean.slice(redirect[0].length);
+        if (tick >= 0 || TERMINATOR.test(target)) return ended();
+        skip = target === "";
+        continue;
+      }
+      let cut = clean.search(TERMINATOR);
+      if (cut < 0 && tick >= 0) cut = clean.length;
+      const head = cut < 0 ? clean : clean.slice(0, cut);
+      // After `--` the next word is the script; with none, or `-`, the
+      // interpreter still reads standard input.
+      if (dashes) {
+        if (head === "-" && stdin) return lone();
+        if (head !== "") return null;
+        if (cut >= 0) return ended();
+        continue;
+      }
+      if (head !== "" && isOption(family, head)) {
+        if (head === "--") {
+          if (cut >= 0) return ended();
+          dashes = true;
+          continue;
+        }
+        if (head === "-") return stdin ? lone() : null;
+        const flag = head.split("=")[0];
+        const rule = optionRule(family, head);
+        if (rule === "eval") {
+          return hit(
+            INTERPRETER,
+            `hands \`${word}\` an inline program (\`${flag}\`)`,
+          );
+        }
+        if (rule === "stop") return null;
+        if (rule === "program") {
+          if (cut >= 0) return null;
+          // A shell takes its program after its other options (and `-o`'s
+          // value), each counted toward the token cap.
+          let value = false;
+          for (;;) {
+            const program = nextToken();
+            if (program < 0) return null;
+            if (++tokens > WALK_CAP) return cap();
+            if (family === "sh") {
+              const next = source.slice(program, at).replace(/["'\\`^]/g, "");
+              if (value) {
+                value = false;
+                continue;
+              }
+              if (next[0] === "-" || next[0] === "+") {
+                value = /^[-+][oO]$/.test(next);
+                continue;
+              }
+            }
+            return quotedProgram(program)
+              ? hit(
+                  SHELL_PROGRAM,
+                  `hands \`${word} ${flag}\` a multi-statement program`,
+                )
+              : null;
+          }
+        }
+        pending = family !== "cmd" && !head.includes("=");
+      } else if (head !== "") {
+        if (family === "deno" && head === "eval") {
+          return hit(
+            INTERPRETER,
+            `hands \`${word}\` an inline program (\`eval\`)`,
+          );
+        }
+        if (family === "powershell" && quotedProgram(token)) {
+          return hit(
+            SHELL_PROGRAM,
+            `hands \`${word}\` a multi-statement program as a bare argument`,
+          );
+        }
+        if (!pending) return null;
+        pending = false;
+      }
+      if (cut >= 0) return ended();
+    }
+  };
+
+  const found = [];
+  const recorded = new Set();
+  for (const match of source.matchAll(INTERPRETER_WORD)) {
+    if (recorded.size === 2) break;
+    const family = familyOf(match[0]);
+    if (recorded.has(INTERPRETER) && !SHELL_PROGRAM_FAMILIES.has(family)) {
+      continue;
+    }
+    const hit = walk(match.index, match[0], family);
+    if (hit && !recorded.has(hit.rule)) {
+      recorded.add(hit.rule);
+      found.push(hit);
+    }
+  }
+  return found;
+}
+
+// A `shell:` is plain when its command (GitHub's first whitespace-delimited
+// word) is a plain shell, no interpreter word follows it, and the scan finds
+// no inline program in it, so GitHub's own templates pass.
+function plainShell(shell) {
+  const first = shell.trim().split(/\s+/)[0];
+  const name = first
+    .replace(/^.*[\\/]/, "")
+    .toLowerCase()
+    .replace(/\.exe$/, "");
+  return (
+    PLAIN_SHELLS.has(name) &&
+    !INTERPRETER_TEST.test(shell.trim().slice(first.length)) &&
+    inlinePrograms(shell).length === 0
+  );
 }
 
 class Unreadable extends Error {
@@ -666,13 +1212,19 @@ const oneLine = (text) => String(text).replace(/\s+/g, " ").trim();
 
 const USES = /^([^/@\s]+)\/([^/@\s]+)(\/[^@\s]*)?(?:@(\S*))?$/;
 
-export function verdict(files, nodeVersion, exempt = EXEMPT) {
+export function verdict(
+  files,
+  nodeVersion,
+  exempt = EXEMPT,
+  inlineExempt = INLINE_EXEMPT,
+) {
   const raw = [];
   const nodeJobs = [];
   const actions = new Map();
   const VISITING = Symbol("visiting");
   let timedJobs = 0;
   let setupSteps = 0;
+  let runSteps = 0;
   const add = (file, line, rule, message, fix, site = file) =>
     raw.push({ file, line, rule, message: oneLine(message), fix, site });
 
@@ -876,10 +1428,38 @@ export function verdict(files, nodeVersion, exempt = EXEMPT) {
     let ungatedWhy = "";
     let setupAfter = 0;
     let anyNode = false;
+    // A step is exempted by its literal name, unique within this walk, so an
+    // inserted step never re-points an entry.
+    const nameOf = (step) => {
+      const name = isMap(step) ? step.entries.get("name") : undefined;
+      return name?.kind === "scalar" &&
+        LITERAL.has(name.style) &&
+        name.value !== "" &&
+        !name.value.includes("${{")
+        ? name.value
+        : undefined;
+    };
+    const names = new Map();
+    for (const step of steps.items) {
+      const name = nameOf(step);
+      if (name !== undefined) names.set(name, (names.get(name) ?? 0) + 1);
+    }
     for (const [index, step] of steps.items.entries()) {
       const number = index + 1;
       const line = steps.lines[index];
       const where = `${label} step ${number}`;
+      const name = nameOf(step);
+      const stepSite =
+        name !== undefined && names.get(name) === 1 ? `${site}#${name}` : null;
+      const inline = (rule, message) =>
+        add(
+          file,
+          line,
+          rule,
+          `${where} ${message}`,
+          INLINE_FIXES[rule] + exemptHint(stepSite),
+          stepSite,
+        );
       if (!isMap(step)) {
         throw new Unreadable(
           line,
@@ -944,6 +1524,16 @@ export function verdict(files, nodeVersion, exempt = EXEMPT) {
         nodeRun =
           runsNode(run.value) ||
           (stepShell !== undefined && runsNode(stepShell));
+        runSteps++;
+        for (const program of inlinePrograms(run.value)) {
+          inline(program.rule, program.message);
+        }
+        if (stepShell !== undefined && !plainShell(stepShell)) {
+          inline(
+            "interpreter-shell",
+            `runs under \`shell: ${stepShell}\`, which is not a plain shell (bash, sh, pwsh, powershell, cmd)`,
+          );
+        }
       } else {
         if (uses.kind !== "scalar" || !LITERAL.has(uses.style) || !uses.value) {
           throw new Unreadable(
@@ -963,6 +1553,13 @@ export function verdict(files, nodeVersion, exempt = EXEMPT) {
             throw new Unreadable(line, `unparsable uses ${target} in ${where}`);
           const action = `${parts[1]}/${parts[2]}`.toLowerCase();
           const parsed = { ref: parts[4], subpath: parts[3] };
+          // Its `script:` input is the action's program, whatever `with:` holds.
+          if (action === "actions/github-script") {
+            inline(
+              "inline-github-script",
+              "runs an inline `script:` through actions/github-script",
+            );
+          }
           if (action === "actions/setup-node" && !parsed.subpath) {
             refuseBackground();
             setupSteps++;
@@ -1292,11 +1889,16 @@ export function verdict(files, nodeVersion, exempt = EXEMPT) {
   }
 
   const waivable = new Set();
+  const inlineWaivable = new Set();
   const findings = [];
   for (const { site, ...finding } of raw) {
     if (WAIVABLE.has(finding.rule)) {
       waivable.add(site);
       if (exempt.has(site)) continue;
+    }
+    if (INLINE_WAIVABLE.has(finding.rule) && site !== null) {
+      inlineWaivable.add(site);
+      if (inlineExempt.has(site)) continue;
     }
     findings.push(finding);
   }
@@ -1321,6 +1923,27 @@ export function verdict(files, nodeVersion, exempt = EXEMPT) {
       });
     }
   }
+  for (const [site, reason] of inlineExempt) {
+    const file = String(site).split("#")[0];
+    if (typeof reason !== "string" || !reason.trim()) {
+      findings.push({
+        file,
+        line: 1,
+        rule: "inline-exempt-reason",
+        message: `the inline exemption for ${site} gives no reason`,
+        fix: "say why this step may carry an inline program",
+      });
+    }
+    if (!inlineWaivable.has(site)) {
+      findings.push({
+        file,
+        line: 1,
+        rule: "inline-exempt-stale",
+        message: `the inline exemption for ${site} waives nothing`,
+        fix: "remove the INLINE_EXEMPT entry",
+      });
+    }
+  }
   findings.sort(
     (a, b) =>
       (a.file < b.file ? -1 : a.file > b.file ? 1 : 0) ||
@@ -1335,6 +1958,7 @@ export function verdict(files, nodeVersion, exempt = EXEMPT) {
     timedJobs,
     files: files.size,
     setupSteps,
+    runSteps,
   };
 }
 
@@ -1405,7 +2029,7 @@ function main() {
     const result = verdict(files, nodeVersion);
     if (result.ok) {
       process.stdout.write(
-        `workflow-node-setup: OK ${result.nodeJobs.length} jobs run node, each after setup-node from .node-version; ${result.timedJobs} jobs carry timeout-minutes (${result.files} files)\n`,
+        `workflow-node-setup: OK ${result.nodeJobs.length} jobs run node, each after setup-node from .node-version; ${result.timedJobs} jobs carry timeout-minutes; ${result.runSteps} run steps read for inline interpreter programs (${result.files} files)\n`,
       );
       return;
     }

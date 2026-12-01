@@ -80,7 +80,7 @@ jobs:
       - name: Record-scoped pending reads
         run: node scripts/check-reused-view-pending.mjs
 
-      - name: Workflow Node setup and job timeouts
+      - name: Workflow Node setup, job timeouts and inline programs
         run: node scripts/check-workflow-node-setup.mjs
 
       # Negative controls for the scanners themselves — their worst failure is a
