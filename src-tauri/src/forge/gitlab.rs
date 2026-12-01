@@ -16702,7 +16702,7 @@ mod tests {
         let rows = chain_of(&[(7, "feat-a", "main"), (8, "feat-b", "feat-a")]);
         assert_eq!(
             rows,
-            vec![(7, "mr-7".to_string(), 1, 2), (8, "mr-7".to_string(), 2, 2),]
+            vec![(7, "mr-7".to_string(), 1, 2), (8, "mr-7".to_string(), 2, 2)]
         );
         // Three deep, and list order must not matter.
         let rows = chain_of(&[

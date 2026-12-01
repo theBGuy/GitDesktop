@@ -1834,7 +1834,7 @@ mod tests {
                 &[FieldValueUpdate::Number {
                     field_id: "points".into(),
                     number
-                },],
+                }],
                 &[]
             )
             .is_err());
@@ -2909,7 +2909,7 @@ mod tests {
                 &[FieldValueUpdate::Number {
                     field_id: "points".into(),
                     number
-                },],
+                }],
                 &[]
             )
             .is_err());

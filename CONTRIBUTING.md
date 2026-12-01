@@ -87,11 +87,11 @@ for every worktree that no longer exists.
 We use **Biome** for both formatting and linting the frontend — there is no
 separate Prettier/ESLint step. Run `pnpm lint` before committing.
 
-Rust is formatted with **rustfmt**: run `cargo fmt --manifest-path
-src-tauri/Cargo.toml` before committing Rust changes. CI checks the whole
-crate and fails a PR that isn't `cargo fmt`-clean. In a checkout that other
-sessions or agents also work in, run it with `--check` and format only the
-files you edited with
+Rust is formatted with **rustfmt**: run
+`cargo fmt --manifest-path src-tauri/Cargo.toml` before committing Rust
+changes. CI checks the whole crate and fails a PR that isn't
+`cargo fmt`-clean. In a checkout that other sessions or agents also work in,
+run it with `--check` and format only the files you edited with
 `rustfmt --edition 2021 --config skip_children=true <file>`.
 
 ## Project layout

@@ -937,7 +937,8 @@ pub(crate) mod tests {
         assert!(fold_legacy_key(&mut store, identity, legacy));
         let arr = store[identity].as_array().unwrap();
         assert_eq!(arr.len(), 2); // shared (kept once) + wt-only
-                                  // Identity's own copy of the shared id won — not the legacy one.
+
+        // Identity's own copy of the shared id won — not the legacy one.
         assert_eq!(arr[0]["from"], "identity");
         assert_eq!(arr[1]["id"], "wt-only");
         assert!(!store.contains_key(legacy));

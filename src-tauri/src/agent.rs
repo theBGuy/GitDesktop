@@ -5918,8 +5918,9 @@ async fn stream_agent(
         .stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-                                     // The child leads its own process group on unix, and `tree` below holds its job on
-                                     // Windows: together they are how a kill reaches what the CLI spawned.
+
+    // The child leads its own process group on unix, and `tree` below holds its job on
+    // Windows: together they are how a kill reaches what the CLI spawned.
     crate::proc_tree::TreeGuard::prepare(&mut cmd);
     cmd.kill_on_drop(true);
 
@@ -5957,8 +5958,9 @@ async fn stream_agent(
     let stdout = child.stdout.take().expect("stdout was piped");
     let mut lines = BufReader::new(stdout).lines();
 
-    let mut last_message = String::new(); // codex: accumulates the final message
-                                          // claude: per-tool-call streamed input JSON, keyed by content-block index.
+    // codex: accumulates the final message
+    let mut last_message = String::new();
+    // claude: per-tool-call streamed input JSON, keyed by content-block index.
     let mut claude_tool_inputs: std::collections::HashMap<i64, (String, String)> =
         std::collections::HashMap::new();
     // opencode: the final step's text, so `Done` carries the answer, not narration.

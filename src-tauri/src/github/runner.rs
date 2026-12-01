@@ -3143,7 +3143,7 @@ mod tests {
                     generation,
                 );
                 assert!(
-                    !gate.apply_probe(&key, reading, at_record, RATE_NOW + 2, 7, generation,),
+                    !gate.apply_probe(&key, reading, at_record, RATE_NOW + 2, 7, generation),
                     "a stale probe must not remove a newer hold"
                 );
                 let entry = &gate.entries[&key];
@@ -3181,7 +3181,7 @@ mod tests {
         assert_eq!(gate.entries[&key].until, RATE_NOW + 1800);
         assert_eq!(gate.entries[&key].recheck_at, RATE_NOW + 300);
         assert_eq!(gate.verdict(&key, RATE_NOW + 300, 7), Verdict::Recheck);
-        assert!(gate.apply_probe(&key, Some((4000, 0)), false, RATE_NOW + 300, 7, generation,));
+        assert!(gate.apply_probe(&key, Some((4000, 0)), false, RATE_NOW + 300, 7, generation));
         assert!(!gate.entries.contains_key(&key));
     }
 

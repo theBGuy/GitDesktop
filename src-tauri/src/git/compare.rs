@@ -2087,7 +2087,8 @@ mod tests {
         // Older/alternate phrasing.
         assert!(is_unknown_option("error: unknown switch `m'"));
         assert!(is_unknown_option("USAGE: GIT GREP ...")); // case-insensitive
-                                                           // A genuine grep failure must NOT be mistaken for a version issue.
+
+        // A genuine grep failure must NOT be mistaken for a version issue.
         assert!(!is_unknown_option(
             "fatal: ambiguous argument 'nope': unknown revision or path not in the working tree"
         ));

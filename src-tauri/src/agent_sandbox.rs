@@ -2406,8 +2406,9 @@ mod tests {
         let a = test_container_name("C:\\repos\\wt");
         assert!(a.starts_with("gd-test-"));
         assert_eq!(a.len(), "gd-test-".len() + 16); // 16 hex chars
-                                                    // Deterministic across calls, and Windows/POSIX + case variants collapse
-                                                    // to the same name (so re-opening Test finds the same container).
+
+        // Deterministic across calls, and Windows/POSIX + case variants collapse
+        // to the same name (so re-opening Test finds the same container).
         assert_eq!(a, test_container_name("C:\\repos\\wt"));
         assert_eq!(a, test_container_name("c:/repos/wt"));
         // Different worktrees get different names.
@@ -2436,7 +2437,8 @@ mod tests {
         assert!(df.contains("@anthropic-ai/claude-code"));
         assert!(df.contains("@openai/codex"));
         assert!(df.contains("ca-certificates")); // TLS roots, else the agents fail
-                                                 // A codex-only image omits the claude package + its dotdir.
+
+        // A codex-only image omits the claude package + its dotdir.
         let codex_only = render_dockerfile("22", &["codex".into()]).unwrap();
         assert!(codex_only.contains("FROM node:22-slim"));
         assert!(codex_only.contains("@openai/codex"));
@@ -2879,7 +2881,8 @@ mod tests {
         assert!(t.starts_with("gitdesktop-agent-custom:"));
         assert_eq!(t.len(), "gitdesktop-agent-custom:".len() + 16); // 16 hex chars
         assert_eq!(t, derived_tag("sha256:abc", df)); // deterministic
-                                                      // A changed Dockerfile OR a rebuilt base (new id) yields a different tag.
+
+        // A changed Dockerfile OR a rebuilt base (new id) yields a different tag.
         assert_ne!(
             t,
             derived_tag("sha256:abc", "FROM gitdesktop-agent:latest\nRUN y\n")

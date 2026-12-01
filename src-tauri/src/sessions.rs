@@ -804,7 +804,8 @@ mod tests {
         assert_eq!(s.head_hash, "c1");
         assert_eq!(s.model, "sonnet"); // meta last-wins
         assert_eq!(s.effort, "high"); // effort meta folds like model
-                                      // a model-only meta then a resume-id-only meta each apply their own field
+
+        // a model-only meta then a resume-id-only meta each apply their own field
         assert_eq!(s.native_session_id.as_deref(), Some("thread-xyz"));
         assert!(s.kept);
         assert!(!s.running);
