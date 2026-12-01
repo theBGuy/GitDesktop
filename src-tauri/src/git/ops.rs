@@ -17,6 +17,7 @@ use crate::git::runner::{
 use crate::git::types::{
     CommitDate, FileDiff, RebaseStop, RepoOpState, RewriteStep, StashEntry, TagInfo,
 };
+use crate::git::worktree::{list_worktree_records, WorktreeRecord};
 use crate::oplog::{ClaimRenewal, ClaimSettle, CloseOutcome, FinishClaim};
 use crate::state::AppState;
 
@@ -4214,56 +4215,30 @@ async fn remove_resolve_worktree(state: &AppState, repo_path: &str, worktree_pat
     let _ = run_git_worktree_admin(state, repo_path, &["worktree", "prune"], DEFAULT_TIMEOUT).await;
 }
 
-/// Parses `git worktree list --porcelain` into the checked-out branch name of
-/// each stanza — the only field `finalize_base` needs. Each stanza starts with a
-/// `worktree <path>` line and carries a `branch refs/heads/<name>` line unless it
-/// is `detached`; a detached stanza (like our resolve worktree) yields an empty
-/// string, so it never matches `base`. Blank lines separate stanzas.
-pub(crate) fn parse_worktree_branches(porcelain: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for line in porcelain.lines() {
-        // Only a stray CR is stripped: a branch name may end in non-ASCII whitespace.
-        let line = line.trim_end_matches('\r');
-        if line.starts_with("worktree ") {
-            // A new stanza — default its branch to empty (detached) until a
-            // `branch` line fills it in.
-            out.push(String::new());
-        } else if let Some(b) = line.strip_prefix("branch ") {
-            if let Some(cur) = out.last_mut() {
-                *cur = b.strip_prefix("refs/heads/").unwrap_or(b).to_string();
-            }
-        }
-    }
-    out
+/// The listed worktrees' paths, in list order.
+fn listed_paths(records: Vec<WorktreeRecord>) -> Vec<String> {
+    records.into_iter().map(|r| r.path).collect()
 }
 
-/// The `worktree <path>` line of every stanza in `git worktree list --porcelain`,
-/// in list order.
-pub(crate) fn parse_worktree_paths(porcelain: &str) -> Vec<String> {
-    // Only a stray CR is stripped: a path may end in whitespace, ASCII or not.
-    porcelain
-        .lines()
-        .filter_map(|line| line.trim_end_matches('\r').strip_prefix("worktree "))
-        .map(str::to_string)
-        .collect()
-}
-
-/// The worktree checking `branch` out, from one `worktree list --porcelain` read.
-/// Both parsers emit one entry per stanza in list order, so the zip pairs each path
-/// with its own branch; a detached stanza (our resolve worktrees) carries an empty name
+/// The worktree checking `branch` out, from one listing. Each candidate's path and branch
+/// come from the same record; a detached record (our resolve worktrees) carries no branch
 /// and never matches. This checkout is listed too, so a caller whose own checkout holds
 /// `branch` routes to that tree. A holder matches by
 /// [`holds_branch`](crate::git::branches::holds_branch).
-async fn worktree_holding(porcelain: &str, repo_path: &str, branch: &str) -> Option<String> {
+async fn worktree_holding(
+    records: &[WorktreeRecord],
+    repo_path: &str,
+    branch: &str,
+) -> Option<String> {
     use crate::git::branches::{eq_ignoring_case, holds_branch};
-    let candidates: Vec<(String, String)> = parse_worktree_paths(porcelain)
-        .into_iter()
-        .zip(parse_worktree_branches(porcelain))
+    let candidates: Vec<(&str, &str)> = records
+        .iter()
+        .map(|r| (r.path.as_str(), r.branch_name()))
         .filter(|(_, b)| eq_ignoring_case(b, branch))
         .collect();
     for (path, holder) in candidates {
-        if holds_branch(repo_path, &holder, branch).await {
-            return Some(path);
+        if holds_branch(repo_path, holder, branch).await {
+            return Some(path.to_string());
         }
     }
     None
@@ -4541,15 +4516,8 @@ async fn refuse_unheld_twin(repo_path: &str, branch: &str, current: &str) -> App
     if is_current_branch(repo_path, current, branch).await? {
         return Ok(());
     }
-    let listed = run_git(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    if worktree_holding(&listed.stdout_lossy(), repo_path, branch)
-        .await
-        .is_some()
+    let listed = list_worktree_records(repo_path).await?;
+    if worktree_holding(&listed, repo_path, branch).await.is_some()
         || (probe_disk && !crate::git::branches::refs_can_alias(repo_path).await)
     {
         return Ok(());
@@ -4593,13 +4561,8 @@ async fn refuse_other_spelling_checkout(
         }
         return Ok(());
     }
-    let listed = run_git(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    let Some(holder) = worktree_holding(&listed.stdout_lossy(), repo_path, branch).await else {
+    let listed = list_worktree_records(repo_path).await?;
+    let Some(holder) = worktree_holding(&listed, repo_path, branch).await else {
         return Ok(());
     };
     let Some(now) = crate::git::branches::current_branch_name(&holder).await? else {
@@ -4757,13 +4720,8 @@ async fn finalize_branch(
 
     // Is `branch` checked out in some OTHER worktree? Our resolve worktree is detached,
     // so it never carries `branch` and is safely excluded.
-    let listed = run_git(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    let mut owning_worktree = worktree_holding(&listed.stdout_lossy(), repo_path, branch).await;
+    let listed = list_worktree_records(repo_path).await?;
+    let mut owning_worktree = worktree_holding(&listed, repo_path, branch).await;
 
     // An update's hidden checkout is never a fast-forward target: advancing `branch`
     // under a running update moves the branch it pinned and kills it at its pin verify.
@@ -4787,14 +4745,8 @@ async fn finalize_branch(
                 if !marker::claim_dead_update_worktree(state, repo_path, &holder).await {
                     return Err(marker::interrupted_update_refusal(branch));
                 }
-                let relisted = run_git(
-                    Some(repo_path),
-                    &["worktree", "list", "--porcelain"],
-                    DEFAULT_TIMEOUT,
-                )
-                .await?;
-                owning_worktree =
-                    worktree_holding(&relisted.stdout_lossy(), repo_path, branch).await;
+                let relisted = list_worktree_records(repo_path).await?;
+                owning_worktree = worktree_holding(&relisted, repo_path, branch).await;
                 // Another update may hold `branch` by now. Same rule as above, so each
                 // message stays true: a held lock says running, a released one says
                 // interrupted, and an unprovable one routes as it always did.
@@ -6149,13 +6101,8 @@ async fn refuse_session_holder(
     managed_base: &Path,
     session_paths: &std::collections::HashSet<String>,
 ) -> AppResult<()> {
-    let listed = run_git(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    let Some(holder) = worktree_holding(&listed.stdout_lossy(), repo_path, head).await else {
+    let listed = list_worktree_records(repo_path).await?;
+    let Some(holder) = worktree_holding(&listed, repo_path, head).await else {
         return Ok(());
     };
     let update_checkout = Path::new(&holder)
@@ -6236,13 +6183,8 @@ async fn check_resolve_worktree(
     if !leaf {
         return Ok(UpdateWorktree::Foreign);
     }
-    let listed = run_git(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    let paths = parse_worktree_paths(&listed.stdout_lossy());
+    let listed = list_worktree_records(repo_path).await?;
+    let paths = listed_paths(listed);
     let member = |spell: fn(&str) -> String| {
         let p = spell(worktree_path);
         paths.iter().any(|l| spell(l) == p)
@@ -6384,14 +6326,8 @@ where
             }
         }
     }
-    let listed = run_git(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await
-    .ok()?;
-    for candidate in parse_worktree_paths(&listed.stdout_lossy()) {
+    let listed = list_worktree_records(repo_path).await.ok()?;
+    for candidate in listed_paths(listed) {
         if fresh(&candidate) {
             if let Some(found) = probe(candidate).await {
                 return Some(found);
@@ -7167,13 +7103,8 @@ pub(crate) async fn cleanup_orphaned_resolve_worktrees(
     keep_paths: &[String],
     base: &Path,
 ) -> AppResult<()> {
-    let listed = run_git(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    let all = parse_worktree_paths(&listed.stdout_lossy());
+    let listed = list_worktree_records(repo_path).await?;
+    let all = listed_paths(listed);
     let (leaves, left) = sweep_resolve_leaves(base, &all, keep_paths);
     for path in leaves {
         // remove_resolve_worktree is itself best-effort (both git calls swallow
@@ -7352,15 +7283,10 @@ async fn check_pr_resolve_worktree(
     if !is_adoptable_pr_resolve(base, worktree_path) {
         return Ok(PrResolvePath::Refused);
     }
-    let listed = run_git(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
+    let listed = list_worktree_records(repo_path).await?;
     Ok(classify_pr_resolve_path(
         base,
-        &parse_worktree_paths(&listed.stdout_lossy()),
+        &listed_paths(listed),
         worktree_path,
     ))
 }
@@ -7915,31 +7841,24 @@ pub(crate) async fn find_remote_pr_resolve(
     base: &Path,
 ) -> AppResult<Option<RemotePrResolveHandle>> {
     let remote = crate::github::lens_remote(lens)?;
-    let listed = run_git(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
+    let listed = list_worktree_records(repo_path).await?;
     let prefix = pr_resolve_prefix(remote, number);
-    Ok(parse_worktree_paths(&listed.stdout_lossy())
-        .into_iter()
-        .find_map(|p| {
-            if !is_adoptable_pr_resolve(base, &p) {
-                return None;
-            }
-            // The id is the segment AFTER the prefix — this module names these
-            // directories, so it is also the one that reads the name back.
-            let id = std::path::Path::new(&p)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .and_then(|name| name.strip_prefix(&prefix))?
-                .to_string();
-            Some(RemotePrResolveHandle {
-                worktree_path: p,
-                worktree_id: id,
-            })
-        }))
+    Ok(listed_paths(listed).into_iter().find_map(|p| {
+        if !is_adoptable_pr_resolve(base, &p) {
+            return None;
+        }
+        // The id is the segment AFTER the prefix — this module names these
+        // directories, so it is also the one that reads the name back.
+        let id = std::path::Path::new(&p)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|name| name.strip_prefix(&prefix))?
+            .to_string();
+        Some(RemotePrResolveHandle {
+            worktree_path: p,
+            worktree_id: id,
+        })
+    }))
 }
 
 /// Maps a raw git output into a `Result`, turning a non-zero exit into
@@ -10048,6 +9967,7 @@ mod tests {
     };
     use super::*;
     use crate::git::runner::{TestGitEnv, TEST_GIT_HANG_GUARD};
+    use crate::git::worktree::{plain_listing_paths, TEST_PLAIN_LISTING_ARGV};
     // Test-only: the interleave control queues on the lock WITHOUT a wait bound.
     use crate::git::runner::acquire_repo_lock_unbounded;
 
@@ -20751,75 +20671,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parse_worktree_branches_reads_path_and_branch_and_detached() {
-        // Main worktree on a branch, a linked worktree on another branch, and a
-        // DETACHED worktree (no `branch` line → empty branch, like our resolve wt).
-        let porcelain = "\
-worktree C:/repos/app
-HEAD 1111111111111111111111111111111111111111
-branch refs/heads/master
-
-worktree C:/repos/app-feature
-HEAD 2222222222222222222222222222222222222222
-branch refs/heads/feature
-
-worktree C:/data/worktrees/h/gd-resolve-abc
-HEAD 3333333333333333333333333333333333333333
-detached
-";
-        let got = parse_worktree_branches(porcelain);
-        assert_eq!(got.len(), 3);
-        assert_eq!(got[0], "master");
-        assert_eq!(got[1], "feature");
-        // Detached stanza carries no branch — must not match `base` in finalize_base.
-        assert_eq!(got[2], "");
-        // Membership check mirrors finalize_base's "checked out elsewhere" test.
-        assert!(got.iter().any(|b| b == "feature"));
-        assert!(!got.iter().any(|b| b == "nope"));
-    }
-
-    /// A trailing U+00A0 is part of the branch name, so a worktree holding `tr\u{a0}`
-    /// never reads as holding `tr`, nor the reverse.
-    #[test]
-    fn parse_worktree_branches_keeps_non_ascii_whitespace_in_names() {
-        let porcelain = "worktree /x\nHEAD 1111\nbranch refs/heads/tr\u{a0}\n";
-        assert_eq!(
-            parse_worktree_branches(porcelain),
-            vec!["tr\u{a0}".to_string()]
-        );
-    }
-
-    /// The path twin: a trailing U+00A0 stays part of the worktree's path.
-    #[test]
-    fn parse_worktree_paths_keeps_non_ascii_whitespace_in_paths() {
-        let porcelain = "worktree /x/wt\u{a0}\nHEAD 1111\nbranch refs/heads/tr\n";
-        assert_eq!(
-            parse_worktree_paths(porcelain),
-            vec!["/x/wt\u{a0}".to_string()]
-        );
-    }
-
-    #[test]
-    fn parse_worktree_paths_reads_every_stanza_path() {
-        let porcelain = "\
-worktree C:/repos/app
-HEAD 1111
-branch refs/heads/master
-
-worktree C:/data/worktrees/h/gd-resolve-abc
-HEAD 2222
-detached
-";
-        assert_eq!(
-            parse_worktree_paths(porcelain),
-            vec![
-                "C:/repos/app".to_string(),
-                "C:/data/worktrees/h/gd-resolve-abc".to_string(),
-            ]
-        );
-    }
-
     /// `worktree_root_dir` hardcodes the bundle identifier, but the filter that
     /// hides our internal checkouts (`is_session_worktree`'s app-data arm) reads
     /// Tauri's `app_data_dir()`, i.e. `dirs::data_dir()/<identifier>` from
@@ -21043,7 +20894,7 @@ detached
         git(&repo, &["cat-file", "-e", &format!("{base}:feat.txt")]).await;
 
         // No resolve worktree left behind.
-        let wts = git(&repo, &["worktree", "list", "--porcelain"]).await;
+        let wts = git(&repo, &TEST_PLAIN_LISTING_ARGV).await;
         assert!(
             !wts.contains("gd-resolve-"),
             "resolve worktree removed: {wts}"
@@ -21197,8 +21048,8 @@ detached
 
     /// The `gd-pr-resolve-*` entries in `repo`'s worktree registry.
     async fn pr_resolves_listed(repo: &str) -> Vec<String> {
-        let porcelain = git(repo, &["worktree", "list", "--porcelain"]).await;
-        parse_worktree_paths(&porcelain)
+        let porcelain = git(repo, &TEST_PLAIN_LISTING_ARGV).await;
+        plain_listing_paths(&porcelain)
             .into_iter()
             .filter(|p| is_pr_resolve_worktree_path(p))
             .collect()
@@ -21704,7 +21555,7 @@ detached
         assert_ne!(pushed, head_before, "the PR head advanced");
         assert_eq!(rev(&bare, "refs/heads/feature").await, pushed);
 
-        let wts = git(&repo, &["worktree", "list", "--porcelain"]).await;
+        let wts = git(&repo, &TEST_PLAIN_LISTING_ARGV).await;
         assert!(!wts.contains("gd-pr-resolve-"), "worktree removed: {wts}");
     }
 
@@ -21804,8 +21655,8 @@ detached
         assert_eq!(second.worktree_id, first.worktree_id);
         assert!(second.conflicts.iter().any(|p| p == "a.txt"));
 
-        let porcelain = git(&repo, &["worktree", "list", "--porcelain"]).await;
-        let mine = parse_worktree_paths(&porcelain)
+        let porcelain = git(&repo, &TEST_PLAIN_LISTING_ARGV).await;
+        let mine = plain_listing_paths(&porcelain)
             .into_iter()
             .filter(|p| is_pr_resolve_worktree_path(p))
             .count();
@@ -21964,8 +21815,8 @@ detached
 
         // Negative control on the REAL porcelain: an empty keep-set sweeps every
         // orphan the local-PR flow owns — and this worktree is not one of them.
-        let porcelain = git(&repo, &["worktree", "list", "--porcelain"]).await;
-        let all = parse_worktree_paths(&porcelain);
+        let porcelain = git(&repo, &TEST_PLAIN_LISTING_ARGV).await;
+        let all = plain_listing_paths(&porcelain);
         assert!(
             all.iter().any(|p| p.contains("gd-pr-resolve-")),
             "{porcelain}"
@@ -23408,7 +23259,7 @@ detached
     }
 
     async fn resolve_worktree_count(repo: &str) -> usize {
-        git(repo, &["worktree", "list", "--porcelain"])
+        git(repo, &TEST_PLAIN_LISTING_ARGV)
             .await
             .lines()
             .filter(|l| l.starts_with("worktree ") && l.contains("gd-resolve-"))
@@ -23436,8 +23287,8 @@ detached
     /// git's porcelain spelling of `path`, which is what callers hand the cores.
     async fn listed_spelling(repo: &str, path: &str) -> String {
         use crate::git::worktree::canonical_wt_path;
-        let listed = git(repo, &["worktree", "list", "--porcelain"]).await;
-        parse_worktree_paths(&listed)
+        let listed = git(repo, &TEST_PLAIN_LISTING_ARGV).await;
+        plain_listing_paths(&listed)
             .into_iter()
             .find(|p| canonical_wt_path(p) == canonical_wt_path(path))
             .expect("the worktree is listed")
@@ -24170,9 +24021,9 @@ detached
         .await;
         assert_eq!(f.discard_raw(&state, &user_wt, id, &out).await, "discarded");
         assert!(Path::new(&user_wt).join("a.txt").exists(), "left on disk");
-        let listed = git(&f.repo, &["worktree", "list", "--porcelain"]).await;
+        let listed = git(&f.repo, &TEST_PLAIN_LISTING_ARGV).await;
         assert!(
-            is_listed_worktree(&parse_worktree_paths(&listed), &user_wt),
+            is_listed_worktree(&plain_listing_paths(&listed), &user_wt),
             "and still registered"
         );
     }
@@ -24725,8 +24576,8 @@ detached
         }
         assert!(wip.exists(), "the checkout's files are untouched");
         assert_eq!(rev(&victim, "HEAD").await, start_tip);
-        let listed = git(&f.repo, &["worktree", "list", "--porcelain"]).await;
-        let listed = parse_worktree_paths(&listed);
+        let listed = git(&f.repo, &TEST_PLAIN_LISTING_ARGV).await;
+        let listed = plain_listing_paths(&listed);
         assert!(is_listed_worktree(&listed, &victim), "{listed:?}");
         assert_eq!(rev(&f.repo, "feature").await, start_tip);
     }
@@ -24763,8 +24614,7 @@ detached
         update_directory_link(wt, &victim);
         // Control: the spelled form still gives both the shape and the membership, which
         // classified this path Registered before an existing leaf had to resolve to it.
-        let listed =
-            parse_worktree_paths(&git(&f.repo, &["worktree", "list", "--porcelain"]).await);
+        let listed = plain_listing_paths(&git(&f.repo, &TEST_PLAIN_LISTING_ARGV).await);
         let name = format!("gd-resolve-{id}");
         let spelled = normalize_wt_path(&format!("{}/{name}", f.root().display()));
         assert_eq!(normalize_wt_path(wt), spelled);
@@ -26540,7 +26390,7 @@ detached
             Path::new(&victim).join("staged.txt").exists(),
             "nothing was removed"
         );
-        let listed = parse_worktree_paths(&git(&repo, &["worktree", "list", "--porcelain"]).await);
+        let listed = plain_listing_paths(&git(&repo, &TEST_PLAIN_LISTING_ARGV).await);
         assert!(
             is_listed_worktree(&listed, &victim),
             "and it is still registered"
@@ -27230,7 +27080,7 @@ detached
             .unwrap();
         assert_eq!((outcome.removed, outcome.closed), (true, true));
         assert!(!Path::new(&legacy).exists(), "the leaf is removed");
-        let listed = parse_worktree_paths(&git(&repo, &["worktree", "list", "--porcelain"]).await);
+        let listed = plain_listing_paths(&git(&repo, &TEST_PLAIN_LISTING_ARGV).await);
         let name = format!("gd-resolve-{id}");
         assert!(!lists_leaf(&listed, &root, &name), "{listed:?}");
         let entry = journal_entry(&repo, &op).await;
@@ -27261,7 +27111,7 @@ detached
         std::fs::remove_dir_all(&wt).unwrap();
         update_directory_link(&wt, &victim);
         // Control: the link path is still in the registry under its spelled form.
-        let listed = parse_worktree_paths(&git(&repo, &["worktree", "list", "--porcelain"]).await);
+        let listed = plain_listing_paths(&git(&repo, &TEST_PLAIN_LISTING_ARGV).await);
         let name = format!("gd-resolve-{id}");
         assert!(lists_leaf(&listed, &root, &name), "{listed:?}");
 
@@ -27643,7 +27493,7 @@ detached
             !Path::new(&orphan).exists(),
             "the orphan under the root is removed"
         );
-        let listed = git(&repo, &["worktree", "list", "--porcelain"]).await;
+        let listed = git(&repo, &TEST_PLAIN_LISTING_ARGV).await;
         assert!(listed.contains("gd-resolve-mine"), "{listed}");
     }
 
@@ -27674,7 +27524,7 @@ detached
         std::fs::remove_dir_all(&relinked).unwrap();
         update_directory_link(&relinked, &victim);
         // Control: the link is still listed and passes the sweep's shape and keep filters.
-        let listed = parse_worktree_paths(&git(&repo, &["worktree", "list", "--porcelain"]).await);
+        let listed = plain_listing_paths(&git(&repo, &TEST_PLAIN_LISTING_ARGV).await);
         let (link_name, plain_name) = ("gd-resolve-0123456789ab", "gd-resolve-ba9876543210");
         assert!(lists_leaf(&listed, &root, link_name), "{listed:?}");
         let picked = orphaned_resolve_worktrees(&wt_base, &listed, &[]);
@@ -27699,7 +27549,7 @@ detached
             "staged.txt",
             "the checkout and its staged file stand"
         );
-        let listed = parse_worktree_paths(&git(&repo, &["worktree", "list", "--porcelain"]).await);
+        let listed = plain_listing_paths(&git(&repo, &TEST_PLAIN_LISTING_ARGV).await);
         assert!(is_listed_worktree(&listed, &victim), "{listed:?}");
         // No removal was aimed at the link: it and its registry entry stay as they were.
         assert!(
@@ -27723,7 +27573,7 @@ detached
             .to_string_lossy()
             .into_owned();
         git(&repo, &["worktree", "add", "--detach", &legacy, "HEAD"]).await;
-        let listed = parse_worktree_paths(&git(&repo, &["worktree", "list", "--porcelain"]).await);
+        let listed = plain_listing_paths(&git(&repo, &TEST_PLAIN_LISTING_ARGV).await);
         let name = format!("gd-resolve-{id}");
         assert!(lists_leaf(&listed, &root, &name), "{listed:?}");
         let picked = orphaned_resolve_worktrees(&wt_base, &listed, &[]);
@@ -27746,7 +27596,7 @@ detached
             .unwrap();
 
         assert!(!Path::new(&legacy).exists(), "the uuid leaf is removed");
-        let listed = parse_worktree_paths(&git(&repo, &["worktree", "list", "--porcelain"]).await);
+        let listed = plain_listing_paths(&git(&repo, &TEST_PLAIN_LISTING_ARGV).await);
         assert!(!lists_leaf(&listed, &root, &name), "{listed:?}");
     }
 
@@ -27903,7 +27753,7 @@ detached
 
         // Nothing was created on disk.
         assert!(!root.exists(), "no worktree root created");
-        let wts = git(&repo, &["worktree", "list", "--porcelain"]).await;
+        let wts = git(&repo, &TEST_PLAIN_LISTING_ARGV).await;
         assert!(!wts.contains("gd-pr-resolve-"), "{wts}");
         assert!(dir.path().join("a.txt").exists(), "the tree is untouched");
     }
@@ -31383,7 +31233,7 @@ detached
             run_git_raw(Some(&wt), start, TEST_GIT_HANG_GUARD)
                 .await
                 .unwrap();
-            let listed = git(&repo, &["worktree", "list", "--porcelain"]).await;
+            let listed = list_worktree_records(&repo).await.unwrap();
             assert!(
                 worktree_holding(&listed, &repo, "feat").await.is_none(),
                 "fixture sanity: the {op} detached the worktree"
@@ -31438,7 +31288,7 @@ detached
             .await
             .unwrap();
         assert_eq!(rebase_head_code(&wt).await, 0, "fixture sanity: stopped");
-        let listed = git(&repo, &["worktree", "list", "--porcelain"]).await;
+        let listed = list_worktree_records(&repo).await.unwrap();
         assert!(
             worktree_holding(&listed, &repo, "feat").await.is_none(),
             "fixture sanity: the rebase detached the worktree"
@@ -31620,7 +31470,7 @@ detached
         if !linked {
             return repo.to_string();
         }
-        let listed = git(repo, &["worktree", "list", "--porcelain"]).await;
+        let listed = list_worktree_records(repo).await.unwrap();
         worktree_holding(&listed, repo, "feat")
             .await
             .expect("fixture sanity: the sibling holds feat")
@@ -31803,7 +31653,7 @@ detached
             .await
             .unwrap()
             .unwrap();
-        let listed = git(&repo, &["worktree", "list", "--porcelain"]).await;
+        let listed = list_worktree_records(&repo).await.unwrap();
         let holder = worktree_holding(&listed, &repo, "feat")
             .await
             .expect("fixture sanity: the sibling holds feat");
@@ -31875,7 +31725,7 @@ detached
         };
         assert_ne!(head_read(wt.clone()).await, 0, "fixture sanity: unborn");
         assert!(crate::git::branches::refs_can_alias(&repo).await);
-        let listed = git(&repo, &["worktree", "list", "--porcelain"]).await;
+        let listed = list_worktree_records(&repo).await.unwrap();
         let holder = worktree_holding(&listed, &repo, "chore/z")
             .await
             .expect("fixture sanity: the sibling holds chore/z");

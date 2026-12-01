@@ -834,21 +834,14 @@ async fn remove_update_leftover(repo_path: &str, root: &Path, stem: &str) -> boo
 /// registered: the marker pair then survives for the retry rather than going on a guess.
 async fn still_registered(repo_path: &str, dir: &Path) -> bool {
     use crate::git::worktree::{canonical_wt_path, normalize_wt_path};
-    let listed = match run_git_raw(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await
-    {
-        Ok(out) if out.code == 0 => out.stdout_lossy(),
-        _ => return true,
+    let Ok(listed) = crate::git::worktree::list_worktree_records(repo_path).await else {
+        return true;
     };
     let dir = dir.to_string_lossy();
     let (canon, norm) = (canonical_wt_path(&dir), normalize_wt_path(&dir));
-    crate::git::ops::parse_worktree_paths(&listed)
+    listed
         .iter()
-        .any(|path| canonical_wt_path(path) == canon || normalize_wt_path(path) == norm)
+        .any(|r| canonical_wt_path(&r.path) == canon || normalize_wt_path(&r.path) == norm)
 }
 
 /// The claim decision: which `gd-update-<stem>` leftovers under `root` a sweep may
@@ -1137,7 +1130,8 @@ mod tests {
                 root.join(format!("{stem}.json")),
             ]
         };
-        let listed = || async { git(&repo_s, &["worktree", "list", "--porcelain"]).await };
+        let listed =
+            || async { git(&repo_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await };
 
         let registered = |stem: &'static str, branch: &'static str| {
             let (repo_s, root) = (repo_s.clone(), root.clone());
@@ -1427,7 +1421,7 @@ mod tests {
             "the marker pair is gone with it"
         );
         assert!(
-            !git(&repo_s, &["worktree", "list", "--porcelain"])
+            !git(&repo_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV)
                 .await
                 .contains("gd-update-crashed"),
             "and its admin entry is pruned"

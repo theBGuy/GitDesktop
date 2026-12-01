@@ -166,13 +166,8 @@ pub async fn git_worktree_create(
 /// session worktrees left by a crash so they can be cleaned up.
 #[tauri::command]
 pub async fn git_worktree_list(repo_path: String) -> AppResult<Vec<WorktreeInfo>> {
-    let out = run_git(
-        Some(&repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    Ok(parse_worktree_list(&out.stdout_lossy()))
+    let records = list_worktree_records(&repo_path).await?;
+    Ok(worktree_infos(&records))
 }
 
 /// Prunes stale worktree admin entries ONLY IF the admin domain is free right now.
@@ -248,30 +243,27 @@ async fn list_user_worktrees_impl(
     if prune {
         prune_worktrees_if_free(state, repo_path).await;
     }
-    let out = run_git(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    let raw = parse_worktree_porcelain(&out.stdout_lossy());
+    let raw = list_worktree_records(repo_path).await?;
 
     let user = raw
         .into_iter()
         .enumerate()
-        .filter(|(_, w)| !w.prunable)
+        .filter(|(_, w)| w.prunable.is_none())
         // The main worktree (index 0) is never a session worktree; keep it
         // unconditionally so the user can always switch back to it.
         .filter(|(i, w)| *i == 0 || !is_session_worktree(w, session_paths, app_data_root))
-        .map(|(i, w)| UserWorktree {
-            is_main: i == 0,
-            is_detached: w.detached,
-            is_locked: w.locked.is_some(),
-            lock_reason: w.locked.unwrap_or_default(),
-            last_activity_ms: worktree_last_activity_ms(&w.path),
-            path: w.path,
-            branch: w.branch,
-            head: w.head,
+        .map(|(i, w)| {
+            let branch = w.branch_name().to_string();
+            UserWorktree {
+                is_main: i == 0,
+                is_detached: w.detached,
+                is_locked: w.locked.is_some(),
+                lock_reason: w.locked.unwrap_or_default(),
+                last_activity_ms: worktree_last_activity_ms(&w.path),
+                path: w.path,
+                branch,
+                head: w.head.unwrap_or_default(),
+            }
         })
         .collect();
     Ok(user)
@@ -548,20 +540,14 @@ fn strip_verbatim(resolved: &str) -> String {
 /// failed, cannot remove working tree: '<path>/.git' does not exist"). With the
 /// directory fully gone git's own remove succeeds and this never has to arbitrate.
 async fn worktree_is_registered(repo_path: &str, path: &str) -> bool {
-    let out = run_git_raw(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await;
-    match out {
-        Ok(out) if out.code == 0 => {
+    match list_worktree_records(repo_path).await {
+        Ok(records) => {
             let target = canonical_wt_path(path);
-            parse_worktree_porcelain(&out.stdout_lossy())
+            records
                 .iter()
-                .any(|w| canonical_wt_path(&w.path) == target && !w.prunable)
+                .any(|w| canonical_wt_path(&w.path) == target && w.prunable.is_none())
         }
-        _ => true,
+        Err(_) => true,
     }
 }
 
@@ -986,64 +972,180 @@ pub async fn git_worktree_resume(
     Ok(())
 }
 
-/// One `git worktree list --porcelain` stanza, with the extra attributes the
-/// user-facing manager needs (the agent `WorktreeInfo` path ignores these).
-#[derive(Default)]
-struct RawWorktree {
-    path: String,
-    head: String,
-    branch: String,
-    detached: bool,
-    /// `Some(reason)` when locked (reason may be ""); `None` when unlocked.
-    locked: Option<String>,
-    /// git considers this entry stale (its directory is gone) — hide it.
-    prunable: bool,
+/// One `git worktree list --porcelain` record: every field comes from the same
+/// record, so a path can never be paired with another worktree's branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WorktreeRecord {
+    pub(crate) path: String,
+    /// The `HEAD <oid>` value; `None` for a bare entry.
+    pub(crate) head: Option<String>,
+    /// The `branch <ref>` value, raw (`refs/heads/` kept); `None` when detached or bare.
+    pub(crate) branch: Option<String>,
+    pub(crate) detached: bool,
+    pub(crate) bare: bool,
+    /// `Some("")` for a bare `locked`. Raw under `-z`; git's printed text (c-quoted
+    /// when the reason holds unsafe bytes) from the plain fallback, never unquoted.
+    pub(crate) locked: Option<String>,
+    /// `Some("")` for a bare `prunable`.
+    pub(crate) prunable: Option<String>,
 }
 
-/// Parses `git worktree list --porcelain` into one `RawWorktree` per stanza,
-/// reading the `HEAD` / `branch` / `detached` / `locked` / `prunable` attribute
-/// lines. Stanzas are blank-line separated and the main worktree is always first.
-fn parse_worktree_porcelain(porcelain: &str) -> Vec<RawWorktree> {
-    let mut out: Vec<RawWorktree> = Vec::new();
-    let mut cur: Option<RawWorktree> = None;
-    for line in porcelain.lines() {
-        // Only a stray CR is stripped: a path or branch name may end in whitespace.
-        let line = line.trim_end_matches('\r');
-        if let Some(p) = line.strip_prefix("worktree ") {
-            if let Some(w) = cur.take() {
-                out.push(w);
-            }
-            cur = Some(RawWorktree {
+impl WorktreeRecord {
+    /// The branch with exactly `refs/heads/` stripped (any other ref kept whole);
+    /// "" when none.
+    pub(crate) fn branch_name(&self) -> &str {
+        self.branch
+            .as_deref()
+            .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
+            .unwrap_or("")
+    }
+}
+
+/// The only `worktree list` argvs in the crate; private so no other module can
+/// spawn the listing and parse it by hand.
+const WORKTREE_LIST_Z_ARGV: [&str; 4] = ["worktree", "list", "--porcelain", "-z"];
+const WORKTREE_LIST_PLAIN_ARGV: [&str; 3] = ["worktree", "list", "--porcelain"];
+
+/// The plain listing argv for test ORACLE reads; absent from non-test builds.
+#[cfg(test)]
+pub(crate) const TEST_PLAIN_LISTING_ARGV: [&str; 3] = WORKTREE_LIST_PLAIN_ARGV;
+/// The helper's own argv, for spawn-log matchers in tests; absent from non-test builds.
+#[cfg(test)]
+pub(crate) const TEST_Z_LISTING_ARGV: [&str; 4] = WORKTREE_LIST_Z_ARGV;
+
+/// Whether this git lists worktrees with `-z` (2.36 and newer), for real-git rows that
+/// assert the plain fallback's outcome on an older git. Those rows are unix-only.
+#[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) async fn git_lists_worktrees_with_z(repo_path: &str) -> bool {
+    let out = run_git_raw(
+        Some(repo_path),
+        &TEST_Z_LISTING_ARGV,
+        crate::git::runner::TEST_GIT_HANG_GUARD,
+    )
+    .await
+    .expect("spawn git");
+    out.code != GIT_USAGE_ERROR_EXIT
+}
+
+/// git's parse-options usage-error exit. A git without `worktree list -z` (before
+/// 2.36) answers it; one that knows `-z` never does for this fixed argv, and the
+/// exit code stays readable where stderr is translated.
+const GIT_USAGE_ERROR_EXIT: i32 = 129;
+
+/// Every worktree git lists, main checkout first. Err: the spawn failed, or the
+/// read that answered exited non-zero (`AppError::Git`, exactly `run_git`'s error).
+pub(crate) async fn list_worktree_records(repo_path: &str) -> AppResult<Vec<WorktreeRecord>> {
+    list_worktree_records_with(|args| run_git_raw(Some(repo_path), args, DEFAULT_TIMEOUT)).await
+}
+
+/// `spawn` runs `WORKTREE_LIST_Z_ARGV` first. Exit 0 parses NUL-separated records;
+/// exit 129 makes ONE plain read through `parse_worktree_records_plain`'s line grammar
+/// (a path holding a newline stays unreadable there); any other exit, or a spawn Err,
+/// is the Err.
+async fn list_worktree_records_with<F, Fut>(mut spawn: F) -> AppResult<Vec<WorktreeRecord>>
+where
+    F: FnMut(&'static [&'static str]) -> Fut,
+    Fut: std::future::Future<Output = AppResult<crate::git::runner::GitOutput>>,
+{
+    let z = spawn(&WORKTREE_LIST_Z_ARGV).await?;
+    if z.code != GIT_USAGE_ERROR_EXIT {
+        return Ok(parse_worktree_records_z(&z.exit_verdict()?.stdout_lossy()));
+    }
+    let plain = spawn(&WORKTREE_LIST_PLAIN_ARGV).await?.exit_verdict()?;
+    Ok(parse_worktree_records_plain(&plain.stdout_lossy()))
+}
+
+/// One field of a record, shared by both parsers so their grammar cannot drift.
+/// Sees only non-empty fields other than `worktree <path>`; an unknown field is
+/// ignored so a newer git's additions read as before.
+fn apply_worktree_field(rec: &mut WorktreeRecord, field: &str) {
+    if let Some(h) = field.strip_prefix("HEAD ") {
+        rec.head = Some(h.to_string());
+    } else if let Some(b) = field.strip_prefix("branch ") {
+        rec.branch = Some(b.to_string());
+    } else if field == "detached" {
+        rec.detached = true;
+    } else if field == "bare" {
+        rec.bare = true;
+    } else if field == "locked" {
+        rec.locked = Some(String::new());
+    } else if let Some(r) = field.strip_prefix("locked ") {
+        rec.locked = Some(r.to_string());
+    } else if field == "prunable" {
+        rec.prunable = Some(String::new());
+    } else if let Some(r) = field.strip_prefix("prunable ") {
+        rec.prunable = Some(r.to_string());
+    }
+}
+
+/// `-z` output: fields end in NUL and a record ends with an empty field. Fields
+/// are kept byte for byte (a path may end in CR). A field outside an open record
+/// is ignored; a record still open at end of input is kept.
+fn parse_worktree_records_z(text: &str) -> Vec<WorktreeRecord> {
+    let mut out = Vec::new();
+    let mut cur: Option<WorktreeRecord> = None;
+    for field in text.split('\0') {
+        if let Some(p) = field.strip_prefix("worktree ") {
+            out.extend(cur.take());
+            cur = Some(WorktreeRecord {
                 path: p.to_string(),
                 ..Default::default()
             });
-        } else if let Some(w) = cur.as_mut() {
-            if let Some(h) = line.strip_prefix("HEAD ") {
-                w.head = h.to_string();
-            } else if let Some(b) = line.strip_prefix("branch ") {
-                w.branch = b.strip_prefix("refs/heads/").unwrap_or(b).to_string();
-            } else if line == "detached" {
-                w.detached = true;
-            } else if line == "locked" {
-                w.locked = Some(String::new());
-            } else if let Some(r) = line.strip_prefix("locked ") {
-                w.locked = Some(r.to_string());
-            } else if line == "prunable" || line.starts_with("prunable ") {
-                w.prunable = true;
-            }
+        } else if field.is_empty() {
+            out.extend(cur.take());
+        } else if let Some(rec) = cur.as_mut() {
+            apply_worktree_field(rec, field);
         }
     }
-    if let Some(w) = cur.take() {
-        out.push(w);
-    }
+    out.extend(cur);
     out
+}
+
+/// Plain output (git before 2.36): a record closes only at the next `worktree `
+/// line or end of input, and blank lines are skipped, so a field after a blank
+/// still belongs to the record above it. A stray trailing CR is stripped per line.
+fn parse_worktree_records_plain(text: &str) -> Vec<WorktreeRecord> {
+    let mut out = Vec::new();
+    let mut cur: Option<WorktreeRecord> = None;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(p) = line.strip_prefix("worktree ") {
+            out.extend(cur.take());
+            cur = Some(WorktreeRecord {
+                path: p.to_string(),
+                ..Default::default()
+            });
+        } else if line.is_empty() {
+            continue;
+        } else if let Some(rec) = cur.as_mut() {
+            apply_worktree_field(rec, line);
+        }
+    }
+    out.extend(cur);
+    out
+}
+
+/// The plain parser, for test oracles reading git's plain listing.
+#[cfg(test)]
+pub(crate) fn parse_plain_listing(text: &str) -> Vec<WorktreeRecord> {
+    parse_worktree_records_plain(text)
+}
+
+/// The listed paths of a plain listing, for test oracles.
+#[cfg(test)]
+pub(crate) fn plain_listing_paths(text: &str) -> Vec<String> {
+    parse_worktree_records_plain(text)
+        .into_iter()
+        .map(|r| r.path)
+        .collect()
 }
 
 /// Whether a worktree belongs to an agent session and must be hidden from the
 /// user. Registry path match is authoritative; the `gd/session/*` branch and the
 /// app-data-root path are belt-and-suspenders for a stale/missing registry entry.
 fn is_session_worktree(
-    w: &RawWorktree,
+    w: &WorktreeRecord,
     session_paths: &std::collections::HashSet<String>,
     app_data_root: Option<&str>,
 ) -> bool {
@@ -1051,7 +1153,7 @@ fn is_session_worktree(
     if session_paths.contains(&norm) {
         return true;
     }
-    if crate::git::branches::is_session_branch_name(&w.branch) {
+    if crate::git::branches::is_session_branch_name(w.branch_name()) {
         return true;
     }
     if let Some(root) = app_data_root {
@@ -1084,51 +1186,23 @@ pub(crate) fn worktree_last_activity_ms(worktree_path: &str) -> Option<i64> {
     file_mtime_ms(&admin.join("index")).or_else(|| file_mtime_ms(&admin.join("HEAD")))
 }
 
-/// Parses `git worktree list --porcelain` into one `WorktreeInfo` per stanza.
-/// Stanzas are blank-line separated; each carries a `worktree <path>` line and
-/// (unless detached) a `branch refs/heads/<name>` line.
-///
-/// A `prunable` stanza is skipped: its folder is gone, and the list has to say so
-/// even when the prune that would have dropped the entry didn't run.
-fn parse_worktree_list(porcelain: &str) -> Vec<WorktreeInfo> {
-    let mut out = Vec::new();
-    let mut path: Option<String> = None;
-    let mut branch = String::new();
-    let mut prunable = false;
-    let flush = |path: &mut Option<String>,
-                 branch: &mut String,
-                 prunable: &mut bool,
-                 out: &mut Vec<WorktreeInfo>| {
-        let p = path.take();
-        let b = std::mem::take(branch);
-        if std::mem::take(prunable) {
-            return;
-        }
-        if let Some(p) = p {
-            let id = std::path::Path::new(&p)
+/// One `WorktreeInfo` per listed worktree. A `prunable` entry is skipped: its folder is
+/// gone, and the list has to say so even when the prune that would have dropped the entry
+/// didn't run.
+fn worktree_infos(records: &[WorktreeRecord]) -> Vec<WorktreeInfo> {
+    records
+        .iter()
+        .filter(|r| r.prunable.is_none())
+        .map(|r| WorktreeInfo {
+            id: std::path::Path::new(&r.path)
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            out.push(WorktreeInfo {
-                id,
-                path: p,
-                branch: b,
-                base: String::new(),
-            });
-        }
-    };
-    for line in porcelain.lines() {
-        if let Some(p) = line.strip_prefix("worktree ") {
-            flush(&mut path, &mut branch, &mut prunable, &mut out);
-            path = Some(p.to_string());
-        } else if let Some(b) = line.strip_prefix("branch ") {
-            branch = b.strip_prefix("refs/heads/").unwrap_or(b).to_string();
-        } else if line == "prunable" || line.starts_with("prunable ") {
-            prunable = true;
-        }
-    }
-    flush(&mut path, &mut branch, &mut prunable, &mut out);
-    out
+                .unwrap_or_default(),
+            path: r.path.clone(),
+            branch: r.branch_name().to_string(),
+            base: String::new(),
+        })
+        .collect()
 }
 
 /// A worktree path argument trimmed, refused when blank or when a leading '-' would
@@ -1523,25 +1597,18 @@ async fn tip_is_local(repo_path: &str, oid: &str) -> AppResult<bool> {
 
 /// The non-prunable worktree `git worktree list` registers at `resolved`, if any.
 async fn registered_worktree(repo_path: &str, resolved: &str) -> AppResult<Option<WtEntry>> {
-    let porcelain = run_git(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?
-    .stdout_lossy();
     // same_wt_path's canonicalize fallback is blocking filesystem I/O (slow on a
     // network share), so the row match runs off the async workers.
-    let rows = parse_worktree_porcelain(&porcelain);
+    let rows = list_worktree_records(repo_path).await?;
     let resolved = resolved.to_string();
     tokio::task::spawn_blocking(move || {
         rows.into_iter()
             .enumerate()
-            .find(|(_, w)| !w.prunable && same_wt_path(&w.path, &resolved))
+            .find(|(_, w)| w.prunable.is_none() && same_wt_path(&w.path, &resolved))
             .map(|(i, w)| WtEntry {
                 is_main: i == 0,
-                branch: w.branch,
-                head: w.head,
+                branch: w.branch_name().to_string(),
+                head: w.head.clone().unwrap_or_default(),
                 detached: w.detached,
                 path: w.path,
             })
@@ -1990,7 +2057,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_worktree_list_reads_path_and_branch() {
+    fn worktree_infos_read_path_and_branch() {
         let porcelain = "\
 worktree C:/repos/app
 HEAD 462b9fc1bb9cebaf69593c294ff5d4f2f3769af7
@@ -2000,7 +2067,7 @@ worktree C:/data/worktrees/abc/sess1
 HEAD 462b9fc1bb9cebaf69593c294ff5d4f2f3769af7
 branch refs/heads/gd/session/sess1
 ";
-        let got = parse_worktree_list(porcelain);
+        let got = worktree_infos(&parse_worktree_records_plain(porcelain));
         assert_eq!(
             got,
             vec![
@@ -2023,7 +2090,7 @@ branch refs/heads/gd/session/sess1
     /// A folder-less entry must not read as a live session when the startup prune
     /// was skipped, so the list drops it, bare `prunable` line included.
     #[test]
-    fn parse_worktree_list_skips_prunable_entries() {
+    fn worktree_infos_skip_prunable_entries() {
         let porcelain = "\
 worktree C:/repos/app
 HEAD 1111111111111111111111111111111111111111
@@ -2043,7 +2110,7 @@ worktree C:/repos/app-live
 HEAD 6666666666666666666666666666666666666666
 branch refs/heads/live
 ";
-        let got = parse_worktree_list(porcelain);
+        let got = worktree_infos(&parse_worktree_records_plain(porcelain));
         let paths: Vec<&str> = got.iter().map(|w| w.path.as_str()).collect();
         assert_eq!(paths, ["C:/repos/app", "C:/repos/app-live"]);
         assert_eq!(
@@ -2053,7 +2120,7 @@ branch refs/heads/live
     }
 
     #[test]
-    fn parse_porcelain_reads_head_branch_detached_and_locked() {
+    fn plain_records_read_head_branch_detached_and_locked() {
         let porcelain = "\
 worktree C:/repos/app
 HEAD 1111111111111111111111111111111111111111
@@ -2073,30 +2140,642 @@ HEAD 4444444444444444444444444444444444444444
 branch refs/heads/gone
 prunable gitdir file points to non-existent location
 ";
-        let got = parse_worktree_porcelain(porcelain);
+        let got = parse_worktree_records_plain(porcelain);
         assert_eq!(got.len(), 4);
-        assert_eq!(got[0].branch, "main");
-        assert_eq!(got[0].head, "1111111111111111111111111111111111111111");
+        assert_eq!(got[0].branch_name(), "main");
+        assert_eq!(
+            got[0].head.as_deref(),
+            Some("1111111111111111111111111111111111111111")
+        );
         assert!(!got[0].detached && got[0].locked.is_none());
-        assert!(got[1].detached && got[1].branch.is_empty());
+        assert!(got[1].detached && got[1].branch.is_none());
         assert_eq!(got[2].locked.as_deref(), Some("on a removable drive"));
-        assert!(got[3].prunable);
+        assert!(got[3].prunable.is_some());
     }
 
     #[test]
-    fn parse_porcelain_reads_locked_without_reason() {
+    fn plain_records_read_locked_without_reason() {
         let porcelain = "worktree C:/wt\nHEAD abc\nbranch refs/heads/x\nlocked\n";
-        let got = parse_worktree_porcelain(porcelain);
+        let got = parse_worktree_records_plain(porcelain);
         assert_eq!(got[0].locked.as_deref(), Some(""));
     }
 
     /// A trailing U+00A0 stays part of both the path and the branch name.
     #[test]
-    fn parse_porcelain_keeps_non_ascii_whitespace_in_path_and_branch() {
+    fn plain_records_keep_non_ascii_whitespace_in_path_and_branch() {
         let porcelain = "worktree /x/wt\u{a0}\nHEAD abc\nbranch refs/heads/tr\u{a0}\n";
-        let got = parse_worktree_porcelain(porcelain);
+        let got = parse_worktree_records_plain(porcelain);
         assert_eq!(got[0].path, "/x/wt\u{a0}");
-        assert_eq!(got[0].branch, "tr\u{a0}");
+        assert_eq!(got[0].branch_name(), "tr\u{a0}");
+    }
+
+    fn listed(path: &str, head: &str, branch: &str) -> WorktreeRecord {
+        WorktreeRecord {
+            path: path.to_string(),
+            head: Some(head.to_string()),
+            branch: Some(branch.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn z_records_keep_a_newline_inside_a_path() {
+        let text = "worktree /r\0HEAD a\0branch refs/heads/main\0\0\
+                    worktree /b/wt\nx\0HEAD b\0branch refs/heads/feat\0\0";
+        let got = parse_worktree_records_z(text);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1].path, "/b/wt\nx");
+        assert_eq!(got[1].head.as_deref(), Some("b"));
+        assert_eq!(got[1].branch_name(), "feat");
+    }
+
+    #[test]
+    fn z_records_keep_a_forged_stanza_inside_one_path() {
+        let text = "worktree /r\0HEAD a\0branch refs/heads/main\0\0\
+                    worktree /b/wt\nworktree /r\0HEAD b\0branch refs/heads/feat\0\0";
+        let got = parse_worktree_records_z(text);
+        assert_eq!(
+            got,
+            vec![
+                listed("/r", "a", "refs/heads/main"),
+                listed("/b/wt\nworktree /r", "b", "refs/heads/feat"),
+            ]
+        );
+    }
+
+    #[test]
+    fn z_records_read_every_field() {
+        let text = "worktree /r\0bare\0\0\
+                    worktree /d\0HEAD d1\0detached\0\0\
+                    worktree /l\0HEAD l1\0branch refs/heads/l\0locked\0\0\
+                    worktree /q\0HEAD q1\0branch refs/heads/q\0locked why\nnot \"x\"\ttab\0\0\
+                    worktree /p\0HEAD p1\0detached\0prunable\0\0\
+                    worktree /g\0HEAD g1\0branch refs/heads/g\0prunable gone\0future-field x\0\0";
+        let got = parse_worktree_records_z(text);
+        assert_eq!(
+            got,
+            vec![
+                WorktreeRecord {
+                    path: "/r".into(),
+                    bare: true,
+                    ..Default::default()
+                },
+                WorktreeRecord {
+                    path: "/d".into(),
+                    head: Some("d1".into()),
+                    detached: true,
+                    ..Default::default()
+                },
+                WorktreeRecord {
+                    locked: Some(String::new()),
+                    ..listed("/l", "l1", "refs/heads/l")
+                },
+                WorktreeRecord {
+                    locked: Some("why\nnot \"x\"\ttab".into()),
+                    ..listed("/q", "q1", "refs/heads/q")
+                },
+                WorktreeRecord {
+                    path: "/p".into(),
+                    head: Some("p1".into()),
+                    detached: true,
+                    prunable: Some(String::new()),
+                    ..Default::default()
+                },
+                WorktreeRecord {
+                    prunable: Some("gone".into()),
+                    ..listed("/g", "g1", "refs/heads/g")
+                },
+            ]
+        );
+        assert_eq!(got[0].branch_name(), "");
+        assert_eq!(got[2].branch_name(), "l");
+    }
+
+    #[test]
+    fn branch_name_strips_only_refs_heads() {
+        let other = listed("/r", "a", "refs/remotes/origin/x");
+        assert_eq!(other.branch_name(), "refs/remotes/origin/x");
+        let nested = listed("/r", "a", "refs/heads/refs/heads/x");
+        assert_eq!(nested.branch_name(), "refs/heads/x");
+    }
+
+    #[test]
+    fn z_records_keep_a_trailing_cr_in_a_path() {
+        let got = parse_worktree_records_z("worktree /b/wt\r\0HEAD a\0detached\0\0");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].path, "/b/wt\r");
+    }
+
+    #[test]
+    fn z_records_of_empty_input_are_empty() {
+        assert!(parse_worktree_records_z("").is_empty());
+        assert!(parse_worktree_records_plain("").is_empty());
+    }
+
+    #[test]
+    fn z_records_keep_a_record_missing_its_terminator() {
+        let got = parse_worktree_records_z("worktree /r\0HEAD a\0branch refs/heads/main");
+        assert_eq!(got, vec![listed("/r", "a", "refs/heads/main")]);
+        let got = parse_worktree_records_z("worktree /r\0HEAD a\0branch refs/heads/main\0");
+        assert_eq!(got, vec![listed("/r", "a", "refs/heads/main")]);
+    }
+
+    #[test]
+    fn z_records_ignore_fields_outside_a_record() {
+        let text = "HEAD stray\0branch refs/heads/stray\0\0\
+                    worktree /r\0HEAD a\0\0HEAD late\0locked late\0\
+                    worktree /b\0HEAD b\0\0";
+        let got = parse_worktree_records_z(text);
+        assert_eq!(
+            got,
+            vec![
+                WorktreeRecord {
+                    path: "/r".into(),
+                    head: Some("a".into()),
+                    ..Default::default()
+                },
+                WorktreeRecord {
+                    path: "/b".into(),
+                    head: Some("b".into()),
+                    ..Default::default()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn z_and_plain_records_keep_non_ascii_whitespace_in_path_and_branch() {
+        let z = parse_worktree_records_z(
+            "worktree /x/wt\u{a0}\0HEAD abc\0branch refs/heads/tr\u{a0}\0\0",
+        );
+        let plain = parse_worktree_records_plain(
+            "worktree /x/wt\u{a0}\nHEAD abc\nbranch refs/heads/tr\u{a0}\n",
+        );
+        for got in [z, plain] {
+            assert_eq!(got[0].path, "/x/wt\u{a0}");
+            assert_eq!(got[0].branch_name(), "tr\u{a0}");
+        }
+    }
+
+    #[test]
+    fn plain_records_keep_todays_grammar() {
+        let text = "stray before\n\
+                    worktree /r\r\r\nHEAD a\r\nbranch refs/heads/main\r\n\r\n\
+                    worktree /q\nHEAD q1\nbranch refs/heads/q\n\
+                    locked \"why\\nnot \\\"x\\\"\\ttab\"\nprunable\nfuture-field x\n\n\
+                    worktree /d\nHEAD d1\ndetached\nlocked\n\n";
+        let got = parse_worktree_records_plain(text);
+        assert_eq!(
+            got,
+            vec![
+                listed("/r", "a", "refs/heads/main"),
+                WorktreeRecord {
+                    locked: Some("\"why\\nnot \\\"x\\\"\\ttab\"".into()),
+                    prunable: Some(String::new()),
+                    ..listed("/q", "q1", "refs/heads/q")
+                },
+                WorktreeRecord {
+                    path: "/d".into(),
+                    head: Some("d1".into()),
+                    detached: true,
+                    locked: Some(String::new()),
+                    ..Default::default()
+                },
+            ]
+        );
+        assert_eq!(parse_plain_listing(text), got);
+        assert_eq!(plain_listing_paths(text), vec!["/r", "/q", "/d"]);
+    }
+
+    /// Pins the residual accepted for git before 2.36: the plain listing cannot
+    /// tell a newline inside a path from a record boundary.
+    #[test]
+    fn plain_records_read_a_forged_stanza_as_three_records() {
+        let text = "worktree /r\nHEAD a\nbranch refs/heads/main\n\n\
+                    worktree /b/wt\nworktree /r\nHEAD b\nbranch refs/heads/feat\n\n";
+        let got = parse_worktree_records_plain(text);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[1].path, "/b/wt");
+        assert_eq!(got[1].branch, None);
+        assert_eq!(got[2], listed("/r", "b", "refs/heads/feat"));
+    }
+
+    #[test]
+    fn plain_records_skip_a_blank_line_inside_a_record() {
+        let text = "worktree /r\nHEAD a\nbranch refs/heads/main\n\n\
+                    worktree /b/wt\n\nHEAD b\nbranch refs/heads/feat\n\n";
+        let got = parse_worktree_records_plain(text);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1].path, "/b/wt");
+        assert_eq!(got[1].head.as_deref(), Some("b"));
+        assert_eq!(got[1].branch_name(), "feat");
+    }
+
+    /// The plain text is what git 2.51.1 prints under the runner's `core.quotePath=false`
+    /// for the reason `a "q" b\c`; `-z` prints the reason raw.
+    #[test]
+    fn lock_reason_is_raw_under_z_and_printed_text_under_plain() {
+        let z = parse_worktree_records_z("worktree /r\0HEAD a\0locked a \"q\" b\\c\0\0");
+        assert_eq!(z[0].locked.as_deref(), Some("a \"q\" b\\c"));
+        let plain =
+            parse_worktree_records_plain("worktree /r\nHEAD a\nlocked \"a \\\"q\\\" b\\\\c\"\n");
+        assert_eq!(plain[0].locked.as_deref(), Some("\"a \\\"q\\\" b\\\\c\""));
+    }
+
+    fn git_out(code: i32, stdout: &str, stderr: &str) -> crate::git::runner::GitOutput {
+        crate::git::runner::GitOutput {
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.to_string(),
+            code,
+        }
+    }
+
+    /// Runs the listing seam over canned answers, one per spawn, and returns the
+    /// argvs it spawned.
+    async fn listing_over(
+        answers: Vec<AppResult<crate::git::runner::GitOutput>>,
+    ) -> (AppResult<Vec<WorktreeRecord>>, Vec<&'static [&'static str]>) {
+        let mut answers = answers.into_iter();
+        let mut calls = Vec::new();
+        let got = list_worktree_records_with(|argv| {
+            calls.push(argv);
+            std::future::ready(answers.next().expect("a spawn past the canned answers"))
+        })
+        .await;
+        (got, calls)
+    }
+
+    const UNKNOWN_Z: &str = "error: unknown switch `z'";
+
+    #[tokio::test]
+    async fn listing_reads_z_records_in_one_spawn() {
+        let (got, calls) = listing_over(vec![Ok(git_out(
+            0,
+            "worktree /r\0HEAD a\0branch refs/heads/main\0\0",
+            "",
+        ))])
+        .await;
+        assert_eq!(calls, vec![&TEST_Z_LISTING_ARGV[..]]);
+        assert_eq!(got.unwrap(), vec![listed("/r", "a", "refs/heads/main")]);
+    }
+
+    #[tokio::test]
+    async fn listing_falls_back_to_plain_on_a_usage_error() {
+        let (got, calls) = listing_over(vec![
+            Ok(git_out(129, "", UNKNOWN_Z)),
+            Ok(git_out(
+                0,
+                "worktree /r\nHEAD a\nbranch refs/heads/main\n",
+                "",
+            )),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![&TEST_Z_LISTING_ARGV[..], &TEST_PLAIN_LISTING_ARGV[..]]
+        );
+        assert_eq!(got.unwrap(), vec![listed("/r", "a", "refs/heads/main")]);
+    }
+
+    #[tokio::test]
+    async fn listing_reports_a_failed_plain_fallback() {
+        let (got, calls) = listing_over(vec![
+            Ok(git_out(129, "", UNKNOWN_Z)),
+            Ok(git_out(128, "", "fatal: not a git repository")),
+        ])
+        .await;
+        assert_eq!(calls.len(), 2);
+        assert!(
+            matches!(got, Err(AppError::Git { code: 128, .. })),
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_does_not_retry_any_other_exit() {
+        let (got, calls) =
+            listing_over(vec![Ok(git_out(128, "", "fatal: not a git repository"))]).await;
+        assert_eq!(calls, vec![&TEST_Z_LISTING_ARGV[..]]);
+        assert!(
+            matches!(got, Err(AppError::Git { code: 128, .. })),
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_does_not_retry_a_failed_spawn() {
+        let (got, calls) = listing_over(vec![Err(AppError::Timeout(30))]).await;
+        assert_eq!(calls, vec![&TEST_Z_LISTING_ARGV[..]]);
+        assert!(matches!(got, Err(AppError::Timeout(30))), "{got:?}");
+    }
+
+    /// The fallback keys on the exit code alone: a 129 with no stderr still falls back.
+    #[tokio::test]
+    async fn listing_falls_back_on_a_usage_error_without_stderr() {
+        let (got, calls) = listing_over(vec![
+            Ok(git_out(129, "", "")),
+            Ok(git_out(
+                0,
+                "worktree /r\nHEAD a\nbranch refs/heads/main\n",
+                "",
+            )),
+        ])
+        .await;
+        assert_eq!(
+            calls,
+            vec![&TEST_Z_LISTING_ARGV[..], &TEST_PLAIN_LISTING_ARGV[..]]
+        );
+        assert_eq!(got.unwrap(), vec![listed("/r", "a", "refs/heads/main")]);
+    }
+
+    #[tokio::test]
+    async fn listing_reports_a_failed_plain_spawn() {
+        let (got, calls) = listing_over(vec![
+            Ok(git_out(129, "", UNKNOWN_Z)),
+            Err(AppError::Timeout(30)),
+        ])
+        .await;
+        assert_eq!(calls.len(), 2);
+        assert!(matches!(got, Err(AppError::Timeout(30))), "{got:?}");
+    }
+
+    #[test]
+    fn test_listing_aliases_name_the_private_argvs() {
+        assert_eq!(&TEST_Z_LISTING_ARGV[..3], &TEST_PLAIN_LISTING_ARGV[..]);
+        assert_eq!(TEST_Z_LISTING_ARGV[3], "-z");
+    }
+
+    /// A plain listing as `-z` prints it: each line a NUL-ended field, so a blank line
+    /// becomes the empty field that ends a record.
+    fn as_z(plain: &str) -> String {
+        plain.lines().map(|line| format!("{line}\0")).collect()
+    }
+
+    /// The same listing read by both parsers, plain first.
+    fn both_parsers(plain: &str) -> [Vec<WorktreeRecord>; 2] {
+        [
+            parse_worktree_records_plain(plain),
+            parse_worktree_records_z(&as_z(plain)),
+        ]
+    }
+
+    #[test]
+    fn records_read_path_branch_and_detached() {
+        // Main worktree on a branch, a linked worktree on another branch, and a
+        // detached worktree (no `branch` field, like our resolve worktree).
+        let porcelain = "\
+worktree C:/repos/app
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/master
+
+worktree C:/repos/app-feature
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feature
+
+worktree C:/data/worktrees/h/gd-resolve-abc
+HEAD 3333333333333333333333333333333333333333
+detached
+";
+        for got in both_parsers(porcelain) {
+            let branches: Vec<&str> = got.iter().map(|r| r.branch_name()).collect();
+            // A detached record carries no branch, so it never matches a base branch.
+            assert_eq!(branches, ["master", "feature", ""]);
+            assert!(got[2].detached);
+        }
+    }
+
+    /// A trailing U+00A0 is part of the branch name, so a worktree holding `tr\u{a0}`
+    /// never reads as holding `tr`, nor the reverse.
+    #[test]
+    fn records_keep_non_ascii_whitespace_in_branch_names() {
+        let porcelain = "worktree /x\nHEAD 1111\nbranch refs/heads/tr\u{a0}\n";
+        for got in both_parsers(porcelain) {
+            assert_eq!(got[0].branch_name(), "tr\u{a0}");
+        }
+    }
+
+    /// The path twin: a trailing U+00A0 stays part of the worktree's path.
+    #[test]
+    fn records_keep_non_ascii_whitespace_in_paths() {
+        let porcelain = "worktree /x/wt\u{a0}\nHEAD 1111\nbranch refs/heads/tr\n";
+        for got in both_parsers(porcelain) {
+            assert_eq!(got[0].path, "/x/wt\u{a0}");
+        }
+    }
+
+    #[test]
+    fn records_read_every_listed_path() {
+        let porcelain = "\
+worktree C:/repos/app
+HEAD 1111
+branch refs/heads/master
+
+worktree C:/data/worktrees/h/gd-resolve-abc
+HEAD 2222
+detached
+";
+        for got in both_parsers(porcelain) {
+            let paths: Vec<&str> = got.iter().map(|r| r.path.as_str()).collect();
+            assert_eq!(
+                paths,
+                ["C:/repos/app", "C:/data/worktrees/h/gd-resolve-abc"]
+            );
+        }
+        assert_eq!(
+            plain_listing_paths(porcelain),
+            ["C:/repos/app", "C:/data/worktrees/h/gd-resolve-abc"]
+        );
+    }
+
+    /// Occurrences of the listing argv in Rust source: the quoted word `worktree`, then
+    /// optional whitespace (line breaks included), a comma, optional whitespace and the
+    /// quoted word `list`; plus any string literal that starts with `worktree list`.
+    fn listing_argv_needles(src: &str) -> usize {
+        let q = '"';
+        let word = format!("{q}worktree{q}");
+        let tail = format!("{q}list{q}");
+        let mut hits = src.matches(format!("{q}worktree list").as_str()).count();
+        let mut rest = src;
+        while let Some(at) = rest.find(word.as_str()) {
+            rest = &rest[at + word.len()..];
+            if let Some(after) = rest.trim_start().strip_prefix(',') {
+                if after.trim_start().starts_with(tail.as_str()) {
+                    hits += 1;
+                }
+            }
+        }
+        hits
+    }
+
+    /// Lines of `src` that use a private argv const outside its definition, the two test
+    /// aliases and `list_worktree_records_with`; comment lines are skipped. The names are
+    /// built at runtime so this file's own text holds no use.
+    fn stray_argv_const_uses(src: &str) -> Vec<String> {
+        let names = ["Z", "PLAIN"].map(|kind| format!("WORKTREE_LIST_{kind}_ARGV"));
+        let reader = format!("async fn {}_with", "list_worktree_records");
+        let start = src.find(reader.as_str()).expect("the reader is defined");
+        let end = start + src[start..].find("\n}\n").expect("the reader ends");
+        let aliases =
+            ["PLAIN", "Z"].map(|kind| format!("pub(crate) const TEST_{kind}_LISTING_ARGV:"));
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let uses = |line: &str, name: &str| {
+            line.match_indices(name).any(|(at, _)| {
+                !line[..at].ends_with(is_ident) && !line[at + name.len()..].starts_with(is_ident)
+            })
+        };
+        let mut stray = Vec::new();
+        let mut offset = 0;
+        for line in src.split_inclusive('\n') {
+            let at = offset;
+            offset += line.len();
+            let code = line.trim();
+            if (start..end).contains(&at)
+                || code.starts_with("//")
+                || names
+                    .iter()
+                    .any(|n| code.starts_with(&format!("const {n}:")))
+                || aliases.iter().any(|a| code.starts_with(a.as_str()))
+            {
+                continue;
+            }
+            if names.iter().any(|n| uses(code, n)) {
+                stray.push(code.to_string());
+            }
+        }
+        stray
+    }
+
+    #[test]
+    fn stray_argv_const_uses_hits_and_misses() {
+        let z = format!("WORKTREE_LIST_{}_ARGV", "Z");
+        let reader = format!("async fn {}_with", "list_worktree_records");
+        let clean = format!(
+            "const {z}: [&str; 1] = x;\n\
+             pub(crate) const TEST_Z_LISTING_ARGV: [&str; 1] = {z};\n\
+             /// `{z}` first.\n\
+             {reader}() {{\n    spawn(&{z});\n}}\n\
+             const MY_{z}2: u8 = 0;\n"
+        );
+        assert!(stray_argv_const_uses(&clean).is_empty());
+        let stray = format!("{clean}fn other() {{\n    spawn(&{z});\n}}\n");
+        assert_eq!(stray_argv_const_uses(&stray), [format!("spawn(&{z});")]);
+    }
+
+    #[test]
+    fn listing_argv_needles_hits_and_misses() {
+        let q = '"';
+        let one_line = format!("&[{q}worktree{q}, {q}list{q}, {q}--porcelain{q}]");
+        assert_eq!(listing_argv_needles(&one_line), 1);
+        let split = format!("&[\n    {q}worktree{q},\n    {q}list{q},\n]");
+        assert_eq!(listing_argv_needles(&split), 1);
+        let joined = format!("{q}worktree list --porcelain{q}");
+        assert_eq!(listing_argv_needles(&joined), 1);
+        assert_eq!(listing_argv_needles("/// `worktree list --porcelain`"), 0);
+        let add = format!("&[{q}worktree{q}, {q}add{q}]");
+        assert_eq!(listing_argv_needles(&add), 0);
+    }
+
+    /// Only the two private argv consts in this file spell the listing, so every
+    /// production listing goes through [`list_worktree_records`] and reads `-z`. A plain
+    /// text scan: it cannot see an argv assembled at runtime, `concat!`, a raw string, or
+    /// the two words held in separate consts. The compile-time half: both argv consts and
+    /// `parse_worktree_records_plain` are private here, and a non-test build cannot name
+    /// `TEST_PLAIN_LISTING_ARGV`, `TEST_Z_LISTING_ARGV` or the plain test accessors. Inside
+    /// this file, the private consts are used only by `list_worktree_records_with` and the
+    /// test aliases ([`stray_argv_const_uses`]).
+    #[test]
+    fn worktree_list_argv_lives_only_in_the_shared_reader() {
+        let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+        let mut files = Vec::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read a source dir") {
+                let path = entry.expect("read a source dir entry").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let rel = |path: &std::path::Path| {
+            path.strip_prefix(root)
+                .expect("under src")
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        let seen: std::collections::HashSet<String> = files.iter().map(|p| rel(p)).collect();
+        for expected in ["lib.rs", "git/runner.rs", "git/worktree.rs"] {
+            assert!(seen.contains(expected), "the walk saw {expected}");
+        }
+        let mut offenders = Vec::new();
+        for path in &files {
+            let src = std::fs::read_to_string(path).expect("read a source file");
+            let want = if rel(path) == "git/worktree.rs" { 2 } else { 0 };
+            let hits = listing_argv_needles(&src);
+            if hits != want {
+                offenders.push(format!("{}: {hits} (expected {want})", rel(path)));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "spawn the worktree listing only through list_worktree_records: {offenders:?}"
+        );
+        let own = std::fs::read_to_string(root.join("git/worktree.rs"))
+            .expect("read worktree.rs")
+            .replace("\r\n", "\n");
+        let stray = stray_argv_const_uses(&own);
+        assert!(
+            stray.is_empty(),
+            "read the private listing argvs only in list_worktree_records_with: {stray:?}"
+        );
+    }
+
+    /// A linked worktree whose folder name holds a line feed lists under its full path
+    /// with its own branch, built from git's spelling of the fixture dir (`/private/var`
+    /// on macOS).
+    #[cfg(unix)]
+    async fn newline_path_row(row: &str, forged: bool) {
+        let (_g, repo_s) = setup_repo(&format!("nl-{row}")).await;
+        let records = list_worktree_records(&repo_s).await.unwrap();
+        let main = records[0].path.clone();
+        let base = std::path::Path::new(&main).parent().unwrap();
+        let folder = if forged {
+            format!("wt\nworktree {main}")
+        } else {
+            "wt\nx".to_string()
+        };
+        let path = base.join(folder).to_string_lossy().into_owned();
+        let branch = format!("feat-{row}");
+        run(&repo_s, &["worktree", "add", "-q", "-b", &branch, &path]).await;
+        let records = list_worktree_records(&repo_s).await.unwrap();
+        if !git_lists_worktrees_with_z(&repo_s).await {
+            // git before 2.36 reads the plain listing, the accepted residual: the forged
+            // path reads as a third record, and the line feed cuts the path short.
+            eprintln!("git without worktree list -z: asserting the plain-listing residual");
+            if forged {
+                assert_eq!(records.len(), 3, "{records:?}");
+            } else {
+                assert_eq!(records.len(), 2, "{records:?}");
+                assert_eq!(records[1].path, base.join("wt").to_string_lossy());
+            }
+            return;
+        }
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(records[1].path, path);
+        assert_eq!(records[1].branch_name(), branch);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listing_keeps_a_line_feed_inside_a_path() {
+        newline_path_row("trunc", false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listing_keeps_a_path_that_forges_a_record() {
+        newline_path_row("forged", true).await;
     }
 
     #[test]
@@ -2110,29 +2789,29 @@ prunable gitdir file points to non-existent location
         let app_root = Some("c:/users/me/appdata/local/app/worktrees");
 
         // 1) exact registry path match (note: stored with backslashes, git emits slashes)
-        let by_registry = RawWorktree {
+        let by_registry = WorktreeRecord {
             path: "C:/Users/me/AppData/Local/app/worktrees/h/sess1".into(),
-            branch: "some-renamed-branch".into(),
+            branch: Some("refs/heads/some-renamed-branch".into()),
             ..Default::default()
         };
         assert!(is_session_worktree(&by_registry, &registry, app_root));
 
         // 2) gd/session/* branch even if the registry is missing it
-        let by_branch = RawWorktree {
+        let by_branch = WorktreeRecord {
             path: "C:/somewhere/else".into(),
-            branch: "gd/session/abc".into(),
+            branch: Some("refs/heads/gd/session/abc".into()),
             ..Default::default()
         };
         assert!(is_session_worktree(&by_branch, &HashSet::new(), app_root));
-        let by_variant = RawWorktree {
+        let by_variant = WorktreeRecord {
             path: "C:/somewhere/else".into(),
-            branch: "GD/Session/abc".into(),
+            branch: Some("refs/heads/GD/Session/abc".into()),
             ..Default::default()
         };
         assert!(is_session_worktree(&by_variant, &HashSet::new(), app_root));
-        let not_prefixed = RawWorktree {
+        let not_prefixed = WorktreeRecord {
             path: "C:/somewhere/else".into(),
-            branch: "wip/gd/session/x".into(),
+            branch: Some("refs/heads/wip/gd/session/x".into()),
             ..Default::default()
         };
         assert!(!is_session_worktree(
@@ -2142,26 +2821,26 @@ prunable gitdir file points to non-existent location
         ));
 
         // 3) under the app-data worktrees root even with a non-session branch
-        let by_path = RawWorktree {
+        let by_path = WorktreeRecord {
             path: "C:/Users/me/AppData/Local/app/worktrees/h/orphan".into(),
-            branch: "main".into(),
+            branch: Some("refs/heads/main".into()),
             ..Default::default()
         };
         assert!(is_session_worktree(&by_path, &HashSet::new(), app_root));
 
         // 4) an update's throwaway `gd-update-*` checkout, hidden by that same root
         // (the branch it holds is one of the user's own, so only the path can hide it)
-        let by_update = RawWorktree {
+        let by_update = WorktreeRecord {
             path: "C:/Users/me/AppData/Local/app/worktrees/h/gd-update-1234-99".into(),
-            branch: "feature".into(),
+            branch: Some("refs/heads/feature".into()),
             ..Default::default()
         };
         assert!(is_session_worktree(&by_update, &HashSet::new(), app_root));
 
         // 5) an ordinary user worktree is NOT excluded
-        let user = RawWorktree {
+        let user = WorktreeRecord {
             path: "C:/repos/app-feature".into(),
-            branch: "feature".into(),
+            branch: Some("refs/heads/feature".into()),
             ..Default::default()
         };
         assert!(!is_session_worktree(&user, &registry, app_root));
@@ -2188,10 +2867,10 @@ prunable gitdir file points to non-existent location
     }
 
     #[test]
-    fn parse_worktree_list_handles_detached_head() {
+    fn worktree_infos_handle_detached_head() {
         // A detached worktree has no `branch` line.
         let porcelain = "worktree C:/repos/app\nHEAD 462b9fc\ndetached\n";
-        let got = parse_worktree_list(porcelain);
+        let got = worktree_infos(&parse_worktree_records_plain(porcelain));
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].branch, "");
         assert_eq!(got[0].id, "app");
@@ -2233,7 +2912,9 @@ prunable gitdir file points to non-existent location
         .await;
         assert!(wt.join("a.txt").exists(), "worktree checkout has the file");
 
-        let list = parse_worktree_list(&run(&repo_s, &["worktree", "list", "--porcelain"]).await);
+        let list = worktree_infos(&parse_plain_listing(
+            &run(&repo_s, &TEST_PLAIN_LISTING_ARGV).await,
+        ));
         let sess = list
             .iter()
             .find(|w| w.branch == "gd/session/test")
@@ -2243,7 +2924,9 @@ prunable gitdir file points to non-existent location
         run(&repo_s, &["worktree", "remove", "--force", &wt_s]).await;
         run(&repo_s, &["worktree", "prune"]).await;
         run(&repo_s, &["branch", "-D", "gd/session/test"]).await;
-        let after = parse_worktree_list(&run(&repo_s, &["worktree", "list", "--porcelain"]).await);
+        let after = worktree_infos(&parse_plain_listing(
+            &run(&repo_s, &TEST_PLAIN_LISTING_ARGV).await,
+        ));
         assert!(
             after.iter().all(|w| w.branch != "gd/session/test"),
             "session worktree is gone after remove"
@@ -2295,7 +2978,9 @@ prunable gitdir file points to non-existent location
             wt.join("b.txt").exists(),
             "resumed worktree has the kept work"
         );
-        let list = parse_worktree_list(&run(&repo_s, &["worktree", "list", "--porcelain"]).await);
+        let list = worktree_infos(&parse_plain_listing(
+            &run(&repo_s, &TEST_PLAIN_LISTING_ARGV).await,
+        ));
         assert!(
             list.iter().any(|w| w.branch == "gd/session/keep"),
             "branch is checked out in a worktree again after resume"
@@ -2757,7 +3442,7 @@ prunable gitdir file points to non-existent location
     /// The worktree registry as git reports it, forward-slashed + lower-cased so a
     /// `/dir-name` substring check is separator- and case-agnostic.
     async fn registry(repo: &str) -> String {
-        normalize_wt_path(&run(repo, &["worktree", "list", "--porcelain"]).await)
+        normalize_wt_path(&run(repo, &TEST_PLAIN_LISTING_ARGV).await)
     }
 
     /// A forced removal of a LOCKED worktree must fully remove it — git needs
@@ -3721,7 +4406,7 @@ prunable gitdir file points to non-existent location
                     "{row}: {result:?}"
                 );
                 assert!(!wt.exists(), "{row}: no worktree folder");
-                let list = run(&repo, &["worktree", "list", "--porcelain"]).await;
+                let list = run(&repo, &TEST_PLAIN_LISTING_ARGV).await;
                 let entries = list.lines().filter(|l| l.starts_with("worktree ")).count();
                 assert_eq!(entries, 1, "{row}: {list}");
                 assert!(!listed.iter().any(|b| b == "Feat"), "{row}: {listed:?}");

@@ -1381,7 +1381,7 @@ mod tests {
             argv.len() >= lead.len() && argv.iter().zip(lead).all(|(a, b)| a == b)
         };
         let lists: Vec<usize> = (0..log.len())
-            .filter(|&i| is(&log[i], &["worktree", "list", "--porcelain"]))
+            .filter(|&i| is(&log[i], &crate::git::worktree::TEST_Z_LISTING_ARGV))
             .collect();
         let delete_at = log
             .iter()
