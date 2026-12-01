@@ -111,7 +111,7 @@ libc = "0.2"
 portable-pty = { path = "vendor/portable-pty" }
 
 # Keep debuginfo on for build scripts, proc-macros and their deps. Cargo drops
-# it only while such a dep is not also a runtime dep, so a dev-dependency shared
-# with them would otherwise rebuild this crate on every cargo build/test switch.
+# it unless the same dep, with the same features, is also a runtime dep, so a
+# dev-dependency sharing one would rebuild this crate on each build/test switch.
 [profile.dev.build-override]
 debug = true

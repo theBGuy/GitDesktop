@@ -205,8 +205,8 @@ jobs:
       # readable. Set before the cache step because rust-cache hashes CARGO_*
       # env into its key; the gate skips master's post-merge matrix, so after
       # changing this, re-run that master run once to seed the new cache.
-      # The second line keeps the trim on build scripts and proc-macros, whose
-      # debuginfo Cargo.toml pins through [profile.dev.build-override].
+      # The second line applies the same trim to build scripts and proc-macros,
+      # whose debuginfo Cargo.toml pins through [profile.dev.build-override].
       - name: Trim macOS debug info
         if: runner.os == 'macOS'
         shell: bash
