@@ -51,16 +51,16 @@
 // node-version-file is out of reach). The 1..360 range
 // follows hosted runners, so a self-hosted job's longer bound is refused.
 //
-// Inline programs: no step carries an interpreter program, since logic inline
-// in YAML is invisible to every linter, test and review lane; the remedy is a
-// script file with a test, run from the step. Read: each run step's text (a
-// workflow job's or a local composite's), its resolved `shell:` and any
-// `uses: actions/github-script`. In run text an interpreter word (the words
-// INTERPRETER_WORD matches: node, nodejs, bun, tsx, ts-node, python and its
-// versioned names, py, perl, ruby, php, deno, osascript, pwsh, powershell,
-// bash, sh, zsh and cmd, each also with `.exe`, in any letter case: `PYTHON`,
-// `Node.EXE`) fails on an eval flag in its
-// own option run (the tokens up to its first operand), a program on standard
+// Inline programs: no step carries an interpreter program, since biome,
+// `node --test` and the check scripts neither lint nor test a program written
+// inline in YAML; the remedy is a script file with a test, run from the step.
+// Read: each run step's text (a workflow job's or a local composite's), its
+// resolved `shell:` and any `uses: actions/github-script`. In run text an
+// interpreter word (the words INTERPRETER_WORD matches: node, nodejs, bun,
+// tsx, ts-node, python and its versioned names, py, perl, ruby, php, deno,
+// osascript, pwsh, powershell, bash, sh, zsh and cmd, each also with `.exe`,
+// in any letter case: `PYTHON`, `Node.EXE`) fails on an eval flag in its own
+// option run (the tokens up to its first operand), a program on standard
 // input (a here-document, a lone `-`, a pipe into it with no operand) or, for
 // the shells, a quoted multi-statement program (`;`, `|` or `&`, or a quote
 // left open on its line). A `shell:` passes only as bash, sh, pwsh, powershell
@@ -76,13 +76,25 @@
 // False reds by design (reword the text, or name the step and give
 // INLINE_EXEMPT a reason; before a node script put `--`, for PowerShell use
 // `-File`): a mention in a quoted string or a comment; an option directly
-// before a script path, which lends the path to it; an interpreter's name as
-// another command's argument, followed by that command's own option
-// (`Stop-Process -Name node -Force`); a `|` that is no pipe (a case pattern
-// `node|bun)`, a regex group `(node|python)`, a table row `| node | 20 |`); a
-// one-dash option cluster holding the eval letter (`ruby -Itest`); a
-// one-statement quoted shell program followed on its line by another quoted
-// word after a `;`, `|` or `&` (`sh -c 'npm test' && echo 'done'`); a quoted
+// before a script path or a package.json script name, which lends that word to
+// it (`| node --run migrate`); node's `--run` glued to its script name, which
+// leaves no operand (`| node --run=migrate`); a piped command whose path holds
+// a directory named like an interpreter that reads standard input
+// (`echo y | ./python/install.sh`, `cat list.txt | ./node/bin/tool`); an
+// interpreter's name as another command's argument, followed by that command's
+// own option (`Stop-Process -Name node -Force`); a `|` that is no pipe (a case
+// pattern `node|bun)`, a regex group `(node|python)`, a table row
+// `| node | 20 |`); a one-dash option cluster holding the eval letter
+// (`ruby -Itest`); a one-statement quoted shell program followed on its line by
+// another quoted word after a `;`, `|` or `&`
+// (`sh -c 'npm test' && echo 'done'`); a one-statement quoted shell program
+// whose own text holds a `;`, `|` or `&` that separates nothing: a redirection,
+// PowerShell's call operator or an inner quoted pattern
+// (`bash -c "make check 2>&1"`, `pwsh -c "& ./x.ps1"`,
+// `bash -c "grep -E 'a|b' f"`); an interpreter with no operand behind 256 or
+// more characters of its own glued path, blanks, line breaks, line
+// continuations and `NAME=value` words, back to the previous `|`, `;`, `&` or
+// bracket, as the look-back for a pipe fails closed there; a quoted
 // redirection target holding one of `;|&)}` (`| node 2> 'a;b' x.js`); a piped
 // interpreter whose script follows a process substitution's body that runs
 // past its line (the walk ends with the line); and a stray backtick earlier on
@@ -94,30 +106,33 @@
 // one (`| tee >(node)`), one glued into an option's value
 // (`node --require=<(cmd) -e x`), a redirection glued to its closing `)`
 // (`| node 2> >(cat)> out.txt`) and a flag after a body that runs past its
-// line; an interpreter not in the list (`lua -e x`), and a command word,
-// option or program the shell assembles (`$NODE -e x`, `node $'-e' 'x'`,
-// `node $FLAG 'x'`, `bash -c $'a\nb'`); `eval`, `npx -c`,
-// a shell reading a here-document, `curl | sh` (a shell program inside a
-// shell step), cmd reading a pipe (`| cmd`), PowerShell reading its program
-// from standard input (`| pwsh -Command -`, `| pwsh -File -`, a bare
+// line; an interpreter not in the list (`lua -e x`), and a command word, option
+// or program the shell assembles (`$NODE -e x`, `node $'-e' 'x'`,
+// `node $FLAG 'x'`, `bash -c $'a\nb'`); an interpreter glued to its
+// here-document or here-string (`python3<<'PY'`, `node<<EOF`,
+// `python3<<<'print(1)'`); a shell option cluster holding both `c` and `o`,
+// whose `o` takes the next word as its name and leaves the program after it
+// unread (`bash -ceuo pipefail 'a && b'`, `bash -co pipefail 'a; b'`); `eval`,
+// `npx -c`, a shell reading a here-document, `curl | sh` (a shell program
+// inside a shell step), cmd reading a pipe (`| cmd`), PowerShell reading its
+// program from standard input (`| pwsh -Command -`, `| pwsh -File -`, a bare
 // `| pwsh`) and a PowerShell script block (`pwsh -Command { a; b }`);
 // `php --run` / `-B` / `-R` / `-E` and `cmd /k`; cmd's glued forms
-// (`cmd /c"echo a & echo b"`, `cmd /d/c "echo a & echo b"`); a data-URL
-// module (`node --import 'data:text/javascript,...'`); `/dev/stdin` or
-// `/dev/fd/0` as the script operand, with or without a here-document
+// (`cmd /c"echo a & echo b"`, `cmd /d/c "echo a & echo b"`); a data-URL module
+// (`node --import 'data:text/javascript,...'`); `/dev/stdin` or `/dev/fd/0` as
+// the script operand, with or without a here-document
 // (`node /dev/stdin <<EOF`); the subcommand forms of standard input
 // (`bun run -`); between a pipe and the interpreter, a wrapper word
 // (`| env node`, `| sudo node`, `| timeout 10 node`,
 // `curl ... | sudo -E python3`), a subshell or group (`| (node)`,
 // `| { node; }`), a comment line, or an assignment whose quoted value holds a
 // blank; a comment after a piped interpreter (`| node # c`); and a word the
-// scan splits or reads where a shell would not: a quoted word ahead of the
-// flag holding a blank, a line break or one of `;|&)}`
-// (`node --title 'a b' -e x`) or reading as a bare redirection operator
-// (`node --title '>' -e x`), and, on a line where an odd number of backticks
-// (PowerShell escapes) stands before the interpreter, a backtick inside a
-// word ahead of the flag or opening the flag itself
-// (`Write-Output `$x; node `-e x`).
+// scan splits or reads where a shell would not: a quoted word ahead of the flag
+// holding a blank, a line break or one of `;|&)}` (`node --title 'a b' -e x`)
+// or reading as a bare redirection operator (`node --title '>' -e x`), and, on
+// a line where an odd number of backticks (PowerShell escapes) stands before
+// the interpreter, a backtick inside a word ahead of the flag or opening the
+// flag itself (`Write-Output `$x; node `-e x`).
 import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
@@ -153,10 +168,21 @@ const setupFix = (step) =>
   `add \`uses: actions/setup-node@<ref>\` with \`node-version-file: .node-version\` after checkout and before step ${step}`;
 const GATE_FIX =
   "gate it with `if: steps.<setup-node id>.outcome == 'success'`, or make it non-gating with `continue-on-error: true`";
-const exemptHint = (site) =>
-  site === null
-    ? "give the step a unique literal `name:` first, then add it to INLINE_EXEMPT with a reason"
-    : `add \`${site}\` to INLINE_EXEMPT with a reason`;
+// A step whose site holds a character `printable` escapes gets no site, so a
+// hint never prints a key that differs from the one the waiver compares;
+// `unprintable` names the part of the site that holds it: "name" the step
+// name, "path" everything before it (the file and job id, or the action path).
+const EXEMPT_HINTS = {
+  name: "give the step a unique literal `name:` that prints on one line, with no control character or unpaired surrogate, first, then add it to INLINE_EXEMPT with a reason",
+  path: "move the file or rename the job so that neither holds a line break, control character or unpaired surrogate, then add the step to INLINE_EXEMPT with a reason",
+  none: "give the step a unique literal `name:` first, then add it to INLINE_EXEMPT with a reason",
+};
+const exemptHint = (site, unprintable = "none") =>
+  site !== null
+    ? `add \`${site}\` to INLINE_EXEMPT with a reason`
+    : EXEMPT_HINTS[unprintable];
+const inheritedShellFix = (owner) =>
+  `change ${owner} \`defaults.run.shell\` to a plain shell (one edit for every step that inherits it) and run a script file from the step, or `;
 const INLINE_FIXES = {
   "inline-interpreter":
     "move the logic to `scripts/check-<name>.mjs` with fixtures in `scripts/check-<name>.test.mjs` and run that file from the step; if this is only a mention in a string or a comment, reword it; or ",
@@ -255,6 +281,10 @@ function familyOf(word) {
   return name.startsWith("python") ? "python" : FAMILIES.get(name);
 }
 
+// A one-dash cluster of letters; the letter it must hold is a separate test,
+// as one regex holding both retries the run from every match (quadratic).
+const LETTER_CLUSTER = /^-[A-Za-z]*$/;
+
 // What an option means to its interpreter: "eval" carries a program, "program"
 // takes the next word as one, "stop" ends the interpreter's own options.
 // Each rule is a superset of the spellings measured to run on Node 24, bun,
@@ -262,7 +292,7 @@ function familyOf(word) {
 function optionRule(family, head) {
   switch (family) {
     case "node": {
-      if (/^-[A-Za-z]*[ep][A-Za-z]*$/.test(head)) return "eval";
+      if (LETTER_CLUSTER.test(head) && /[ep]/.test(head)) return "eval";
       const name = head.split("=")[0].replace(/_/g, "-");
       return head.startsWith("--") &&
         (name === "--eval" || name === "--print" || name === "--input-type")
@@ -297,7 +327,7 @@ function optionRule(family, head) {
       return "file".startsWith(name) ? "stop" : null;
     }
     case "sh":
-      return /^-[A-Za-z]*c[A-Za-z]*$/.test(head) ? "program" : null;
+      return LETTER_CLUSTER.test(head) && head.includes("c") ? "program" : null;
     case "cmd":
       return head.toLowerCase() === "/c" ? "program" : null;
     default:
@@ -638,9 +668,10 @@ export function inlinePrograms(text) {
   return found;
 }
 
-// A `shell:` is plain when its command (GitHub's first whitespace-delimited
-// word) is a plain shell, no interpreter word follows it, and the scan finds
-// no inline program in it, so GitHub's own templates pass.
+// A `shell:` is plain when its command is a plain shell, no interpreter word
+// follows it, and the scan finds no inline program in it, so GitHub's own
+// templates pass. The runner splits the command at the first space, so a
+// TAB-separated value this reads as plain cannot start there at all.
 function plainShell(shell) {
   const first = shell.trim().split(/\s+/)[0];
   const name = first
@@ -1210,6 +1241,20 @@ function shapeOf(node) {
 
 const oneLine = (text) => String(text).replace(/\s+/g, " ").trim();
 
+// A line feed and every character hostile() refuses print as their code, so
+// each failure is one line whatever a key or a step name holds; so does an
+// unpaired surrogate, which a UTF-8 terminal shows as U+FFFD (uncopyable).
+const breaksLine = (code) => code === 0x0a || hostile(code);
+const loneSurrogate = (code) => code >= 0xd800 && code <= 0xdfff;
+const printable = (text) => {
+  let out = "";
+  for (const char of String(text)) {
+    const code = char.codePointAt(0);
+    out += breaksLine(code) || loneSurrogate(code) ? codeName(code) : char;
+  }
+  return out;
+};
+
 const USES = /^([^/@\s]+)\/([^/@\s]+)(\/[^@\s]*)?(?:@(\S*))?$/;
 
 export function verdict(
@@ -1219,6 +1264,9 @@ export function verdict(
   inlineExempt = INLINE_EXEMPT,
 ) {
   const raw = [];
+  // The keys a duplicated step name would have, where one of its steps fails
+  // an inline rule: an entry holding one names why it waives nothing.
+  const crowded = new Set();
   const nodeJobs = [];
   const actions = new Map();
   const VISITING = Symbol("visiting");
@@ -1415,7 +1463,7 @@ export function verdict(
   // Walks one job's or composite's steps in order. Returns whether it runs Node
   // before its own setup-node, and whether it ends with Node set up.
   function walk(file, site, label, steps, options) {
-    const { composite = false, container = false, shell } = options;
+    const { composite = false, container = false, shell, shellOwner } = options;
     let checkout = composite;
     let setup = false;
     // Ids of the setups so far, and whether one of them may fail open.
@@ -1449,17 +1497,28 @@ export function verdict(
       const line = steps.lines[index];
       const where = `${label} step ${number}`;
       const name = nameOf(step);
+      const key = name === undefined ? null : `${site}#${name}`;
+      const unprintable =
+        key === null || printable(key) === key
+          ? "none"
+          : printable(name) === name
+            ? "path"
+            : "name";
       const stepSite =
-        name !== undefined && names.get(name) === 1 ? `${site}#${name}` : null;
-      const inline = (rule, message) =>
+        key !== null && names.get(name) === 1 && unprintable === "none"
+          ? key
+          : null;
+      const inline = (rule, message, lead = INLINE_FIXES[rule]) => {
+        if (key !== null && names.get(name) > 1) crowded.add(key);
         add(
           file,
           line,
           rule,
           `${where} ${message}`,
-          INLINE_FIXES[rule] + exemptHint(stepSite),
+          lead + exemptHint(stepSite, unprintable),
           stepSite,
         );
+      };
       if (!isMap(step)) {
         throw new Unreadable(
           line,
@@ -1529,9 +1588,13 @@ export function verdict(
           inline(program.rule, program.message);
         }
         if (stepShell !== undefined && !plainShell(stepShell)) {
+          // An inherited shell is fixed at the `defaults:` in effect (the job's
+          // over the workflow's), once for every step that inherits it.
+          const inherited = !fields.has("shell");
           inline(
             "interpreter-shell",
-            `runs under \`shell: ${stepShell}\`, which is not a plain shell (bash, sh, pwsh, powershell, cmd)`,
+            `runs under \`shell: ${stepShell}\`${inherited ? `, inherited from ${shellOwner} \`defaults.run.shell\`,` : ","} which is not a plain shell (bash, sh, pwsh, powershell, cmd)`,
+            inherited ? inheritedShellFix(shellOwner) : undefined,
           );
         }
       } else {
@@ -1553,8 +1616,13 @@ export function verdict(
             throw new Unreadable(line, `unparsable uses ${target} in ${where}`);
           const action = `${parts[1]}/${parts[2]}`.toLowerCase();
           const parsed = { ref: parts[4], subpath: parts[3] };
-          // Its `script:` input is the action's program, whatever `with:` holds.
-          if (action === "actions/github-script") {
+          // Its `script:` input is the action's program, whatever `with:` holds;
+          // a subpath of that repository is another action, but the runner
+          // drops empty path segments, so a path of bare separators is the root.
+          if (
+            action === "actions/github-script" &&
+            !/[^/\\]/.test(parsed.subpath ?? "")
+          ) {
             inline(
               "inline-github-script",
               "runs an inline `script:` through actions/github-script",
@@ -1836,10 +1904,11 @@ export function verdict(
             : `steps of ${label} is ${shapeOf(steps)}, not a sequence`,
         );
       }
-      const shell = defaultShell(job, label) ?? workflowShell;
+      const jobShell = defaultShell(job, label);
       const result = walk(file, `${file}#${id}`, label, steps, {
         container: fields.has("container"),
-        shell,
+        shell: jobShell ?? workflowShell,
+        shellOwner: jobShell === undefined ? "the workflow's" : "the job's",
       });
       if (result.anyNode) nodeJobs.push(`${file}#${id}`);
     }
@@ -1934,7 +2003,15 @@ export function verdict(
         fix: "say why this step may carry an inline program",
       });
     }
-    if (!inlineWaivable.has(site)) {
+    if (crowded.has(site) && !inlineWaivable.has(site)) {
+      findings.push({
+        file,
+        line: 1,
+        rule: "inline-exempt-stale",
+        message: `the inline exemption for ${site} waives nothing, as more than one step in its job or action carries that name`,
+        fix: "give each step that needs the waiver a unique literal `name:` and key an entry on it, or remove the entry",
+      });
+    } else if (!inlineWaivable.has(site)) {
       findings.push({
         file,
         line: 1,
@@ -1963,7 +2040,7 @@ export function verdict(
 }
 
 export const format = ({ file, line, rule, message, fix }) =>
-  `workflow-node-setup: FAIL ${file}:${line}: ${rule}: ${message} (fix: ${fix})`;
+  `workflow-node-setup: FAIL ${printable(file)}:${line}: ${rule}: ${printable(message)} (fix: ${printable(fix)})`;
 
 // Reads bytes and decodes them strictly, so invalid UTF-8 fails instead of
 // turning into U+FFFD. Workflow and action text keeps its byte-order mark, as

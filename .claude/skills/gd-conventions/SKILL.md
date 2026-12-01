@@ -2427,10 +2427,10 @@ block (`src/test/help-guide-markdown.test.tsx` fails on one).
   standard input (a here-document, a pipe, `-`), a multi-statement string
   handed to `bash -c`, `sh -c`, `zsh -c`, `cmd /c` or `pwsh -Command`, a
   `shell:` that is not a plain shell, or `actions/github-script`. Shell
-  predicates in a `run:` stay allowed at any length. A command that a
-  `${{ }}` expression supplies is outside its reach. Its `INLINE_EXEMPT` map
-  waives one named step with a reason, and a stale entry fails; the script's
-  header lists what else the scan cannot see.
+  written directly in a `run:` is not flagged for its length or for being a
+  predicate, and a command that a `${{ }}` expression supplies is outside its
+  reach. Its `INLINE_EXEMPT` map waives one named step with a reason, and a
+  stale entry fails; the script's header lists what else the scan cannot see.
 - **CI jobs are bounded and run Node from `.node-version`:** every job that
   runs steps carries a literal job-level `timeout-minutes` set from measured
   durations, and a job that runs Node or a Node package manager first sets

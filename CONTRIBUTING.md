@@ -170,8 +170,9 @@ would show one record's in-flight write on the next), and that every job
 that runs steps carries a `timeout-minutes` bound and a job running Node
 sets it up from `.node-version` first, and that no workflow step carries an
 inline interpreter program (`node -e`, `python -c`, a multi-statement
-`bash -c`, an interpreter `shell:`, `actions/github-script`), since no
-linter, test or review tool reads logic written inline in YAML.
+`bash -c`, an interpreter `shell:`, `actions/github-script`), since biome,
+`node --test` and these check scripts neither lint nor test a program
+written inline in YAML.
 
 The Rust invariants, one letter per check in
 [`check-rust-invariants.mjs`](scripts/check-rust-invariants.mjs):
