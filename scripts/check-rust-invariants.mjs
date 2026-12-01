@@ -618,15 +618,65 @@ export function readRustSource(path) {
 // backtracking to the name `r`. Every fn-name reader shares this prefix:
 // COMMAND_FN_RE, rustFunctions, check H's parameter-list reader and
 // gitRunnerDeclarations.
-export const FN_RE =
-  /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*(?:extern(?:\s+"[^"]*")?\s+)?fn\s+(?:r#(?=\w)|(?!r#))(\w+)/;
+const FN_HEAD = String.raw`^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*(?:extern(?:\s+"[^"]*")?\s+)?fn\s+`;
+export const FN_RE = new RegExp(String.raw`${FN_HEAD}(?:r#(?=\w)|(?!r#))(\w+)`);
+// A raw-name declaration FN_RE cannot read (`fn r#é(`) still ends the function
+// above it, as master's FN_RE did (reading it as `r`), so its body inherits no
+// allowlist row; a plain non-ASCII name (`fn é(`) still does not, the
+// documented non-ASCII gap. It needs `(` or `<` after the name and must match on
+// the comment- and string-masked line as well as the raw one.
+const FN_HEAD_RE = new RegExp(
+  String.raw`${FN_HEAD}r#[\p{XID_Start}_]\p{XID_Continue}*\s*[(<]`,
+  "u",
+);
 
-export function enclosingFn(lines, lineIdx) {
+// One walk's `(i) => whether row i is such a declaration`. The raw test runs
+// first, so only a candidate row needs the masked rows: the caller's array,
+// else `lines` lexed at most once (an own lexing, so the file a check is lexing
+// stays in lexRust's cache). Each row's answer is kept, so a long row is tested
+// once however many queries pass it. Built per call and never cached on the
+// array, which a caller may edit between calls.
+function unreadFnRows(lines, masked) {
+  let rows = masked;
+  const answers = new Map();
+  const maskedRow = (i) => {
+    if (!rows) {
+      const text = lines.join("\n");
+      rows = (lexed.text === text ? lexed.views : lexViews(text)).masked.split(
+        "\n",
+      );
+    }
+    return rows[i];
+  };
+  return (i) => {
+    let answer = answers.get(i);
+    if (answer === undefined) {
+      answer = FN_HEAD_RE.test(lines[i]) && FN_HEAD_RE.test(maskedRow(i));
+      answers.set(i, answer);
+    }
+    return answer;
+  };
+}
+
+/** The function enclosing row `lineIdx`. `unread` is an `unreadFnRows` reader a
+ *  check builds once per file. Without it the call is a one-off query that may
+ *  lex the whole file; for several rows of one file use `enclosingFnLookup`. */
+export function enclosingFn(lines, lineIdx, unread = unreadFnRows(lines)) {
   for (let i = lineIdx; i >= 0; i--) {
     const m = FN_RE.exec(lines[i]);
     if (m) return m[1];
+    if (unread(i)) return "<unresolved>";
   }
   return "<top level>";
+}
+
+/** `enclosingFn` over one file's `lines` as `(lineIdx) => name`, lexing at most
+ *  once and testing each row at most once for all its queries; `masked` is the
+ *  file's masked rows when the caller has them (then nothing is lexed). Build
+ *  it again after editing `lines`. */
+export function enclosingFnLookup(lines, masked) {
+  const unread = unreadFnRows(lines, masked);
+  return (lineIdx) => enclosingFn(lines, lineIdx, unread);
 }
 
 const allowed = (list, file, fn) =>
@@ -663,11 +713,12 @@ const REFSPEC_FIX =
   "(gd-conventions Security hot spots) — validate, or allowlist with rationale";
 
 export function checkRefspecTemplates(file, src, lines, hits) {
+  const fnRows = unreadFnRows(lines);
   FORMAT_RE.lastIndex = 0;
   for (let m = FORMAT_RE.exec(src); m; m = FORMAT_RE.exec(src)) {
     if (!REFSPEC_MARKERS.some((marker) => m[1].includes(marker))) continue;
     const line = src.slice(0, m.index).split("\n").length;
-    const fn = enclosingFn(lines, line - 1);
+    const fn = enclosingFn(lines, line - 1, fnRows);
     hits.push({
       file,
       line,
@@ -690,13 +741,14 @@ const COMPARE_FIX =
   "truncate the path) — validate, or allowlist with rationale";
 
 export function checkCompareEndpoints(file, src, lines, hits) {
+  const fnRows = unreadFnRows(lines);
   FORMAT_RE.lastIndex = 0;
   for (let m = FORMAT_RE.exec(src); m; m = FORMAT_RE.exec(src)) {
     const at = m[1].indexOf(COMPARE_MARKER);
     if (at < 0) continue;
     if (!m[1].slice(at + COMPARE_MARKER.length).includes("{")) continue;
     const line = src.slice(0, m.index).split("\n").length;
-    const fn = enclosingFn(lines, line - 1);
+    const fn = enclosingFn(lines, line - 1, fnRows);
     hits.push({
       file,
       line,
@@ -713,7 +765,10 @@ export function checkCompareEndpoints(file, src, lines, hits) {
 // redaction or predicate inside the value included. Unseen, which is what the
 // allowlist is for: a value more than two lines below the flag in a shape the
 // pairing does not recognize, a binding declared before the flag, and a key
-// built at runtime (`format!("{k}={v}")`).
+// built at runtime (`format!("{k}={v}")`). A reset or reassignment of the
+// receiver between a statement flag and the next push (`args.clear();`,
+// `args = Vec::new();`) does not end the pairing: such a site over-reports, and
+// the allowlist takes it.
 const FLAG_LITERAL = String.raw`(?:"(?:-f|-F|--field|--raw-field)"|r#*"(?:-f|-F|--field|--raw-field)"#*)`;
 const WHOLE_FLAG_RE = new RegExp(
   String.raw`^&?\s*(?:${FLAG_LITERAL}(?:\s*\.\s*(?:into|to_string|to_owned)\s*\(\s*\))?|String\s*::\s*from\s*\(\s*${FLAG_LITERAL}\s*\))$`,
@@ -741,22 +796,6 @@ function stringContent(t) {
   let j = from;
   while (j < t.length && t[j] !== '"') j += t[j] === "\\" ? 2 : 1;
   return t.slice(from, j);
-}
-
-/** Every string literal token of `code` as `{ from, to, content }`, read by
- *  the scanners' own `literalEnd` only where the lexer blanked `masked`, so a
- *  char literal (`'"'`) or a raw string's inner quote never shifts a pairing. */
-function stringTokens(code, masked) {
-  const out = [];
-  for (let i = 0; i < code.length; i++) {
-    if (masked[i] !== " " || !"\"'bcr".includes(code[i])) continue;
-    const end = literalEnd(code, i);
-    if (end < 0) continue;
-    const content = stringContent(code.slice(i, end + 1));
-    if (content !== null) out.push({ from: i, to: end + 1, content });
-    i = end;
-  }
-  return out;
 }
 
 // [from, to) shrunk past the blanks (whitespace, blanked comments) at its ends.
@@ -944,7 +983,8 @@ const secretKeyed = (content) => {
 };
 
 export function checkSecretArgv(file, _src, lines, hits) {
-  const { code, masked, unterminated } = lexRust(lines.join("\n"));
+  const { code, masked, unterminated, strings } = lexRust(lines.join("\n"));
+  const fnRows = unreadFnRows(lines);
   const lineOf = (at) => code.slice(0, at).split("\n").length;
   if (unterminated >= 0) {
     hits.push({
@@ -955,7 +995,13 @@ export function checkSecretArgv(file, _src, lines, hits) {
       fix: "check B: a literal or comment opening here never closes, so the rest of the file is unreadable to this check — fix the source, or the lexer in scripts/check-rust-invariants.mjs",
     });
   }
-  const tokens = stringTokens(code, masked);
+  // The lexer's own in-order spans: a per-offset reader can take a literal's
+  // suffix `r` for a raw string opener (see `literalEnd`).
+  const tokens = strings.map(({ from, to }) => ({
+    from,
+    to,
+    content: stringContent(code.slice(from, to)),
+  }));
   const functions = rustFunctions(masked);
   // The flag's line and the next two, in the comment-free view.
   const windowOf = (at) => {
@@ -987,7 +1033,7 @@ export function checkSecretArgv(file, _src, lines, hits) {
       )
     )
       continue;
-    const fn = enclosingFn(lines, line - 1);
+    const fn = enclosingFn(lines, line - 1, fnRows);
     hits.push({
       file,
       line,
@@ -1141,7 +1187,7 @@ function charEndAt(text, open) {
  *  `r"\"`, then a `"` that opens a new string (E0765 bare; it compiles inside
  *  a macro only when a later `"` closes that string); per offset it reads as
  *  the raw identifier `r#r` and the string `"\""`. `lexRust`, which scans in
- *  order, reads it as rustc does. */
+ *  order, reads it as rustc does, and check B takes its strings from there. */
 function literalEnd(text, i) {
   const end = literalLastChar(text, i);
   return end < 0 ? end : suffixEnd(text, end + 1) - 1;
@@ -1344,9 +1390,10 @@ export function stderrFieldValue(body) {
  *  `name` above the use in text order. The walk starts on the use's line
  *  `fromIdx`, read only before the use's column `before`, so no declaration
  *  at or after the use answers; it covers that line and the 39 above it and
- *  stops at the first line FN_RE reads as a `fn` signature, a nested fn's
- *  included. A declaration is `let <name> =`, the name optionally spelled raw
- *  (`let r#<name> =`), `mut` and a type annotation allowed; with `patterns`
+ *  stops at the first `fn` signature line (FN_RE, or FN_HEAD_RE on both the
+ *  raw and the masked line), a nested fn's included. A declaration is
+ *  `let <name> =`, the name optionally spelled raw (`let r#<name> =`), `mut`
+ *  and a type annotation allowed; with `patterns`
  *  (check G) it is any `let` whose pattern names
  *  `name` before its `=`, an `if let` or `while let` included. With
  *  `masked` (the literal-blanked view of `lines`) the declaration is located
@@ -1418,8 +1465,9 @@ export function bindingInitializer(
   const upTo = (rows, j) =>
     j === fromIdx ? rows[j].slice(0, before) : rows[j];
   const last = before === Infinity ? lines.length - 1 : fromIdx;
+  const unread = unreadFnRows(lines, masked);
   for (let i = fromIdx; i >= 0 && i > fromIdx - 40; i--) {
-    if (FN_RE.test(lines[i])) return null;
+    if (FN_RE.test(lines[i]) || unread(i)) return null;
     // A raw identifier's `r#` is no name `r`.
     const row = blankRaw(upTo(view, i), "prefix");
     const m = decl.exec(row);
@@ -1495,6 +1543,7 @@ export function checkStderrOnlyGitError(file, _src, lines, hits) {
   const { code: codeSrc, masked } = lexRust(lines.join("\n"));
   const code = codeSrc.split("\n");
   const maskedLines = masked.split("\n");
+  const fnRows = unreadFnRows(lines, maskedLines);
   const spans = testModuleSpans(codeSrc);
   GIT_CTOR_RE.lastIndex = 0;
   for (let m = GIT_CTOR_RE.exec(codeSrc); m; m = GIT_CTOR_RE.exec(codeSrc)) {
@@ -1513,7 +1562,7 @@ export function checkStderrOnlyGitError(file, _src, lines, hits) {
       columnAt(codeSrc, field),
     );
     if (fix === null) continue;
-    const fn = enclosingFn(lines, line - 1);
+    const fn = enclosingFn(lines, line - 1, fnRows);
     hits.push({
       file,
       line,
@@ -1545,13 +1594,14 @@ const SHORT_REF_FIX =
   "allowlist a deliberate REV use with rationale";
 
 export function checkShortRefNames(file, _src, lines, hits) {
+  const fnRows = unreadFnRows(lines);
   const codeSrc = lexRust(lines.join("\n")).code;
   const spans = testModuleSpans(codeSrc);
   SHORT_REF_RE.lastIndex = 0;
   for (let m = SHORT_REF_RE.exec(codeSrc); m; m = SHORT_REF_RE.exec(codeSrc)) {
     if (spans.some(([s, e]) => m.index > s && m.index < e)) continue;
     const line = codeSrc.slice(0, m.index).split("\n").length;
-    const fn = enclosingFn(lines, line - 1);
+    const fn = enclosingFn(lines, line - 1, fnRows);
     hits.push({
       file,
       line,
@@ -1628,6 +1678,7 @@ export function checkBareBranchRevs(file, _src, lines, hits) {
   const { code: codeSrc, masked } = lexRust(lines.join("\n"));
   const code = codeSrc.split("\n");
   const maskedLines = masked.split("\n");
+  const fnRows = unreadFnRows(lines, maskedLines);
   const spans = testModuleSpans(codeSrc);
   const inTest = (idx) => spans.some(([s, e]) => idx > s && idx < e);
   const report = (idx, name) => {
@@ -1640,7 +1691,7 @@ export function checkBareBranchRevs(file, _src, lines, hits) {
       readMasked: true,
     });
     if (init !== null && REV_SAFE_INIT_RE.test(init)) return;
-    const fn = enclosingFn(lines, line - 1);
+    const fn = enclosingFn(lines, line - 1, fnRows);
     hits.push({
       file,
       line,
@@ -1700,8 +1751,10 @@ const WORD = /[\p{ID_Continue}]/u;
  *  comment that never closes, blanking the rest of the file — a pass on all of
  *  it — and a lifetime read as an open quote revives the comment after it.
  *  `unterminated` is the offset of a literal or comment that runs off the end
- *  (everything after it is unreadable), or -1. Callers only read the views,
- *  so checks B, D, F, G, H, I, J, K, L and M share one lexing of each file.
+ *  (everything after it is unreadable), or -1. `strings` holds each string
+ *  literal's `{ from, to }` span, suffix included (char literals are not
+ *  strings). Callers only read the views, so checks B, D, F, G, H, I, J, K, L
+ *  and M share one lexing of each file.
  *  Two rustc rules keep a literal prefix from opening where rustc opens none:
  *  `r#` plus `_` or XID_Start, then XID_Continue*, is ONE raw identifier
  *  (`r#br"…"` is the name `br` and a plain string), and a literal's suffix,
@@ -1710,10 +1763,16 @@ const WORD = /[\p{ID_Continue}]/u;
  *  string), so `masked` blanks it; `"x"1` stays a string and a number. */
 let lexed = { text: null, views: null };
 export function lexRust(text) {
-  if (lexed.text === text) return lexed.views;
+  if (lexed.text !== text) lexed = { text, views: lexViews(text) };
+  return lexed.views;
+}
+
+// The lexer behind lexRust's one-entry cache.
+function lexViews(text) {
   const code = text.split("");
   const masked = text.split("");
   let unterminated = -1;
+  const strings = [];
   const blank = (view, from, to) => {
     for (let k = from; k < to; k++) if (text[k] !== "\n") view[k] = " ";
   };
@@ -1721,13 +1780,15 @@ export function lexRust(text) {
     if (unterminated < 0) unterminated = from;
     return text.length;
   };
-  // Past the closing quote of the escape-aware string opening at `open`.
-  const quoted = (open) => {
+  // Past the closing quote of the escape-aware string opening at `open`. A run
+  // off the end is recorded at the token's start (`token`, a `b`/`c` prefix
+  // included), the offset its `strings` span starts at.
+  const quoted = (open, token = open) => {
     for (let j = open + 1; j < text.length; j++) {
       if (text[j] === "\\") j++;
       else if (text[j] === '"') return j + 1;
     }
-    return runsOff(open);
+    return runsOff(token);
   };
   const charEnd = (open) => charEndAt(text, open);
   for (let i = 0; i < text.length; ) {
@@ -1756,6 +1817,7 @@ export function lexRust(text) {
       i = j;
     } else if (c === '"') {
       const end = suffixEnd(text, quoted(i));
+      strings.push({ from: i, to: end });
       blank(masked, i, end);
       i = end;
     } else if (c === "'") {
@@ -1780,17 +1842,19 @@ export function lexRust(text) {
       // Literal prefixes are only prefixes at a token start, which this is.
       const raw = rawOpenAt(text, i);
       let end = -1;
+      const string = c !== "b" || text[i + 1] !== "'";
       if (raw) {
         const close = `"${raw[1]}`;
         const at = text.indexOf(close, i + raw[0].length);
         end = at < 0 ? runsOff(i) : at + close.length;
       } else if ((c === "b" || c === "c") && text[i + 1] === '"') {
-        end = quoted(i + 1);
+        end = quoted(i + 1, i);
       } else if (c === "b" && text[i + 1] === "'") {
         end = charEnd(i + 1);
       }
       if (end > 0) {
         end = suffixEnd(text, end);
+        if (string) strings.push({ from: i, to: end });
         blank(masked, i, end);
         i = end;
       } else {
@@ -1799,9 +1863,12 @@ export function lexRust(text) {
       }
     } else i++;
   }
-  const views = { code: code.join(""), masked: masked.join(""), unterminated };
-  lexed = { text, views };
-  return views;
+  return {
+    code: code.join(""),
+    masked: masked.join(""),
+    unterminated,
+    strings,
+  };
 }
 
 /** `[start, end]` offsets of every `use` declaration in a masked view, shared

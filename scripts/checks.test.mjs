@@ -110,6 +110,7 @@ import {
   checkTestMarkerBranches,
   decodeRustSource,
   enclosingFn,
+  enclosingFnLookup,
   fnAttributes,
   GH_EXIT_ABSENCE_ALLOWLIST,
   ghExitAbsenceScope,
@@ -9668,7 +9669,9 @@ test("secret-shaped argv falls back to the 3-line window where the shape is not 
   ]);
 });
 
-test("secret-shaped argv reads raw flags, raw receivers and skips nested fns", () => {
+// The window always caught a raw flag (`r"-f"` holds `"-f"`); the pairing
+// follows one to a value past it.
+test("secret-shaped argv follows raw flags past the window, reads raw receivers and skips nested fns", () => {
   secretArgvRows([
     [
       'fn f(t: &str) {\n    cmd.arg(r"-f")\n        // one\n        // two\n        .arg(format!("token={t}"));\n}',
@@ -9687,6 +9690,32 @@ test("secret-shaped argv reads raw flags, raw receivers and skips nested fns", (
       2,
     ],
   ]);
+});
+
+test("secret-shaped argv reads strings in the lexer's order past a suffixed literal", () => {
+  // rustc: `"x"` suffixed `r`, `#`, then the raw string `r"\"`. Read per
+  // offset, `r#r` is a raw identifier and `"\"` an escaped string that runs on
+  // into the flag's line.
+  secretArgvRows([
+    [
+      [
+        "fn f() {",
+        String.raw`    let _ = m!("x"r#r"\"`,
+        '        "-f", "token=abc");',
+        "}",
+      ].join("\n"),
+      3,
+    ],
+  ]);
+});
+
+test("secret-shaped argv stops at an unterminated byte or C string's token start", () => {
+  for (const prefix of ["b", "c", "br"])
+    assert.deepEqual(
+      secretArgv(`fn f() {\n    let _ = ("token=x", ${prefix}"-f`),
+      [[2, "<unreadable>"]],
+      prefix,
+    );
 });
 
 test("secret-shaped argv fails closed on an unterminated file and keeps the pair above", () => {
@@ -11014,6 +11043,176 @@ test("secret-shaped argv reports a raw identifier fn by its name", () => {
     hits.map((h) => h.fn),
     ["send"],
   );
+});
+
+test("a raw-name fn FN_RE cannot read ends the allowlisted fn above it", () => {
+  const run = (check, file, text) => {
+    const hits = [];
+    check(file, text, text.split("\n"), hits);
+    return hits.map((h) => [h.line, h.fn, h.allowlisted]);
+  };
+  // A plain non-ASCII name stays the documented gap: its body is read as the
+  // fn's above it.
+  for (const sig of ["fn é", "fn é<T>", "fn é "]) {
+    const refspec = `pub fn branch_full_ref(name: &str) -> String {\n}\n${sig}(name: &str) -> String {\n    format!("refs/heads/{name}")\n}`;
+    assert.deepEqual(
+      run(checkRefspecTemplates, "git/branches/refs.rs", refspec),
+      [[4, "branch_full_ref", true]],
+      sig,
+    );
+    const argv = `fn ok() {}\n${sig}(cmd: &mut Command) {\n    cmd.args(["-f", "token=x"]);\n}`;
+    assert.deepEqual(
+      run(checkSecretArgv, "fixture.rs", argv),
+      [[3, "ok", false]],
+      sig,
+    );
+  }
+  for (const sig of ["fn r#é", "fn r#é<T>"]) {
+    const refspec = [
+      "pub fn branch_full_ref(name: &str) -> String {",
+      '    format!("refs/heads/{name}")',
+      "}",
+      `${sig}(name: &str) -> String {`,
+      '    format!("refs/heads/{name}")',
+      "}",
+    ].join("\n");
+    assert.deepEqual(
+      run(checkRefspecTemplates, "git/branches/refs.rs", refspec),
+      [
+        [2, "branch_full_ref", true],
+        [5, "<unresolved>", false],
+      ],
+      sig,
+    );
+    const argv = [
+      "fn ok() {}",
+      `${sig}(cmd: &mut Command) {`,
+      '    cmd.args(["-f", "token=x"]);',
+      "}",
+    ].join("\n");
+    assert.deepEqual(
+      run(checkSecretArgv, "fixture.rs", argv),
+      [[3, "<unresolved>", false]],
+      sig,
+    );
+    // The binding lookup stops there too, so no outer `let` answers.
+    const lines = [
+      "fn outer() {",
+      '    let x = "a";',
+      "}",
+      `${sig}() {`,
+      "    use_it(x);",
+      "}",
+    ];
+    assert.equal(
+      bindingInitializer(lines, 4, "x", { before: lines[4].length }),
+      null,
+      sig,
+    );
+  }
+});
+
+test("a fn-led line that declares no fn ends no fn", () => {
+  const run = (check, file, text) => {
+    const hits = [];
+    check(file, text, text.split("\n"), hits);
+    return hits.map((h) => [h.line, h.fn, h.allowlisted]);
+  };
+  // A fn-pointer type, a macro's `fn $n`, `fn` tokens inside a macro call or
+  // matcher, a bare `fn r#é`, and `fn` in a comment or string.
+  const shapes = [
+    "    let _ = stringify!(\n    fn é()\n    );",
+    "    let _ = quote! {\n        fn é() {}\n    };",
+    "    m!(\n    fn é(x)\n    );",
+    "    macro_rules! m {\n        (\n        fn é($x:expr)\n        ) => {};\n    }",
+    "    let _ = stringify!(\n    fn r#é\n    );",
+    "    type Callback =\n    fn (u8);",
+    "    let x: Vec<Box<\n    fn (u8)> = v;",
+    "    macro_rules! m { ($n:ident) => {\n    fn $n() {}\n    } }",
+    "    /* note\n    fn é is old */",
+    "    /* old\n    fn r#é(u8) {} */",
+    '    let s = "a\nfn r#é<T>(u8)";',
+    "    /* a\n    fn (u8) */",
+    '    let s = "a\nfn é x";',
+    '    let s = "a\n    fn (u8)";',
+    "    let f: fn(u8) = g;\n    let c = |x: u8| x;\n    let b: Box<dyn Fn(u8)> = h;",
+  ];
+  for (const shape of shapes) {
+    const refspec = `pub fn branch_full_ref(name: &str) -> String {\n${shape}\n    format!("refs/heads/{name}")\n}`;
+    const line = refspec.split("\n").length - 1;
+    assert.deepEqual(
+      run(checkRefspecTemplates, "git/branches/refs.rs", refspec),
+      [[line, "branch_full_ref", true]],
+      shape,
+    );
+    // Check D's binding lookup walks past it to the substituting `let`.
+    const stderr = `fn build(out: GitOutput) -> AppError {\n    let report = out.full_failure_text();\n${shape}\n    AppError::Git { code: out.code, stderr: report }\n}`;
+    assert.deepEqual(run(checkStderrOnlyGitError, "x.rs", stderr), [], shape);
+  }
+  // A raw-name declaration inside a macro call is a boundary, as master read it.
+  const raw = `pub fn branch_full_ref(name: &str) -> String {\n    let _ = stringify!(\n    fn r#é()\n    );\n    format!("refs/heads/{name}")\n}`;
+  assert.deepEqual(run(checkRefspecTemplates, "git/branches/refs.rs", raw), [
+    [5, "<unresolved>", false],
+  ]);
+});
+
+test("enclosingFn lexes a file once however many candidate rows it walks", () => {
+  const text = `pub fn branch_full_ref(name: &str) -> String {\n    /*\n${"    fn r#é() {}\n".repeat(2000)}    */\n    format!("refs/heads/{name}")\n}`;
+  const hits = [];
+  const started = performance.now();
+  checkRefspecTemplates("git/branches/refs.rs", text, text.split("\n"), hits);
+  assert.ok(performance.now() - started < 1000);
+  assert.deepEqual(
+    hits.map((h) => [h.line, h.fn, h.allowlisted]),
+    [[2004, "branch_full_ref", true]],
+  );
+});
+
+test("enclosingFnLookup answers one query per hit over a file in linear time", () => {
+  const lines = Array.from({ length: 1000 }, (_, k) => [
+    `fn f${k}() {`,
+    "    /*",
+    "    fn r#é<T>(x: T) {}",
+    "    */",
+    "    hit();",
+    "}",
+  ]).flat();
+  const hitRows = lines.flatMap((row, i) => (row === "    hit();" ? [i] : []));
+  const started = performance.now();
+  const fnAt = enclosingFnLookup(lines);
+  const names = hitRows.map((i) => fnAt(i));
+  assert.ok(performance.now() - started < 1000);
+  assert.deepEqual(
+    names,
+    hitRows.map((_, k) => `f${k}`),
+  );
+});
+
+test("enclosingFnLookup tests a long header row once across its queries", () => {
+  const lines = [
+    "fn outer() {",
+    `fn r#é${" ".repeat(80_000)}() {`,
+    "    temp_dir();",
+    "}",
+    "}",
+  ];
+  const started = performance.now();
+  const fnAt = enclosingFnLookup(lines);
+  const names = new Set(Array.from({ length: 80_000 }, () => fnAt(2)));
+  assert.ok(performance.now() - started < 1000);
+  assert.deepEqual([...names], ["<unresolved>"]);
+});
+
+test("enclosingFn reads a lines array edited between calls as it now is", () => {
+  const lines = ["fn a() {", "    x();", "", "fn r#é() {", "    y();", "}"];
+  assert.equal(enclosingFn(lines, 4), "<unresolved>");
+  lines[3] = "    z();";
+  assert.equal(enclosingFn(lines, 4), "a");
+  // An edit above a declaration that turns it into string text.
+  lines[3] = "fn r#é() {";
+  assert.equal(enclosingFn(lines, 4), "<unresolved>");
+  lines[2] = '    let s = r"';
+  assert.equal(enclosingFn(lines, 4), "a");
 });
 
 test("check L reads a raw identifier helper under its name", () => {

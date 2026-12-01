@@ -18,7 +18,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { test } from "node:test";
 import {
-  enclosingFn,
+  enclosingFnLookup,
   lexRust,
   testModuleSpans,
 } from "./check-rust-invariants.mjs";
@@ -103,6 +103,7 @@ function checkTempPaths(
     const inTest = (index) =>
       spans.some(([start, end]) => index >= start && index <= end);
     const codeLines = v.code.split("\n");
+    const fnAt = enclosingFnLookup(codeLines, v.masked.split("\n"));
     const lineAt = (index) => v.code.slice(0, index).split("\n").length;
     for (const match of v.masked.matchAll(/\btemp_dir\b/g)) {
       if (inTest(match.index)) continue;
@@ -113,7 +114,7 @@ function checkTempPaths(
         );
         continue;
       }
-      const fn = enclosingFn(codeLines, line - 1);
+      const fn = fnAt(line - 1);
       const excluded = EXCLUDED.find(
         (entry) => entry.file === file && entry.fn === fn,
       );

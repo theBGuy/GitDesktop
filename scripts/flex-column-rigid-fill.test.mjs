@@ -253,9 +253,9 @@
 //     `flex-flow`); CSS App.css writes outside its utilities; animated
 //     values (`@keyframes`, whatever the fill mode); a value that computes
 //     to `100%` or zero only in the browser (`h-[calc(100%)]`,
-//     `min-h-(--x)`, a unitless `0e0` min-height, left unread); a math
-//     height the reader doesn't take, dropped and so unseen like
-//     `h-[calc(100%)]`: `round()` (`h-[round(100%,1px)]`), other
+//     `min-h-(--x)`, a unitless `0e0` or a `calc(0px)` min-height, left
+//     unread); a math height the reader doesn't take, dropped and so unseen
+//     like `h-[calc(100%)]`: `round()` (`h-[round(100%,1px)]`), other
 //     functions (`sin()`, `pow()`), `fit-content()`, `anchor-size()`, a
 //     `-webkit-` prefix on anything but `calc()`, a length times a length,
 //     a division by a length, and nesting past the cap; `mod()`, `rem()`,
@@ -1051,8 +1051,9 @@ function realWorld(present, merged, tc = TOOLS) {
  *  multiple of a variable (`calc(var(--spacing) * 0)`, an arbitrary
  *  value's) or a zero fraction of a non-zero integer (`calc(0/50 * 100%)`,
  *  `min-h-0/50`). Any other value (another unit such as `0fr` or `0deg`, a
- *  unitless exponent such as `0e0`, `calc(0px)`, a `var()` alone) relieves
- *  nothing. */
+ *  `var()` alone) relieves nothing. A unitless exponent such as `0e0` and
+ *  `calc(0px)` compute to zero in the browser but read here as no relief
+ *  (OUT OF SIGHT 3). */
 const computesToZero = (v) =>
   v !== undefined &&
   (/^[+-]?(?:0+(?:\.0+)?|\.0+)(?:(?:e[+-]?\d+)?(?:px|r?em|r?ex|r?ch|r?ic|r?cap|r?lh|[sld]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc|%))?$/i.test(
@@ -1753,6 +1754,22 @@ function mergesCall(f, n, pos) {
   return from !== null && (name === "cn" || name === "twMerge");
 }
 
+/** Calls `enter` on `root` and every node under it in document order,
+ *  without recursion, since a long operator chain nests deeper than the
+ *  call stack allows; `enter` returning false skips a node's children. */
+function walkAst(root, enter) {
+  const todo = [root];
+  while (todo.length) {
+    const n = todo.pop();
+    if (enter(n) === false) continue;
+    const kids = [];
+    ts.forEachChild(n, (c) => {
+      kids.push(c);
+    });
+    for (let i = kids.length - 1; i >= 0; i--) todo.push(kids[i]);
+  }
+}
+
 /** The names the file declares as values (a parameter of a function with a
  *  body, a destructured or declared name, a function, class, enum or
  *  namespace, an import), and
@@ -1848,9 +1865,8 @@ function bindersOf(f) {
         local.get(n.text).push(scopeOf(n.parent));
       }
     }
-    ts.forEachChild(n, visit);
   };
-  visit(sf);
+  walkAst(sf, visit);
   f.binders = { all, local, sf, scopes: new Map() };
   return f.binders;
 }
@@ -3023,16 +3039,14 @@ function commasOf(f) {
   if (!f.commas) {
     const { sf } = bindersOf(f);
     f.commas = new Map();
-    const visit = (n) => {
+    walkAst(sf, (n) => {
       if (
         ts.isBinaryExpression(n) &&
         n.operatorToken.kind === ts.SyntaxKind.CommaToken
       ) {
         f.commas.set(`${n.getStart(sf)}:${n.end}`, n.right.getStart(sf));
       }
-      ts.forEachChild(n, visit);
-    };
-    visit(sf);
+    });
   }
   return f.commas;
 }
@@ -3247,12 +3261,12 @@ function scopeOf(f, pos) {
   const { sf, scopes } = bindersOf(f);
   if (!scopes.has(pos)) {
     let scope = 0;
-    const visit = (n) => {
-      if (pos < n.getStart(sf) || pos >= n.end) return;
+    walkAst(sf, (n) => {
+      if (n === sf) return true;
+      if (pos < n.getStart(sf) || pos >= n.end) return false;
       if (ts.isFunctionLike(n) || ts.isClassLike(n)) scope = n.getStart(sf);
-      ts.forEachChild(n, visit);
-    };
-    ts.forEachChild(sf, visit);
+      return true;
+    });
     scopes.set(pos, scope);
   }
   return scopes.get(pos);
@@ -7090,6 +7104,17 @@ const WALKS = {
         ),
     ).length;
   },
+  // A flat `||` chain nests as deep as it is long in the AST, which the
+  // file's visitors walk without recursion.
+  ors: () => {
+    const ors = Array.from({ length: 3000 }, (_, k) => `a${k}`).join(" || ");
+    return check(
+      host('<div className="h-full">b</div>').replace(
+        '<header className="border-b">title</header>',
+        `{${ors} || <header className="border-b">t</header>}`,
+      ),
+    ).length;
+  },
   // A right-nested ternary chain is split once per level.
   ternary: () => {
     const arms = Array.from(
@@ -7147,7 +7172,9 @@ test("F45: the slot, mount and refusal walks stay polynomial", {
   // in a worker (this file, imported with `flexWalk`) that this thread
   // terminates past the bound. The bound covers the worker's start (this
   // file's imports and corpus read) and is over 10x the time measured on a
-  // quiet machine.
+  // quiet machine. The `ors` walk gets the stack of about 1 MB the main
+  // thread's corpus scan has (a worker's default is 4 MB), so a recursion
+  // too deep for the scan overflows there too.
   const BOUND = 30_000;
   const run = async (walk) =>
     (
@@ -7155,18 +7182,20 @@ test("F45: the slot, mount and refusal walks stay polynomial", {
         new Worker(new URL(import.meta.url), {
           workerData: { flexWalk: walk },
           execArgv: [],
+          resourceLimits: walk === "ors" ? { stackSizeMb: 1 } : {},
         }),
         1,
         BOUND,
         () => `the ${walk} walk exceeded its bound (${BOUND / 1000} s)`,
       )
     )[0];
-  const [mounts, cycle, commas, ternary, refusals] = await Promise.all(
-    ["mounts", "cycle", "commas", "ternary", "refusals"].map(run),
+  const [mounts, cycle, commas, ors, ternary, refusals] = await Promise.all(
+    ["mounts", "cycle", "commas", "ors", "ternary", "refusals"].map(run),
   );
   assert.deepEqual(mounts, []);
   assert.deepEqual(cycle, []);
   assert.equal(commas, 1);
+  assert.equal(ors, 1);
   assert.equal(ternary, 1);
   assert.match(refusals[0], /sets height under/);
   assert.equal(refusals[1], 0);
