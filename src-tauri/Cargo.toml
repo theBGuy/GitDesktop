@@ -109,3 +109,8 @@ libc = "0.2"
 # vendor/portable-pty/src/win/psuedocon.rs. Drop this when fixed upstream (wezterm).
 [patch.crates-io]
 portable-pty = { path = "vendor/portable-pty" }
+
+# Build-only deps that are also test deps compile once under matching debuginfo,
+# so switching between cargo build and cargo test does not rebuild the crate.
+[profile.dev.build-override]
+debug = true
