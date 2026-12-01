@@ -615,7 +615,9 @@ export function readRustSource(path) {
 // to "C".
 // A raw name reads as rustc reads it (`fn r#x` is `x`); the `r#` is taken only
 // before a word character, so `fn r#é` stays unmatched like `fn é` instead of
-// backtracking to the name `r`. Every fn-name reader shares this prefix.
+// backtracking to the name `r`. Every fn-name reader shares this prefix:
+// COMMAND_FN_RE, rustFunctions, check H's parameter-list reader and
+// gitRunnerDeclarations.
 export const FN_RE =
   /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*(?:extern(?:\s+"[^"]*")?\s+)?fn\s+(?:r#(?=\w)|(?!r#))(\w+)/;
 
@@ -1054,7 +1056,7 @@ export function checkSyncCommands(file, _src, lines, hits) {
 // still looks like a field, and its binding resolves to nothing; those live in
 // test code, which this check skips by span (see `testModuleSpans`).
 const GIT_CTOR_RE = /AppError::Git\s*\{/g;
-const STDERR_READ_RE = /\b[A-Za-z_]\w*\s*\.\s*stderr\b/;
+const STDERR_READ_RE = /\b[A-Za-z_]\w*\s*\.\s*(?:r#)?stderr\b/;
 const BARE_IDENT_RE = /^(?:r#)?[A-Za-z_]\w*$/;
 const FULL_FAILURE_TEXT_RE = /\bfull_failure_text\s*\(/;
 // `full_failure_text` ENDS with this name, so the character in front is the only
@@ -1101,8 +1103,23 @@ export function testModuleSpans(text) {
  *  character, and reading a lifetime as an open quote swallows the rest of the
  *  scan as string content — silently, and as a pass. */
 function charLiteralEnd(text, i) {
-  const m = /^'(?:\\u\{[0-9a-fA-F]*\}|\\.|[^\\'])'/.exec(text.slice(i, i + 24));
-  return m ? i + m[0].length - 1 : -1;
+  const end = charEndAt(text, i);
+  return end < 0 ? end : end - 1;
+}
+
+/** Offset just past the char literal whose `'` sits at `open`, or -1 when the
+ *  tick opens a lifetime or label (`'a`, `'_`, `'static`, `'outer:`). The one
+ *  char reader `lexRust` and `charLiteralEnd` share, so both accept the same
+ *  set: `_` inside `\u{…}`, a `\x` escape, any one code point (`'\'` too). */
+function charEndAt(text, open) {
+  const escaped = /^'\\(?:u\{[0-9a-fA-F_]*\}|x[0-9a-fA-F]{2}|[\s\S])'/.exec(
+    text.slice(open, open + 16),
+  );
+  if (escaped) return open + escaped[0].length;
+  const point = text.codePointAt(open + 1);
+  if (point === undefined || text[open + 1] === "'") return -1;
+  const width = point > 0xffff ? 2 : 1;
+  return text[open + 1 + width] === "'" ? open + 2 + width : -1;
 }
 
 /** Index of the last character of the string or char literal token starting
@@ -1119,20 +1136,30 @@ function charLiteralEnd(text, i) {
  *  Callers probe EVERY offset, so a raw prefix counts only where its letter
  *  starts a token (`startsToken`): the `r"` of `1r"…"` or of a raw
  *  identifier's name (`r#r"…"`, `r#br"…"`) is not a raw string, as in rustc.
- *  Accepted gap: per offset, a suffix `r` and a token-start `r` look alike, so
- *  `"x"r#r"\""` (rustc: suffix `r`, `#`, raw string) reads as the raw
- *  identifier `r#r` and a string; that spelling is legal only in a macro, and
- *  `lexRust`, which scans in order, reads it as rustc does. */
+ *  Accepted gap: per offset, a suffix `r` and a token-start `r` look alike.
+ *  rustc reads `"x"r#r"\""` as `"x"` suffixed `r`, `#`, the raw string
+ *  `r"\"`, then a `"` that opens a new string (E0765 bare; it compiles inside
+ *  a macro only when a later `"` closes that string); per offset it reads as
+ *  the raw identifier `r#r` and the string `"\""`. `lexRust`, which scans in
+ *  order, reads it as rustc does. */
 function literalEnd(text, i) {
   const end = literalLastChar(text, i);
   return end < 0 ? end : suffixEnd(text, end + 1) - 1;
 }
 
+// A raw literal's opener (`r`, `br` or `cr`, its hashes, the quote) read in
+// place at `i`, any hash count: `lexRust` and the per-offset readers share it,
+// so both read one opener length however many hashes it carries.
+const RAW_OPEN_RE = /(?:b|c)?r(#*)"/y;
+function rawOpenAt(text, i) {
+  RAW_OPEN_RE.lastIndex = i;
+  return RAW_OPEN_RE.exec(text);
+}
+
 function literalLastChar(text, i) {
   if (text[i] === "'") return charLiteralEnd(text, i);
-  const raw = startsToken(text, i)
-    ? /^(?:b|c)?r(#*)"/.exec(text.slice(i, i + 16))
-    : null;
+  const opener = rawOpenAt(text, i);
+  const raw = opener && startsToken(text, i) ? opener : null;
   if (raw) {
     const close = `"${raw[1]}`;
     const at = text.indexOf(close, i + raw[0].length);
@@ -1148,31 +1175,86 @@ function literalLastChar(text, i) {
 
 /** Whether offset `i` starts a token: no identifier character before it, and
  *  it is not the name of a raw identifier (`r#name`, itself at a token start,
- *  so `r#r#r"x"` is `r#r`, `#`, then the raw string `r"x"`). */
+ *  so `r#r#r"x"` is `r#r`, `#`, then the raw string `r"x"`). Each `r#` pair
+ *  before `i` flips the answer, so the run is walked back in a loop and its
+ *  parity decides: no run length reaches the call stack. */
 function startsToken(text, i) {
-  if (i === 0) return true;
-  if (WORD.test(text[i - 1])) return false;
-  return !(
-    text[i - 1] === "#" &&
-    text[i - 2] === "r" &&
-    startsToken(text, i - 2)
-  );
+  for (let k = i, flips = 0; ; k -= 2, flips++) {
+    if (k === 0) return flips % 2 === 0;
+    if (WORD.test(pointBefore(text, k))) return flips % 2 === 1;
+    if (text[k - 1] !== "#" || text[k - 2] !== "r") return flips % 2 === 0;
+  }
 }
 
 /** rustc's identifier rule (`_` or XID_Start, then XID_Continue*), shared by
- *  raw identifiers and literal suffixes. */
+ *  raw identifiers and literal suffixes. Both are read a CODE POINT at a time
+ *  (`pointAt`), offsets staying UTF-16: an astral letter is two units that
+ *  neither class matches alone. */
 const IDENT_START = /[\p{XID_Start}_]/u;
 const IDENT_CONTINUE = /\p{XID_Continue}/u;
+
+/** The code point at `k` (`k` below `text.length`), as a string. */
+function pointAt(text, k) {
+  return String.fromCodePoint(text.codePointAt(k));
+}
+
+/** The code point that ends just before `k` (`k` above 0), as a string. */
+function pointBefore(text, k) {
+  const low = text.charCodeAt(k - 1);
+  const high = text.charCodeAt(k - 2);
+  return low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff
+    ? text.slice(k - 2, k)
+    : text[k - 1];
+}
+
+/** Offset just past the run of XID_Continue code points starting at `j`. */
+function identRunEnd(text, j) {
+  while (j < text.length) {
+    const point = pointAt(text, j);
+    if (!IDENT_CONTINUE.test(point)) break;
+    j += point.length;
+  }
+  return j;
+}
 
 /** Offset just past a literal suffix that starts at `at`, or `at` when none
  *  does. rustc and proc_macro2 take a suffix right after a string, char, byte
  *  or raw literal's closing delimiter only from `_` or XID_Start (`"x"_y`,
  *  `"x"r`), so `"x"1` is a string and then a separate number. */
 function suffixEnd(text, at) {
-  if (at >= text.length || !IDENT_START.test(text[at])) return at;
-  let j = at + 1;
-  while (j < text.length && IDENT_CONTINUE.test(text[j])) j++;
-  return j;
+  if (at >= text.length || !IDENT_START.test(pointAt(text, at))) return at;
+  return identRunEnd(text, at);
+}
+
+/** `text` (a masked view) with one part of each raw identifier blanked, same
+ *  length: its `r#` (`part` "prefix"), so a search for the name `r` never takes
+ *  that `r` while `build` in `r#build#tag` still matches, or its name ("name"),
+ *  so a keyword search never takes `r#use` while `#use` (a macro token) still
+ *  matches. Read in order as rustc reads it: `r#r#x` is `r#r`, `#`, `x`. */
+function blankRaw(text, part) {
+  const parts = [];
+  let from = 0;
+  for (let i = 0; i < text.length; ) {
+    const point = pointAt(text, i);
+    if (!WORD.test(point)) i += point.length;
+    else if (
+      text[i] === "r" &&
+      text[i + 1] === "#" &&
+      i + 2 < text.length &&
+      IDENT_START.test(pointAt(text, i + 2))
+    ) {
+      const end = identRunEnd(text, i + 2);
+      const [start, stop] = part === "prefix" ? [i, i + 2] : [i + 2, end];
+      parts.push(text.slice(from, start), " ".repeat(stop - start));
+      from = stop;
+      i = end;
+    } else {
+      while (i < text.length && WORD.test(pointAt(text, i)))
+        i += pointAt(text, i).length;
+    }
+  }
+  parts.push(text.slice(from));
+  return parts.join("");
 }
 
 /** The body of the `{ … }` opening at `openIdx`, brace-balanced. Rustfmt and a
@@ -1338,7 +1420,8 @@ export function bindingInitializer(
   const last = before === Infinity ? lines.length - 1 : fromIdx;
   for (let i = fromIdx; i >= 0 && i > fromIdx - 40; i--) {
     if (FN_RE.test(lines[i])) return null;
-    const row = upTo(view, i);
+    // A raw identifier's `r#` is no name `r`.
+    const row = blankRaw(upTo(view, i), "prefix");
     const m = decl.exec(row);
     if (!m) continue;
     if (decl.test(row.slice(m.index + "let".length))) return null;
@@ -1586,7 +1669,8 @@ export function checkBareBranchRevs(file, _src, lines, hits) {
     if (inTest(m.index)) continue;
     const open = m.index;
     for (const el of argvElements(bracketBody(codeSrc, open))) {
-      const bare = /^\s*&?\s*(\w+)\s*$/.exec(el.text);
+      // A raw element `r#branch` is the name `branch`.
+      const bare = /^\s*&?\s*(?:r#(?=\w)|(?!r#))(\w+)\s*$/.exec(el.text);
       if (bare && REV_NAME_RE.test(bare[1])) {
         report(open + 1 + el.at + el.text.indexOf(bare[1]), bare[1]);
         continue;
@@ -1645,18 +1729,7 @@ export function lexRust(text) {
     }
     return runsOff(open);
   };
-  // Past a char literal's closing quote, or -1 when the tick opens a lifetime
-  // or label (`'a`, `'_`, `'static`, `'outer:`).
-  const charEnd = (open) => {
-    const escaped = /^'\\(?:u\{[0-9a-fA-F_]*\}|x[0-9a-fA-F]{2}|[\s\S])'/.exec(
-      text.slice(open, open + 16),
-    );
-    if (escaped) return open + escaped[0].length;
-    const point = text.codePointAt(open + 1);
-    if (point === undefined || text[open + 1] === "'") return -1;
-    const width = point > 0xffff ? 2 : 1;
-    return text[open + 1 + width] === "'" ? open + 2 + width : -1;
-  };
+  const charEnd = (open) => charEndAt(text, open);
   for (let i = 0; i < text.length; ) {
     const c = text[i];
     if (c === "/" && text[i + 1] === "/") {
@@ -1699,14 +1772,13 @@ export function lexRust(text) {
       c === "r" &&
       text[i + 1] === "#" &&
       i + 2 < text.length &&
-      IDENT_START.test(text[i + 2])
+      IDENT_START.test(pointAt(text, i + 2))
     ) {
       // A raw identifier: its name is not a token start, so no literal prefix.
-      i += 3;
-      while (i < text.length && IDENT_CONTINUE.test(text[i])) i++;
-    } else if (WORD.test(c)) {
+      i = identRunEnd(text, i + 2);
+    } else if (WORD.test(pointAt(text, i))) {
       // Literal prefixes are only prefixes at a token start, which this is.
-      const raw = /^(?:b|c)?r(#*)"/.exec(text.slice(i, i + 260));
+      const raw = rawOpenAt(text, i);
       let end = -1;
       if (raw) {
         const close = `"${raw[1]}`;
@@ -1722,7 +1794,8 @@ export function lexRust(text) {
         blank(masked, i, end);
         i = end;
       } else {
-        while (i < text.length && WORD.test(text[i])) i++;
+        while (i < text.length && WORD.test(pointAt(text, i)))
+          i += pointAt(text, i).length;
       }
     } else i++;
   }
@@ -2484,7 +2557,7 @@ export function checkMergeIgnoredGuard(
     ]);
   }
   for (const m of masked.matchAll(
-    keywordRe("fn", String.raw`\s+(?:r#)?[A-Za-z_]\w*\s*`),
+    keywordRe("fn", String.raw`\s+(?:r#(?=\w)|(?!r#))[A-Za-z_]\w*\s*`),
   )) {
     let p = m.index + m[0].length;
     if (masked[p] === "<") {
@@ -2828,6 +2901,8 @@ export function checkMergeIgnoredGuard(
     });
   }
 
+  // Name searches read this view: a raw identifier's `r#` is no name `r`.
+  const unprefixed = blankRaw(masked, "prefix");
   for (const [unit, item] of itemUnits) {
     if (inTest(item.at) || mergeVerb(unit.elements) < 0) continue;
     if (rowAllowed(item.name, true)) {
@@ -2835,7 +2910,7 @@ export function checkMergeIgnoredGuard(
       continue;
     }
     const uses = [
-      ...masked.matchAll(new RegExp(String.raw`\b${item.name}\b`, "g")),
+      ...unprefixed.matchAll(new RegExp(String.raw`\b${item.name}\b`, "g")),
     ]
       .map((m) => m.index)
       .filter((at) => (at < item.start || at > item.end) && !inUse(at));
@@ -2865,7 +2940,7 @@ export function checkMergeIgnoredGuard(
     );
     for (const m of masked.matchAll(alias)) names.add(m[1]);
     for (const name of names) {
-      for (const m of masked.matchAll(
+      for (const m of unprefixed.matchAll(
         new RegExp(String.raw`\b${name}\b`, "g"),
       )) {
         if (inUse(m.index)) continue;
@@ -3039,8 +3114,15 @@ export function checkTestMarkerBranches(file, src, _lines, hits, corpus) {
       for (const name of names) helpers.add(name);
     }
     const aliases = [];
-    for (const use of masked.matchAll(/\buse\b[^;]*;/g)) {
-      for (const [, name, alias] of use[0].matchAll(
+    // The keyword token only, found with raw names blanked: `let r#use` is a
+    // binding, while `#use` (a macro's `# $i:item`) is still an import. Its
+    // aliases are read from `masked`, raw spellings included.
+    const unraw = blankRaw(masked, "name");
+    for (const use of unraw.matchAll(
+      /(?<!\p{ID_Continue})use(?!\p{ID_Continue})[^;]*;/gu,
+    )) {
+      const text = masked.slice(use.index, use.index + use[0].length);
+      for (const [, name, alias] of text.matchAll(
         /\b([A-Za-z_]\w*)\s+as\s+(?:r#(?=\w)|(?!r#))([A-Za-z_]\w*)\b/g,
       )) {
         if (alias !== "_") aliases.push([name, alias]);
@@ -3240,10 +3322,11 @@ const GH_ABSENCE = String.raw`(?:false|None|vec!\s*\[\s*\]|(?:Vec|String|HashMap
 const GH_ABSENCE_ARM = new RegExp(
   String.raw`\bOk\s*\(\s*${GH_ABSENCE}\s*\)|\breturn\s+${GH_ABSENCE}\s*;`,
 );
-const GH_OK_EXIT_RE = /\bOk\s*\(\s*[\w.]+\.code\s*==\s*0\s*\)/g;
+// A receiver or closure parameter may be spelled raw (`r#out`), naming `out`.
+const GH_OK_EXIT_RE = /\bOk\s*\(\s*(?:r#|[\w.])+\.code\s*==\s*0\s*\)/g;
 const GH_MAP_EXIT_RE =
-  /\|\s*(\w+)\s*\|\s*\1\.code\s*==\s*0\s*\)\s*\.unwrap_or(?:\(\s*false\s*\)|_default\(\s*\))/g;
-const GH_IF_FAILED_RE = /\bif\s+[\w.]+\.code\s*!=\s*0\s*\{/g;
+  /\|\s*(?:r#)?(\w+)\s*\|\s*(?:r#)?\1\.code\s*==\s*0\s*\)\s*\.unwrap_or(?:\(\s*false\s*\)|_default\(\s*\))/g;
+const GH_IF_FAILED_RE = /\bif\s+(?:r#|[\w.])+\.code\s*!=\s*0\s*\{/g;
 const GH_EXIT_ABSENCE_FIX =
   "check J: a non-zero gh exit is not an absence — route it through " +
   "forge::session::classify_gh_failure, which only buckets the failure, and " +
@@ -3558,7 +3641,7 @@ export const UNGUARDED_GIT_RUNNERS = new Set([
 export function gitRunnerDeclarations(text) {
   const { masked } = lexRust(text);
   const tests = testModuleSpans(masked);
-  return [...masked.matchAll(/\bfn\s+(?:r#)?(run_git\w*)/g)]
+  return [...masked.matchAll(/\bfn\s+(?:r#(?=\w)|(?!r#))(run_git\w*)/g)]
     .filter((m) => !tests.some(([s, e]) => m.index > s && m.index < e))
     .map((m) => m[1]);
 }

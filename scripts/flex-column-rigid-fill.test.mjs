@@ -18,11 +18,13 @@
 //   space. A token is CONDITIONAL when its guard (Worlds) is non-empty. A
 //   merge callee is the member its import binds (`cn as cx`, a namespace's
 //   `u.cn`, clsx's default export) from the module that exports it (`cn`
-//   src/lib/utils, `clsx` clsx, `twMerge` tailwind-merge; an `@/` or
-//   relative path read normalised, one `.js`, `.jsx`, `.ts` or `.tsx`
-//   extension dropped; from any other, another call), or a name the file
-//   neither imports nor binds (a name it binds in a scope holding the call,
-//   a local `const cn` or a parameter, is another call).
+//   src/lib/utils, `clsx` clsx, `twMerge` tailwind-merge; an `@/` or relative
+//   path read normalised, a spelled `.js`, `.jsx`, `.ts` or `.tsx` extension
+//   only where it names the file defining the merge, src/lib/utils.ts, as
+//   written or as a `.js` spelling of it (as Vite, which builds the app,
+//   resolves it); from any other, another call), or a name the file neither
+//   imports nor binds (a name it binds in a scope holding the call, a local
+//   `const cn` or a parameter, is another call).
 //   A token renders as written at the root, as the argument of a
 //   `cn`/`clsx`/`twMerge` call where the root renders or a member of an
 //   array there, as a `?:` result and as a final `&&`/`||`/`??` operand; a
@@ -37,22 +39,21 @@
 //   `&&`/`||`/`??` operands) share one. A `${...}` that is exactly a forward
 //   (through parentheses and `x!`), in a template that renders as written,
 //   renders the caller's className where the template renders. A ternary's
-//   test, a non-final `&&` operand,
-//   an object's value, an element access's key and a comparison's operands
-//   never render. A `cn`/`clsx` object's key (quoted, plain or shorthand:
-//   there `{ className }` is the class `className`) renders where its value
-//   is true. A segment's edge token glued to a `${...}` (no white space
-//   between) reads as written beside a literal arm whose edge is white
-//   space, and throws beside one that adds text (a literal's non-blank edge,
-//   a keyword, `undefined`, a number, a forward) or one the scan doesn't
-//   read (an identifier, `NaN` included, a member read, an element access, a
-//   call's result), looking past values that can render empty to the next
-//   part, whose edge (a segment's included) is judged the same way. Two
-//   `${...}` with an empty segment between them are glued too, and throw
-//   unless one side separates them: every edge that can end the left side,
-//   or every edge that can start the right side, is a literal's white space
-//   (each side read as above, values that render empty passed over). Where
-//   nothing renders, glue isn't judged.
+//   test, a non-final `&&` operand, an object's value, an element access's
+//   key and a comparison's operands never render. A `cn`/`clsx` object's key
+//   (quoted, plain or shorthand: there `{ className }` is the class
+//   `className`) renders where its value is true. A segment's edge token
+//   glued to a `${...}` (no white space between) reads as written beside a
+//   literal arm whose edge is white space, and throws beside one that adds
+//   text (a literal's non-blank edge, a keyword, `undefined`, a number, a
+//   forward) or one the scan doesn't read (an identifier, `NaN` included, a
+//   member read, an element access, a call's result), looking past values
+//   that can render empty to the next part, whose edge (a segment's included)
+//   is judged the same way. Two `${...}` with an empty segment between them
+//   are glued too, and throw unless one side separates them: every edge that
+//   can end the left side, or every edge that can start the right side, is a
+//   literal's white space (each side read as above, values that render empty
+//   passed over). Where nothing renders, glue isn't judged.
 // - Grammar (`refuseUnlisted`), a contract: a `{...}` className is parsed
 //   by the installed TypeScript, and one that doesn't parse or escapes its
 //   braces throws. Its nodes form a closed allow-list: string literals and
@@ -82,22 +83,24 @@
 //   root renders (bare, as a `?:` result or a final `&&`/`||`/`??` operand,
 //   through parentheses or `x!`; in a `||`/`??` test, in the worlds of one
 //   variable of its own that all its tokens share), in each world where that
-//   call renders, renders
-//   what tailwind-merge returns for its tokens in order; any other class
-//   string renders as written (`.rendered`, what a forward hands on). The
-//   rendered tokens without a variant (a `:` outside `[...]`/`(...)`) are
-//   compiled by tailwindcss's `compile()` over src/App.css, its `@import`s,
-//   `@theme` and `@utility` rules included, and `build()`, a scan's tags in
-//   one build (`compile`). The build with no tokens files each own class
-//   block it already holds (`@source inline`) under that class; each block
-//   a later build adds is filed under the token its class selector names,
-//   escapes decoded. A block setting a read property anywhere but a
-//   compiled token's own class block in the utilities layer throws and
-//   refuses its class, or every new class of its build when it names none
-//   of them, while the build's other classes are filed; compiling a refused
-//   class again throws the same refusal. A build that changes the
-//   stylesheet with no block added, or that drops or reorders a rule an
-//   earlier build filed, throws, and so does every later build. Skipped:
+//   call renders, renders what tailwind-merge returns for its tokens in
+//   order; any other class string renders as written (`.rendered`, what a
+//   forward hands on). The rendered tokens without a variant (a `:` outside
+//   `[...]`/`(...)`) are compiled by tailwindcss's `compile()` over
+//   src/App.css, its `@import`s, `@theme` and `@utility` rules included, and
+//   `build()`, a scan's tags in one build (`compile`). The build with no
+//   tokens files each own class block it already holds (`@source inline`)
+//   under that class; each block a later build adds is filed under the token
+//   its class selector names, escapes decoded. A block setting a read
+//   property anywhere but a compiled token's own class block in the utilities
+//   layer throws and refuses its class, however it was read before (its
+//   rules and the worlds read over them stand no more), and every new class
+//   of its build when it names none of them, while the build's other
+//   classes are filed; compiling a refused class again throws the same
+//   refusal. A build that changes the stylesheet with no block added, drops
+//   any copy of a rule filed before, or puts two filed rules in another
+//   order (each at its last copy), throws, and so does every later build.
+//   Skipped:
 //   the base layer (preflight's `hr { height: 0 }`), `@keyframes` frames,
 //   and a block nested under a class whose one selector starts `&::`,
 //   `& >`, `& +`, `& ~` or `& ` with no second `&` (it styles a
@@ -153,10 +156,9 @@
 //   root contributes each child as a root, and a root that is `contents` in
 //   some worlds only contributes itself and each child. A mount has one
 //   class set per root (recursive, cycle-guarded); a same-file definition
-//   wins, then the one the
-//   file's import names (`@/` or relative, normalised, a `.js`, `.jsx`,
-//   `.ts` or `.tsx` extension dropped; a package import resolves to none),
-//   else every exported definition of that name.
+//   wins, then the one the file's import names (`@/` or relative, normalised,
+//   a `.js`, `.jsx`, `.ts` or `.tsx` extension dropped; a package import
+//   resolves to none), else every exported definition of that name.
 // - A root's className is its LAST writer in attribute order: an explicit
 //   `className` (its own tokens, plus the mount's at each place its `{…}`
 //   names `className` or reads it off `props` (`.`, `?.`, through `!` or
@@ -180,27 +182,31 @@
 //   names ending `Context`, `Provider` or `ErrorBoundary`, and a lowercase tag
 //   whose box computes `display: contents` in every world (read with no
 //   mount, as RIGID reads it). A lowercase tag whose box, read so, is
-//   `contents` in some worlds only (`maybeContents`), and carries no
-//   `before:` or `after:` variant, is no box in those, in every read of
-//   it: not rigid, not in flow, not a column. On the climb it
-//   is a host candidate itself, and, where it can be `contents`, the climb
-//   also goes on through it to the next candidate.
+//   `contents` in some worlds only (`maybeContents`) is no box in those in
+//   every read of it, mounted or not (not rigid, not in flow, not a column),
+//   except a `contents` world that renders a `before:` or `after:` variant:
+//   that world is a box, its `::before`/`::after` an item. On the climb it is
+//   a host candidate itself, and, where it can be `contents`, the climb also
+//   goes on through it to the next candidate.
 // - Siblings: the other child slots of the first non-transparent ancestor (one
 //   direct child tag, or one top-level `{…}` child expression whose alternates
 //   are one slot). A slot counts when it can paint in flow: a tag with a class
-//   set in flow in some world, or one `contents` in some worlds whose own
-//   slot counts; non-blank JSX text; an expression with one
-//   VALUE ARM that counts. Arms: both results of `?:`, every operand of `||` and `??`, the last operand
-//   of `&&`, recursively, parens trimmed. An arm holding JSX counts by its
-//   tags; a tag-free arm counts unless blank or a literal that paints nothing
-//   (`null`, `undefined`, `true`, `false`, a white-space-only string), a bare
-//   identifier bound once in the file to JSX (a `let` or `var` only while
-//   never assigned again) being read as that JSX. A
-//   self-closing `<span … />` with no
-//   spread, no `style`, a `className` absent or one string literal, and every
-//   token on the closed non-box list (NON_BOX) doesn't count; a parent's
-//   `space-y-*` rendered in a world where that box is a flex column makes
-//   every child count.
+//   set in flow in some world, or one whose root (itself, or a mounted
+//   component's) is `contents` in some worlds and holds a slot that counts
+//   there, a mounted root's read with no shared condition; non-blank JSX
+//   text; an expression with one VALUE ARM that counts. Arms: a comma
+//   expression's last operand (read off the TypeScript AST, so a
+//   type-argument list's comma splits nothing), both results of `?:`, every
+//   operand of `||` and `??`, the last operand of `&&`, recursively, parens
+//   trimmed. An arm holding JSX counts by its tags; a tag-free arm counts
+//   unless blank or a literal that paints nothing (`null`, `undefined`
+//   where the file binds no such name, `true`, `false`, a white-space-only
+//   string), a bare identifier bound once in the file to
+//   JSX (a `let` or `var` only while never assigned again) being read as that
+//   JSX. A self-closing `<span … />` with no spread, no `style`, a
+//   `className` absent or one string literal, and every token on the closed
+//   non-box list (NON_BOX) doesn't count; a parent's `space-y-*` rendered in
+//   a world where that box is a flex column makes every child count.
 // - FAIL: rigid, at least one counted sibling, and the ancestor resolves to a
 //   flex column in some world (`display` `flex`/`inline-flex` with
 //   `flex-direction` `column(-reverse)`), or there is no such ancestor (a
@@ -209,7 +215,11 @@
 //   host candidate of the climb. The group's sources are the node, the
 //   ancestor, each sibling slot, each expression slot between them on the
 //   climb and each tag the climb went on through as `contents`, which must
-//   be `contents` in a world that agrees. A variable of a tag's own
+//   be `contents` in a world that agrees. One more sibling counts per tag
+//   laying out pseudo-element boxes (Transparent nodes) beside promoted
+//   children: a tag the climb went through, or a mounted root holding the
+//   root the node is rigid by, with an agreeing world that is `contents`
+//   and renders a pseudo-element's token. A variable of a tag's own
 //   className (read with no mount) whose key is a plain reference, written
 //   inside the group's tree in a function that encloses the whole tree,
 //   has the identity (innermost function or class around its writer, key);
@@ -270,13 +280,15 @@
 //     parent of definite height; a `gap-*` the column adds around an empty
 //     span; a variant `contents`, and a root's `contents` that its mount's
 //     className adds or overrides; the `::before`/`::after` boxes a tag
-//     `contents` in every world still lays out as items (a `before:` or
-//     `after:` variant keeps a tag `contents` in some worlds only a box).
+//     `contents` in every world still lays out as items.
 // 11. A `{items.map(…)}` (any arm holding JSX that isn't one element) is read
 //     by its tags alone, so a string a callback or call returns beside JSX
 //     (`render("x", <A />)`) is not counted, and repeated rigid items never
 //     count as siblings of each other.
-// 12. The left operand of `&&`, which renders when it is `0` or `NaN`.
+// 12. The left operand of `&&`, which renders when it is `0` or `NaN`; a
+//     group's joint worlds hide it where a tag's class reads the same
+//     reference (`{count && <header />}` beside a node whose class reads
+//     `count` sees the header only where `count` is true, never the `0`).
 // 13. Whether the content can actually outgrow the space.
 // 14. Compound (`+=` and friends) and destructuring writes to a `let` or
 //     `var` binding: not counted as writes, so its initializer still stands.
@@ -304,9 +316,14 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, posix, win32 } from "node:path";
 import { performance } from "node:perf_hooks";
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
-import { Worker } from "node:worker_threads";
+import {
+  isMainThread,
+  parentPort,
+  Worker,
+  workerData,
+} from "node:worker_threads";
 
 import {
   CLOSE,
@@ -321,6 +338,11 @@ import {
   ScanError,
   srcEntries,
 } from "./lib/ts-mask.mjs";
+
+/** The walk (`WALKS`) an F45 watchdog worker runs when it imports this
+ *  file: there no test registers. Null on the main thread. */
+const WALK = isMainThread ? null : (workerData?.flexWalk ?? null);
+const test = WALK ? () => {} : nodeTest;
 
 /** The installed typescript (which parses each `{...}` className),
  *  tailwind-merge and tailwindcss (which resolve each box), or null where
@@ -843,13 +865,14 @@ function ownerOf(b, owns, where) {
 /** Compiles the tokens of `toks` not compiled yet in one `build()` of
  *  `tc`'s compiler, filing each added block under the token its class
  *  selector names (escapes decoded, so no spelling is guessed). A build
- *  that changes the stylesheet with no block added, or drops or reorders a
- *  rule filed before (the empty build's included), throws, commits nothing
- *  and sets `tc.broken`: the compiler keeps a refused build's tokens, so
- *  every later build rethrows. When `ownerOf` refuses a block, the class it
- *  names is refused (every new class, when it names none): the others still
- *  file, the first refusal throws and a refused class rethrows it
- *  (`tc.refused`). */
+ *  that changes the stylesheet with no block added, drops any copy of a rule
+ *  filed before (the empty build's included), or puts two such rules in
+ *  another order (each at its last copy), throws, commits nothing and sets
+ *  `tc.broken`: the compiler keeps a refused build's tokens, so every later
+ *  build rethrows. When `ownerOf` refuses a block, the class it names is
+ *  refused, however it was read before (every new class too, when it names
+ *  none of them): the others still file, the first refusal throws and a
+ *  refused class rethrows it (`tc.refused`). */
 function compile(toks, tc = TOOLS, where = "") {
   for (const t of toks) if (tc.refused.has(t)) throw tc.refused.get(t);
   const fresh = new Set(toks.filter((t) => !tc.rules.has(t) && !hasVariant(t)));
@@ -896,7 +919,7 @@ function compile(toks, tc = TOOLS, where = "") {
     // rule a class owns in the build with no tokens, staying in each later
     // build in the same order (Tailwind's build() accumulates; F35 pins it).
     for (const [k, n] of left) {
-      if (n > 0 && !next.rank.has(k) && guarded(k))
+      if (n > 0 && guarded(k))
         throw latch(
           `Tailwind's stylesheet dropped a rule it emitted before: \`${k}\``,
         );
@@ -923,6 +946,23 @@ function compile(toks, tc = TOOLS, where = "") {
   }
   tc.built = built;
   tc.base = base;
+  // A refusal naming a class outside the build refuses it however it was
+  // read before (filed by a build, owned in the build with no tokens, or not
+  // compiled yet): its rules and the cached worlds that rendered it go.
+  const named = new Set();
+  for (const e of refusals) {
+    if (!e.token || fresh.has(e.token) || tc.refused.has(e.token)) continue;
+    named.add(e.token);
+    tc.refused.set(e.token, e);
+    tc.rules.delete(e.token);
+  }
+  if (named.size) {
+    for (const k of tc.worlds.keys()) {
+      if (k.split(" ").some((t, i) => i > 0 && named.has(t))) {
+        tc.worlds.delete(k);
+      }
+    }
+  }
   // A refusal naming no class of the build can belong to any of them.
   const whole = refusals.some((e) => !fresh.has(e.token));
   for (const e of refusals)
@@ -1128,15 +1168,23 @@ function worldResolve(tokens, merged, site = "", feeds = true) {
  *  a member there), in the caller world that the root
  *  world's values of the caller's variables pick (`src` indexes the
  *  caller's tokens): a member the caller's merge dropped there renders
- *  nothing. */
+ *  nothing. A caller variable the root world leaves unassigned (one no
+ *  box token reads) takes both values, so the token renders where either
+ *  caller world holds it. */
 const gateOf = (mount, src) => ({
   vars: mount.vars,
   has: (holds) => {
     let k = 0;
+    let fixed = 0;
     mount.vars.forEach((v, j) => {
-      if (holds([v, true])) k |= 1 << j;
+      const on = holds([v, true]);
+      if (on && holds([v, false])) return;
+      fixed |= 1 << j;
+      if (on) k |= 1 << j;
     });
-    return mount.worlds[k].rendered.some((x) => x.ix === src);
+    return mount.worlds.some(
+      (w, m) => (m & fixed) === k && w.rendered.some((x) => x.ix === src),
+    );
   },
 });
 
@@ -1163,11 +1211,16 @@ const rigidWorld = (w) =>
   !scrolls(w.box) &&
   inFlowWorld(w);
 const isContents = (w) => w.box.display === "contents";
+/** Whether a world renders a pseudo-element box (`pseudoTok`). */
+const paintsPseudo = (w) => w.rendered.some(pseudoTok);
 /** `worlds` of `set` that are a box: a set `classSets` marks
  *  `contentsNoBox` (a tag `maybeContents`) promotes its children in its
- *  `contents` worlds, so those are neither rigid, in flow nor a column. */
+ *  `contents` worlds, so those are neither rigid, in flow nor a column,
+ *  except one that renders a pseudo-element, which lays that box out. */
 const boxesOf = (set, worlds) =>
-  set.contentsNoBox ? worlds.filter((w) => !isContents(w)) : worlds;
+  set.contentsNoBox
+    ? worlds.filter((w) => !isContents(w) || paintsPseudo(w))
+    : worlds;
 const isRigid = (set) => boxesOf(set, worldsOf(set)).some(rigidWorld);
 const columnWorld = ({ box }) =>
   ["flex", "inline-flex"].includes(box.display) &&
@@ -1627,6 +1680,20 @@ const MERGE_OWNERS = {
   clsx: "clsx",
   twMerge: "tailwind-merge",
 };
+/** The file on disk each src/ merge module is defined in (F41 reads it). */
+const MERGE_FILES = { "src/lib/utils": "src/lib/utils.ts" };
+/** Whether import specifier `from`, whose module is `mod`, names the file
+ *  `MERGE_FILES` gives it: with no extension, the one it spells, or a `.js`
+ *  spelling of a `.ts` file (a `.jsx` one of a `.tsx` file), the swap Vite
+ *  makes when it builds the app. TypeScript alone would also take `.tsx`
+ *  and `.jsx` for a `.ts` file, but Vite refuses those imports. */
+const namesMergeFile = (from, mod) => {
+  const ext = /\.[jt]sx?$/.exec(from)?.[0];
+  return (
+    !ext ||
+    [ext, ext.replace("j", "t")].includes(MERGE_FILES[mod]?.slice(mod.length))
+  );
+};
 /** An `@/` or relative import specifier's src/ path, normalised, with one
  *  `.js`, `.jsx`, `.ts` or `.tsx` extension dropped; null for a package's
  *  (which keeps its extension: `highlight.js`). */
@@ -1646,7 +1713,8 @@ const moduleOf = (f, from) => srcPath(f, from) ?? from;
 
 /** The merge function a call's callee names, `{ name, from }`: an
  *  identifier's or a namespace import's (`u.cn`) member when its own module
- *  exports it (`cn as cx` is `cn`; clsx's default export is `clsx`), an
+ *  exports it (`cn as cx` is `cn`; clsx's default export is `clsx`; a src/
+ *  specifier's spelled extension must name its file, `namesMergeFile`), an
  *  identifier the file neither imports nor binds as its own text with no
  *  `from`, else no name (a name the file binds in a scope holding `pos`, the
  *  callee's file offset, is another call). The one reading for class
@@ -1671,7 +1739,8 @@ function mergeCallee(f, callee, pos) {
   if (!imp) return { name: "", from: null };
   const mod = moduleOf(f, imp.from);
   const name = imp.name === "default" && mod === "clsx" ? "clsx" : imp.name;
-  return MERGE_OWNERS[name] === mod
+  return MERGE_OWNERS[name] === mod &&
+    (srcPath(f, imp.from) === null || namesMergeFile(imp.from, mod))
     ? { name, from: imp.from }
     : { name: "", from: null };
 }
@@ -2519,9 +2588,9 @@ const ownContents = (f, node) =>
     isContents,
   );
 
-/** A token with a `before:`/`after:`-like variant: a `contents` box still
- *  lays its `::before`/`::after` out as items, and variants are never
- *  compiled, so such a token keeps a tag a box (read broadly, fail-safe). */
+/** A token with a `before:`/`after:`-like variant, read broadly as laying out
+ *  a `::before`/`::after` box (variants are never compiled), which a
+ *  `contents` box still lays out as an item. */
 const pseudoTok = ({ tok }) =>
   /before|after/.test(tok.slice(0, Math.max(0, tok.lastIndexOf(":"))));
 
@@ -2530,7 +2599,6 @@ const pseudoTok = ({ tok }) =>
  *  children promoted in those. */
 function maybeContents(f, node) {
   if (!/^[a-z]/.test(node.name)) return false;
-  if (classInfo(f, node).tokens.some(pseudoTok)) return false;
   const worlds = ownContents(f, node);
   return worlds.some(Boolean) && !worlds.every(Boolean);
 }
@@ -2922,22 +2990,21 @@ function classSets(ix, f, node, mount = null, stack = []) {
     !/^[a-z]/.test(node.name),
   );
   const set = own ?? [];
-  if (
-    /^[a-z]/.test(node.name) &&
-    maybeContents(f, node) &&
-    !set.some(pseudoTok)
-  ) {
-    // In every read, mounted or not, its `contents` worlds are no box,
-    // unless that read's tokens (a mount's forwarded ones) lay out a pseudo.
+  if (/^[a-z]/.test(node.name)) {
+    // A lowercase read names its tag (`root`). One `maybeContents` is no box
+    // in a `contents` world in every read, mounted or not, unless that
+    // world renders a pseudo-element (`boxesOf`).
     return [
       Object.assign(set.slice(), {
         worlds: set.worlds,
         vars: set.vars,
-        contentsNoBox: true,
+        contentsNoBox: maybeContents(f, node),
+        root: node,
+        file: f,
       }),
     ];
   }
-  if (/^[a-z]/.test(node.name) || transparent(f, node)) return [set];
+  if (transparent(f, node)) return [set];
   const comps = resolveComps(ix, f, node.name);
   const sets = [];
   for (const c of comps) {
@@ -2949,15 +3016,47 @@ function classSets(ix, f, node, mount = null, stack = []) {
   return sets.length ? sets : [set];
 }
 
-/** The value arms of the expression [from, to) of `masked`: both results of a
- *  `?:`, every operand of `||` / `??`, the last operand of `&&`, recursively,
- *  wrapping parens trimmed. `trees` (JSX inside the range) are skipped whole,
+/** File `f`'s comma expressions, read off its TypeScript AST (a `,` in the
+ *  text can sit in a type-argument list): each one's range
+ *  `start:end` to its last operand's start. */
+function commasOf(f) {
+  if (!f.commas) {
+    const { sf } = bindersOf(f);
+    f.commas = new Map();
+    const visit = (n) => {
+      if (
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind === ts.SyntaxKind.CommaToken
+      ) {
+        f.commas.set(`${n.getStart(sf)}:${n.end}`, n.right.getStart(sf));
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+  }
+  return f.commas;
+}
+/** Each tree of a slot's `trees` by its start, built once per list. */
+const TREE_STARTS = new WeakMap();
+const treeStarts = (trees) => {
+  if (!TREE_STARTS.has(trees)) {
+    TREE_STARTS.set(trees, new Map(trees.map((t) => [t.start, t])));
+  }
+  return TREE_STARTS.get(trees);
+};
+
+/** The value arms of the expression [from, to) of file `f`: a comma
+ *  expression's last operand (`commasOf`), both results of a `?:`, every
+ *  operand of `||` / `??`, the last operand of `&&`, recursively, wrapping
+ *  parens trimmed. `trees` (JSX inside the range) are skipped whole,
  *  so their own `?`, `:` and `&&` never split an arm. Each arm comes with
  *  the `tests` on its path, `[start, end, pol,
  *  nullish]`: `T ? A : B` tests T true in A and false in B; each `&&`
  *  operand before the last tests true; a `||` operand tests false and a
  *  `??` one nullish (`pol` true) in every operand after it. */
-function guardedArms(masked, from, to, trees, tests = []) {
+function guardedArms(f, from, to, trees, tests = []) {
+  const { masked } = f;
+  const starts = treeStarts(trees);
   let s = skipWs(masked, from);
   let e = to;
   const trimEnd = () => {
@@ -2969,13 +3068,16 @@ function guardedArms(masked, from, to, trees, tests = []) {
     e--;
     trimEnd();
   }
+  // A comma binds loosest, so only its last operand is the value.
+  const last = commasOf(f).get(`${s}:${e}`);
+  if (last) return guardedArms(f, last, e, trees, tests);
   const ors = [];
   const ands = [];
   let q = -1;
   let colon = -1;
   let pending = 0;
   for (let i = s, depth = 0; i < e; i++) {
-    const tree = trees.find((t) => t.start === i);
+    const tree = starts.get(i);
     if (tree) {
       i = tree.end - 1;
       continue;
@@ -2997,8 +3099,7 @@ function guardedArms(masked, from, to, trees, tests = []) {
       break;
     }
   }
-  const arms = (a, b, more) =>
-    guardedArms(masked, a, b, trees, [...tests, ...more]);
+  const arms = (a, b, more) => guardedArms(f, a, b, trees, [...tests, ...more]);
   if (q >= 0 && colon > q) {
     return [
       ...arms(q + 1, colon, [[s, q, true, false]]),
@@ -3037,7 +3138,7 @@ function guardedArms(masked, from, to, trees, tests = []) {
 function slotCounts(ix, f, slot, ctx) {
   if (slot.kind === "text") return true;
   if (slot.kind === "tag") return tagCounts(ix, f, slot.node, ctx);
-  const arms = guardedArms(f.masked, slot.start + 1, slot.end - 1, slot.trees);
+  const arms = guardedArms(f, slot.start + 1, slot.end - 1, slot.trees);
   return arms.some(({ s, e, tests }) => {
     const guards = ctx.sigma && slotGuards(f, slot.start, tests, ctx.top);
     if (guards && !holds(ctx, guards)) {
@@ -3047,7 +3148,14 @@ function slotCounts(ix, f, slot, ctx) {
     if (trees.length) return trees.some((t) => tagCounts(ix, f, t, ctx));
     const src = f.masked.slice(s, e);
     if (!src.trim()) return false;
-    if (NON_RENDERING.test(f.text.slice(s, e).trim())) return false;
+    // A file that binds `undefined` paints whatever it holds.
+    const lit = f.text.slice(s, e).trim();
+    if (
+      NON_RENDERING.test(lit) &&
+      !(lit === "undefined" && bindsUndefined(f))
+    ) {
+      return false;
+    }
     const id = /^\s*([\w$]+)\s*$/.exec(src);
     const bound = id && f.bindings.get(id[1]);
     return bound ? bound.some((t) => tagCounts(ix, f, t, ctx)) : true;
@@ -3075,12 +3183,61 @@ function tagCounts(ix, f, node, ctx) {
   if (sets.some((set) => agreeing(ctx, node, set).some(inFlowWorld))) {
     return true;
   }
-  // Where it is `contents`, its children paint in its place.
-  return (
-    maybeContents(f, node) &&
-    sets.some((set) => consistent(ctx, node, set).some(isContents)) &&
-    node.slots.some((s) => slotCounts(ix, f, s, ctx))
-  );
+  // Where a root is `contents`, its children paint in its place.
+  return sets.some((set) => {
+    if (!set.contentsNoBox) return false;
+    if (!consistent(ctx, node, set).some(isContents)) return false;
+    if (set.root === node) {
+      return node.slots.some((s) => slotCounts(ix, f, s, ctx));
+    }
+    return mountedSlotsCount(ix, set.root, set.file, ctx);
+  });
+}
+
+/** Whether mounted root `root`'s slots count: read with no shared condition
+ *  (each mount is an instance), so its verdict depends on the root alone
+ *  and is kept per scan (`ix`). A root met again while its own verdict is
+ *  being read (a component that mounts itself) counts nothing there. A
+ *  false verdict that rests on such a cut is kept as provisional, tagged
+ *  with the depth of the shallowest open read it rests on (`ix.open`), and
+ *  settles with that read: kept if it is false, dropped if it is true. */
+function mountedSlotsCount(ix, root, file, ctx) {
+  ix.mounted ??= new Map();
+  ix.open ??= [];
+  ix.low ??= Number.POSITIVE_INFINITY;
+  const key = `${ctx.exempt}`;
+  if (!ix.mounted.has(root)) ix.mounted.set(root, new Map());
+  const memo = ix.mounted.get(root);
+  if (memo.has(key)) {
+    const v = memo.get(key);
+    if (typeof v === "boolean") return v;
+    ix.low = Math.min(ix.low, v.low);
+    return false;
+  }
+  const depth = ix.open.length;
+  const entry = { low: depth };
+  memo.set(key, entry);
+  // The provisional verdicts that rest on this read.
+  ix.open.push([]);
+  const outer = ix.low;
+  ix.low = Number.POSITIVE_INFINITY;
+  const inner = { ...ctx, sigma: null };
+  const v = root.slots.some((s) => slotCounts(ix, file, s, inner));
+  const low = ix.low;
+  const resting = ix.open.pop();
+  if (v || low >= depth) {
+    memo.set(key, v);
+    for (const [m, k] of resting) {
+      if (v) m.delete(k);
+      else m.set(k, false);
+    }
+    ix.low = outer;
+  } else {
+    entry.low = low;
+    ix.open[low].push([memo, key], ...resting);
+    ix.low = Math.min(outer, low);
+  }
+  return v;
 }
 
 /** The start of the innermost function- or class-like node holding file
@@ -3135,18 +3292,30 @@ function ownIds(f, node, top) {
 function slotGuards(f, start, tests, top) {
   const out = [];
   if (scopeOf(f, start) > top.start) return out;
+  // A test sits on every arm after it, so each one is read once per file.
+  f.testReads ??= new Map();
   for (const [s, e, pol, nullish] of tests) {
-    const sf = ts.createSourceFile(
-      "test.tsx",
-      f.text.slice(s, e),
-      ts.ScriptTarget.Latest,
-      true,
-      ts.ScriptKind.TSX,
-    );
-    const [stmt, ...more] = sf.statements;
-    if (sf.parseDiagnostics.length || more.length) continue;
-    if (!stmt || !ts.isExpressionStatement(stmt)) continue;
-    const read = testKey(stmt.expression, pol, nullish, sf);
+    const at = `${s}:${e}:${pol}:${nullish}`;
+    if (!f.testReads.has(at)) {
+      const sf = ts.createSourceFile(
+        "test.tsx",
+        f.text.slice(s, e),
+        ts.ScriptTarget.Latest,
+        true,
+        ts.ScriptKind.TSX,
+      );
+      const [stmt, ...more] = sf.statements;
+      f.testReads.set(
+        at,
+        sf.parseDiagnostics.length ||
+          more.length ||
+          !stmt ||
+          !ts.isExpressionStatement(stmt)
+          ? null
+          : testKey(stmt.expression, pol, nullish, sf),
+      );
+    }
+    const read = f.testReads.get(at);
     if (!read?.key || CONSTANT_TESTS.has(read.key)) continue;
     const key = `${read.key}${nullish ? "??" : ""}`;
     out.push([`${scopeOf(f, start)}|${key}`, read.pol]);
@@ -3212,7 +3381,7 @@ function siblingSlots(f, slots, path, node) {
 function slotIds(f, slot, ctx, acc) {
   if (slot.kind === "text") return;
   if (slot.kind === "tag") return tagIds(f, slot.node, ctx, acc);
-  const arms = guardedArms(f.masked, slot.start + 1, slot.end - 1, slot.trees);
+  const arms = guardedArms(f, slot.start + 1, slot.end - 1, slot.trees);
   for (const { s, e, tests } of arms) {
     for (const [id] of slotGuards(f, slot.start, tests, ctx.top)) acc.add(id);
     const trees = slot.trees.filter((t) => t.start >= s && t.end <= e);
@@ -3236,7 +3405,15 @@ function tagIds(f, node, ctx, acc) {
  *  of the shared ones (`sigma`) is one joint world, every other variable
  *  read per tag as before. `via` are the `maybeContents` tags the climb
  *  passed as `contents`: each is a source too, and must be `contents` in a
- *  world that agrees. */
+ *  world that agrees. One more sibling counts per tag that lays out
+ *  pseudo-element boxes beside the children a `contents` box promotes: each
+ *  `via` tag, and a root of `node`'s that holds the root it is rigid by (in
+ *  its own definition), with an agreeing world that is `contents` and
+ *  renders a `before:`/`after:` token (`paintsPseudo`). That world need not
+ *  be the one the `via` test or the rigid read found: a pseudo token's own
+ *  variables and the caller variables a forwarded one is gated on
+ *  (`gateOf`) are enumerated only where they guard a box token too, and
+ *  take both values otherwise, so this can over-count, never under-count. */
 function groupCount(ix, f, node, anc, host, path, via, exempt) {
   let top = node;
   while (top.parent) top = top.parent;
@@ -3252,12 +3429,9 @@ function groupCount(ix, f, node, anc, host, path, via, exempt) {
   };
   const slots = siblingSlots(f, host.slots, path, node);
   const pathGuards = slots.path.map(({ slot, tree }) => {
-    const arm = guardedArms(
-      f.masked,
-      slot.start + 1,
-      slot.end - 1,
-      slot.trees,
-    ).find(({ s, e }) => tree.start >= s && tree.end <= e);
+    const arm = guardedArms(f, slot.start + 1, slot.end - 1, slot.trees).find(
+      ({ s, e }) => tree.start >= s && tree.end <= e,
+    );
     return arm ? slotGuards(f, slot.start, arm.tests, top) : [];
   });
   const sources = [node, ...(anc ? [anc] : []), ...via].map(
@@ -3281,6 +3455,18 @@ function groupCount(ix, f, node, anc, host, path, via, exempt) {
   }
   const nodeSets = classSets(ix, f, node);
   const hostSets = anc ? classSets(ix, f, anc) : [];
+  const viaSets = via.map((t) => classSets(ix, f, t));
+  const paints = (ctx, t, set) =>
+    set.contentsNoBox &&
+    consistent(ctx, t, set).some((w) => isContents(w) && paintsPseudo(w));
+  // The tags above the rigid sets' roots, each tag walked once.
+  const holders = (rigid) => {
+    const out = new Set();
+    for (const r of rigid) {
+      for (let x = r.root?.parent; x && !out.has(x); x = x.parent) out.add(x);
+    }
+    return out;
+  };
   let best = 0;
   for (let m = 0; m < 1 << shared.length; m++) {
     const ctx = {
@@ -3289,19 +3475,23 @@ function groupCount(ix, f, node, anc, host, path, via, exempt) {
         ? new Map(shared.map((id, k) => [id, ((m >> k) & 1) === 1]))
         : null,
     };
-    if (!nodeSets.some((set) => agreeing(ctx, node, set).some(rigidWorld))) {
-      continue;
-    }
+    const rigid = nodeSets.filter((set) =>
+      agreeing(ctx, node, set).some(rigidWorld),
+    );
+    if (!rigid.length) continue;
     if (!pathGuards.every((g) => holds(ctx, g))) continue;
     if (
-      !via.every((t) =>
-        classSets(ix, f, t).some((set) =>
-          consistent(ctx, t, set).some(isContents),
-        ),
+      !via.every((t, k) =>
+        viaSets[k].some((set) => consistent(ctx, t, set).some(isContents)),
       )
     ) {
       continue;
     }
+    const held = holders(rigid);
+    const pseudos =
+      via.filter((t, k) => viaSets[k].some((set) => paints(ctx, t, set)))
+        .length +
+      (nodeSets.some((p) => held.has(p.root) && paints(ctx, node, p)) ? 1 : 0);
     // Each host world is one box, so its spacing counts only in a world
     // where that box is the column; with no ancestor there is none.
     const spaceY = anc
@@ -3313,9 +3503,9 @@ function groupCount(ix, f, node, anc, host, path, via, exempt) {
         )
       : new Set([false]);
     for (const y of spaceY) {
-      const n = slots.filter((s) =>
-        slotCounts(ix, f, s, { ...ctx, spaceY: y }),
-      ).length;
+      const n =
+        pseudos +
+        slots.filter((s) => slotCounts(ix, f, s, { ...ctx, spaceY: y })).length;
       best = Math.max(best, n);
     }
   }
@@ -5828,6 +6018,59 @@ test("F36: the resolver refuses what it can't attribute, each on its own compile
   compile(["a"], once);
   refuses(() => compile(["b"], once), /dropped a rule it emitted before/);
   refuses(() => compile(["c"], once), /dropped a rule it emitted before/);
+  // Dropping one of two identical filed blocks drops a rule too.
+  const twin = fake((c) =>
+    !c.length ? "" : latest(c.includes("b") ? ["a", "b"] : ["a", "a"]),
+  );
+  compile(["a"], twin);
+  refuses(() => compile(["b"], twin), /dropped a rule it emitted before/);
+  // A refusal naming a class filed before refuses that class: its rules and
+  // the worlds resolved over them no longer read, and a class of a later
+  // build still compiles.
+  const blocks = {
+    a: ".a { height: auto; }",
+    b: ".b { position: absolute; } .a { height: 100% !important; }",
+    c: ".c { position: relative; }",
+  };
+  const seen3 = new Set();
+  const refiled = fake((c) => {
+    for (const x of c) seen3.add(x);
+    return `@layer utilities { ${[...seen3].map((x) => blocks[x]).join(" ")} }`;
+  });
+  assert.equal(realWorld([tok("a")], false, refiled).box.height, "auto");
+  refuses(
+    () => compile(["b"], refiled),
+    /sets height under `@layer utilities > \.a`/,
+  );
+  refuses(
+    () => rulesOf("a", refiled),
+    /sets height under `@layer utilities > \.a`/,
+  );
+  refuses(
+    () => realWorld([tok("a")], false, refiled),
+    /sets height under `@layer utilities > \.a`/,
+  );
+  assert.equal(realWorld([tok("c")], false, refiled).box.position, "relative");
+  // So is a class only the build with no tokens filed.
+  const blocks4 = {
+    x: ".x { position: relative; }",
+    b: ".a { height: 100% !important; }",
+  };
+  const seen4 = new Set();
+  const baseFiled = fake((c) => {
+    for (const x of c) seen4.add(x);
+    const more = [...seen4].map((x) => blocks4[x]).filter(Boolean);
+    return `@layer utilities { ${[".a { height: auto; }", ...more].join(" ")} }`;
+  });
+  compile(["x"], baseFiled);
+  refuses(
+    () => compile(["b"], baseFiled),
+    /sets height under `@layer utilities > \.a`/,
+  );
+  refuses(
+    () => rulesOf("a", baseFiled),
+    /sets height under `@layer utilities > \.a`/,
+  );
   // A build that reorders two filed rules throws and commits nothing; one
   // that inserts a block between them commits.
   const sheet = (names) =>
@@ -6118,9 +6361,8 @@ test("F37: each value the box reads is the one the browser keeps", {
     [`min(${"1px,".repeat(deep)}1px)`, true],
   ];
   const values = cases.map(([v]) => v);
-  const results = await new Promise((resolve, reject) => {
-    const got = [];
-    const worker = new Worker(
+  const results = await watched(
+    new Worker(
       [
         'const { parentPort, workerData: d } = require("node:worker_threads");',
         "const read = (0, eval)(`(${d.reader})`);",
@@ -6142,33 +6384,12 @@ test("F37: each value the box reads is the one the browser keeps", {
           values,
         },
       },
-    );
-    const timer = setTimeout(() => {
-      worker.terminate();
-      reject(
-        new Error(
-          `the math read ran 10 s on ${JSON.stringify(values[got.length]).slice(0, 80)}: not linear`,
-        ),
-      );
-    }, 10_000);
-    worker.on("message", (r) => {
-      got.push(r);
-      if (got.length === values.length) {
-        clearTimeout(timer);
-        resolve(got);
-      }
-    });
-    worker.once("error", (e) => {
-      clearTimeout(timer);
-      reject(e);
-    });
-    worker.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(
-        new Error(`stress worker exited ${code} after ${got.length} values`),
-      );
-    });
-  });
+    ),
+    values.length,
+    10_000,
+    (got) =>
+      `the math read ran 10 s on ${JSON.stringify(values[got.length]).slice(0, 80)}: not linear`,
+  );
   assert.deepEqual(
     results,
     cases.map(([, want]) => want),
@@ -6365,11 +6586,12 @@ test("F41: a merge callee reads by its import's path and its binding's scope", {
   const B = '<div className={cn("h-full min-h-4", "min-h-0")}>b</div>';
   assert.deepEqual(
     verdicts([
-      // An `@/` or relative path is normalised and drops one source
-      // extension; a package keeps its own.
+      // An `@/` or relative path is normalised, and a spelled extension
+      // must name the file the merge is defined in; a package keeps its own.
       [colObj("@/lib/utils"), "fails"],
       [colObj("@/lib/utils.ts"), "fails"],
-      [colObj("../../lib/utils.tsx"), "fails"],
+      [colObj("../../lib/utils.tsx"), "passes"],
+      [colObj("@/lib/utils.jsx"), "passes"],
       [colObj("../../lib/utils.js"), "fails"],
       [colObj("@/lib/./utils"), "fails"],
       [value('import { twMerge } from "tailwind-merge.js";\n', TW), "fails"],
@@ -6409,8 +6631,27 @@ test("F41: a merge callee reads by its import's path and its binding's scope", {
           ),
         "fails",
       ],
+      // A `var`, a destructured `catch` name and a function declaration
+      // bind past their block (OUT OF SIGHT 18), so a later call is another.
+      ...[
+        "if (children) { var cn = (a: string) => a; }",
+        "try { void 0; } catch ({ cn }) { void cn; }",
+        "if (children) { function cn(a: string) { return a; } void cn; }",
+      ].map((decl) => [
+        CN +
+          host('<div className={cn("h-full", "h-auto")}>b</div>').replace(
+            "  return (",
+            `  ${decl} return (`,
+          ),
+        "fails",
+      ]),
     ]),
     [],
+  );
+  // The file `MERGE_FILES` names defines the merge.
+  assert.match(
+    readFileSync(`${ROOT}${MERGE_FILES["src/lib/utils"]}`, "utf8"),
+    /^export function cn\(/m,
   );
 });
 
@@ -6482,6 +6723,52 @@ test("F43: a reference a rigid group's tags read in one function is one conditio
       // A sibling slot's guard, a sibling's and the host's own conditions.
       [slot(`open && ${TAG}`), "passes"],
       [slot(`!open && ${TAG}`), "fails"],
+      // A comma's value is its last operand, whatever the operands before; a
+      // type-argument list's comma is no comma expression.
+      [slot(`(open && track(), ${TAG})`), "fails"],
+      [slot(`open && f<A, B>(${TAG})`), "passes"],
+      [
+        host('<div className="h-full">b</div>').replace(
+          TAG,
+          "{ready ? 1 : f<A, B>() && null}",
+        ),
+        "fails",
+      ],
+      // `undefined` paints nothing unless the file binds the name.
+      [
+        host('<div className="h-full">b</div>').replace(
+          TAG,
+          "{(track(), undefined)}",
+        ),
+        "passes",
+      ],
+      [
+        `const undefined = "Title";\n${host('<div className="h-full">b</div>').replace(TAG, "{(track(), undefined)}")}`,
+        "fails",
+      ],
+      [
+        slot(`(open ? null : null, ${TAG})`).replace(
+          'open && "min-h-0"',
+          '!open && "min-h-0"',
+        ),
+        "fails",
+      ],
+      // A `??` test reads nullish, another condition than a truthy test of
+      // the same reference, in a slot's guard and in a className alike.
+      [
+        (CN + host('{hdr ?? <div className="h-full">b</div>}')).replace(
+          '<header className="border-b">',
+          '<header className={cn("border-b", hdr && "hidden")}>',
+        ),
+        "fails",
+      ],
+      [
+        CN +
+          host(
+            '<div className={cn("h-full", hdr ?? "min-h-0", !hdr && "min-h-0")}>b</div>',
+          ),
+        "fails",
+      ],
       [slot(`open ? ${TAG} : null`), "passes"],
       [slot(`open ? null : ${TAG}`), "fails"],
       [header('cn("border-b", !open && "hidden")'), "passes"],
@@ -6607,12 +6894,22 @@ test("F44: a tag that is `contents` in some worlds is no box in those", {
         ).replace(TAG, '<header className={cn(open && "contents")} />'),
         "passes",
       ],
+      // Hidden in its other world, it counts by its promoted children.
       [
         (CN + host('<div className="h-full">b</div>')).replace(
           TAG,
-          '<div className={cn(open && "contents")}><span /></div>',
+          '<div className={cn("hidden", open && "contents")}><span>t</span></div>',
         ),
         "fails",
+      ],
+      // A mount's `contents` is its root's (OUT OF SIGHT 10), so the climb
+      // stops at a component.
+      [
+        CN +
+          host(
+            '<Card className={cn(open && "contents")}><div className="h-full">b</div></Card>',
+          ),
+        "passes",
       ],
       // As a component root, it and its children are roots.
       [
@@ -6623,7 +6920,20 @@ test("F44: a tag that is `contents` in some worlds is no box in those", {
           ),
         "fails",
       ],
-      // A `contents` world still lays out `::before`/`::after` boxes.
+      // A mounted root's text paints where the root is `contents`.
+      ...[
+        ['<div className={open ? "contents" : "hidden"}>Title</div>', "fails"],
+        ['<div className={open ? "contents" : "hidden"} />', "passes"],
+      ].map(([root, want]) => [
+        host(
+          '<div className="h-full">b</div>',
+          `function Label() {\n  const open = useOpen();\n  return ${root};\n}`,
+        ).replace(TAG, "<Label />"),
+        want,
+      ]),
+      // A `contents` world still lays out `::before`/`::after` boxes: as a
+      // sibling, and beside the children a wrapper promotes (below).
+      [wrapped('"h-full"', 'cn(open && "contents", "before:hidden")'), "fails"],
       [
         (CN + host('<div className="h-full">b</div>')).replace(
           TAG,
@@ -6648,4 +6958,218 @@ test("F44: a tag that is `contents` in some worlds is no box in those", {
     ]),
     [],
   );
+  fails(
+    wrapped('"h-full"', 'cn(open && "contents", "before:block")').replace(
+      HEADER,
+      "",
+    ),
+  );
+  // Only a world that is `contents` and renders the pseudo-element counts it.
+  passes(
+    wrapped(
+      '"h-full"',
+      'cn(open && "contents", !open && "before:block")',
+    ).replace(HEADER, ""),
+  );
+  // A pseudo-element a mount forwards into such a root sits beside the child
+  // that root promotes.
+  fails(
+    (
+      CN +
+      host(
+        '<Pane className="before:block" />',
+        'function Pane({ className }: { className?: string }) {\n  const open = useOpen();\n  return <div className={cn(open && "contents", className)}><div className="h-full">p</div></div>;\n}',
+      )
+    ).replace(HEADER, ""),
+  );
+  // A caller condition only a forwarded pseudo token reads takes both values.
+  fails(
+    (
+      CN +
+      host(
+        '<div className="h-full">b</div>',
+        'function Pane({ className }: { className?: string }) {\n  const open = useOpen();\n  return <div className={cn(open ? "contents" : "hidden", !open && "after:block", className)} />;\n}',
+      )
+    ).replace(TAG, '<Pane className={on ? cn("") : "before:block"} />'),
+    6,
+  );
+  // A mount cycle counts nothing; a verdict that rested on the cut is read
+  // again once the root it was cut at counts.
+  const mount = (name, slots) =>
+    `function ${name}() {\n  const x = useX();\n  return <div className={x ? "contents" : "hidden"}>${slots}</div>;\n}`;
+  passes(
+    host(
+      '<div className="h-full">b</div>',
+      `const again = <C0 />;\n${mount("C0", "{again}")}\nconst c1 = <C0 />;\n${mount("C1", "{c1}{c1}")}`,
+    ).replace(TAG, "<C1 />"),
+  );
+  const twice = check(
+    host(
+      '<div className="h-full">b</div>',
+      [
+        "const c1 = <C1 />;",
+        "const c2 = <C2 />;",
+        mount("C2", "{c1}text"),
+        mount("C1", "{c2}"),
+        'export function Other() {\n  return (\n    <div className="flex h-full min-h-0 flex-col">\n      <C1 />\n      <div className="h-full">b</div>\n    </div>\n  );\n}',
+      ].join("\n"),
+    ).replace(TAG, "<C2 />"),
+  );
+  assert.equal(twice.length, 2, twice.join("\n"));
 });
+
+/** The `count` messages `worker` posts, or, once `ms` pass first, a
+ *  rejection `late(got)` words (`got` the messages so far): the worker is
+ *  terminated either way, and a walk that blocks its own thread never
+ *  blocks this one's timer. */
+function watched(worker, count, ms, late) {
+  return new Promise((resolve, reject) => {
+    const got = [];
+    const timer = setTimeout(() => {
+      worker.terminate();
+      reject(new Error(late(got)));
+    }, ms);
+    worker.on("message", (r) => {
+      got.push(r);
+      if (got.length === count) {
+        clearTimeout(timer);
+        resolve(got);
+        worker.terminate();
+      }
+    });
+    worker.once("error", (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    worker.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(
+        new Error(
+          `a watched worker exited ${code} after ${got.length} messages`,
+        ),
+      );
+    });
+  });
+}
+
+/** A chain of 24 mounts beside a rigid node, each `contents` root holding
+ *  the one before it twice; the first root holds `first`. */
+const mountChain = (first) => {
+  const parts = [
+    `const again = <C0 />;\nfunction C0() {\n  const x = useX();\n  return <div className={x ? "contents" : "hidden"}>${first}</div>;\n}`,
+  ];
+  for (let k = 1; k <= 24; k++) {
+    parts.push(
+      `const child${k} = <C${k - 1} />;\nfunction C${k}() {\n  const x = useX();\n  return <div className={x ? "contents" : "hidden"}>{child${k}}{child${k}}</div>;\n}`,
+    );
+  }
+  return check(
+    host('<div className="h-full">b</div>', parts.join("\n")).replace(
+      '<header className="border-b">title</header>',
+      "<C24 />",
+    ),
+  );
+};
+
+/** F45's walks, each run by a watchdog worker (`WALK`), returning what the
+ *  test asserts. */
+const WALKS = {
+  // A chain of mounts whose `contents` roots each hold the previous one
+  // twice, the first root empty, or holding itself: each root is read once.
+  mounts: () => mountChain(""),
+  cycle: () => mountChain("{again}"),
+  // Short slots before a long tail free of commas, read once per joint
+  // world of the ten conditions they share with the rigid node.
+  commas: () => {
+    const g = Array.from({ length: 10 }, (_, i) => `a${i}`);
+    return check(
+      CN +
+        host(
+          `<div className={cn("h-full", ${g.map((a) => `${a} && "flex"`).join(", ")})}>b</div>${`{${g.join(" && ")} && null}`.repeat(100)}`,
+          `const tail = "${"x".repeat(10_000_000)}";`,
+        ),
+    ).length;
+  },
+  // A right-nested ternary chain is split once per level.
+  ternary: () => {
+    const arms = Array.from(
+      { length: 2000 },
+      (_, k) => `a${k} ? <i>${k}</i> : `,
+    );
+    return check(
+      host('<div className="h-full">b</div>').replace(
+        '<header className="border-b">title</header>',
+        `{${arms.join("")}null}`,
+      ),
+    ).length;
+  },
+  // A build whose refusals name many compiled classes drops their cached
+  // worlds in one pass.
+  refusals: () => {
+    const R = 32_000;
+    const blocks = {};
+    for (let i = 0; i < R; i++) blocks[`c${i}`] = `.c${i} { height: auto; }`;
+    blocks.b = Object.keys(blocks)
+      .map((c) => `.${c} { height: 100% !important; }`)
+      .join(" ");
+    const seen = new Set();
+    const many = resolver({
+      build: (c) => {
+        for (const x of c) seen.add(x);
+        return `@layer utilities { ${[...seen].map((x) => blocks[x]).join(" ")} }`;
+      },
+    });
+    compile(Object.keys(blocks).slice(0, R), many);
+    for (let i = 0; i < R; i++) {
+      realWorld(
+        [
+          { tok: `c${i}`, cond: false },
+          { tok: `c${(i + 1) % R}`, cond: false },
+        ],
+        false,
+        many,
+      );
+    }
+    let refused = "";
+    try {
+      compile(["b"], many);
+    } catch (err) {
+      refused = String(err.message);
+    }
+    return [refused, many.worlds.size];
+  },
+};
+
+test("F45: the slot, mount and refusal walks stay polynomial", {
+  skip: scanSkip,
+}, async () => {
+  // An exponential or cubic walk blocks the thread it runs on, so each runs
+  // in a worker (this file, imported with `flexWalk`) that this thread
+  // terminates past the bound. The bound covers the worker's start (this
+  // file's imports and corpus read) and is over 10x the time measured on a
+  // quiet machine.
+  const BOUND = 30_000;
+  const run = async (walk) =>
+    (
+      await watched(
+        new Worker(new URL(import.meta.url), {
+          workerData: { flexWalk: walk },
+          execArgv: [],
+        }),
+        1,
+        BOUND,
+        () => `the ${walk} walk exceeded its bound (${BOUND / 1000} s)`,
+      )
+    )[0];
+  const [mounts, cycle, commas, ternary, refusals] = await Promise.all(
+    ["mounts", "cycle", "commas", "ternary", "refusals"].map(run),
+  );
+  assert.deepEqual(mounts, []);
+  assert.deepEqual(cycle, []);
+  assert.equal(commas, 1);
+  assert.equal(ternary, 1);
+  assert.match(refusals[0], /sets height under/);
+  assert.equal(refusals[1], 0);
+});
+
+if (WALK) parentPort.postMessage(WALKS[WALK]());

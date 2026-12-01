@@ -11,8 +11,8 @@
 //! Their callers literalize instead: untrack the `ChangesContextMenu` untrack
 //! items, `ChangesPanel`'s `untrackSelected` and `RepositoryFilesDialog`'s
 //! `runUntrack`; force-add `RepositoryFilesDialog`'s `runForceAdd`; stage
-//! `ChangesPanel`'s `stageGuarded`; unstage its `unstagePaths` helper; stash its
-//! `confirmStash`.
+//! `ChangesPanel`'s `stageGuarded` and the `useMarkConflictResolved` hook;
+//! unstage `ChangesPanel`'s `unstagePaths` helper; stash its `confirmStash`.
 //!
 //! The MCP write tools do NOT belong on that list: they literalize at the tool
 //! boundary in `mcp_server::write_git::literal_pathspecs`, with `literal: false`
