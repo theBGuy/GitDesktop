@@ -152,15 +152,16 @@ folder off them to a detached HEAD at the recorded commit. Yours stay on
 their branch if you made one; if you committed straight onto a [detached
 HEAD](/blog/detached-head/), run `git reflog` inside `tokens` to find them.
 
-When both kinds show up and the `>` commits are yours,
-`git submodule update --merge tokens` merges the recorded commit into them,
-and the log form then shows only `>` lines. If it stops on a conflict,
-resolve it inside `tokens` and commit there. Then push the result before
-you record it: inside `tokens`, run `git push -u origin <branch>`, after
-`git switch -c <branch>` if you're on a detached HEAD or a shared branch
-such as `main`. If the `>` commits came from a branch you checked out to
-try, `git submodule update --checkout tokens` moves the folder off it and
-leaves the branch as it was.
+When both kinds show up and the `>` commits are yours, first put
+them on a new branch if they're on a detached HEAD or a shared branch
+such as `main`: inside `tokens`, run `git switch -c <branch>`. Then
+`git submodule update --merge tokens` merges the recorded commit into
+your branch, and the log form shows only `>` lines. If it stops on a
+conflict, resolve it inside `tokens` and commit there. Push that branch
+with `git push -u origin <branch>` inside `tokens` before you record the
+result. If the `>` commits came from a branch you checked out to try,
+`git submodule update --checkout tokens` moves the folder off it and leaves
+the branch as it was.
 
 Uncommitted edits inside `tokens` stay put when the update doesn't touch
 their files. If it would overwrite one, the update refuses and changes
