@@ -44,7 +44,7 @@ pnpm exec tsc -b --noEmit              # typecheck alone — plain `tsc --noEmit
 pnpm exec biome check ./src/           # lint/format CHECK (no mutation)
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path src-tauri/Cargo.toml --check   # the crate stays rustfmt-clean, as CI's whole-crate step checks
-cd site && pnpm build                  # when the marketing site changed
+pnpm build:site                        # when the marketing site changed
 pnpm run checks                        # guard scripts + self-tests — CI quality.yml guards job
 # while iterating: SCOPED tests (rules below)
 cargo test --manifest-path src-tauri/Cargo.toml <module path>::
@@ -152,9 +152,11 @@ the length of the run; its exit code is the suite's.
   or the git runner's kill paths, also run it with `GD_FULL_SUITE_KEEP_PATH=1`.
 
 ⚠ **Formatting fixes stay in scope:** implementers format only their own files,
-via the targeted `pnpm exec biome check --write <files in scope>`, never the
-tree-wide `pnpm lint` (hard rule 4), which would rewrite the user's parallel
-work too.
+never the tree-wide `pnpm lint` (hard rule 4), which would rewrite the user's
+parallel work too. The targeted `pnpm exec biome check --write <file>` is for
+files you created this session (the Write tool emits LF); on a checked-out file
+it rewrites the whole working copy to LF, so fix those by hand from the LF-copy
+gate below.
 
 ⚠ **`biome check` false-fails on CRLF (this Windows worktree).** autocrlf checks
 files out CRLF, and `biome check` (formatter included) flags a CR on **unedited**
@@ -514,8 +516,9 @@ reference).
 - Per-variant copy/labels/glyphs are `Record` lookups, never ternary chains:
   an exact union discriminant gets a total `Record` (compiler
   exhaustiveness); a wide wire string gets `Partial<Record>` + explicit
-  fallback; genuinely mixed-predicate chains stay ternaries (precedents:
-  `PICKER_COPY`, `OP_LABELS`, `KIND_GLYPH`).
+  fallback (precedents: `PICKER_COPY`, `OP_LABELS`, `KIND_GLYPH`); a
+  genuinely mixed-predicate chain is written as an IIFE `switch (true)`,
+  never a nested ternary.
 - API-impossible features get an explicit "… on GitHub/GitLab" link item,
   not a silent gap.
 - Never degrade a surface to dodge machinery: no plain `<pre>` where the app
@@ -2407,8 +2410,12 @@ block (`src/test/help-guide-markdown.test.tsx` fails on one).
 - **Conventions-sync:** a change that builds a reusable primitive adds its line
   to THIS file in the same change (the docs-sync rule, applied to idioms). A
   change to a hard rule also updates every file that states that rule, wherever
-  it is restated — the always-loaded excerpt `.claude/rules/repo-safety.md`, the
-  repo `AGENTS.md`, and any carrier added later.
+  it is restated — the always-loaded excerpt `.claude/rules/repo-safety.md`,
+  `.claude/rules/rust-tauri.md` (rule 2), the root `CLAUDE.md` (rules 1, 2
+  and 4), `CONTRIBUTING.md` (rules 1, 2 and 4),
+  `.github/skills/code-review/SKILL.md` (rules 1 and 3), the repo `AGENTS.md`,
+  the gitignored local mounts `.claude/agents/` and `.claude/skills/delegate/`
+  where present (rule 4), and any carrier added later.
 - **No inline gate predicates in CI YAML:** a check's logic never ships as an
   inline `node -e`/shell string in a workflow file — it is invisible to biome,
   to `node --test`, and to every static review lane (four independent defects

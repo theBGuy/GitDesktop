@@ -5,8 +5,9 @@ paths:
 
 # Rust / Tauri quick rules (the most-violated subset)
 
-> Excerpted from `.claude/skills/gd-conventions/SKILL.md` §Rust/Tauri — read that section
-> in full before substantive Rust work; this file is the tripwire, not the playbook.
+> Excerpted from `.claude/skills/gd-conventions/SKILL.md` §Rust / Tauri conventions —
+> read that section in full before substantive Rust work; this file is the tripwire, not
+> the playbook.
 
 - Rust stays `cargo fmt`-clean. Run `cargo fmt --manifest-path src-tauri/Cargo.toml` in
   your own task worktree, never in the shared main checkout, where other sessions'
@@ -40,7 +41,7 @@ paths:
   (`pnpm test:all:full` when the frontend changed too), in the background. A raw
   unfiltered `cargo test` is the violation: full suites overlapping across sessions
   time out git calls. Shared test infrastructure goes straight to the full run
-  (gd-conventions §Verification).
+  (gd-conventions, "Scoped while iterating, full once at the end").
 - Verification: the tests above +
   `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`;
   a `///` line starting with `+`/`-`/`*` mid-sentence lints as `doc_lazy_continuation`.

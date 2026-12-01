@@ -1,8 +1,12 @@
 # Repo safety rules (always loaded)
 
 > Excerpted from `.claude/skills/gd-conventions/SKILL.md` (the canonical playbook; a
-> change to one of these rules also updates every file that restates it, such as this
-> excerpt and the repo `AGENTS.md`). Consult that skill before writing any code here.
+> change to one of these rules also updates every file that restates it: this excerpt,
+> `.claude/rules/rust-tauri.md` (rule 2), the root `CLAUDE.md` (rules 1, 2 and 4),
+> `CONTRIBUTING.md` (rules 1, 2 and 4), `.github/skills/code-review/SKILL.md` (rules 1
+> and 3), the repo `AGENTS.md`, the gitignored local mounts `.claude/agents/` and
+> `.claude/skills/delegate/` where present (rule 4), and any carrier added later).
+> Consult that skill before writing any code here.
 
 1. **Don't edit `src/components/ui/`** — vendored primitives; fix at the call site. That
    folder's `README.md` inventories sanctioned local modifications.

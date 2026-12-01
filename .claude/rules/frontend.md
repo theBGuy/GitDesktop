@@ -6,8 +6,9 @@ paths:
 
 # Frontend quick rules (the most-violated subset)
 
-> Excerpted from `.claude/skills/gd-conventions/SKILL.md` §Frontend — read that section
-> in full before substantive frontend work; this file is the tripwire, not the playbook.
+> Excerpted from `.claude/skills/gd-conventions/SKILL.md` §Frontend conventions — read
+> that section in full before substantive frontend work; this file is the tripwire,
+> not the playbook.
 
 - Every new selectable list gets arrow-key navigation in the same change
   (`listKeyboardNav`, `src/lib/list-keyboard-nav.ts`) — invariant, not polish.
@@ -44,10 +45,13 @@ paths:
 - Typecheck = `pnpm exec tsc -b --noEmit` (or `pnpm build`) — plain `tsc --noEmit` is a
   NO-OP in this repo (project references) and passes without checking anything.
 - Tests: iterate SCOPED with
-  `pnpm exec vitest related --run <changed src files> <edited test files>`; before
-  done, run the full suite ONCE through the wrapper, `pnpm test:vitest:full`
+  `pnpm exec vitest related --run <changed src files> <edited test files>`, plus
+  `node scripts/check-banned-patterns.mjs` on every frontend step (it scans `src/test/`
+  too, and tsc, biome and vitest all pass code it fails); before done, run the full
+  suite ONCE through the wrapper, `pnpm test:vitest:full`
   (`pnpm test:all:full` when Rust changed too), in the background. A raw `pnpm test`
   or `vitest run` is the violation: full suites overlapping across sessions red tests
-  that pass solo (rules + shared-infrastructure list: gd-conventions §Verification).
+  that pass solo (rules + shared-infrastructure list: gd-conventions, "Scoped while
+  iterating, full once at the end").
 - Untrusted JSON in TS derivers (CLI output, forge payloads): `typeof`-guard every
   field and try/catch per item — one malformed record must never blank the list.

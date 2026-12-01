@@ -3,7 +3,8 @@
 An AI-native, keyboard-first Git desktop client (Tauri 2 + React 19), with an Astro
 marketing site in `site/`. This file is the standing brief for Claude/agents; the
 full human conventions live in [CONTRIBUTING.md](CONTRIBUTING.md), product intent in
-[PRODUCT.md](PRODUCT.md), and ongoing project state in `memory/` (auto-loaded).
+[PRODUCT.md](PRODUCT.md), and ongoing project state in Claude's project memory
+(auto-loaded for Claude sessions; it lives outside the repo).
 
 ## Keep docs in sync with features — every time, unprompted
 
@@ -16,19 +17,26 @@ don't wait to be asked:**
    `highlight: true` to surface it on the home page). Then add or extend a
    `FeatureRow` in `site/src/pages/index.astro` when it warrants a section. That
    page has two synced views, **AI-native** and **Just Git** — put non-AI features
-   in both, AI features in the AI view only. Then `cd site && pnpm build` to verify.
+   in both, AI features in the AI view only. Then `pnpm build:site` to verify.
 3. **In-app user guide** (`src/features/help/content.ts`) — when a change adds or
    meaningfully alters a user-facing surface, update the matching guide section (or add a
    new one for a whole new surface), and keep it accurate (verify claims against the
    code, not memory). Shortcuts are `{{kbd:action-id}}` / `{{key:…}}` tokens, **never
    literal keys** (they resolve per-platform and reflect rebindings); gate AI content with
    the `ai: true` section flag + `{{ai}}…{{/ai}}` inline markers so *Hide AI* hides it.
-   (Conventions + gotchas: `memory/help-guide-content-conventions.md`.)
+   (Conventions + gotchas: `.claude/skills/gd-conventions/SKILL.md` §Docs-sync,
+   "Help-content specifics", and the Claude project-memory topic
+   `help-guide-content-conventions`.)
 4. **Changelog fragment** — for any user-facing **app** change, add a
    `changelog.d/<added|changed|fixed>-<slug>.md` file whose body is the finished
    Keep a Changelog bullet (written for humans). The changelog ships in-app (release
    body + updater notes), so **site-only work gets no fragment** — steps 1–2 are its
-   record. **Never edit `## [Unreleased]` in `CHANGELOG.md` directly** — fragments
+   record. A fragment records a difference from what a release has shipped: a
+   `fixed-` fragment needs the bug observable in a released build, a bug minted and
+   fixed inside one unreleased window gets none, and a `changed-` fragment names
+   only surfaces a release has shipped (ancestry and manifestation checks:
+   gd-conventions §Docs-sync).
+   **Never edit `## [Unreleased]` in `CHANGELOG.md` directly** — fragments
    are assembled there at release time, and one file per change keeps parallel
    branches conflict-free. Preview with `pnpm changelog:preview`; conventions live
    in `changelog.d/README.md`. CI keys on paths: the required `fragment` check
@@ -44,7 +52,8 @@ capability line + changelog fragment — but make the call deliberately, don't s
 
 **Screenshots:** marketing-site screenshots for the **Just Git** view must be
 captured with the app's *Settings → General → Hide AI features* ON, so they match
-the AI-hidden experience. (See `memory/site-just-git-screenshots.md`.)
+the AI-hidden experience. (See the Claude project-memory topic
+`site-just-git-screenshots`.)
 
 ## Blog posts — anti-AI-tell copy rules and ship checklist (`site/src/content/blog/`)
 
@@ -83,10 +92,14 @@ change; new or edited guide sections follow it now.
 
 ```sh
 pnpm build      # typecheck (tsc) + bundle the frontend
-pnpm lint       # Biome (format + lint) — run before committing
+pnpm exec biome check ./src/   # lint/format CHECK (no mutation)
+# `pnpm lint` is a --write rewrite of src/ AND site/ (repo-safety rule 4): never
+# run it tree-wide; the per-file formatting rules live in gd-conventions
 cargo fmt --manifest-path src-tauri/Cargo.toml   # format Rust in your own task worktree (CI checks the whole crate)
-cd site && pnpm build   # build the marketing site
+pnpm build:site         # build the marketing site
 pnpm changelog:preview  # preview pending changelog.d/ fragments
+pnpm run checks         # guard scripts + self-tests (the CI guards job)
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 # while iterating: scoped tests
 pnpm exec vitest related --run <changed src files> <edited test files>
 cargo test --manifest-path src-tauri/Cargo.toml <module path>::
@@ -99,7 +112,8 @@ pnpm test:all:full      # both
 Run the full suites once at the end, through the wrapper and in the background
 (a full run may wait for another session's); a raw `pnpm test` or unfiltered
 `cargo test` is the violation, since two full suites overlapping across
-sessions red tests that pass solo. Scoping rules: gd-conventions §Verification.
+sessions red tests that pass solo. Scoping rules: gd-conventions, "Scoped while
+iterating, full once at the end".
 
 ## A few house rules (see CONTRIBUTING.md for the rest)
 
