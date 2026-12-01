@@ -45,11 +45,9 @@ pub async fn get_secret(provider: String) -> AppResult<Option<String>> {
 
 #[tauri::command]
 pub async fn delete_secret(provider: String) -> AppResult<()> {
-    tauri::async_runtime::spawn_blocking(move || {
-        match entry_for(&provider)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(AppError::Keyring(e.to_string())),
-        }
+    tauri::async_runtime::spawn_blocking(move || match entry_for(&provider)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(AppError::Keyring(e.to_string())),
     })
     .await
     .map_err(|e| AppError::Keyring(e.to_string()))?
@@ -69,7 +67,9 @@ pub async fn secret_exists(provider: String) -> AppResult<bool> {
 // unexpected account name into the keychain.
 
 fn safe_token(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn mcp_entry_for(server_id: &str, key: &str) -> AppResult<keyring::Entry> {

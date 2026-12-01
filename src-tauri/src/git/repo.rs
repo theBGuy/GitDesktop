@@ -187,8 +187,7 @@ pub struct RepoOrigin {
 /// open-time deadline.
 #[tauri::command]
 pub async fn repo_origin_path(repo_path: String) -> AppResult<RepoOrigin> {
-    let Ok(url) =
-        crate::git::remote::git_remote_url(repo_path.clone(), "origin".to_string()).await
+    let Ok(url) = crate::git::remote::git_remote_url(repo_path.clone(), "origin".to_string()).await
     else {
         return Ok(RepoOrigin::default());
     };
@@ -361,11 +360,7 @@ pub async fn validate_repo(path: String) -> AppResult<RepoInfo> {
             "Git points this repository's working tree at {root}, which doesn't exist."
         )));
     }
-    let name = root
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(&root)
-        .to_string();
+    let name = root.rsplit(['/', '\\']).next().unwrap_or(&root).to_string();
     Ok(RepoInfo { root, name })
 }
 
@@ -411,8 +406,9 @@ pub(crate) async fn clone_repo_core(
     }
     let dir_name = match dir_name {
         Some(name) => name,
-        None => default_clone_dir_name(url)
-            .ok_or_else(|| AppError::InvalidArgument("could not infer directory from URL".into()))?,
+        None => default_clone_dir_name(url).ok_or_else(|| {
+            AppError::InvalidArgument("could not infer directory from URL".into())
+        })?,
     };
     if dir_name.starts_with('-') || dir_name.contains(['/', '\\']) {
         return Err(AppError::InvalidArgument("invalid directory name".into()));
@@ -516,7 +512,11 @@ pub async fn create_repo(
     }
     let branch = {
         let b = options.default_branch.trim();
-        if b.is_empty() { "main" } else { b }
+        if b.is_empty() {
+            "main"
+        } else {
+            b
+        }
     };
     if branch.starts_with('-') || branch.contains(' ') {
         return Err(AppError::InvalidArgument(format!(
@@ -536,7 +536,9 @@ pub async fn create_repo(
             root.display()
         )));
     }
-    tokio::fs::create_dir_all(&root).await.map_err(AppError::Io)?;
+    tokio::fs::create_dir_all(&root)
+        .await
+        .map_err(AppError::Io)?;
     let root_str = root.to_string_lossy().into_owned();
 
     run_git(Some(&root_str), &["init", "-b", branch], DEFAULT_TIMEOUT).await?;
@@ -571,10 +573,11 @@ pub async fn create_repo(
     if let Some(license) = options.license.as_deref() {
         let text = match license {
             "MIT" => {
-                let holder = run_git_raw(Some(&root_str), &["config", "user.name"], DEFAULT_TIMEOUT)
-                    .await
-                    .map(|o| o.stdout_lossy().trim().to_string())
-                    .unwrap_or_default();
+                let holder =
+                    run_git_raw(Some(&root_str), &["config", "user.name"], DEFAULT_TIMEOUT)
+                        .await
+                        .map(|o| o.stdout_lossy().trim().to_string())
+                        .unwrap_or_default();
                 let year = time_year();
                 Some(
                     MIT_LICENSE
@@ -725,9 +728,11 @@ mod identity_tests {
             identity_from_git("checkout", result),
             Err(AppError::Timeout(0))
         ));
-        let err =
-            identity_from_git("checkout", Err(AppError::Timeout(DEFAULT_TIMEOUT.as_secs())))
-                .unwrap_err();
+        let err = identity_from_git(
+            "checkout",
+            Err(AppError::Timeout(DEFAULT_TIMEOUT.as_secs())),
+        )
+        .unwrap_err();
         assert!(matches!(err, AppError::Timeout(30)));
         assert_eq!(err.to_string(), "git operation timed out after 30s");
     }
@@ -1088,27 +1093,42 @@ mod clone_dir_tests {
 
     #[test]
     fn default_clone_dir_name_reads_a_windows_local_path() {
-        assert_eq!(default_clone_dir_name(r"C:\Users\dev\my-repo"), Some("my-repo".into()));
+        assert_eq!(
+            default_clone_dir_name(r"C:\Users\dev\my-repo"),
+            Some("my-repo".into())
+        );
     }
 
     #[test]
     fn default_clone_dir_name_ignores_a_trailing_backslash() {
-        assert_eq!(default_clone_dir_name(r"C:\Users\dev\my-repo\"), Some("my-repo".into()));
+        assert_eq!(
+            default_clone_dir_name(r"C:\Users\dev\my-repo\"),
+            Some("my-repo".into())
+        );
     }
 
     #[test]
     fn default_clone_dir_name_reads_a_unc_path() {
-        assert_eq!(default_clone_dir_name(r"\\server\share\repo"), Some("repo".into()));
+        assert_eq!(
+            default_clone_dir_name(r"\\server\share\repo"),
+            Some("repo".into())
+        );
     }
 
     #[test]
     fn default_clone_dir_name_reads_urls_and_scp_form() {
-        assert_eq!(default_clone_dir_name("C:/Users/dev/my-repo"), Some("my-repo".into()));
+        assert_eq!(
+            default_clone_dir_name("C:/Users/dev/my-repo"),
+            Some("my-repo".into())
+        );
         assert_eq!(
             default_clone_dir_name("https://github.com/owner/repo.git"),
             Some("repo".into())
         );
-        assert_eq!(default_clone_dir_name("git@host:team/repo.git"), Some("repo".into()));
+        assert_eq!(
+            default_clone_dir_name("git@host:team/repo.git"),
+            Some("repo".into())
+        );
     }
 
     #[test]
@@ -1245,7 +1265,10 @@ mod owner_tests {
             .collect();
         keys.sort_unstable();
         assert_eq!(keys, ["host", "owner", "path", "provider", "repoName"]);
-        assert_eq!(wire.get("repoName").and_then(|v| v.as_str()), Some("GitDesktop"));
+        assert_eq!(
+            wire.get("repoName").and_then(|v| v.as_str()),
+            Some("GitDesktop")
+        );
     }
 
     /// The disambiguator itself: `parse_owner_host` folds two DIFFERENT nested
@@ -1340,7 +1363,12 @@ mod origin_path_tests {
             (
                 "ported",
                 Some("https://gitlab.acme.corp:8443/team/svc.git"),
-                origin("gitlab.acme.corp", "team/svc", "gitlab.acme.corp:8443", "github"),
+                origin(
+                    "gitlab.acme.corp",
+                    "team/svc",
+                    "gitlab.acme.corp:8443",
+                    "github",
+                ),
             ),
             // An explicit default port elides, matching the browser `URL` spelling
             // the item side is parsed with — otherwise every default-port item

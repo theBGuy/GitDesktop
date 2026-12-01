@@ -535,7 +535,10 @@ mod tests {
 
         let back = read_store(&path).unwrap();
         assert!(back[repo].get("feature").is_none(), "{back:?}");
-        assert_eq!(back[repo]["feature-renamed"]["body"], "look at the migration");
+        assert_eq!(
+            back[repo]["feature-renamed"]["body"],
+            "look at the migration"
+        );
         // The sibling branch is untouched.
         assert_eq!(back[repo]["other"]["body"], "note B");
     }
@@ -578,7 +581,10 @@ mod tests {
         rename_at(&path, repo, "feature", "taken").unwrap();
 
         let back = read_store(&path).unwrap();
-        assert!(back.get(repo).is_none(), "repo key should be gone: {back:?}");
+        assert!(
+            back.get(repo).is_none(),
+            "repo key should be gone: {back:?}"
+        );
         assert!(back.is_empty());
     }
 

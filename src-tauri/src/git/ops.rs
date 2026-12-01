@@ -256,17 +256,15 @@ pub(crate) fn resolve_git_admin_dir(tree_root: &Path) -> Option<std::path::PathB
 /// stopped here", the state `cherry-pick <hash>` leaves and `git commit` clears. The
 /// sequencer-only pick (`cherry-pick -n`, no marker) is deliberately outside it.
 pub(crate) fn cherry_pick_marker_present(repo: &str) -> bool {
-    resolve_git_admin_dir(Path::new(repo))
-        .is_some_and(|dir| dir.join("CHERRY_PICK_HEAD").exists())
+    resolve_git_admin_dir(Path::new(repo)).is_some_and(|dir| dir.join("CHERRY_PICK_HEAD").exists())
 }
 
 /// Whether a rebase is stopped here, resolved without spawning git (see
 /// [`resolve_git_admin_dir`]) — the same `rebase-merge`/`rebase-apply` pair
 /// [`op_state`] reads, for the callers that need the verdict while holding a lock.
 pub(crate) fn rebase_marker_present(repo: &str) -> bool {
-    resolve_git_admin_dir(Path::new(repo)).is_some_and(|dir| {
-        dir.join("rebase-merge").exists() || dir.join("rebase-apply").exists()
-    })
+    resolve_git_admin_dir(Path::new(repo))
+        .is_some_and(|dir| dir.join("rebase-merge").exists() || dir.join("rebase-apply").exists())
 }
 
 /// Whether a rebase reached an amendable edit pause, rather than a failed edit pick.
@@ -734,7 +732,9 @@ pub(crate) async fn refuse_mid_op_for(repo: &str, action: &str) -> AppResult<()>
 fn validate_op(op: &str) -> AppResult<()> {
     match op {
         "merge" | "rebase" | "cherry-pick" | "revert" => Ok(()),
-        _ => Err(AppError::InvalidArgument(format!("unknown operation: {op}"))),
+        _ => Err(AppError::InvalidArgument(format!(
+            "unknown operation: {op}"
+        ))),
     }
 }
 
@@ -1432,7 +1432,9 @@ pub(crate) async fn git_reset_core_expecting_upstream(
         Ok(Some(now)) => Some(reset_tip_moved(cas.label(), &now, old.as_deref())),
         Ok(None) => Some(reset_tip_deleted(cas.label(), old.as_deref())),
         Err(e) => {
-            let rolled = cas.roll_back(&repo_path, old.as_deref(), Some(&peeled)).await;
+            let rolled = cas
+                .roll_back(&repo_path, old.as_deref(), Some(&peeled))
+                .await;
             Some(reset_tip_unread(
                 cas.label(),
                 &peeled,
@@ -1509,8 +1511,13 @@ pub async fn git_checkout_commit(
     hash: String,
 ) -> AppResult<()> {
     validate_hash(&hash)?;
-    run_git_mutating(&state, &repo_path, &["switch", "--detach", &hash], DEFAULT_TIMEOUT)
-        .await?;
+    run_git_mutating(
+        &state,
+        &repo_path,
+        &["switch", "--detach", &hash],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
     Ok(())
 }
 
@@ -2154,12 +2161,7 @@ pub(crate) async fn git_discard_all_core(state: &AppState, repo_path: String) ->
 
     let status_out = run_git(
         Some(&top),
-        &[
-            "status",
-            "--porcelain=v2",
-            "--untracked-files=all",
-            "-z",
-        ],
+        &["status", "--porcelain=v2", "--untracked-files=all", "-z"],
         DEFAULT_TIMEOUT,
     )
     .await?;
@@ -2671,7 +2673,14 @@ pub(crate) async fn git_stash_paths_core(
     // contributes nothing and still exits 0 (so `run_git`'s error-on-nonzero doesn't trip).
     let mut selected_staged: std::collections::HashSet<String> = std::collections::HashSet::new();
     for chunk in paths.chunks(100) {
-        let mut args = vec!["diff", "--cached", "--no-renames", "-z", "--name-only", "--"];
+        let mut args = vec![
+            "diff",
+            "--cached",
+            "--no-renames",
+            "-z",
+            "--name-only",
+            "--",
+        ];
         args.extend(chunk.iter().map(String::as_str));
         let matched = run_git(Some(&repo_path), &args, DEFAULT_TIMEOUT).await?;
         selected_staged.extend(
@@ -3183,15 +3192,17 @@ pub(crate) async fn replace_file_lines(
     let canon_root = tokio::fs::canonicalize(repo_root)
         .await
         .map_err(|_| AppError::InvalidArgument(format!("repo_path does not exist: {repo_path}")))?;
-    let canon_target = tokio::fs::canonicalize(&target).await.map_err(|_| {
-        AppError::InvalidArgument(format!("file does not exist: {file_path}"))
-    })?;
+    let canon_target = tokio::fs::canonicalize(&target)
+        .await
+        .map_err(|_| AppError::InvalidArgument(format!("file does not exist: {file_path}")))?;
     if !canon_target.starts_with(&canon_root) {
         return Err(AppError::InvalidArgument(format!(
             "file_path resolves outside the repository: {file_path}"
         )));
     }
-    let meta = tokio::fs::metadata(&canon_target).await.map_err(AppError::Io)?;
+    let meta = tokio::fs::metadata(&canon_target)
+        .await
+        .map_err(AppError::Io)?;
     if !meta.is_file() {
         return Err(AppError::InvalidArgument(format!(
             "file_path is not a regular file: {file_path}"
@@ -3567,8 +3578,7 @@ pub async fn git_orphaned_stashes(repo_path: String) -> AppResult<Vec<OrphanedSt
         };
         let meta = meta.stdout_lossy();
         let mut parts = meta.trim_end_matches('\n').splitn(3, '\0');
-        let (Some(subject), Some(date), Some(parents)) =
-            (parts.next(), parts.next(), parts.next())
+        let (Some(subject), Some(date), Some(parents)) = (parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
@@ -3599,10 +3609,7 @@ pub async fn git_orphaned_stashes(repo_path: String) -> AppResult<Vec<OrphanedSt
 
 /// The files any stash commit holds, live or dangling, browsed by sha.
 #[tauri::command]
-pub async fn git_orphaned_stash_files(
-    repo_path: String,
-    sha: String,
-) -> AppResult<Vec<StashFile>> {
+pub async fn git_orphaned_stash_files(repo_path: String, sha: String) -> AppResult<Vec<StashFile>> {
     validate_hash(&sha)?;
     stash_files_at(&repo_path, &sha).await
 }
@@ -3864,8 +3871,12 @@ pub async fn git_merge_preview(
     let head = head.stdout_lossy().trim().to_string();
     let tip = tip.stdout_lossy().trim().to_string();
 
-    let base_out =
-        run_git_raw(Some(&repo_path), &["merge-base", "HEAD", &branch], DEFAULT_TIMEOUT).await?;
+    let base_out = run_git_raw(
+        Some(&repo_path),
+        &["merge-base", "HEAD", &branch],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
     if base_out.code == 0 {
         let base = base_out.stdout_lossy().trim().to_string();
         if base == tip {
@@ -4200,8 +4211,7 @@ async fn remove_resolve_worktree(state: &AppState, repo_path: &str, worktree_pat
         WORKTREE_OP_TIMEOUT,
     )
     .await;
-    let _ =
-        run_git_worktree_admin(state, repo_path, &["worktree", "prune"], DEFAULT_TIMEOUT).await;
+    let _ = run_git_worktree_admin(state, repo_path, &["worktree", "prune"], DEFAULT_TIMEOUT).await;
 }
 
 /// Parses `git worktree list --porcelain` into the checked-out branch name of
@@ -4766,7 +4776,11 @@ async fn finalize_branch(
             .as_ref()
             .is_some_and(|roots| marker::is_managed_update_worktree_in(roots, w))
     };
-    if let Some(holder) = owning_worktree.as_deref().filter(managed).map(str::to_string) {
+    if let Some(holder) = owning_worktree
+        .as_deref()
+        .filter(managed)
+        .map(str::to_string)
+    {
         match marker::update_worktree_probe(&holder) {
             LockProbe::Live => return Err(marker::branch_update_refusal(branch)),
             LockProbe::Released => {
@@ -5099,11 +5113,15 @@ pub(crate) async fn merge_local_pr(
     match result {
         Ok(()) => {
             // Clean: the worktree HEAD is the merged commit.
-            let new_sha = run_git(Some(&worktree_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT)
-                .await?
-                .stdout_lossy()
-                .trim()
-                .to_string();
+            let new_sha = run_git(
+                Some(&worktree_path),
+                &["rev-parse", "HEAD"],
+                DEFAULT_TIMEOUT,
+            )
+            .await?
+            .stdout_lossy()
+            .trim()
+            .to_string();
             // The tip is still in scope here — no need to recover it.
             if let Err(err) = finalize_base(
                 state,
@@ -5170,9 +5188,7 @@ pub(crate) async fn merge_local_pr(
                 match err {
                     AppError::Git { code, stderr } => Err(AppError::Git {
                         code,
-                        stderr: format!(
-                            "{strategy} merge failed; {base} is unchanged.\n{stderr}"
-                        ),
+                        stderr: format!("{strategy} merge failed; {base} is unchanged.\n{stderr}"),
                     }),
                     other => Err(other),
                 }
@@ -7614,11 +7630,15 @@ pub(crate) async fn merge_remote_pr(
 
     match merged {
         Ok(()) => {
-            let new_sha = run_git(Some(&worktree_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT)
-                .await?
-                .stdout_lossy()
-                .trim()
-                .to_string();
+            let new_sha = run_git(
+                Some(&worktree_path),
+                &["rev-parse", "HEAD"],
+                DEFAULT_TIMEOUT,
+            )
+            .await?
+            .stdout_lossy()
+            .trim()
+            .to_string();
             if let Err(err) = push_pr_head(state, repo_path, remote, &new_sha, head).await {
                 // Nothing here is the user's work — the merge was automatic, so
                 // tearing the worktree down costs only a cheap retry.
@@ -7745,7 +7765,9 @@ pub(crate) async fn finish_remote_pr_resolve(
 
     let remaining = unmerged_paths(worktree_path).await;
     if !remaining.is_empty() {
-        return Err(AppError::Command("Resolve every conflict first.".to_string()));
+        return Err(AppError::Command(
+            "Resolve every conflict first.".to_string(),
+        ));
     }
 
     // Conclude the merge with a commit in the worktree. An unfinished merge is
@@ -7785,8 +7807,7 @@ pub(crate) async fn finish_remote_pr_resolve(
             // reading stderr alone can never see the sentence it looks for.
             let report = commit.full_failure_text();
             let lower = report.to_lowercase();
-            let already =
-                lower.contains("nothing to commit") || lower.contains("no changes added");
+            let already = lower.contains("nothing to commit") || lower.contains("no changes added");
             if !already {
                 return Err(AppError::Git {
                     code: commit.code,
@@ -9879,7 +9900,13 @@ pub(crate) async fn git_tag_core(
 ) -> AppResult<()> {
     validate_hash(&hash)?;
     validate_tag_name(&name)?;
-    run_git_mutating(state, &repo_path, &["tag", "--", &name, &hash], DEFAULT_TIMEOUT).await?;
+    run_git_mutating(
+        state,
+        &repo_path,
+        &["tag", "--", &name, &hash],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
     Ok(())
 }
 
@@ -10112,7 +10139,15 @@ mod tests {
         }
         // `@` and `@`-components are creatable tags (probe-verified) — git's
         // anti-`@` rule matches the whole refname, never `refs/tags/<name>`.
-        for good in ["feat/x", "release-1.2", "v1.0.0", "a@b", "v1/x", "@", "v1/@/x"] {
+        for good in [
+            "feat/x",
+            "release-1.2",
+            "v1.0.0",
+            "a@b",
+            "v1/x",
+            "@",
+            "v1/@/x",
+        ] {
             assert!(
                 validate_tag_name(good).is_ok(),
                 "expected {good:?} to be accepted"
@@ -10353,7 +10388,6 @@ mod tests {
         // Staged tracked change → refused (the exact incident state).
         git(&repo, &["add", "a.txt"]).await;
         assert!(ensure_clean_tree(&repo).await.is_err());
-
     }
 
     /// Working-tree content with line endings normalized: an ambient
@@ -12061,7 +12095,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(subjects(&repo).await, vec!["one", "two", "base"]);
-
     }
 
     #[tokio::test]
@@ -12091,7 +12124,6 @@ mod tests {
         assert_eq!(subjects(&repo).await, vec!["combined", "base"]);
         assert!(dir.path().join("b.txt").exists());
         assert!(dir.path().join("c.txt").exists());
-
     }
 
     #[tokio::test]
@@ -12123,7 +12155,6 @@ mod tests {
         assert_eq!(subjects(&repo).await, vec!["keep this message", "base"]);
         assert!(dir.path().join("b.txt").exists());
         assert!(dir.path().join("c.txt").exists());
-
     }
 
     #[tokio::test]
@@ -17728,7 +17759,9 @@ mod tests {
         assert_eq!((out.applied, out.skipped), (2, 0));
         // Success leaves you ON the target branch, both commits copied in order.
         assert_eq!(
-            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await.trim(),
+            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .trim(),
             "target"
         );
         assert_eq!(subjects(&repo).await, vec!["two", "one", "base"]);
@@ -17787,7 +17820,9 @@ mod tests {
         assert_eq!(rev(&repo, "target").await, target_tip);
         assert_eq!(rev(&repo, "HEAD").await, feature_tip);
         assert_eq!(
-            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await.trim(),
+            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .trim(),
             "feature"
         );
         assert!(!op_state(&repo).await.unwrap().cherry_picking);
@@ -18128,7 +18163,9 @@ mod tests {
             "the paused pick must be visible to the conflict banner"
         );
         assert_eq!(
-            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await.trim(),
+            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .trim(),
             "target",
             "resolving happens where the commit is going"
         );
@@ -18242,7 +18279,10 @@ mod tests {
         }
         // The staged resolution and the paused pick both survive untouched.
         assert!(
-            git(&repo, &["ls-files", "--unmerged"]).await.trim().is_empty(),
+            git(&repo, &["ls-files", "--unmerged"])
+                .await
+                .trim()
+                .is_empty(),
             "the refusal must not re-conflict the resolved index"
         );
         assert!(op_state(&repo).await.unwrap().cherry_picking);
@@ -18534,7 +18574,9 @@ mod tests {
             "the failed reset leaves this batch's first commit on target"
         );
         assert_eq!(
-            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await.trim(),
+            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .trim(),
             "target",
             "and the failed restore switch leaves you there"
         );
@@ -18582,7 +18624,9 @@ mod tests {
         // The restore switch provably never ran (a zero budget refuses before
         // spawning); a production timeout races it, which is why the message hedges.
         assert_eq!(
-            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await.trim(),
+            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .trim(),
             "target",
             "the failed restore switch leaves you on the target"
         );
@@ -18595,8 +18639,7 @@ mod tests {
         commit_file(&repo, dir.path(), "x.txt", "x\n", "one").await;
         let c1 = rev(&repo, "HEAD").await;
         // Simulate an in-progress rebase via its marker dir.
-        std::fs::create_dir_all(std::path::Path::new(&repo).join(".git/rebase-merge"))
-            .unwrap();
+        std::fs::create_dir_all(std::path::Path::new(&repo).join(".git/rebase-merge")).unwrap();
         let step = RewriteStep {
             hashes: vec![c1],
             message: None,
@@ -18823,7 +18866,11 @@ mod tests {
             .prefix("gd-rewrite-worktree-link-")
             .tempdir()
             .expect("create temp dir");
-        let link = link_dir.path().join("linked").to_string_lossy().into_owned();
+        let link = link_dir
+            .path()
+            .join("linked")
+            .to_string_lossy()
+            .into_owned();
         git(&repo, &["worktree", "add", "--detach", &link, &tip]).await;
 
         let merge = run_git_raw(
@@ -18833,7 +18880,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_ne!(merge.code, 0, "the merge inside the worktree should conflict");
+        assert_ne!(
+            merge.code, 0,
+            "the merge inside the worktree should conflict"
+        );
 
         assert!(
             op_state(&link).await.unwrap().merging,
@@ -18866,7 +18916,11 @@ mod tests {
             .prefix("gd-rewrite-worktree-pick-")
             .tempdir()
             .expect("create temp dir");
-        let link = link_dir.path().join("linked").to_string_lossy().into_owned();
+        let link = link_dir
+            .path()
+            .join("linked")
+            .to_string_lossy()
+            .into_owned();
         git(&repo, &["worktree", "add", "--detach", &link, &tip]).await;
         assert!(
             !cherry_pick_marker_present(&link),
@@ -19013,7 +19067,11 @@ mod tests {
             .prefix("gd-worktree-rebase-marker-")
             .tempdir()
             .expect("create temp dir");
-        let link = link_dir.path().join("linked").to_string_lossy().into_owned();
+        let link = link_dir
+            .path()
+            .join("linked")
+            .to_string_lossy()
+            .into_owned();
         git(&repo, &["worktree", "add", "--detach", &link, &feature_tip]).await;
         assert!(
             !rebase_marker_present(&link),
@@ -19023,7 +19081,10 @@ mod tests {
         let out = run_git_raw(Some(&link), &["rebase", &tip], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
-        assert_ne!(out.code, 0, "the rebase inside the worktree should conflict");
+        assert_ne!(
+            out.code, 0,
+            "the rebase inside the worktree should conflict"
+        );
         assert!(
             rebase_marker_present(&link),
             "the worktree's own marker must be found through its gitdir pointer"
@@ -19206,7 +19267,9 @@ mod tests {
             let binding = binding.strip_prefix("mut ").unwrap_or(binding).trim();
             let named = binding != "_"
                 && binding.starts_with(|ch: char| ch == '_' || ch.is_ascii_alphabetic())
-                && binding.chars().all(|ch| ch == '_' || ch.is_ascii_alphanumeric());
+                && binding
+                    .chars()
+                    .all(|ch| ch == '_' || ch.is_ascii_alphanumeric());
             let code: String = code.chars().filter(|ch| !ch.is_whitespace()).collect();
             let (Some(lock), Some(read), Some(op)) = (
                 code.find("acquire_repo_lock("),
@@ -19280,7 +19343,9 @@ mod tests {
                         return false;
                     };
                     binding.starts_with(|ch: char| ch.is_ascii_alphabetic())
-                        && binding.chars().all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+                        && binding
+                            .chars()
+                            .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
                 })
         }
         assert!(!skip_results_are_bound(
@@ -19944,7 +20009,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(ancestor.code, 0, "the new target branch must be an ancestor");
+        assert_eq!(
+            ancestor.code, 0,
+            "the new target branch must be an ancestor"
+        );
     }
 
     #[tokio::test]
@@ -19984,7 +20052,6 @@ mod tests {
             main_tip,
             "fix's commits sit directly on the new base's tip"
         );
-
     }
 
     /// A conflicted merge writes everything to stdout and leaves stderr empty
@@ -20072,12 +20139,10 @@ mod tests {
 
         // A content conflict auto-resolves with -X (strategy-aware preview) →
         // the same merge predicts "clean" once a side is chosen.
-        let resolved =
-            git_merge_preview(repo.clone(), "feat".to_string(), "theirs".to_string())
-                .await
-                .unwrap();
+        let resolved = git_merge_preview(repo.clone(), "feat".to_string(), "theirs".to_string())
+            .await
+            .unwrap();
         assert_eq!(resolved.status, "clean", "{:?}", resolved.conflicts);
-
     }
 
     #[tokio::test]
@@ -20116,7 +20181,6 @@ mod tests {
             "{:?}",
             conflict.conflicts
         );
-
     }
 
     #[tokio::test]
@@ -20150,7 +20214,6 @@ mod tests {
             paths.iter().any(|p| p == "a.txt"),
             "expected a.txt among {paths:?}"
         );
-
     }
 
     /// Makes a throwaway dir and writes `.gitignore` with the given raw bytes.
@@ -20283,14 +20346,18 @@ mod tests {
         let body = "/notes\\ \n/notes\\\nkeep\n";
 
         let (dir, repo) = gitignore_dir("escaped-space", body);
-        git_unignore_rules(repo, vec![rule("/notes\\ ")]).await.unwrap();
+        git_unignore_rules(repo, vec![rule("/notes\\ ")])
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
             "/notes\\\nkeep\n"
         );
 
         let (dir2, repo2) = gitignore_dir("escaped-slash", body);
-        git_unignore_rules(repo2, vec![rule("/notes\\")]).await.unwrap();
+        git_unignore_rules(repo2, vec![rule("/notes\\")])
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(dir2.path().join(".gitignore")).unwrap(),
             "/notes\\ \nkeep\n"
@@ -20386,8 +20453,10 @@ mod tests {
         // The index holds exactly this edit — the staged blob matches the file,
         // so there is no unstaged remainder for src.txt.
         let porcelain = git(&repo, &["status", "--porcelain", "--", "src.txt"]).await;
-        assert_eq!(porcelain, "M  src.txt\n", "unexpected status: {porcelain:?}");
-
+        assert_eq!(
+            porcelain, "M  src.txt\n",
+            "unexpected status: {porcelain:?}"
+        );
     }
 
     #[tokio::test]
@@ -20409,7 +20478,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!res.staged, "must not stage a file with pre-existing changes");
+        assert!(
+            !res.staged,
+            "must not stage a file with pre-existing changes"
+        );
         assert!(res.had_local_changes);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("src.txt")).unwrap(),
@@ -20417,8 +20489,10 @@ mod tests {
         );
         // Nothing staged: the change is unstaged-only (" M").
         let porcelain = git(&repo, &["status", "--porcelain", "--", "src.txt"]).await;
-        assert_eq!(porcelain, " M src.txt\n", "unexpected status: {porcelain:?}");
-
+        assert_eq!(
+            porcelain, " M src.txt\n",
+            "unexpected status: {porcelain:?}"
+        );
     }
 
     #[tokio::test]
@@ -20442,7 +20516,6 @@ mod tests {
         assert!(res.is_err());
         // File is byte-identical to before the attempted apply.
         assert_eq!(std::fs::read(dir.path().join("src.txt")).unwrap(), before);
-
     }
 
     #[tokio::test]
@@ -20465,7 +20538,6 @@ mod tests {
         .await;
         assert!(res.is_err());
         assert_eq!(std::fs::read(dir.path().join("src.txt")).unwrap(), before);
-
     }
 
     #[tokio::test]
@@ -20491,7 +20563,6 @@ mod tests {
             std::fs::read(dir.path().join("src.txt")).unwrap(),
             b"a\r\nB1\r\nB2\r\nc\r\n"
         );
-
     }
 
     #[tokio::test]
@@ -20501,23 +20572,14 @@ mod tests {
 
         let state = AppState::default();
         // Empty replacement = delete lines 2..3 ("b","c").
-        let res = replace_file_lines(
-            &state,
-            &repo,
-            "src.txt",
-            2,
-            &lines(&["b", "c"]),
-            &[],
-            false,
-        )
-        .await
-        .unwrap();
+        let res = replace_file_lines(&state, &repo, "src.txt", 2, &lines(&["b", "c"]), &[], false)
+            .await
+            .unwrap();
         assert!(!res.staged);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("src.txt")).unwrap(),
             "a\nd\n"
         );
-
     }
 
     #[tokio::test]
@@ -20544,7 +20606,6 @@ mod tests {
             std::fs::read_to_string(dir.path().join("src.txt")).unwrap(),
             "a\nb\nC"
         );
-
     }
 
     #[tokio::test]
@@ -20556,20 +20617,35 @@ mod tests {
         commit_file(&repo, dir.path(), "src.txt", "a\nb\nc\nd\n", "seed").await;
         let state = AppState::default();
 
-        replace_file_lines(&state, &repo, "src.txt", 1, &lines(&["a"]), &lines(&["A"]), false)
-            .await
-            .unwrap();
+        replace_file_lines(
+            &state,
+            &repo,
+            "src.txt",
+            1,
+            &lines(&["a"]),
+            &lines(&["A"]),
+            false,
+        )
+        .await
+        .unwrap();
         // Second apply anchors on line 4 ("d"), which must still match after the
         // first edit (only line 1 changed) — proving it saw the first's write.
-        replace_file_lines(&state, &repo, "src.txt", 4, &lines(&["d"]), &lines(&["D"]), false)
-            .await
-            .unwrap();
+        replace_file_lines(
+            &state,
+            &repo,
+            "src.txt",
+            4,
+            &lines(&["d"]),
+            &lines(&["D"]),
+            false,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             std::fs::read_to_string(dir.path().join("src.txt")).unwrap(),
             "A\nb\nc\nD\n"
         );
-
     }
 
     #[tokio::test]
@@ -20579,13 +20655,17 @@ mod tests {
         let state = AppState::default();
 
         // start_line 0 is not 1-based.
-        assert!(replace_file_lines(&state, &repo, "src.txt", 0, &lines(&["a"]), &[], false)
-            .await
-            .is_err());
+        assert!(
+            replace_file_lines(&state, &repo, "src.txt", 0, &lines(&["a"]), &[], false)
+                .await
+                .is_err()
+        );
         // Empty expected_lines.
-        assert!(replace_file_lines(&state, &repo, "src.txt", 1, &[], &[], false)
-            .await
-            .is_err());
+        assert!(
+            replace_file_lines(&state, &repo, "src.txt", 1, &[], &[], false)
+                .await
+                .is_err()
+        );
         // Traversal outside the repo.
         assert!(replace_file_lines(
             &state,
@@ -20599,10 +20679,11 @@ mod tests {
         .await
         .is_err());
         // Nonexistent file.
-        assert!(replace_file_lines(&state, &repo, "missing.txt", 1, &lines(&["a"]), &[], false)
-            .await
-            .is_err());
-
+        assert!(
+            replace_file_lines(&state, &repo, "missing.txt", 1, &lines(&["a"]), &[], false)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -20637,7 +20718,6 @@ mod tests {
             !found2.iter().any(|o| o.sha == live_sha),
             "live stash should be excluded"
         );
-
     }
 
     /// The diff pane discards a rendered body whose `file_path` doesn't match the
@@ -20851,8 +20931,14 @@ detached
         // paths) and a stable 16-hex string, so resolve worktrees land under the
         // identical app-data root worktree.rs uses (and are hidden by the
         // user-facing manager's app-data-root filter).
-        assert_eq!(super::repo_hash("C:/Repos/App"), super::repo_hash("c:/repos/app"));
-        assert_ne!(super::repo_hash("C:/Repos/App"), super::repo_hash("C:/Repos/Other"));
+        assert_eq!(
+            super::repo_hash("C:/Repos/App"),
+            super::repo_hash("c:/repos/app")
+        );
+        assert_ne!(
+            super::repo_hash("C:/Repos/App"),
+            super::repo_hash("C:/Repos/Other")
+        );
         assert_eq!(super::repo_hash("C:/Repos/App").len(), 16);
     }
 
@@ -20871,7 +20957,15 @@ detached
         let root = dir.path().join("root");
         let state = AppState::default();
         for bad in [
-            "a*b", "a?b", "a[b", "a:b", "feature~1", "main^", "HEAD@{1}", "main..other", "@",
+            "a*b",
+            "a?b",
+            "a[b",
+            "a:b",
+            "feature~1",
+            "main^",
+            "HEAD@{1}",
+            "main..other",
+            "@",
         ] {
             for (base, head) in [(bad, "feature"), ("main", bad)] {
                 assert!(
@@ -20916,17 +21010,9 @@ detached
         let root_holder = tempfile::tempdir().expect("create temp dir");
         let root = root_holder.path().join("root");
         let state = AppState::default();
-        let outcome = merge_local_pr(
-            &state,
-            &repo,
-            &base,
-            "feature",
-            "merge it",
-            "merge",
-            &root,
-        )
-        .await
-        .unwrap();
+        let outcome = merge_local_pr(&state, &repo, &base, "feature", "merge it", "merge", &root)
+            .await
+            .unwrap();
 
         assert_eq!(outcome.status, "merged");
         assert!(outcome.conflicts.is_empty());
@@ -20935,14 +21021,19 @@ detached
 
         // Main tree is untouched: still on `work`, dirty files intact.
         assert_eq!(
-            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await.trim(),
+            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .trim(),
             "work"
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "dirty\n"
         );
-        assert!(dir.path().join("wip.txt").exists(), "untracked WIP survives");
+        assert!(
+            dir.path().join("wip.txt").exists(),
+            "untracked WIP survives"
+        );
 
         // base advanced: it now contains feature's commit. `cat-file -e` exits 0
         // only when the blob is reachable; `git()` unwraps, so a missing file
@@ -20982,17 +21073,9 @@ detached
         let root = root_holder.path().join("root");
         std::fs::create_dir_all(&root).unwrap();
         let state = AppState::default();
-        let outcome = merge_local_pr(
-            &state,
-            &repo,
-            &base,
-            "feature",
-            "merge it",
-            "merge",
-            &root,
-        )
-        .await
-        .unwrap();
+        let outcome = merge_local_pr(&state, &repo, &base, "feature", "merge it", "merge", &root)
+            .await
+            .unwrap();
 
         assert_eq!(outcome.status, "conflicts");
         assert!(
@@ -21576,11 +21659,10 @@ detached
         std::fs::write(Path::new(&wt).join("a.txt"), "resolved\n").unwrap();
         git(&wt, &["add", "a.txt"]).await;
 
-        let done = finish_remote_pr_resolve(
-            &state, &repo, "feature", &wt, &wt_id, None, None, &wt_base,
-        )
-        .await
-        .unwrap();
+        let done =
+            finish_remote_pr_resolve(&state, &repo, "feature", &wt, &wt_id, None, None, &wt_base)
+                .await
+                .unwrap();
         assert_eq!(done.status, "pushed");
         let pushed = done.pushed_sha.clone().expect("pushed sha");
         assert_eq!(
@@ -21671,7 +21753,11 @@ detached
             pushed,
             "the merge landed on upstream"
         );
-        let origin_refs = git(&origin, &["for-each-ref", "--format=%(refname)", "refs/heads"]).await;
+        let origin_refs = git(
+            &origin,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"],
+        )
+        .await;
         assert!(
             !origin_refs.contains("refs/heads/feature"),
             "the fork never received the PR branch: {origin_refs}"
@@ -21696,7 +21782,11 @@ detached
         let wt = first.worktree_path.clone().expect("worktree path set");
         // The REMOTE is part of the name, so the same number under two lenses
         // cannot collide.
-        let name = Path::new(&wt).file_name().unwrap().to_string_lossy().into_owned();
+        let name = Path::new(&wt)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert!(name.starts_with("gd-pr-resolve-origin-77-"), "got: {name}");
 
         let second = merge_remote_pr(&state, &repo, 77, &base, "feature", None, None, &root)
@@ -21749,7 +21839,11 @@ detached
             .unwrap();
 
         let wt = outcome.worktree_path.clone().expect("worktree path set");
-        let name = Path::new(&wt).file_name().unwrap().to_string_lossy().into_owned();
+        let name = Path::new(&wt)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let prefix = pr_resolve_prefix("origin", 42);
         let id = name
             .strip_prefix(&prefix)
@@ -21792,12 +21886,21 @@ detached
         git(&repo, &["worktree", "add", "--detach", &wt, &head_tip]).await;
         let merged = run_git_raw(
             Some(&wt),
-            &["merge", "--no-ff", "-m", "Merge base into feature", &base_tip],
+            &[
+                "merge",
+                "--no-ff",
+                "-m",
+                "Merge base into feature",
+                &base_tip,
+            ],
             TEST_GIT_HANG_GUARD,
         )
         .await
         .unwrap();
-        assert_ne!(merged.code, 0, "the fixture merge conflicts as the flow's does");
+        assert_ne!(
+            merged.code, 0,
+            "the fixture merge conflicts as the flow's does"
+        );
 
         std::fs::write(Path::new(&wt).join("a.txt"), "resolved\n").unwrap();
         git(&wt, &["add", "a.txt"]).await;
@@ -21852,16 +21955,21 @@ detached
             .await
             .unwrap()
             .is_none());
-        assert!(find_remote_pr_resolve(&repo, 99, Some("upstream"), &wt_base)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            find_remote_pr_resolve(&repo, 99, Some("upstream"), &wt_base)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Negative control on the REAL porcelain: an empty keep-set sweeps every
         // orphan the local-PR flow owns — and this worktree is not one of them.
         let porcelain = git(&repo, &["worktree", "list", "--porcelain"]).await;
         let all = parse_worktree_paths(&porcelain);
-        assert!(all.iter().any(|p| p.contains("gd-pr-resolve-")), "{porcelain}");
+        assert!(
+            all.iter().any(|p| p.contains("gd-pr-resolve-")),
+            "{porcelain}"
+        );
         assert!(
             orphaned_resolve_worktrees(&wt_base, &all, &[]).is_empty(),
             "the local-PR sweep must not touch a remote-PR resolve: {all:?}"
@@ -21902,7 +22010,10 @@ detached
         let merged = run_git_raw(Some(&repo), &["merge", "feature"], TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
-        assert_ne!(merged.code, 0, "the merge must conflict for this to be real");
+        assert_ne!(
+            merged.code, 0,
+            "the merge must conflict for this to be real"
+        );
         std::fs::write(dir.path().join("a.txt"), "resolved\n").unwrap();
         git(&repo, &["add", "a.txt"]).await;
 
@@ -21951,13 +22062,19 @@ detached
         )
         .await
         .unwrap();
-        assert_ne!(squashed.code, 0, "the squash must conflict for this to be real");
+        assert_ne!(
+            squashed.code, 0,
+            "the squash must conflict for this to be real"
+        );
         // Squash leaves no MERGE_HEAD — only SQUASH_MSG carries the comment block.
         let merge_head = git(&repo, &["rev-parse", "--git-path", "MERGE_HEAD"])
             .await
             .trim()
             .to_string();
-        assert!(!Path::new(&merge_head).exists(), "squash writes no MERGE_HEAD");
+        assert!(
+            !Path::new(&merge_head).exists(),
+            "squash writes no MERGE_HEAD"
+        );
         std::fs::write(dir.path().join("a.txt"), "resolved\n").unwrap();
         git(&repo, &["add", "a.txt"]).await;
 
@@ -22061,11 +22178,10 @@ detached
             "no refused finish pushed anything"
         );
 
-        let done = finish_remote_pr_resolve(
-            &state, &repo, "feature", &wt, &wt_id, None, None, &wt_base,
-        )
-        .await
-        .unwrap();
+        let done =
+            finish_remote_pr_resolve(&state, &repo, "feature", &wt, &wt_id, None, None, &wt_base)
+                .await
+                .unwrap();
         assert_eq!(done.status, "pushed");
         let pushed = done.pushed_sha.clone().expect("pushed sha");
         assert_ne!(pushed, head_before, "the PR head advanced");
@@ -22903,9 +23019,17 @@ detached
         let root_holder = tempfile::tempdir().expect("create temp dir");
         let root = root_holder.path().join("root");
         let state = AppState::default();
-        let outcome = merge_local_pr(&state, &repo, &base, "feature", "squash it", "squash", &root)
-            .await
-            .unwrap();
+        let outcome = merge_local_pr(
+            &state,
+            &repo,
+            &base,
+            "feature",
+            "squash it",
+            "squash",
+            &root,
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome.status, "conflicts");
         let wt = outcome.worktree_path.clone().expect("worktree path set");
 
@@ -24894,7 +25018,10 @@ detached
             closed: false,
         })
         .unwrap();
-        assert_eq!(wire, serde_json::json!({ "removed": true, "closed": false }));
+        assert_eq!(
+            wire,
+            serde_json::json!({ "removed": true, "closed": false })
+        );
     }
 
     #[test]
@@ -26333,7 +26460,8 @@ detached
     /// A worktree the abort could not remove stays, and so does its paused entry.
     #[tokio::test]
     async fn local_pr_merge_abort_keeps_a_worktree_it_could_not_remove() {
-        let (_dir, repo, _holder, root, _base, wt, op) = paused_local_merge("lpr-abort-locked").await;
+        let (_dir, repo, _holder, root, _base, wt, op) =
+            paused_local_merge("lpr-abort-locked").await;
         let roots = std::slice::from_ref(&root);
         let state = AppState::default();
         // A single --force does not remove a locked worktree.
@@ -26396,7 +26524,9 @@ detached
         };
         assert_eq!(
             err.to_string(),
-            format!("invalid argument: not a conflict-resolution worktree of this repository: {victim}")
+            format!(
+                "invalid argument: not a conflict-resolution worktree of this repository: {victim}"
+            )
         );
         assert_eq!(rev(&victim, "HEAD").await, tip, "nothing was committed");
         // Control: the real worktree under the root is still accepted.
@@ -27205,11 +27335,10 @@ detached
         std::fs::write(Path::new(&wt).join("a.txt"), "resolved\n").unwrap();
         git(&wt, &["add", "a.txt"]).await;
 
-        let err = finish_remote_pr_resolve(
-            &state, &repo, "feature", &wt, &wt_id, None, None, &wt_base,
-        )
-        .await
-        .unwrap_err();
+        let err =
+            finish_remote_pr_resolve(&state, &repo, "feature", &wt, &wt_id, None, None, &wt_base)
+                .await
+                .unwrap_err();
         assert!(
             err.to_string().contains("moved while you were resolving"),
             "got: {err}"
@@ -27253,7 +27382,11 @@ detached
             .expect("worktree path set");
         std::fs::write(Path::new(&unpushed).join("a.txt"), "resolved\n").unwrap();
         git(&unpushed, &["add", "a.txt"]).await;
-        git(&unpushed, &["-c", "core.editor=true", "commit", "--no-edit"]).await;
+        git(
+            &unpushed,
+            &["-c", "core.editor=true", "commit", "--no-edit"],
+        )
+        .await;
         // (3) Every conflict resolved as "ours" and staged, not yet committed. The
         // staged content is byte-identical to HEAD and HEAD is still the fetched
         // tip, so this reads clean AND fully contained — MERGE_HEAD is the only
@@ -27506,7 +27639,10 @@ detached
             .unwrap();
 
         assert!(Path::new(&mine).exists(), "the user's worktree survives");
-        assert!(!Path::new(&orphan).exists(), "the orphan under the root is removed");
+        assert!(
+            !Path::new(&orphan).exists(),
+            "the orphan under the root is removed"
+        );
         let listed = git(&repo, &["worktree", "list", "--porcelain"]).await;
         assert!(listed.contains("gd-resolve-mine"), "{listed}");
     }
@@ -27732,16 +27868,34 @@ detached
             .await
             .unwrap_err();
         assert!(err.to_string().contains("origin"), "got: {err}");
-        let err = merge_remote_pr(&state, &repo, 5, "main", "feature", None, Some("upstream"), &root)
-            .await
-            .unwrap_err();
+        let err = merge_remote_pr(
+            &state,
+            &repo,
+            5,
+            "main",
+            "feature",
+            None,
+            Some("upstream"),
+            &root,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("upstream"), "got: {err}");
         // An unknown lens never reaches git at all. The MESSAGE again: a known lens
         // whose remote is missing raises `InvalidArgument` too, so a variant-only
         // assertion here passes whether the lens set or the remote lookup refused.
-        let err = merge_remote_pr(&state, &repo, 5, "main", "feature", None, Some("fork"), &root)
-            .await
-            .unwrap_err();
+        let err = merge_remote_pr(
+            &state,
+            &repo,
+            5,
+            "main",
+            "feature",
+            None,
+            Some("fork"),
+            &root,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(&err, AppError::InvalidArgument(m) if m.contains("unknown remote lens")),
             "got: {err:?}"
@@ -27765,7 +27919,10 @@ detached
         let (_dir, repo) = setup_repo("frpr-validate").await;
         let root_holder = tempfile::tempdir().expect("create temp dir");
         let (wt_base, root) = resolve_roots(&root_holder, &repo);
-        let wt = root.join("gd-pr-resolve-origin-5-abcdef").to_string_lossy().into_owned();
+        let wt = root
+            .join("gd-pr-resolve-origin-5-abcdef")
+            .to_string_lossy()
+            .into_owned();
         let state = AppState::default();
 
         for bad in [
@@ -27778,11 +27935,10 @@ detached
             "a*b",
             "a:b",
         ] {
-            let err = finish_remote_pr_resolve(
-                &state, &repo, bad, &wt, "abcdef", None, None, &wt_base,
-            )
-            .await
-            .unwrap_err();
+            let err =
+                finish_remote_pr_resolve(&state, &repo, bad, &wt, "abcdef", None, None, &wt_base)
+                    .await
+                    .unwrap_err();
             assert!(
                 matches!(&err, AppError::InvalidArgument(m) if m.contains("invalid branch name")),
                 "{bad:?} got: {err:?}"
@@ -27815,9 +27971,14 @@ detached
             "/data/wt/h/gd-pr-resolve-origin-12-abc"
         ));
         // Mid-path only ⇒ not a match (the basename is the signal).
-        assert!(!is_pr_resolve_worktree_path("/repos/gd-pr-resolve-ish/feature"));
+        assert!(!is_pr_resolve_worktree_path(
+            "/repos/gd-pr-resolve-ish/feature"
+        ));
         // The remote namespaces the directory, so two lenses never collide.
-        assert_ne!(pr_resolve_prefix("origin", 12), pr_resolve_prefix("upstream", 12));
+        assert_ne!(
+            pr_resolve_prefix("origin", 12),
+            pr_resolve_prefix("upstream", 12)
+        );
 
         let base = Path::new("/data/wt");
         // Directly inside ANY 16-hex root: the identity root, a legacy checkout-keyed
@@ -29128,8 +29289,22 @@ detached
         let (dir, repo) = setup_repo("discard-glob-sibling").await;
         std::fs::create_dir_all(dir.path().join("src/app/[slug]")).unwrap();
         std::fs::create_dir_all(dir.path().join("src/app/s")).unwrap();
-        commit_file(&repo, dir.path(), "src/app/[slug]/page.tsx", "v0\n", "add route").await;
-        commit_file(&repo, dir.path(), "src/app/s/page.tsx", "v0\n", "add sibling").await;
+        commit_file(
+            &repo,
+            dir.path(),
+            "src/app/[slug]/page.tsx",
+            "v0\n",
+            "add route",
+        )
+        .await;
+        commit_file(
+            &repo,
+            dir.path(),
+            "src/app/s/page.tsx",
+            "v0\n",
+            "add sibling",
+        )
+        .await;
 
         std::fs::write(dir.path().join("src/app/[slug]/page.tsx"), "throw away\n").unwrap();
         std::fs::write(dir.path().join("src/app/s/page.tsx"), "PRECIOUS\n").unwrap();
@@ -29356,17 +29531,32 @@ detached
         // Stash lists exactly the two src files (order-insensitive).
         let mut names = stash_names(&repo).await;
         names.sort();
-        assert_eq!(names, vec!["src/a.txt".to_string(), "src/b.txt".to_string()]);
+        assert_eq!(
+            names,
+            vec!["src/a.txt".to_string(), "src/b.txt".to_string()]
+        );
         // other.txt still staged with its full change.
         assert_eq!(nlf(git(&repo, &["show", ":other.txt"]).await), "o1\n");
         // Both src files reverted to HEAD in the worktree.
-        assert_eq!(nlf(std::fs::read_to_string(dir.path().join("src/a.txt")).unwrap()), "a0\n");
-        assert_eq!(nlf(std::fs::read_to_string(dir.path().join("src/b.txt")).unwrap()), "b0\n");
+        assert_eq!(
+            nlf(std::fs::read_to_string(dir.path().join("src/a.txt")).unwrap()),
+            "a0\n"
+        );
+        assert_eq!(
+            nlf(std::fs::read_to_string(dir.path().join("src/b.txt")).unwrap()),
+            "b0\n"
+        );
         // No split-brain: neither src file is left staged (which would mean its
         // change lives in BOTH the stash and the index).
         let cached = git(&repo, &["diff", "--cached", "--name-only"]).await;
-        assert!(!cached.contains("src/a.txt"), "src/a.txt not staged: {cached:?}");
-        assert!(!cached.contains("src/b.txt"), "src/b.txt not staged: {cached:?}");
+        assert!(
+            !cached.contains("src/a.txt"),
+            "src/a.txt not staged: {cached:?}"
+        );
+        assert!(
+            !cached.contains("src/b.txt"),
+            "src/b.txt not staged: {cached:?}"
+        );
     }
 
     #[tokio::test]
@@ -29417,7 +29607,10 @@ detached
         );
         // No staged entries appeared (the fast path staged nothing).
         assert!(
-            git(&repo, &["diff", "--cached", "--name-only"]).await.trim().is_empty(),
+            git(&repo, &["diff", "--cached", "--name-only"])
+                .await
+                .trim()
+                .is_empty(),
             "no staged entries after fast-path stash"
         );
         assert_eq!(stash_count(&repo).await, 1);
@@ -29444,7 +29637,10 @@ detached
             "a0\n"
         );
         assert!(
-            git(&repo, &["diff", "--cached", "--name-only"]).await.trim().is_empty(),
+            git(&repo, &["diff", "--cached", "--name-only"])
+                .await
+                .trim()
+                .is_empty(),
             "no staged entries after fast-path stash"
         );
         // Popping restores A's change to the worktree.
@@ -29458,7 +29654,13 @@ detached
     // Helper: overwrite `f` with `staged`, `git add f`, then overwrite the worktree
     // with `worktree` — the index now holds `staged`, the worktree holds `worktree`
     // (deterministic hunk-level partial staging).
-    async fn partial_stage(repo: &str, dir: &std::path::Path, f: &str, staged: &str, worktree: &str) {
+    async fn partial_stage(
+        repo: &str,
+        dir: &std::path::Path,
+        f: &str,
+        staged: &str,
+        worktree: &str,
+    ) {
         std::fs::write(dir.join(f), staged).unwrap();
         git(repo, &["add", f]).await;
         std::fs::write(dir.join(f), worktree).unwrap();
@@ -29513,8 +29715,14 @@ detached
         assert_eq!(stash_names(&repo).await, vec!["B".to_string()]);
         // N still staged as an addition; D still staged as a deletion.
         let staged_status = git(&repo, &["diff", "--cached", "--name-status"]).await;
-        assert!(staged_status.contains("A\tN"), "N staged-new: {staged_status:?}");
-        assert!(staged_status.contains("D\tD"), "D staged-delete: {staged_status:?}");
+        assert!(
+            staged_status.contains("A\tN"),
+            "N staged-new: {staged_status:?}"
+        );
+        assert!(
+            staged_status.contains("D\tD"),
+            "D staged-delete: {staged_status:?}"
+        );
 
         // After popping the (B-only) stash, N/D states are intact.
         git(&repo, &["stash", "pop"]).await;
@@ -29546,7 +29754,10 @@ detached
         assert_eq!(stash_names(&repo).await, vec!["P".to_string()]);
         assert_eq!(nlf(git(&repo, &["show", ":A"]).await), "a1\n");
         // P reverted to HEAD in the worktree.
-        assert_eq!(nlf(std::fs::read_to_string(dir.path().join("P")).unwrap()), full);
+        assert_eq!(
+            nlf(std::fs::read_to_string(dir.path().join("P")).unwrap()),
+            full
+        );
 
         // Popping restores P's FULL change into the worktree — both the staged and
         // unstaged hunks (p1→P1 AND p3→P3). A plain `stash pop` (no --index) restores
@@ -29950,9 +30161,13 @@ detached
 
         let state = AppState::default();
         // The literal spelling the ignored-files dialog actually sends.
-        git_force_add_core(&state, repo.clone(), vec![crate::git::pathspec::literal("junk/")])
-            .await
-            .expect("the reserved name is skipped instead of aborting the add");
+        git_force_add_core(
+            &state,
+            repo.clone(),
+            vec![crate::git::pathspec::literal("junk/")],
+        )
+        .await
+        .expect("the reserved name is skipped instead of aborting the add");
 
         let tracked = git(&repo, &["ls-files"]).await;
         let names: Vec<&str> = tracked.lines().collect();

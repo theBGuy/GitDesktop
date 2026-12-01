@@ -805,8 +805,9 @@ mod tests {
         let mut ended = vec![0xffu8, 0xd8];
         ended.extend_from_slice(&jpeg_segment(0xe0, b"JFIF\0"));
         ended.extend_from_slice(&[0xff, 0xd9]); // EOI
-                                                // Length-shaped bytes, then a frame header the walk would reach if EOI did not
-                                                // stop it. (The SOI is stripped: what follows is the segment alone.)
+
+        // Length-shaped bytes, then a frame header the walk would reach if EOI did not
+        // stop it. (The SOI is stripped: what follows is the segment alone.)
         ended.extend_from_slice(&[0x00, 0x02]);
         ended.extend_from_slice(&jpeg_fixture(0xc0, &[], 3000, 3000)[2..]);
         assert_eq!(sniff_image(&ended), None);

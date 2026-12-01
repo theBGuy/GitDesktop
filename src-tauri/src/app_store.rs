@@ -205,7 +205,11 @@ mod tests {
             Some(dirs::data_dir().unwrap().join(APP_IDENTIFIER)),
             "an EMPTY override is no override"
         );
-        assert_eq!(resolve_store_dir(None, true), None, "no store under cfg(test)");
+        assert_eq!(
+            resolve_store_dir(None, true),
+            None,
+            "no store under cfg(test)"
+        );
         assert_eq!(
             resolve_store_dir(None, false),
             Some(dirs::data_dir().unwrap().join(APP_IDENTIFIER)),
@@ -261,10 +265,7 @@ mod tests {
         // Trimmed; blanks and `#` comments dropped; the rest kept in order. The
         // last line pins the mirror of `fsops::trim_ignore_pattern`: a plain trim
         // would eat the escape and stop the pattern matching anything at all.
-        assert_eq!(
-            got.ai_ignore_patterns,
-            vec!["*.lock", "dist/", "/notes\\ "]
-        );
+        assert_eq!(got.ai_ignore_patterns, vec!["*.lock", "dist/", "/notes\\ "]);
     }
 
     #[test]

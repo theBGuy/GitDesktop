@@ -100,7 +100,10 @@ mod tests {
 
     #[test]
     fn slug_keeps_safe_chars_and_collapses_the_rest() {
-        assert_eq!(safe_slug("LAN Companion: feasibility!").unwrap(), "LAN-Companion-feasibility");
+        assert_eq!(
+            safe_slug("LAN Companion: feasibility!").unwrap(),
+            "LAN-Companion-feasibility"
+        );
         assert_eq!(safe_slug("already-fine_1").unwrap(), "already-fine_1");
     }
 
@@ -120,7 +123,10 @@ mod tests {
 
     #[test]
     fn subdir_defaults_and_accepts_nested_relative() {
-        assert_eq!(safe_subdir("").unwrap(), PathBuf::from(".gitdesktop").join("research"));
+        assert_eq!(
+            safe_subdir("").unwrap(),
+            PathBuf::from(".gitdesktop").join("research")
+        );
         assert_eq!(
             safe_subdir(".gitdesktop/research").unwrap(),
             PathBuf::from(".gitdesktop").join("research")
@@ -130,7 +136,10 @@ mod tests {
 
     #[test]
     fn subdir_rejects_escape_and_absolute() {
-        assert!(safe_subdir("../escape").unwrap_err().to_string().contains("inside the repo"));
+        assert!(safe_subdir("../escape")
+            .unwrap_err()
+            .to_string()
+            .contains("inside the repo"));
         assert!(safe_subdir("docs/../../etc").is_err());
         #[cfg(windows)]
         assert!(safe_subdir(r"C:\Windows").is_err());

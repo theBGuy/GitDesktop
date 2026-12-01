@@ -16,9 +16,7 @@ fn validate_owner(login: &str) -> AppResult<()> {
         && !login.starts_with('-')
         && !login.ends_with('-');
     if !ok {
-        return Err(AppError::InvalidArgument(format!(
-            "invalid owner: {login}"
-        )));
+        return Err(AppError::InvalidArgument(format!("invalid owner: {login}")));
     }
     Ok(())
 }

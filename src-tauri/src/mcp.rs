@@ -911,13 +911,19 @@ async fn claude_global_install(
     )
     .await?;
     if code == 0 {
-        return Ok(McpGlobalInstallResult { written: true, existed: overwrite });
+        return Ok(McpGlobalInstallResult {
+            written: true,
+            existed: overwrite,
+        });
     }
     // Fold both streams — either CLI may print the duplicate-name / error text to
     // stdout or stderr.
     let out = format!("{stdout}{stderr}");
     if is_already_exists(&out) {
-        return Ok(McpGlobalInstallResult { written: false, existed: true });
+        return Ok(McpGlobalInstallResult {
+            written: false,
+            existed: true,
+        });
     }
     Err(AppError::Command(format!(
         "`claude mcp add-json` failed: {}",
@@ -940,12 +946,18 @@ async fn copilot_global_install(
     argv.extend(args.iter().map(String::as_str));
     let (stdout, stderr, code) = run_client_cli("copilot", &argv).await?;
     if code == 0 {
-        return Ok(McpGlobalInstallResult { written: true, existed: overwrite });
+        return Ok(McpGlobalInstallResult {
+            written: true,
+            existed: overwrite,
+        });
     }
     // Fold both streams (see `claude_global_install`).
     let out = format!("{stdout}{stderr}");
     if is_already_exists(&out) {
-        return Ok(McpGlobalInstallResult { written: false, existed: true });
+        return Ok(McpGlobalInstallResult {
+            written: false,
+            existed: true,
+        });
     }
     Err(AppError::Command(format!(
         "`copilot mcp add` failed: {}",
@@ -1140,7 +1152,10 @@ mod tests {
             name: name.into(),
             transport: "stdio".into(),
             command: "npx".into(),
-            args: vec!["-y".into(), "@modelcontextprotocol/server-everything".into()],
+            args: vec![
+                "-y".into(),
+                "@modelcontextprotocol/server-everything".into(),
+            ],
             env: vec![KeyValue {
                 key: "TOKEN".into(),
                 value: "plain".into(),
@@ -1625,7 +1640,8 @@ mod tests {
 
     // --- classify_global_entry ----------------------------------------------
 
-    const LAUNCHER: &str = r"C:\Users\me\AppData\Local\com.thebguy.gitdesktop\bin\gitdesktop-mcp.exe";
+    const LAUNCHER: &str =
+        r"C:\Users\me\AppData\Local\com.thebguy.gitdesktop\bin\gitdesktop-mcp.exe";
 
     #[test]
     fn classify_absent_when_no_mcp_servers_or_key() {
@@ -1730,7 +1746,10 @@ mod tests {
         let doc = json!({ "mcpServers": { "gitdesktop": { "command": configured } } });
         let s = classify_global_entry(&doc, LAUNCHER);
         assert!(s.installed);
-        assert!(s.current, "case differences must match on case-insensitive fs");
+        assert!(
+            s.current,
+            "case differences must match on case-insensitive fs"
+        );
     }
 
     #[test]

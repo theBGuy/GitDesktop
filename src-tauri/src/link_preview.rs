@@ -382,7 +382,9 @@ fn is_html(headers: &header::HeaderMap) -> bool {
 /// a data URI's media type ends at its first comma or `#`. SVG is deliberately absent: it
 /// is an active document (script, external references), and og images are raster.
 fn header_claims_carried_image(content_type: &str) -> bool {
-    let media_type = content_type.split_once(';').map_or(content_type, |(t, _)| t);
+    let media_type = content_type
+        .split_once(';')
+        .map_or(content_type, |(t, _)| t);
     matches!(
         media_type.trim().to_ascii_lowercase().as_str(),
         // `image/jpg` and IIS's legacy `image/x-png` are unregistered spellings hosts

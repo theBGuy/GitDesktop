@@ -85,10 +85,7 @@ fn check_env_app(app: &str, env: Option<&str>) -> AppResult<()> {
 /// without `env` itself needing to carry a `/` (the same risk
 /// `valid_github_slug`'s doc names for owner/repo segments).
 fn validate_env(env: &str) -> AppResult<()> {
-    if env.is_empty()
-        || env == "."
-        || env == ".."
-        || env.contains(['/', '?', '#', '\n', '{', '}'])
+    if env.is_empty() || env == "." || env == ".." || env.contains(['/', '?', '#', '\n', '{', '}'])
     {
         return Err(AppError::InvalidArgument(format!(
             "invalid environment: {env}"
@@ -104,10 +101,10 @@ fn validate_var_name(name: &str) -> AppResult<()> {
         .chars()
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-    let body_ok = name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_');
-    let github_prefixed = name.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("GITHUB_"));
+    let body_ok = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let github_prefixed = name
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("GITHUB_"));
     if !first_ok || !body_ok || github_prefixed {
         return Err(AppError::InvalidArgument(
             "names use letters, numbers and _, can't start with a number, and can't start with GITHUB_".into(),
@@ -160,7 +157,9 @@ pub async fn gh_secret_set(
     let name = name.trim();
     validate_var_name(name)?;
     if value.is_empty() {
-        return Err(AppError::InvalidArgument("a secret value is required".into()));
+        return Err(AppError::InvalidArgument(
+            "a secret value is required".into(),
+        ));
     }
     // Pin the origin slug: an unpinned `gh secret set` on a fork with an
     // `upstream` remote would target the PARENT. The `secret` command family

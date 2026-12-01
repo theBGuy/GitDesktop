@@ -1217,7 +1217,11 @@ mod account_hosts_tests {
                             Some("t"),
                         ),
                     );
-                    for host in ["gitlab.com", "gitlab.env.example", "gitlab.corp.example:8443"] {
+                    for host in [
+                        "gitlab.com",
+                        "gitlab.env.example",
+                        "gitlab.corp.example:8443",
+                    ] {
                         let repo = RepoHost::Resolved(host.into());
                         for saved in [false, true] {
                             assert_eq!(
@@ -1355,8 +1359,7 @@ mod account_hosts_tests {
         ] {
             let repo = RepoHost::Resolved(cwd_host(Some(remote)).expect("remote host"));
             assert!(
-                repo_token_vars_to_strip(&repo, true, "gitlab.corp.example", Some("t"))
-                    .is_empty()
+                repo_token_vars_to_strip(&repo, true, "gitlab.corp.example", Some("t")).is_empty()
             );
             assert_eq!(
                 repo_token_vars_to_strip(&repo, true, "gitlab.com", Some("t")),
@@ -1870,7 +1873,10 @@ mod account_hosts_tests {
             GLAB_TOKEN_VARS,
         );
         // Account fan-out still scopes the same token to its account target.
-        assert_eq!(token_vars_to_strip(host, None, None, Some("t")), GLAB_TOKEN_VARS);
+        assert_eq!(
+            token_vars_to_strip(host, None, None, Some("t")),
+            GLAB_TOKEN_VARS
+        );
     }
 
     /// No token in the environment means nothing to scope: the no-token session

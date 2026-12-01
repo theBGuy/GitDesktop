@@ -24,10 +24,7 @@ const KNOWN_HOOKS: &[(&str, &str)] = &[
         "post-commit",
         "After a commit is created — notifications or bookkeeping.",
     ),
-    (
-        "pre-merge-commit",
-        "Before a merge commit is created.",
-    ),
+    ("pre-merge-commit", "Before a merge commit is created."),
     (
         "post-merge",
         "After a merge — e.g. reinstall deps when the lockfile changed.",
@@ -606,8 +603,12 @@ pub async fn git_hook_write(
     }
     let path = dir.join(&name);
     refuse_link(&path, "saved", "save through it")?;
-    tokio::fs::create_dir_all(&dir).await.map_err(AppError::Io)?;
-    tokio::fs::write(&path, content).await.map_err(AppError::Io)?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(AppError::Io)?;
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(AppError::Io)?;
     make_executable(&path).await?;
     let twin = dir.join(format!("{name}.disabled"));
     if let Ok(meta) = std::fs::symlink_metadata(&twin) {

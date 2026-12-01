@@ -180,7 +180,11 @@ pub struct AgentInfo {
 /// `Done.is_error` reaches TS as `undefined`, silently — a failure reported through
 /// `Done` then reads as a success. `review_event_wire_shape_is_camel_case` pins it.
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ReviewEvent {
     /// A chunk of assistant text to append to the rendered review.
     Delta { text: String },
@@ -498,7 +502,8 @@ fn home_dir() -> Option<PathBuf> {
 /// Pretty-print an MCP config `Value` to the string body written into a container's
 /// mounted home, with a uniform error (the host writers use the same message).
 fn json_to_string(v: &serde_json::Value) -> AppResult<String> {
-    serde_json::to_string_pretty(v).map_err(|e| AppError::Command(format!("serialize mcp config: {e}")))
+    serde_json::to_string_pretty(v)
+        .map_err(|e| AppError::Command(format!("serialize mcp config: {e}")))
 }
 
 fn candidate_dirs() -> Vec<PathBuf> {
@@ -1571,12 +1576,8 @@ fn cached_resolve(i: usize) -> Option<Option<PathBuf>> {
         guard.and_then(|c| c[i].clone())
     };
     let (at, value) = entry?;
-    crate::agent_sandbox::cache_entry_fresh(
-        at,
-        Instant::now(),
-        crate::agent_sandbox::CANDIDATE_TTL,
-    )
-    .then_some(value)
+    crate::agent_sandbox::cache_entry_fresh(at, Instant::now(), crate::agent_sandbox::CANDIDATE_TTL)
+        .then_some(value)
 }
 
 /// Resolves the agent CLI's binary (override → PATH → login shell). The override arm
@@ -2974,7 +2975,9 @@ fn parse_models_output(stdout: &str) -> Vec<String> {
     for line in stdout.split('\n') {
         let id = line.trim();
         if id.is_empty()
-            || id.chars().any(|c| c.is_whitespace() || c < '\x20' || c == '\x7f')
+            || id
+                .chars()
+                .any(|c| c.is_whitespace() || c < '\x20' || c == '\x7f')
             || !id.contains('/')
             || id.split('/').any(|seg| seg.is_empty())
         {
@@ -3955,7 +3958,14 @@ fn opencode_session_args(
         // a second layer that fails open to the default agent on an unknown name.
         // Sessions keep the repo's opencode config, which can re-enable tools here.
         args.push("--agent".into());
-        args.push(if web { crate::mcp::GD_RESEARCH_AGENT } else { "plan" }.into());
+        args.push(
+            if web {
+                crate::mcp::GD_RESEARCH_AGENT
+            } else {
+                "plan"
+            }
+            .into(),
+        );
     }
     if resume && !session_id.trim().is_empty() {
         // opencode generated the id on turn 1; we captured it from the stream.
@@ -5627,7 +5637,11 @@ const ERROR_TEXT_MAX_CHARS: usize = 300;
 /// some versions ship usage-limit / API-error text as the `result` with
 /// `is_error: false` — the flag alone cannot be trusted. Structural signals
 /// first, then a narrow text net.
-fn claude_result_is_error(v: &serde_json::Value, text: &str, synthetic_error: Option<&str>) -> bool {
+fn claude_result_is_error(
+    v: &serde_json::Value,
+    text: &str,
+    synthetic_error: Option<&str>,
+) -> bool {
     if v.get("is_error").and_then(|b| b.as_bool()).unwrap_or(false) {
         return true;
     }
@@ -5904,6 +5918,7 @@ async fn stream_agent(
         .stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
     // The child leads its own process group on unix, and `tree` below holds its job on
     // Windows: together they are how a kill reaches what the CLI spawned.
     crate::proc_tree::TreeGuard::prepare(&mut cmd);
@@ -5943,7 +5958,8 @@ async fn stream_agent(
     let stdout = child.stdout.take().expect("stdout was piped");
     let mut lines = BufReader::new(stdout).lines();
 
-    let mut last_message = String::new(); // codex: accumulates the final message
+    // codex: accumulates the final message
+    let mut last_message = String::new();
     // claude: per-tool-call streamed input JSON, keyed by content-block index.
     let mut claude_tool_inputs: std::collections::HashMap<i64, (String, String)> =
         std::collections::HashMap::new();
@@ -6535,9 +6551,13 @@ pub async fn agent_session(
                     .map(|p| p.to_string_lossy().into_owned());
             }
             (AgentKind::Opencode, false) => {
-                mcp_config_path =
-                    crate::mcp::write_opencode_config(&app, &session_id, &mcp_specs, opencode_research)?
-                        .map(|p| p.to_string_lossy().into_owned());
+                mcp_config_path = crate::mcp::write_opencode_config(
+                    &app,
+                    &session_id,
+                    &mcp_specs,
+                    opencode_research,
+                )?
+                .map(|p| p.to_string_lossy().into_owned());
             }
             // Container: the file is written into the mounted home in the container branch
             // below (uniform). Only Claude carries a path here, for its `--mcp-config` flag;
@@ -6808,13 +6828,16 @@ pub async fn agent_session(
             } else {
                 let body = match kind {
                     AgentKind::Codex => crate::mcp::build_codex_config(&mcp_specs)?,
-                    AgentKind::Claude => json_to_string(&crate::mcp::build_claude_config(&mcp_specs)?)?,
+                    AgentKind::Claude => {
+                        json_to_string(&crate::mcp::build_claude_config(&mcp_specs)?)?
+                    }
                     AgentKind::Copilot => {
                         json_to_string(&crate::mcp::build_copilot_config(&mcp_specs)?)?
                     }
-                    AgentKind::Opencode => json_to_string(
-                        &crate::mcp::build_opencode_config(&mcp_specs, opencode_research)?,
-                    )?,
+                    AgentKind::Opencode => json_to_string(&crate::mcp::build_opencode_config(
+                        &mcp_specs,
+                        opencode_research,
+                    )?)?,
                 };
                 std::fs::write(&config_path, body)?;
             }
@@ -7808,10 +7831,8 @@ mod child_env_tests {
             compute_child_env_overrides(APPDIR, lookup(&[("APPDIR", APPDIR)])),
             vec![("APPDIR", None)]
         );
-        let sibling_plan = compute_child_env_overrides(
-            APPDIR,
-            lookup(&[("APPDIR", "/tmp/.mount_gdAbcX")]),
-        );
+        let sibling_plan =
+            compute_child_env_overrides(APPDIR, lookup(&[("APPDIR", "/tmp/.mount_gdAbcX")]));
         assert!(sibling_plan.is_empty());
     }
 
@@ -7990,7 +8011,10 @@ mod child_env_tests {
             vec![
                 ("LD_LIBRARY_PATH", None),
                 ("PATH", Some("/usr/bin".to_string())),
-                ("GI_TYPELIB_PATH", Some("/usr/lib/girepository-1.0".to_string())),
+                (
+                    "GI_TYPELIB_PATH",
+                    Some("/usr/lib/girepository-1.0".to_string())
+                ),
                 ("GDK_PIXBUF_MODULE_FILE", None),
             ]
         );
@@ -9076,8 +9100,10 @@ mod tests {
     }
 
     // Real opencode `run --format json` lines (captured 2026-06-23, v1.17.9).
-    const STEP_START: &str = r#"{"type":"step_start","sessionID":"ses_abc","part":{"type":"step-start"}}"#;
-    const TEXT_A: &str = r#"{"type":"text","sessionID":"ses_abc","part":{"id":"p1","type":"text","text":"First."}}"#;
+    const STEP_START: &str =
+        r#"{"type":"step_start","sessionID":"ses_abc","part":{"type":"step-start"}}"#;
+    const TEXT_A: &str =
+        r#"{"type":"text","sessionID":"ses_abc","part":{"id":"p1","type":"text","text":"First."}}"#;
     const TOOL: &str = r#"{"type":"tool_use","sessionID":"ses_abc","part":{"type":"tool","tool":"write","state":{"status":"completed"}}}"#;
     const TEXT_B: &str = r#"{"type":"text","sessionID":"ses_abc","part":{"id":"p2","type":"text","text":"Second."}}"#;
     const FINISH_TOOLS: &str = r#"{"type":"step_finish","sessionID":"ses_abc","part":{"type":"step-finish","reason":"tool-calls"}}"#;
@@ -9559,9 +9585,15 @@ opencode/x-preview-f-free
             }
             other => panic!("expected Tool, got {other:?}"),
         }
-        assert!(acc.is_empty(), "the completed block is removed from the buffer");
+        assert!(
+            acc.is_empty(),
+            "the completed block is removed from the buffer"
+        );
         // A tool block's stop must NOT arm the separator (no text emitted yet).
-        assert!(!pending, "a tool block does not arm the paragraph separator");
+        assert!(
+            !pending,
+            "a tool block does not arm the paragraph separator"
+        );
     }
 
     #[test]
@@ -9587,10 +9619,7 @@ opencode/x-preview-f-free
         let stop2 = r#"{"type":"stream_event","event":{"type":"content_block_stop","index":2}}"#;
         let result = r#"{"type":"result","result":"The fix is X.","is_error":false}"#;
 
-        for (line, expect) in [
-            (t1a, Some("Looking at ")),
-            (t1b, Some("the code.")),
-        ] {
+        for (line, expect) in [(t1a, Some("Looking at ")), (t1b, Some("the code."))] {
             let ev =
                 parse_claude_line(line, &mut acc, &mut emitted, &mut pending, &mut syn).unwrap();
             match ev {
@@ -9606,7 +9635,10 @@ opencode/x-preview-f-free
         assert!(pending, "a text block's stop arms the separator");
         parse_claude_line(tstart, &mut acc, &mut emitted, &mut pending, &mut syn);
         parse_claude_line(tstop, &mut acc, &mut emitted, &mut pending, &mut syn);
-        assert!(pending, "a tool block's stop leaves the pending separator intact");
+        assert!(
+            pending,
+            "a tool block's stop leaves the pending separator intact"
+        );
 
         // Block-2's first delta is prefixed `\n\n`.
         let ev = parse_claude_line(t2, &mut acc, &mut emitted, &mut pending, &mut syn).unwrap();
@@ -9624,7 +9656,10 @@ opencode/x-preview-f-free
         assert!(ends_turn(&done));
         match done {
             ReviewEvent::Done { text, .. } => {
-                assert_eq!(text, "The fix is X.", "Done.text is the raw result, no separator");
+                assert_eq!(
+                    text, "The fix is X.",
+                    "Done.text is the raw result, no separator"
+                );
                 // Load-bearing: concatenated deltas END WITH Done.text.
                 assert_eq!(buffer, "Looking at the code.\n\nThe fix is X.");
                 assert!(buffer.ends_with(&text));
@@ -9807,8 +9842,14 @@ opencode/x-preview-f-free
         assert_eq!(obj["kind"], "done");
         assert_eq!(obj["isError"], true);
         assert_eq!(obj["costUsd"], 0.5);
-        assert!(obj.get("is_error").is_none(), "snake_case field must not ship");
-        assert!(obj.get("cost_usd").is_none(), "snake_case field must not ship");
+        assert!(
+            obj.get("is_error").is_none(),
+            "snake_case field must not ship"
+        );
+        assert!(
+            obj.get("cost_usd").is_none(),
+            "snake_case field must not ship"
+        );
 
         // Variant tags are camelCase too (single-word ones are casing-identical).
         let err = serde_json::to_value(ReviewEvent::Error {
@@ -12341,7 +12382,10 @@ opencode/x-preview-f-free
         let status = r#"{"type":"result","subtype":"success","is_error":false,"api_error_status":529,"result":"Overloaded"}"#;
         assert!(claude_done(&[status]).1, "api_error_status is decisive");
         let reason = r#"{"type":"result","subtype":"success","is_error":false,"terminal_reason":"api_error","result":"Something went wrong."}"#;
-        assert!(claude_done(&[reason]).1, "a non-completed terminal_reason is decisive");
+        assert!(
+            claude_done(&[reason]).1,
+            "a non-completed terminal_reason is decisive"
+        );
     }
 
     #[test]
@@ -12371,7 +12415,10 @@ opencode/x-preview-f-free
         // far past the length bound even though it says "limit reached" mid-prose.
         let review = r#"{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"Review of the retry path.\n\nIt swallows the 429 response, so a caller that hits the rate limit reached state never learns why the request failed. That matters here because the surrounding code assumes a thrown error, and the silent None flows into the cache as if it were a successful empty result, which later reads cannot tell apart from real data.\n\nSuggest surfacing the status instead.","total_cost_usd":0.02}"#;
         let (text, is_error) = claude_done(&[review]);
-        assert!(text.chars().count() > 300, "fixture must exceed the net's bound");
+        assert!(
+            text.chars().count() > 300,
+            "fixture must exceed the net's bound"
+        );
         assert!(!is_error);
     }
 
@@ -12400,7 +12447,10 @@ opencode/x-preview-f-free
         // `\r\n\r\n`, matching the runner-side twin's /\n[ \t\r]*\n/.
         let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"API Error: 500 while fetching the diff.\r\n\r\nRetried once, then the review completed."}"#;
         let (text, is_error) = claude_done(&[line]);
-        assert!(text.chars().count() <= 300, "length must not be what clears it");
+        assert!(
+            text.chars().count() <= 300,
+            "length must not be what clears it"
+        );
         assert!(!is_error);
     }
 
@@ -12430,7 +12480,10 @@ opencode/x-preview-f-free
         assert!(pending);
         let ev = parse_copilot_line(d2, &mut msg, &mut emitted, &mut pending, &mut err).unwrap();
         assert!(matches!(ev, ReviewEvent::Delta { text } if text == "\n\nSecond."));
-        assert!(!pending, "the separator is consumed by the first following delta");
+        assert!(
+            !pending,
+            "the separator is consumed by the first following delta"
+        );
     }
 
     #[test]
@@ -12464,13 +12517,19 @@ opencode/x-preview-f-free
             &mut err
         )
         .is_none());
-        assert_eq!(err.as_deref(), Some("API rate limit exceeded for this session."));
+        assert_eq!(
+            err.as_deref(),
+            Some("API rate limit exceeded for this session.")
+        );
         let ev = parse_copilot_line(CP_RESULT_OK, &mut msg, &mut emitted, &mut pending, &mut err)
             .unwrap();
         assert!(ends_turn(&ev));
         match ev {
             ReviewEvent::Done { text, is_error, .. } => {
-                assert!(is_error, "a session.error fails the run whatever the exit code");
+                assert!(
+                    is_error,
+                    "a session.error fails the run whatever the exit code"
+                );
                 // The error message is the failure reason the frontend shows.
                 assert_eq!(text, "API rate limit exceeded for this session.");
             }
@@ -12626,7 +12685,10 @@ opencode/x-preview-f-free
     #[test]
     fn registry_path_dirs_reads_the_live_system_path() {
         let dirs = registry_path_dirs();
-        assert!(!dirs.is_empty(), "expected the system PATH from the registry");
+        assert!(
+            !dirs.is_empty(),
+            "expected the system PATH from the registry"
+        );
         assert!(
             dirs.iter().any(|d| d.is_dir()),
             "expected at least one real directory among: {dirs:?}"
@@ -12643,8 +12705,7 @@ opencode/x-preview-f-free
     fn claude_read_only_web_adds_web_tools_but_no_write_tools() {
         // The web-enabled read-only profile (Research / deep research): web search +
         // fetch are added, but Edit/Write/Bash stay out — live-repo safety holds.
-        let args =
-            claude_session_args("", "sys", "sid", false, false, true, true, None, &[]);
+        let args = claude_session_args("", "sys", "sid", false, false, true, true, None, &[]);
         assert_eq!(tools_of(&args), "Read,Grep,Glob,WebSearch,WebFetch");
         // Bypass IS set so the (non-auto-approved) web tools are authorized in
         // non-interactive mode; the strict allowlist above keeps the run read-only.
@@ -12655,8 +12716,7 @@ opencode/x-preview-f-free
     fn claude_read_only_without_web_is_plan_toolset() {
         // Plan with web off: the original read-only toolset, no web, and NO bypass
         // (read tools are auto-approved; the prompt gate stays for plan).
-        let args =
-            claude_session_args("", "sys", "sid", false, false, true, false, None, &[]);
+        let args = claude_session_args("", "sys", "sid", false, false, true, false, None, &[]);
         assert_eq!(tools_of(&args), "Read,Grep,Glob");
         assert!(!args.iter().any(|a| a == "bypassPermissions"));
     }
@@ -12665,8 +12725,7 @@ opencode/x-preview-f-free
     fn claude_write_session_ignores_web_flag() {
         // A write session is never web-gated here: even with web=true it gets the
         // full write toolset and no web tools (web is a read-only-profile concept).
-        let args =
-            claude_session_args("", "sys", "sid", false, false, false, true, None, &[]);
+        let args = claude_session_args("", "sys", "sid", false, false, false, true, None, &[]);
         assert_eq!(tools_of(&args), "Read,Grep,Glob,Edit,Write,Bash");
     }
 
@@ -12674,8 +12733,7 @@ opencode/x-preview-f-free
     fn claude_forked_resume_adds_fork_session() {
         // A forked resume (the distill handoff): `--fork-session` branches to a new
         // throwaway session so the turn never appends to the original transcript.
-        let args =
-            claude_session_args("", "sys", "sid", true, true, true, true, None, &[]);
+        let args = claude_session_args("", "sys", "sid", true, true, true, true, None, &[]);
         assert!(args.iter().any(|a| a == "--fork-session"));
         assert!(args.iter().any(|a| a == "--resume"));
     }
@@ -12683,8 +12741,7 @@ opencode/x-preview-f-free
     #[test]
     fn claude_unforked_resume_has_no_fork_session() {
         // A normal follow-up resume must NOT fork — it continues the real conversation.
-        let args =
-            claude_session_args("", "sys", "sid", true, false, true, true, None, &[]);
+        let args = claude_session_args("", "sys", "sid", true, false, true, true, None, &[]);
         assert!(!args.iter().any(|a| a == "--fork-session"));
         assert!(args.iter().any(|a| a == "--resume"));
     }
@@ -12693,8 +12750,7 @@ opencode/x-preview-f-free
     fn claude_turn_one_never_forks() {
         // `--fork-session` only has meaning with `--resume`; a turn-1 start (resume
         // false) must never emit it, even if fork were somehow set.
-        let args =
-            claude_session_args("", "sys", "sid", false, true, true, true, None, &[]);
+        let args = claude_session_args("", "sys", "sid", false, true, true, true, None, &[]);
         assert!(!args.iter().any(|a| a == "--fork-session"));
         assert!(args.iter().any(|a| a == "--session-id"));
     }
@@ -12712,15 +12768,21 @@ opencode/x-preview-f-free
         let patterns = vec!["mcp__gitdesktop".to_string()];
         // Read-only (Plan) profile with self-MCP: no bypass, so the permission grant
         // is what actually makes the loaded server callable in headless `-p` mode.
-        let plan = claude_session_args("", "sys", "sid", false, false, true, false, None, &patterns);
+        let plan =
+            claude_session_args("", "sys", "sid", false, false, true, false, None, &patterns);
         assert!(!plan.iter().any(|a| a == "bypassPermissions"));
         assert_eq!(flag_value(&plan, "--allowedTools"), Some("mcp__gitdesktop"));
 
         // Write session with self-MCP: the grant is emitted ALONGSIDE bypass — it is
         // never gated on the bypass being absent.
-        let write = claude_session_args("", "sys", "sid", false, false, false, false, None, &patterns);
+        let write = claude_session_args(
+            "", "sys", "sid", false, false, false, false, None, &patterns,
+        );
         assert!(write.iter().any(|a| a == "bypassPermissions"));
-        assert_eq!(flag_value(&write, "--allowedTools"), Some("mcp__gitdesktop"));
+        assert_eq!(
+            flag_value(&write, "--allowedTools"),
+            Some("mcp__gitdesktop")
+        );
 
         // An empty mcp_tools slice grants nothing — the flag is absent.
         let plan_none = claude_session_args("", "sys", "sid", false, false, true, false, None, &[]);
@@ -12753,14 +12815,23 @@ opencode/x-preview-f-free
         assert!(aware.iter().any(|a| a == "--strict-mcp-config"));
         // Permission is granted for exactly the self-server's tools, or a headless
         // `-p` review auto-denies every MCP call.
-        assert_eq!(flag_value(&aware, "--allowedTools"), Some("mcp__gitdesktop"));
+        assert_eq!(
+            flag_value(&aware, "--allowedTools"),
+            Some("mcp__gitdesktop")
+        );
 
         // Diff-only: base toolset is empty, so the pattern stands alone (no leading
         // comma) — the server stays callable even without repo-aware read tools.
         let diff_only = claude_review_args("m", "sys", false, Some("C:/cfg/r.json"), &patterns);
         assert_eq!(tools_of(&diff_only), "mcp__gitdesktop");
-        assert_eq!(flag_value(&diff_only, "--mcp-config"), Some("C:/cfg/r.json"));
-        assert_eq!(flag_value(&diff_only, "--allowedTools"), Some("mcp__gitdesktop"));
+        assert_eq!(
+            flag_value(&diff_only, "--mcp-config"),
+            Some("C:/cfg/r.json")
+        );
+        assert_eq!(
+            flag_value(&diff_only, "--allowedTools"),
+            Some("mcp__gitdesktop")
+        );
     }
 
     #[test]
@@ -12854,7 +12925,8 @@ opencode/x-preview-f-free
 
         // Diff-only + self-MCP: the flag is present AND the tools are enabled (so the
         // server is reachable) even though it's not repo-aware; no builtin-MCP disable.
-        let diff_only = copilot_review_args("m", "prompt", false, "", Some("C:/cfg/r.copilot.json"));
+        let diff_only =
+            copilot_review_args("m", "prompt", false, "", Some("C:/cfg/r.copilot.json"));
         assert_eq!(
             flag_value(&diff_only, "--additional-mcp-config"),
             Some("@C:/cfg/r.copilot.json")
@@ -13534,8 +13606,7 @@ opencode/x-preview-f-free
         // A value that isn't valid Unicode decodes lossily: still set, so its slot
         // never falls back (a home stays taken).
         #[cfg(unix)]
-        let odd: std::ffi::OsString =
-            std::os::unix::ffi::OsStringExt::from_vec(b"/h\xff".to_vec());
+        let odd: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(b"/h\xff".to_vec());
         #[cfg(windows)]
         let odd: std::ffi::OsString =
             std::os::windows::ffi::OsStringExt::from_wide(&[0x43, 0x3a, 0xd800]);
@@ -15665,7 +15736,10 @@ opencode/x-preview-f-free
     #[test]
     fn review_timeout_clamps_and_overrides_both_tiers() {
         assert_eq!(review_timeout(true, Some(30)), Duration::from_secs(60));
-        assert_eq!(review_timeout(true, Some(999_999)), Duration::from_secs(7200));
+        assert_eq!(
+            review_timeout(true, Some(999_999)),
+            Duration::from_secs(7200)
+        );
         // The override wins regardless of tier — even below the agentic default.
         assert_eq!(review_timeout(false, Some(1500)), Duration::from_secs(1500));
     }
@@ -15897,12 +15971,12 @@ mod login_shell_tests {
 
     use tokio::sync::{mpsc, watch};
 
+    use super::tests::stripped_fn_body;
     use super::LoginShellProbe::{Failed, Found, Missing};
     use super::{
         resolve_via_login_shell_with, LoginShellMisses, LoginShellProbe, MissEntry,
         LOGIN_SHELL_CACHE_CAP,
     };
-    use super::tests::stripped_fn_body;
     use crate::proc_tree::test_support::HANG_GUARD;
 
     /// Breaches of the probe's guard shape in `src` (this file's text). Each body is

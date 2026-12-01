@@ -269,7 +269,9 @@ pub(crate) async fn git_pull_autostash_core(
     // Rebase mode additionally runs the fork-point guard there — bare
     // `git pull --rebase` can silently drop a pushed commit a force-push rewrote away.
     if mode == "rebase" {
-        if let Some(outcome) = crate::git::pull_guard::guarded_pull_autostash(state, &repo_path).await? {
+        if let Some(outcome) =
+            crate::git::pull_guard::guarded_pull_autostash(state, &repo_path).await?
+        {
             return Ok(outcome);
         }
     } else if let Some(plain) =
@@ -1660,7 +1662,10 @@ mod tests {
             )
             .await
             .expect("existing session branch remains reachable with autostash");
-            assert!(matches!(outcome, AutostashOutcome::Reapplied), "{outcome:?}");
+            assert!(
+                matches!(outcome, AutostashOutcome::Reapplied),
+                "{outcome:?}"
+            );
             assert_eq!(
                 git(&repo, &["symbolic-ref", "HEAD"]).await.trim(),
                 "refs/heads/GD/Session/x"
@@ -1674,7 +1679,11 @@ mod tests {
     async fn switch_autostash_refuses_guessing_a_session_branch_name_any_case() {
         let (dir, repo) = setup_repo("guess-session-branch-name").await;
         git(&repo, &["remote", "add", "origin", &repo]).await;
-        git(&repo, &["update-ref", "refs/remotes/origin/GD/Session/x", "HEAD"]).await;
+        git(
+            &repo,
+            &["update-ref", "refs/remotes/origin/GD/Session/x", "HEAD"],
+        )
+        .await;
         write(dir.path(), "a.txt", "dirty\n");
         let head = git(&repo, &["symbolic-ref", "HEAD"]).await;
         let stashes = git(&repo, &["stash", "list"]).await;
@@ -1706,7 +1715,11 @@ mod tests {
     async fn switch_autostash_refuses_session_branch_name_any_case() {
         let (dir, repo) = setup_repo("session-branch-name").await;
         git(&repo, &["remote", "add", "origin", &repo]).await;
-        git(&repo, &["update-ref", "refs/remotes/origin/GD/Session/x", "HEAD"]).await;
+        git(
+            &repo,
+            &["update-ref", "refs/remotes/origin/GD/Session/x", "HEAD"],
+        )
+        .await;
         write(dir.path(), "a.txt", "dirty\n");
         let head = git(&repo, &["symbolic-ref", "HEAD"]).await;
         let refs = git(&repo, &["for-each-ref", "refs/heads"]).await;
@@ -2886,10 +2899,14 @@ mod tests {
             .unwrap();
             assert!(!diff.text.trim().is_empty(), "{path}: empty diff");
         }
-        let untracked_diff =
-            crate::git::ops::git_orphaned_stash_file_diff(repo.clone(), sha, "new.txt".into(), None)
-                .await
-                .unwrap();
+        let untracked_diff = crate::git::ops::git_orphaned_stash_file_diff(
+            repo.clone(),
+            sha,
+            "new.txt".into(),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(untracked_diff.text.contains("untracked body"));
     }
 
@@ -3197,7 +3214,11 @@ mod tests {
                 .replace('\\', "/")
         );
         let root = dir.path().to_string_lossy().into_owned();
-        git(&root, &["-c", "core.autocrlf=false", "clone", &url, "clone2"]).await;
+        git(
+            &root,
+            &["-c", "core.autocrlf=false", "clone", &url, "clone2"],
+        )
+        .await;
         let clone2 = dir.path().join("clone2").to_string_lossy().into_owned();
         configure(&clone2).await;
 
@@ -3318,7 +3339,11 @@ mod tests {
             .await
             .expect("the reserved name is excluded instead of failing the push");
         assert!(stashed, "the tracked change was stashed");
-        assert_eq!(read(dir.path(), "a.txt"), "v0\n", "the tree came back clean");
+        assert_eq!(
+            read(dir.path(), "a.txt"),
+            "v0\n",
+            "the tree came back clean"
+        );
         assert!(!stash_list(&repo).await.is_empty());
         assert!(
             std::fs::metadata(&nul).is_ok(),

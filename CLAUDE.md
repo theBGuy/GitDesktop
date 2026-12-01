@@ -84,6 +84,7 @@ change; new or edited guide sections follow it now.
 ```sh
 pnpm build      # typecheck (tsc) + bundle the frontend
 pnpm lint       # Biome (format + lint) — run before committing
+cargo fmt --manifest-path src-tauri/Cargo.toml   # format Rust in your own task worktree (CI checks the whole crate)
 cd site && pnpm build   # build the marketing site
 pnpm changelog:preview  # preview pending changelog.d/ fragments
 # while iterating: scoped tests

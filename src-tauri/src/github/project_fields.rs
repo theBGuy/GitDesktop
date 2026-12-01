@@ -1834,7 +1834,7 @@ mod tests {
                 &[FieldValueUpdate::Number {
                     field_id: "points".into(),
                     number
-                },],
+                }],
                 &[]
             )
             .is_err());
@@ -1979,25 +1979,52 @@ mod tests {
                 "ProjectV2ItemFieldUserValue",
                 json!({"users":{"totalCount":25,"nodes":users}}),
                 json!({"kind":"users","totalCount":25,"users":users}),
-                &["fieldId", "fieldName", "isIssueField", "kind", "totalCount", "users"],
+                &[
+                    "fieldId",
+                    "fieldName",
+                    "isIssueField",
+                    "kind",
+                    "totalCount",
+                    "users",
+                ],
             ),
             (
                 "ProjectV2ItemFieldLabelValue",
                 json!({"labels":{"totalCount":3,"nodes":[{"name":"bug","color":"ff0000"}]}}),
                 json!({"kind":"labels","totalCount":3,"labels":[{"name":"bug","color":"ff0000"}]}),
-                &["fieldId", "fieldName", "isIssueField", "kind", "labels", "totalCount"],
+                &[
+                    "fieldId",
+                    "fieldName",
+                    "isIssueField",
+                    "kind",
+                    "labels",
+                    "totalCount",
+                ],
             ),
             (
                 "ProjectV2ItemFieldMilestoneValue",
                 json!({"milestone":{"title":"Release","dueOn":"2026-10-05T07:00:00Z"}}),
                 json!({"kind":"milestone","title":"Release","dueOn":"2026-10-05T07:00:00Z"}),
-                &["dueOn", "fieldId", "fieldName", "isIssueField", "kind", "title"],
+                &[
+                    "dueOn",
+                    "fieldId",
+                    "fieldName",
+                    "isIssueField",
+                    "kind",
+                    "title",
+                ],
             ),
             (
                 "ProjectV2ItemFieldRepositoryValue",
                 json!({"repository":{"nameWithOwner":"org/repo"}}),
                 json!({"kind":"repository","nameWithOwner":"org/repo"}),
-                &["fieldId", "fieldName", "isIssueField", "kind", "nameWithOwner"],
+                &[
+                    "fieldId",
+                    "fieldName",
+                    "isIssueField",
+                    "kind",
+                    "nameWithOwner",
+                ],
             ),
             (
                 "ProjectV2ItemFieldReviewerValue",
@@ -2010,13 +2037,27 @@ mod tests {
                     {"__typename":"EnterpriseTeam","name":"Platform"}
                 ]}}),
                 json!({"kind":"reviewers","totalCount":9,"reviewers":["alice","Web","imported","automation","Platform"]}),
-                &["fieldId", "fieldName", "isIssueField", "kind", "reviewers", "totalCount"],
+                &[
+                    "fieldId",
+                    "fieldName",
+                    "isIssueField",
+                    "kind",
+                    "reviewers",
+                    "totalCount",
+                ],
             ),
             (
                 "ProjectV2ItemFieldPullRequestValue",
                 json!({"pullRequests":{"totalCount":4,"nodes":[{"number":42,"repository":{"nameWithOwner":"org/repo"}}]}}),
                 json!({"kind":"pullRequests","totalCount":4,"pullRequests":[{"number":42,"repoNameWithOwner":"org/repo"}]}),
-                &["fieldId", "fieldName", "isIssueField", "kind", "pullRequests", "totalCount"],
+                &[
+                    "fieldId",
+                    "fieldName",
+                    "isIssueField",
+                    "kind",
+                    "pullRequests",
+                    "totalCount",
+                ],
             ),
         ];
         for (typename, mut node, mut expected, keys) in cases {
@@ -2605,9 +2646,8 @@ mod tests {
                 ],
             );
             assert!(query.contains(PROJECT_FIELDS));
-            assert!(query.contains(
-                "projectItems(first:20, includeArchived:true){ pageInfo{ hasNextPage }"
-            ));
+            assert!(query
+                .contains("projectItems(first:20, includeArchived:true){ pageInfo{ hasNextPage }"));
             assert!(query.contains("fieldValues(first:50)"));
             for fragment in [
                 "... on IssueFieldTextValue{ text: value }",
@@ -2678,33 +2718,61 @@ mod tests {
     #[test]
     fn bulk_field_document_pins_two_items_by_two_operations() {
         let ids = vec!["PVTI_z".into(), "PVTI_a".into()];
-        let docs = build_bulk_field_documents("PVT_p", &ids, &[
-            FieldValueUpdate::Text { field_id: "notes".into(), text: "@file\n\"hello\"".into() },
-        ], &["due".into()]).unwrap();
+        let docs = build_bulk_field_documents(
+            "PVT_p",
+            &ids,
+            &[FieldValueUpdate::Text {
+                field_id: "notes".into(),
+                text: "@file\n\"hello\"".into(),
+            }],
+            &["due".into()],
+        )
+        .unwrap();
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].item_indices, [0, 0, 1, 1]);
-        assert!(docs[0].aliases.iter().all(|alias| alias.pointer == "/projectV2Item/id"));
+        assert!(docs[0]
+            .aliases
+            .iter()
+            .all(|alias| alias.pointer == "/projectV2Item/id"));
         assert_eq!(docs[0].args, GRAPHQL_INPUT_ARGS);
         let input: Value = serde_json::from_str(docs[0].input.as_deref().unwrap()).unwrap();
         assert_eq!(input["query"], "mutation($p:ID!,$i0:ID!,$f0:ID!,$v0:String!,$i1:ID!,$g1:ID!,$i2:ID!,$f2:ID!,$v2:String!,$i3:ID!,$g3:ID!){ a0: updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i0,fieldId:$f0,value:{text:$v0}}){projectV2Item{id}} a1: clearProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i1,fieldId:$g1}){projectV2Item{id}} a2: updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i2,fieldId:$f2,value:{text:$v2}}){projectV2Item{id}} a3: clearProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i3,fieldId:$g3}){projectV2Item{id}} }");
-        assert_eq!(input["variables"], json!({
-            "p":"PVT_p", "i0":"PVTI_z", "f0":"notes", "v0":"@file\n\"hello\"",
-            "i1":"PVTI_z", "g1":"due", "i2":"PVTI_a", "f2":"notes", "v2":"@file\n\"hello\"",
-            "i3":"PVTI_a", "g3":"due",
-        }));
+        assert_eq!(
+            input["variables"],
+            json!({
+                "p":"PVT_p", "i0":"PVTI_z", "f0":"notes", "v0":"@file\n\"hello\"",
+                "i1":"PVTI_z", "g1":"due", "i2":"PVTI_a", "f2":"notes", "v2":"@file\n\"hello\"",
+                "i3":"PVTI_a", "g3":"due",
+            })
+        );
     }
 
     #[test]
     fn bulk_field_chunks_split_an_items_operations_at_the_cap() {
         for (count, sizes) in [(1, vec![2]), (13, vec![25, 1])] {
             let ids: Vec<_> = (0..count).map(|n| format!("PVTI_{n}")).collect();
-            let docs = build_bulk_field_documents("PVT_p", &ids, &[], &["notes".into(), "due".into()]).unwrap();
-            assert_eq!(docs.iter().map(|doc| doc.item_indices.len()).collect::<Vec<_>>(), sizes);
-            assert_eq!(docs.iter().flat_map(|doc| doc.item_indices.iter().copied()).collect::<Vec<_>>(), (0..count).flat_map(|n| [n, n]).collect::<Vec<_>>());
+            let docs =
+                build_bulk_field_documents("PVT_p", &ids, &[], &["notes".into(), "due".into()])
+                    .unwrap();
+            assert_eq!(
+                docs.iter()
+                    .map(|doc| doc.item_indices.len())
+                    .collect::<Vec<_>>(),
+                sizes
+            );
+            assert_eq!(
+                docs.iter()
+                    .flat_map(|doc| doc.item_indices.iter().copied())
+                    .collect::<Vec<_>>(),
+                (0..count).flat_map(|n| [n, n]).collect::<Vec<_>>()
+            );
             for doc in &docs {
                 let input: Value = serde_json::from_str(doc.input.as_deref().unwrap()).unwrap();
                 assert_eq!(doc.args, GRAPHQL_INPUT_ARGS);
-                assert_eq!(input["query"].as_str().unwrap().matches("(input:").count(), doc.item_indices.len());
+                assert_eq!(
+                    input["query"].as_str().unwrap().matches("(input:").count(),
+                    doc.item_indices.len()
+                );
             }
             if count == 13 {
                 assert_eq!(docs[0].item_indices[24], 12);
@@ -2724,27 +2792,38 @@ mod tests {
 
         let ids = vec!["PVTI_z".into(), "PVTI_a".into(), "PVTI_z".into()];
         let docs = build_bulk_field_documents("PVT_p", &ids, &field_updates()[..2], &[]).unwrap();
-        let outcomes = run_bulk_documents_with(bulk_outcomes(&ids).unwrap(), docs, map_field_write_error, |args, input| {
-            assert_eq!(args, GRAPHQL_INPUT_ARGS);
-            assert!(input.is_some());
-            let mut data = json!({});
-            for n in 0..6 {
-                data[format!("a{n}")] = json!({"projectV2Item":{"id":"PVTI_ok"}});
-            }
-            data["a1"] = Value::Null;
-            std::future::ready(Ok(GhOutput {
-                stdout: serde_json::to_vec(&json!({"data":data,"errors":[
-                    {"path":["a1","projectV2Item"],"message":"gh: first failure"},
-                    {"path":["a1"],"message":"later failure"}
-                ]})).unwrap(),
-                stderr: "gh: first failure".into(), code: 1,
-            }))
-        }).await;
-        assert_eq!(serde_json::to_value(outcomes).unwrap(), json!({"outcomes":[
-            {"itemId":"PVTI_z","error":"first failure"},
-            {"itemId":"PVTI_a","error":null},
-            {"itemId":"PVTI_z","error":null}
-        ]}));
+        let outcomes = run_bulk_documents_with(
+            bulk_outcomes(&ids).unwrap(),
+            docs,
+            map_field_write_error,
+            |args, input| {
+                assert_eq!(args, GRAPHQL_INPUT_ARGS);
+                assert!(input.is_some());
+                let mut data = json!({});
+                for n in 0..6 {
+                    data[format!("a{n}")] = json!({"projectV2Item":{"id":"PVTI_ok"}});
+                }
+                data["a1"] = Value::Null;
+                std::future::ready(Ok(GhOutput {
+                    stdout: serde_json::to_vec(&json!({"data":data,"errors":[
+                        {"path":["a1","projectV2Item"],"message":"gh: first failure"},
+                        {"path":["a1"],"message":"later failure"}
+                    ]}))
+                    .unwrap(),
+                    stderr: "gh: first failure".into(),
+                    code: 1,
+                }))
+            },
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_value(outcomes).unwrap(),
+            json!({"outcomes":[
+                {"itemId":"PVTI_z","error":"first failure"},
+                {"itemId":"PVTI_a","error":null},
+                {"itemId":"PVTI_z","error":null}
+            ]})
+        );
     }
 
     #[tokio::test]
@@ -2754,7 +2833,8 @@ mod tests {
 
         let ids: Vec<_> = (0..14).map(|n| format!("PVTI_{n}")).collect();
         for transport_failure in [false, true] {
-            let docs = build_bulk_field_documents("PVT_p", &ids, &field_updates()[..2], &[]).unwrap();
+            let docs =
+                build_bulk_field_documents("PVT_p", &ids, &field_updates()[..2], &[]).unwrap();
             let mut calls = 0;
             let outcomes = run_bulk_documents_with(bulk_outcomes(&ids).unwrap(), docs, map_field_write_error, |args, input| {
                 assert_eq!(args, GRAPHQL_INPUT_ARGS);
@@ -2779,8 +2859,13 @@ mod tests {
             }).await;
             assert_eq!(calls, 2);
             for (n, outcome) in outcomes.outcomes.iter().enumerate() {
-                let expected = if transport_failure && n <= 12 { Some("connection reset") }
-                    else if !transport_failure && n == 12 { Some("first") } else { None };
+                let expected = if transport_failure && n <= 12 {
+                    Some("connection reset")
+                } else if !transport_failure && n == 12 {
+                    Some("first")
+                } else {
+                    None
+                };
                 assert_eq!(outcome.item_id, ids[n]);
                 assert_eq!(outcome.error.as_deref(), expected);
             }
@@ -2790,11 +2875,13 @@ mod tests {
     #[test]
     fn bulk_field_values_share_literal_builder_and_id_validation() {
         let id = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.=+/";
-        let docs = build_bulk_field_documents(id, &[id.into()], &field_updates(), &[id.into()]).unwrap();
+        let docs =
+            build_bulk_field_documents(id, &[id.into()], &field_updates(), &[id.into()]).unwrap();
         assert_eq!(docs[0].item_indices.len(), 7);
         let input: Value = serde_json::from_str(docs[0].input.as_deref().unwrap()).unwrap();
         assert!(!input["query"].as_str().unwrap().contains(id));
-        let single = build_set_item_field_values_args(id, id, &field_updates(), &[id.into()]).unwrap();
+        let single =
+            build_set_item_field_values_args(id, id, &field_updates(), &[id.into()]).unwrap();
         let single: Value = serde_json::from_str(&field_write_input(&single)).unwrap();
         for (key, value) in single["variables"].as_object().unwrap() {
             if key != "i" && key != "g0" {
@@ -2802,25 +2889,64 @@ mod tests {
             }
         }
         assert_eq!(input["variables"]["g6"], id);
-        assert!(input["query"].as_str().unwrap().contains("value:{number:0.0001}"));
+        assert!(input["query"]
+            .as_str()
+            .unwrap()
+            .contains("value:{number:0.0001}"));
         for invalid in ["", "bad\"id", "bad\\id", "bad\nid"] {
-            assert!(build_bulk_field_documents(invalid, &[id.into()], &[], &["notes".into()]).is_err());
-            assert!(build_bulk_field_documents(id, &[invalid.into()], &[], &["notes".into()]).is_err());
+            assert!(
+                build_bulk_field_documents(invalid, &[id.into()], &[], &["notes".into()]).is_err()
+            );
+            assert!(
+                build_bulk_field_documents(id, &[invalid.into()], &[], &["notes".into()]).is_err()
+            );
             assert!(build_bulk_field_documents(id, &[id.into()], &[], &[invalid.into()]).is_err());
         }
         for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(build_bulk_field_documents(id, &[id.into()], &[
-                FieldValueUpdate::Number { field_id: "points".into(), number },
-            ], &[]).is_err());
+            assert!(build_bulk_field_documents(
+                id,
+                &[id.into()],
+                &[FieldValueUpdate::Number {
+                    field_id: "points".into(),
+                    number
+                }],
+                &[]
+            )
+            .is_err());
         }
     }
 
     #[tokio::test]
     async fn bulk_field_empty_items_reject_and_empty_ops_skip_network() {
-        assert!(gh_set_items_field_values("missing".into(), "PVT_p".into(), vec![], vec![], vec![], None).await.is_err());
-        let outcomes = gh_set_items_field_values("missing".into(), "PVT_p".into(), vec!["PVTI_z".into()], vec![], vec![], None).await.unwrap();
-        assert_eq!(serde_json::to_value(outcomes).unwrap(), json!({"outcomes":[{"itemId":"PVTI_z","error":null}]}));
-        assert!(build_bulk_field_documents("PVT_p", &["PVTI_z".into()], &[], &[]).unwrap().is_empty());
+        assert!(gh_set_items_field_values(
+            "missing".into(),
+            "PVT_p".into(),
+            vec![],
+            vec![],
+            vec![],
+            None
+        )
+        .await
+        .is_err());
+        let outcomes = gh_set_items_field_values(
+            "missing".into(),
+            "PVT_p".into(),
+            vec!["PVTI_z".into()],
+            vec![],
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(outcomes).unwrap(),
+            json!({"outcomes":[{"itemId":"PVTI_z","error":null}]})
+        );
+        assert!(
+            build_bulk_field_documents("PVT_p", &["PVTI_z".into()], &[], &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -2833,14 +2959,20 @@ mod tests {
         let docs = build_bulk_field_documents(
             "PVT_p",
             &ids,
-            &[FieldValueUpdate::Text { field_id: "notes".into(), text: text.clone() }],
+            &[FieldValueUpdate::Text {
+                field_id: "notes".into(),
+                text: text.clone(),
+            }],
             &[],
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(docs.len(), 1);
         assert!(docs[0].input.as_ref().unwrap().encode_utf16().count() > 32_767);
         let mut calls = 0;
         let outcomes = run_bulk_documents_with(
-            bulk_outcomes(&ids).unwrap(), docs, map_field_write_error,
+            bulk_outcomes(&ids).unwrap(),
+            docs,
+            map_field_write_error,
             |args, input| {
                 calls += 1;
                 assert_eq!(args, ["api", "graphql", "--method", "POST", "--input", "-"]);
@@ -2856,12 +2988,14 @@ mod tests {
                 std::future::ready(Ok(GhOutput {
                     stdout: serde_json::to_vec(&json!({"data":data,"errors":[
                         {"path":["a1"],"message":"denied"}
-                    ]})).unwrap(),
+                    ]}))
+                    .unwrap(),
                     stderr: "gh: denied".into(),
                     code: 1,
                 }))
             },
-        ).await;
+        )
+        .await;
         assert_eq!(calls, 1);
         for (n, outcome) in outcomes.outcomes.iter().enumerate() {
             assert_eq!(outcome.item_id, ids[n]);
@@ -2874,23 +3008,48 @@ mod tests {
         for text in ["", "true", "123", "@file\n\"quoted\"=\\path"] {
             for options in [vec![], vec!["web".into(), "api".into()]] {
                 let mut updates = field_updates();
-                updates[0] = FieldValueUpdate::Text { field_id: "notes".into(), text: text.into() };
-                updates[4] = FieldValueUpdate::MultiSelect { field_id: "teams".into(), option_ids: options.clone() };
-                let args = build_set_item_field_values_args("PVT_p", "PVTI_z", &updates, &["clear".into()]).unwrap();
+                updates[0] = FieldValueUpdate::Text {
+                    field_id: "notes".into(),
+                    text: text.into(),
+                };
+                updates[4] = FieldValueUpdate::MultiSelect {
+                    field_id: "teams".into(),
+                    option_ids: options.clone(),
+                };
+                let args = build_set_item_field_values_args(
+                    "PVT_p",
+                    "PVTI_z",
+                    &updates,
+                    &["clear".into()],
+                )
+                .unwrap();
                 let input: Value = serde_json::from_str(&field_write_input(&args)).unwrap();
-                assert_eq!(input["query"], args.last().unwrap().strip_prefix("query=").unwrap());
-                assert_eq!(input["variables"], json!({
-                    "p":"PVT_p", "i":"PVTI_z", "f0":"notes", "v0":text,
-                    "f1":"points", "f2":"due", "v2":"2027-01-01",
-                    "f3":"status", "v3":"done", "f4":"teams", "v4":options,
-                    "f5":"sprint", "v5":"past", "g0":"clear",
-                }));
-                let docs = build_bulk_field_documents("PVT_p", &["PVTI_z".into()], &updates, &[]).unwrap();
+                assert_eq!(
+                    input["query"],
+                    args.last().unwrap().strip_prefix("query=").unwrap()
+                );
+                assert_eq!(
+                    input["variables"],
+                    json!({
+                        "p":"PVT_p", "i":"PVTI_z", "f0":"notes", "v0":text,
+                        "f1":"points", "f2":"due", "v2":"2027-01-01",
+                        "f3":"status", "v3":"done", "f4":"teams", "v4":options,
+                        "f5":"sprint", "v5":"past", "g0":"clear",
+                    })
+                );
+                let docs =
+                    build_bulk_field_documents("PVT_p", &["PVTI_z".into()], &updates, &[]).unwrap();
                 let bulk: Value = serde_json::from_str(docs[0].input.as_deref().unwrap()).unwrap();
                 assert_eq!(docs[0].args, GRAPHQL_INPUT_ARGS);
                 for n in 0..updates.len() {
-                    assert_eq!(bulk["variables"][format!("f{n}")], input["variables"][format!("f{n}")]);
-                    assert_eq!(bulk["variables"][format!("v{n}")], input["variables"][format!("v{n}")]);
+                    assert_eq!(
+                        bulk["variables"][format!("f{n}")],
+                        input["variables"][format!("f{n}")]
+                    );
+                    assert_eq!(
+                        bulk["variables"][format!("v{n}")],
+                        input["variables"][format!("v{n}")]
+                    );
                 }
             }
         }
@@ -2901,14 +3060,25 @@ mod tests {
         let text = "@file\n\"quoted\" \\path=value ".repeat(2000);
         assert!(text.encode_utf16().count() > 32_767);
         let args = build_set_item_field_values_args(
-            "PVT_p", "PVTI_z",
-            &[FieldValueUpdate::Text { field_id: "notes".into(), text: text.clone() }],
+            "PVT_p",
+            "PVTI_z",
+            &[FieldValueUpdate::Text {
+                field_id: "notes".into(),
+                text: text.clone(),
+            }],
             &[],
-        ).unwrap();
+        )
+        .unwrap();
         let input: Value = serde_json::from_str(&field_write_input(&args)).unwrap();
         assert_eq!(input["variables"]["v0"], text);
-        assert_eq!(input["query"], args.last().unwrap().strip_prefix("query=").unwrap());
-        assert_eq!(GRAPHQL_INPUT_ARGS, ["api", "graphql", "--method", "POST", "--input", "-"]);
+        assert_eq!(
+            input["query"],
+            args.last().unwrap().strip_prefix("query=").unwrap()
+        );
+        assert_eq!(
+            GRAPHQL_INPUT_ARGS,
+            ["api", "graphql", "--method", "POST", "--input", "-"]
+        );
     }
 
     fn issue_updates() -> Vec<IssueFieldValueUpdate> {

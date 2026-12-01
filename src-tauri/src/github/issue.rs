@@ -149,8 +149,7 @@ pub struct IssueInfo {
     pub labels: Vec<PrListLabel>,
 }
 
-const ISSUE_LIST_FIELDS: &str =
-    "number,url,title,state,author,labels,createdAt,updatedAt";
+const ISSUE_LIST_FIELDS: &str = "number,url,title,state,author,labels,createdAt,updatedAt";
 
 /// What an EMPTY filtered issue page means, given the disabled-issues probe's result.
 /// A probe that succeeded proves the tracker exists, so the empty page is a real "no
@@ -180,7 +179,8 @@ pub async fn gh_issue_list(
     // Resolve the lens slug so a fork lists the chosen repo's issues (a bare
     // `gh issue list` on a fork auto-resolves to the upstream repo).
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
-    if let Some(q) = crate::github::pr_search::search_query(&slug, false, &state, filter.as_ref())? {
+    if let Some(q) = crate::github::pr_search::search_query(&slug, false, &state, filter.as_ref())?
+    {
         let rows = crate::github::pr_search::filtered_issue_list(&repo_path, &q, limit).await?;
         if !rows.is_empty() {
             return Ok(rows);
@@ -193,8 +193,8 @@ pub async fn gh_issue_list(
         let probe = run_gh(
             Some(&repo_path),
             &[
-                "issue", "list", "--repo", &slug, "--state", &state, "--json", "number",
-                "--limit", "1",
+                "issue", "list", "--repo", &slug, "--state", &state, "--json", "number", "--limit",
+                "1",
             ],
             GH_TIMEOUT,
         )
@@ -203,10 +203,24 @@ pub async fn gh_issue_list(
     }
     let mut args: Vec<&str> = match state.as_str() {
         "open" => vec![
-            "issue", "list", "--repo", &slug, "--state", "open", "--json", ISSUE_LIST_FIELDS,
+            "issue",
+            "list",
+            "--repo",
+            &slug,
+            "--state",
+            "open",
+            "--json",
+            ISSUE_LIST_FIELDS,
         ],
         "closed" => vec![
-            "issue", "list", "--repo", &slug, "--state", "closed", "--json", ISSUE_LIST_FIELDS,
+            "issue",
+            "list",
+            "--repo",
+            &slug,
+            "--state",
+            "closed",
+            "--json",
+            ISSUE_LIST_FIELDS,
         ],
         _ => {
             return Err(AppError::InvalidArgument(format!(
@@ -352,7 +366,15 @@ pub async fn gh_issue_view(
     // concurrently so the lock state adds no extra round-trip latency.
     let n = number.to_string();
     let issue_path = format!("repos/{slug}/issues/{number}");
-    let view_args = ["issue", "view", &n, "--repo", &slug, "--json", ISSUE_VIEW_FIELDS];
+    let view_args = [
+        "issue",
+        "view",
+        &n,
+        "--repo",
+        &slug,
+        "--json",
+        ISSUE_VIEW_FIELDS,
+    ];
     // Unchanged issues revalidate with a 304, which costs no rate budget.
     // Keep the GET unshaped: --jq would bypass the conditional layer.
     let lock_args = issue_lock_args(&issue_path);
@@ -362,7 +384,9 @@ pub async fn gh_issue_view(
     );
     // Same disabled-issues remap as `gh_issue_list`, plus the version-floor remap:
     // this read requests fields older gh builds don't have.
-    let out = view_res.map_err(map_issues_disabled).map_err(map_gh_too_old)?;
+    let out = view_res
+        .map_err(map_issues_disabled)
+        .map_err(map_gh_too_old)?;
     let raw: RawIssue = serde_json::from_str(&out.stdout_lossy())
         .map_err(|e| gh_unreadable("the issue", format!("could not parse gh issue view: {e}")))?;
     let lock = issue_lock_outcome(lock_res);
@@ -847,9 +871,8 @@ pub async fn gh_issue_set_milestone(
         Some(m) => serde_json::json!(m),
         None => serde_json::Value::Null,
     };
-    let input =
-        serde_json::to_string(&serde_json::json!({ "milestone": milestone_value }))
-            .map_err(|e| AppError::Gh(format!("could not encode milestone: {e}")))?;
+    let input = serde_json::to_string(&serde_json::json!({ "milestone": milestone_value }))
+        .map_err(|e| AppError::Gh(format!("could not encode milestone: {e}")))?;
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let endpoint = format!("repos/{slug}/issues/{number}");
     run_gh_input(
@@ -1292,7 +1315,11 @@ pub async fn gh_issue_lock(
     Ok(())
 }
 
-pub async fn gh_issue_unlock(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn gh_issue_unlock(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
     let n = number.to_string();
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     run_gh(
@@ -1369,14 +1396,7 @@ pub async fn gh_issue_reactions(
 fn validate_reaction_content(content: &str) -> AppResult<()> {
     if matches!(
         content,
-        "THUMBS_UP"
-            | "THUMBS_DOWN"
-            | "LAUGH"
-            | "HOORAY"
-            | "CONFUSED"
-            | "HEART"
-            | "ROCKET"
-            | "EYES"
+        "THUMBS_UP" | "THUMBS_DOWN" | "LAUGH" | "HOORAY" | "CONFUSED" | "HEART" | "ROCKET" | "EYES"
     ) {
         Ok(())
     } else {
@@ -1476,7 +1496,11 @@ pub async fn gh_issue_transfer(
 
 /// Permanently deletes an issue (requires admin/triage; gh confirms the error
 /// when the user lacks permission). `--yes` skips gh's interactive prompt.
-pub async fn gh_issue_delete(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn gh_issue_delete(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
     let n = number.to_string();
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let result = run_gh(
@@ -1607,7 +1631,9 @@ pub async fn gh_issue_add_sub_issue(
     let n = sub_number.to_string();
     let id_out = run_gh(
         Some(&repo_path),
-        &["issue", "view", &n, "--repo", &slug, "--json", "id", "-q", ".id"],
+        &[
+            "issue", "view", &n, "--repo", &slug, "--json", "id", "-q", ".id",
+        ],
         GH_TIMEOUT,
     )
     .await?;
@@ -1938,9 +1964,7 @@ pub async fn gh_issue_create_linked_branch(
     let oid = oid_val
         .pointer("/data/repository/defaultBranchRef/target/oid")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            AppError::Gh("could not determine the default branch commit".into())
-        })?;
+        .ok_or_else(|| AppError::Gh("could not determine the default branch commit".into()))?;
 
     run_gh(
         Some(&repo_path),
@@ -2976,11 +3000,17 @@ pub(crate) mod tests {
     #[test]
     fn issue_set_type_args_switches_shape_never_sends_both() {
         let typed = issue_set_type_args("o/r", "7", Some("bug"));
-        assert_eq!(typed, ["issue", "edit", "7", "--repo", "o/r", "--type", "bug"]);
+        assert_eq!(
+            typed,
+            ["issue", "edit", "7", "--repo", "o/r", "--type", "bug"]
+        );
 
         for cleared in [None, Some(""), Some("   ")] {
             let args = issue_set_type_args("o/r", "7", cleared);
-            assert_eq!(args, ["issue", "edit", "7", "--repo", "o/r", "--remove-type"]);
+            assert_eq!(
+                args,
+                ["issue", "edit", "7", "--repo", "o/r", "--remove-type"]
+            );
         }
     }
 
@@ -2991,7 +3021,9 @@ pub(crate) mod tests {
             "the 'theBGuy/biome' repository has disabled issues"
         ));
         // Match is case-insensitive (gh capitalization can drift).
-        assert!(is_issues_disabled("The 'a/b' repository HAS DISABLED ISSUES"));
+        assert!(is_issues_disabled(
+            "The 'a/b' repository HAS DISABLED ISSUES"
+        ));
     }
 
     #[test]

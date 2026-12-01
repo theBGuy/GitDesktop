@@ -785,7 +785,11 @@ impl ForgeUserList {
 /// for the TS mirror (`src/lib/git/types/timeline.ts`): without it `Merged.commit_oid`
 /// reaches TS as `undefined` and a merged PR silently loses its merge commit.
 #[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ForgeTimelineEventOut {
     /// `HeadRefForcePushedEvent` — the head branch was force-pushed.
     ForcePushed {

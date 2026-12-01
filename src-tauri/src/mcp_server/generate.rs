@@ -410,7 +410,9 @@ fn extract_issue_numbers(text: &str) -> Vec<u64> {
         let mut any = false;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             any = true;
-            value = value.checked_mul(10)?.checked_add((bytes[i] - b'0') as u64)?;
+            value = value
+                .checked_mul(10)?
+                .checked_add((bytes[i] - b'0') as u64)?;
             i += 1;
         }
         if any {
@@ -535,7 +537,10 @@ fn extract_jira_keys(text: &str, project_key: &str) -> Vec<String> {
                     let next = bytes.get(j).copied();
                     let letter_suffix = next.is_some_and(|b| b.is_ascii_alphabetic());
                     let dot_digit = next == Some(b'.')
-                        && bytes.get(j + 1).copied().is_some_and(|b| b.is_ascii_digit());
+                        && bytes
+                            .get(j + 1)
+                            .copied()
+                            .is_some_and(|b| b.is_ascii_digit());
                     if !letter_suffix && !dot_digit {
                         // Canonical upper-case key so `myt-2` and `MYT-2` dedupe.
                         let key = text[i..j].to_ascii_uppercase();
@@ -1002,8 +1007,12 @@ fn assemble_pr_recipe(p: PrPieces) -> Recipe {
 
     // Real candidate issues (defensive cap, mirrored TS-side). Empty ⇒ the ban
     // stands, no `## Related issues` section, unchanged note.
-    let candidates: Vec<&IssueCandidate> =
-        p.candidate_issues.iter().filter(|c| c.number > 0).take(RELATED_ISSUE_CAP).collect();
+    let candidates: Vec<&IssueCandidate> = p
+        .candidate_issues
+        .iter()
+        .filter(|c| c.number > 0)
+        .take(RELATED_ISSUE_CAP)
+        .collect();
     let has_candidates = !candidates.is_empty();
 
     // Jira candidates (Bitbucket + linked project). Mention-only, and native
@@ -1510,13 +1519,12 @@ impl GitDesktopMcp {
         // deprecated, so `candidate_issues` is always empty there) but a linked Jira
         // project, gather Jira candidates for a mention-only `Relates:` variant.
         // Best-effort: never fails the recipe. Mutually exclusive with the native list.
-        let jira_candidates = if candidate_issues.is_empty()
-            && provider.as_deref() == Some("bitbucket")
-        {
-            self.gather_jira_candidates(&head, &commit_subjects).await
-        } else {
-            Vec::new()
-        };
+        let jira_candidates =
+            if candidate_issues.is_empty() && provider.as_deref() == Some("bitbucket") {
+                self.gather_jira_candidates(&head, &commit_subjects).await
+            } else {
+                Vec::new()
+            };
 
         let repo_instructions = self.repo_instructions().await?;
 
@@ -1552,16 +1560,15 @@ impl GitDesktopMcp {
 
         // The open-issue page (origin-pinned, like the labels fetch: `lens = None`).
         // On any error (incl. Bitbucket's issues-disabled), there are no candidates.
-        let open_page: Vec<crate::github::issue::IssueInfo> =
-            crate::forge::forge_issue_list(
-                self.repo.clone(),
-                "open".to_string(),
-                Some(50),
-                None,
-                None,
-            )
-            .await
-            .unwrap_or_default();
+        let open_page: Vec<crate::github::issue::IssueInfo> = crate::forge::forge_issue_list(
+            self.repo.clone(),
+            "open".to_string(),
+            Some(50),
+            None,
+            None,
+        )
+        .await
+        .unwrap_or_default();
 
         let github = extracted
             .iter()
@@ -1764,63 +1771,62 @@ impl GitDesktopMcp {
         let tree_pattern_hidden = tree.pattern_hidden() > 0;
 
         // Nothing in progress → name the branch after what it has already committed.
-        let (diff, untracked_paths, commit_subjects, hidden) = if diff.files.is_empty()
-            && untracked_paths.is_empty()
-        {
-            // Resolve the base HERE, not above: only this path uses it, and the
-            // working-tree path shouldn't pay for its ref probes. That path also
-            // deliberately takes no commit subjects — they'd describe the CURRENT
-            // branch, biasing the name toward the parent branch's story.
-            let Some(base) = committed_base_ref(&self.repo).await else {
-                let msg = if tree_pattern_hidden {
-                    "All in-progress changes match the AI ignore patterns — nothing to name a \
+        let (diff, untracked_paths, commit_subjects, hidden) =
+            if diff.files.is_empty() && untracked_paths.is_empty() {
+                // Resolve the base HERE, not above: only this path uses it, and the
+                // working-tree path shouldn't pay for its ref probes. That path also
+                // deliberately takes no commit subjects — they'd describe the CURRENT
+                // branch, biasing the name toward the parent branch's story.
+                let Some(base) = committed_base_ref(&self.repo).await else {
+                    let msg = if tree_pattern_hidden {
+                        "All in-progress changes match the AI ignore patterns — nothing to name a \
                      branch after."
-                } else if tree.unreadable > 0 {
-                    "The only in-progress changes are files whose names aren't readable text — \
+                    } else if tree.unreadable > 0 {
+                        "The only in-progress changes are files whose names aren't readable text — \
                      nothing to name a branch after."
-                } else {
-                    "No in-progress changes, and no default branch to compare committed work \
+                    } else {
+                        "No in-progress changes, and no default branch to compare committed work \
                      against."
+                    };
+                    let suffix = if tree_pattern_hidden && tree.unreadable > 0 {
+                        UNREADABLE_NOTE
+                    } else {
+                        ""
+                    };
+                    return Err(McpError::invalid_request(format!("{msg}{suffix}"), None));
                 };
-                let suffix = if tree_pattern_hidden && tree.unreadable > 0 {
-                    UNREADABLE_NOTE
-                } else {
-                    ""
+                let CommittedBase {
+                    rev: base_rev,
+                    label: base,
+                } = base;
+                let committed = crate::git::compare::git_branch_diff(
+                    self.repo.clone(),
+                    base_rev.clone(),
+                    "HEAD".to_string(),
+                    Some(RAW_DIFF_MAX_BYTES),
+                    Some(exclude),
+                )
+                .await
+                .map_err(app_err)?;
+                let committed_counts = HiddenCounts {
+                    excluded: committed.excluded_files,
+                    unreadable: committed.unreadable_files,
                 };
-                return Err(McpError::invalid_request(format!("{msg}{suffix}"), None));
+                if committed.files.is_empty() && committed.text.is_empty() {
+                    return Err(McpError::invalid_request(
+                        committed_fallback_empty_message(&base, tree, committed_counts),
+                        None,
+                    ));
+                }
+                // Fold the working tree's hidden files into the committed diff's
+                // disclosure — they're also changes the model can't see (mirrors the TS
+                // fallback). The sum is an UPPER BOUND: a file hidden in both diffs is
+                // counted twice, and over-disclosing is the safe direction here.
+                let subjects = branch_commit_subjects(&self.repo, &base_rev).await;
+                (committed, Vec::new(), subjects, committed_counts.plus(tree))
+            } else {
+                (diff, untracked_paths, Vec::new(), tree)
             };
-            let CommittedBase {
-                rev: base_rev,
-                label: base,
-            } = base;
-            let committed = crate::git::compare::git_branch_diff(
-                self.repo.clone(),
-                base_rev.clone(),
-                "HEAD".to_string(),
-                Some(RAW_DIFF_MAX_BYTES),
-                Some(exclude),
-            )
-            .await
-            .map_err(app_err)?;
-            let committed_counts = HiddenCounts {
-                excluded: committed.excluded_files,
-                unreadable: committed.unreadable_files,
-            };
-            if committed.files.is_empty() && committed.text.is_empty() {
-                return Err(McpError::invalid_request(
-                    committed_fallback_empty_message(&base, tree, committed_counts),
-                    None,
-                ));
-            }
-            // Fold the working tree's hidden files into the committed diff's
-            // disclosure — they're also changes the model can't see (mirrors the TS
-            // fallback). The sum is an UPPER BOUND: a file hidden in both diffs is
-            // counted twice, and over-disclosing is the safe direction here.
-            let subjects = branch_commit_subjects(&self.repo, &base_rev).await;
-            (committed, Vec::new(), subjects, committed_counts.plus(tree))
-        } else {
-            (diff, untracked_paths, Vec::new(), tree)
-        };
 
         let branches = crate::git::branches::git_branches(self.repo.clone())
             .await
@@ -2451,7 +2457,8 @@ mod tests {
         );
         // Both quoted.
         assert_eq!(
-            header_new_path("diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\"").as_deref(),
+            header_new_path("diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\"")
+                .as_deref(),
             Some("caf\\303\\251.txt")
         );
         // A path containing " b/" resolves on the LAST separator — a pinned
@@ -2728,10 +2735,7 @@ mod tests {
             excluded_files: 2,
             unreadable: 0,
             recent_branches: vec!["feature/a".to_string()],
-            commit_subjects: vec![
-                "fix: newest".to_string(),
-                "feat: older".to_string(),
-            ],
+            commit_subjects: vec!["fix: newest".to_string(), "feat: older".to_string()],
             repo_instructions: None,
             global_instructions: String::new(),
         });
@@ -2801,7 +2805,9 @@ mod tests {
             recipe.prompt
         );
         assert!(
-            !recipe.prompt.contains("hidden by the user's AI ignore rules"),
+            !recipe
+                .prompt
+                .contains("hidden by the user's AI ignore rules"),
             "no pattern hid anything here:\n{}",
             recipe.prompt
         );
@@ -2822,7 +2828,9 @@ mod tests {
             repo_instructions: None,
             global_instructions: String::new(),
         });
-        assert!(!recipe.prompt.contains("hidden by the user's AI ignore rules"));
+        assert!(!recipe
+            .prompt
+            .contains("hidden by the user's AI ignore rules"));
         assert!(!recipe.prompt.contains("aren't readable text"));
     }
 
@@ -2951,7 +2959,11 @@ mod tests {
         // side's are already in the sentence.
         let shared = msg(counts(3, 1), counts(1, 1));
         assert!(shared.ends_with(UNREADABLE_NOTE), "{shared}");
-        assert_eq!(shared.matches("aren't readable text").count(), 2, "{shared}");
+        assert_eq!(
+            shared.matches("aren't readable text").count(),
+            2,
+            "{shared}"
+        );
         assert_eq!(
             msg(counts(0, 0), counts(0, 0)),
             "No in-progress changes, and no committed changes vs main — nothing to name a \
@@ -3095,10 +3107,7 @@ mod tests {
             commit_subjects: vec![],
             base_branch: "main".to_string(),
             head_branch: "topic".to_string(),
-            available_labels: vec![
-                ("bug".to_string(), None),
-                ("  ".to_string(), None),
-            ],
+            available_labels: vec![("bug".to_string(), None), ("  ".to_string(), None)],
             candidate_issues: vec![],
             jira_candidates: vec![],
             repo_instructions: None,
@@ -3313,7 +3322,11 @@ mod tests {
             candidate_issues: vec![
                 candidate(123, "Fix crash", "OPEN"),
                 candidate(7, "", "CLOSED"),
-                candidate(45, "Overlong title that should be capped ".repeat(10).trim(), "OPEN"),
+                candidate(
+                    45,
+                    "Overlong title that should be capped ".repeat(10).trim(),
+                    "OPEN",
+                ),
             ],
             jira_candidates: vec![],
             repo_instructions: None,
@@ -3369,10 +3382,12 @@ mod tests {
         });
         // The GitLab ban line uses "issue or MR numbers"; after the swap the relaxed
         // MR-worded line is present and neither ban form remains.
-        assert!(recipe
-            .system
-            .contains("the ONLY issue references you may make are the final Closes:/Relates: lines"));
-        assert!(recipe.system.contains("issue or MR numbers, tickets, milestones, or external links in the description body"));
+        assert!(recipe.system.contains(
+            "the ONLY issue references you may make are the final Closes:/Relates: lines"
+        ));
+        assert!(recipe.system.contains(
+            "issue or MR numbers, tickets, milestones, or external links in the description body"
+        ));
         assert!(!recipe
             .system
             .contains("NEVER reference issue or MR numbers"));
@@ -3381,8 +3396,9 @@ mod tests {
 
     #[test]
     fn pr_recipe_candidates_capped_at_eight() {
-        let candidate_issues: Vec<IssueCandidate> =
-            (1..=9).map(|n| candidate(n, &format!("Issue {n}"), "OPEN")).collect();
+        let candidate_issues: Vec<IssueCandidate> = (1..=9)
+            .map(|n| candidate(n, &format!("Issue {n}"), "OPEN"))
+            .collect();
         let recipe = assemble_pr_recipe(PrPieces {
             diff_text: String::new(),
             diff_truncated: false,
@@ -3408,10 +3424,16 @@ mod tests {
 
     #[test]
     fn render_issue_line_forms() {
-        assert_eq!(render_issue_line(123, "Fix crash", "OPEN"), "- #123 — Fix crash");
+        assert_eq!(
+            render_issue_line(123, "Fix crash", "OPEN"),
+            "- #123 — Fix crash"
+        );
         assert_eq!(render_issue_line(7, "", "CLOSED"), "- #7 (closed)");
         assert_eq!(render_issue_line(7, "   ", "CLOSED"), "- #7 (closed)");
-        assert_eq!(render_issue_line(8, "Done", "CLOSED"), "- #8 (closed) — Done");
+        assert_eq!(
+            render_issue_line(8, "Done", "CLOSED"),
+            "- #8 (closed) — Done"
+        );
         // Case-insensitive closed check.
         assert_eq!(render_issue_line(9, "x", "closed"), "- #9 (closed) — x");
         // 140-char title cap.
@@ -3473,9 +3495,15 @@ mod tests {
 
     #[test]
     fn render_jira_line_forms() {
-        assert_eq!(render_jira_line("MYT-1", "Fix login", "new"), "- MYT-1 — Fix login");
+        assert_eq!(
+            render_jira_line("MYT-1", "Fix login", "new"),
+            "- MYT-1 — Fix login"
+        );
         // Done marker (case-insensitive).
-        assert_eq!(render_jira_line("MYT-2", "Ship it", "done"), "- MYT-2 (done) — Ship it");
+        assert_eq!(
+            render_jira_line("MYT-2", "Ship it", "done"),
+            "- MYT-2 (done) — Ship it"
+        );
         assert_eq!(render_jira_line("MYT-3", "x", "DONE"), "- MYT-3 (done) — x");
         // Bare key when the summary is empty (no dangling ` — `).
         assert_eq!(render_jira_line("MYT-4", "", "new"), "- MYT-4");
@@ -3744,7 +3772,10 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "seed\n").unwrap();
         git(&repo_s, &["add", "-A"]).await;
         git(&repo_s, &["commit", "-qm", "seed"]).await;
-        let base_sha = git(&repo_s, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let base_sha = git(&repo_s, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
 
         // Nothing on top of the base yet.
         assert!(
@@ -3860,7 +3891,9 @@ mod tests {
             recipe.prompt
         );
         assert!(
-            !recipe.prompt.contains("hidden by the user's AI ignore rules"),
+            !recipe
+                .prompt
+                .contains("hidden by the user's AI ignore rules"),
             "no pattern hid anything here:\n{}",
             recipe.prompt
         );

@@ -239,18 +239,33 @@ mod tests {
 
     #[test]
     fn normalize_accepts_the_three_bot_login_shapes() {
-        assert_eq!(normalize_bot_login("app/dependabot").as_deref(), Some("dependabot"));
-        assert_eq!(normalize_bot_login("dependabot[bot]").as_deref(), Some("dependabot"));
-        assert_eq!(normalize_bot_login("dependabot").as_deref(), Some("dependabot"));
+        assert_eq!(
+            normalize_bot_login("app/dependabot").as_deref(),
+            Some("dependabot")
+        );
+        assert_eq!(
+            normalize_bot_login("dependabot[bot]").as_deref(),
+            Some("dependabot")
+        );
+        assert_eq!(
+            normalize_bot_login("dependabot").as_deref(),
+            Some("dependabot")
+        );
         // Both prefix and suffix together.
-        assert_eq!(normalize_bot_login("app/renovate[bot]").as_deref(), Some("renovate"));
+        assert_eq!(
+            normalize_bot_login("app/renovate[bot]").as_deref(),
+            Some("renovate")
+        );
         // Hyphens are valid mid-name (github-actions).
         assert_eq!(
             normalize_bot_login("github-actions[bot]").as_deref(),
             Some("github-actions")
         );
         // Surrounding whitespace is trimmed.
-        assert_eq!(normalize_bot_login("  dependabot[bot]  ").as_deref(), Some("dependabot"));
+        assert_eq!(
+            normalize_bot_login("  dependabot[bot]  ").as_deref(),
+            Some("dependabot")
+        );
     }
 
     #[test]
@@ -268,18 +283,29 @@ mod tests {
         // Over-long (>39 chars after stripping).
         assert_eq!(normalize_bot_login(&"a".repeat(40)), None);
         // 39 is the boundary and allowed.
-        assert_eq!(normalize_bot_login(&"a".repeat(39)).as_deref(), Some("a".repeat(39).as_str()));
+        assert_eq!(
+            normalize_bot_login(&"a".repeat(39)).as_deref(),
+            Some("a".repeat(39).as_str())
+        );
     }
 
     #[test]
     fn trusted_url_gate_accepts_only_https_github_hosts() {
-        assert!(is_trusted_avatar_url("https://avatars.githubusercontent.com/in/29110?v=4"));
-        assert!(is_trusted_avatar_url("https://github.com/dependabot.png?size=48"));
+        assert!(is_trusted_avatar_url(
+            "https://avatars.githubusercontent.com/in/29110?v=4"
+        ));
+        assert!(is_trusted_avatar_url(
+            "https://github.com/dependabot.png?size=48"
+        ));
         assert!(is_trusted_avatar_url("https://githubusercontent.com/x"));
         // Wrong scheme.
-        assert!(!is_trusted_avatar_url("http://avatars.githubusercontent.com/in/1"));
+        assert!(!is_trusted_avatar_url(
+            "http://avatars.githubusercontent.com/in/1"
+        ));
         // Look-alike / attacker host (suffix without the dot boundary).
-        assert!(!is_trusted_avatar_url("https://evilgithubusercontent.com/x"));
+        assert!(!is_trusted_avatar_url(
+            "https://evilgithubusercontent.com/x"
+        ));
         assert!(!is_trusted_avatar_url("https://github.com.evil.com/x"));
         assert!(!is_trusted_avatar_url("https://evil.com/x"));
         // Empty.
@@ -335,6 +361,8 @@ mod tests {
     fn parse_tolerates_a_malformed_body() {
         // The 409/empty-repo body (an object, not an array) or any junk → no avatars.
         assert!(parse_commit_author_avatars("").is_empty());
-        assert!(parse_commit_author_avatars(r#"{"message":"Git Repository is empty."}"#).is_empty());
+        assert!(
+            parse_commit_author_avatars(r#"{"message":"Git Repository is empty."}"#).is_empty()
+        );
     }
 }

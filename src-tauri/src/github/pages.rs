@@ -55,12 +55,8 @@ fn pages_get_outcome(result: AppResult<GhOutput>) -> AppResult<Option<PagesInfo>
             GhFailure::NotFound | GhFailure::Answered => Ok(None),
         };
     }
-    let v: Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
-        gh_unreadable(
-            "the Pages settings",
-            format!("could not parse pages: {e}"),
-        )
-    })?;
+    let v: Value = serde_json::from_str(&out.stdout_lossy())
+        .map_err(|e| gh_unreadable("the Pages settings", format!("could not parse pages: {e}")))?;
     let str_at = |ptr: &str| {
         v.pointer(ptr)
             .and_then(Value::as_str)
@@ -254,7 +250,10 @@ mod tests {
             "HTTP 404: Not Found (https://api.github.com/repos/acme/http-proxy/pages)",
         ] {
             assert!(
-                matches!(pages_get_outcome(Ok(pages_fixture(1, "", stderr))), Ok(None)),
+                matches!(
+                    pages_get_outcome(Ok(pages_fixture(1, "", stderr))),
+                    Ok(None)
+                ),
                 "{stderr}"
             );
         }

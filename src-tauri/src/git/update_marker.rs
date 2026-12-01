@@ -1533,11 +1533,15 @@ mod tests {
             "an un-overridden test must never resolve the real worktree root"
         );
         let state = AppState::default();
-        assert!(refuse_if_branch_updating(&state, "C:/repos/app", "feature").await.is_ok());
-        assert!(refuse_if_any_updating(&state, "C:/repos/app").await.is_ok());
-        assert!(refuse_if_branch_updating_no_heal(&state, "C:/repos/app", "feature")
+        assert!(refuse_if_branch_updating(&state, "C:/repos/app", "feature")
             .await
             .is_ok());
+        assert!(refuse_if_any_updating(&state, "C:/repos/app").await.is_ok());
+        assert!(
+            refuse_if_branch_updating_no_heal(&state, "C:/repos/app", "feature")
+                .await
+                .is_ok()
+        );
     }
 
     /// The cached variant resolves through the SAME test seam, so every guard test in

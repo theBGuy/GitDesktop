@@ -828,9 +828,9 @@ pub async fn git_diff_file(
     // a genuine U+FFFD is valid UTF-8, and a bad byte past the cut still counts.
     let undecodable = std::str::from_utf8(&out.stdout).is_err();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let is_binary = text.lines().any(|l| {
-        l.starts_with("Binary files ") && l.ends_with(" differ")
-    });
+    let is_binary = text
+        .lines()
+        .any(|l| l.starts_with("Binary files ") && l.ends_with(" differ"));
     let (text, is_truncated) = truncate_at_char_boundary(text, VIEWER_MAX_BYTES);
 
     Ok(FileDiff {
@@ -2273,7 +2273,9 @@ mod tests {
             .unwrap();
 
         // No excludes → everything staged is present, nothing reported hidden.
-        let all = git_staged_diff(repo.clone(), None, None, None).await.unwrap();
+        let all = git_staged_diff(repo.clone(), None, None, None)
+            .await
+            .unwrap();
         assert_eq!(all.files.len(), 3);
         assert_eq!(all.excluded_files, 0);
 
@@ -3408,7 +3410,8 @@ mod tests {
         );
     }
 
-    const FILE_HEADER: &str = "diff --git a/f.txt b/f.txt\nindex 000..111 100644\n--- a/f.txt\n+++ b/f.txt\n";
+    const FILE_HEADER: &str =
+        "diff --git a/f.txt b/f.txt\nindex 000..111 100644\n--- a/f.txt\n+++ b/f.txt\n";
 
     fn sel(side: Side, line: u32) -> SelectedLine {
         SelectedLine { side, line }
@@ -3520,7 +3523,9 @@ mod tests {
         .await
         .unwrap();
 
-        let staged = git(vec!["diff", "--cached", "--no-color"]).await.stdout_lossy();
+        let staged = git(vec!["diff", "--cached", "--no-color"])
+            .await
+            .stdout_lossy();
         let unstaged = git(vec!["diff", "--no-color"]).await.stdout_lossy();
         assert!(staged.contains("NEW A"));
         assert!(!staged.contains("NEW B"));
@@ -3647,7 +3652,9 @@ mod tests {
         git(vec!["add", "file.txt"]).await;
         let worktree_before = std::fs::read(&file).unwrap();
 
-        let diff = git(vec!["diff", "--cached", "--no-color"]).await.stdout_lossy();
+        let diff = git(vec!["diff", "--cached", "--no-color"])
+            .await
+            .stdout_lossy();
         // Pinned so a context merge can never quietly turn this into one hunk.
         assert_eq!(
             diff.lines().filter(|l| l.starts_with("@@")).count(),
@@ -3658,7 +3665,14 @@ mod tests {
         let patch = build_partial_patch(&diff, &[sel(Side::Old, 3), sel(Side::New, 25)], true);
         run_git_input(
             Some(&repo),
-            &["apply", "--whitespace=nowarn", "--recount", "--cached", "--reverse", "-"],
+            &[
+                "apply",
+                "--whitespace=nowarn",
+                "--recount",
+                "--cached",
+                "--reverse",
+                "-",
+            ],
             Some(&patch),
             TEST_GIT_HANG_GUARD,
         )
@@ -3731,7 +3745,11 @@ mod tests {
         let diff = git(vec!["diff", "--no-color"]).await.stdout_lossy();
         let first_hunk_at = diff.find("\n@@").unwrap() + 1;
         let second_hunk_at = diff[first_hunk_at..].find("\n@@").unwrap() + first_hunk_at + 1;
-        let patch = format!("{}{}", &diff[..first_hunk_at], &diff[first_hunk_at..second_hunk_at]);
+        let patch = format!(
+            "{}{}",
+            &diff[..first_hunk_at],
+            &diff[first_hunk_at..second_hunk_at]
+        );
 
         // Stage only the first hunk.
         run_git_input(
@@ -3742,7 +3760,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let staged = git(vec!["diff", "--cached", "--no-color"]).await.stdout_lossy();
+        let staged = git(vec!["diff", "--cached", "--no-color"])
+            .await
+            .stdout_lossy();
         let unstaged = git(vec!["diff", "--no-color"]).await.stdout_lossy();
         assert!(staged.contains("line 3 EDITED"));
         assert!(!staged.contains("line 25 EDITED"));
@@ -3757,7 +3777,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let staged = git(vec!["diff", "--cached", "--no-color"]).await.stdout_lossy();
+        let staged = git(vec!["diff", "--cached", "--no-color"])
+            .await
+            .stdout_lossy();
         assert!(staged.trim().is_empty());
     }
 
@@ -3789,7 +3811,11 @@ mod tests {
         std::fs::write(&file, "base line\n").unwrap();
         git(vec!["add", "."]).await;
         git(vec!["commit", "-m", "base"]).await;
-        let base = git(vec!["rev-parse", "HEAD"]).await.stdout_lossy().trim().to_string();
+        let base = git(vec!["rev-parse", "HEAD"])
+            .await
+            .stdout_lossy()
+            .trim()
+            .to_string();
 
         // Turn 1: edit + commit (a checkpoint) — HEAD moves past base.
         std::fs::write(&file, "base line\nFROM COMMITTED TURN\n").unwrap();
@@ -5975,14 +6001,10 @@ mod tests {
         std::fs::write(dir.join("f.rs"), WS_EDIT).unwrap();
         git_ok(&repo, &["stash", "push", "-q"]).await;
 
-        let none = crate::git::ops::git_stash_file_diff(
-            repo.clone(),
-            0,
-            "nowhere.txt".into(),
-            Some(true),
-        )
-        .await
-        .unwrap();
+        let none =
+            crate::git::ops::git_stash_file_diff(repo.clone(), 0, "nowhere.txt".into(), Some(true))
+                .await
+                .unwrap();
         assert_eq!(none.text, "");
     }
 }

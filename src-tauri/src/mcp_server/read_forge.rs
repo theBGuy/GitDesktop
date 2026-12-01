@@ -402,9 +402,10 @@ impl GitDesktopMcp {
         &self,
         Parameters(args): Parameters<RunIdArg>,
     ) -> Result<CallToolResult, McpError> {
-        let logs = crate::forge::forge_ci_run_failed_logs(self.repo.clone(), args.run_id.as_string())
-            .await
-            .map_err(app_err)?;
+        let logs =
+            crate::forge::forge_ci_run_failed_logs(self.repo.clone(), args.run_id.as_string())
+                .await
+                .map_err(app_err)?;
         text_result_untrusted(cap_tail(logs, GH_TEXT_MAX_BYTES))
     }
 
@@ -807,8 +808,14 @@ mod tests {
             assert!(!obj.contains_key(dropped), "{dropped} should be dropped");
         }
         // Load-bearing keys survive, including empty-string id and false viewerDidAuthor.
-        assert_eq!(obj.get("id"), Some(&serde_json::Value::String(String::new())));
-        assert_eq!(obj.get("viewerDidAuthor"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(
+            obj.get("id"),
+            Some(&serde_json::Value::String(String::new()))
+        );
+        assert_eq!(
+            obj.get("viewerDidAuthor"),
+            Some(&serde_json::Value::Bool(false))
+        );
         assert_eq!(obj.get("author"), Some(&serde_json::json!("octocat")));
         assert_eq!(obj.get("body"), Some(&serde_json::json!("hi")));
         assert_eq!(obj.len(), 5, "exactly six of eleven keys removed");
@@ -854,7 +861,10 @@ mod tests {
         let nc = nested[0].as_object().unwrap();
         assert!(!nc.contains_key("authorAvatarUrl"));
         assert!(!nc.contains_key("isMinimized"));
-        assert_eq!(nc.get("viewerDidAuthor"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(
+            nc.get("viewerDidAuthor"),
+            Some(&serde_json::Value::Bool(false))
+        );
         assert_eq!(nc.get("id"), Some(&serde_json::json!("C1")));
     }
 

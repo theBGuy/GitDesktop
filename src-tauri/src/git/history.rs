@@ -350,14 +350,7 @@ pub async fn git_log(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let mut args: Vec<&str> = vec![
-        "log",
-        "-n",
-        &limit_arg,
-        "--skip",
-        &skip_arg,
-        LOG_FORMAT,
-    ];
+    let mut args: Vec<&str> = vec!["log", "-n", &limit_arg, "--skip", &skip_arg, LOG_FORMAT];
     if let Some(q) = &search {
         // Literal, case-insensitive match against the whole commit message.
         args.extend(["-i", "-F", "--grep", q.as_str()]);
@@ -799,7 +792,12 @@ pub async fn git_blame(
             // the rev doesn't resolve; any other failure keeps git's own reason.
             let resolved = run_git_raw(
                 Some(&repo_path),
-                &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")],
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{rev}^{{commit}}"),
+                ],
                 DEFAULT_TIMEOUT,
             )
             .await?;
@@ -826,8 +824,7 @@ pub async fn git_blame(
     let mut cache: std::collections::HashMap<String, (String, i64, String)> =
         std::collections::HashMap::new();
     let mut lines = Vec::new();
-    let (mut cur_sha, mut author, mut summary) =
-        (String::new(), String::new(), String::new());
+    let (mut cur_sha, mut author, mut summary) = (String::new(), String::new(), String::new());
     let mut cur_line = 0u32;
     let mut time = 0i64;
 

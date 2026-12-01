@@ -1970,11 +1970,7 @@ mod tests {
 
     /// Every verdict for `paths`, keyed by path — the fixtures below all ask
     /// about one path at a time.
-    async fn verdicts_for(
-        repo: &str,
-        paths: &[&str],
-        exclude: &[&str],
-    ) -> Vec<AiIgnoreVerdict> {
+    async fn verdicts_for(repo: &str, paths: &[&str], exclude: &[&str]) -> Vec<AiIgnoreVerdict> {
         git_ai_ignore_verdicts(
             repo.to_string(),
             paths.iter().map(|p| p.to_string()).collect(),
@@ -1985,10 +1981,7 @@ mod tests {
     }
 
     /// The one verdict for `path`, or `None` when no line decided it.
-    fn verdict_for<'a>(
-        verdicts: &'a [AiIgnoreVerdict],
-        path: &str,
-    ) -> Option<&'a AiIgnoreVerdict> {
+    fn verdict_for<'a>(verdicts: &'a [AiIgnoreVerdict], path: &str) -> Option<&'a AiIgnoreVerdict> {
         verdicts.iter().find(|v| v.path == path)
     }
 

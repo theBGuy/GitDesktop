@@ -63,7 +63,10 @@ pub async fn gh_github_mcp_search(
 ) -> AppResult<GithubMcpSearchPage> {
     // `topic:mcp-server` is the server convention; the user's text narrows it,
     // server-side star sort surfaces the popular ones, `fork:false` trims clones.
-    let q = format!("topic:mcp-server {} sort:stars-desc fork:false", query.trim());
+    let q = format!(
+        "topic:mcp-server {} sort:stars-desc fork:false",
+        query.trim()
+    );
 
     let query_arg = format!("query={SEARCH_QUERY}");
     let q_arg = format!("q={q}");

@@ -72,8 +72,10 @@ pub(crate) fn bracketed_split(rest: &str) -> Option<(&str, &str)> {
 pub(crate) fn remote_host(url: &str) -> Option<String> {
     let authority = remote_authority(url)?;
     // A bracketed literal's host is its span; otherwise the first `:` opens the port.
-    let host = bracketed_split(&authority)
-        .map_or_else(|| authority.split(':').next().unwrap_or(&authority), |(span, _)| span);
+    let host = bracketed_split(&authority).map_or_else(
+        || authority.split(':').next().unwrap_or(&authority),
+        |(span, _)| span,
+    );
     Some(host.to_string())
 }
 
@@ -124,7 +126,10 @@ pub(crate) fn is_safe_authority(value: &str) -> bool {
         Some((h, p)) => (h, Some(p)),
         None => (value, None),
     };
-    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     {
         return false;
     }
@@ -158,8 +163,8 @@ fn split_remote_url(url: &str) -> (bool, &str, Option<&str>) {
         // A span that doesn't close isn't host syntax, so the first `:` wins.
         let prefix = rest.split('/').next().unwrap_or(rest);
         let host_start = prefix.find("@[").map_or(0, |i| i + 1);
-        let after_host = bracketed_split(&rest[host_start..])
-            .map_or(0, |(span, _)| host_start + span.len());
+        let after_host =
+            bracketed_split(&rest[host_start..]).map_or(0, |(span, _)| host_start + span.len());
         rest[after_host..].find(['/', ':']).map(|i| after_host + i)
     };
     let path_separator = if had_scheme { b'/' } else { b':' };
@@ -170,7 +175,9 @@ fn split_remote_url(url: &str) -> (bool, &str, Option<&str>) {
         ),
         None => (rest, None),
     };
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
     (had_scheme, authority, path)
 }
 
@@ -293,8 +300,12 @@ pub(crate) fn remote_path(url: &str) -> Option<String> {
 /// verbatim.
 pub(crate) fn web_repo_url(remote_url: &str) -> Option<String> {
     let trimmed = remote_url.trim_start();
-    let is_plain_http = trimmed.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"));
-    let is_https = trimmed.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    let is_plain_http = trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
+    let is_https = trimmed
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
     let has_non_web_scheme = !is_plain_http && !is_https && trimmed.contains("://");
     let scheme = if is_plain_http { "http" } else { "https" };
     let authority = if has_non_web_scheme {
@@ -766,11 +777,11 @@ pub(crate) async fn detect_non_github(repo_path: &str) -> Option<(Provider, Stri
 /// (interactive-helper suppression + a transient `insteadOf` rewrite for `user@`
 /// remotes).
 pub async fn credential_config_for_remote(repo_path: &str, remote: &str) -> AppResult<Vec<String>> {
-    let url = match crate::git::remote::git_remote_url(repo_path.to_string(), remote.to_string()).await
-    {
-        Ok(u) => u,
-        Err(_) => return Ok(Vec::new()),
-    };
+    let url =
+        match crate::git::remote::git_remote_url(repo_path.to_string(), remote.to_string()).await {
+            Ok(u) => u,
+            Err(_) => return Ok(Vec::new()),
+        };
     if !is_https_remote(&url) {
         return Ok(Vec::new()); // SSH → keys, not helpers
     }
@@ -787,7 +798,9 @@ pub async fn credential_config_for_remote(repo_path: &str, remote: &str) -> AppR
     };
     // Fail open when the CLI can't be resolved — ambient auth (e.g. GCM) must keep working.
     match provider {
-        Some(Provider::GitLab) => Ok(gitlab::clone_credential_config(&url).await.unwrap_or_default()),
+        Some(Provider::GitLab) => Ok(gitlab::clone_credential_config(&url)
+            .await
+            .unwrap_or_default()),
         Some(Provider::Bitbucket) => {
             if bitbucket::seed_git_credential().await {
                 Ok(bitbucket::bitbucket_credential_entries(&url))
@@ -795,7 +808,9 @@ pub async fn credential_config_for_remote(repo_path: &str, remote: &str) -> AppR
                 Ok(Vec::new())
             }
         }
-        _ => Ok(github::clone_credential_config(&url).await.unwrap_or_default()),
+        _ => Ok(github::clone_credential_config(&url)
+            .await
+            .unwrap_or_default()),
     }
 }
 
@@ -958,10 +973,7 @@ pub async fn jira_validate(site: String) -> AppResult<jira::JiraAccountInfo> {
 /// Search a site's Jira projects for the link picker (`GET
 /// /rest/api/3/project/search`, single page).
 #[tauri::command]
-pub async fn jira_project_search(
-    site: String,
-    query: String,
-) -> AppResult<Vec<jira::JiraProject>> {
+pub async fn jira_project_search(site: String, query: String) -> AppResult<Vec<jira::JiraProject>> {
     jira::project_search(&site, &query).await
 }
 
@@ -1152,11 +1164,7 @@ pub async fn jira_comment_edit(
 
 /// Delete one of your own comments on a Jira issue.
 #[tauri::command]
-pub async fn jira_comment_delete(
-    site: String,
-    key: String,
-    comment_id: String,
-) -> AppResult<()> {
+pub async fn jira_comment_delete(site: String, key: String, comment_id: String) -> AppResult<()> {
     jira::comment_delete(&site, &key, &comment_id).await
 }
 
@@ -1214,11 +1222,7 @@ pub async fn jira_worklog_update(
 
 /// Delete one of your own worklog entries on a Jira issue.
 #[tauri::command]
-pub async fn jira_worklog_delete(
-    site: String,
-    key: String,
-    worklog_id: String,
-) -> AppResult<()> {
+pub async fn jira_worklog_delete(site: String, key: String, worklog_id: String) -> AppResult<()> {
     jira::worklog_delete(&site, &key, &worklog_id).await
 }
 
@@ -1463,12 +1467,12 @@ pub async fn forge_clone(
     // open: ambient auth or a public repo must still clone when the CLI is absent.
     let https = is_https_remote(&clone_url);
     let extra = match provider {
-        Provider::GitLab if https => {
-            gitlab::clone_credential_config(&clone_url).await.unwrap_or_default()
-        }
-        Provider::GitHub if https => {
-            github::clone_credential_config(&clone_url).await.unwrap_or_default()
-        }
+        Provider::GitLab if https => gitlab::clone_credential_config(&clone_url)
+            .await
+            .unwrap_or_default(),
+        Provider::GitHub if https => github::clone_credential_config(&clone_url)
+            .await
+            .unwrap_or_default(),
         Provider::GitLab | Provider::GitHub => Vec::new(),
         Provider::Bitbucket => {
             if bitbucket::seed_git_credential().await {
@@ -1918,9 +1922,8 @@ impl ScopeRead {
         more: bool,
     ) -> Self {
         if more && raw < page {
-            let incomplete = AppError::Command(
-                "GitDesktop read only the first page of matches.".to_string(),
-            );
+            let incomplete =
+                AppError::Command("GitDesktop read only the first page of matches.".to_string());
             return Self {
                 rows,
                 incomplete: Some(incomplete),
@@ -2468,7 +2471,8 @@ pub async fn forge_pr_thread_create(
             gitlab::thread_create(&repo_path, number, &path, line, &side, start_line, &body).await
         }
         Some((Provider::Bitbucket, _)) => {
-            bitbucket::thread_create(&repo_path, number, &path, line, &side, start_line, &body).await
+            bitbucket::thread_create(&repo_path, number, &path, line, &side, start_line, &body)
+                .await
         }
         _ => {
             github::thread_create(
@@ -2520,8 +2524,15 @@ pub async fn forge_pr_review_submit(
             bitbucket::review_submit(&repo_path, number, &verdict, summary, &comments).await
         }
         _ => {
-            github::review_submit(&repo_path, number, &verdict, summary, &comments, lens.as_deref())
-                .await
+            github::review_submit(
+                &repo_path,
+                number,
+                &verdict,
+                summary,
+                &comments,
+                lens.as_deref(),
+            )
+            .await
         }
     }
 }
@@ -2756,7 +2767,11 @@ pub async fn forge_pr_close(repo_path: String, number: u64, lens: Option<String>
 
 /// Reopen a closed (not merged) merge/pull request, behind the abstraction.
 #[tauri::command]
-pub async fn forge_pr_reopen(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn forge_pr_reopen(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
     match detect_non_github(&repo_path).await {
         Some((Provider::GitLab, _)) => gitlab::reopen_mr(&repo_path, number).await,
         // A declined Bitbucket PR can't be reopened via API or web (BCLOUD-4954). The
@@ -2782,20 +2797,20 @@ pub async fn forge_pr_request_changes(
     lens: Option<String>,
 ) -> AppResult<()> {
     match detect_non_github(&repo_path).await {
-        Some((Provider::GitLab, _)) => {
-            gitlab::request_changes_mr(&repo_path, number, &body).await
-        }
+        Some((Provider::GitLab, _)) => gitlab::request_changes_mr(&repo_path, number, &body).await,
         Some((Provider::Bitbucket, _)) => {
             bitbucket::request_changes_pr(&repo_path, number, &body).await
         }
-        _ => crate::github::pr::gh_pr_review(
-            repo_path,
-            number,
-            "request_changes".to_string(),
-            body,
-            lens,
-        )
-        .await,
+        _ => {
+            crate::github::pr::gh_pr_review(
+                repo_path,
+                number,
+                "request_changes".to_string(),
+                body,
+                lens,
+            )
+            .await
+        }
     }
 }
 
@@ -2873,9 +2888,7 @@ pub async fn forge_pr_reviewer_candidates(
     lens: Option<String>,
 ) -> AppResult<model::ForgeUserList> {
     match detect_non_github(&repo_path).await {
-        Some((Provider::Bitbucket, _)) => {
-            bitbucket::reviewer_candidates(&repo_path, number).await
-        }
+        Some((Provider::Bitbucket, _)) => bitbucket::reviewer_candidates(&repo_path, number).await,
         Some((Provider::GitLab, _)) => gitlab::reviewer_candidates(&repo_path, number).await,
         _ => github::reviewer_candidates(&repo_path, number, lens.as_deref()).await,
     }
@@ -3036,18 +3049,24 @@ pub async fn forge_pr_approvals(
 /// frontend gates its own control on `implemented.mrApprove` (false for GitHub); this
 /// arm serves the MCP `approve_pull_request` tool.
 #[tauri::command]
-pub async fn forge_pr_approve(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn forge_pr_approve(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
     match detect_non_github(&repo_path).await {
         Some((Provider::GitLab, _)) => gitlab::approve_pr(&repo_path, number).await,
         Some((Provider::Bitbucket, _)) => bitbucket::approve_pr(&repo_path, number).await,
-        _ => crate::github::pr::gh_pr_review(
-            repo_path,
-            number,
-            "approve".to_string(),
-            String::new(),
-            lens,
-        )
-        .await,
+        _ => {
+            crate::github::pr::gh_pr_review(
+                repo_path,
+                number,
+                "approve".to_string(),
+                String::new(),
+                lens,
+            )
+            .await
+        }
     }
 }
 
@@ -3841,7 +3860,10 @@ pub async fn forge_release_edit(
     draft: bool,
     latest: Option<bool>,
 ) -> AppResult<()> {
-    forge_release_save(repo_path, tag, title, notes, prerelease, draft, latest, None).await
+    forge_release_save(
+        repo_path, tag, title, notes, prerelease, draft, latest, None,
+    )
+    .await
 }
 
 /// Sync a release's `latest.json` updater manifest to the edited notes. GitHub-only —
@@ -3861,9 +3883,7 @@ pub async fn forge_release_sync_updater_notes(
         Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
             "Bitbucket releases aren't supported yet.".into(),
         )),
-        _ => {
-            crate::github::release::gh_release_sync_updater_notes(&repo_path, &tag, &notes).await
-        }
+        _ => crate::github::release::gh_release_sync_updater_notes(&repo_path, &tag, &notes).await,
     }
 }
 
@@ -4088,7 +4108,11 @@ pub async fn forge_issue_close_outcome(
 
 /// Reopen a closed issue, behind the abstraction.
 #[tauri::command]
-pub async fn forge_issue_reopen(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn forge_issue_reopen(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
     forge_issue_reopen_outcome(repo_path, number, lens)
         .await
         .map(|_| ())
@@ -4190,7 +4214,11 @@ pub async fn forge_issue_lock(
 
 /// Unlock an issue's conversation, behind the abstraction.
 #[tauri::command]
-pub async fn forge_issue_unlock(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn forge_issue_unlock(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
     match detect_non_github(&repo_path).await {
         Some((Provider::GitLab, _)) => gitlab::lock_issue(&repo_path, number, false).await,
         Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
@@ -4223,7 +4251,11 @@ pub async fn forge_issue_transfer(
 /// this server-side (GitHub: admin/triage; GitLab: owner) — their errors
 /// surface as-is.
 #[tauri::command]
-pub async fn forge_issue_delete(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
+pub async fn forge_issue_delete(
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<()> {
     match detect_non_github(&repo_path).await {
         Some((Provider::GitLab, _)) => gitlab::delete_issue(&repo_path, number).await,
         Some((Provider::Bitbucket, _)) => Err(AppError::InvalidArgument(
@@ -5036,10 +5068,7 @@ pub async fn forge_gl_hook_test(
     hook_id: String,
     trigger: String,
 ) -> AppResult<()> {
-    gl_only!(
-        repo_path,
-        gitlab::test_hook(&repo_path, &hook_id, &trigger)
-    )
+    gl_only!(repo_path, gitlab::test_hook(&repo_path, &hook_id, &trigger))
 }
 
 #[tauri::command]
@@ -5500,19 +5529,23 @@ pub async fn forge_bb_repo_settings_update(
     repo_path: String,
     input: bitbucket::BitbucketRepoSettingsInput,
 ) -> AppResult<bitbucket::BitbucketRepoSettings> {
-    bb_only!(repo_path, bitbucket::update_repo_settings(&repo_path, input))
+    bb_only!(
+        repo_path,
+        bitbucket::update_repo_settings(&repo_path, input)
+    )
 }
 
 #[tauri::command]
-pub async fn forge_bb_default_reviewers(
-    repo_path: String,
-) -> AppResult<Vec<model::ForgeUserRef>> {
+pub async fn forge_bb_default_reviewers(repo_path: String) -> AppResult<Vec<model::ForgeUserRef>> {
     bb_only!(repo_path, bitbucket::default_reviewers(&repo_path))
 }
 
 #[tauri::command]
 pub async fn forge_bb_default_reviewer_add(repo_path: String, uuid: String) -> AppResult<()> {
-    bb_only!(repo_path, bitbucket::default_reviewer_add(&repo_path, &uuid))
+    bb_only!(
+        repo_path,
+        bitbucket::default_reviewer_add(&repo_path, &uuid)
+    )
 }
 
 #[tauri::command]
@@ -5525,9 +5558,7 @@ pub async fn forge_bb_default_reviewer_remove(repo_path: String, uuid: String) -
 
 /// Workspace members WITHOUT the PR-author exclusion — the default-reviewers picker.
 #[tauri::command]
-pub async fn forge_bb_member_candidates(
-    repo_path: String,
-) -> AppResult<Vec<model::ForgeUserRef>> {
+pub async fn forge_bb_member_candidates(repo_path: String) -> AppResult<Vec<model::ForgeUserRef>> {
     bb_only!(repo_path, bitbucket::member_candidates(&repo_path))
 }
 
@@ -5715,7 +5746,10 @@ pub async fn forge_bb_pr_task_create(
     number: u64,
     text: String,
 ) -> AppResult<bitbucket::PrTask> {
-    bb_only!(repo_path, bitbucket::pr_task_create(&repo_path, number, &text))
+    bb_only!(
+        repo_path,
+        bitbucket::pr_task_create(&repo_path, number, &text)
+    )
 }
 
 /// Edit a PR task's text (`task_id` is the numeric server id as a String).
@@ -5769,9 +5803,7 @@ pub async fn forge_bb_custom_pipelines(repo_path: String) -> AppResult<Vec<Strin
 
 /// The repo's deployment environments, sorted by rank ascending (Bitbucket-only).
 #[tauri::command]
-pub async fn forge_bb_environments(
-    repo_path: String,
-) -> AppResult<Vec<bitbucket::BbEnvironment>> {
+pub async fn forge_bb_environments(repo_path: String) -> AppResult<Vec<bitbucket::BbEnvironment>> {
     bb_only!(repo_path, bitbucket::environments(&repo_path))
 }
 
@@ -5794,7 +5826,10 @@ pub async fn forge_publish_targets(repo_path: String) -> AppResult<PublishTarget
         .unwrap_or(false);
     let gl = gitlab::cli_ready().await;
     // Bitbucket is publishable iff an account is stored (keyring read, no network).
-    let bb = bitbucket::account().await.map(|a| a.is_some()).unwrap_or(false);
+    let bb = bitbucket::account()
+        .await
+        .map(|a| a.is_some())
+        .unwrap_or(false);
     Ok(PublishTargets {
         github: gh,
         gitlab: gl,
@@ -6165,11 +6200,17 @@ mod tests {
             let body = crate::github::repo_meta::tests::wiring_body(src, "forge_release_edit");
             let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
             flat.contains(
-                "forge_release_save(repo_path, tag, title, notes, prerelease, draft, latest, None)",
+                "forge_release_save( repo_path, tag, title, notes, prerelease, draft, latest, None, )",
             )
         };
         assert!(wrapper(src));
-        let cleared = src.replacen("draft, latest, None)", "draft, latest, Some(true))", 1);
+        let at = src.find("pub async fn forge_release_edit(").unwrap();
+        let cleared = format!(
+            "{}{}",
+            &src[..at],
+            src[at..].replacen("latest, None,", "latest, Some(true),", 1)
+        );
+        assert_ne!(cleared, src, "the clearing mutant changed nothing");
         assert!(!wrapper(&cleared), "a wrapper that clears must flip");
         let head = |name: &str| {
             let at = src.find(&format!("pub async fn {name}(")).unwrap();
@@ -6631,15 +6672,27 @@ mod tests {
 
     #[test]
     fn remote_host_parses_https_and_ssh_forms() {
-        assert_eq!(remote_host("https://github.com/o/r").as_deref(), Some("github.com"));
+        assert_eq!(
+            remote_host("https://github.com/o/r").as_deref(),
+            Some("github.com")
+        );
         assert_eq!(
             remote_host("https://gitlab.acme.com:8443/g/s/r.git").as_deref(),
             Some("gitlab.acme.com"),
         );
-        assert_eq!(remote_host("git@github.com:o/r.git").as_deref(), Some("github.com"));
-        assert_eq!(remote_host("ssh://git@gitlab.com/g/r.git").as_deref(), Some("gitlab.com"));
+        assert_eq!(
+            remote_host("git@github.com:o/r.git").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            remote_host("ssh://git@gitlab.com/g/r.git").as_deref(),
+            Some("gitlab.com")
+        );
         // Mixed case is normalized.
-        assert_eq!(remote_host("https://GitLab.com/o/r").as_deref(), Some("gitlab.com"));
+        assert_eq!(
+            remote_host("https://GitLab.com/o/r").as_deref(),
+            Some("gitlab.com")
+        );
         // No host → None (local path).
         assert_eq!(remote_host("/local/path"), None);
     }
@@ -6751,7 +6804,10 @@ mod tests {
             Some("host:2222"),
         );
         // The first colon ends the scp authority, even before a later at-sign.
-        assert_eq!(remote_authority("user:pw@host:o/r").as_deref(), Some("user"));
+        assert_eq!(
+            remote_authority("user:pw@host:o/r").as_deref(),
+            Some("user")
+        );
         // Userinfo alone leaves no host in the authority.
         assert_eq!(remote_authority("https://user@/o/r"), None);
     }
@@ -6817,9 +6873,16 @@ mod tests {
     fn remote_authority_bracket_after_slash_stays_path_data() {
         for (url, path) in [
             ("git@github.com:o/x@[2001:db8::2]:r", "o/x@[2001:db8::2]:r"),
-            ("ssh://git@github.com/o/x@[2001:db8::2]/r", "o/x@[2001:db8::2]/r"),
+            (
+                "ssh://git@github.com/o/x@[2001:db8::2]/r",
+                "o/x@[2001:db8::2]/r",
+            ),
         ] {
-            assert_eq!(remote_authority(url).as_deref(), Some("github.com"), "{url}");
+            assert_eq!(
+                remote_authority(url).as_deref(),
+                Some("github.com"),
+                "{url}"
+            );
             assert_eq!(remote_path(url).as_deref(), Some(path), "{url}");
         }
     }
@@ -6843,10 +6906,7 @@ mod tests {
 
     #[test]
     fn remote_authority_scp_bracketed_host_follows_userinfo() {
-        for (url, path) in [
-            ("user:pw@[::1]:o/r", "o/r"),
-            ("x@y@[::1]:p", "p"),
-        ] {
+        for (url, path) in [("user:pw@[::1]:o/r", "o/r"), ("x@y@[::1]:p", "p")] {
             assert_eq!(remote_authority(url).as_deref(), Some("[::1]"), "{url}");
             assert_eq!(remote_path(url).as_deref(), Some(path), "{url}");
         }
@@ -7016,20 +7076,35 @@ mod tests {
     fn provider_for_remote_host_classifies_by_requested_host() {
         let glab_hosts = vec!["gitlab.acme.com".to_string()];
         // Canonical hosts route directly, no glab config needed.
-        assert_eq!(provider_for_remote_host("gitlab.com", &[]), Some(Provider::GitLab));
-        assert_eq!(provider_for_remote_host("bitbucket.org", &[]), Some(Provider::Bitbucket));
+        assert_eq!(
+            provider_for_remote_host("gitlab.com", &[]),
+            Some(Provider::GitLab)
+        );
+        assert_eq!(
+            provider_for_remote_host("bitbucket.org", &[]),
+            Some(Provider::Bitbucket)
+        );
         // github.com → None (gh-default routing), even if it somehow appears in glab_hosts.
         assert_eq!(provider_for_remote_host("github.com", &glab_hosts), None);
         // A glab-known custom host is self-managed GitLab.
-        assert_eq!(provider_for_remote_host("gitlab.acme.com", &glab_hosts), Some(Provider::GitLab));
+        assert_eq!(
+            provider_for_remote_host("gitlab.acme.com", &glab_hosts),
+            Some(Provider::GitLab)
+        );
         // An unknown host (GHE or otherwise) → None.
-        assert_eq!(provider_for_remote_host("github.example.com", &glab_hosts), None);
+        assert_eq!(
+            provider_for_remote_host("github.example.com", &glab_hosts),
+            None
+        );
     }
 
     #[test]
     fn only_canonical_hosts_route_away_from_github() {
         assert_eq!(provider_for_host("gitlab.com"), Some(Provider::GitLab));
-        assert_eq!(provider_for_host("bitbucket.org"), Some(Provider::Bitbucket));
+        assert_eq!(
+            provider_for_host("bitbucket.org"),
+            Some(Provider::Bitbucket)
+        );
         // GitHub.com + Enterprise + self-managed GitLab → None: gh's own detection stays
         // authoritative for GitHub; self-managed GitLab resolves later in `detect_non_github`.
         assert_eq!(provider_for_host("github.com"), None);
@@ -7044,34 +7119,77 @@ mod tests {
         assert_eq!(remote_authority(url).as_deref(), Some("tok"));
         assert_eq!(remote_path(url).as_deref(), Some("en@github.com/o/r"));
         for (url, authority, path) in [
-            ("https://github.com/x@evil.com/repo", "github.com", "x@evil.com/repo"),
+            (
+                "https://github.com/x@evil.com/repo",
+                "github.com",
+                "x@evil.com/repo",
+            ),
             ("https://github.com/o/a@b.git", "github.com", "o/a@b"),
-            ("ssh://git@host:2222/o/a@evil.com/r", "host:2222", "o/a@evil.com/r"),
+            (
+                "ssh://git@host:2222/o/a@evil.com/r",
+                "host:2222",
+                "o/a@evil.com/r",
+            ),
             ("https://host:443.helper=!evil/o/a@b.git", "host", "o/a@b"),
-            ("git@github.com:x@evil.com/repo.git", "github.com", "x@evil.com/repo"),
+            (
+                "git@github.com:x@evil.com/repo.git",
+                "github.com",
+                "x@evil.com/repo",
+            ),
             ("github.com:o/a@b.git", "github.com", "o/a@b"),
             ("https://github.com/@", "github.com", "@"),
         ] {
-            assert_eq!(remote_authority(url).as_deref(), Some(authority), "authority {url}");
+            assert_eq!(
+                remote_authority(url).as_deref(),
+                Some(authority),
+                "authority {url}"
+            );
             assert_eq!(remote_path(url).as_deref(), Some(path), "path {url}");
         }
-        assert_eq!(remote_path("https://user@github.com/o/r.git").as_deref(), Some("o/r"));
-        assert_eq!(remote_path("git@github.com:o/r.git").as_deref(), Some("o/r"));
+        assert_eq!(
+            remote_path("https://user@github.com/o/r.git").as_deref(),
+            Some("o/r")
+        );
+        assert_eq!(
+            remote_path("git@github.com:o/r.git").as_deref(),
+            Some("o/r")
+        );
         // https, with and without .git, default and custom port.
-        assert_eq!(remote_path("https://gitlab.com/group/repo.git").as_deref(), Some("group/repo"));
-        assert_eq!(remote_path("https://gitlab.com/group/repo").as_deref(), Some("group/repo"));
+        assert_eq!(
+            remote_path("https://gitlab.com/group/repo.git").as_deref(),
+            Some("group/repo")
+        );
+        assert_eq!(
+            remote_path("https://gitlab.com/group/repo").as_deref(),
+            Some("group/repo")
+        );
         assert_eq!(
             remote_path("https://gitlab.acme.com:8443/g/sub/repo.git").as_deref(),
             Some("g/sub/repo"),
         );
         // scp form keeps the nested group path.
-        assert_eq!(remote_path("git@gitlab.com:group/sub/repo.git").as_deref(), Some("group/sub/repo"));
-        assert_eq!(remote_path("ssh://git@gitlab.com/group/repo.git").as_deref(), Some("group/repo"));
+        assert_eq!(
+            remote_path("git@gitlab.com:group/sub/repo.git").as_deref(),
+            Some("group/sub/repo")
+        );
+        assert_eq!(
+            remote_path("ssh://git@gitlab.com/group/repo.git").as_deref(),
+            Some("group/repo")
+        );
         // GitHub `owner/repo` slug (what `gh_origin_slug` passes to `gh -R`),
         // in https and scp forms with and without `.git`.
-        assert_eq!(remote_path("https://github.com/theBGuy/biome.git").as_deref(), Some("theBGuy/biome"));
-        assert_eq!(remote_path("git@github.com:theBGuy/biome.git").as_deref(), Some("theBGuy/biome"));
-        assert_eq!(remote_path("https://github.com/theBGuy/biome").as_deref(), Some("theBGuy/biome"));
+        assert_eq!(
+            remote_path("https://github.com/theBGuy/biome.git").as_deref(),
+            Some("theBGuy/biome")
+        );
+        assert_eq!(
+            remote_path("git@github.com:theBGuy/biome.git").as_deref(),
+            Some("theBGuy/biome")
+        );
+        assert_eq!(
+            remote_path("https://github.com/theBGuy/biome").as_deref(),
+            Some("theBGuy/biome")
+        );
         // host only → no path.
         assert_eq!(remote_path("https://gitlab.com"), None);
         assert_eq!(remote_path("/local/path"), None);
@@ -7085,7 +7203,11 @@ mod tests {
             "[2001:DB8::1]:o/a@b.git",
             "git@[2001:DB8::1]:o/a@b.git",
         ] {
-            assert_eq!(remote_authority(url).as_deref(), Some("[2001:db8::1]"), "{url}");
+            assert_eq!(
+                remote_authority(url).as_deref(),
+                Some("[2001:db8::1]"),
+                "{url}"
+            );
             assert_eq!(remote_host(url).as_deref(), Some("[2001:db8::1]"), "{url}");
             assert_eq!(remote_path(url).as_deref(), Some("o/a@b"), "{url}");
         }
@@ -7110,7 +7232,10 @@ mod tests {
         assert_eq!(remote_path("git@[2001:db8::1/path]:group/repo"), None);
         // The remote_authority gate: URLs it refuses yield no path from either arm,
         // so fork_url_from_origin can't splice onto a malformed origin.
-        assert_eq!(remote_path("https://[2001:db8::1/path]:8443/group/repo"), None);
+        assert_eq!(
+            remote_path("https://[2001:db8::1/path]:8443/group/repo"),
+            None
+        );
         assert_eq!(remote_path("git@[::1]junk:group/repo"), None);
         // The gate also refuses an EMPTY authority, so a file:// remote no longer
         // yields its filesystem path as a bogus owner/repo slug.
@@ -7243,7 +7368,10 @@ mod tests {
             "octocat"
         );
         // A leading dot/underscore repo is legitimate and still passes the grammar.
-        assert_eq!(fork_owner_from_full_name("octocat/.github").unwrap(), "octocat");
+        assert_eq!(
+            fork_owner_from_full_name("octocat/.github").unwrap(),
+            "octocat"
+        );
         // A space, a traversal segment, or a flag-leading segment is refused.
         assert!(fork_owner_from_full_name("bad owner/x").is_err());
         assert!(fork_owner_from_full_name("../x").is_err());
@@ -7343,8 +7471,7 @@ mod tests {
             forge_search_repos(Provider::GitHub, "rust".into(), "nonsense".into(), 1).await;
         assert!(matches!(bad_sort, Err(AppError::InvalidArgument(_))));
         // page is 1-based; 0 is rejected.
-        let zero_page =
-            forge_search_repos(Provider::GitHub, "rust".into(), "best".into(), 0).await;
+        let zero_page = forge_search_repos(Provider::GitHub, "rust".into(), "best".into(), 0).await;
         assert!(matches!(zero_page, Err(AppError::InvalidArgument(_))));
     }
 
@@ -7482,19 +7609,20 @@ mod tests {
         run(&repo_s, &["init", "-q"]).await;
         run(
             &repo_s,
-            &["remote", "add", "origin", "https://github.com/base/proj.git"],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/base/proj.git",
+            ],
         )
         .await;
 
         let state = crate::state::AppState::default();
-        let first = forge_ensure_fork_remote_core(
-            &state,
-            repo_s.clone(),
-            "contrib".into(),
-            "proj".into(),
-        )
-        .await
-        .expect("first call adds the remote");
+        let first =
+            forge_ensure_fork_remote_core(&state, repo_s.clone(), "contrib".into(), "proj".into())
+                .await
+                .expect("first call adds the remote");
         assert_eq!(first, "contrib");
         assert_eq!(
             run(&repo_s, &["remote", "get-url", "contrib"]).await.trim(),
@@ -7502,14 +7630,10 @@ mod tests {
             "the fork URL follows origin's https scheme"
         );
 
-        let second = forge_ensure_fork_remote_core(
-            &state,
-            repo_s.clone(),
-            "contrib".into(),
-            "proj".into(),
-        )
-        .await
-        .expect("second call is a no-op");
+        let second =
+            forge_ensure_fork_remote_core(&state, repo_s.clone(), "contrib".into(), "proj".into())
+                .await
+                .expect("second call is a no-op");
         assert_eq!(second, "contrib");
         assert_eq!(
             remotes(&repo_s).await,
@@ -7538,7 +7662,11 @@ mod tests {
         // userinfo and PORT must survive, or the remote git happily adds is one it
         // can never reach.
         for (tag, origin, expected) in [
-            ("scp", "git@github.com:base/proj.git", "git@github.com:contrib/proj.git"),
+            (
+                "scp",
+                "git@github.com:base/proj.git",
+                "git@github.com:contrib/proj.git",
+            ),
             (
                 "ssh-port",
                 "ssh://git@ghe.acme.com:2222/base/proj.git",
@@ -7550,7 +7678,11 @@ mod tests {
                 "https://ghe.acme.com:8443/contrib/proj.git",
             ),
             // No `.git` on origin ⇒ none on the fork URL either.
-            ("no-suffix", "https://ghe.acme.com:8443/base/proj", "https://ghe.acme.com:8443/contrib/proj"),
+            (
+                "no-suffix",
+                "https://ghe.acme.com:8443/base/proj",
+                "https://ghe.acme.com:8443/contrib/proj",
+            ),
         ] {
             let sub = dir.path().join(tag);
             std::fs::create_dir_all(&sub).unwrap();
@@ -7846,20 +7978,30 @@ mod tests {
             Err(AppError::BranchKeptLocal { branch }) => assert_eq!(branch, "feat/x"),
             other => panic!("expected the Keep local refusal, got {other:?}"),
         }
-        keep_local_git(std::path::Path::new(&repo), &["checkout", "-q", "gd/session/x"]);
+        keep_local_git(
+            std::path::Path::new(&repo),
+            &["checkout", "-q", "gd/session/x"],
+        );
         match publish_with_empty_name(&repo).await {
             Err(AppError::BranchIsAgentSession { branch }) => assert_eq!(branch, "gd/session/x"),
             other => panic!("expected the session refusal, got {other:?}"),
         }
         // A detached HEAD skips the branch check.
-        keep_local_git(std::path::Path::new(&repo), &["checkout", "-q", "--detach", "feat/x"]);
+        keep_local_git(
+            std::path::Path::new(&repo),
+            &["checkout", "-q", "--detach", "feat/x"],
+        );
         let required = "a repository name is required";
         is_local_refusal(publish_with_empty_name(&repo).await, required, "detached");
         keep_local_git(std::path::Path::new(&repo), &["checkout", "-q", "feat/x"]);
         crate::git::branches::set_branch_keep_local_core(&repo, "feat/x", false)
             .await
             .unwrap();
-        is_local_refusal(publish_with_empty_name(&repo).await, required, "unmarked twin");
+        is_local_refusal(
+            publish_with_empty_name(&repo).await,
+            required,
+            "unmarked twin",
+        );
     }
 
     #[tokio::test]
@@ -7912,17 +8054,31 @@ mod tests {
         let url = crate::git::remote::git_remote_url(repo.clone(), "origin".into())
             .await
             .unwrap();
-        assert_eq!(remote_host(&url), None, "the fixture origin has no host: {url}");
-        keep_local_git(std::path::Path::new(&repo), &["config", "remote.origin.mirror", "true"]);
+        assert_eq!(
+            remote_host(&url),
+            None,
+            "the fixture origin has no host: {url}"
+        );
+        keep_local_git(
+            std::path::Path::new(&repo),
+            &["config", "remote.origin.mirror", "true"],
+        );
         for head in ["feat/x", "main"] {
             match pr_create_with_empty_title(&repo, head).await {
                 Err(AppError::PushRemoteIsMirror { remote }) => assert_eq!(remote, "origin"),
                 other => panic!("{head}: expected the mirror refusal, got {other:?}"),
             }
         }
-        keep_local_git(std::path::Path::new(&repo), &["config", "remote.origin.mirror", "false"]);
+        keep_local_git(
+            std::path::Path::new(&repo),
+            &["config", "remote.origin.mirror", "false"],
+        );
         let required = "a PR title is required";
-        is_local_refusal(pr_create_with_empty_title(&repo, "feat/x").await, required, "twin");
+        is_local_refusal(
+            pr_create_with_empty_title(&repo, "feat/x").await,
+            required,
+            "twin",
+        );
     }
 
     /// A work repository whose `origin` is a bare repository behind a `file:///` URL (so
@@ -8719,10 +8875,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cached, "../x.git");
-        keep_local_git(p, &["remote", "set-url", "fork", "https://gitlab.com/o/r.git"]);
+        keep_local_git(
+            p,
+            &["remote", "set-url", "fork", "https://gitlab.com/o/r.git"],
+        );
         let read = open_prs_on_remote_branch(&repo, "fork", "feat").await;
         assert!(
-            matches!(read, Ok(RemoteBranchPulls::Checked { provider: "gitlab", .. })),
+            matches!(
+                read,
+                Ok(RemoteBranchPulls::Checked {
+                    provider: "gitlab",
+                    ..
+                })
+            ),
             "{read:?}"
         );
     }
@@ -9243,15 +9408,20 @@ mod tests {
 
     #[test]
     fn single_commit_message_picks_each_forges_slot() {
-        let v4 = "This merge method writes no commit of its own, so it can't take a commit message.";
+        let v4 =
+            "This merge method writes no commit of its own, so it can't take a commit message.";
         let s = || Some(mm("s", ""));
         let m = || Some(mm("m", ""));
         let messages = |squash: Option<MergeMessage>, merge: Option<MergeMessage>| MergeMessages {
             squash,
             merge,
         };
-        for (no_commit, none_name) in [(&["rebase"][..], "rebase"), (&["fast_forward"][..], "fast_forward")] {
-            let pick = |name: &str, sq, mg| single_commit_message(name, no_commit, messages(sq, mg));
+        for (no_commit, none_name) in [
+            (&["rebase"][..], "rebase"),
+            (&["fast_forward"][..], "fast_forward"),
+        ] {
+            let pick =
+                |name: &str, sq, mg| single_commit_message(name, no_commit, messages(sq, mg));
             assert_eq!(pick("squash", None, None).unwrap(), None);
             assert_eq!(pick("squash", s(), None).unwrap(), s());
             assert_eq!(invalid(pick("squash", None, m())), MERGE_SLOT_UNUSED);

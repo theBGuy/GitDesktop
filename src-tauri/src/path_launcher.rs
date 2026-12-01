@@ -198,8 +198,14 @@ mod platform {
             .collect();
         // winreg 0.56 made `RegValue.bytes` a `Cow<'_, [u8]>`; `.into()` wraps the
         // owned Vec as `Cow::Owned` with no copy.
-        env.set_raw_value("Path", &RegValue { bytes: bytes.into(), vtype })
-            .map_err(AppError::Io)
+        env.set_raw_value(
+            "Path",
+            &RegValue {
+                bytes: bytes.into(),
+                vtype,
+            },
+        )
+        .map_err(AppError::Io)
     }
 
     /// Whether the launcher dir appears in the *persisted* (registry) user+system

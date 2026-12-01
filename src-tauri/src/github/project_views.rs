@@ -499,7 +499,12 @@ mod tests {
             assert_eq!(views[2]["filter"], "");
             assert_eq!(views[3]["filter"], Value::Null);
             for index in [0, 2, 3] {
-                for key in ["groupFieldIds", "verticalGroupFieldIds", "sortBy", "visibleFieldIds"] {
+                for key in [
+                    "groupFieldIds",
+                    "verticalGroupFieldIds",
+                    "sortBy",
+                    "visibleFieldIds",
+                ] {
                     assert_eq!(views[index][key], json!([]));
                 }
             }

@@ -2,8 +2,8 @@ name: rust-tests
 
 # Cross-platform Rust CI: runs the tests + `cargo clippy` on Windows, Linux, and
 # macOS for every change to the Tauri backend (`cargo test` on Linux, doctests
-# included; two nextest shards each on Windows and macOS), and a rustfmt check
-# of the split git folders. This is the only place the `#[cfg(unix)]` modules
+# included; two nextest shards each on Windows and macOS), and a `cargo fmt`
+# check of the whole crate. This is the only place the `#[cfg(unix)]` modules
 # and other cfg-gated behavior get compiled and exercised off Windows — local
 # verification is Windows-only. Deliberately bare-bones: no frontend test
 # runner, no e2e, no release logic (that lives in release.yml).
@@ -192,12 +192,13 @@ jobs:
         with:
           components: ${{ matrix.fmt && 'rustfmt' || '' }}
 
-      # File mode on each mod.rs follows its mod lines into every child file,
-      # so a newly declared child module is checked too; --check writes nothing.
-      - name: Check formatting of git/branches, git/remote and git/submodule
+      # cargo fmt checks the root package only: the vendored portable-pty that
+      # [patch.crates-io] points at is a package of its own and stays out.
+      # --check writes nothing.
+      - name: Check formatting of the src-tauri crate
         if: matrix.fmt
         timeout-minutes: 2
-        run: rustfmt --edition 2021 --check src-tauri/src/git/branches/mod.rs src-tauri/src/git/remote/mod.rs src-tauri/src/git/submodule/mod.rs
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
 
       # Experiment: macOS compiles the test binary ~1.6-2.5x slower than
       # Windows (recent CI logs), and line tables alone keep backtraces

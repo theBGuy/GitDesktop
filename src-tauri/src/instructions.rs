@@ -100,7 +100,9 @@ pub async fn append_repo_ai_ignore(repo_path: String, patterns: Vec<String>) -> 
     }
     let added = to_add.len();
 
-    tokio::fs::create_dir_all(&dir).await.map_err(AppError::Io)?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(AppError::Io)?;
 
     if is_new {
         content.push_str(HEADER);
@@ -112,7 +114,9 @@ pub async fn append_repo_ai_ignore(repo_path: String, patterns: Vec<String>) -> 
         content.push_str(&p);
         content.push('\n');
     }
-    tokio::fs::write(&path, content).await.map_err(AppError::Io)?;
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(AppError::Io)?;
     Ok(added)
 }
 
@@ -191,9 +195,13 @@ pub async fn read_repo_branch_rules(repo_path: String) -> AppResult<Option<Strin
 #[tauri::command]
 pub async fn write_repo_branch_rules(repo_path: String, contents: String) -> AppResult<()> {
     let dir = Path::new(&repo_path).join(".gitdesktop");
-    tokio::fs::create_dir_all(&dir).await.map_err(AppError::Io)?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(AppError::Io)?;
     let path = dir.join("branch-rules.json");
-    tokio::fs::write(&path, contents).await.map_err(AppError::Io)
+    tokio::fs::write(&path, contents)
+        .await
+        .map_err(AppError::Io)
 }
 
 /// Per-repo SHARED syntax config, read from `<repo>/.gitdesktop/syntax.json`.
@@ -201,7 +209,9 @@ pub async fn write_repo_branch_rules(repo_path: String, contents: String) -> App
 /// schema), or None when the file is absent or empty.
 #[tauri::command]
 pub async fn read_repo_syntax(repo_path: String) -> AppResult<Option<String>> {
-    let path = Path::new(&repo_path).join(".gitdesktop").join("syntax.json");
+    let path = Path::new(&repo_path)
+        .join(".gitdesktop")
+        .join("syntax.json");
     match tokio::fs::read_to_string(&path).await {
         Ok(text) if text.trim().is_empty() => Ok(None),
         Ok(text) => Ok(Some(text)),
@@ -216,9 +226,13 @@ pub async fn read_repo_syntax(repo_path: String) -> AppResult<Option<String>> {
 #[tauri::command]
 pub async fn write_repo_syntax(repo_path: String, contents: String) -> AppResult<()> {
     let dir = Path::new(&repo_path).join(".gitdesktop");
-    tokio::fs::create_dir_all(&dir).await.map_err(AppError::Io)?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(AppError::Io)?;
     let path = dir.join("syntax.json");
-    tokio::fs::write(&path, contents).await.map_err(AppError::Io)
+    tokio::fs::write(&path, contents)
+        .await
+        .map_err(AppError::Io)
 }
 
 pub fn parse_patterns(text: &str) -> Vec<String> {
@@ -375,7 +389,10 @@ fn discover_agent_commands(
 fn command_dirs(agent: &str, repo: &Path, home: Option<&Path>) -> Vec<(PathBuf, String)> {
     let mut dirs: Vec<(PathBuf, String)> = Vec::new();
     match agent {
-        "opencode" => dirs.push((repo.join(".opencode").join("commands"), "project".to_string())),
+        "opencode" => dirs.push((
+            repo.join(".opencode").join("commands"),
+            "project".to_string(),
+        )),
         // Codex has no project-level prompts — only the global dir below.
         "codex" => {}
         // Claude, Copilot (which reuses Claude's `.claude/commands`), and default.
@@ -577,10 +594,12 @@ mod tests {
         let (_tmp, dir) = ai_ignore_test_repo();
         let repo = dir.to_string_lossy().into_owned();
 
-        let added =
-            append_repo_ai_ignore(repo.clone(), vec!["src/foo.rs".to_string(), "*.log".to_string()])
-                .await
-                .unwrap();
+        let added = append_repo_ai_ignore(
+            repo.clone(),
+            vec!["src/foo.rs".to_string(), "*.log".to_string()],
+        )
+        .await
+        .unwrap();
         // A fresh file: both patterns are appended.
         assert_eq!(added, 2);
 
@@ -625,10 +644,7 @@ mod tests {
         assert!(after_second.contains("\nb.txt\n"));
         assert!(after_second.starts_with(&after_first));
         assert_eq!(
-            after_second
-                .lines()
-                .filter(|l| l.starts_with('#'))
-                .count(),
+            after_second.lines().filter(|l| l.starts_with('#')).count(),
             1
         );
     }

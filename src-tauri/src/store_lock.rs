@@ -420,7 +420,9 @@ mod tests {
     fn eviction_takes_the_lock_it_aged_and_leaves_no_scratch() {
         let (_tmp, store) = tmp_store();
         let path = lock_path(&store);
-        let observed = create_new_lock(&path).unwrap().expect("the first caller wins");
+        let observed = create_new_lock(&path)
+            .unwrap()
+            .expect("the first caller wins");
         backdate(&path, STALE_LOCK_AGE + Duration::from_secs(5));
 
         let (owned, token) = evict_stale(&path, &observed).expect("an abandoned lock is evictable");
@@ -571,7 +573,10 @@ mod tests {
         backdate(&path, STALE_LOCK_AGE * 2 + Duration::from_secs(1));
 
         let taken = lock_at(&path, 1, Duration::from_millis(1), STALE_LOCK_AGE);
-        let (_, token) = taken.owned.clone().expect("a dead create must not wedge the store");
+        let (_, token) = taken
+            .owned
+            .clone()
+            .expect("a dead create must not wedge the store");
         assert_eq!(read_token(&path).as_deref(), Some(token.as_str()));
     }
 
