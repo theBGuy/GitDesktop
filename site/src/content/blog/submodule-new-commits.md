@@ -151,20 +151,29 @@ ones you checked out from the tokens repository), and the update moves the
 folder off them to a detached HEAD at the recorded commit. Yours stay on
 their branch if you made one; if you committed straight onto a [detached
 HEAD](/blog/detached-head/), run `git reflog` inside `tokens` to find them.
-When both kinds show up, `git submodule update --rebase tokens` replays
-the folder's commits on top of the recorded one (`--merge` merges it in
-instead), and the log form then shows only `>` lines.
 
-Uncommitted edits inside `tokens` stay put when the update doesn't
-touch their files. If it would overwrite one, the update refuses
-and changes nothing, and its `--force` option discards them. Add
-`--init` when a pull brings a submodule your clone has never checked
-out, and `--recursive` when submodules have submodules of their own.
-If the repository's `.gitmodules` or your config sets an `update`
-mode for the submodule (your config wins when both do), the command
-follows it: `none` prints `Skipping submodule 'tokens'` and leaves the
-folder alone, and `rebase` or `merge` run in place of the checkout.
-`git submodule update --checkout tokens` does the checkout shown here.
+When both kinds show up and the `>` commits are yours,
+`git submodule update --merge tokens` merges the recorded commit into them,
+and the log form then shows only `>` lines. If it stops on a conflict,
+resolve it inside `tokens` and commit there. Then push the result before
+you record it: inside `tokens`, run `git push -u origin <branch>`, after
+`git switch -c <branch>` if you're on a detached HEAD or a shared branch
+such as `main`. If the `>` commits came from a branch you checked out to
+try, `git submodule update --checkout tokens` moves the folder off it and
+leaves the branch as it was.
+
+Uncommitted edits inside `tokens` stay put when the update doesn't touch
+their files. If it would overwrite one, the update refuses and changes
+nothing, and when it runs as a checkout, its `--force` option discards
+them. Add `--init` when a pull brings a submodule your clone has never
+checked out, and `--recursive` when submodules have submodules of their
+own. If the repository's `.gitmodules` or your config sets an `update` mode
+for the submodule (your config wins when both do), the command follows it,
+with or without `--remote`: `none` prints `Skipping submodule 'tokens'`
+and leaves the folder alone, and `rebase` or `merge` run in place of
+the checkout. An option on the command line overrides the mode, so
+`git submodule update --checkout tokens` does the checkout shown here, and
+`--merge` merges even under `none`.
 
 ## When the new commits are yours
 
@@ -271,6 +280,7 @@ includes that row like any other, so read the line before you use it. In
 **Submodules…** (the ⋮ menu or the command palette), **Update** on a row
 checks the folder out at the recorded commit, and the row's **Update to
 latest** makes the `--remote` move, which arrives in Changes for you to
-review and stage.
+review and stage. Both follow the submodule's `update` mode, as above; with
+`none`, the row stays as it is.
 
 `(new commits)` has no arrow; `--submodule=log` draws one.
