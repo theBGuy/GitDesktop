@@ -6,12 +6,13 @@
 //! Deliberately NOT routed through this, because a caller may legitimately pass
 //! a glob: `git_untrack` and `git_force_add` (the "untrack all `*.log`" menu
 //! form), plus the `git_stage_core` / `git_unstage_core` / `git_stash_paths_core`
-//! cores — the stash one literalizes only its internal re-feed (`ops.rs:664`),
-//! never the caller's `paths`. Their callers literalize instead: untrack
-//! `ChangesContextMenu.tsx:239,258`, `ChangesPanel.tsx:546`,
-//! `RepositoryFilesDialog.tsx:187`; force-add `RepositoryFilesDialog.tsx:207`;
-//! stage `ChangesPanel.tsx:412,471,486`; unstage the `unstagePaths` helper
-//! (`ChangesPanel.tsx:64`); stash `ChangesPanel.tsx:624`.
+//! cores — the stash one literalizes only its internal re-feed
+//! (`git_stash_paths_core`'s `unselected_staged`), never the caller's `paths`.
+//! Their callers literalize instead: untrack the `ChangesContextMenu` untrack
+//! items, `ChangesPanel`'s `untrackSelected` and `RepositoryFilesDialog`'s
+//! `runUntrack`; force-add `RepositoryFilesDialog`'s `runForceAdd`; stage
+//! `ChangesPanel`'s `stageGuarded`; unstage its `unstagePaths` helper; stash its
+//! `confirmStash`.
 //!
 //! The MCP write tools do NOT belong on that list: they literalize at the tool
 //! boundary in `mcp_server::write_git::literal_pathspecs`, with `literal: false`

@@ -461,11 +461,13 @@ function isParkedStarRefresh(query: Query): boolean {
 /**
  * Cancels an older star page parked offline once nothing wants it (`wanted`
  * turns false, the repo or series switches, or an `<Activity>` hide runs this
- * cleanup): query-core 5.105.3 continues a paused fetch on reconnect even with
- * no observer (query.ts:603-610, :636-656). The cancel reverts to the pre-fetch
- * state (:837, :853-861, :909-916): pages stay, fetchStatus goes idle, the page
- * never sends, and the driver asks again once wanted (a retired Retry dropped
- * its marker at the press). A fetch already sending stays and lands as usual.
+ * cleanup): query-core 5.108.4 continues a paused fetch on reconnect even with
+ * no observer (`Query.onOnline`, `Query.removeObserver`). The cancel reverts to
+ * the pre-fetch state (`Query.fetch`'s `#revertState` and its retryer's
+ * `onCancel`, `cancelQueries`' default `revert: true`): pages stay, fetchStatus
+ * goes idle, the page never sends, and the driver asks again once wanted (a
+ * retired Retry dropped its marker at the press). A fetch already sending stays
+ * and lands as usual.
  */
 export function useRetireParkedStarPage(
   repo: string,

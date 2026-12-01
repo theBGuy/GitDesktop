@@ -613,8 +613,11 @@ export function readRustSource(path) {
 // forge/model.rs were invisible to the narrower `(?:async\s+)?` form).
 // The ABI string is optional because a bare `extern fn` is legal and defaults
 // to "C".
+// A raw name reads as rustc reads it (`fn r#x` is `x`); the `r#` is taken only
+// before a word character, so `fn r#é` stays unmatched like `fn é` instead of
+// backtracking to the name `r`. Every fn-name reader shares this prefix.
 export const FN_RE =
-  /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*(?:extern(?:\s+"[^"]*")?\s+)?fn\s+(\w+)/;
+  /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*(?:extern(?:\s+"[^"]*")?\s+)?fn\s+(?:r#(?=\w)|(?!r#))(\w+)/;
 
 export function enclosingFn(lines, lineIdx) {
   for (let i = lineIdx; i >= 0; i--) {
@@ -702,39 +705,299 @@ export function checkCompareEndpoints(file, src, lines, hits) {
   }
 }
 
-// The `-f`-family flags as standalone argv literals, and any string literal in
-// the same 3-line window whose key segment looks like a credential. The window
-// exists because rustfmt routinely splits `.arg("-f").arg(format!(…))` across
-// lines; a key built at runtime (`format!("{k}={v}")`) is invisible here by
-// construction, which is what the allowlist is for.
-const ARGV_FLAG_RE = /"(?:-f|-F|--field|--raw-field)"/;
-const STRING_RE = /"((?:[^"\\]|\\.)*)"/g;
+// A `-f`-family flag hits when its line and the next two, or the VALUE the
+// pairing reads for it (`argvFlagValue`), hold a string literal whose key
+// segment (the text before its first `=`) looks like a credential, a key-shaped
+// redaction or predicate inside the value included. Unseen, which is what the
+// allowlist is for: a value more than two lines below the flag in a shape the
+// pairing does not recognize, a binding declared before the flag, and a key
+// built at runtime (`format!("{k}={v}")`).
+const FLAG_LITERAL = String.raw`(?:"(?:-f|-F|--field|--raw-field)"|r#*"(?:-f|-F|--field|--raw-field)"#*)`;
+const WHOLE_FLAG_RE = new RegExp(
+  String.raw`^&?\s*(?:${FLAG_LITERAL}(?:\s*\.\s*(?:into|to_string|to_owned)\s*\(\s*\))?|String\s*::\s*from\s*\(\s*${FLAG_LITERAL}\s*\))$`,
+);
+const ARGV_FLAGS = new Set(["-f", "-F", "--field", "--raw-field"]);
 const SECRET_KEY_RE = /token|secret|passw|credential|api[_-]?key/i;
 const SECRET_ARGV_FIX =
   "secrets never ride argv — send them via run_gh_input / json_body_args stdin bodies";
+const ARGV_RECEIVER_RE = /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/;
+const VALUE_CALL_RE = /\.\s*(?:push|arg|args|extend_from_slice|extend)\s*\(/g;
+const CHAINED_VALUE_RE = /\s*\.\s*(?:arg|args|extend_from_slice|extend)\s*\(/y;
+const BINDING_VALUE_RE =
+  /^[&*\s]*((?:r#)?[A-Za-z_]\w*)(?:\s*\.\s*(?:as_str|as_ref|clone|into|to_string|to_owned)\s*\(\s*\))*$/;
+
+/** The content of the string literal token `t` (prefix, quotes and suffix
+ *  stripped), or null when `t` is a char literal. */
+function stringContent(t) {
+  const open = /^[bc]?(?:r(#*))?"/.exec(t);
+  if (!open) return null;
+  const from = open[0].length;
+  if (open[1] !== undefined) {
+    const at = t.indexOf(`"${open[1]}`, from);
+    return t.slice(from, at < 0 ? t.length : at);
+  }
+  let j = from;
+  while (j < t.length && t[j] !== '"') j += t[j] === "\\" ? 2 : 1;
+  return t.slice(from, j);
+}
+
+/** Every string literal token of `code` as `{ from, to, content }`, read by
+ *  the scanners' own `literalEnd` only where the lexer blanked `masked`, so a
+ *  char literal (`'"'`) or a raw string's inner quote never shifts a pairing. */
+function stringTokens(code, masked) {
+  const out = [];
+  for (let i = 0; i < code.length; i++) {
+    if (masked[i] !== " " || !"\"'bcr".includes(code[i])) continue;
+    const end = literalEnd(code, i);
+    if (end < 0) continue;
+    const content = stringContent(code.slice(i, end + 1));
+    if (content !== null) out.push({ from: i, to: end + 1, content });
+    i = end;
+  }
+  return out;
+}
+
+// [from, to) shrunk past the blanks (whitespace, blanked comments) at its ends.
+function trimmedSpan(code, from, to) {
+  while (from < to && /\s/.test(code[from])) from++;
+  while (to > from && /\s/.test(code[to - 1])) to--;
+  return from < to ? { from, to } : null;
+}
+
+/** The innermost `[…]`/`(…)` group around `at` (structure read in `masked`),
+ *  its non-blank elements as `code` spans; null when that group is a `{…}`. */
+function enclosingGroup(code, masked, at) {
+  let depth = 0;
+  for (let q = at - 1; q >= 0; q--) {
+    const ch = masked[q];
+    if (")]}".includes(ch)) depth++;
+    else if ("([{".includes(ch) && depth-- === 0) {
+      if (ch === "{") return null;
+      const body = bracketBody(masked, q);
+      const elements = argvElements(body)
+        .map((el) =>
+          trimmedSpan(code, q + 1 + el.at, q + 1 + el.at + el.text.length),
+        )
+        .filter(Boolean);
+      return { open: q, close: q + 1 + body.length, elements };
+    }
+  }
+  return null;
+}
+
+/** The first argument of the call whose `(` sits at `open`, or that
+ *  argument's first element when it is a list literal. */
+function firstArgument(code, masked, open) {
+  const [first] = argvElements(bracketBody(masked, open));
+  const span =
+    first &&
+    trimmedSpan(
+      code,
+      open + 1 + first.at,
+      open + 1 + first.at + first.text.length,
+    );
+  if (!span) return null;
+  const list = /^&?\s*(?:vec!\s*)?\[/.exec(code.slice(span.from, span.to));
+  if (!list) return span;
+  const bracket = span.from + list[0].length - 1;
+  const [element] = argvElements(bracketBody(masked, bracket));
+  return element
+    ? trimmedSpan(
+        code,
+        bracket + 1 + element.at,
+        bracket + 1 + element.at + element.text.length,
+      )
+    : null;
+}
+
+/** The call a flag ending `group` is the last argument of: `.push(`/`.arg(`
+ *  holding it alone, or `.args(`/`.extend(`/`.extend_from_slice(` whose sole
+ *  argument is the list literal `group` (`[…]`, `&[…]`, `vec![…]`). */
+function containerCall(masked, group) {
+  let open = group.open;
+  if (masked[open] === "[") {
+    let p = open;
+    const back = () => {
+      while (p > 0 && /\s/.test(masked[p - 1])) p--;
+    };
+    back();
+    if (p >= 4 && masked.slice(p - 4, p) === "vec!") {
+      p -= 4;
+      back();
+    }
+    if (masked[p - 1] === "&") {
+      p--;
+      back();
+    }
+    let q = group.close + 1;
+    while (q < masked.length && /\s/.test(masked[q])) q++;
+    if (masked[p - 1] !== "(" || masked[q] !== ")") return null;
+    open = p - 1;
+  } else if (group.elements.length !== 1) return null;
+  const method = (
+    masked[group.open] === "["
+      ? /\.\s*(args|extend_from_slice|extend)\s*$/
+      : /\.\s*(push|arg)\s*$/
+  ).exec(masked.slice(Math.max(0, open - 40), open));
+  return method
+    ? { open, method: method[1], dot: open - method[0].length }
+    : null;
+}
+
+const innermostFn = (functions, at) =>
+  functions.filter((f) => at > f.open && at < f.close).at(-1);
+
+/** The flag token `flag`'s value span, or null when the pairing reads none. A
+ *  flag counts as a whole element of its innermost `[…]`/`(…)` group
+ *  (`&`-led, `.into()`-style converted or `String::from`-wrapped allowed). Its
+ *  value is (a) the group's next element; (b) for a flag ending a chained
+ *  `.arg(`/`.args(`, the first argument (first list element) of the call
+ *  chained right after it; (c) for one ending a `;`-ended
+ *  push/arg/args/extend statement on a plain receiver, that of the receiver's
+ *  next such call in the same fn body, nested fns skipped. */
+function argvFlagValue(code, masked, functions, flag) {
+  let group = enclosingGroup(code, masked, flag.from);
+  // `String::from("-f")` is a group of its own; its element is the call.
+  const wrap =
+    group?.elements.length === 1 &&
+    masked[group.open] === "(" &&
+    /\bString\s*::\s*from\s*$/.exec(
+      masked.slice(Math.max(0, group.open - 40), group.open),
+    );
+  const at = wrap ? group.open - wrap[0].length : flag.from;
+  if (wrap) group = enclosingGroup(code, masked, at);
+  if (!group) return null;
+  const index = group.elements.findIndex((el) => at >= el.from && at < el.to);
+  const element = group.elements[index];
+  if (!element || !WHOLE_FLAG_RE.test(code.slice(element.from, element.to)))
+    return null;
+  if (index + 1 < group.elements.length) return group.elements[index + 1];
+  const call = containerCall(masked, group);
+  if (!call) return null;
+  const close = call.open + 1 + bracketBody(masked, call.open).length;
+  if (call.method === "arg" || call.method === "args") {
+    CHAINED_VALUE_RE.lastIndex = close + 1;
+    const chained = CHAINED_VALUE_RE.exec(masked);
+    if (chained) return firstArgument(code, masked, close + chained[0].length);
+  }
+  let after = close + 1;
+  while (after < masked.length && /\s/.test(masked[after])) after++;
+  if (masked[after] !== ";") return null;
+  // Keyed as check H keys it: exprStart stops at a raw name, after its `r#`.
+  let start = exprStart(masked, call.dot);
+  const receiver = masked.slice(start, call.dot).replace(/\s+/g, "");
+  if (start >= 2 && masked.slice(start - 2, start) === "r#") start -= 2;
+  let before = start - 1;
+  while (before >= 0 && /\s/.test(masked[before])) before--;
+  if (!ARGV_RECEIVER_RE.test(receiver)) return null;
+  if (before >= 0 && !";{}".includes(masked[before])) return null;
+  const fn = innermostFn(functions, flag.from);
+  const end = fn ? fn.close : masked.length;
+  const next = new RegExp(VALUE_CALL_RE.source, "g");
+  next.lastIndex = after;
+  for (let m = next.exec(masked); m && m.index < end; m = next.exec(masked)) {
+    if (innermostFn(functions, m.index) !== fn) continue;
+    const base = masked
+      .slice(exprStart(masked, m.index), m.index)
+      .replace(/\s+/g, "");
+    if (base === receiver)
+      return firstArgument(code, masked, m.index + m[0].length - 1);
+  }
+  return null;
+}
+
+/** A bare identifier `value` read as the initializer of the last `let` of its
+ *  name between `after` and the use (null when none); any other value as is. */
+function bindingValue(code, masked, value, after) {
+  const bare = BINDING_VALUE_RE.exec(code.slice(value.from, value.to));
+  if (!bare) return value;
+  const name = bare[1].replace(/^r#/, "");
+  const letRe = new RegExp(
+    `\\blet\\s+(?:mut\\s+)?(?:r#)?${name}\\b\\s*(?::[^=;]*)?=(?!=)`,
+    "g",
+  );
+  letRe.lastIndex = after;
+  let init = -1;
+  for (
+    let l = letRe.exec(masked);
+    l && l.index < value.from;
+    l = letRe.exec(masked)
+  )
+    init = l.index + l[0].length;
+  if (init < 0) return null;
+  let depth = 0;
+  let end = init;
+  for (; end < value.from; end++) {
+    const ch = masked[end];
+    if ("([{".includes(ch)) depth++;
+    else if (")]}".includes(ch) && --depth < 0) break;
+    else if (ch === ";" && depth === 0) break;
+  }
+  return { from: init, to: end };
+}
+
+const secretKeyed = (content) => {
+  const eq = content.indexOf("=");
+  return eq >= 0 && SECRET_KEY_RE.test(content.slice(0, eq));
+};
 
 export function checkSecretArgv(file, _src, lines, hits) {
-  for (let i = 0; i < lines.length; i++) {
-    if (!ARGV_FLAG_RE.test(lines[i])) continue;
-    const window = lines.slice(i, i + 3).join("\n");
-    STRING_RE.lastIndex = 0;
-    for (let m = STRING_RE.exec(window); m; m = STRING_RE.exec(window)) {
-      const eq = m[1].indexOf("=");
-      if (eq < 0 || !SECRET_KEY_RE.test(m[1].slice(0, eq))) continue;
-      const fn = enclosingFn(lines, i);
-      hits.push({
-        file,
-        line: i + 1,
-        fn,
-        allowlisted: allowed(SECRET_ARGV_ALLOWLIST, file, fn),
-        fix: SECRET_ARGV_FIX,
-      });
-      break;
+  const { code, masked, unterminated } = lexRust(lines.join("\n"));
+  const lineOf = (at) => code.slice(0, at).split("\n").length;
+  if (unterminated >= 0) {
+    hits.push({
+      file,
+      line: lineOf(unterminated),
+      fn: "<unreadable>",
+      allowlisted: false,
+      fix: "check B: a literal or comment opening here never closes, so the rest of the file is unreadable to this check — fix the source, or the lexer in scripts/check-rust-invariants.mjs",
+    });
+  }
+  const tokens = stringTokens(code, masked);
+  const functions = rustFunctions(masked);
+  // The flag's line and the next two, in the comment-free view.
+  const windowOf = (at) => {
+    const from = code.lastIndexOf("\n", at - 1) + 1;
+    let to = from;
+    for (let k = 0; k < 3; k++) {
+      const nl = code.indexOf("\n", to);
+      if (nl < 0) return { from, to: code.length };
+      to = k < 2 ? nl + 1 : nl;
     }
+    return { from, to };
+  };
+  const keyed = (span) =>
+    tokens.some(
+      (t) => t.from >= span.from && t.from < span.to && secretKeyed(t.content),
+    );
+  for (const flag of tokens) {
+    // The views are exact only up to an unterminated literal or comment.
+    if (unterminated >= 0 && flag.from >= unterminated) break;
+    if (!ARGV_FLAGS.has(flag.content)) continue;
+    const pair = argvFlagValue(code, masked, functions, flag);
+    const value = pair && bindingValue(code, masked, pair, flag.to);
+    if (!keyed(windowOf(flag.from)) && !(value && keyed(value))) continue;
+    const line = lineOf(flag.from);
+    // One hit per line: two flags (`"-f" | "-F"`) can share one.
+    if (
+      hits.some(
+        (h) => h.file === file && h.line === line && h.fix === SECRET_ARGV_FIX,
+      )
+    )
+      continue;
+    const fn = enclosingFn(lines, line - 1);
+    hits.push({
+      file,
+      line,
+      fn,
+      allowlisted: allowed(SECRET_ARGV_ALLOWLIST, file, fn),
+      fix: SECRET_ARGV_FIX,
+    });
   }
 }
 
 const COMMAND_ATTR_RE = /^\s*#\[tauri::command/;
+const COMMAND_FN_RE = /\bfn\s+(?:r#(?=\w)|(?!r#))(\w+)/;
 const STALE_FIX =
   "stale allowlist entry — nothing in this function trips the check any more " +
   "(fixed, renamed, deleted, or moved to another file/fn); remove the entry " +
@@ -755,7 +1018,8 @@ export function checkSyncCommands(file, _src, lines, hits) {
       else break;
     }
     const sig = lines[j] ?? "";
-    if (!/\bfn\s+\w+/.test(sig)) {
+    const fn = COMMAND_FN_RE.exec(sig)?.[1];
+    if (fn === undefined) {
       // Fail closed: an unreadable signature is a checker bug, never a pass.
       hits.push({
         file,
@@ -767,7 +1031,6 @@ export function checkSyncCommands(file, _src, lines, hits) {
       continue;
     }
     if (/\basync\s+fn\b/.test(sig)) continue;
-    const fn = /\bfn\s+(\w+)/.exec(sig)[1];
     hits.push({
       file,
       line: j + 1,
@@ -792,7 +1055,7 @@ export function checkSyncCommands(file, _src, lines, hits) {
 // test code, which this check skips by span (see `testModuleSpans`).
 const GIT_CTOR_RE = /AppError::Git\s*\{/g;
 const STDERR_READ_RE = /\b[A-Za-z_]\w*\s*\.\s*stderr\b/;
-const BARE_IDENT_RE = /^[A-Za-z_]\w*$/;
+const BARE_IDENT_RE = /^(?:r#)?[A-Za-z_]\w*$/;
 const FULL_FAILURE_TEXT_RE = /\bfull_failure_text\s*\(/;
 // `full_failure_text` ENDS with this name, so the character in front is the only
 // thing telling the substituting helper from the combining one.
@@ -842,8 +1105,8 @@ function charLiteralEnd(text, i) {
   return m ? i + m[0].length - 1 : -1;
 }
 
-/** Index of the closing delimiter of the string or char literal starting at `i`,
- *  or -1 when the character opens neither.
+/** Index of the last character of the string or char literal token starting
+ *  at `i`, or -1 when the character opens neither.
  *
  *  A RAW literal (`r"…"`, `br#"…"#`) ends at a quote followed by its own hash
  *  count and honors no escapes at all, so it needs its own branch: the
@@ -851,10 +1114,25 @@ function charLiteralEnd(text, i) {
  *  `r"\\?\"` (`git/worktree.rs`) and reads the rest of the file as string
  *  content. `b"…"` / `c"…"` are NOT raw and stay on the escape-aware branch.
  *  An unterminated literal ends at the text, so a scan can never run past its
- *  own input. */
+ *  own input. A returned end covers the literal's suffix (see `suffixEnd`).
+ *
+ *  Callers probe EVERY offset, so a raw prefix counts only where its letter
+ *  starts a token (`startsToken`): the `r"` of `1r"…"` or of a raw
+ *  identifier's name (`r#r"…"`, `r#br"…"`) is not a raw string, as in rustc.
+ *  Accepted gap: per offset, a suffix `r` and a token-start `r` look alike, so
+ *  `"x"r#r"\""` (rustc: suffix `r`, `#`, raw string) reads as the raw
+ *  identifier `r#r` and a string; that spelling is legal only in a macro, and
+ *  `lexRust`, which scans in order, reads it as rustc does. */
 function literalEnd(text, i) {
+  const end = literalLastChar(text, i);
+  return end < 0 ? end : suffixEnd(text, end + 1) - 1;
+}
+
+function literalLastChar(text, i) {
   if (text[i] === "'") return charLiteralEnd(text, i);
-  const raw = /^(?:b|c)?r(#*)"/.exec(text.slice(i, i + 16));
+  const raw = startsToken(text, i)
+    ? /^(?:b|c)?r(#*)"/.exec(text.slice(i, i + 16))
+    : null;
   if (raw) {
     const close = `"${raw[1]}`;
     const at = text.indexOf(close, i + raw[0].length);
@@ -866,6 +1144,35 @@ function literalEnd(text, i) {
     else if (text[j] === '"') return j;
   }
   return text.length - 1;
+}
+
+/** Whether offset `i` starts a token: no identifier character before it, and
+ *  it is not the name of a raw identifier (`r#name`, itself at a token start,
+ *  so `r#r#r"x"` is `r#r`, `#`, then the raw string `r"x"`). */
+function startsToken(text, i) {
+  if (i === 0) return true;
+  if (WORD.test(text[i - 1])) return false;
+  return !(
+    text[i - 1] === "#" &&
+    text[i - 2] === "r" &&
+    startsToken(text, i - 2)
+  );
+}
+
+/** rustc's identifier rule (`_` or XID_Start, then XID_Continue*), shared by
+ *  raw identifiers and literal suffixes. */
+const IDENT_START = /[\p{XID_Start}_]/u;
+const IDENT_CONTINUE = /\p{XID_Continue}/u;
+
+/** Offset just past a literal suffix that starts at `at`, or `at` when none
+ *  does. rustc and proc_macro2 take a suffix right after a string, char, byte
+ *  or raw literal's closing delimiter only from `_` or XID_Start (`"x"_y`,
+ *  `"x"r`), so `"x"1` is a string and then a separate number. */
+function suffixEnd(text, at) {
+  if (at >= text.length || !IDENT_START.test(text[at])) return at;
+  let j = at + 1;
+  while (j < text.length && IDENT_CONTINUE.test(text[j])) j++;
+  return j;
 }
 
 /** The body of the `{ … }` opening at `openIdx`, brace-balanced. Rustfmt and a
@@ -956,8 +1263,9 @@ export function stderrFieldValue(body) {
  *  `fromIdx`, read only before the use's column `before`, so no declaration
  *  at or after the use answers; it covers that line and the 39 above it and
  *  stops at the first line FN_RE reads as a `fn` signature, a nested fn's
- *  included. A declaration is `let <name> =`, `mut` and a type annotation
- *  allowed; with `patterns` (check G) it is any `let` whose pattern names
+ *  included. A declaration is `let <name> =`, the name optionally spelled raw
+ *  (`let r#<name> =`), `mut` and a type annotation allowed; with `patterns`
+ *  (check G) it is any `let` whose pattern names
  *  `name` before its `=`, an `if let` or `while let` included. With
  *  `masked` (the literal-blanked view of `lines`) the declaration is located
  *  there, so a string cannot spell one, and its text is read from `lines` at
@@ -991,8 +1299,9 @@ export function stderrFieldValue(body) {
  *  By verdict design, not through the lookup: check G passes an initializer
  *  holding a resolver call (REV_SAFE_INIT_RE) anywhere in it, and check D
  *  passes an initializer holding `full_failure_text(` anywhere in it and
- *  judges a value or alias hop that is not a plain identifier by its own text
- *  alone, passing it unless it holds an identifier followed by `.stderr`
+ *  judges a value or alias hop that is not a plain identifier (a raw `r#name`
+ *  is one, looked up as `name`) by its own text alone, passing it unless it
+ *  holds an identifier followed by `.stderr`
  *  (`output().stderr` and `run(x).await?.stderr` pass) or calls the
  *  substituting `failure_text(`.
  *
@@ -1019,7 +1328,9 @@ export function bindingInitializer(
     ? new RegExp(
         `\\blet\\s+(?:mut\\s+)?(?=[^=]*?(?<![\\w.:])${name}\\b)[^=]*?=(?!=)\\s*(.*)$`,
       )
-    : new RegExp(`\\blet\\s+(?:mut\\s+)?${name}\\s*(?::[^=]*)?=\\s*(.*)$`);
+    : new RegExp(
+        `\\blet\\s+(?:mut\\s+)?(?:r#)?${name}\\s*(?::[^=]*)?=\\s*(.*)$`,
+      );
   const view = masked ?? lines;
   const out = readMasked ? masked : lines;
   const upTo = (rows, j) =>
@@ -1072,16 +1383,18 @@ function stderrValueVerdict(value, lines, masked, fieldIdx, fieldCol) {
     if (SUBSTITUTING_RE.test(expr)) return SUBSTITUTION_FIX;
     if (STDERR_READ_RE.test(expr)) return STDERR_ONLY_FIX;
     if (!BARE_IDENT_RE.test(expr)) return null;
-    if (seen.has(expr)) return UNRESOLVED_FIX;
-    seen.add(expr);
+    // `r#s` names the binding `s`.
+    const name = expr.replace(/^r#/, "");
+    if (seen.has(name)) return UNRESOLVED_FIX;
+    seen.add(name);
     const where = {};
-    const init = bindingInitializer(lines, at, expr, { masked, before, where });
+    const init = bindingInitializer(lines, at, name, { masked, before, where });
     if (init === null) return UNRESOLVED_FIX;
     // Judge the WHOLE initializer. The split below truncates at the first `;`,
     // including one inside a string (`format!("a; {}", out.stderr)`), so it is
     // only ever good enough to name the next alias — never to decide a verdict.
     // The passing verdict reads the masked text, so no string can earn it.
-    const shape = bindingInitializer(lines, at, expr, {
+    const shape = bindingInitializer(lines, at, name, {
       masked,
       readMasked: true,
       before,
@@ -1304,7 +1617,13 @@ const WORD = /[\p{ID_Continue}]/u;
  *  it — and a lifetime read as an open quote revives the comment after it.
  *  `unterminated` is the offset of a literal or comment that runs off the end
  *  (everything after it is unreadable), or -1. Callers only read the views,
- *  so checks D, F, G, H, I, J, K, L and M share one lexing of each file. */
+ *  so checks B, D, F, G, H, I, J, K, L and M share one lexing of each file.
+ *  Two rustc rules keep a literal prefix from opening where rustc opens none:
+ *  `r#` plus `_` or XID_Start, then XID_Continue*, is ONE raw identifier
+ *  (`r#br"…"` is the name `br` and a plain string), and a literal's suffix,
+ *  `_` or XID_Start right after its closing delimiter, then XID_Continue*,
+ *  belongs to the literal (`"x"r"…"` is a string suffixed `r`, then a plain
+ *  string), so `masked` blanks it; `"x"1` stays a string and a number. */
 let lexed = { text: null, views: null };
 export function lexRust(text) {
   if (lexed.text === text) return lexed.views;
@@ -1363,7 +1682,7 @@ export function lexRust(text) {
       blank(masked, i, j);
       i = j;
     } else if (c === '"') {
-      const end = quoted(i);
+      const end = suffixEnd(text, quoted(i));
       blank(masked, i, end);
       i = end;
     } else if (c === "'") {
@@ -1372,9 +1691,19 @@ export function lexRust(text) {
         masked[i] = " ";
         i++;
       } else {
-        blank(masked, i, end);
-        i = end;
+        const close = suffixEnd(text, end);
+        blank(masked, i, close);
+        i = close;
       }
+    } else if (
+      c === "r" &&
+      text[i + 1] === "#" &&
+      i + 2 < text.length &&
+      IDENT_START.test(text[i + 2])
+    ) {
+      // A raw identifier: its name is not a token start, so no literal prefix.
+      i += 3;
+      while (i < text.length && IDENT_CONTINUE.test(text[i])) i++;
     } else if (WORD.test(c)) {
       // Literal prefixes are only prefixes at a token start, which this is.
       const raw = /^(?:b|c)?r(#*)"/.exec(text.slice(i, i + 260));
@@ -1389,6 +1718,7 @@ export function lexRust(text) {
         end = charEnd(i + 1);
       }
       if (end > 0) {
+        end = suffixEnd(text, end);
         blank(masked, i, end);
         i = end;
       } else {
@@ -1748,7 +2078,9 @@ function argValues(text, resolve) {
   }
   const literal = literalValue(t);
   if (literal !== undefined) return [literal];
-  const path = /^(?:(?:[A-Za-z_]\w*|<[^<>]*>)\s*::\s*)*([A-Za-z_]\w*)$/.exec(t);
+  // A raw name `r#v` resolves as `v`.
+  const path =
+    /^(?:(?:[A-Za-z_]\w*|<[^<>]*>)\s*::\s*)*(?:r#)?([A-Za-z_]\w*)$/.exec(t);
   return path ? resolve(path[1]) : undefined;
 }
 
@@ -1804,7 +2136,8 @@ function exprStart(masked, end) {
 /** Every `fn` with a body: name, signature start and brace span. */
 function rustFunctions(masked) {
   const functions = [];
-  const signature = /\bfn\s+(\w+)/g;
+  // The raw-name prefix FN_RE explains: `fn r#x` is `x`, `fn r#é` unmatched.
+  const signature = /\bfn\s+(?:r#(?=\w)|(?!r#))(\w+)/g;
   for (let m = signature.exec(masked); m; m = signature.exec(masked)) {
     let depth = 0;
     let open = -1;
@@ -1936,7 +2269,7 @@ export function checkMergeIgnoredGuard(
   const items = [];
   const consts = new Map();
   const itemRe =
-    /\b(?:const|static)\s+(?:mut\s+|ref\s+)?([A-Za-z_]\w*)\s*:(?!:)/g;
+    /\b(?:const|static)\s+(?:mut\s+|ref\s+)?(?:r#)?([A-Za-z_]\w*)\s*:(?!:)/g;
   for (let m = itemRe.exec(masked); m; m = itemRe.exec(masked)) {
     const lead = masked.slice(Math.max(0, m.index - 40), m.index);
     const vis = /pub(?:\s*\([^)]*\))?\s+$/.exec(lead);
@@ -2007,7 +2340,7 @@ export function checkMergeIgnoredGuard(
     const fn = innermost(pos);
     if (fn) {
       const letRe = new RegExp(
-        String.raw`\blet\s+(?:mut\s+)?${name}\s*(?::[^=;]*)?=(?![=>])`,
+        String.raw`\blet\s+(?:mut\s+)?(?:r#)?${name}\s*(?::[^=;]*)?=(?![=>])`,
         "g",
       );
       letRe.lastIndex = fn.open;
@@ -2151,7 +2484,7 @@ export function checkMergeIgnoredGuard(
     ]);
   }
   for (const m of masked.matchAll(
-    keywordRe("fn", String.raw`\s+[A-Za-z_]\w*\s*`),
+    keywordRe("fn", String.raw`\s+(?:r#)?[A-Za-z_]\w*\s*`),
   )) {
     let p = m.index + m[0].length;
     if (masked[p] === "<") {
@@ -2254,8 +2587,10 @@ export function checkMergeIgnoredGuard(
   const events = [];
   const VEC_INIT_RE =
     /^\s*(?:(?:std\s*::\s*)?(?:vec\s*::\s*)?Vec\s*(?:::\s*<[^>]*>\s*)?::\s*(?:new|with_capacity|default|from)\s*\()/;
-  const letRe = /\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\s*(?::[^=;]*)?=(?![=>])/g;
-  const assignRe = /(?<=^|[;{}])\s*([A-Za-z_]\w*)\s*=(?![=>])/g;
+  // Keyed by the name without `r#`, as the mutator receiver key reads it.
+  const letRe =
+    /\blet\s+(?:mut\s+)?(?:r#)?([A-Za-z_]\w*)\s*(?::[^=;]*)?=(?![=>])/g;
+  const assignRe = /(?<=^|[;{}])\s*(?:r#)?([A-Za-z_]\w*)\s*=(?![=>])/g;
   for (const re of [letRe, assignRe]) {
     for (const m of masked.matchAll(re)) {
       const from = m.index + m[0].length;
@@ -2525,7 +2860,7 @@ export function checkMergeIgnoredGuard(
   for (const row of allowlist.filter((entry) => entry.builder)) {
     const names = new Set([row.fn]);
     const alias = new RegExp(
-      String.raw`\b${row.fn}\s+as\s+([A-Za-z_]\w*)`,
+      String.raw`\b${row.fn}\s+as\s+(?:r#(?=\w)|(?!r#))([A-Za-z_]\w*)`,
       "g",
     );
     for (const m of masked.matchAll(alias)) names.add(m[1]);
@@ -2560,8 +2895,9 @@ export function checkMergeIgnoredGuard(
 // fails closed first) has every row checked for a refused read (binary bytes or invalid
 // UTF-8) and for NUL bytes, the scanned file as passed in; other rows are lexed only
 // when a site needs a helper, failing closed on one that does not lex; each file also
-// fails its own scan. Not followed: helper-of-helper, reverse
-// delegation, fn-pointer or `let` rebindings, raw (`r#`) or non-ASCII names.
+// fails its own scan. A raw name (`fn r#x`, `r#x(…)`) is followed as `x`. Not
+// followed: helper-of-helper, reverse delegation, fn-pointer or `let`
+// rebindings, non-ASCII names.
 
 // Binding resolution uses the last same-named let before the call, even when
 // that binding belongs to an already-closed inner block.
@@ -2705,7 +3041,7 @@ export function checkTestMarkerBranches(file, src, _lines, hits, corpus) {
     const aliases = [];
     for (const use of masked.matchAll(/\buse\b[^;]*;/g)) {
       for (const [, name, alias] of use[0].matchAll(
-        /\b([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)\b/g,
+        /\b([A-Za-z_]\w*)\s+as\s+(?:r#(?=\w)|(?!r#))([A-Za-z_]\w*)\b/g,
       )) {
         if (alias !== "_") aliases.push([name, alias]);
       }
@@ -2778,12 +3114,14 @@ export function checkTestMarkerBranches(file, src, _lines, hits, corpus) {
       }
     }
     let branch = closed ? args[1] : undefined;
-    if (branch && /^[A-Za-z_]\w*$/.test(branch)) {
+    if (branch && /^(?:r#)?[A-Za-z_]\w*$/.test(branch)) {
+      // A raw use `r#b` names the binding `b`, however its `let` spells it.
+      branch = branch.replace(/^r#/, "");
       const prefix = masked.slice(fn.open + 1, site.index);
       const binding = [
         ...prefix.matchAll(
           new RegExp(
-            String.raw`\blet\s+(?:mut\s+)?${branch}\s*(?::[^=;]*)?=`,
+            String.raw`\blet\s+(?:mut\s+)?(?:r#)?${branch}\s*(?::[^=;]*)?=`,
             "g",
           ),
         ),
@@ -3057,7 +3395,8 @@ export function checkDiffExternalDrivers(
   const tests = testModuleSpans(masked);
   const functions = rustFunctions(masked);
   const items = [];
-  const itemRe = /\b(?:const|static)\s+(?:mut\s+|ref\s+)?(\w+)\s*:(?!:)/g;
+  const itemRe =
+    /\b(?:const|static)\s+(?:mut\s+|ref\s+)?(?:r#)?(\w+)\s*:(?!:)/g;
   for (const m of masked.matchAll(itemRe)) {
     let depth = 0;
     let eq = -1;
@@ -3166,7 +3505,7 @@ export const TEST_HANG_GUARD_ALLOWLIST = [
 ];
 
 export const TEST_HANG_GUARD_NOTE =
-  "Not seen: an alias (`use … DEFAULT_TIMEOUT as X`); a value bound to DEFAULT_TIMEOUT and passed to a helper by name; a helper delegating to product code that applies the budget; a nested fn inside a `#[cfg(test)]` fn outside any test module, methods of a `#[cfg(test)] impl` outside one, and `#[cfg(test)]` consts or statics outside one (all read as production); a helper outside any test module gated by a compound cfg that contains test (`#[cfg(all(test, unix))]`), read as production: a fn is test code only under an exact `#[cfg(test)]`, a module only under `#[cfg(test)]` or `#[cfg(all(test, …))]`; a fn outside any test module gated by an exact `#[cfg(test)]` whose signature holds a brace (`-> Foo<{ N }>`), whose body neither check L nor the census reads; a test module check L cannot read (gated `#[cfg(all(<x>, test))]` or `#[cfg(any(test, unix))]`, a gate spaced as `#[cfg (test)]` or `# [cfg(test)]`, a nested-bracket attribute between the gate and `mod`, `mod r#tests`, an inner `#![cfg(test)]` inside `mod tests {` (credited to the module's first fn only when that fn directly follows it), an out-of-line `mod tests;` file) fails the census test (testAttrsOutsideTestCode) as soon as it holds a test attribute check L does not read as test code, as does a bare `#[test]` fn outside any module, so what stays unseen there is a helper-only module under an unread gate (or one whose test fns each carry their own `#[cfg(test)]`, or an inner-gated module whose single test fn comes first); the census counts only an attribute whose last path segment is `test`, so a test spelled through `cfg_attr` (`#[cfg_attr(not(miri), test)]`) or by a test macro of another name (`#[rstest]`, `#[test_case(..)]`) is not counted; closure-form helpers inside test-fn bodies, except their direct runner calls; anywhere, a budget spelled other than the DEFAULT_TIMEOUT token (`Duration::from_secs(30)`, another constant), such as a `tokio::time::timeout` bound around a spawn; in a test fn, a DEFAULT_TIMEOUT that is not a direct argument of a plain spawn runner (product code under test keeps the product's budget on purpose), a lock-taking or retrying runner wrapper (`run_git_mutating*`, `run_git_config_write*`, `run_git_raw_index_retry`, `run_git_worktree_admin`, and git/remote/creds.rs's credential wrappers `run_git_with_creds_*` and `run_git_mutating_with_creds*`), read as product code under test, a budget bound to a local first (`let t = DEFAULT_TIMEOUT;`) and passed by name, a token nested inside another call among a runner's arguments (`run_git(.., f(DEFAULT_TIMEOUT))`), a token inside a block, if/match, struct-literal, array or tuple argument of a runner, a turbofish or parenthesized runner call (`run_git::<T>(…)`, `(run_git)(…)`), and a runner reached through a wrapper or an alias; and out of reach by design: a fn named by a raw identifier or a non-ASCII name, which check L reads under the name's leading ASCII run (`r` for `fn r#helper`, `h` for `fn hélper`), so no allowlist row can target it and a row for that run covers every helper read under it in the file; such a name with no leading ASCII word character, which is `<unreadable>` directly in a test module and silent when nested in a test fn (except a direct runner argument, read as the test fn's) or gated `#[cfg(test)]` outside any module; a `macro_rules!` body defined outside test code and used by tests, and one allowlist row covers every same-named helper in its file";
+  "Not seen: an alias (`use … DEFAULT_TIMEOUT as X`); a value bound to DEFAULT_TIMEOUT and passed to a helper by name; a helper delegating to product code that applies the budget; a nested fn inside a `#[cfg(test)]` fn outside any test module, methods of a `#[cfg(test)] impl` outside one, and `#[cfg(test)]` consts or statics outside one (all read as production); a helper outside any test module gated by a compound cfg that contains test (`#[cfg(all(test, unix))]`), read as production: a fn is test code only under an exact `#[cfg(test)]`, a module only under `#[cfg(test)]` or `#[cfg(all(test, …))]`; a fn outside any test module gated by an exact `#[cfg(test)]` whose signature holds a brace (`-> Foo<{ N }>`), whose body neither check L nor the census reads; a test module check L cannot read (gated `#[cfg(all(<x>, test))]` or `#[cfg(any(test, unix))]`, a gate spaced as `#[cfg (test)]` or `# [cfg(test)]`, a nested-bracket attribute between the gate and `mod`, `mod r#tests`, an inner `#![cfg(test)]` inside `mod tests {` (credited to the module's first fn only when that fn directly follows it), an out-of-line `mod tests;` file) fails the census test (testAttrsOutsideTestCode) as soon as it holds a test attribute check L does not read as test code, as does a bare `#[test]` fn outside any module, so what stays unseen there is a helper-only module under an unread gate (or one whose test fns each carry their own `#[cfg(test)]`, or an inner-gated module whose single test fn comes first); the census counts only an attribute whose last path segment is `test`, so a test spelled through `cfg_attr` (`#[cfg_attr(not(miri), test)]`) or by a test macro of another name (`#[rstest]`, `#[test_case(..)]`) is not counted; closure-form helpers inside test-fn bodies, except their direct runner calls; anywhere, a budget spelled other than the DEFAULT_TIMEOUT token (`Duration::from_secs(30)`, another constant), such as a `tokio::time::timeout` bound around a spawn; in a test fn, a DEFAULT_TIMEOUT that is not a direct argument of a plain spawn runner (product code under test keeps the product's budget on purpose), a lock-taking or retrying runner wrapper (`run_git_mutating*`, `run_git_config_write*`, `run_git_raw_index_retry`, `run_git_worktree_admin`, and git/remote/creds.rs's credential wrappers `run_git_with_creds_*` and `run_git_mutating_with_creds*`), read as product code under test, a budget bound to a local first (`let t = DEFAULT_TIMEOUT;`) and passed by name, a token nested inside another call among a runner's arguments (`run_git(.., f(DEFAULT_TIMEOUT))`), a token inside a block, if/match, struct-literal, array or tuple argument of a runner, a turbofish or parenthesized runner call (`run_git::<T>(…)`, `(run_git)(…)`), and a runner reached through a wrapper or an alias; and out of reach by design: a fn named by a non-ASCII name, which check L reads under the name's leading ASCII run (`h` for `fn hélper`), so no allowlist row can target it and a row for that run covers every helper read under it in the file; a name with no leading ASCII word character after any `r#` (`fn é`, `fn r#é`), which is `<unreadable>` directly in a test module and silent when nested in a test fn (except a direct runner argument, read as the test fn's) or gated `#[cfg(test)]` outside any module; a `macro_rules!` body defined outside test code and used by tests, and one allowlist row covers every same-named helper in its file. A raw identifier is read under its name without `r#` (`helper` for `fn r#helper`).";
 
 const TEST_HANG_GUARD_FIX =
   "check L: a test helper's git spawn budget is a hang guard — pass " +
