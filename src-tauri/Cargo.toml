@@ -110,7 +110,8 @@ libc = "0.2"
 [patch.crates-io]
 portable-pty = { path = "vendor/portable-pty" }
 
-# Build-only deps that are also test deps compile once under matching debuginfo,
-# so switching between cargo build and cargo test does not rebuild the crate.
+# Keep debuginfo on for build scripts, proc-macros and their deps. Cargo drops
+# it only while such a dep is not also a runtime dep, so a dev-dependency shared
+# with them would otherwise rebuild this crate on every cargo build/test switch.
 [profile.dev.build-override]
 debug = true
