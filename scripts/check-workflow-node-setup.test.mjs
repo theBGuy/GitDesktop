@@ -1138,6 +1138,7 @@ describe("inline programs", () => {
       'cmd /c node -e "x"',
       'node \\\n  -e "x"',
       'node `\n  -e "x"',
+      'node ^\n  -e "x"',
       'node -r ./reg.js -e "x"',
       'node --require ./reg.js -e "x"',
       'node --no-warnings -e "x"',
@@ -1352,14 +1353,18 @@ describe("inline programs", () => {
       "echo x | `\n  node",
       "echo x |`\n  node",
       "echo 'console.log(1)' |\n  node",
+      "echo console.log(1) | ^\n  node",
+      "echo console.log(1) |^\nnode",
     ]) {
       expectHit(command);
     }
     for (const command of [
       "echo x | \\\n  node scripts/x.mjs",
+      "echo x | ^\n  node scripts/x.mjs",
       "echo done \\\n  node scripts/x.mjs",
       "echo done \\\n  node",
       "echo done `\n  node",
+      "echo done ^\n  node",
     ]) {
       expectPass(command);
     }
@@ -1553,6 +1558,30 @@ describe("inline programs", () => {
       "python3<<<'print(1)'",
       "bash -ceuo pipefail 'make lint && make test'",
       "bash -co pipefail 'a; b'",
+      "printf x |PYTHONUNBUFFERED=1 python3",
+      "printf x |&X=1 node",
+      "printf x | PYTHONPATH=${PWD} python3",
+      "printf x | X=$(pwd) node",
+      "printf x | X=a\\ b node",
+      "printf x | 2>/dev/null node",
+      "printf x | 2> err.log node",
+      "'console.log(1)' | & node",
+      "'console.log(1)' | . node",
+      "'console.log(1)' | <# c #> node",
+      "echo x | @ node",
+      "cat <<EOF |\nconsole.log(1)\nEOF\nnode",
+      'printf x | "/c/Program Files/nodejs/node"',
+      "printf x | if true; then node; fi",
+      "<<EOF node\nconsole.log(1)\nEOF",
+      "'console.log(1)' | node *>$null",
+      "printf x | node {fd}>out.txt",
+      'node *>$null -e "x"',
+      "node {fd}>out.txt -e x",
+      "printf x | ${{ env.PREFIX }} node",
+      "printf x | X=(a b) node",
+      "printf x | /usr/bin/\\\nnode",
+      "'console.log(1)' | `  \nnode",
+      "printf x | /c/Program\\ Files/nodejs/node",
     ]) {
       assert.deepEqual(inlinePrograms(text), [], text);
     }
@@ -1615,6 +1644,16 @@ describe("inline programs", () => {
       [
         "git diff | /opt/hostedtoolcache/node/24.11.1/x64/bin/node scripts/check.mjs",
       ],
+      ["node <<'JSON' scripts/x.mjs\n{}\nJSON"],
+      ["node <<<'{}' scripts/x.mjs"],
+      ["node 2<<EOF x.mjs\n{}\nEOF"],
+      ["printf x | node <f.js"],
+      ["printf x | node >>${GITHUB_OUTPUT} x.js"],
+      ["printf x | node 2>$(mktemp) x.js"],
+      ["printf x | node 2>a\\;b x.js"],
+      ["printf x | X=1\nnode"],
+      ["printf x | X=1\\\nnode"],
+      ["printf x | X=1;Y=2 node"],
     ]) {
       expectHit(command, rule);
       assert.match(
@@ -1892,14 +1931,14 @@ describe("inline programs", () => {
       `      - name: ${name}\n        run: ${command}\n`;
     const probe = workflow(CHECKOUT + SETUP + named("Probe", 'node -e "x"'));
     const line = lineOf(probe, "- name: Probe");
-    // a
+    // An entry waives its step; without one, the finding names that key.
     passes(check(probe, { inlineExempt: new Map([[key, "why"]]) }));
     assert.ok(
       check(probe).failures[0].endsWith(
         `or add \`${key}\` to INLINE_EXEMPT with a reason)`,
       ),
     );
-    // b
+    // An entry whose step no longer fails goes stale.
     assert.deepEqual(
       shape(
         check(
@@ -1911,12 +1950,12 @@ describe("inline programs", () => {
       ),
       [["inline-exempt-stale", WF, 1]],
     );
-    // c
+    // A blank reason is refused.
     assert.deepEqual(
       shape(check(probe, { inlineExempt: new Map([[key, "  "]]) })),
       [["inline-exempt-reason", WF, 1]],
     );
-    // d
+    // An entry waives only its own step: B still fails.
     const pair = workflow(
       CHECKOUT + SETUP + named("A", 'node -e "x"') + named("B", 'node -e "y"'),
     );
@@ -1924,7 +1963,7 @@ describe("inline programs", () => {
       shape(check(pair, { inlineExempt: new Map([[`${WF}#build#A`, "why"]]) })),
       [["inline-interpreter", WF, lineOf(pair, "- name: B")]],
     );
-    // e
+    // An unnamed step: the entry is stale, and the hint asks for a name.
     const unnamed = workflow(`${CHECKOUT}${SETUP}      - run: node -e "x"\n`);
     const unnamedResult = check(unnamed, {
       inlineExempt: new Map([[key, "why"]]),
@@ -1937,7 +1976,7 @@ describe("inline programs", () => {
       unnamedResult.failures[1],
       /give the step a unique literal `name:` first/,
     );
-    // f
+    // Two steps share the name: the entry waives no step and is stale.
     const twins = workflow(
       CHECKOUT +
         SETUP +
@@ -1951,7 +1990,7 @@ describe("inline programs", () => {
         ["inline-interpreter", WF, lineOf(twins, "- name: Probe")],
       ],
     );
-    // g
+    // An expression name is no literal key: stale, and the hint asks for one.
     const expression = workflow(
       CHECKOUT + SETUP + named("${{ matrix.n }}", 'node -e "x"'),
     );
@@ -1963,7 +2002,7 @@ describe("inline programs", () => {
       ["inline-exempt-stale", "inline-interpreter"],
     );
     assert.match(expressionResult.failures[1], /unique literal `name:` first/);
-    // h
+    // A composite action's step keys on its action path and name.
     const tool = action(
       '    - name: Probe\n      shell: bash\n      run: python -c "x"\n',
     );
@@ -1977,18 +2016,18 @@ describe("inline programs", () => {
     passes(
       check(files, { inlineExempt: new Map([[`${ACTION}#Probe`, "why"]]) }),
     );
-    // i
+    // An EXEMPT entry waives no inline rule, and goes stale.
     assert.deepEqual(shape(check(probe, { exempt: new Map([[key, "why"]]) })), [
       ["exempt-stale", WF, 1],
       ["inline-interpreter", WF, line],
     ]);
-    // j
+    // The entry waives only inline rules: setup-node-missing still fails.
     const bare = workflow(CHECKOUT + named("Probe", 'node -e "x"'));
     assert.deepEqual(
       shape(check(bare, { inlineExempt: new Map([[key, "why"]]) })),
       [["setup-node-missing", WF, lineOf(bare, "- name: Probe")]],
     );
-    // k
+    // One entry waives both inline rules its step fails.
     const both = workflow(
       `${CHECKOUT}${SETUP}      - name: Probe\n        shell: python\n        run: node -e "x"\n`,
     );

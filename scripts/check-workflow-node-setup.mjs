@@ -78,27 +78,37 @@
 // `-File`): a mention in a quoted string or a comment; an option directly
 // before a script path or a package.json script name, which lends that word to
 // it (`| node --run migrate`); node's `--run` glued to its script name, which
-// leaves no operand (`| node --run=migrate`); a piped command whose path holds
-// a directory named like an interpreter that reads standard input
-// (`echo y | ./python/install.sh`, `cat list.txt | ./node/bin/tool`); an
-// interpreter's name as another command's argument, followed by that command's
-// own option (`Stop-Process -Name node -Force`); a `|` that is no pipe (a case
-// pattern `node|bun)`, a regex group `(node|python)`, a table row
-// `| node | 20 |`); a one-dash option cluster holding the eval letter
-// (`ruby -Itest`); a one-statement quoted shell program followed on its line by
-// another quoted word after a `;`, `|` or `&`
-// (`sh -c 'npm test' && echo 'done'`); a one-statement quoted shell program
-// whose own text holds a `;`, `|` or `&` that separates nothing: a redirection,
-// PowerShell's call operator or an inner quoted pattern
-// (`bash -c "make check 2>&1"`, `pwsh -c "& ./x.ps1"`,
+// leaves no operand (`| node --run=migrate`); a here-document or here-string
+// ahead of the script operand of an interpreter that reads standard input, read
+// as its program (`node <<'JSON' scripts/x.mjs`, `node 2<<EOF x.mjs`); a piped
+// command whose path holds a directory named like an interpreter that reads
+// standard input (`echo y | ./python/install.sh`,
+// `cat list.txt | ./node/bin/tool`); an interpreter's name as another command's
+// argument, followed by that command's own option
+// (`Stop-Process -Name node -Force`); a `|` that is no pipe (a case pattern
+// `node|bun)`, a regex group `(node|python)`, a table row `| node | 20 |`); a
+// one-dash option cluster holding the eval letter (`ruby -Itest`); a
+// one-statement quoted shell program followed on its line by another quoted
+// word after a `;`, `|` or `&` (`sh -c 'npm test' && echo 'done'`); a
+// one-statement quoted shell program whose own text holds a `;`, `|` or `&`
+// that separates nothing: a redirection, PowerShell's call operator or an inner
+// quoted pattern (`bash -c "make check 2>&1"`, `pwsh -c "& ./x.ps1"`,
 // `bash -c "grep -E 'a|b' f"`); an interpreter with no operand behind 256 or
 // more characters of its own glued path, blanks, line breaks, line
 // continuations and `NAME=value` words, back to the previous `|`, `;`, `&` or
-// bracket, as the look-back for a pipe fails closed there; a quoted
-// redirection target holding one of `;|&)}` (`| node 2> 'a;b' x.js`); a piped
-// interpreter whose script follows a process substitution's body that runs
-// past its line (the walk ends with the line); and a stray backtick earlier on
-// the line (in a string, or a PowerShell escape), which makes a later backtick
+// bracket, as the look-back for a pipe fails closed there; an assignment the
+// look-back crosses where the shell has already ended the pipeline or the
+// command: one followed by a line break (`| X=1` then `node`), one glued to a
+// trailing continuation, which the shell joins to the next word (`| X=1\` then
+// `node`), or one whose value holds an unquoted `;`, `&` or `|`
+// (`| X=1;Y=2 node`); a piped interpreter with no script operand whose standard
+// input a later redirection rebinds (`| node <f.js`); a piped interpreter's
+// redirection target ahead of the script operand that holds one of `;|&)}`
+// quoted or escaped (`| node 2> 'a;b' x.js`), or `)` or `}` bare
+// (`| node >>${GITHUB_OUTPUT} x.js`, `| node 2>$(mktemp) x.js`); a piped
+// interpreter whose script follows a process substitution's body that runs past
+// its line (the walk ends with the line); and a stray backtick earlier on the
+// line (in a string, or a PowerShell escape), which makes a later backtick
 // substitution read as open.
 // Known misses: `env:`, `matrix:` and `with:` values, any other action's
 // inputs, a script the step writes and then runs, a reusable workflow in
@@ -110,29 +120,44 @@
 // or program the shell assembles (`$NODE -e x`, `node $'-e' 'x'`,
 // `node $FLAG 'x'`, `bash -c $'a\nb'`); an interpreter glued to its
 // here-document or here-string (`python3<<'PY'`, `node<<EOF`,
-// `python3<<<'print(1)'`); a shell option cluster holding both `c` and `o`,
-// whose `o` takes the next word as its name and leaves the program after it
-// unread (`bash -ceuo pipefail 'a && b'`, `bash -co pipefail 'a; b'`); `eval`,
-// `npx -c`, a shell reading a here-document, `curl | sh` (a shell program
-// inside a shell step), cmd reading a pipe (`| cmd`), PowerShell reading its
-// program from standard input (`| pwsh -Command -`, `| pwsh -File -`, a bare
-// `| pwsh`) and a PowerShell script block (`pwsh -Command { a; b }`);
-// `php --run` / `-B` / `-R` / `-E` and `cmd /k`; cmd's glued forms
-// (`cmd /c"echo a & echo b"`, `cmd /d/c "echo a & echo b"`); a data-URL module
-// (`node --import 'data:text/javascript,...'`); `/dev/stdin` or `/dev/fd/0` as
-// the script operand, with or without a here-document
+// `python3<<<'print(1)'`), and a here-document or here-string ahead of the
+// interpreter word (`<<EOF node`); a shell option cluster holding both `c` and
+// `o`, whose `o` takes the next word as its name and leaves the program after
+// it unread (`bash -ceuo pipefail 'a && b'`, `bash -co pipefail 'a; b'`);
+// `eval`, `npx -c`, a shell reading a here-document, `curl | sh` (a shell
+// program inside a shell step), cmd reading a pipe (`| cmd`), PowerShell
+// reading its program from standard input (`| pwsh -Command -`,
+// `| pwsh -File -`, a bare `| pwsh`) and a PowerShell script block
+// (`pwsh -Command { a; b }`); `php --run` / `-B` / `-R` / `-E` and `cmd /k`;
+// cmd's glued forms (`cmd /c"echo a & echo b"`, `cmd /d/c "echo a & echo b"`);
+// a data-URL module (`node --import 'data:text/javascript,...'`); `/dev/stdin`
+// or `/dev/fd/0` as the script operand, with or without a here-document
 // (`node /dev/stdin <<EOF`); the subcommand forms of standard input
-// (`bun run -`); between a pipe and the interpreter, a wrapper word
-// (`| env node`, `| sudo node`, `| timeout 10 node`,
-// `curl ... | sudo -E python3`), a subshell or group (`| (node)`,
-// `| { node; }`), a comment line, or an assignment whose quoted value holds a
-// blank; a comment after a piped interpreter (`| node # c`); and a word the
-// scan splits or reads where a shell would not: a quoted word ahead of the flag
-// holding a blank, a line break or one of `;|&)}` (`node --title 'a b' -e x`)
-// or reading as a bare redirection operator (`node --title '>' -e x`), and, on
-// a line where an odd number of backticks (PowerShell escapes) stands before
-// the interpreter, a backtick inside a word ahead of the flag or opening the
-// flag itself (`Write-Output `$x; node `-e x`).
+// (`bun run -`); a redirection the walk does not read, PowerShell's `*>` or
+// bash's `{fd}>`, which it takes for the script operand, so a pipe into the
+// interpreter or a flag after it goes unread (`| node *>$null`,
+// `node *>$null -e x`, `node {fd}>out.txt -e x`); a comment after a piped
+// interpreter (`| node # c`); and a word the scan splits or reads where a shell
+// would not: a quoted word ahead of the flag holding a blank, a line break or
+// one of `;|&)}` (`node --title 'a b' -e x`) or reading as a bare redirection
+// operator (`node --title '>' -e x`), and, on a line where an odd number of
+// backticks (PowerShell escapes) stands before the interpreter, a backtick
+// inside a word ahead of the flag or opening the flag itself
+// (`Write-Output `$x; node `-e x`). Between a pipe and an interpreter with no
+// operand, the look-back crosses only what is glued to the interpreter word
+// (its path among them), blanks, line breaks, a line continuation (`\`, `^`, or
+// a backtick after a blank or the pipe, directly before the line break) and
+// `NAME=value` or `NAME+=value` words whose value holds no blank and ends in
+// none of `;|&(){}`, set off by blanks, line breaks or a line continuation; it
+// reads only a `|` (not `||`) or `|&` as the pipe, and anything else there is a
+// miss, such as a wrapper word (`| env node`, `| sudo node`,
+// `| timeout 10 node`, `curl ... | sudo -E python3`), a redirection
+// (`| 2>/dev/null node`), PowerShell's `&` or `.` (`| & node`), a comment line
+// or a `<# #>` block comment, a group or compound command (`| (node)`,
+// `| { node; }`, `| if true; then node; fi`), a quoted or escaped interpreter
+// path holding a blank, a here-document body (`cat <<EOF |` ... `node`), cmd's
+// `@` set off by a blank (`| @ node`), or an assignment that is glued to the
+// pipe (`|X=1 node`), holds a blank or ends in `)` or `}` (`| X=${PWD} node`).
 import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
@@ -424,14 +449,15 @@ export function inlinePrograms(text) {
     return lineTicks[pos] % 2 === 1;
   };
 
-  // Whether a `|` (not `||`; `|&` counts) feeds the word, past its glued path,
-  // blanks, line breaks, line continuations and `NAME=value` words; a long
-  // scan answers yes. A continuation is a `\` directly before a line break, or
-  // a backtick there with a blank or the pipe before it (PowerShell).
+  // Whether a `|` (not `||`; `|&` counts) feeds the word, past what is glued
+  // to it, blanks, line breaks, line continuations and `NAME=value` or
+  // `NAME+=value` words; a long scan answers yes. A continuation is one of
+  // CONTINUATION's characters directly before a line break: `\`, cmd's `^`, or
+  // a backtick with a blank or the pipe before it (PowerShell).
   const joined = (at) =>
     source[at + 1] === "\n" &&
-    (source[at] === "\\" ||
-      (source[at] === "`" && at > 0 && /[ \t|]/.test(source[at - 1])));
+    CONTINUATION.has(source[at]) &&
+    (source[at] !== "`" || (at > 0 && /[ \t|]/.test(source[at - 1])));
   const piped = (start) => {
     const limit = start - PIPE_LOOKBACK;
     let at = start - 1;
