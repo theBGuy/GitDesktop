@@ -2422,6 +2422,16 @@ block (`src/test/help-guide-markdown.test.tsx` fails on one).
   once shipped in one such predicate). Extract to `scripts/check-*.mjs` with
   hit/miss fixtures in `scripts/checks.test.mjs` or the script's own
   `scripts/check-<name>.test.mjs`; the YAML step only invokes the script.
+  `scripts/check-workflow-node-setup.mjs` fails a step that carries an inline
+  interpreter program: an eval flag (`node -e`, `python -c`, `ruby -e`,
+  `perl -e`, `php -r`, `deno eval`, `pwsh -EncodedCommand`), a program fed on
+  standard input (a here-document, a pipe, `-`), a multi-statement string
+  handed to `bash -c`, `sh -c`, `zsh -c`, `cmd /c` or `pwsh -Command`, a
+  `shell:` that is not a plain shell, or `actions/github-script`. Shell
+  written directly in a `run:` is not flagged for its length or for being a
+  predicate, and a command that a `${{ }}` expression supplies is outside its
+  reach. Its `INLINE_EXEMPT` map waives one named step with a reason, and a
+  stale entry fails; the script's header lists what else the scan cannot see.
 - **CI jobs are bounded and run Node from `.node-version`:** every job that
   runs steps carries a literal job-level `timeout-minutes` set from measured
   durations, and a job that runs Node or a Node package manager first sets

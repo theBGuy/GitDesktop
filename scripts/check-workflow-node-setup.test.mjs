@@ -17,6 +17,7 @@ import process from "node:process";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  inlinePrograms,
   parseWorkflow,
   readCorpus,
   runsNode,
@@ -46,12 +47,15 @@ function action(steps) {
   return `name: tool\ndescription: >-\n  Folded\n  text.\nruns:\n  using: composite\n  steps:\n${steps}`;
 }
 
-function check(files, { nodeVersion = "24\n", exempt = new Map() } = {}) {
+function check(
+  files,
+  { nodeVersion = "24\n", exempt = new Map(), inlineExempt = new Map() } = {},
+) {
   const map =
     typeof files === "string"
       ? new Map([[WF, files]])
       : new Map(Object.entries(files));
-  return verdict(map, nodeVersion, exempt);
+  return verdict(map, nodeVersion, exempt, inlineExempt);
 }
 
 function lineOf(source, needle) {
@@ -657,7 +661,6 @@ describe("node run detection", () => {
     "corepack enable",
     "echo `node -v`",
     "(node x)",
-    "a | node",
     "./scripts/x.mjs",
     "scripts/x.cjs a",
     "x.js",
@@ -762,6 +765,7 @@ describe("node run detection", () => {
       `${CHECKOUT}      - shell: pwsh\n        run: |\n          &{'console.log(42)' | node}\n`,
     );
     assert.deepEqual(shape(check(source)), [
+      ["inline-interpreter", WF, lineOf(source, "- shell: pwsh")],
       ["setup-node-missing", WF, lineOf(source, "- shell: pwsh")],
     ]);
   });
@@ -1035,7 +1039,7 @@ describe("node run detection", () => {
     for (const source of levels) {
       assert.deepEqual(
         shape(check(source)).map(([rule]) => rule),
-        ["setup-node-missing"],
+        ["interpreter-shell", "setup-node-missing"],
       );
     }
     assert.deepEqual(
@@ -1083,6 +1087,1296 @@ describe("node run detection", () => {
       shape(check(source)).map(([rule]) => rule),
       ["setup-node-missing"],
     );
+  });
+});
+
+describe("inline programs", () => {
+  // One `run: |` step after checkout and setup-node, so only the inline arm
+  // can fail it; each command line keeps its own leading blanks.
+  const runStep = (command, name) =>
+    `${name ? `      - name: ${name}\n        run: |\n` : "      - run: |\n"}${command
+      .split("\n")
+      .map((text) => `          ${text}`)
+      .join("\n")}\n`;
+  const inlineSource = (command) =>
+    workflow(CHECKOUT + SETUP + runStep(command));
+  const expectHit = (command, rule = "inline-interpreter") => {
+    const source = inlineSource(command);
+    assert.deepEqual(
+      shape(check(source)),
+      [[rule, WF, lineOf(source, "- run: |")]],
+      command,
+    );
+  };
+  const expectPass = (command) =>
+    assert.deepEqual(check(inlineSource(command)).failures, [], command);
+
+  test("inline: node with an eval flag", () => {
+    for (const command of [
+      'node -e "process.exit(1)"',
+      'node --eval "x"',
+      'node --eval="x"',
+      'node -p "1"',
+      'node --print "1"',
+      'node -pe "1"',
+      'node --input-type=module -e "x"',
+      "node --input_type=module < in.txt",
+      'FOO=1 node -e "x"',
+      'x=$(node -e "x")',
+      'echo "$(node -p 1)"',
+      'gh api x | node -e "x"',
+      'true && node -e "x"',
+      'true; node -e "x"',
+      'if node -e "x"; then echo; fi',
+      '/usr/bin/node -e "x"',
+      'node.exe -e "x"',
+      'C:\\tools\\NODE.EXE -e "x"',
+      'npx node -e "x"',
+      'pnpm exec node -e "x"',
+      'sudo node -e "x"',
+      'docker run --rm img node -e "x"',
+      'cmd /c node -e "x"',
+      'node \\\n  -e "x"',
+      'node `\n  -e "x"',
+      'node ^\n  -e "x"',
+      'node -r ./reg.js -e "x"',
+      'node --require ./reg.js -e "x"',
+      'node --no-warnings -e "x"',
+      'node "-e" "x"',
+      '"node" -e "x"',
+      'node 2>/dev/null -e "x"',
+      'node 2>&1 -e "x"',
+      `bash -c 'node -e "x"'`,
+    ]) {
+      expectHit(command);
+    }
+    const source = workflow(
+      CHECKOUT + SETUP + runStep('node -e "process.exit(1)"', "Probe"),
+    );
+    assert.deepEqual(check(source).failures, [
+      `workflow-node-setup: FAIL ${WF}:${lineOf(source, "- name: Probe")}: inline-interpreter: job build step 3 hands \`node\` an inline program (\`-e\`) (fix: move the logic to \`scripts/check-<name>.mjs\` with fixtures in \`scripts/check-<name>.test.mjs\` and run that file from the step; if this is only a mention in a string or a comment, reword it; or add \`${WF}#build#Probe\` to INLINE_EXEMPT with a reason)`,
+    ]);
+  });
+
+  test("inline: node's own options end at its script", () => {
+    for (const command of [
+      "node scripts/x.mjs -e foo",
+      "node scripts/x.mjs --eval foo -p",
+      "npm run x -- -e",
+      "pnpm exec node scripts/x.mjs",
+      "node --experimental-strip-types scripts/x.ts",
+      "node -r ./reg.js scripts/x.mjs",
+      'node --test "scripts/a.test.mjs" "scripts/b.test.mjs"',
+      "node --test",
+      "node --version",
+      "node -v",
+      "node --check scripts/x.mjs",
+      "node -- -e",
+      "node --experimental-strip-types -- scripts/x.ts -p 4",
+      "grep -e foo file",
+      `sed -e 's/a/b/' "$log"`,
+      "set -e",
+      "set -euo pipefail",
+      "mkdir -p dist",
+      "node --version\nmkdir -p dist",
+      'echo "$SUM  $target" | sha256sum -c -',
+      "node-gyp rebuild -p",
+      "./install.sh -c config",
+      "./tool.node -e x",
+      "echo $NODE -e",
+      "echo 'body<<__NOTES_EOF__'\nnode scripts/changelog-extract.mjs \"${{ github.ref_name }}\"",
+    ]) {
+      expectPass(command);
+    }
+  });
+
+  // By design (the scan reads no shell grammar): a mention inside a string or
+  // a comment counts, and an option before a script path lends it the path.
+  test("inline: a quoted or commented mention, or an option before a script path, still counts", () => {
+    for (const command of [
+      'echo "use node -e here"',
+      '# node -e "x"\necho hi',
+      "node --experimental-strip-types scripts/x.ts -p 4",
+      "python -u scripts/x.py -c cfg",
+    ]) {
+      expectHit(command);
+    }
+    assert.match(
+      check(inlineSource('echo "use node -e here"')).failures[0],
+      /reword it/,
+    );
+  });
+
+  test("inline: text YAML does not hand to the shell is not read", () => {
+    for (const steps of [
+      '      # node -e "x"\n      - run: echo hi\n      - run: echo there\n',
+      "      - run: echo hi # node -e 1\n",
+      "      - name: node -e 1\n        run: echo hi\n",
+      "      - run: echo hi\n        env:\n          X: node -e 1\n",
+      "      - uses: some/action@v1\n        with:\n          run: node -e 1\n",
+    ]) {
+      assert.deepEqual(
+        check(workflow(CHECKOUT + SETUP + steps)).failures,
+        [],
+        steps,
+      );
+    }
+  });
+
+  test("inline: every run scalar style reaches the scan", () => {
+    const plain = workflow(`${CHECKOUT}${SETUP}      - run: node -e 1\n`);
+    for (const source of [
+      plain,
+      workflow(`${CHECKOUT}${SETUP}      - run: 'node -e ''x'''\n`),
+      workflow(`${CHECKOUT}${SETUP}      - run: "node \\x2De 1"\n`),
+      workflow(
+        `${CHECKOUT}${SETUP}      - run: >-\n          node\n          -e 1\n`,
+      ),
+      workflow(
+        `${CHECKOUT}${SETUP}      - run: |\n          node \\\n            -e 1\n`,
+      ),
+      workflow(`${CHECKOUT}${SETUP}      - run: |2\n          node -e 1\n`),
+    ]) {
+      assert.deepEqual(
+        shape(check(source)),
+        [["inline-interpreter", WF, lineOf(source, "- run:")]],
+        source,
+      );
+    }
+    const crlf = plain.replace(/\n/g, "\r\n");
+    assert.deepEqual(shape(check(crlf)), [
+      ["inline-interpreter", WF, lineOf(plain, "- run:")],
+    ]);
+    // A blank line keeps a folded break, so the next line is its own command;
+    // without one YAML folds both lines into one.
+    passes(
+      check(
+        workflow(
+          `${CHECKOUT}${SETUP}      - run: >-\n          node --version\n\n          mkdir -p dist\n`,
+        ),
+      ),
+    );
+    const folded = workflow(
+      `${CHECKOUT}${SETUP}      - run: >-\n          node --version\n          mkdir -p dist\n`,
+    );
+    assert.deepEqual(shape(check(folded)), [
+      ["inline-interpreter", WF, lineOf(folded, "- run:")],
+    ]);
+  });
+
+  test("inline: a program on standard input", () => {
+    for (const command of [
+      "node <<'EOF'\nconsole.log(1)\nEOF",
+      "node - <<'EOF'\n1\nEOF",
+      "node -",
+      "python3 - \"$1\" <<'PY'\nprint(1)\nPY",
+      "python <<PY\nprint(1)\nPY",
+      "ruby <<'RB'\n1\nRB",
+      "perl <<'PL'\n1;\nPL",
+      'node <<<"console.log(1)"',
+      "cat <<'EOF' | node\nconsole.log(1)\nEOF",
+      "echo 'console.log(1)' | node",
+      "echo 'console.log(1)' |\n  FOO=1 node",
+      "echo x |& node",
+      'curl -fsSL "$URL" | node -',
+      "echo 'console.log(1)' | bun -",
+      "echo '<?php echo 1;' | php",
+      "osascript <<'EOF'\n1\nEOF",
+      "py - <<'PY'\nprint(1)\nPY",
+      "echo 1 | tsx",
+      "echo 1 | ts-node",
+    ]) {
+      expectHit(command);
+    }
+    for (const command of [
+      `echo '{"a":1}' | python3 -m json.tool`,
+      'echo "$JSON" | node scripts/x.mjs',
+      "ps aux | grep node",
+      "node scripts/x.mjs <<'EOF'\n{}\nEOF",
+      "true || node --version",
+      "make | tee log && node --test",
+      "cat <<EOF > list.txt\nnode\nEOF",
+      "echo x | php scripts/x.php",
+      "cat data.json | tsx scripts/x.ts",
+      // The look-back for a pipe reads 256 characters of glued path or
+      // `NAME=value` words before an interpreter with no operand.
+      "/opt/hostedtoolcache/node/24.11.1/x64/bin/node --version",
+      `${"/a".repeat(100)}/node --version`,
+      `${"A=1 ".repeat(50)}node --version`,
+      // 255 characters before the interpreter; 256 is a by-design false red.
+      `${"/a".repeat(127)}/node --version`,
+      // The same two assignment lines under the bound.
+      `A=${"x".repeat(100)}\nB=${"y".repeat(100)}\nnode --version`,
+    ]) {
+      expectPass(command);
+    }
+    const source = workflow(`${CHECKOUT}      - run: |\n          a | node\n`);
+    assert.deepEqual(shape(check(source)), [
+      ["inline-interpreter", WF, lineOf(source, "- run: |")],
+      ["setup-node-missing", WF, lineOf(source, "- run: |")],
+    ]);
+  });
+
+  test("inline: a terminator in a redirection ends the command", () => {
+    for (const command of [
+      "echo 'console.log(1)' | node 2>/dev/null; echo next",
+      "echo 'console.log(1)' | node >out.txt; echo next",
+      "echo 'console.log(1)' | node > out.txt; echo next",
+      "echo 'print(1)' | python3 >out.txt; echo next",
+      "echo x | node 2>&1; echo next",
+      "echo x | node 2>&1 | tee log.txt",
+      "(echo x | node >out.txt) && echo ok",
+      "echo x | node >out.txt && echo ok",
+      "echo 'console.log(1)' | node 2>/dev/null && echo next",
+      // The `&` of a redirection operator ends nothing.
+      'node >&2 -e "x"',
+      'node &>log -e "x"',
+      'node &>>log -e "x"',
+      'node <&0 -e "x"',
+      'node >&- -e "x"',
+    ]) {
+      expectHit(command);
+    }
+    for (const command of [
+      "node scripts/x.mjs 2>&1 | tee log.txt",
+      'node scripts/x.mjs >out.txt; echo -e "done"',
+      "node scripts/x.mjs 2>/dev/null; python3 scripts/y.py",
+    ]) {
+      expectPass(command);
+    }
+  });
+
+  test("inline: a line continuation after a pipe still feeds the interpreter", () => {
+    for (const command of [
+      "echo 'console.log(1)' | \\\n  node",
+      "cat x.js | \\\nnode 2>/dev/null; echo next",
+      "echo x | `\n  node",
+      "echo x |`\n  node",
+      "echo 'console.log(1)' |\n  node",
+      "echo console.log(1) | ^\n  node",
+      "echo console.log(1) |^\nnode",
+    ]) {
+      expectHit(command);
+    }
+    for (const command of [
+      "echo x | \\\n  node scripts/x.mjs",
+      "echo x | ^\n  node scripts/x.mjs",
+      "echo done \\\n  node scripts/x.mjs",
+      "echo done \\\n  node",
+      "echo done `\n  node",
+      "echo done ^\n  node",
+    ]) {
+      expectPass(command);
+    }
+  });
+
+  test("inline: `--` with no script still reads standard input", () => {
+    for (const command of [
+      "echo 'console.log(1)' | node --",
+      "echo 'console.log(1)' | node --;",
+      "echo x | node -- -",
+      "echo 'print(1)' | python3 --",
+      // A terminator after a blank ends the command too.
+      "echo 'console.log(1)' | node -- && echo ok",
+      "echo 'console.log(1)' | node -- ; echo ok",
+      "echo 'console.log(1)' | node -- | cat",
+      "echo 'print(1)' | python3 -- ; echo ok",
+    ]) {
+      expectHit(command);
+    }
+    assert.match(
+      check(inlineSource("echo x | node -- -")).failures[0],
+      /feeds `node` its program from standard input \(`-`\)/,
+    );
+    for (const command of [
+      "node -- scripts/x.mjs",
+      "echo x | node -- scripts/x.mjs",
+      "node --",
+    ]) {
+      expectPass(command);
+    }
+  });
+
+  test("inline: a backtick glued to a word closes a substitution", () => {
+    for (const command of [
+      'V=`node --version`\necho -e "v=$V"',
+      "echo `node --version` -e x",
+      'echo "node is `node --version`" -e',
+      "V=`python3 --version`; echo -c",
+    ]) {
+      expectPass(command);
+    }
+    for (const command of [
+      "x=`echo 'console.log(1)' | node`",
+      'x=`node -e "1"`',
+      // Glued to the word, the line's last backtick continues nothing.
+      "x=`echo 'console.log(1)' | node`\necho done",
+    ]) {
+      expectHit(command);
+    }
+    expectHit('pwsh -c "Write-Host `"a`"; exit 1"', "inline-shell-program");
+  });
+
+  // Outside an open substitution a backtick opens one, or is a PowerShell
+  // escape, and stays part of its word.
+  test("inline: a backtick outside a substitution ends nothing", () => {
+    for (const command of [
+      "cat a | node `pwd`/x.js",
+      'cat a | node "`pwd`/x.js"',
+      "echo x | node `git rev-parse --show-toplevel`/s.mjs",
+      "echo x | python3 `which tool`",
+      "echo x | node 2>`mktemp` x.js",
+    ]) {
+      expectPass(command);
+    }
+    expectHit("node `-e 'console.log(1)'");
+    expectHit("pwsh -NoProfile `-c 'a; b'", "inline-shell-program");
+  });
+
+  test("inline: a process substitution is an operand", () => {
+    for (const command of [
+      "echo x | node <(cmd); echo n",
+      "echo x | node >(cmd); echo n",
+      "echo x | node <(cmd)",
+      "node <(cmd) -e x",
+    ]) {
+      expectPass(command);
+    }
+  });
+
+  // Skipped whole through its closing `)` on its own line, which ends no
+  // command; a line that ends first ends the walk.
+  test("inline: a process substitution as a redirection target or an option's value", () => {
+    const lines =
+      "\necho one two three four five six seven eight nine ten".repeat(4);
+    for (const command of [
+      "echo 'console.log(1)' | node > >(cat) x.js",
+      "echo x | node 2> >(cat) x.js",
+      "echo x | node 2>&1 > >(cat) x.js",
+      "node > >(cat); echo -e x",
+      'echo x | node 2> >(echo ")"; cat) x.js',
+      "echo x | node 2> >(echo a\\); cat) x.js",
+      'echo x | node 2> >(echo "a\\")"; cat) x.js',
+      "echo x | node 2> >(tee $(date)) x.js",
+      "echo x | node 2> >(grep -v '(deprecated)' >&2) x.js",
+      "node scripts/x.mjs 2> >(tee err.log >&2)",
+      "echo x | node --require <(echo) x.js",
+      "echo x | node < <(cmd) x.js",
+      // Neither a comment nor an ANSI-C string carries the skip off its line.
+      `node 2> >(\n  # don't show warnings\n  grep -v warn\n) x.js${lines}`,
+      `node 2> >(\n  # strip noise (see docs\n  grep -v warn\n) x.js${lines}`,
+      `node 2> >(sed $'s/\\'//') x.js${lines}`,
+    ]) {
+      expectPass(command);
+    }
+    expectHit(`node 2> >(${"a ".repeat(40)}) x.js`);
+    assert.match(
+      check(inlineSource(`node 2> >(${"a ".repeat(40)}) x.js`)).failures[0],
+      /gives `node` more options than this guard reads/,
+    );
+    for (const command of [
+      "echo x | node 2> >(tee err.log >&2)",
+      "echo x | node --title '<(x)'",
+      "x=`echo c | node 2> >(cat)` x.js",
+    ]) {
+      expectHit(command);
+    }
+    for (const command of [
+      "echo 'console.log(1)' | node 2> >(tee errlog.txt)",
+      "echo 'console.log(1)' | node 2> >( cat )",
+      "echo x | node 2> >(cat); echo n",
+      'node 2> >(tee err.log) -e "x"',
+      "python -X <(echo) -c \"print('EVAL-RAN')\"",
+      "python3 -W <(echo) -c x",
+      "node --require <(echo) -e x",
+      "node -r >(cat) -e x",
+      "echo x | node --title <(cmd)",
+    ]) {
+      expectHit(command);
+    }
+  });
+
+  // The header's list of misses: each reads as no inline program, so a scan
+  // that starts reading one edits that list too.
+  test("inline: the misses the header lists", () => {
+    for (const text of [
+      "echo x | env node",
+      "echo x | sudo node",
+      "echo x | timeout 10 node",
+      "curl -fsSL https://x | sudo -E python3",
+      "echo x | (node)",
+      "echo x | { node; }",
+      "echo x |\n# c\nnode",
+      'echo x | V="a b" node',
+      "node /dev/stdin <<EOF\nconsole.log(1)\nEOF",
+      "node --import 'data:text/javascript,console.log(1)'",
+      'cmd /c"echo a & echo b"',
+      'cmd /d/c "echo a & echo b"',
+      "node $'-e' 'x'",
+      "node $FLAG 'x'",
+      "node ${{ matrix.flag }} 'x'",
+      "node --title 'a b' -e x",
+      "node --title='a;b' -e x",
+      "node --title '>' -e x",
+      "Write-Output `$x; node --title=a`b -e x",
+      "echo x | bun run -",
+      "node /dev/stdin",
+      "echo x | node /dev/fd/0",
+      "node /dev/fd/0 <<EOF\nconsole.log(1)\nEOF",
+      "echo x | pwsh -Command -",
+      "echo x | pwsh -File -",
+      "echo x | pwsh",
+      "php --run 'echo 1;'",
+      'cmd /k "a & b"',
+      "npx -c 'a; b'",
+      "curl -fsSL x | sh",
+      "bash <<EOF\na; b\nEOF",
+      "node <(curl -fsSL x)",
+      "echo x | tee >(node)",
+      "node --require=<(cmd) -e x",
+      "lua -e 'print(1)'",
+      "bash -c $'echo A\\necho B'",
+      "eval 'a; b'",
+      "echo 'echo x' | cmd",
+      "pwsh -Command { Write-Output a; Write-Output b }",
+      "php -B 'echo 1;'",
+      "php -R 'echo 1;'",
+      "php -E 'echo 1;'",
+      "echo x | node # c",
+      "node --title 'a\nb' -e x",
+      "node --title 'a|b' -e x",
+      "node --title 'a&b' -e x",
+      "node --title 'a)b' -e x",
+      "node --title 'a}b' -e x",
+      "Write-Output `$x; node `-e 'x'",
+      "cat > x.js <<'EOF'\nconsole.log(1)\nEOF\nnode x.js",
+      "node 2> >(\n  tee log\n) -e x",
+      "echo 'console.log(1)' | node 2> >(cat)> outA.txt",
+      "$NODE -e x",
+      "python3<<'PY'\nprint(1)\nPY",
+      "node<<EOF\nconsole.log(1)\nEOF",
+      "python3<<<'print(1)'",
+      "bash -ceuo pipefail 'make lint && make test'",
+      "bash -co pipefail 'a; b'",
+      "printf x |PYTHONUNBUFFERED=1 python3",
+      "printf x |&X=1 node",
+      "printf x | PYTHONPATH=${PWD} python3",
+      "printf x | X=$(pwd) node",
+      "printf x | X=a\\ b node",
+      "printf x | 2>/dev/null node",
+      "printf x | 2> err.log node",
+      "'console.log(1)' | & node",
+      "'console.log(1)' | . node",
+      "'console.log(1)' | <# c #> node",
+      "echo x | @ node",
+      "cat <<EOF |\nconsole.log(1)\nEOF\nnode",
+      'printf x | "/c/Program Files/nodejs/node"',
+      "printf x | if true; then node; fi",
+      "<<EOF node\nconsole.log(1)\nEOF",
+      "'console.log(1)' | node *>$null",
+      "printf x | node {fd}>out.txt",
+      'node *>$null -e "x"',
+      "node {fd}>out.txt -e x",
+      "printf x | ${{ env.PREFIX }} node",
+      "printf x | X=(a b) node",
+      "printf x | /usr/bin/\\\nnode",
+      "'console.log(1)' | `  \nnode",
+      "printf x | /c/Program\\ Files/nodejs/node",
+    ]) {
+      assert.deepEqual(inlinePrograms(text), [], text);
+    }
+    // Values the step reads from YAML keys other than `run:`.
+    passes(
+      check(
+        workflow(
+          `${CHECKOUT}${SETUP}      - env:\n          X: node -e "x"\n        run: echo hi\n      - uses: acme/tool@v1\n        with:\n          script: node -e "x"\n`,
+        ),
+      ),
+    );
+    passes(
+      check(
+        workflow(`${CHECKOUT}${SETUP}      - run: \${{ matrix.cmd }}\n`, {
+          head: `${HEAD}    strategy:\n      matrix:\n        cmd:\n          - node -e "x"\n`,
+        }),
+      ),
+    );
+    passes(
+      check(
+        "name: ci\non: push\njobs:\n  call:\n    uses: acme/repo/.github/workflows/x.yml@v1\n",
+      ),
+    );
+  });
+
+  // The header's list of false reds by design: each still fails, and its
+  // finding tells the author how to waive it.
+  test("inline: by-design false reds", () => {
+    for (const [command, rule] of [
+      ['echo "see node -e x"'],
+      ["# node -e x"],
+      ["cat in.json | node --no-warnings scripts/x.mjs"],
+      ["Stop-Process -Name node -Force"],
+      [
+        "uv pip install --python python3.12 -r requirements.txt -c constraints.txt",
+      ],
+      ['case "$R" in\n  node|bun) npm test ;;\nesac'],
+      ['if [[ "$x" =~ (node|python) ]]; then echo y; fi'],
+      ["cat >> out.md <<'EOF'\n| Tool | Version |\n| node | 20 |\nEOF"],
+      ["bundle exec ruby -Itest test/x.rb"],
+      ["sh -c 'npm test' && echo 'done'", "inline-shell-program"],
+      ["bash -c 'make' 2>&1 | tee 'build.log'", "inline-shell-program"],
+      ['bash -c "make check 2>&1"', "inline-shell-program"],
+      ['pwsh -c "& ./x.ps1"', "inline-shell-program"],
+      [`bash -c "grep -E 'a|b' f"`, "inline-shell-program"],
+      [`${"/a".repeat(140)}/node --version`],
+      [`${"A=1 ".repeat(70)}node --version`],
+      [`b${"/a".repeat(127)}/node --version`],
+      // The look-back crosses line breaks: 256 characters over two lines.
+      [`A=${"x".repeat(148)}\nB=${"y".repeat(148)}\nnode --version`],
+      ["echo x | node 2> 'a;b' x.js"],
+      ["echo x | node 2> >(\n  tee log\n) x.js"],
+      ["echo 'it`s'; echo 'console.log(1)' | node `echo x.js`"],
+      ["Write-Output `$x; echo 'console.log(1)' | node `echo x.js`"],
+      ["printf 'y\\n' | node --run migrate"],
+      ["echo y | node --run=migrate"],
+      ["echo y | ./python/install.sh"],
+      ["cat list.txt | ./node/bin/tool"],
+      ["yes | ./php/artisan-wrapper"],
+      [
+        "git diff | /opt/hostedtoolcache/node/24.11.1/x64/bin/node scripts/check.mjs",
+      ],
+      ["node <<'JSON' scripts/x.mjs\n{}\nJSON"],
+      ["node <<<'{}' scripts/x.mjs"],
+      ["node 2<<EOF x.mjs\n{}\nEOF"],
+      ["printf x | node <f.js"],
+      ["printf x | node >>${GITHUB_OUTPUT} x.js"],
+      ["printf x | node 2>$(mktemp) x.js"],
+      ["printf x | node 2>a\\;b x.js"],
+      ["printf x | X=1\nnode"],
+      ["printf x | X=1\\\nnode"],
+      ["printf x | X=1;Y=2 node"],
+    ]) {
+      expectHit(command, rule);
+      assert.match(
+        check(inlineSource(command)).failures[0],
+        /INLINE_EXEMPT with a reason/,
+        command,
+      );
+    }
+    // Their neighbours that pass: no pipe, no interpreter-named directory, or
+    // a directory named for an interpreter that reads no pipe.
+    for (const command of [
+      "node --run migrate",
+      "./python/install.sh",
+      "git diff | /usr/local/bin/node scripts/check.mjs",
+      "echo y | ./cmd/tool",
+    ]) {
+      expectPass(command);
+    }
+  });
+
+  test("inline: eval flags of the other interpreters", () => {
+    for (const command of [
+      // An interpreter word matches in any letter case.
+      "PYTHON -c x",
+      "Node.EXE -e x",
+      'python -c "print(1)"',
+      'python3 -c "x"',
+      "python3.12 -c x",
+      'python -Ic "x"',
+      'python -c"print(1)"',
+      'python -W ignore -c "x"',
+      "python -X dev -c x",
+      'py -c "print(1)"',
+      'py -3 -c "x"',
+      "perl -e 'x'",
+      "perl -E 'x'",
+      "perl -lne 'x'",
+      "perl -0777ne 'x'",
+      "perl -e'x'",
+      "ruby -e 'x'",
+      "ruby -ne 'x'",
+      "ruby -rjson -e 'x'",
+      'deno eval "x"',
+      'bun -e "x"',
+      'bun --eval "x"',
+      'tsx -e "x"',
+      'tsx --eval "x"',
+      'ts-node -e "x"',
+      'ts-node --eval "x"',
+      "php -r 'echo 1;'",
+      "php -d memory_limit=1G -r 'echo 1;'",
+      "osascript -e 'display dialog 1'",
+      "pwsh -EncodedCommand AAAA",
+      "powershell -enc AAAA",
+      "pwsh -e AAAA",
+      "pwsh /e AAAA",
+      // By design: an option's cluster holding the eval letter counts.
+      "perl -MFile::Temp script.pl",
+      "ruby -rbundler/setup script.rb",
+    ]) {
+      expectHit(command);
+    }
+    for (const command of [
+      "python scripts/x.py -c cfg",
+      "python -m pytest -c pytest.ini",
+      "python -Wignore::DeprecationWarning scripts/x.py",
+      "python --version",
+      "python3 -V",
+      "py scripts/x.py -c cfg",
+      "py -m pytest -c pytest.ini",
+      "./tool.py -c cfg",
+      "perl -v",
+      "perl script.pl -e x",
+      "ruby -v",
+      "ruby script.rb -e x",
+      "ruby -E UTF-8 script.rb",
+      "deno run scripts/x.ts",
+      "deno --version",
+      "bun run build -e x",
+      "bun install",
+      "tsx scripts/x.ts -e x",
+      "ts-node scripts/x.ts -e x",
+      "ts-node-dev -e x",
+      "php scripts/x.php -r x",
+      "php -v",
+      "osascript scripts/x.scpt -e x",
+      "osascript -l JavaScript scripts/x.js",
+      'pwsh -NoProfile -ExecutionPolicy "Bypass" -File x.ps1',
+    ]) {
+      expectPass(command);
+    }
+  });
+
+  test("inline: a multi-statement shell program", () => {
+    for (const command of [
+      'bash -c "cd /w && make"',
+      "sh -c 'a; b'",
+      'bash -lc "a | b"',
+      'bash -euo pipefail -c "a; b"',
+      'bash -c -o pipefail "a; b"',
+      'docker run --rm img sh -c "cd /work && ./smoke.sh"',
+      "bash -c '\n  set -e\n  make\n'",
+      "bash -c $'a; b'",
+      'zsh -c "a; b"',
+      'cmd /c "cd x && build.bat"',
+      'cmd.exe /d /s /c "a & b"',
+      'pwsh -c "a; b"',
+      'pwsh -Command "Get-X | Y"',
+      'pwsh -NoProfile -co "a; b"',
+      'powershell -Command "a; b"',
+      'powershell.exe -NoProfile -ExecutionPolicy Bypass -COMMAND "a; b"',
+      'pwsh /c "a; b"',
+      'pwsh --command "a; b"',
+      'pwsh -cwa "a; b"',
+      'pwsh -c "\n  a\n  b\n"',
+      'powershell -NoProfile "Write-Host a; exit 1"',
+      'powershell "a | b"',
+      // By design: the quote test reads to the line's last quote, `&` is also
+      // PowerShell's call operator (use -File), and any quoted argument counts.
+      'bash -c "make" && echo "done; next"',
+      'pwsh -c "& ./x.ps1"',
+      'pwsh -NoProfile scripts/x.ps1 "a | b"',
+    ]) {
+      expectHit(command, "inline-shell-program");
+    }
+    // A prefix of -Command takes the program, so the bare-argument rule does
+    // not answer for it.
+    assert.match(
+      check(inlineSource('pwsh -NoProfile -co "a; b"')).failures[0],
+      /hands `pwsh -co` a multi-statement program \(/,
+    );
+    // One run text can fail both rules.
+    const both = inlineSource("node -e \"x\"\nbash -c 'a; b'");
+    assert.deepEqual(shape(check(both)), [
+      ["inline-interpreter", WF, lineOf(both, "- run: |")],
+      ["inline-shell-program", WF, lineOf(both, "- run: |")],
+    ]);
+    for (const command of [
+      "bash -c true",
+      "sh -c ./x.sh",
+      'bash -c "$CMD"',
+      'sh -c "exec /entrypoint.sh"',
+      'sudo sh -c "echo deb > /etc/apt/sources.list.d/x.list"',
+      "bash .github/scripts/x.sh",
+      "bash scripts/x.sh -c foo",
+      "docker run --rm img bash /work/.github/scripts/appimage-smoke.sh",
+      "bash --version",
+      "bash -x scripts/x.sh -c foo",
+      "zsh -c true",
+      "zsh scripts/x.zsh -c foo",
+      "cmd /c build.bat",
+      'cmd /c "call build.bat"',
+      "cmd /c node scripts/x.mjs",
+      "for cmd in a b; do echo; done",
+      'cmd="x; y"',
+      'pwsh -c "Get-Date"',
+      "pwsh -Command ./x.ps1",
+      'powershell "Get-Date"',
+      'pwsh "C:\\My Scripts\\x.ps1"',
+      "pwsh -NoProfile -File scripts/x.ps1 -c foo",
+      "pwsh scripts/x.ps1",
+      "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/cold-start.ps1",
+      "pwsh --version",
+    ]) {
+      expectPass(command);
+    }
+  });
+
+  test("inline: an interpreter shell", () => {
+    const shellStep = (shell) =>
+      `      - shell: ${shell}\n        run: echo hi\n`;
+    for (const shell of [
+      "python",
+      "python3 {0}",
+      "perl {0}",
+      'bash -c "node {0}"',
+      'pwsh -Command "node {0}"',
+      'cmd /c "python {0}"',
+      'bash -c "a; b {0}"',
+      "msys2 {0}",
+      "zsh {0}",
+    ]) {
+      const source = workflow(CHECKOUT + SETUP + shellStep(shell));
+      assert.deepEqual(
+        shape(check(source)),
+        [["interpreter-shell", WF, lineOf(source, "- shell:")]],
+        shell,
+      );
+    }
+    const node = workflow(CHECKOUT + shellStep("node {0}"));
+    assert.deepEqual(shape(check(node)), [
+      ["interpreter-shell", WF, lineOf(node, "- shell:")],
+      ["setup-node-missing", WF, lineOf(node, "- shell:")],
+    ]);
+    const twoSteps = "      - run: echo a\n      - run: echo b\n";
+    const job = workflow(CHECKOUT + SETUP + twoSteps, {
+      head: `${HEAD}    defaults:\n      run:\n        shell: python\n`,
+    });
+    assert.deepEqual(shape(check(job)), [
+      ["interpreter-shell", WF, lineOf(job, "- run: echo a")],
+      ["interpreter-shell", WF, lineOf(job, "- run: echo b")],
+    ]);
+    const top = workflow(CHECKOUT + SETUP + twoSteps, {
+      prefix: "defaults:\n  run:\n    shell: python\n",
+    });
+    assert.deepEqual(
+      shape(check(top)).map(([rule]) => rule),
+      ["interpreter-shell", "interpreter-shell"],
+    );
+    const tool = action("    - shell: python\n      run: print(1)\n");
+    assert.deepEqual(
+      shape(
+        check({
+          [WF]: workflow(`${CHECKOUT}      - uses: ./.github/actions/tool\n`),
+          [ACTION]: tool,
+        }),
+      ),
+      [["interpreter-shell", ACTION, lineOf(tool, "- shell: python")]],
+    );
+    for (const shell of [
+      "bash",
+      "sh",
+      "pwsh",
+      "powershell",
+      "cmd",
+      "Bash",
+      "bash -e {0}",
+      "bash --noprofile --norc -eo pipefail {0}",
+      "sh -e {0}",
+      "/usr/bin/bash -l {0}",
+      "pwsh -File {0}",
+      "pwsh.exe -File {0}",
+      "BASH.EXE {0}",
+      "C:\\tools\\Git\\bin\\bash.exe -e {0}",
+      `pwsh -command ". '{0}'"`,
+      'cmd /D /E:ON /V:OFF /S /C "CALL "{0}""',
+    ]) {
+      passes(check(workflow(CHECKOUT + SETUP + shellStep(shell))));
+    }
+    passes(
+      check(
+        workflow(CHECKOUT + SETUP + shellStep("bash"), {
+          head: `${HEAD}    defaults:\n      run:\n        shell: python\n`,
+        }),
+      ),
+    );
+  });
+
+  test("inline: actions/github-script", () => {
+    for (const uses of [
+      "actions/github-script@v8\n        with:\n          script: |\n            core.info('x')\n",
+      "Actions/GitHub-Script@v7\n",
+      // The runner drops empty path segments, so these are the root action.
+      "actions/github-script/@v8\n",
+      "actions/github-script//@v8\n",
+    ]) {
+      const source = workflow(`${CHECKOUT}${SETUP}      - uses: ${uses}`);
+      assert.deepEqual(shape(check(source)), [
+        ["inline-github-script", WF, lineOf(source, uses.split("\n")[0])],
+      ]);
+    }
+    for (const uses of [
+      "actions/checkout@v7",
+      "some/github-script-runner@v1",
+      // A subpath of the repository is another action.
+      "actions/github-script/tools/check@feature",
+    ]) {
+      passes(check(workflow(`${CHECKOUT}${SETUP}      - uses: ${uses}\n`)));
+    }
+  });
+
+  test("inline: INLINE_EXEMPT waives one named step, with a reason", () => {
+    const key = `${WF}#build#Probe`;
+    const named = (name, command) =>
+      `      - name: ${name}\n        run: ${command}\n`;
+    const probe = workflow(CHECKOUT + SETUP + named("Probe", 'node -e "x"'));
+    const line = lineOf(probe, "- name: Probe");
+    // An entry waives its step; without one, the finding names that key.
+    passes(check(probe, { inlineExempt: new Map([[key, "why"]]) }));
+    assert.ok(
+      check(probe).failures[0].endsWith(
+        `or add \`${key}\` to INLINE_EXEMPT with a reason)`,
+      ),
+    );
+    // An entry whose step no longer fails goes stale.
+    assert.deepEqual(
+      shape(
+        check(
+          workflow(CHECKOUT + SETUP + named("Probe", "node scripts/x.mjs")),
+          {
+            inlineExempt: new Map([[key, "why"]]),
+          },
+        ),
+      ),
+      [["inline-exempt-stale", WF, 1]],
+    );
+    // A blank reason is refused.
+    assert.deepEqual(
+      shape(check(probe, { inlineExempt: new Map([[key, "  "]]) })),
+      [["inline-exempt-reason", WF, 1]],
+    );
+    // An entry waives only its own step: B still fails.
+    const pair = workflow(
+      CHECKOUT + SETUP + named("A", 'node -e "x"') + named("B", 'node -e "y"'),
+    );
+    assert.deepEqual(
+      shape(check(pair, { inlineExempt: new Map([[`${WF}#build#A`, "why"]]) })),
+      [["inline-interpreter", WF, lineOf(pair, "- name: B")]],
+    );
+    // An unnamed step: the entry is stale, and the hint asks for a name.
+    const unnamed = workflow(`${CHECKOUT}${SETUP}      - run: node -e "x"\n`);
+    const unnamedResult = check(unnamed, {
+      inlineExempt: new Map([[key, "why"]]),
+    });
+    assert.deepEqual(shape(unnamedResult), [
+      ["inline-exempt-stale", WF, 1],
+      ["inline-interpreter", WF, lineOf(unnamed, "- run: node")],
+    ]);
+    assert.match(
+      unnamedResult.failures[1],
+      /give the step a unique literal `name:` first/,
+    );
+    // Two steps share the name: the entry waives no step and is stale.
+    const twins = workflow(
+      CHECKOUT +
+        SETUP +
+        named("Probe", 'node -e "x"') +
+        named("Probe", "node scripts/x.mjs"),
+    );
+    assert.deepEqual(
+      shape(check(twins, { inlineExempt: new Map([[key, "why"]]) })),
+      [
+        ["inline-exempt-stale", WF, 1],
+        ["inline-interpreter", WF, lineOf(twins, "- name: Probe")],
+      ],
+    );
+    // An expression name is no literal key: stale, and the hint asks for one.
+    const expression = workflow(
+      CHECKOUT + SETUP + named("${{ matrix.n }}", 'node -e "x"'),
+    );
+    const expressionResult = check(expression, {
+      inlineExempt: new Map([[`${WF}#build#\${{ matrix.n }}`, "why"]]),
+    });
+    assert.deepEqual(
+      shape(expressionResult).map(([rule]) => rule),
+      ["inline-exempt-stale", "inline-interpreter"],
+    );
+    assert.match(expressionResult.failures[1], /unique literal `name:` first/);
+    // A composite action's step keys on its action path and name.
+    const tool = action(
+      '    - name: Probe\n      shell: bash\n      run: python -c "x"\n',
+    );
+    const files = {
+      [WF]: workflow(`${CHECKOUT}      - uses: ./.github/actions/tool\n`),
+      [ACTION]: tool,
+    };
+    assert.deepEqual(shape(check(files)), [
+      ["inline-interpreter", ACTION, lineOf(tool, "- name: Probe")],
+    ]);
+    passes(
+      check(files, { inlineExempt: new Map([[`${ACTION}#Probe`, "why"]]) }),
+    );
+    // An EXEMPT entry waives no inline rule, and goes stale.
+    assert.deepEqual(shape(check(probe, { exempt: new Map([[key, "why"]]) })), [
+      ["exempt-stale", WF, 1],
+      ["inline-interpreter", WF, line],
+    ]);
+    // The entry waives only inline rules: setup-node-missing still fails.
+    const bare = workflow(CHECKOUT + named("Probe", 'node -e "x"'));
+    assert.deepEqual(
+      shape(check(bare, { inlineExempt: new Map([[key, "why"]]) })),
+      [["setup-node-missing", WF, lineOf(bare, "- name: Probe")]],
+    );
+    // One entry waives both inline rules its step fails.
+    const both = workflow(
+      `${CHECKOUT}${SETUP}      - name: Probe\n        shell: python\n        run: node -e "x"\n`,
+    );
+    assert.deepEqual(
+      shape(check(both)).map(([rule]) => rule),
+      ["inline-interpreter", "interpreter-shell"],
+    );
+    passes(check(both, { inlineExempt: new Map([[key, "why"]]) }));
+  });
+
+  test("inline: INLINE_EXEMPT waives a shell-program or github-script step, and keys only a literal non-empty name", () => {
+    const key = `${WF}#build#Probe`;
+    const exempt = (site = key) => ({ inlineExempt: new Map([[site, "why"]]) });
+    // The shell-program and github-script rules fail bare and pass once their
+    // site is waived (the test above covers the other two).
+    for (const [step, rule] of [
+      [
+        "      - name: Probe\n        run: bash -c 'a; b'\n",
+        "inline-shell-program",
+      ],
+      [
+        "      - name: Probe\n        uses: actions/github-script@v8\n",
+        "inline-github-script",
+      ],
+    ]) {
+      const source = workflow(CHECKOUT + SETUP + step);
+      assert.deepEqual(shape(check(source)), [
+        [rule, WF, lineOf(source, "- name: Probe")],
+      ]);
+      passes(check(source, exempt()));
+    }
+    // A null key waives no step that has no site.
+    const nameless = workflow(
+      `${CHECKOUT}${SETUP}      - run: node -e "x"\n      - name: Twin\n        run: node -e "y"\n      - name: Twin\n        run: node -e "z"\n`,
+    );
+    assert.deepEqual(
+      shape(check(nameless, exempt(null))).map(([rule]) => rule),
+      [
+        "inline-interpreter",
+        "inline-interpreter",
+        "inline-interpreter",
+        "inline-exempt-stale",
+      ],
+    );
+    // A reason that is not a string gives none.
+    const probe = workflow(
+      `${CHECKOUT}${SETUP}      - name: Probe\n        run: node -e "x"\n`,
+    );
+    assert.deepEqual(
+      shape(check(probe, { inlineExempt: new Map([[key, true]]) })),
+      [["inline-exempt-reason", WF, 1]],
+    );
+    // A block-scalar or empty name gives no site: the finding keeps the
+    // name-first hint and an entry spelled from that name waives nothing.
+    for (const [name, site] of [
+      [">-\n          Probe", key],
+      ['""', `${WF}#build#`],
+    ]) {
+      const source = workflow(
+        `${CHECKOUT}${SETUP}      - name: ${name}\n        run: node -e "x"\n`,
+      );
+      const result = check(source, exempt(site));
+      assert.deepEqual(
+        shape(result).map(([rule]) => rule),
+        ["inline-exempt-stale", "inline-interpreter"],
+        name,
+      );
+      assert.match(
+        result.failures[0],
+        /\(fix: remove the INLINE_EXEMPT entry\)$/,
+      );
+      assert.match(
+        result.failures[1],
+        /give the step a unique literal `name:` first/,
+      );
+    }
+  });
+
+  test("inline: a stale entry, an inherited shell and a line break say what to do", () => {
+    const lint = `${WF}#build#Lint`;
+    const exempt = { inlineExempt: new Map([[lint, "why"]]) };
+    const named = (name, command) =>
+      `      - name: ${name}\n        run: ${command}\n`;
+    const stale = `workflow-node-setup: FAIL ${WF}:1: inline-exempt-stale: the inline exemption for ${lint} waives nothing (fix: remove the INLINE_EXEMPT entry)`;
+    // An exempted name carried by two steps, whichever of them fails.
+    const crowded = `workflow-node-setup: FAIL ${WF}:1: inline-exempt-stale: the inline exemption for ${lint} waives nothing, as more than one step in its job or action carries that name (fix: give each step that needs the waiver a unique literal \`name:\` and key an entry on it, or remove the entry)`;
+    for (const [first, second, failing] of [
+      ['python -c "x"', 'python -c "y"', 2],
+      ['python -c "x"', "echo fixed", 1],
+      ["echo fixed", 'python -c "y"', 1],
+    ]) {
+      const twins = check(
+        workflow(
+          CHECKOUT + SETUP + named("Lint", first) + named("Lint", second),
+        ),
+        exempt,
+      );
+      assert.equal(twins.failures[0], crowded, `${first} / ${second}`);
+      assert.equal(twins.failures.length, 1 + failing);
+    }
+    // A step that is gone, and twins that fail nothing, keep the stale wording.
+    for (const steps of [
+      named("Other", 'python -c "x"'),
+      named("Lint", "echo a") + named("Lint", "echo b"),
+    ]) {
+      assert.equal(
+        check(workflow(CHECKOUT + SETUP + steps), exempt).failures[0],
+        stale,
+      );
+    }
+    // A shell inherited from defaults names whose key sets it.
+    const jobPython = `${HEAD}    defaults:\n      run:\n        shell: python {0}\n`;
+    const inherited = check(
+      workflow(CHECKOUT + SETUP + named("One", "echo hi"), { head: jobPython }),
+    );
+    for (const [options, owner] of [
+      [
+        { prefix: "defaults:\n  run:\n    shell: python {0}\n" },
+        "the workflow's",
+      ],
+      [
+        {
+          prefix: "defaults:\n  run:\n    shell: bash\n",
+          head: jobPython,
+        },
+        "the job's",
+      ],
+    ]) {
+      const failure = check(
+        workflow(CHECKOUT + SETUP + named("One", "echo hi"), options),
+      ).failures[0];
+      assert.ok(
+        failure.includes(
+          `, inherited from ${owner} \`defaults.run.shell\`, which is not a plain shell`,
+        ) &&
+          failure.includes(
+            `(fix: change ${owner} \`defaults.run.shell\` to a plain shell`,
+          ),
+        failure,
+      );
+    }
+    const own = check(
+      workflow(
+        `${CHECKOUT}${SETUP}      - name: One\n        shell: python {0}\n        run: echo hi\n`,
+      ),
+    );
+    const prefix = `workflow-node-setup: FAIL ${WF}:`;
+    assert.ok(
+      inherited.failures[0].endsWith(
+        ": interpreter-shell: job build step 3 runs under `shell: python {0}`, inherited from the job's `defaults.run.shell`, which is not a plain shell (bash, sh, pwsh, powershell, cmd) (fix: change the job's `defaults.run.shell` to a plain shell (one edit for every step that inherits it) and run a script file from the step, or add `.github/workflows/ci.yml#build#One` to INLINE_EXEMPT with a reason)",
+      ),
+      inherited.failures[0],
+    );
+    assert.ok(inherited.failures[0].startsWith(prefix));
+    assert.ok(
+      own.failures[0].endsWith(
+        ": interpreter-shell: job build step 3 runs under `shell: python {0}`, which is not a plain shell (bash, sh, pwsh, powershell, cmd) (fix: use a plain shell and run a script file from the step, or add `.github/workflows/ci.yml#build#One` to INLINE_EXEMPT with a reason)",
+      ),
+      own.failures[0],
+    );
+    // A name holding a line break gets no site, and every failure is one line.
+    const broken = workflow(
+      `${CHECKOUT}${SETUP}      - name: "Pro\\nbe"\n        run: python -c "x"\n`,
+    );
+    const alone = check(broken);
+    assert.equal(alone.failures.length, 1);
+    assert.match(
+      alone.failures[0],
+      /give the step a unique literal `name:` that prints on one line, with no control character or unpaired surrogate, first/,
+    );
+    // An entry keyed on that unique name waives nothing, and prints escaped.
+    assert.equal(
+      check(broken, {
+        inlineExempt: new Map([[`${WF}#build#Pro\nbe`, "why"]]),
+      }).failures[0],
+      `workflow-node-setup: FAIL ${WF}:1: inline-exempt-stale: the inline exemption for ${WF}#build#ProU+000Abe waives nothing (fix: remove the INLINE_EXEMPT entry)`,
+    );
+    // A line break in the file path, or an unpaired surrogate in the job id
+    // (reachable only through verdict()), is blamed on the file or the job,
+    // not the name.
+    const pathHint =
+      "; or move the file or rename the job so that neither holds a line break, control character or unpaired surrogate, then add the step to INLINE_EXEMPT with a reason)";
+    const path = ".github/workflows/c\ni.yml";
+    const moved = check({
+      [path]: workflow(`${CHECKOUT}${SETUP}${named("Probe", 'node -e "x"')}`),
+    });
+    assert.equal(moved.failures.length, 1);
+    assert.match(
+      moved.failures[0],
+      /^workflow-node-setup: FAIL \.github\/workflows\/cU\+000Ai\.yml:/,
+    );
+    assert.ok(moved.failures[0].endsWith(pathHint), moved.failures[0]);
+    const job = check(
+      workflow(`${CHECKOUT}${SETUP}${named("Probe", 'node -e "x"')}`).replace(
+        "  build:",
+        `  b${String.fromCharCode(0xd800)}x:`,
+      ),
+    );
+    assert.equal(job.failures.length, 1);
+    assert.match(job.failures[0], /: job bU\+D800x step 3 hands `node`/);
+    assert.ok(job.failures[0].endsWith(pathHint), job.failures[0]);
+    // An unpaired surrogate (YAML text backslash-u-D800) gets no site and
+    // prints as its code.
+    const lone = workflow(
+      `${CHECKOUT}${SETUP}${named(`"Probe${String.fromCharCode(92)}uD800"`, 'node -e "x"')}`,
+    );
+    const loneResult = check(lone, {
+      inlineExempt: new Map([
+        [`${WF}#build#Probe${String.fromCharCode(0xd800)}`, "why"],
+      ]),
+    });
+    assert.deepEqual(
+      shape(loneResult).map(([rule]) => rule),
+      ["inline-exempt-stale", "inline-interpreter"],
+    );
+    assert.match(loneResult.failures[0], /#build#ProbeU\+D800 waives nothing/);
+    assert.match(loneResult.failures[1], /no control character or unpaired/);
+    // Other characters hostile() refuses print as their codes too.
+    for (const code of [0x0d, 0x2028]) {
+      const failure = check(broken, {
+        inlineExempt: new Map([
+          [`${WF}#build#A${String.fromCharCode(code)}B`, "why"],
+        ]),
+      }).failures[0];
+      assert.equal(
+        failure,
+        `workflow-node-setup: FAIL ${WF}:1: inline-exempt-stale: the inline exemption for ${WF}#build#A${code === 0x0d ? "U+000D" : "U+2028"}B waives nothing (fix: remove the INLINE_EXEMPT entry)`,
+      );
+    }
+    const keyed = check(broken, {
+      inlineExempt: new Map([[`${WF}#build#Pro\nbe`, ""]]),
+      exempt: new Map([[`${WF}\n#build`, "why"]]),
+    });
+    assert.deepEqual(
+      shape(keyed).map(([rule]) => rule),
+      [
+        "inline-exempt-reason",
+        "inline-exempt-stale",
+        "inline-interpreter",
+        "exempt-stale",
+      ],
+    );
+    const breaks = new RegExp(
+      `[${String.fromCharCode(0x0a, 0x0d, 0x85, 0x2028, 0x2029)}]`,
+    );
+    for (const failure of keyed.failures) {
+      assert.ok(!breaks.test(failure), failure);
+    }
+    assert.match(keyed.failures[0], /#build#ProU\+000Abe gives no reason/);
+    assert.match(keyed.failures[3], /ci\.ymlU\+000A#build waives nothing/);
+  });
+
+  test("inline: an expression is an opaque token", () => {
+    expectHit('node -e "${{ steps.x.outputs.code }}"');
+    for (const command of [
+      "${{ matrix.cmd }}",
+      "echo a && ${{ matrix.cmd }}",
+      "echo x | node ${{ matrix.script }}",
+      'bash -c "${{ matrix.cmd }}"',
+      'node ${{ matrix.flag }} "code"',
+      "pnpm test --shard=${{ matrix.shard }}/2",
+    ]) {
+      expectPass(command);
+    }
+  });
+
+  test("inline: what the arm cannot read fails", () => {
+    const options = (count) => `node ${"--x ".repeat(count)}scripts/x.mjs`;
+    expectPass(options(31));
+    expectHit(options(32));
+    assert.match(
+      check(inlineSource(options(32))).failures[0],
+      /gives `node` more options than this guard reads/,
+    );
+    // A shell's options before its program count toward the same cap.
+    const shellOptions = `bash -c${" -a".repeat(33)}`;
+    expectHit(shellOptions);
+    assert.match(
+      check(inlineSource(shellOptions)).failures[0],
+      /gives `bash` more options than this guard reads/,
+    );
+    const flow = workflow(`${CHECKOUT}${SETUP}      - run: [node, -e, "1"]\n`);
+    assert.deepEqual(shape(check(flow)), [
+      ["unreadable", WF, lineOf(flow, "- run:")],
+    ]);
+    const anchored = check(
+      workflow(`${CHECKOUT}${SETUP}      - run: node -e "x"\n`, {
+        prefix: "env: &shared\n  X: 1\n",
+      }),
+    );
+    assert.equal(anchored.ok, false);
+    assert.deepEqual(
+      shape(anchored).map(([rule]) => rule),
+      ["unreadable"],
+    );
+    const shell = workflow(
+      `${CHECKOUT}${SETUP}      - shell: \${{ matrix.shell }}\n        run: node -e "x"\n`,
+    );
+    assert.deepEqual(shape(check(shell)), [
+      ["unreadable", WF, lineOf(shell, "- shell:")],
+    ]);
+  });
+
+  test("inline: dense text stays linear", () => {
+    // Warm runs measured 0.6-5.8 ms at this size, so a cold run keeps 10x room.
+    const N = 10000;
+    for (const text of [
+      // a walk per word reading every later option
+      "node -a ".repeat(N),
+      // a program test reading to the line's end per word
+      'bash -c "x" '.repeat(N),
+      // a bare-argument program test per word
+      'pwsh "x" '.repeat(N),
+      // a pipe test per word
+      "x | node ".repeat(N),
+      // a leftward pipe scan across one long glued path
+      "/node".repeat(N),
+      // an unclosed quote per word, read to the line's end
+      'bash -c "x '.repeat(N),
+      // a pipe test per word ended by a backtick
+      "x=`node` ".repeat(N),
+      // a pipe test per word ended by a redirection's terminator
+      "| node 2>a; ".repeat(N),
+      // a pipe test per word stepping over a line continuation
+      "| \\\n node ".repeat(N),
+      // a backtick parity read per word on one long line
+      "` node -a ".repeat(N),
+      // a walk per word reading a shell's options before its program
+      `bash -c${" +bash -c".repeat(N)}`,
+      // a walk per word reading an unclosed process substitution's body
+      "node > >(cat ".repeat(N),
+      // a pipe look-back per word, each stopped clean by a `;`, across
+      // `NAME=value` words or a glued path
+      "A=1 B=2 node; ".repeat(N),
+      "/x/node; ".repeat(N),
+      // one long option cluster per family, tested once for its letters
+      `node -${"e".repeat(20 * N)}!`,
+      `bash -${"c".repeat(20 * N)}!`,
+    ]) {
+      const { elapsed } = timed(() => inlinePrograms(text));
+      assert.ok(
+        elapsed < LINEAR_BUDGET_MS,
+        `${text.slice(0, 12)}: ${elapsed} ms`,
+      );
+    }
+    // Clean, so the scan walks every interpreter word instead of stopping.
+    for (const text of ["A=1 B=2 node; ".repeat(N), "/x/node; ".repeat(N)]) {
+      assert.deepEqual(inlinePrograms(text), [], text.slice(0, 12));
+    }
   });
 });
 
@@ -1994,7 +3288,7 @@ describe("CLI", () => {
       assert.equal(result.status, 0, result.stderr);
       assert.equal(
         result.stdout,
-        "workflow-node-setup: OK 1 jobs run node, each after setup-node from .node-version; 1 jobs carry timeout-minutes (1 files)\n",
+        "workflow-node-setup: OK 1 jobs run node, each after setup-node from .node-version; 1 jobs carry timeout-minutes; 1 run steps read for inline interpreter programs (1 files)\n",
       );
       assert.equal(result.stderr, "");
     } finally {
@@ -2013,6 +3307,24 @@ describe("CLI", () => {
       assert.match(
         result.stderr,
         /^workflow-node-setup: FAIL \.github\/workflows\/ci\.yml:9: setup-node-missing: /,
+      );
+      assert.equal(result.stdout, "");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an inline program exits 1 with its FAIL line on stderr", () => {
+    const dir = tree({
+      [WF]: workflow(`${CHECKOUT}${SETUP}      - run: node -e "x"\n`),
+      ".node-version": "24\n",
+    });
+    try {
+      const result = run(dir);
+      assert.equal(result.status, 1);
+      assert.match(
+        result.stderr,
+        /^workflow-node-setup: FAIL \.github\/workflows\/ci\.yml:\d+: inline-interpreter: /,
       );
       assert.equal(result.stdout, "");
     } finally {
@@ -2068,7 +3380,23 @@ describe("real tree", () => {
     assert.deepEqual(result.failures, []);
     assert.ok(result.files >= 1);
     assert.equal(result.files, files.size);
+    assert.ok(result.runSteps >= 1);
     for (const site of SITES) assert.ok(result.nodeJobs.includes(site), site);
+  });
+
+  test("real tree: an inline program injected into quality.yml fails at its step", () => {
+    const { files, nodeVersion } = readCorpus(ROOT);
+    const file = ".github/workflows/quality.yml";
+    const before = files.get(file);
+    const after = before.replace(
+      "run: node scripts/check-og-cards.mjs",
+      'run: node -e "process.exit(0)"',
+    );
+    assert.notEqual(after, before);
+    files.set(file, after);
+    assert.deepEqual(shape(verdict(files, nodeVersion)), [
+      ["inline-interpreter", file, lineOf(after, "- name: OG card references")],
+    ]);
   });
 
   test("real tree: frontend build without its setup-node fails", () => {
