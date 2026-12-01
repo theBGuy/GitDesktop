@@ -2,7 +2,7 @@
 //! happens in an isolated branch checkout OUTSIDE the repo, so the user's working
 //! tree, index, and current branch are never touched no matter what the agent does.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -972,8 +972,10 @@ pub async fn git_worktree_resume(
     Ok(())
 }
 
-/// One `git worktree list --porcelain` record: every field comes from the same
-/// record, so a path can never be paired with another worktree's branch.
+/// One `git worktree list --porcelain` record, every field from the same
+/// record. Under `-z` a path is never paired with another worktree's branch;
+/// the plain fallback can read the tail of a path holding a line feed as
+/// fields, or records, of its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WorktreeRecord {
     pub(crate) path: String,
@@ -1001,8 +1003,11 @@ impl WorktreeRecord {
     }
 }
 
-/// The only `worktree list` argvs in the crate; private so no other module can
-/// spawn the listing and parse it by hand.
+/// The only `worktree list` argvs in the crate. Private, so no module outside
+/// `worktree` can name them (its child `tests` module can); a listing argv
+/// re-spelled as adjacent string literals (a comma and white space between
+/// them) fails the listing tripwire in this file's tests, and a comment between
+/// the literals escapes it.
 const WORKTREE_LIST_Z_ARGV: [&str; 4] = ["worktree", "list", "--porcelain", "-z"];
 const WORKTREE_LIST_PLAIN_ARGV: [&str; 3] = ["worktree", "list", "--porcelain"];
 
@@ -1014,9 +1019,8 @@ pub(crate) const TEST_PLAIN_LISTING_ARGV: [&str; 3] = WORKTREE_LIST_PLAIN_ARGV;
 pub(crate) const TEST_Z_LISTING_ARGV: [&str; 4] = WORKTREE_LIST_Z_ARGV;
 
 /// Whether this git lists worktrees with `-z` (2.36 and newer), for real-git rows that
-/// assert the plain fallback's outcome on an older git. Those rows are unix-only.
+/// assert the plain fallback's outcome on an older git.
 #[cfg(test)]
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) async fn git_lists_worktrees_with_z(repo_path: &str) -> bool {
     let out = run_git_raw(
         Some(repo_path),
@@ -1080,7 +1084,7 @@ fn apply_worktree_field(rec: &mut WorktreeRecord, field: &str) {
 }
 
 /// `-z` output: fields end in NUL and a record ends with an empty field. Fields
-/// are kept byte for byte (a path may end in CR). A field outside an open record
+/// are kept whole (a path may end in CR). A field outside an open record
 /// is ignored; a record still open at end of input is kept.
 fn parse_worktree_records_z(text: &str) -> Vec<WorktreeRecord> {
     let mut out = Vec::new();
@@ -1502,13 +1506,65 @@ fn wt_paths_match(a: &str, b: &str, windows: bool, same_dir: impl Fn(&str, &str)
     same_wt_spelling(a, b, windows, windows) || same_dir(a, b)
 }
 
+/// The path rule of the branch guards' self check: the same spelling
+/// ([`same_wt_spelling`]), the same canonical path, or, when the spellings or
+/// the canonical paths differ only in case, the filesystem naming one
+/// directory. It matches git's listed path, not every alias of the caller's
+/// folder: a symlink alias still matches through canonicalize, while another
+/// worktree listed at a bind mount of the caller's folder still holds its
+/// branch, unless its path differs from the caller's only in case, which reads
+/// as a case-insensitive volume.
+pub(crate) fn same_checkout(a: &str, b: &str) -> bool {
+    let (ca, cb) = (std::fs::canonicalize(a).ok(), std::fs::canonicalize(b).ok());
+    checkouts_match(
+        a,
+        b,
+        cfg!(windows),
+        (ca.as_deref(), cb.as_deref()),
+        same_dir_on_disk,
+    )
+}
+
+/// [`same_checkout`] with each side's canonical path (`None` when it can't be
+/// read) and the same-directory answer injected. Canonical paths compare as
+/// Rust `Path`s, which keep the case of ordinary components (Windows
+/// canonicalizes to the on-disk case; drive letters still compare
+/// case-insensitively); the case-only arm reads them as text, and only when
+/// both are UTF-8.
+fn checkouts_match(
+    a: &str,
+    b: &str,
+    windows: bool,
+    canonical: (Option<&Path>, Option<&Path>),
+    same_dir: impl Fn(&str, &str) -> bool,
+) -> bool {
+    let (canon_equal, canon_case_only) = match canonical {
+        (Some(ca), Some(cb)) => (
+            ca == cb,
+            match (ca.to_str(), cb.to_str()) {
+                (Some(x), Some(y)) => same_wt_spelling(x, y, windows, true),
+                _ => false,
+            },
+        ),
+        _ => (false, false),
+    };
+    same_wt_spelling(a, b, windows, windows)
+        || canon_equal
+        || ((same_wt_spelling(a, b, windows, true) || canon_case_only) && same_dir(a, b))
+}
+
 /// Whether both paths exist as one directory: equal canonical paths, or on unix one
 /// (device, inode), which holds however a case-insensitive volume spells the name.
 fn same_dir_on_disk(a: &str, b: &str) -> bool {
+    same_canonical_path(a, b) || same_inode(a, b)
+}
+
+/// Whether both paths canonicalize to one path; false when either read fails.
+fn same_canonical_path(a: &str, b: &str) -> bool {
     matches!(
         (std::fs::canonicalize(a), std::fs::canonicalize(b)),
         (Ok(x), Ok(y)) if x == y
-    ) || same_inode(a, b)
+    )
 }
 
 /// Whether both paths' metadata name one (device, inode); false when either read fails.
@@ -2587,6 +2643,63 @@ detached
         );
     }
 
+    /// Every `.rs` file under `root`, and every entry that is neither a
+    /// directory nor a file (a symlink or junction), by the entry's own type,
+    /// never followed.
+    fn walk_sources(root: &std::path::Path) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        let (mut files, mut links) = (Vec::new(), Vec::new());
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read a source dir") {
+                let entry = entry.expect("read a source dir entry");
+                let kind = entry.file_type().expect("read a source entry's type");
+                let path = entry.path();
+                if kind.is_dir() {
+                    dirs.push(path);
+                } else if !kind.is_file() {
+                    links.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        (files, links)
+    }
+
+    /// The walk reports a linked directory and a linked file and walks neither.
+    #[test]
+    fn walk_sources_reports_links_unfollowed() {
+        let scratch = tempfile::tempdir().expect("temp dir");
+        let (root, outside) = (scratch.path().join("src"), scratch.path().join("out"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("a.rs"), "").unwrap();
+        std::fs::write(outside.join("b.rs"), "").unwrap();
+        let (dir_link, file_link) = (root.join("linked"), root.join("c.rs"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &dir_link).unwrap();
+            std::os::unix::fs::symlink(outside.join("b.rs"), &file_link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            // A junction needs no symlink privilege; a file link does, so it may skip.
+            crate::test_junction::make_junction(&dir_link, &outside);
+            if std::os::windows::fs::symlink_file(outside.join("b.rs"), &file_link).is_err() {
+                eprintln!("no file-symlink privilege: only the junction is checked");
+            }
+        }
+        let (files, mut links) = walk_sources(&root);
+        assert_eq!(files, vec![root.join("a.rs")]);
+        links.sort();
+        let mut want = vec![dir_link];
+        if std::fs::symlink_metadata(&file_link).is_ok() {
+            want.push(file_link);
+        }
+        want.sort();
+        assert_eq!(links, want);
+    }
+
     /// Occurrences of the listing argv in Rust source: the quoted word `worktree`, then
     /// optional whitespace (line breaks included), a comma, optional whitespace and the
     /// quoted word `list`; plus any string literal that starts with `worktree list`.
@@ -2675,29 +2788,28 @@ detached
         assert_eq!(listing_argv_needles(&add), 0);
     }
 
-    /// Only the two private argv consts in this file spell the listing, so every
-    /// production listing goes through [`list_worktree_records`] and reads `-z`. A plain
-    /// text scan: it cannot see an argv assembled at runtime, `concat!`, a raw string, or
-    /// the two words held in separate consts. The compile-time half: both argv consts and
-    /// `parse_worktree_records_plain` are private here, and a non-test build cannot name
-    /// `TEST_PLAIN_LISTING_ARGV`, `TEST_Z_LISTING_ARGV` or the plain test accessors. Inside
-    /// this file, the private consts are used only by `list_worktree_records_with` and the
-    /// test aliases ([`stray_argv_const_uses`]).
+    /// Only the two private argv consts in this file spell the listing, so
+    /// every production listing goes through [`list_worktree_records`] and
+    /// tries `-z` first. A plain text scan: it cannot see, among other shapes,
+    /// an argv assembled at runtime, `concat!`, a raw-string `list` word
+    /// (`r"list"`; a raw `worktree` word, or both words in one raw string, is
+    /// caught), a `worktree` word converted in place (`"worktree".to_string()`,
+    /// `.into()`), a shell string (`"git worktree list …"`), or the two words
+    /// held in separate consts. A link under the scan root fails the test
+    /// ([`walk_sources`]). The compile-time half: both argv consts and
+    /// `parse_worktree_records_plain` are private here, and a non-test build
+    /// cannot name `TEST_PLAIN_LISTING_ARGV`, `TEST_Z_LISTING_ARGV` or the
+    /// plain test accessors. Inside this file, the private consts are used only
+    /// by `list_worktree_records_with` and the test aliases
+    /// ([`stray_argv_const_uses`]).
     #[test]
     fn worktree_list_argv_lives_only_in_the_shared_reader() {
         let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
-        let mut files = Vec::new();
-        let mut dirs = vec![root.to_path_buf()];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir).expect("read a source dir") {
-                let path = entry.expect("read a source dir entry").path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if path.extension().is_some_and(|ext| ext == "rs") {
-                    files.push(path);
-                }
-            }
-        }
+        let (files, links) = walk_sources(root);
+        assert!(
+            links.is_empty(),
+            "a link under the scan root, whose target the scan can't vouch for: {links:?}"
+        );
         let rel = |path: &std::path::Path| {
             path.strip_prefix(root)
                 .expect("under src")
@@ -5456,6 +5568,84 @@ detached
             "/r/review\\one",
             "/r/review/one",
             false,
+            no
+        ));
+    }
+
+    /// The guard's path rule over injected filesystem answers: paths whose
+    /// spellings and canonical paths differ beyond case are another checkout
+    /// even as the same directory (a bind mount). Off Windows a case-only
+    /// difference in either is the caller exactly when the filesystem says one
+    /// directory; Windows folds case outright in spellings. Canonical paths
+    /// compare as Rust `Path`s, which keep the case of ordinary components
+    /// (drive letters still compare case-insensitively).
+    #[test]
+    fn checkout_identity_is_the_listed_path_not_the_same_directory() {
+        let (yes, no) = (|_: &str, _: &str| true, |_: &str, _: &str| false);
+        let p = |s: &'static str| Some(Path::new(s));
+        let unread = (None, None);
+        let (mnt, srv) = ("/mnt/linked", "/srv/repo");
+        for canonical in [unread, (p(mnt), None), (None, p(srv)), (p(mnt), p(srv))] {
+            assert!(
+                !checkouts_match(mnt, srv, false, canonical, yes),
+                "{canonical:?}"
+            );
+        }
+        assert!(checkouts_match("/r/Repo", "/r/repo", false, unread, yes));
+        assert!(!checkouts_match("/r/Repo", "/r/repo", false, unread, no));
+        assert!(checkouts_match("/r/repo/", "/r/repo", false, unread, no));
+        let canonical = (p("/private/var/r"), p("/private/var/r"));
+        assert!(checkouts_match(
+            "/var/r",
+            "/private/var/r",
+            false,
+            canonical,
+            no
+        ));
+        let (var, git) = ("/var/x/Repo", "/private/var/x/repo");
+        let canonical = (p("/private/var/x/Repo"), p(git));
+        assert!(checkouts_match(var, git, false, canonical, yes));
+        assert!(!checkouts_match(var, git, false, canonical, no));
+        assert!(checkouts_match(
+            r"C:\Repos\WT",
+            "c:/repos/wt",
+            true,
+            unread,
+            no
+        ));
+        assert!(!checkouts_match("C:/repos/wt", "D:/wt", true, unread, yes));
+        // A junction caller resolves to its on-disk case; a sibling in a
+        // case-sensitive folder differs only in case and is another directory.
+        let junction = (p(r"C:\wt\repo"), p(r"C:\wt\REPO"));
+        assert!(!checkouts_match(
+            r"C:\view\current",
+            r"C:\wt\REPO",
+            true,
+            junction,
+            no
+        ));
+        let same = (p(r"C:\wt\repo"), p(r"C:\wt\repo"));
+        assert!(checkouts_match(
+            r"C:\view\current",
+            r"C:\wt\repo",
+            true,
+            same,
+            no
+        ));
+    }
+
+    /// Equal canonical paths match even when they aren't UTF-8.
+    #[cfg(unix)]
+    #[test]
+    fn equal_non_utf8_canonical_paths_match() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = Path::new(std::ffi::OsStr::from_bytes(b"/r/\xff"));
+        let no = |_: &str, _: &str| false;
+        assert!(checkouts_match(
+            "/a",
+            "/b",
+            false,
+            (Some(raw), Some(raw)),
             no
         ));
     }

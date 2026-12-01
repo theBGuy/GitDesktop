@@ -1380,9 +1380,26 @@ mod tests {
         let is = |argv: &[String], lead: &[&str]| {
             argv.len() >= lead.len() && argv.iter().zip(lead).all(|(a, b)| a == b)
         };
+        let exactly = |argv: &[String], want: &[&str]| argv.len() == want.len() && is(argv, want);
         let lists: Vec<usize> = (0..log.len())
-            .filter(|&i| is(&log[i], &crate::git::worktree::TEST_Z_LISTING_ARGV))
+            .filter(|&i| exactly(&log[i], &crate::git::worktree::TEST_Z_LISTING_ARGV))
             .collect();
+        let plain_reads = log
+            .iter()
+            .filter(|argv| exactly(argv, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV))
+            .count();
+        let stray_lists: Vec<&String> = (0..log.len())
+            .filter(|&i| is(&log[i], &crate::git::worktree::TEST_PLAIN_LISTING_ARGV[..2]))
+            .filter(|&i| {
+                !exactly(&log[i], &crate::git::worktree::TEST_Z_LISTING_ARGV)
+                    && !exactly(&log[i], &crate::git::worktree::TEST_PLAIN_LISTING_ARGV)
+            })
+            .map(|i| &all[i])
+            .collect();
+        assert!(
+            stray_lists.is_empty(),
+            "every worktree listing is the -z or the plain argv: {stray_lists:?}"
+        );
         let delete_at = log
             .iter()
             .position(|argv| is(argv, &["update-ref", "--no-deref", "-d"]))
@@ -1413,6 +1430,16 @@ mod tests {
             lists.len(),
             3,
             "the pre-hold list, then one per pass: {all:#?}"
+        );
+        // A git without `worktree list -z` answers each listing with one plain read.
+        let want_plain = if crate::git::worktree::git_lists_worktrees_with_z(&repo).await {
+            0
+        } else {
+            lists.len()
+        };
+        assert_eq!(
+            plain_reads, want_plain,
+            "no listing reads beyond one per list: {all:#?}"
         );
         assert!(
             *lists.last().unwrap() > delete_at,

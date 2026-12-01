@@ -8,10 +8,17 @@ use crate::git::worktree::{list_worktree_records, WorktreeRecord};
 /// under-hold [`linked_holder_in`] over a checked listing. The `repo_path` checkout is
 /// excluded so its *current* branch isn't misreported as held by a linked worktree.
 ///
-/// The self-exclusion is [`same_wt_path`](crate::git::worktree::same_wt_path): git prints
-/// the resolved path, so a caller holding macOS's `/var/…` symlink or a Windows 8.3 short
-/// name (`RUNNER~1`) still recognizes its OWN checkout through the on-disk arm, while a
-/// sibling whose path differs only in case stays a holder on a case-sensitive filesystem.
+/// The self-exclusion is the path rule of `worktree::same_checkout`: a caller
+/// holding macOS's `/var/…` symlink or a Windows 8.3 short name (`RUNNER~1`)
+/// still matches git's resolved path. Off Windows (which folds case outright) a
+/// sibling whose path differs only in case stays a holder on a case-sensitive
+/// filesystem. Another worktree registered at a bind mount of this folder stays
+/// a holder, unless its path differs from this one's only in case: the rule
+/// can't tell that alias from a case-insensitive volume.
+///
+/// Known limit: a linked worktree opened through a bind mount or firmlink of
+/// its own folder, or moved without `git worktree repair`, reads its own row as
+/// another's: a delete or reset of its branch is refused naming that row.
 pub(super) async fn worktree_holding_branch(repo_path: &str, name: &str) -> Option<String> {
     worktree_holding_branch_checked(repo_path, name)
         .await
@@ -77,7 +84,7 @@ fn linked_candidates(
 
 /// Whether the listed worktree `path` is `repo_path`'s own checkout.
 fn is_this_checkout(repo_path: &str, path: &str) -> bool {
-    crate::git::worktree::same_wt_path(path, repo_path)
+    crate::git::worktree::same_checkout(path, repo_path)
 }
 
 /// Whether a checkout on `holder` holds the branch `target`: the same name, or one equal
