@@ -109,3 +109,9 @@ libc = "0.2"
 # vendor/portable-pty/src/win/psuedocon.rs. Drop this when fixed upstream (wezterm).
 [patch.crates-io]
 portable-pty = { path = "vendor/portable-pty" }
+
+# Keep debuginfo on for build scripts, proc-macros and their deps. Cargo drops
+# it unless the same dep, with the same features, is also a runtime dep, so a
+# dev-dependency sharing one would rebuild this crate on each build/test switch.
+[profile.dev.build-override]
+debug = true

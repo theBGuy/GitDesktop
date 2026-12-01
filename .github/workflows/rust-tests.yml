@@ -205,10 +205,14 @@ jobs:
       # readable. Set before the cache step because rust-cache hashes CARGO_*
       # env into its key; the gate skips master's post-merge matrix, so after
       # changing this, re-run that master run once to seed the new cache.
+      # The second line applies the same trim to build scripts and proc-macros,
+      # whose debuginfo Cargo.toml pins through [profile.dev.build-override].
       - name: Trim macOS debug info
         if: runner.os == 'macOS'
         shell: bash
-        run: echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+        run: |
+          echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=line-tables-only" >> "$GITHUB_ENV"
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
