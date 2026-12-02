@@ -85,17 +85,50 @@ export function statusFacetLabel(
   return STATUS_LABELERS[provider ?? "github"](value);
 }
 
-/** A chip's facet word and its shown value (statuses labelled). */
+/** Bitbucket's `trigger_type` values as the run rows name them (`friendly_trigger`
+ *  in forge/bitbucket.rs). Every `EVENT_FACETS.bitbucket` value needs an entry. */
+const BITBUCKET_EVENT_LABELS: Record<string, string> = {
+  PUSH: "Push",
+  MANUAL: "Manual",
+  SCHEDULED: "Scheduled",
+  PARENT_STEP: "Parent step",
+};
+
+const EVENT_LABELERS: Record<ForgeProvider, (value: string) => string> = {
+  // GitHub and GitLab rows print the raw event name, so their options do too.
+  github: (v) => v,
+  gitlab: (v) => v,
+  bitbucket: (v) => BITBUCKET_EVENT_LABELS[v] ?? v,
+};
+
+/** An event filter value's label; an unrecognized host routes through gh. */
+export function eventFacetLabel(
+  provider: ForgeProvider | null | undefined,
+  value: string,
+): string {
+  return EVENT_LABELERS[provider ?? "github"](value);
+}
+
+/** Per-facet labelers for a chip's shown value; the rest show it as set. */
+const CHIP_VALUE_LABELERS: Partial<
+  Record<
+    FacetKind,
+    (provider: ForgeProvider | null | undefined, value: string) => string
+  >
+> = {
+  status: statusFacetLabel,
+  event: eventFacetLabel,
+};
+
+/** A chip's facet word and its shown value (statuses and events labelled). */
 export function shownChip(
   kind: FacetKind,
   facets: Facets,
   provider: ForgeProvider | null | undefined,
 ): { facet: string; value: string } {
   const { facet, value } = chipLabel(kind, facets);
-  return {
-    facet,
-    value: kind === "status" ? statusFacetLabel(provider, value) : value,
-  };
+  const label = CHIP_VALUE_LABELERS[kind];
+  return { facet, value: label ? label(provider, value) : value };
 }
 
 /** The set facets as removable chips. Each chip's text isn't a stop of its

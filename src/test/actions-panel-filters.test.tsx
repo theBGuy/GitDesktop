@@ -597,7 +597,7 @@ describe("providers", () => {
       within(events)
         .getAllByRole("option")
         .map((o) => o.textContent),
-    ).toEqual(["PUSH", "MANUAL", "SCHEDULED", "PARENT_STEP"]);
+    ).toEqual(["Push", "Manual", "Scheduled", "Parent step"]);
     await user.type(filterInput(), "zed");
     expect(
       screen.queryByRole("option", { name: 'Filter by actor "zed"' }),
@@ -608,6 +608,49 @@ describe("providers", () => {
     await waitFor(() => expect(lastFilters()).toEqual({ actor: "{uuid-1}" }));
     expect(
       screen.getByRole("button", { name: "Remove filter Actor: Ada Lovelace" }),
+    ).toBeInTheDocument();
+  });
+
+  it("Bitbucket: an event row reads as the run rows do and sends the trigger type", async () => {
+    vi.mocked(forgeStatus).mockResolvedValue(forge("bitbucket"));
+    // Rows carry lowercased trigger names; the facet values are uppercase.
+    fake.read = () => ({ runs: rows(2, { event: "push" }), totalCount: 2 });
+    const user = userEvent.setup();
+    renderPanel();
+    await waitFor(() =>
+      expect(funnel()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await openFilters(user);
+    await user.type(filterInput(), "parent");
+    const events = await screen.findByRole("group", { name: "Event" });
+    await user.click(
+      within(events).getByRole("option", { name: "Parent step" }),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(lastFilters()).toEqual({ event: "PARENT_STEP" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Remove filter Event: Parent step" }),
+    ).toBeInTheDocument();
+  });
+
+  it("GitLab: event rows and chips keep the raw source name", async () => {
+    vi.mocked(forgeStatus).mockResolvedValue(forge("gitlab"));
+    fake.read = () => ({ runs: rows(2, { actor: null }), totalCount: null });
+    const user = userEvent.setup();
+    renderPanel();
+    await waitFor(() =>
+      expect(funnel()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await pickOption(user, "merge_request_event");
+    await waitFor(() =>
+      expect(lastFilters()).toEqual({ event: "merge_request_event" }),
+    );
+    expect(
+      screen.getByRole("button", {
+        name: "Remove filter Event: merge_request_event",
+      }),
     ).toBeInTheDocument();
   });
 

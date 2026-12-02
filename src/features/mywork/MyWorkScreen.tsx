@@ -68,7 +68,7 @@ import {
   resolveLocalLanding,
 } from "@/lib/local-landing/resolve";
 import { useMenuKeyFollowUpCanceller } from "@/lib/menu-key-follow-up";
-import { PR_NOUN, prRef } from "@/lib/pulls/pr-state";
+import { PR_NOUN } from "@/lib/pulls/pr-state";
 import { applyRepoLens } from "@/lib/repo-lens/queries";
 import type { RecentRepo } from "@/lib/settings/api";
 import { useSettings } from "@/lib/settings/queries";
@@ -84,6 +84,7 @@ import {
   type MyWorkTab,
   mergeMyWorkPages,
   myWorkOptionId,
+  myWorkRef,
 } from "./mywork-utils";
 
 /** Stable empty default, so a settings read that hasn't landed doesn't hand a
@@ -1158,9 +1159,7 @@ function MyWorkRow({
         <Icon className="size-3.5" aria-hidden />
       </span>
       <span className="shrink-0 tabular-nums text-muted-foreground">
-        {item.isPullRequest
-          ? prRef(item.provider, item.number)
-          : `#${item.number}`}
+        {myWorkRef(item)}
       </span>
       <span
         className="min-w-0 flex-1 truncate"

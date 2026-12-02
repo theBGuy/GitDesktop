@@ -16,7 +16,7 @@ import type { ForgeProvider } from "@/lib/git/types";
 import type { Workflow, WorkflowRun } from "@/lib/github/actions";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { cn } from "@/lib/utils";
-import { statusFacetLabel } from "./RunFilterChips";
+import { eventFacetLabel, statusFacetLabel } from "./RunFilterChips";
 import {
   activeFacetCount,
   branchOptions,
@@ -183,7 +183,7 @@ export function RunFilterPopover({
         return eventOptions(forge, seen.events).map((e) => ({
           kind: k,
           value: e,
-          label: e,
+          label: eventFacetLabel(provider, e),
         }));
       case "status":
         return STATUS_FACETS[forge].map((s) => ({
