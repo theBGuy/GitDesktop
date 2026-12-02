@@ -1381,9 +1381,21 @@ mod tests {
             argv.len() >= lead.len() && argv.iter().zip(lead).all(|(a, b)| a == b)
         };
         let exactly = |argv: &[String], want: &[&str]| argv.len() == want.len() && is(argv, want);
+        // Each listing is one read of the argv this git answers: `-z` from 2.36,
+        // the plain argv before it.
+        let with_z = crate::git::worktree::git_lists_worktrees_with_z(&repo).await;
+        let listing_argv: &[&str] = if with_z {
+            &crate::git::worktree::TEST_Z_LISTING_ARGV
+        } else {
+            &crate::git::worktree::TEST_PLAIN_LISTING_ARGV
+        };
         let lists: Vec<usize> = (0..log.len())
-            .filter(|&i| exactly(&log[i], &crate::git::worktree::TEST_Z_LISTING_ARGV))
+            .filter(|&i| exactly(&log[i], listing_argv))
             .collect();
+        let z_reads = log
+            .iter()
+            .filter(|argv| exactly(argv, &crate::git::worktree::TEST_Z_LISTING_ARGV))
+            .count();
         let plain_reads = log
             .iter()
             .filter(|argv| exactly(argv, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV))
@@ -1431,16 +1443,14 @@ mod tests {
             3,
             "the pre-hold list, then one per pass: {all:#?}"
         );
-        // A git without `worktree list -z` answers each listing with one plain read.
-        let want_plain = if crate::git::worktree::git_lists_worktrees_with_z(&repo).await {
-            0
+        // With `-z` no plain read runs. Without it, the process-wide rejection
+        // flag lets only the first listing in this test process probe `-z`, so
+        // the log holds that one probe or none (an earlier test set the flag).
+        if with_z {
+            assert_eq!(plain_reads, 0, "no plain read beside -z: {all:#?}");
         } else {
-            lists.len()
-        };
-        assert_eq!(
-            plain_reads, want_plain,
-            "no listing reads beyond one per list: {all:#?}"
-        );
+            assert!(z_reads <= 1, "-z is probed at most once: {all:#?}");
+        }
         assert!(
             *lists.last().unwrap() > delete_at,
             "the pass after the delete lists the worktrees again: {all:#?}"

@@ -3,6 +3,7 @@
 //! tree, index, and current branch are never touched no matter what the agent does.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -1062,21 +1063,35 @@ const GIT_USAGE_ERROR_EXIT: i32 = 129;
 /// Every worktree git lists, main checkout first. Err: the spawn failed, or the
 /// read that answered exited non-zero (`AppError::Git`, exactly `run_git`'s error).
 pub(crate) async fn list_worktree_records(repo_path: &str) -> AppResult<Vec<WorktreeRecord>> {
-    list_worktree_records_with(|args| run_git_raw(Some(repo_path), args, DEFAULT_TIMEOUT)).await
+    list_worktree_records_with(&WORKTREE_LIST_Z_REJECTED, |args| {
+        run_git_raw(Some(repo_path), args, DEFAULT_TIMEOUT)
+    })
+    .await
 }
 
-/// `spawn` runs `WORKTREE_LIST_Z_ARGV` first. Exit 0 parses NUL-separated records;
-/// exit 129 makes ONE plain read through `parse_worktree_records_plain`'s line grammar
-/// (a path holding a newline stays unreadable there); any other exit, or a spawn Err,
-/// is the Err.
-async fn list_worktree_records_with<F, Fut>(mut spawn: F) -> AppResult<Vec<WorktreeRecord>>
+/// Set once this process's git rejected `worktree list -z` with the usage-error
+/// exit; `-z` is then never retried, so a git upgraded mid-session keeps the
+/// plain read until restart.
+static WORKTREE_LIST_Z_REJECTED: AtomicBool = AtomicBool::new(false);
+
+/// `spawn` runs `WORKTREE_LIST_Z_ARGV` first unless `z_rejected` is set. Exit 0
+/// parses NUL-separated records; exit 129 sets `z_rejected` and makes ONE plain
+/// read through `parse_worktree_records_plain`'s line grammar (a path holding a
+/// newline stays unreadable there); any other exit, or a spawn Err, is the Err.
+async fn list_worktree_records_with<F, Fut>(
+    z_rejected: &AtomicBool,
+    mut spawn: F,
+) -> AppResult<Vec<WorktreeRecord>>
 where
     F: FnMut(&'static [&'static str]) -> Fut,
     Fut: std::future::Future<Output = AppResult<crate::git::runner::GitOutput>>,
 {
-    let z = spawn(&WORKTREE_LIST_Z_ARGV).await?;
-    if z.code != GIT_USAGE_ERROR_EXIT {
-        return Ok(parse_worktree_records_z(&z.exit_verdict()?.stdout_lossy()));
+    if !z_rejected.load(Ordering::Relaxed) {
+        let z = spawn(&WORKTREE_LIST_Z_ARGV).await?;
+        if z.code != GIT_USAGE_ERROR_EXIT {
+            return Ok(parse_worktree_records_z(&z.exit_verdict()?.stdout_lossy()));
+        }
+        z_rejected.store(true, Ordering::Relaxed);
     }
     let plain = spawn(&WORKTREE_LIST_PLAIN_ARGV).await?.exit_verdict()?;
     Ok(parse_worktree_records_plain(&plain.stdout_lossy()))
@@ -2499,14 +2514,22 @@ prunable gitdir file points to non-existent location
         }
     }
 
-    /// Runs the listing seam over canned answers, one per spawn, and returns the
-    /// argvs it spawned.
+    /// Runs the listing seam over canned answers, one per spawn, with a fresh
+    /// `-z` memory, and returns the argvs it spawned.
     async fn listing_over(
+        answers: Vec<AppResult<crate::git::runner::GitOutput>>,
+    ) -> (AppResult<Vec<WorktreeRecord>>, Vec<&'static [&'static str]>) {
+        listing_over_with(&AtomicBool::new(false), answers).await
+    }
+
+    /// [`listing_over`] with the caller's `-z` memory.
+    async fn listing_over_with(
+        z_rejected: &AtomicBool,
         answers: Vec<AppResult<crate::git::runner::GitOutput>>,
     ) -> (AppResult<Vec<WorktreeRecord>>, Vec<&'static [&'static str]>) {
         let mut answers = answers.into_iter();
         let mut calls = Vec::new();
-        let got = list_worktree_records_with(|argv| {
+        let got = list_worktree_records_with(z_rejected, |argv| {
             calls.push(argv);
             std::future::ready(answers.next().expect("a spawn past the canned answers"))
         })
@@ -2576,6 +2599,55 @@ prunable gitdir file points to non-existent location
         let (got, calls) = listing_over(vec![Err(AppError::Timeout(30))]).await;
         assert_eq!(calls, vec![&TEST_Z_LISTING_ARGV[..]]);
         assert!(matches!(got, Err(AppError::Timeout(30))), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn listing_does_not_probe_z_again_after_a_usage_error() {
+        let plain = || {
+            Ok(git_out(
+                0,
+                "worktree /r\nHEAD a\nbranch refs/heads/main\n",
+                "",
+            ))
+        };
+        let want = vec![listed("/r", "a", "refs/heads/main")];
+        let flag = AtomicBool::new(false);
+        let (got, calls) =
+            listing_over_with(&flag, vec![Ok(git_out(129, "", UNKNOWN_Z)), plain()]).await;
+        assert_eq!(
+            calls,
+            vec![&TEST_Z_LISTING_ARGV[..], &TEST_PLAIN_LISTING_ARGV[..]]
+        );
+        assert_eq!(got.unwrap(), want);
+        assert!(flag.load(Ordering::Relaxed), "the rejection is remembered");
+        let (got, calls) = listing_over_with(&flag, vec![plain()]).await;
+        assert_eq!(calls, vec![&TEST_PLAIN_LISTING_ARGV[..]]);
+        assert_eq!(got.unwrap(), want);
+    }
+
+    #[tokio::test]
+    async fn only_a_usage_error_marks_z_rejected() {
+        let z_ok = || {
+            Ok(git_out(
+                0,
+                "worktree /r\0HEAD a\0branch refs/heads/main\0\0",
+                "",
+            ))
+        };
+        let failed = || Ok(git_out(128, "", "fatal: not a git repository"));
+        let spawn_err = || Err(AppError::Timeout(30));
+        for (label, first) in [
+            ("exit 0", z_ok()),
+            ("exit 128", failed()),
+            ("spawn Err", spawn_err()),
+        ] {
+            let flag = AtomicBool::new(false);
+            let _ = listing_over_with(&flag, vec![first]).await;
+            assert!(!flag.load(Ordering::Relaxed), "{label}");
+            let (got, calls) = listing_over_with(&flag, vec![z_ok()]).await;
+            assert_eq!(calls, vec![&TEST_Z_LISTING_ARGV[..]], "{label}");
+            assert!(got.is_ok(), "{label}");
+        }
     }
 
     /// The fallback keys on the exit code alone: a 129 with no stderr still falls back.
@@ -5287,7 +5359,7 @@ detached
         })
     }
 
-    /// Two linked worktrees beside the main one, `name` and `name` + `suffix`,
+    /// Two linked worktrees beside the main one, `review` and `review` + `suffix`,
     /// built from git's spelling of the fixture dir; `None` on a git without
     /// `worktree list -z`, whose plain listing can't keep the odd sibling's
     /// full path.
