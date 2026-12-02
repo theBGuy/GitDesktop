@@ -506,10 +506,11 @@ const OPS = "src-tauri/src/git/ops.rs";
 const RUST_TOO_LARGE =
   /^pub\(crate\) const RESOLVE_TOO_LARGE_REFUSAL: &str =\s*"([^"\\]*)";$/m;
 const RUST_BINARY =
-  /^pub\(crate\) const RESOLVE_BINARY_REFUSAL: &str = "([^"\\]*)";$/m;
+  /^pub\(crate\) const RESOLVE_BINARY_REFUSAL: &str =\s*"([^"\\]*)";$/m;
 const RUST_SENTENCE =
   /AppError::InvalidArgument\(format!\(\s*"[^"{]* \{shown\}([^"{]*)\{why\}([^"{]*)"/;
-const OPS_LINKED = /^pub\(crate\) const DISCARD_LINKED: &str = "([^"\\]*)";$/m;
+const OPS_LINKED =
+  /^pub\(crate\) const DISCARD_LINKED: &str =\s*"([^"\\]*)";$/m;
 const API = "src/lib/git/api/submodules.ts";
 const RUST_SUBMODULE =
   /^pub\(crate\) const SUBMODULE_REFUSAL: &str =\s*"([^"\\]*)";$/m;
@@ -623,7 +624,7 @@ test("the refusal twins match the backend's strings", () => {
 // The marker scan's timeout sentence, which the scan's retry rule and the stage
 // gate match to tell a spent budget from any other io failure.
 const RUST_SCAN_TIMED_OUT =
-  /^const MARKER_SCAN_TIMED_OUT: &str = "([^"\\]*)";$/m;
+  /^const MARKER_SCAN_TIMED_OUT: &str =\s*"([^"\\]*)";$/m;
 
 /** Throws unless the TS twin matches conflict.rs's sentence, raised once as a
  *  TimedOut io error through the constant and surfaced as `AppError::Io`. */
@@ -698,8 +699,68 @@ const SUBMODULE_DIR = "src-tauri/src/git/submodule";
 const SUBMODULE_RS = `${SUBMODULE_DIR}/gitlink_conflict.rs`;
 const WORKINGTREE = "src/lib/git/queries/workingtree.ts";
 const RUST_NOT_SUBMODULE =
-  /^pub\(crate\) const NOT_SUBMODULE_CONFLICT: &str = "([^"\\]*)";$/m;
-const TS_NOT_SUBMODULE = /^const NOT_SUBMODULE_CONFLICT = "([^"\\]*)";$/m;
+  /^pub\(crate\) const NOT_SUBMODULE_CONFLICT: &str =\s*"([^"\\]*)";$/m;
+const TS_NOT_SUBMODULE = /^const NOT_SUBMODULE_CONFLICT =\s*"([^"\\]*)";$/m;
+
+// rustfmt and biome wrap a long declaration after its `=`; each one-line pin
+// reads that spelling as its twins do. Each row: the pin, its one-line form
+// (the control), the file, the declared name and the formatter's indent.
+test("refusal-constant pins read a declaration wrapped after its =", () => {
+  const pins = [
+    [
+      RUST_BINARY,
+      /^pub\(crate\) const RESOLVE_BINARY_REFUSAL: &str = "([^"\\]*)";$/m,
+      RUST,
+      "RESOLVE_BINARY_REFUSAL",
+      "    ",
+    ],
+    [
+      OPS_LINKED,
+      /^pub\(crate\) const DISCARD_LINKED: &str = "([^"\\]*)";$/m,
+      OPS,
+      "DISCARD_LINKED",
+      "    ",
+    ],
+    [
+      RUST_SCAN_TIMED_OUT,
+      /^const MARKER_SCAN_TIMED_OUT: &str = "([^"\\]*)";$/m,
+      RUST,
+      "MARKER_SCAN_TIMED_OUT",
+      "    ",
+    ],
+    [
+      RUST_NOT_SUBMODULE,
+      /^pub\(crate\) const NOT_SUBMODULE_CONFLICT: &str = "([^"\\]*)";$/m,
+      SUBMODULE_RS,
+      "NOT_SUBMODULE_CONFLICT",
+      "    ",
+    ],
+    [
+      TS_NOT_SUBMODULE,
+      /^const NOT_SUBMODULE_CONFLICT = "([^"\\]*)";$/m,
+      WORKINGTREE,
+      "NOT_SUBMODULE_CONFLICT",
+      "  ",
+    ],
+  ];
+  for (const [pin, oneLine, file, name, indent] of pins) {
+    const source = read(file);
+    const found = pin.exec(source);
+    assert.ok(found, `${file} must declare ${name}`);
+    const respell = (gap) =>
+      source.slice(0, found.index) +
+      found[0].replace(/=\s*"/, () => `=${gap}"`) +
+      source.slice(found.index + found[0].length);
+    const flat = respell(" ");
+    const wrapped = respell(`\n${indent}`);
+    assert.equal(pin.exec(flat)?.[1], found[1], `${name} one line`);
+    assert.equal(pin.exec(wrapped)?.[1], found[1], `${name} wrapped`);
+    assert.equal(oneLine.exec(flat)?.[1], found[1], `${name} control, flat`);
+    assert.equal(oneLine.exec(wrapped), null, `${name} control, wrapped`);
+    const renamed = wrapped.replace(`const ${name}`, () => `const ${name}_OLD`);
+    assert.equal(pin.exec(renamed), null, `${name} renamed`);
+  }
+});
 
 // The module's other .rs files, subfolders included, so the spelled-once check
 // covers all of it.

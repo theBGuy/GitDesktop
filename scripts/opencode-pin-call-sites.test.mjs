@@ -121,7 +121,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   braceBody,
-  enclosingFn,
+  enclosingFnLookup,
   lexRust,
   testModuleSpans,
 } from "./check-rust-invariants.mjs";
@@ -273,6 +273,8 @@ function checkPinCallSites(text) {
   const inTest = (index) =>
     spans.some(([start, end]) => index >= start && index <= end);
   const lines = masked.split("\n");
+  // `lines` are masked rows, so the lookup lexes nothing.
+  const fnAt = enclosingFnLookup(lines, lines);
   const lineAt = (index) => masked.slice(0, index).split("\n").length;
 
   const calls = { review_env: [], opencode_session_env: [] };
@@ -300,7 +302,7 @@ function checkPinCallSites(text) {
     calls[m[1]].push({
       index: m.index,
       line,
-      fn: enclosingFn(lines, line - 1),
+      fn: fnAt(line - 1),
       args,
     });
   }
@@ -740,7 +742,7 @@ function checkVersionGate(masked, inTest, lines, lineAt, bodies, problems) {
   const classify = production(/\bopencode2::classify_version\s*\(/g);
   if (
     classify.length !== 1 ||
-    enclosingFn(lines, lineAt(classify[0].index) - 1) !==
+    enclosingFnLookup(lines, lines)(lineAt(classify[0].index) - 1) !==
       "opencode_verdict_with"
   )
     problems.push(
@@ -880,7 +882,9 @@ const RESTART_REBIND =
 
 /** N14-N17: what each opencode 2 plan and read carries to its spawn. */
 function checkPlanCarriage(masked, inTest, lines, lineAt, problems) {
-  const fnOf = (index) => enclosingFn(lines, lineAt(index) - 1);
+  // `lines` are masked rows, so the lookup lexes nothing.
+  const fnAt = enclosingFnLookup(lines, lines);
+  const fnOf = (index) => fnAt(lineAt(index) - 1);
   const flat = (text) => collapse(text).trim();
   for (const [fn, lets] of Object.entries(PLAN_LETS)) {
     const span = fnBody(masked, fn);
@@ -1102,7 +1106,8 @@ function checkLockGate(code, masked, inTest, lines, lineAt, problems) {
         !inTest(m.index) &&
         !/\bfn\s+$/.test(masked.slice(Math.max(0, m.index - 8), m.index)),
     );
-  const fnOf = (index) => enclosingFn(lines, lineAt(index) - 1);
+  const fnAt = enclosingFnLookup(lines, lines);
+  const fnOf = (index) => fnAt(lineAt(index) - 1);
   const argsAt = (m) => callArgs(masked, m.index + m[0].length - 1);
   const body = (name) => {
     const span = fnBody(masked, name);
@@ -1487,6 +1492,7 @@ function checkDetectRows(texts) {
   const inTest = (index) =>
     spans.some(([start, end]) => index >= start && index <= end);
   const lines = masked.split("\n");
+  const fnAt = enclosingFnLookup(lines, lines);
   const lineAt = (index) => masked.slice(0, index).split("\n").length;
   const sites = [...masked.matchAll(/\bopencode_verdict_probe\s*\(/g)]
     .filter(
@@ -1494,7 +1500,7 @@ function checkDetectRows(texts) {
         !inTest(m.index) &&
         !/\bfn\s+$/.test(masked.slice(Math.max(0, m.index - 8), m.index)),
     )
-    .map((m) => enclosingFn(lines, lineAt(m.index) - 1))
+    .map((m) => fnAt(lineAt(m.index) - 1))
     .sort();
   if (sites.join(", ") !== "opencode_detection, opencode_verdict")
     problems.push(

@@ -455,7 +455,7 @@ function useDiffRetryOwner(shown: boolean) {
 }
 
 /** The git remote a lens resolves to, mirroring the backend's own mapping
- *  (github/mod.rs:73 `lens_remote`). Exhaustive on purpose: a widened `RemoteLens`
+ *  (github/mod.rs `lens_remote`). Exhaustive on purpose: a widened `RemoteLens`
  *  must fail the build here rather than silently fall back to `origin` and quietly
  *  predict conflicts against the wrong repository. */
 function lensRemoteName(lens: RemoteLens): string {
