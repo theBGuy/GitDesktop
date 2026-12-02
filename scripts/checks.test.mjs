@@ -11149,7 +11149,8 @@ test("a fn-led line that declares no fn ends no fn", () => {
     const stderr = `fn build(out: GitOutput) -> AppError {\n    let report = out.full_failure_text();\n${shape}\n    AppError::Git { code: out.code, stderr: report }\n}`;
     assert.deepEqual(run(checkStderrOnlyGitError, "x.rs", stderr), [], shape);
   }
-  // A raw-name declaration inside a macro call is a boundary, as master read it.
+  // A raw-name declaration inside a macro call ends the function too: the scan
+  // reads lines, not macro context, and ending it fails safe.
   const raw = `pub fn branch_full_ref(name: &str) -> String {\n    let _ = stringify!(\n    fn r#é()\n    );\n    format!("refs/heads/{name}")\n}`;
   assert.deepEqual(run(checkRefspecTemplates, "git/branches/refs.rs", raw), [
     [5, "<unresolved>", false],

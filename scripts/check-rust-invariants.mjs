@@ -621,10 +621,9 @@ export function readRustSource(path) {
 const FN_HEAD = String.raw`^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*(?:extern(?:\s+"[^"]*")?\s+)?fn\s+`;
 export const FN_RE = new RegExp(String.raw`${FN_HEAD}(?:r#(?=\w)|(?!r#))(\w+)`);
 // A raw-name declaration FN_RE cannot read (`fn r#é(`) still ends the function
-// above it, as master's FN_RE did (reading it as `r`), so its body inherits no
-// allowlist row; a plain non-ASCII name (`fn é(`) still does not, the
-// documented non-ASCII gap. It needs `(` or `<` after the name and must match on
-// the comment- and string-masked line as well as the raw one.
+// above it, so its body inherits no allowlist row; a plain non-ASCII name
+// (`fn é(`) does not, the documented non-ASCII gap. It needs `(` or `<` after
+// the name, on the raw line and on its comment- and string-masked copy.
 const FN_HEAD_RE = new RegExp(
   String.raw`${FN_HEAD}r#[\p{XID_Start}_]\p{XID_Continue}*\s*[(<]`,
   "u",
