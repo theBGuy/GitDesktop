@@ -1,4 +1,5 @@
 use super::*;
+use crate::git::worktree::{list_worktree_records, WorktreeRecord};
 
 /// If `name` is checked out in a LINKED worktree (one other than `repo_path`
 /// itself), returns that worktree's path, which a caller turns into an actionable
@@ -7,14 +8,17 @@ use super::*;
 /// under-hold [`linked_holder_in`] over a checked listing. The `repo_path` checkout is
 /// excluded so its *current* branch isn't misreported as held by a linked worktree.
 ///
-/// The self-exclusion compares CANONICALIZED spellings (`worktree::canonical_wt_path`, as
-/// `ops::is_listed_worktree` does): git's porcelain prints the resolved path, so a caller
+/// The self-exclusion is the path rule of `worktree::same_checkout`: a caller
 /// holding macOS's `/var/…` symlink or a Windows 8.3 short name (`RUNNER~1`)
-/// would otherwise fail to recognize its OWN checkout and report the branch as
-/// held by a "linked" worktree that is really this one — sending the caller to
-/// the wrong remedy. A path that no longer resolves falls back to the raw
-/// spelling, so the normalize-only compare stays as a second chance; either
-/// match excludes, which can only ever remove a false positive.
+/// still matches git's resolved path. Off Windows (which folds case outright) a
+/// sibling whose path differs only in case stays a holder on a case-sensitive
+/// filesystem. Another worktree registered at a bind mount of this folder stays
+/// a holder, unless its path differs from this one's only in case: the rule
+/// can't tell that alias from a case-insensitive volume.
+///
+/// Known limit: a linked worktree opened through a bind mount or firmlink of
+/// its own folder, or moved without `git worktree repair`, reads its own row as
+/// another's: a delete or reset of its branch is refused naming that row.
 pub(super) async fn worktree_holding_branch(repo_path: &str, name: &str) -> Option<String> {
     worktree_holding_branch_checked(repo_path, name)
         .await
@@ -28,16 +32,16 @@ pub(super) async fn worktree_holding_branch_checked(
     repo_path: &str,
     name: &str,
 ) -> AppResult<Option<String>> {
-    let porcelain = list_worktrees_porcelain(repo_path).await?;
-    Ok(linked_holder_in(&porcelain, repo_path, name).await)
+    let records = list_worktree_records(repo_path).await?;
+    Ok(linked_holder_in(&records, repo_path, name).await)
 }
 
 /// Every linked worktree (not `repo_path` itself) holding `name`, in listing order, matched
 /// as [`worktree_holding_branch_checked`] matches; a failed `worktree list` is the `Err`.
 pub(super) async fn linked_holders_checked(repo_path: &str, name: &str) -> AppResult<Vec<String>> {
-    let porcelain = list_worktrees_porcelain(repo_path).await?;
+    let records = list_worktree_records(repo_path).await?;
     let mut holders = Vec::new();
-    for (path, branch) in linked_candidates(&porcelain, repo_path, name) {
+    for (path, branch) in linked_candidates(&records, repo_path, name) {
         if holds_branch_checked(repo_path, &branch, name).await? {
             holders.push(path);
         }
@@ -45,21 +49,15 @@ pub(super) async fn linked_holders_checked(repo_path: &str, name: &str) -> AppRe
     Ok(holders)
 }
 
-async fn list_worktrees_porcelain(repo_path: &str) -> AppResult<String> {
-    let listed = run_git(
-        Some(repo_path),
-        &["worktree", "list", "--porcelain"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    Ok(listed.stdout_lossy())
-}
-
-/// [`worktree_holding_branch_checked`]'s lookup over a `worktree list --porcelain` text
-/// the caller already read, matching by [`holds_branch`]. It stops at the first holder,
-/// so a delete's pass spawns no read for the candidates after it.
-async fn linked_holder_in(porcelain: &str, repo_path: &str, name: &str) -> Option<String> {
-    for (path, branch) in linked_candidates(porcelain, repo_path, name) {
+/// [`worktree_holding_branch_checked`]'s lookup over a listing the caller already read,
+/// matching by [`holds_branch`]. It stops at the first holder, so a delete's pass spawns
+/// no read for the candidates after it.
+async fn linked_holder_in(
+    records: &[WorktreeRecord],
+    repo_path: &str,
+    name: &str,
+) -> Option<String> {
+    for (path, branch) in linked_candidates(records, repo_path, name) {
         if holds_branch(repo_path, &branch, name).await {
             return Some(path);
         }
@@ -68,25 +66,25 @@ async fn linked_holder_in(porcelain: &str, repo_path: &str, name: &str) -> Optio
 }
 
 /// The linked worktrees, in listing order, whose branch equals `name` ignoring case, each
-/// with its branch line; [`holds_branch`] decides which of them hold it.
-fn linked_candidates(porcelain: &str, repo_path: &str, name: &str) -> Vec<(String, String)> {
-    use crate::git::ops::{parse_worktree_branches, parse_worktree_paths};
-    // Both parsers emit one entry per `worktree …` stanza in the same list order,
-    // so the zip is length-safe and pairs each worktree's path with its branch.
-    parse_worktree_paths(porcelain)
-        .into_iter()
-        .zip(parse_worktree_branches(porcelain))
-        .filter(|(path, branch)| {
-            eq_ignoring_case(branch, name) && !is_this_checkout(repo_path, path)
+/// with its branch name; [`holds_branch`] decides which of them hold it. Path and branch
+/// come from the same listed record.
+fn linked_candidates(
+    records: &[WorktreeRecord],
+    repo_path: &str,
+    name: &str,
+) -> Vec<(String, String)> {
+    records
+        .iter()
+        .filter(|r| {
+            eq_ignoring_case(r.branch_name(), name) && !is_this_checkout(repo_path, &r.path)
         })
+        .map(|r| (r.path.clone(), r.branch_name().to_string()))
         .collect()
 }
 
 /// Whether the listed worktree `path` is `repo_path`'s own checkout.
 fn is_this_checkout(repo_path: &str, path: &str) -> bool {
-    use crate::git::worktree::{canonical_wt_path, normalize_wt_path};
-    normalize_wt_path(path) == normalize_wt_path(repo_path)
-        || canonical_wt_path(path) == canonical_wt_path(repo_path)
+    crate::git::worktree::same_checkout(path, repo_path)
 }
 
 /// Whether a checkout on `holder` holds the branch `target`: the same name, or one equal
@@ -159,8 +157,8 @@ pub(crate) async fn branch_operation_refusal(
     verb: &str,
 ) -> AppResult<Option<String>> {
     let dirs = read_git_dirs(repo_path).await?;
-    let porcelain = list_worktrees_porcelain(repo_path).await?;
-    operation_refusal(repo_path, &porcelain, &dirs, branch, verb).await
+    let records = list_worktree_records(repo_path).await?;
+    operation_refusal(repo_path, &records, &dirs, branch, verb).await
 }
 
 /// What kind of operation an [`OperationHit`] is.
@@ -194,9 +192,9 @@ pub(super) async fn branch_operation_hits(
     verb: &str,
 ) -> AppResult<Vec<OperationHit>> {
     let dirs = read_git_dirs(repo_path).await?;
-    let porcelain = list_worktrees_porcelain(repo_path).await?;
+    let records = list_worktree_records(repo_path).await?;
     let found = resolving_spellings(repo_path, branch, true, |resolved| {
-        operation_hits_in(&porcelain, &dirs, branch, resolved)
+        operation_hits_in(&records, &dirs, branch, resolved)
     })
     .await?;
     Ok(found
@@ -230,13 +228,13 @@ pub(super) async fn branch_operation_hits(
 /// [`holds_branch`]. With none recorded, which is the common path, it spawns nothing.
 async fn operation_refusal(
     repo_path: &str,
-    porcelain: &str,
+    records: &[WorktreeRecord],
     dirs: &GitDirs,
     branch: &str,
     verb: &str,
 ) -> AppResult<Option<String>> {
     resolving_spellings(repo_path, branch, false, |resolved| {
-        operation_refusal_in(porcelain, dirs, branch, verb, resolved)
+        operation_refusal_in(records, dirs, branch, verb, resolved)
     })
     .await
 }
@@ -337,18 +335,17 @@ fn parse_git_dirs(text: &str) -> AppResult<GitDirs> {
     }
 }
 
-/// [`branch_operation_refusal`] over a `worktree list --porcelain` text and git dirs the
-/// caller already read: the first admin dir's hit. A recorded name matches `branch` when
-/// it is the same, or a case-only spelling whose [`holds_branch`] verdict `resolved`
-/// carries as true.
+/// [`branch_operation_refusal`] over a worktree listing and git dirs the caller already
+/// read: the first admin dir's hit. A recorded name matches `branch` when it is the same,
+/// or a case-only spelling whose [`holds_branch`] verdict `resolved` carries as true.
 fn operation_refusal_in(
-    porcelain: &str,
+    records: &[WorktreeRecord],
     dirs: &GitDirs,
     branch: &str,
     verb: &str,
     resolved: &[(String, bool)],
 ) -> AppResult<Scanned<Option<String>>> {
-    for (admin, checkout) in operation_admins(porcelain, &dirs.common)? {
+    for (admin, checkout) in operation_admins(records, &dirs.common)? {
         match admin_operation(&admin, branch, resolved)? {
             Scanned::Resolve(spelling) => return Ok(Scanned::Resolve(spelling)),
             Scanned::Done(None) => {}
@@ -364,13 +361,13 @@ fn operation_refusal_in(
 
 /// [`operation_refusal_in`]'s scan over every admin dir, each hit with its place.
 fn operation_hits_in(
-    porcelain: &str,
+    records: &[WorktreeRecord],
     dirs: &GitDirs,
     branch: &str,
     resolved: &[(String, bool)],
 ) -> AppResult<Scanned<Vec<(AdminOperation, String)>>> {
     let mut hits = Vec::new();
-    for (admin, checkout) in operation_admins(porcelain, &dirs.common)? {
+    for (admin, checkout) in operation_admins(records, &dirs.common)? {
         match admin_operation(&admin, branch, resolved)? {
             Scanned::Resolve(spelling) => return Ok(Scanned::Resolve(spelling)),
             Scanned::Done(None) => {}
@@ -389,14 +386,13 @@ fn operation_hits_in(
 /// when one is known. The main checkout's admin dir is the common dir; each linked one's
 /// sits under `worktrees/`, its `gitdir` file naming the checkout's `.git` (maybe relative).
 fn operation_admins(
-    porcelain: &str,
+    records: &[WorktreeRecord],
     common: &std::path::Path,
 ) -> AppResult<Vec<(std::path::PathBuf, Option<String>)>> {
-    use crate::git::ops::parse_worktree_paths;
     use crate::git::worktree::canonical_wt_path;
-    // Checkout paths are shown in git's own spelling: the porcelain lists the main
-    // checkout first, and a linked one is matched to its entry by canonical path.
-    let listed = parse_worktree_paths(porcelain);
+    // Checkout paths are shown in git's own spelling: git lists the main checkout
+    // first, and a linked one is matched to its entry by canonical path.
+    let listed: Vec<String> = records.iter().map(|r| r.path.clone()).collect();
     let mut admins = vec![(common.to_path_buf(), listed.first().cloned())];
     match std::fs::read_dir(common.join("worktrees")) {
         Ok(entries) => {
@@ -604,8 +600,8 @@ pub(super) fn checked_out_elsewhere(name: &str, path: &str) -> AppError {
 /// the name, a rebase or bisect working on it. Shared by both passes so they refuse alike;
 /// a failed read is the `Err` too. The marker read heals nothing and reads no ref. Each
 /// pass lists the worktrees afresh; `git_dirs` is resolved by the first pass that reaches
-/// the operation check and reused after it, and `heads` carries each pass's stanzas
-/// (path, HEAD and branch line) to the next.
+/// the operation check and reused after it, and `heads` carries each pass's listed
+/// worktrees (path, HEAD and branch) to the next.
 pub(super) async fn refuse_if_branch_in_use(
     state: &AppState,
     repo_path: &str,
@@ -615,8 +611,8 @@ pub(super) async fn refuse_if_branch_in_use(
     heads: &mut Option<Vec<ListedHead>>,
 ) -> AppResult<()> {
     crate::git::update_marker::refuse_if_branch_updating_no_heal(state, repo_path, name).await?;
-    let porcelain = list_worktrees_porcelain(repo_path).await?;
-    let before = heads.replace(worktree_heads(&porcelain));
+    let records = list_worktree_records(repo_path).await?;
+    let before = heads.replace(worktree_heads(&records));
     let here = || {
         AppError::Command(format!(
             "{name} is checked out here — switch to another branch before deleting {name}."
@@ -624,7 +620,7 @@ pub(super) async fn refuse_if_branch_in_use(
     };
     // Never swept here: a holder that registered or died since the caller's probe
     // refuses, and a retry sweeps a dead one.
-    if let Some(path) = linked_holder_in(&porcelain, repo_path, name).await {
+    if let Some(path) = linked_holder_in(&records, repo_path, name).await {
         return Err(update_holder_refusal(state, repo_path, name, &path)
             .await
             .unwrap_or_else(|| checked_out_elsewhere(name, &path)));
@@ -660,7 +656,7 @@ pub(super) async fn refuse_if_branch_in_use(
     }
     if let Some(dirs) = git_dirs.as_ref() {
         if let Some(refusal) =
-            operation_refusal(repo_path, &porcelain, dirs, name, "deleting").await?
+            operation_refusal(repo_path, &records, dirs, name, "deleting").await?
         {
             return Err(AppError::Command(refusal));
         }
@@ -668,9 +664,8 @@ pub(super) async fn refuse_if_branch_in_use(
     Ok(())
 }
 
-/// One `worktree list --porcelain` stanza: its path, its `HEAD` line value (all zeros for
-/// an unresolvable HEAD; absent for a bare entry) and its `branch` line value (absent
-/// when detached or bare).
+/// One listed worktree: its path, its `HEAD` value (all zeros for an unresolvable HEAD;
+/// absent for a bare entry) and its raw `branch` value (absent when detached or bare).
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ListedHead {
     path: String,
@@ -678,25 +673,16 @@ pub(super) struct ListedHead {
     branch: Option<String>,
 }
 
-/// Each stanza of a `worktree list --porcelain` text, in list order.
-fn worktree_heads(porcelain: &str) -> Vec<ListedHead> {
-    let mut heads: Vec<ListedHead> = Vec::new();
-    for line in porcelain.lines().map(|line| line.trim_end_matches('\r')) {
-        if let Some(path) = line.strip_prefix("worktree ") {
-            heads.push(ListedHead {
-                path: path.to_string(),
-                head: None,
-                branch: None,
-            });
-        } else if let Some(last) = heads.last_mut() {
-            if let Some(head) = line.strip_prefix("HEAD ") {
-                last.head = Some(head.to_string());
-            } else if let Some(branch) = line.strip_prefix("branch ") {
-                last.branch = Some(branch.to_string());
-            }
-        }
-    }
-    heads
+/// Each listed worktree, in list order.
+fn worktree_heads(records: &[WorktreeRecord]) -> Vec<ListedHead> {
+    records
+        .iter()
+        .map(|r| ListedHead {
+            path: r.path.clone(),
+            head: r.head.clone(),
+            branch: r.branch.clone(),
+        })
+        .collect()
 }
 
 /// Which of [`head_moved_in`]'s reasons fired.
@@ -709,9 +695,9 @@ enum HeadMove {
 }
 
 /// The worktree in `after` whose HEAD value differs from its `before` entry (matched by
-/// path) where that entry's HEAD was `tip`, or that is (new, or with a changed branch
-/// line) on a branch equal to `name` ignoring case. An arrival outranks a move, within one
-/// stanza and across stanzas, since it is the stronger evidence the name was in use.
+/// path) where that entry's HEAD was `tip`, or that is (new, or with a changed branch)
+/// on a branch equal to `name` ignoring case. An arrival outranks a move, within one
+/// entry and across entries, since it is the stronger evidence the name was in use.
 fn head_moved_in<'a>(
     before: &[ListedHead],
     after: &'a [ListedHead],
@@ -1270,7 +1256,7 @@ mod tests {
             Some(("/r", HeadMove::Moved))
         );
         assert_eq!(head_moved_in(&before, &moved, "feat", "t"), None);
-        // One stanza that both arrived and moved is named as arrived.
+        // One entry that both arrived and moved is named as arrived.
         let both = vec![
             entry("/r", Some("b"), Some("refs/heads/Feat")),
             entry("/bare", None, None),
@@ -1279,7 +1265,7 @@ mod tests {
             head_moved_in(&before, &both, "feat", "a"),
             Some(("/r", HeadMove::Arrived))
         );
-        // Across stanzas an arrival outranks an earlier stanza that only moved.
+        // Across entries an arrival outranks an earlier entry that only moved.
         let before_two = vec![
             entry("/r", Some("a"), Some("refs/heads/main")),
             entry("/s", Some("c"), Some("refs/heads/other")),
@@ -1435,8 +1421,8 @@ mod tests {
         .await;
         let twin_holds = super::holds_branch(&repo_s, "FEAT", "feat").await;
 
-        let porcelain = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
-        let listed = crate::git::ops::parse_worktree_paths(&porcelain);
+        let porcelain = run(&repo_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
+        let listed = crate::git::worktree::plain_listing_paths(&porcelain);
         let folder = |path: &str| {
             std::path::Path::new(path)
                 .file_name()
@@ -1464,6 +1450,134 @@ mod tests {
             holders.first(),
             "the first-holder probe answers the list's first entry"
         );
+    }
+
+    fn listed_on(path: &str, full_ref: &str) -> WorktreeRecord {
+        WorktreeRecord {
+            path: path.to_string(),
+            head: Some("a".to_string()),
+            branch: Some(full_ref.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// A path that spells a second record keeps its holder: path and branch come from one
+    /// record, so the holder is never paired with this checkout's path.
+    #[test]
+    fn linked_candidates_keep_a_forged_record_path() {
+        let records = vec![
+            listed_on("/r", "refs/heads/main"),
+            listed_on("/b/wt\nworktree /r", "refs/heads/feat"),
+        ];
+        assert_eq!(
+            super::linked_candidates(&records, "/r", "feat"),
+            vec![("/b/wt\nworktree /r".to_string(), "feat".to_string())]
+        );
+    }
+
+    /// The plain fallback skips a blank line inside a record, so a path ending in a line
+    /// feed keeps its branch and its holder is still found.
+    #[test]
+    fn linked_candidates_find_a_plain_holder_after_a_blank_line() {
+        let records = crate::git::worktree::parse_plain_listing(
+            "worktree /r\nHEAD a\nbranch refs/heads/main\n\n\
+             worktree /b/wt\n\nHEAD b\nbranch refs/heads/feat\n\n",
+        );
+        assert_eq!(
+            super::linked_candidates(&records, "/r", "feat"),
+            vec![("/b/wt".to_string(), "feat".to_string())]
+        );
+    }
+
+    /// A linked worktree whose folder name holds a line feed is found under its full path,
+    /// built from git's own spelling of the fixture dir (`/private/var` on macOS).
+    #[cfg(unix)]
+    async fn holder_with_newline_path(row: &str, forged: bool) {
+        let (_g, base) = temp_base(&format!("nl-holder-{row}"));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        init_repo(&repo_s, "a.txt").await;
+        let records = crate::git::worktree::list_worktree_records(&repo_s)
+            .await
+            .unwrap();
+        let main = records[0].path.clone();
+        let git_base = std::path::Path::new(&main).parent().unwrap();
+        let folder = if forged {
+            format!("wt\nworktree {main}")
+        } else {
+            "wt\nx".to_string()
+        };
+        let path = git_base.join(folder).to_string_lossy().into_owned();
+        let branch = format!("feat-{row}");
+        run(&repo_s, &["worktree", "add", "-q", "-b", &branch, &path]).await;
+        let holders = super::linked_holders_checked(&repo_s, &branch)
+            .await
+            .unwrap();
+        if crate::git::worktree::git_lists_worktrees_with_z(&repo_s).await {
+            assert_eq!(holders, vec![path]);
+            return;
+        }
+        // git before 2.36 reads the plain listing, the accepted residual: the forged record
+        // pairs the branch with this checkout, and the line feed cuts the path short.
+        let cut = git_base.join("wt").to_string_lossy().into_owned();
+        let residual = if forged { Vec::new() } else { vec![cut] };
+        eprintln!("git without worktree list -z: asserting the plain-listing residual");
+        assert_eq!(holders, residual);
+    }
+
+    /// On a case-sensitive filesystem a sibling worktree whose path differs from this
+    /// checkout's only in case is another checkout, so its hold is reported. Skipped where
+    /// the filesystem folds case (the second folder would be the first).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_case_variant_sibling_worktree_still_holds_its_branch() {
+        let (_g, base) = temp_base("case-sibling");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        init_repo(&repo_s, "a.txt").await;
+        let records = crate::git::worktree::list_worktree_records(&repo_s)
+            .await
+            .unwrap();
+        let git_base = std::path::Path::new(&records[0].path)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let this = git_base.join("side").to_string_lossy().into_owned();
+        let other = git_base.join("SIDE").to_string_lossy().into_owned();
+        run(
+            &repo_s,
+            &["worktree", "add", "-q", "-b", "case-here", &this],
+        )
+        .await;
+        if std::path::Path::new(&other).exists() {
+            eprintln!("skipped: this filesystem folds case, so {other} is {this}");
+            return;
+        }
+        run(
+            &repo_s,
+            &["worktree", "add", "-q", "-b", "case-held", &other],
+        )
+        .await;
+        assert_eq!(
+            super::linked_holders_checked(&this, "case-held")
+                .await
+                .unwrap(),
+            vec![other]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_holder_with_a_line_feed_in_its_path_is_found() {
+        holder_with_newline_path("trunc", false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_holder_whose_path_forges_a_record_is_found() {
+        holder_with_newline_path("forged", true).await;
     }
 
     /// Each operation kind's hit carries the start point its admin dir records, and its

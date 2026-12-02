@@ -2080,7 +2080,7 @@ mod tests {
     }
 
     async fn worktrees(repo: &str) -> String {
-        run(repo, &["worktree", "list", "--porcelain"]).await
+        run(repo, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await
     }
 
     fn read(dir: &str, file: &str) -> String {

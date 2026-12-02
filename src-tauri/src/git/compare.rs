@@ -2219,7 +2219,7 @@ mod tests {
     /// component. The normalized form is the fallback for a path git can't resolve.
     async fn is_registered_worktree(repo: &str, path: &str) -> bool {
         use crate::git::worktree::{canonical_wt_path, normalize_wt_path};
-        let listed = run(repo, &["worktree", "list", "--porcelain"]).await;
+        let listed = run(repo, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
         let (want_canon, want_norm) = (canonical_wt_path(path), normalize_wt_path(path));
         listed
             .lines()

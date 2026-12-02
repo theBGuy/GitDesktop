@@ -1965,12 +1965,11 @@ mod tests {
         // routinely different spellings of one directory. The message quotes git's
         // spelling, so that is what an exact containment check has to use — and the
         // canonical compare below proves it IS this fixture's worktree.
-        let porcelain = run(&local_s, &["worktree", "list", "--porcelain"]).await;
-        let reported = crate::git::ops::parse_worktree_paths(&porcelain)
+        let porcelain = run(&local_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
+        let reported = crate::git::worktree::parse_plain_listing(&porcelain)
             .into_iter()
-            .zip(crate::git::ops::parse_worktree_branches(&porcelain))
-            .find(|(_, b)| b == "feature")
-            .map(|(p, _)| p)
+            .find(|r| r.branch_name() == "feature")
+            .map(|r| r.path)
             .expect("git lists a worktree holding feature");
         assert_eq!(
             crate::git::worktree::canonical_wt_path(&reported),
@@ -2520,9 +2519,9 @@ mod tests {
 
     /// The spelling git lists the fixture's worktree at `path` by, which the copy quotes.
     async fn listed_path(repo: &str, path: &str) -> String {
-        let porcelain = run(repo, &["worktree", "list", "--porcelain"]).await;
+        let porcelain = run(repo, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
         let wanted = crate::git::worktree::canonical_wt_path(path);
-        crate::git::ops::parse_worktree_paths(&porcelain)
+        crate::git::worktree::plain_listing_paths(&porcelain)
             .into_iter()
             .find(|listed| crate::git::worktree::canonical_wt_path(listed) == wanted)
             .expect("git lists the fixture's worktree")
@@ -2917,7 +2916,7 @@ mod tests {
             listed_path(&repo, &wt1).await,
             listed_path(&repo, &wt2).await,
         );
-        let porcelain = run(&repo, &["worktree", "list", "--porcelain"]).await;
+        let porcelain = run(&repo, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
         let listed_first = porcelain.find(&listed1) < porcelain.find(&listed2);
         let copy = leave_copy(&err).unwrap_or_else(|| panic!("{err:?}"));
         let old = copy.find(&format!(

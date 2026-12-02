@@ -1380,9 +1380,38 @@ mod tests {
         let is = |argv: &[String], lead: &[&str]| {
             argv.len() >= lead.len() && argv.iter().zip(lead).all(|(a, b)| a == b)
         };
+        let exactly = |argv: &[String], want: &[&str]| argv.len() == want.len() && is(argv, want);
+        // Each listing is one read of the argv this git answers: `-z` from 2.36,
+        // the plain argv before it.
+        let with_z = crate::git::worktree::git_lists_worktrees_with_z(&repo).await;
+        let listing_argv: &[&str] = if with_z {
+            &crate::git::worktree::TEST_Z_LISTING_ARGV
+        } else {
+            &crate::git::worktree::TEST_PLAIN_LISTING_ARGV
+        };
         let lists: Vec<usize> = (0..log.len())
-            .filter(|&i| is(&log[i], &["worktree", "list", "--porcelain"]))
+            .filter(|&i| exactly(&log[i], listing_argv))
             .collect();
+        let z_reads = log
+            .iter()
+            .filter(|argv| exactly(argv, &crate::git::worktree::TEST_Z_LISTING_ARGV))
+            .count();
+        let plain_reads = log
+            .iter()
+            .filter(|argv| exactly(argv, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV))
+            .count();
+        let stray_lists: Vec<&String> = (0..log.len())
+            .filter(|&i| is(&log[i], &crate::git::worktree::TEST_PLAIN_LISTING_ARGV[..2]))
+            .filter(|&i| {
+                !exactly(&log[i], &crate::git::worktree::TEST_Z_LISTING_ARGV)
+                    && !exactly(&log[i], &crate::git::worktree::TEST_PLAIN_LISTING_ARGV)
+            })
+            .map(|i| &all[i])
+            .collect();
+        assert!(
+            stray_lists.is_empty(),
+            "every worktree listing is the -z or the plain argv: {stray_lists:?}"
+        );
         let delete_at = log
             .iter()
             .position(|argv| is(argv, &["update-ref", "--no-deref", "-d"]))
@@ -1414,6 +1443,14 @@ mod tests {
             3,
             "the pre-hold list, then one per pass: {all:#?}"
         );
+        // With `-z` no plain read runs. Without it, the process-wide rejection
+        // flag lets only the first listing in this test process probe `-z`, so
+        // the log holds that one probe or none (an earlier test set the flag).
+        if with_z {
+            assert_eq!(plain_reads, 0, "no plain read beside -z: {all:#?}");
+        } else {
+            assert!(z_reads <= 1, "-z is probed at most once: {all:#?}");
+        }
         assert!(
             *lists.last().unwrap() > delete_at,
             "the pass after the delete lists the worktrees again: {all:#?}"

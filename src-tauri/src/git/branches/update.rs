@@ -1304,7 +1304,7 @@ mod tests {
             feature_tip,
             "a refused update leaves the branch exactly where it was"
         );
-        let list = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
+        let list = run(&repo_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
         assert_worktree_unregistered(&list, &repo, "stale-pin-wt");
         assert!(!tmp.exists(), "and its directory is gone");
     }
@@ -1860,7 +1860,7 @@ mod tests {
             feature_tip,
             "the abort leaves the branch exactly where it was"
         );
-        let list = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
+        let list = run(&repo_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
         assert_worktree_unregistered(&list, &repo, "conflict-wt");
         assert!(!tmp.exists(), "and its directory is gone");
     }
@@ -1937,7 +1937,7 @@ mod tests {
             feature_tip,
             "the abort leaves the branch exactly where it was"
         );
-        let list = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
+        let list = run(&repo_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
         assert_worktree_unregistered(&list, &repo, "declined-hook-wt");
         assert!(!tmp.exists(), "and its directory is gone");
     }
@@ -2069,7 +2069,7 @@ mod tests {
             feature_tip,
             "a refused update leaves the branch exactly where it was"
         );
-        let list = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
+        let list = run(&repo_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
         assert_worktree_unregistered(&list, &repo, "moved-base-wt");
         assert!(!tmp.exists(), "and its directory is gone");
     }
@@ -2127,7 +2127,7 @@ mod tests {
             feature_tip,
             "a refused update leaves the branch exactly where it was"
         );
-        let list = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
+        let list = run(&repo_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
         assert_worktree_unregistered(&list, &repo, "deleted-base-wt");
         assert!(!tmp.exists(), "and its directory is gone");
     }
@@ -2343,7 +2343,7 @@ mod tests {
             "no checkout and no marker pair survive the update: {leftovers:?}"
         );
         assert!(
-            !run(&repo_s, &["worktree", "list", "--porcelain"])
+            !run(&repo_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV)
                 .await
                 .contains("gd-update-"),
             "and git holds no registration for it either"
@@ -3334,7 +3334,7 @@ mod tests {
         run(&repo, &["worktree", "add", "-q", "--detach", &wt]).await;
         run(&wt, &["symbolic-ref", "HEAD", "refs/heads/HOLLOW"]).await;
         run(&wt, &["rm", "-rfq", "."]).await;
-        let listed = run(&repo, &["worktree", "list", "--porcelain"]).await;
+        let listed = run(&repo, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
         assert!(
             listed.lines().any(|l| l == "branch refs/heads/HOLLOW"),
             "fixture sanity: the sibling lists the unborn spelling: {listed}"
@@ -3931,7 +3931,7 @@ mod tests {
                     can't keep apart. Rename one of them, then try again."),
             "{result:?}"
         );
-        let list = run(&repo_s, &["worktree", "list", "--porcelain"]).await;
+        let list = run(&repo_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
         assert_worktree_unregistered(&list, &repo, "twin-window-wt");
         assert!(!tmp.exists(), "and its directory is gone");
     }
