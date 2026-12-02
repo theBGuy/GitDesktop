@@ -658,10 +658,11 @@ mod tests {
         production
     }
 
-    /// Each column-0 fn in `text` (a fn item of the file itself, any visibility, async or not,
-    /// on a column-0 code line, a comment or the close of a literal ahead of it included) with
-    /// its body: the code view (comments blanked, literals kept) from its line through the
-    /// line holding its body's `}`. `file` labels its panics.
+    /// Each column-0 fn in `text` (a fn of the file at any depth, a trait or impl method
+    /// included, any visibility, async or not, on a column-0 code line, a comment or the close
+    /// of a literal ahead of it included) with its body: the code view (comments blanked,
+    /// literals kept) from its line through the line holding its body's `}`. `file` labels its
+    /// panics.
     fn column0_fns(file: &str, text: &str) -> Vec<(String, String)> {
         let indexed = crate::source_scan::index(file, text);
         let code = indexed.lexed().code_view();
@@ -683,7 +684,7 @@ mod tests {
         let number = |at: usize| code[..at].matches('\n').count() + 1;
         let line_end = |from: usize| code[from..].find('\n').map_or(code.len(), |n| from + n);
         let mut fns = Vec::new();
-        for item in indexed.fns().iter().filter(|item| item.top_level) {
+        for item in indexed.fns().iter() {
             let start = code[..item.fn_at].rfind('\n').map_or(0, |n| n + 1);
             let literal_led = lexed.class(start) == Lex::Literal
                 && !code[start..].starts_with(char::is_whitespace);
@@ -1138,6 +1139,9 @@ mod tests {
         };
         let g2d = "const A: &str = \"a/*\";\nfn found() {}\nconst B: &str = \"*/\";\nfn also_found() {}\n";
         assert_eq!(names(g2d), ["found", "also_found"], "g2d");
+        // g3: a column-0 method of a `#[rustfmt::skip]` impl is a column-0 fn.
+        let g3 = "#[rustfmt::skip]\nimpl X {\nasync fn rogue() { run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await }\n}\n";
+        assert_eq!(unrechecked_pushes("g3", g3), ["rogue"], "g3");
     }
 
     #[test]
@@ -1307,13 +1311,14 @@ mod tests {
                 if message.starts_with("fixture: `fn ") && message.contains("code follows") => {}
             other => wrong.push(format!("two fns on a line: {other:?}")),
         }
-        // A column-0 fn that is no item of the file itself (a trait's default body) is none.
+        // A column-0 fn inside a trait or impl block (a default body or a method) is read like
+        // an item of the file.
         let names: Vec<String> =
             column0_fns("fixture", "trait T {\nfn d() {}\n}\nfn pushy() {\n}\n")
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect();
-        if names != ["pushy"] {
+        if names != ["d", "pushy"] {
             wrong.push(format!("trait default body: {names:?}"));
         }
         // A trait never closed is text that does not lex.

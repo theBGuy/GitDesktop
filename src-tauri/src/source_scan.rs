@@ -142,8 +142,17 @@ type Slot = Arc<OnceLock<Result<Arc<Indexed>, String>>>;
 type Memo = Mutex<HashMap<Arc<str>, Slot>>;
 
 fn index_of(text: &str) -> Result<Arc<Indexed>, String> {
+    index_with(text, build_index)
+}
+
+/// `text`'s memoized index, `build` run inside its slot's cell so racing callers share one
+/// build, a refusal included.
+fn index_with(
+    text: &str,
+    build: impl FnOnce(Arc<str>) -> Result<Indexed, String>,
+) -> Result<Arc<Indexed>, String> {
     let (text, slot) = slot_of(text);
-    slot.get_or_init(|| build_index(text).map(Arc::new)).clone()
+    slot.get_or_init(|| build(text).map(Arc::new)).clone()
 }
 
 /// `text`'s one memo slot, taken under the lock and filled outside it, so a second caller
@@ -631,7 +640,10 @@ enum Input {
     Unread,
 }
 
+/// `string` marks every string-like literal (`".."`, `b".."`, `c".."`, raw forms included)
+/// and `is_str` the `".."` and `r".."` ones, the only spellings a format string takes.
 struct LitData {
+    string: bool,
     is_str: bool,
     value: Option<String>,
     suffix: String,
@@ -658,6 +670,7 @@ struct Data {
     rhs: Option<usize>,
     expr: Option<usize>,
     cond: Option<usize>,
+    guard: Option<usize>,
     body: Option<usize>,
     else_body: Option<usize>,
     pat: Option<Range<usize>>,
@@ -726,6 +739,7 @@ impl Scan {
         let mut tokens = Vec::new();
         flatten(stream, &text, &mut tokens);
         let mut walk = Walk {
+            label,
             text: &text,
             tokens: &tokens,
             nodes: Vec::new(),
@@ -820,10 +834,13 @@ impl Scan {
         self.select(Kind::Path, name, format!("path `{name}`"))
     }
 
-    /// String literals, plain or raw, suffixed ones included; never a doc comment's text.
+    /// Every string-like literal: `".."`, `b".."` and `c".."`, raw and suffixed forms
+    /// included, in expressions, patterns and the expression parts of types (an array length,
+    /// a const generic argument); never a doc comment's text. `value()` reads byte and C strings as lossy
+    /// UTF-8, a C string without its NUL.
     pub(crate) fn lits(&self) -> Nodes<'_> {
         self.nodes().keep("string literal".into(), |node| {
-            node.data().lit.as_ref().is_some_and(|lit| lit.is_str)
+            node.data().lit.as_ref().is_some_and(|lit| lit.string)
         })
     }
 
@@ -837,7 +854,12 @@ impl Scan {
     }
 
     /// Whether every selection is non-empty and their first nodes' starts strictly increase.
+    /// Panics on a selection of another scan, checked for every selection before any answer.
+    #[track_caller]
     pub(crate) fn ordered(&self, selections: &[&Nodes]) -> bool {
+        for selection in selections {
+            same_scan(self, selection.scan, "ordered");
+        }
         let mut last = None;
         for selection in selections {
             let Some(first) = selection.first() else {
@@ -853,7 +875,8 @@ impl Scan {
     }
 
     /// Every maximal identifier path in code (identifiers joined by `::`, a raw prefix
-    /// removed, generic arguments not part of it) whose spelling contains `text`, and every
+    /// removed, generic arguments not part of it, a use tree's trailing `::` before its `*`
+    /// or `{..}` part of it) whose spelling contains `text`, and every
     /// format capture whose name does, in source order: expressions, patterns, types,
     /// attributes and both macro tiers alike, never a literal's or a comment's text.
     pub(crate) fn idents(&self, text: &str) -> Vec<Range<usize>> {
@@ -886,6 +909,12 @@ impl Scan {
                     segment += 2;
                 }
                 if !ident(segment) {
+                    // A use tree's glob or group keeps the path's `::`, as `use X::*` spells
+                    // `X::` and its text search counts it.
+                    if matches!(spelled(segment), Some("*" | "{")) {
+                        path.push_str("::");
+                        end = toks[next + 1].at.end;
+                    }
                     break;
                 }
                 taken[segment] = true;
@@ -918,16 +947,21 @@ impl Scan {
             .keep(what, |node| node.kind() == kind && node.is_named(name))
     }
 
-    /// The canonical token text of the tokens lying inside `at`.
+    /// The canonical token text of the tokens overlapping `at`, each cut to `at`: a range
+    /// ending inside a token (a tuple field split out of the float `1.2`) reads that part.
     fn token_text(&self, at: Range<usize>) -> String {
         let from = self
             .tokens
-            .partition_point(|token| token.at.start < at.start);
-        let inside = self.tokens[from..]
+            .partition_point(|token| token.at.end <= at.start);
+        let inside: Vec<Tok> = self.tokens[from..]
             .iter()
-            .take_while(|token| token.at.end <= at.end)
-            .count();
-        canonical(&self.text, &self.tokens[from..from + inside])
+            .take_while(|token| token.at.start < at.end)
+            .map(|token| Tok {
+                at: token.at.start.max(at.start)..token.at.end.min(at.end),
+                shape: token.shape,
+            })
+            .collect();
+        canonical(&self.text, &inside)
     }
 
     /// Whether `text` is `tokens(code)`, each `code` read once per scan. Panics
@@ -1023,6 +1057,18 @@ fn canonical(text: &str, toks: &[Tok]) -> String {
 
 fn refuse(label: &str, refusal: String) -> ! {
     panic!("{label}: {refusal}")
+}
+
+/// Refuses `query` mixing two scans: their offsets index different texts, so a compare
+/// across them answers by coincidence.
+#[track_caller]
+fn same_scan(scan: &Scan, other: &Scan, query: &str) {
+    if !std::ptr::eq(scan, other) {
+        panic!(
+            "{}: `{query}()` was handed a node or selection of another scan, `{}`",
+            scan.label, other.label
+        );
+    }
 }
 
 fn span_of(piece: &impl Spanned) -> Range<usize> {
@@ -1249,8 +1295,13 @@ fn past_turbofish(trees: &[TokenTree], at: usize) -> usize {
     {
         return at;
     }
+    past_tree_angles(trees, at + 2)
+}
+
+/// Past the `<..>` whose `<` is at `at`; a `>` of `->` closes nothing.
+fn past_tree_angles(trees: &[TokenTree], at: usize) -> usize {
     let mut depth = 0usize;
-    for (k, tree) in trees.iter().enumerate().skip(at + 2) {
+    for (k, tree) in trees.iter().enumerate().skip(at) {
         match tree {
             TokenTree::Punct(punct) if punct.as_char() == '<' => depth += 1,
             TokenTree::Punct(punct)
@@ -1300,15 +1351,24 @@ impl<'ast> Visit<'ast> for Holes {
     }
 }
 
-/// The literals of a pattern (its only nodes); types, attributes and guards hold none.
-struct PatLits(Vec<syn::Lit>);
+/// The nodes of a pattern, a type or another part the walk reads no expression of: its
+/// literals and its macros, whose input is read as any macro's. A type holds them in its
+/// expression parts (an array length, a const generic argument); attributes and guards
+/// hold none.
+#[derive(Default)]
+struct PatParts {
+    lits: Vec<syn::Lit>,
+    macros: Vec<syn::Macro>,
+}
 
-impl<'ast> Visit<'ast> for PatLits {
-    fn visit_lit(&mut self, lit: &'ast syn::Lit) {
-        self.0.push(lit.clone());
+impl<'ast> Visit<'ast> for PatParts {
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.macros.push(mac.clone());
     }
 
-    fn visit_type(&mut self, _: &'ast syn::Type) {}
+    fn visit_lit(&mut self, lit: &'ast syn::Lit) {
+        self.lits.push(lit.clone());
+    }
 
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
 
@@ -1317,8 +1377,239 @@ impl<'ast> Visit<'ast> for PatLits {
     }
 }
 
+/// A `".."` or `r".."` literal's cooked value, with the source range of the character or
+/// escape each value byte came from (`starts[k]..ends[k]` for byte `k`).
+struct Cooked {
+    value: String,
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+}
+
+impl Cooked {
+    /// Cooks `src`, a literal spelled at `base`, by Rust's string escapes: a `\`-newline
+    /// skips the newline and the ASCII white space after it and yields nothing.
+    fn of(src: &str, base: usize) -> Cooked {
+        let raw = src.starts_with('r');
+        let open = src.find('"').map_or(0, |n| n + 1);
+        let close = src.rfind('"').map_or(src.len(), |n| n.max(open));
+        let body = &src[open..close];
+        let base = base + open;
+        let mut cooked = Cooked {
+            value: String::new(),
+            starts: Vec::new(),
+            ends: Vec::new(),
+        };
+        let mut k = 0;
+        while let Some(c) = body[k..].chars().next() {
+            let start = k;
+            k += c.len_utf8();
+            let c = if c != '\\' || raw {
+                c
+            } else {
+                let escape = body[k..].chars().next().unwrap_or('\\');
+                k += escape.len_utf8();
+                match escape {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '0' => '\0',
+                    'x' => {
+                        let hex = body.get(k..k + 2).unwrap_or_default();
+                        k += hex.len();
+                        u8::from_str_radix(hex, 16).map_or(char::REPLACEMENT_CHARACTER, char::from)
+                    }
+                    'u' => {
+                        let close = body[k..].find('}').map_or(body.len(), |n| k + n + 1);
+                        let digits: String = body[k..close]
+                            .chars()
+                            .filter(char::is_ascii_hexdigit)
+                            .collect();
+                        k = close;
+                        u32::from_str_radix(&digits, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .unwrap_or(char::REPLACEMENT_CHARACTER)
+                    }
+                    '\n' => {
+                        let rest = &body[k..];
+                        k += rest.len() - rest.trim_start_matches([' ', '\t', '\n', '\r']).len();
+                        continue;
+                    }
+                    other => other,
+                }
+            };
+            cooked.value.push(c);
+            for _ in 0..c.len_utf8() {
+                cooked.starts.push(base + start);
+                cooked.ends.push(base + k);
+            }
+        }
+        cooked
+    }
+}
+
+/// Whether `c` starts (`first`) or continues a format argument name by Rust's identifier
+/// rules: `_` or XID_Start, then XID_Continue. A non-ASCII char is put to syn's identifier
+/// parser, the one reader of those tables the crate has.
+fn name_char(c: char, first: bool) -> bool {
+    if c.is_ascii() {
+        return c == '_' || c.is_ascii_alphabetic() || (!first && c.is_ascii_digit());
+    }
+    let probe = if first {
+        c.to_string()
+    } else {
+        format!("_{c}")
+    };
+    syn::parse_str::<syn::Ident>(&probe).is_ok()
+}
+
+/// The names a format macro's explicit named arguments (`x = 0`) bind: a capture of one of
+/// them reads that argument, never a variable. `get_ident` takes no path with a leading
+/// colon, which syn gives a qualified `<T>::x`, so that is a positional argument.
+fn named_args(args: &[syn::Expr]) -> Vec<String> {
+    args.iter()
+        .filter_map(|arg| match arg {
+            syn::Expr::Assign(assign) => match &*assign.left {
+                syn::Expr::Path(left) => left.path.get_ident().map(|name| name.unraw().to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The byte ranges in `value`, a cooked format string, of the names it captures by the
+/// std::fmt grammar: an identifier argument (`{name}`, `{name:spec}`) and a width or
+/// precision `name$`. Never an index, `{}`, `{{`, `}}` or `{:0$}` (the positional width 0);
+/// white space after the argument, before the `:` or the closing brace, is allowed. A field's
+/// names count once its `}` closes it; `Err` holds the first field that does not parse
+/// (`{r#x}`, an unclosed `{x`, a lone `_` as the argument, width or precision name) or a lone
+/// `}`, each one rustc rejects.
+fn format_captures(value: &str) -> Result<Vec<Range<usize>>, Range<usize>> {
+    let at = |k: usize| value[k..].chars().next();
+    let digits = |k: usize| {
+        k + value[k..].len()
+            - value[k..]
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .len()
+    };
+    let word = |k: usize| {
+        if !at(k).is_some_and(|c| name_char(c, true)) {
+            return k..k;
+        }
+        k..value[k..]
+            .find(|c: char| !name_char(c, false))
+            .map_or(value.len(), |n| k + n)
+    };
+    // A count: an integer, an integer `$`, or a name `$`; a name without `$` is no count, and
+    // `_$` is none (`None`): rustc refuses `_` as a name.
+    let count = |k: usize, found: &mut Vec<Range<usize>>| {
+        let past = digits(k);
+        if past > k {
+            return Some(past + usize::from(at(past) == Some('$')));
+        }
+        let name = word(k);
+        if !name.is_empty() && at(name.end) == Some('$') {
+            if &value[name.clone()] == "_" {
+                return None;
+            }
+            found.push(name.clone());
+            return Some(name.end + 1);
+        }
+        Some(k)
+    };
+    let field_at = |open: usize| {
+        open..value[open..]
+            .find('}')
+            .map_or(value.len(), |n| open + n + 1)
+    };
+    let space = |mut k: usize| {
+        while let Some(c) = at(k).filter(|c| c.is_whitespace()) {
+            k += c.len_utf8();
+        }
+        k
+    };
+    let mut found = Vec::new();
+    let mut k = 0;
+    while let Some(c) = at(k) {
+        k += c.len_utf8();
+        if c == '}' {
+            // A `}` outside a field is an escape only when doubled; rustc rejects a lone one.
+            if at(k) != Some('}') {
+                return Err(k - 1..k);
+            }
+            k += 1;
+            continue;
+        }
+        if c != '{' {
+            continue;
+        }
+        if at(k) == Some('{') {
+            k += 1;
+            continue;
+        }
+        let open = k - 1;
+        let mut field = Vec::new();
+        let name = word(k);
+        if &value[name.clone()] == "_" {
+            return Err(field_at(open));
+        }
+        if !name.is_empty() {
+            field.push(name.clone());
+        }
+        k = space(if name.is_empty() { digits(k) } else { name.end });
+        if at(k) == Some(':') {
+            k += 1;
+            let mut ahead = value[k..].chars();
+            match (ahead.next(), ahead.next()) {
+                (Some(fill), Some('<' | '^' | '>')) => k += fill.len_utf8() + 1,
+                (Some('<' | '^' | '>'), _) => k += 1,
+                _ => {}
+            }
+            if matches!(at(k), Some('+' | '-')) {
+                k += 1;
+            }
+            if at(k) == Some('#') {
+                k += 1;
+            }
+            let mut width = true;
+            if at(k) == Some('0') {
+                k += 1;
+                if at(k) == Some('$') {
+                    k += 1;
+                    width = false;
+                }
+            }
+            if width {
+                k = count(k, &mut field).ok_or_else(|| field_at(open))?;
+            }
+            if at(k) == Some('.') {
+                k += 1;
+                k = if at(k) == Some('*') {
+                    k + 1
+                } else {
+                    count(k, &mut field).ok_or_else(|| field_at(open))?
+                };
+            }
+            k = match at(k) {
+                Some('x' | 'X') if value[k + 1..].starts_with('?') => k + 2,
+                Some('?') => k + 1,
+                _ => word(k).end,
+            };
+        }
+        k = space(k);
+        if at(k) != Some('}') {
+            return Err(field_at(open));
+        }
+        k += 1;
+        found.append(&mut field);
+    }
+    Ok(found)
+}
+
 /// The node builder: one walk over syn's tree, macro input read by its tier.
 struct Walk<'t> {
+    label: &'t str,
     text: &'t str,
     tokens: &'t [Tok],
     nodes: Vec<Data>,
@@ -1328,9 +1619,17 @@ struct Walk<'t> {
 }
 
 impl Walk<'_> {
-    /// A node over `at`, its start moved past its outer attributes.
+    /// A node over `at`, its start moved past its outer attributes. Panics on a range that
+    /// is empty or reversed: a call-site span reads as `0..0` and would place the node at
+    /// the start of the text.
     fn add(&mut self, kind: Kind, at: Range<usize>, parent: Option<usize>) -> usize {
         let at = self.past_attributes(at.start)..at.end;
+        if at.start >= at.end {
+            refuse(
+                self.label,
+                format!("a {kind:?} node over bytes {at:?}, no source range"),
+            );
+        }
         self.nodes.push(Data {
             kind,
             at,
@@ -1349,6 +1648,7 @@ impl Walk<'_> {
             rhs: None,
             expr: None,
             cond: None,
+            guard: None,
             body: None,
             else_body: None,
             pat: None,
@@ -1377,30 +1677,46 @@ impl Walk<'_> {
         match item {
             syn::Item::Fn(item) => return Some(self.fn_item(&item.sig, &item.block, parent)),
             syn::Item::Impl(item) => {
+                self.parts(parent, |found| {
+                    found.visit_generics(&item.generics);
+                    if let Some((path, _)) = &item.trait_ {
+                        found.visit_path(path);
+                    }
+                    found.visit_type(&item.self_ty);
+                });
                 for member in &item.items {
                     match member {
                         syn::ImplItem::Fn(member) => {
                             self.fn_item(&member.sig, &member.block, parent);
                         }
                         syn::ImplItem::Const(member) => {
+                            self.parts(parent, |found| found.visit_type(&member.ty));
                             self.expr(&member.expr, parent);
                         }
                         syn::ImplItem::Macro(member) => {
                             self.mac(&member.mac, parent);
                         }
-                        _ => {}
+                        member => self.parts(parent, |found| found.visit_impl_item(member)),
                     }
                 }
             }
             syn::Item::Trait(item) => {
+                self.parts(parent, |found| {
+                    found.visit_generics(&item.generics);
+                    for bound in &item.supertraits {
+                        found.visit_type_param_bound(bound);
+                    }
+                });
                 for member in &item.items {
                     match member {
-                        syn::TraitItem::Fn(member) => {
-                            if let Some(block) = &member.default {
+                        syn::TraitItem::Fn(member) => match &member.default {
+                            Some(block) => {
                                 self.fn_item(&member.sig, block, parent);
                             }
-                        }
+                            None => self.parts(parent, |found| found.visit_signature(&member.sig)),
+                        },
                         syn::TraitItem::Const(member) => {
+                            self.parts(parent, |found| found.visit_type(&member.ty));
                             if let Some((_, expr)) = &member.default {
                                 self.expr(expr, parent);
                             }
@@ -1408,7 +1724,7 @@ impl Walk<'_> {
                         syn::TraitItem::Macro(member) => {
                             self.mac(&member.mac, parent);
                         }
-                        _ => {}
+                        member => self.parts(parent, |found| found.visit_trait_item(member)),
                     }
                 }
             }
@@ -1418,13 +1734,17 @@ impl Walk<'_> {
                 }
             }
             syn::Item::Const(item) => {
+                self.parts(parent, |found| found.visit_type(&item.ty));
                 self.expr(&item.expr, parent);
             }
             syn::Item::Static(item) => {
+                self.parts(parent, |found| found.visit_type(&item.ty));
                 self.expr(&item.expr, parent);
             }
             syn::Item::Enum(item) => {
+                self.parts(parent, |found| found.visit_generics(&item.generics));
                 for variant in &item.variants {
+                    self.parts(parent, |found| found.visit_fields(&variant.fields));
                     if let Some((_, expr)) = &variant.discriminant {
                         self.expr(expr, parent);
                     }
@@ -1433,12 +1753,14 @@ impl Walk<'_> {
             syn::Item::Macro(item) => {
                 self.mac(&item.mac, parent);
             }
-            _ => {}
+            item => self.parts(parent, |found| found.visit_item(item)),
         }
         None
     }
 
-    /// A Fn node from its `fn` keyword to its body's close.
+    /// A Fn node from its `fn` keyword to its body's close; its signature's `PatParts`
+    /// (parameter patterns, the expression parts of its types) sit under it, as a closure's
+    /// do.
     fn fn_item(
         &mut self,
         sig: &syn::Signature,
@@ -1449,6 +1771,7 @@ impl Walk<'_> {
         let end = block.brace_token.span.close().byte_range().end;
         let id = self.add(Kind::Fn, start..end, parent);
         self.nodes[id].path = sig.ident.unraw().to_string();
+        self.parts(Some(id), |found| found.visit_signature(sig));
         self.nodes[id].body = Some(self.block(block, Some(id)));
         id
     }
@@ -1475,7 +1798,7 @@ impl Walk<'_> {
                 };
                 self.nodes[id].semi = true;
                 self.nodes[id].pat = Some(span_of(pat));
-                self.pat_lits(pat, id);
+                self.pat_nodes(&local.pat, id);
                 if let Some(init) = &local.init {
                     self.nodes[id].expr = Some(self.expr(&init.expr, Some(id)));
                     self.nodes[id].else_body = init
@@ -1483,6 +1806,13 @@ impl Walk<'_> {
                         .as_ref()
                         .map(|(_, block)| self.expr(block, Some(id)));
                 }
+                id
+            }
+            // A lone `;` parses as an empty verbatim expression, whose span is the call site:
+            // its statement sits on the semicolon and holds no expression.
+            syn::Stmt::Expr(syn::Expr::Verbatim(empty), Some(semi)) if empty.is_empty() => {
+                let id = self.add(Kind::Stmt, span_of(semi), Some(block));
+                self.nodes[id].semi = true;
                 id
             }
             syn::Stmt::Expr(expr, semi) => {
@@ -1556,11 +1886,15 @@ impl Walk<'_> {
                 }
                 self.nodes[id].list = self.exprs(&x.args, me);
             }
-            E::Cast(x) => self.nodes[id].expr = Some(self.expr(&x.expr, me)),
+            E::Cast(x) => {
+                self.nodes[id].expr = Some(self.expr(&x.expr, me));
+                self.parts(me, |found| found.visit_type(&x.ty));
+            }
             E::Closure(x) => {
                 for input in &x.inputs {
-                    self.pat_lits(input, id);
+                    self.pat_nodes(input, id);
                 }
+                self.parts(me, |found| found.visit_return_type(&x.output));
                 self.nodes[id].body = Some(self.expr(&x.body, me));
             }
             E::Const(x) => self.nodes[id].body = Some(self.block(&x.block, me)),
@@ -1570,7 +1904,7 @@ impl Walk<'_> {
             }
             E::ForLoop(x) => {
                 self.nodes[id].pat = Some(span_of(&*x.pat));
-                self.pat_lits(&x.pat, id);
+                self.pat_nodes(&x.pat, id);
                 self.nodes[id].expr = Some(self.expr(&x.expr, me));
                 self.nodes[id].body = Some(self.block(&x.body, me));
             }
@@ -1590,7 +1924,7 @@ impl Walk<'_> {
             }
             E::Let(x) => {
                 self.nodes[id].pat = Some(span_of(&*x.pat));
-                self.pat_lits(&x.pat, id);
+                self.pat_nodes(&x.pat, id);
                 self.nodes[id].expr = Some(self.expr(&x.expr, me));
             }
             E::Lit(x) => self.set_lit(id, &x.lit),
@@ -1605,10 +1939,18 @@ impl Walk<'_> {
             E::MethodCall(x) => {
                 self.nodes[id].receiver = Some(self.expr(&x.receiver, me));
                 self.nodes[id].path = x.method.unraw().to_string();
+                if let Some(generics) = &x.turbofish {
+                    self.parts(me, |found| {
+                        found.visit_angle_bracketed_generic_arguments(generics);
+                    });
+                }
                 self.nodes[id].list = self.exprs(&x.args, me);
             }
             E::Paren(x) => self.nodes[id].expr = Some(self.expr(&x.expr, me)),
-            E::Path(x) => self.nodes[id].path = path_text(&x.path),
+            E::Path(x) => {
+                self.nodes[id].path = path_text(&x.path);
+                self.parts(me, |found| found.visit_expr_path(x));
+            }
             E::Range(x) => {
                 self.opt_expr(x.start.as_deref(), me);
                 self.opt_expr(x.end.as_deref(), me);
@@ -1622,6 +1964,12 @@ impl Walk<'_> {
             E::Return(x) => self.nodes[id].expr = self.opt_expr(x.expr.as_deref(), me),
             E::Struct(x) => {
                 self.nodes[id].path = path_text(&x.path);
+                self.parts(me, |found| {
+                    if let Some(qself) = &x.qself {
+                        found.visit_qself(qself);
+                    }
+                    found.visit_path(&x.path);
+                });
                 for field in &x.fields {
                     let value = self.expr(&field.expr, me);
                     self.nodes[id].list.push(value);
@@ -1645,7 +1993,7 @@ impl Walk<'_> {
     }
 
     /// An Arm node; syn 3 holds a guard inside the pattern, so `pat` is the guarded pattern
-    /// and the guard is walked as an expression.
+    /// and the guard is the Arm's `guard`.
     fn arm(&mut self, arm: &syn::Arm, parent: usize) {
         let id = self.add(Kind::Arm, span_of(arm), Some(parent));
         let (pat, guard) = match &arm.pat {
@@ -1653,27 +2001,47 @@ impl Walk<'_> {
             pat => (pat, None),
         };
         self.nodes[id].pat = Some(span_of(pat));
-        self.pat_lits(pat, id);
-        self.opt_expr(guard, Some(id));
+        self.pat_nodes(pat, id);
+        self.nodes[id].guard = self.opt_expr(guard, Some(id));
         self.nodes[id].body = Some(self.expr(&arm.body, Some(id)));
     }
 
-    fn pat_lits(&mut self, pat: &syn::Pat, parent: usize) {
-        let mut found = PatLits(Vec::new());
-        found.visit_pat(pat);
-        for lit in found.0 {
-            let id = self.add(Kind::Lit, span_of(&lit), Some(parent));
+    fn pat_nodes(&mut self, pat: &syn::Pat, parent: usize) {
+        self.parts(Some(parent), |found| found.visit_pat(pat));
+    }
+
+    /// The `PatParts` that `visit` finds, as nodes under `parent`.
+    fn parts(&mut self, parent: Option<usize>, visit: impl FnOnce(&mut PatParts)) {
+        let mut found = PatParts::default();
+        visit(&mut found);
+        for lit in found.lits {
+            let id = self.add(Kind::Lit, span_of(&lit), parent);
             self.set_lit(id, &lit);
+        }
+        for mac in found.macros {
+            self.mac(&mac, parent);
         }
     }
 
     fn set_lit(&mut self, id: usize, lit: &syn::Lit) {
         let suffix = lit.suffix().to_string();
-        let (is_str, value) = match lit {
-            syn::Lit::Str(text) => (true, suffix.is_empty().then(|| text.value())),
-            _ => (false, None),
+        let cooked = suffix.is_empty();
+        let (string, is_str, value) = match lit {
+            syn::Lit::Str(text) => (true, true, cooked.then(|| text.value())),
+            syn::Lit::ByteStr(bytes) => (
+                true,
+                false,
+                cooked.then(|| String::from_utf8_lossy(&bytes.value()).into_owned()),
+            ),
+            syn::Lit::CStr(c) => (
+                true,
+                false,
+                cooked.then(|| String::from_utf8_lossy(c.value().to_bytes()).into_owned()),
+            ),
+            _ => (false, false, None),
         };
         self.nodes[id].lit = Some(Box::new(LitData {
+            string,
             is_str,
             value,
             suffix,
@@ -1711,11 +2079,13 @@ impl Walk<'_> {
                 self.nodes[id].input = Some(Input::Exprs);
                 self.nodes[id].list = self.exprs(&exprs, Some(id));
                 let nodes = &self.nodes;
-                let format = position
-                    .and_then(|at| nodes[id].list.get(at).copied())
-                    .filter(|&arg| nodes[arg].lit.as_ref().is_some_and(|lit| lit.is_str));
-                if let Some(format) = format {
-                    self.captures(format);
+                let format = position.and_then(|at| {
+                    let arg = nodes[id].list.get(at).copied()?;
+                    let is_str = nodes[arg].lit.as_ref().is_some_and(|lit| lit.is_str);
+                    is_str.then(|| (arg, named_args(&exprs[at + 1..])))
+                });
+                if let Some((format, named)) = format {
+                    self.captures(format, &named);
                 }
             }
             None => {
@@ -1728,72 +2098,67 @@ impl Walk<'_> {
         (self.seen, self.structured, self.in_macro) = outer;
     }
 
-    /// The inline captures of the format string `lit` (`{name}`, `{name:spec}`, a spec's
-    /// `name$` width or precision; never `{0}`, `{}`, `{{` or `1$`) as Path nodes under it,
-    /// each over its name's bytes.
-    fn captures(&mut self, lit: usize) {
-        let text = self.text;
+    /// The inline captures of the format string `lit` as Path nodes under it, read from its
+    /// cooked value by `format_captures`, each over the source bytes its name was spelled
+    /// with, escapes included; a name in `named` is an explicit argument and no capture.
+    /// Panics when the cooking here disagrees with syn's value, on a field that does not
+    /// parse, and on an argument name or named argument spelled outside ASCII: rustc matches
+    /// the two NFC-normalized, which the scan cannot do without a normalizer.
+    fn captures(&mut self, lit: usize, named: &[String]) {
         let at = self.nodes[lit].at.clone();
-        let src = &text[at.clone()];
-        let (Some(open), Some(close)) = (src.find('"'), src.rfind('"')) else {
+        if let Some(arg) = named.iter().find(|arg| !arg.is_ascii()) {
+            refuse(
+                self.label,
+                format!(
+                    "the format string on bytes {at:?} has the named argument `{arg}` \
+                     spelled outside ASCII"
+                ),
+            );
+        }
+        let Some(value) = self.nodes[lit]
+            .lit
+            .as_ref()
+            .and_then(|lit| lit.value.clone())
+        else {
             return;
         };
-        let raw = src.starts_with('r');
-        let body = &src[open + 1..close];
-        let base = at.start + open + 1;
-        let past = |k: usize| k + body[k..].chars().next().map_or(1, char::len_utf8);
-        let mut names = Vec::new();
-        let mut k = 0;
-        while k < body.len() {
-            let rest = &body[k..];
-            if rest.starts_with('\\') && !raw {
-                k = if rest.starts_with("\\u{") {
-                    rest.find('}').map_or(body.len(), |n| k + n + 1)
-                } else {
-                    past(k + 1)
-                };
-            } else if rest.starts_with("{{") || rest.starts_with("}}") {
-                k += 2;
-            } else if let Some(open) = rest.strip_prefix('{') {
-                let end = open
-                    .find(|c: char| !is_ident(c))
-                    .map_or(body.len(), |n| k + 1 + n);
-                let name = &body[k + 1..end];
-                if name.starts_with(|c: char| !c.is_ascii_digit())
-                    && name != "_"
-                    && matches!(body.as_bytes().get(end), Some(b'}' | b':'))
-                {
-                    names.push(base + k + 1..base + end);
-                }
-                if body.as_bytes().get(end) == Some(&b':') {
-                    // A width or precision named `ident$` is a capture too; a fill char is
-                    // followed by its alignment, never by `$`.
-                    let close = body[end..].find('}').map_or(body.len(), |n| end + n);
-                    let mut j = end + 1;
-                    while j < close {
-                        let run = body[j..close]
-                            .find(|c: char| !is_ident(c))
-                            .map_or(close, |n| j + n);
-                        if run == j {
-                            j = past(j);
-                            continue;
-                        }
-                        if body[run..].starts_with('$')
-                            && !body[j..].starts_with(|c: char| c.is_ascii_digit())
-                        {
-                            names.push(base + j..base + run);
-                        }
-                        j = run;
-                    }
-                }
-                k = end;
-            } else {
-                k = past(k);
-            }
+        let cooked = Cooked::of(&self.text[at.clone()], at.start);
+        if cooked.value != value {
+            refuse(
+                self.label,
+                format!(
+                    "the format string on bytes {at:?} cooks as {:?}, syn reads {value:?}",
+                    cooked.value
+                ),
+            );
         }
+        let names = format_captures(&value).unwrap_or_else(|field| {
+            // Every field starts at its `{`, so a lone `}` is the only fault spelled `}`.
+            let fault = match &value[field] {
+                "}" => "a lone `}`, which rustc rejects".to_string(),
+                field => format!("the field `{field}`, which does not parse"),
+            };
+            refuse(
+                self.label,
+                format!("the format string on bytes {at:?} holds {fault}"),
+            )
+        });
         for name in names {
-            let id = self.add(Kind::Path, name.clone(), Some(lit));
-            self.nodes[id].path = text[name].to_string();
+            if !value[name.clone()].is_ascii() {
+                refuse(
+                    self.label,
+                    format!(
+                        "the format string on bytes {at:?} captures `{}` spelled outside ASCII",
+                        &value[name]
+                    ),
+                );
+            }
+            if named.iter().any(|arg| *arg == value[name.clone()]) {
+                continue;
+            }
+            let source = cooked.starts[name.start]..cooked.ends[name.end - 1];
+            let id = self.add(Kind::Path, source, Some(lit));
+            self.nodes[id].path = value[name].to_string();
         }
     }
 
@@ -1834,7 +2199,7 @@ impl Walk<'_> {
                 }
                 TokenTree::Literal(literal) => {
                     let lit = syn::Lit::new(literal.clone());
-                    if let syn::Lit::Str(_) = lit {
+                    if let syn::Lit::Str(_) | syn::Lit::ByteStr(_) | syn::Lit::CStr(_) = lit {
                         let id = self.add(Kind::Lit, at.clone(), Some(parent));
                         self.set_lit(id, &lit);
                     }
@@ -1865,7 +2230,21 @@ impl Walk<'_> {
                     }
                     _ => operand = None,
                 },
-                TokenTree::Ident(ident) if is_keyword(ident) => operand = None,
+                // A jump keyword is kept as an unstructured node, so counts and absence
+                // checks see it while a read of its operand panics.
+                TokenTree::Ident(ident) if is_keyword(ident) => {
+                    let jump = match ident.to_string().as_str() {
+                        "return" => Some(Kind::Return),
+                        "break" => Some(Kind::Break),
+                        "continue" => Some(Kind::Continue),
+                        "yield" => Some(Kind::Yield),
+                        _ => None,
+                    };
+                    if let Some(kind) = jump {
+                        self.add(kind, at, Some(parent));
+                    }
+                    operand = None;
+                }
                 TokenTree::Ident(_) => {
                     (k, after_path) = self.shape_path(trees, k - 1, parent);
                     operand = Some(at.start);
@@ -1874,8 +2253,8 @@ impl Walk<'_> {
         }
     }
 
-    /// A `.` at `dot`, `k` past it: `.await`, `.name(..)`, a field or a tuple index (the
-    /// chain goes on), or a range's `..` (it ends).
+    /// A `.` at `dot`, `k` past it: `.await`, `.name(..)`, a field or a tuple index (an
+    /// unstructured Field node per member; the chain goes on), or a range's `..` (it ends).
     fn shape_dot(
         &mut self,
         trees: &[TokenTree],
@@ -1902,14 +2281,33 @@ impl Walk<'_> {
                         let at = start..args.span().byte_range().end;
                         let id = self.add(Kind::MethodCall, at, Some(parent));
                         self.nodes[id].path = method.unraw().to_string();
+                        self.turbofish_parts(trees, &[k + 1], id);
                         self.shape_args(args, id);
                         *operand = Some(start);
                         after + 1
                     }
-                    _ => k + 1,
+                    _ => {
+                        let end = method.span().byte_range().end;
+                        let id = self.add(Kind::Field, start..end, Some(parent));
+                        self.nodes[id].path = method.unraw().to_string();
+                        *operand = Some(start);
+                        k + 1
+                    }
                 }
             }
-            Some(TokenTree::Literal(_)) => k + 1,
+            // A tuple index; `x.0.1` lexes its members as the one float literal `0.1`.
+            Some(TokenTree::Literal(index)) => {
+                let (text, at) = (self.text, index.span().byte_range());
+                let mut end = at.start;
+                for member in text[at].split('.') {
+                    end += member.len();
+                    let id = self.add(Kind::Field, start..end, Some(parent));
+                    self.nodes[id].path = member.to_string();
+                    end += 1;
+                }
+                *operand = Some(start);
+                k + 1
+            }
             Some(TokenTree::Punct(punct)) if punct.as_char() == '.' => {
                 *operand = None;
                 k + 1
@@ -1931,18 +2329,27 @@ impl Walk<'_> {
         let start = first.span().byte_range().start;
         let mut end = first.span().byte_range().end;
         let mut segments = vec![first.unraw().to_string()];
-        let mut next = past_turbofish(trees, k + 1);
+        let mut fish = Vec::new();
+        let mut past = |at: usize| {
+            fish.push(at);
+            past_turbofish(trees, at)
+        };
+        let mut next = past(k + 1);
         while is_punct(trees.get(next), ':') && is_punct(trees.get(next + 1), ':') {
             match trees.get(next + 2) {
                 Some(TokenTree::Ident(segment)) if !is_keyword(segment) => {
                     segments.push(segment.unraw().to_string());
                     end = segment.span().byte_range().end;
-                    next = past_turbofish(trees, next + 3);
+                    next = past(next + 3);
                 }
                 _ => break,
             }
         }
         let path = segments.join("::");
+        // A turbofish after the last segment is part of the path's range, as syn spans it.
+        if fish.last().is_some_and(|&last| next > last) {
+            end = trees[next - 1].span().byte_range().end;
+        }
         if is_punct(trees.get(next), '!') {
             if path == "macro_rules" {
                 return ((next + 3).min(trees.len()), false);
@@ -1950,6 +2357,9 @@ impl Walk<'_> {
             if let Some(TokenTree::Group(input)) = trees.get(next + 1) {
                 let at = start..input.span().byte_range().end;
                 let id = self.add(Kind::Macro, at, Some(parent));
+                // A refusal in the generics names this path, which mac_input would set only after.
+                self.nodes[id].path = path.clone();
+                self.turbofish_parts(trees, &fish, id);
                 self.mac_input(id, path, input.stream());
                 return (next + 2, false);
             }
@@ -1962,20 +2372,55 @@ impl Walk<'_> {
                 let callee = self.add(Kind::Path, start..end, Some(id));
                 self.nodes[callee].path = path;
                 self.nodes[callee].callee = true;
+                self.turbofish_parts(trees, &fish, callee);
                 self.shape_args(args, id);
                 return (next + 1, false);
             }
         }
         let id = self.add(Kind::Path, start..end, Some(parent));
         self.nodes[id].path = path;
+        self.turbofish_parts(trees, &fish, id);
         (next, true)
+    }
+
+    /// The generic arguments of the `::<..>` at each index in `fish` (an index holding none
+    /// is skipped), walked for their parts under `parent` as the structured walk reads a
+    /// turbofish. Generics that do not parse refuse the scan, so no literal in them goes
+    /// unread.
+    fn turbofish_parts(&mut self, trees: &[TokenTree], fish: &[usize], parent: usize) {
+        for &at in fish {
+            let end = past_turbofish(trees, at);
+            if end == at {
+                continue;
+            }
+            let tokens: TokenStream = trees[at..end].iter().cloned().collect();
+            let Ok(generics) = syn::parse2::<syn::AngleBracketedGenericArguments>(tokens) else {
+                let line = self.text[..trees[at].span().byte_range().start]
+                    .matches('\n')
+                    .count()
+                    + 1;
+                refuse(
+                    self.label,
+                    format!(
+                        "line {line}: the generic arguments of `{}` in `{}!` input do not parse",
+                        self.nodes[parent].path,
+                        self.in_macro.as_deref().unwrap_or_default()
+                    ),
+                );
+            };
+            self.parts(Some(parent), |found| {
+                found.visit_angle_bracketed_generic_arguments(&generics);
+            });
+        }
     }
 
     /// A token-shape call's arguments, read as comma-separated expressions when the whole
     /// group parses so (generics, closures and nested groups intact). Otherwise the group
-    /// is split at its top-level commas: an argument that parses as one expression is
-    /// walked as one, any other is a Tokens node whose tokens are read by shape under it, so
-    /// a call inside it still counts.
+    /// is split at its top-level commas (`arg_slots`): an argument that parses as one
+    /// expression is walked as one, any other is a Tokens node whose tokens are read by
+    /// shape under it, so a call inside it still counts. One trailing comma is allowed; any
+    /// other empty argument refuses the scan, since dropping it would shift every later
+    /// position.
     fn shape_args(&mut self, args: &Group, call: usize) {
         if let Some(exprs) = macro_exprs(args.stream()) {
             let outer = std::mem::replace(&mut self.structured, true);
@@ -1984,11 +2429,15 @@ impl Walk<'_> {
             return;
         }
         let trees: Vec<TokenTree> = args.stream().into_iter().collect();
+        let mut slots = self.arg_slots(&trees, args, call);
+        if slots.last().is_some_and(|slot| slot.is_empty()) {
+            slots.pop();
+        }
+        if slots.iter().any(|slot| slot.is_empty()) {
+            self.refuse_args(args, call, "holds an empty argument");
+        }
         let mut ids = Vec::new();
-        for arg in trees
-            .split(|tree| is_punct(Some(tree), ','))
-            .filter(|arg| !arg.is_empty())
-        {
+        for arg in slots {
             let id = match one_expr(arg.iter().cloned().collect()) {
                 Some(expr) => {
                     let outer = std::mem::replace(&mut self.structured, true);
@@ -2007,6 +2456,124 @@ impl Walk<'_> {
             ids.push(id);
         }
         self.nodes[call].list = ids;
+    }
+
+    /// A token-shape call's argument tokens split at their top-level commas. A comma inside
+    /// a `::<..>`, a slot-leading `<..>` or the `|..|` of a closure that leads its slot,
+    /// follows an operator or leads another closure's body splits nothing;
+    /// a comma while another `<` of the slot is unclosed refuses the scan, since that `<`
+    /// may be a comparison or a type's generics (`x as M<A, B>`) and a wrong guess would
+    /// shift every later position.
+    fn arg_slots<'t>(
+        &self,
+        trees: &'t [TokenTree],
+        args: &Group,
+        call: usize,
+    ) -> Vec<&'t [TokenTree]> {
+        // A closure's head: borrows (`&`, `&mut`), then `async` and `move`, each optional.
+        let closure_head = |head: &[TokenTree]| {
+            let word =
+                |k: usize, w: &str| matches!(head.get(k), Some(TokenTree::Ident(i)) if i == w);
+            let mut k = 0;
+            while is_punct(head.get(k), '&') {
+                k += 1 + usize::from(word(k + 1, "mut"));
+            }
+            k += usize::from(word(k, "async"));
+            k += usize::from(word(k, "move"));
+            k == head.len()
+        };
+        let mut slots = Vec::new();
+        // `lead`: where a closure head may start, the slot's start or a closure body's start.
+        let (mut start, mut lead, mut k, mut open) = (0, 0, 0, 0usize);
+        while k < trees.len() {
+            k = match &trees[k] {
+                TokenTree::Punct(p) if p.as_char() == ',' => {
+                    if open > 0 {
+                        self.refuse_args(
+                            args,
+                            call,
+                            "holds a comma after a `<` that may open generics",
+                        );
+                    }
+                    slots.push(&trees[start..k]);
+                    start = k + 1;
+                    lead = start;
+                    k + 1
+                }
+                TokenTree::Punct(p) if p.as_char() == '<' && k == start => {
+                    past_tree_angles(trees, k)
+                }
+                TokenTree::Punct(p) if p.as_char() == '<' && !is_punct(trees.get(k + 1), '=') => {
+                    open += 1;
+                    k + 1
+                }
+                TokenTree::Punct(p)
+                    if p.as_char() == '>'
+                        && open > 0
+                        && !is_punct(trees.get(k - 1), '-')
+                        && !is_punct(trees.get(k - 1), '=') =>
+                {
+                    open -= 1;
+                    k + 1
+                }
+                // A joint `||` after a closure head is an empty parameter list, and the body
+                // after it may open another closure (`|| |a, b| a + b`).
+                TokenTree::Punct(p)
+                    if p.as_char() == '|'
+                        && p.spacing() == Spacing::Joint
+                        && is_punct(trees.get(k + 1), '|')
+                        && closure_head(&trees[lead..k]) =>
+                {
+                    lead = k + 2;
+                    lead
+                }
+                // A `|` joint with pattern punctuation (`|&a, &b|`) opens parameters too; any
+                // other joint `||` is a logical or, with no parameters to skip.
+                TokenTree::Punct(p)
+                    if p.as_char() == '|'
+                        && !(p.spacing() == Spacing::Joint && is_punct(trees.get(k + 1), '|'))
+                        && closure_head(&trees[lead..k]) =>
+                {
+                    lead = trees[k + 1..]
+                        .iter()
+                        .position(|tree| is_punct(Some(tree), '|'))
+                        .map_or(trees.len(), |n| k + n + 2);
+                    lead
+                }
+                // An operand is due after an operator (`=`, `=>`, a binary `&`, `|` or `||`,
+                // the arithmetic and `!` ones), so a closure head may start there.
+                TokenTree::Punct(p)
+                    if "=+-*/%^!".contains(p.as_char())
+                        || (p.as_char() == '>' && is_punct(trees.get(k.wrapping_sub(1)), '='))
+                        || (matches!(p.as_char(), '&' | '|') && !closure_head(&trees[lead..k])) =>
+                {
+                    let or = p.as_char() == '|'
+                        && p.spacing() == Spacing::Joint
+                        && is_punct(trees.get(k + 1), '|');
+                    lead = k + 1 + usize::from(or);
+                    lead
+                }
+                _ => past_turbofish(trees, k).max(k + 1),
+            };
+        }
+        slots.push(&trees[start..]);
+        slots
+    }
+
+    /// Refuses the scan over the token-shape call `call` whose arguments are `args`.
+    fn refuse_args(&self, args: &Group, call: usize, what: &str) -> ! {
+        let line = self.text[..args.span().byte_range().start]
+            .matches('\n')
+            .count()
+            + 1;
+        refuse(
+            self.label,
+            format!(
+                "line {line}: the call `{}(..)` in `{}!` input {what}",
+                self.nodes[call].path,
+                self.in_macro.as_deref().unwrap_or_default()
+            ),
+        );
     }
 }
 
@@ -2053,8 +2620,11 @@ impl<'s> Nodes<'s> {
     }
 
     /// The strict descendants of `outer` by the parent chain: neither `outer` nor an
-    /// ancestor sharing its range (the statement of a tail expression).
+    /// ancestor sharing its range (the statement of a tail expression). Panics, as `after`
+    /// and `before` do, on a node of another scan.
+    #[track_caller]
     pub(crate) fn within(&self, outer: &Node) -> Nodes<'s> {
+        same_scan(self.scan, outer.scan, "within");
         let id = outer.id;
         self.keep(format!("{} within {}", self.what, outer.place()), |node| {
             let mut up = node.data().parent;
@@ -2069,7 +2639,9 @@ impl<'s> Nodes<'s> {
     }
 
     /// Nodes that start at or past `node`'s end.
+    #[track_caller]
     pub(crate) fn after(&self, node: &Node) -> Nodes<'s> {
+        same_scan(self.scan, node.scan, "after");
         let end = node.at().end;
         self.keep(format!("{} after {}", self.what, node.place()), |n| {
             n.at().start >= end
@@ -2077,7 +2649,9 @@ impl<'s> Nodes<'s> {
     }
 
     /// Nodes that end at or before `node`'s start.
+    #[track_caller]
     pub(crate) fn before(&self, node: &Node) -> Nodes<'s> {
+        same_scan(self.scan, node.scan, "before");
         let start = node.at().start;
         self.keep(format!("{} before {}", self.what, node.place()), |n| {
             n.at().end <= start
@@ -2088,6 +2662,17 @@ impl<'s> Nodes<'s> {
     pub(crate) fn in_range(&self, range: Range<usize>) -> Nodes<'s> {
         self.keep(format!("{} in bytes {range:?}", self.what), |node| {
             range.start <= node.at().start && node.at().end <= range.end
+        })
+    }
+
+    /// The Try nodes whose `?` operator lies inside `range`, the one way to count a window's
+    /// `?`s: a Try starts at its operand, so a `?` applied to a block written before the
+    /// window's start still counts when the `?` itself sits inside it.
+    #[track_caller]
+    pub(crate) fn tries_in(&self, range: Range<usize>) -> Nodes<'s> {
+        let what = format!("{} of kind Try with its `?` in bytes {range:?}", self.what);
+        self.keep(what, |node| {
+            node.kind() == Kind::Try && range.contains(&node.question())
         })
     }
 
@@ -2257,10 +2842,11 @@ impl<'s> Node<'s> {
         &self.scan.text[self.at()]
     }
 
-    /// The canonical token text of `src()` (see `tokens`); a format capture's is its name.
+    /// The canonical token text of `src()` (see `tokens`); a format capture's is its name,
+    /// cooked.
     pub(crate) fn text(&self) -> String {
         if self.is_capture() {
-            return self.src().to_string();
+            return self.path().to_string();
         }
         self.scan.token_text(self.at())
     }
@@ -2269,6 +2855,21 @@ impl<'s> Node<'s> {
     #[track_caller]
     pub(crate) fn is(&self, code: &str) -> bool {
         self.scan.reads_as(&self.text(), code)
+    }
+
+    /// A Try's `?` operator, the last byte of its range whether read structured or by token
+    /// shape; panics when that byte is no `?`.
+    #[track_caller]
+    fn question(&self) -> usize {
+        let at = self.at().end - 1;
+        if self.scan.text.as_bytes()[at] != b'?' {
+            panic!(
+                "{}: {} does not end in its `?`",
+                self.scan.label,
+                self.place()
+            );
+        }
+        at
     }
 
     /// Whether this is a Path node read from a format string, its parent that literal.
@@ -2443,7 +3044,9 @@ impl<'s> Node<'s> {
         chain
     }
 
-    /// `chain()` by name: "await", "?", a method's name, ".field".
+    /// `chain()` by name: "await" for an Await, "?" for a Try, ".field" for a field access
+    /// and a method's name, which keeps its `r#` when it is a keyword (`r#await`), so only
+    /// an Await link reads "await" and only a Try link reads "?".
     #[track_caller]
     pub(crate) fn chain_names(&self) -> Vec<String> {
         self.chain()
@@ -2452,6 +3055,7 @@ impl<'s> Node<'s> {
                 Kind::Await => "await".to_string(),
                 Kind::Try => "?".to_string(),
                 Kind::Field => format!(".{}", link.name()),
+                _ if KEYWORDS.contains(&link.name()) => format!("r#{}", link.name()),
                 _ => link.name().to_string(),
             })
             .collect()
@@ -2469,6 +3073,16 @@ impl<'s> Node<'s> {
     #[track_caller]
     pub(crate) fn cond(&self) -> Option<Node<'s>> {
         self.get(self.structure("cond").cond)
+    }
+
+    /// An Arm's guard expression, None for an unguarded arm; panics naming any other kind.
+    #[track_caller]
+    pub(crate) fn guard(&self) -> Option<Node<'s>> {
+        let data = self.structure("guard");
+        if data.kind != Kind::Arm {
+            self.wrong_kind("guard", "no Arm");
+        }
+        self.get(data.guard)
     }
 
     /// The Block of an If (its then branch), a loop, an Async, Unsafe, Const or try block or
@@ -3910,6 +4524,80 @@ fn planted() {}
         assert_eq!(found("c::push_d"), ["r#push_c::<u8>::push_d"]);
         assert!(found("<u8>").is_empty() && found("r#").is_empty());
         assert_eq!(found("u8"), ["u8"]);
+        let uses = "use w::X::*;\nuse X::{A, B};\nfn t() {\n    let _ = X::A;\n    f::<X>();\n}\n";
+        let scan = Scan::file("t", uses);
+        let found = |needle: &str| -> Vec<&str> {
+            scan.idents(needle)
+                .iter()
+                .map(|at| &uses[at.clone()])
+                .collect()
+        };
+        assert_eq!(found("X::"), ["w::X::", "X::", "X::A"]);
+        assert_eq!(found("X::A"), ["X::A"]);
+        assert!(found("f::").is_empty());
+    }
+
+    /// A token-shape path or method call reads its turbofish's generic arguments for their
+    /// parts, as the structured walk does; generics that do not parse refuse the scan.
+    #[test]
+    fn token_shape_turbofish_arguments_are_read() {
+        let values = |code: &str| -> Vec<String> {
+            let scan = Scan::file("t", &format!("fn t() {{\n    {code}\n}}\n"));
+            scan.lits()
+                .iter()
+                .filter_map(|l| l.value().map(str::to_string))
+                .collect()
+        };
+        for code in [
+            "f::<{ b\"push\".len() }>();",
+            "m!(@ f::<{ b\"push\".len() }>());",
+            "m!(@ a::<{ b\"push\".len() }>::f());",
+            "m!(@ a::f::<{ b\"push\".len() }>());",
+            "m!(@ x.f::<{ b\"push\".len() }>());",
+            "m!(@ f::<{ b\"push\".len() }>);",
+        ] {
+            assert_eq!(values(code), ["push"], "{code}");
+        }
+        // A token-shape path's range takes in its own generics, as a structured one's does.
+        for (code, path, kind) in [
+            ("f::<{ b\"push\".len() }>();", "f", Kind::Call),
+            ("m!(@ f::<{ b\"push\".len() }>());", "f", Kind::Call),
+            ("m!(@ a::f::<{ b\"push\".len() }>());", "a::f", Kind::Call),
+            ("m!(@ f::<{ b\"push\".len() }>);", "f", Kind::Path),
+        ] {
+            let scan = Scan::file("t", &format!("fn t() {{\n    {code}\n}}\n"));
+            let p = scan
+                .nodes()
+                .kind(Kind::Path)
+                .filter(|p| p.path() == path && p.is_callee() == (kind == Kind::Call))
+                .expect_one();
+            assert_eq!(
+                (
+                    scan.lits().within(&p).len(),
+                    scan.lits().in_range(p.at()).len()
+                ),
+                (1, 1),
+                "{code}"
+            );
+            assert!(p.src().ends_with("}>"), "{code}: {}", p.src());
+        }
+        for (code, path) in [
+            ("m!(@ f::<a b>());", "f"),
+            ("m!(@ a::f::<a b>!());", "a::f"),
+        ] {
+            let refused = std::panic::catch_unwind(|| {
+                Scan::file("t", &format!("fn t() {{\n    {code}\n}}\n"));
+            });
+            assert_eq!(
+                refused
+                    .err()
+                    .and_then(|payload| payload.downcast_ref::<String>().cloned()),
+                Some(format!(
+                    "t: line 2: the generic arguments of `{path}` in `m!` input do not parse"
+                )),
+                "unparsed generic arguments must refuse: {code}"
+            );
+        }
     }
 
     /// `within` keeps the strict descendants by the parent chain: a tail expression's
@@ -3941,7 +4629,7 @@ fn planted() {}
     /// node, a comparand ahead of an `assert_eq!` message included.
     #[test]
     fn format_captures_are_paths_inside_their_literal() {
-        let text = "fn t() {\n    format!(\"{a} {b:?} {0} {} {{c}} {_}\", x);\n    write!(w, \"{d:>4}\");\n    assert_eq!(e, 1, \"{f}\");\n    let s = \"{g}\";\n    m!(\"{h}\");\n    println!(\"{}\", \"{i}\");\n    std::println!(r#\"{j}\"#);\n}\n";
+        let text = "fn t() {\n    format!(\"{a} {b:?} {0} {} {{c}} {:_<3}\", x);\n    write!(w, \"{d:>4}\");\n    assert_eq!(e, 1, \"{f}\");\n    let s = \"{g}\";\n    m!(\"{h}\");\n    println!(\"{}\", \"{i}\");\n    std::println!(r#\"{j}\"#);\n}\n";
         let scan = Scan::file("t", text);
         let captured: Vec<&str> = scan
             .nodes()
@@ -3959,7 +4647,7 @@ fn planted() {}
         assert!(a.is("a") && !a.is_callee());
         assert_eq!(
             a.parent().and_then(|lit| lit.value()),
-            Some("{a} {b:?} {0} {} {{c}} {_}")
+            Some("{a} {b:?} {0} {} {{c}} {:_<3}")
         );
         assert_eq!(a.stmt().map(|s| s.kind()), Some(Kind::Stmt));
         assert_eq!(&text[scan.paths("d").expect_one().at()], "d");
@@ -4225,55 +4913,702 @@ fn planted() {}
         assert_eq!(&scan.text()[p[0].clone()], "p");
     }
 
-    /// Threads racing on one text build it once and share the result, which `index` then
-    /// serves; a refusal is kept the same way.
+    /// Threads racing `index_with` on one text run its builder once, inside the slot's cell,
+    /// and share the result, which `index` then serves; a refusal is kept the same way and
+    /// served later without a build.
     #[test]
     fn a_text_is_built_once_across_racing_threads() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        let text = "fn built_once_across_racing_threads() {}\n";
         let threads = 8;
-        let builds = AtomicUsize::new(0);
-        let barrier = std::sync::Barrier::new(threads);
-        let build = |slot: &Slot, key: Arc<str>| {
-            slot.get_or_init(|| {
-                builds.fetch_add(1, SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                build_index(key).map(Arc::new)
-            })
-            .clone()
-        };
-        let got: Vec<_> = std::thread::scope(|scope| {
-            let runs: Vec<_> = (0..threads)
-                .map(|_| {
-                    scope.spawn(|| {
-                        barrier.wait();
-                        let (key, slot) = slot_of(text);
-                        build(&slot, key)
+        let race = |text: &str| {
+            let builds = AtomicUsize::new(0);
+            let barrier = std::sync::Barrier::new(threads);
+            let got: Vec<_> = std::thread::scope(|scope| {
+                let runs: Vec<_> = (0..threads)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            index_with(text, |key| {
+                                builds.fetch_add(1, SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                                build_index(key)
+                            })
+                        })
                     })
-                })
-                .collect();
-            runs.into_iter().map(|run| run.join().unwrap()).collect()
-        });
-        assert_eq!(builds.load(SeqCst), 1);
+                    .collect();
+                runs.into_iter().map(|run| run.join().unwrap()).collect()
+            });
+            (builds.load(SeqCst), got)
+        };
+        let text = "fn built_once_across_racing_threads() {}\n";
+        let (builds, got) = race(text);
+        assert_eq!(builds, 1);
         let first = got[0].as_ref().unwrap();
         assert!(got
             .iter()
             .all(|one| Arc::ptr_eq(one.as_ref().unwrap(), first)));
         assert!(Arc::ptr_eq(&index("t", text), first));
-        // Control: a slot per thread builds once per thread, so the count tells them apart.
-        builds.store(0, SeqCst);
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    barrier.wait();
-                    build(&Slot::default(), Arc::from(text))
-                });
-            }
-        });
-        assert_eq!(builds.load(SeqCst), threads);
         let refused = "fn refused_once_across_racing_threads(";
-        let first = index_of(refused).err().unwrap();
-        assert!(matches!(slot_of(refused).1.get(), Some(Err(kept)) if *kept == first));
+        let (builds, got) = race(refused);
+        assert_eq!(builds, 1);
+        let kept = got[0].as_ref().err().unwrap();
+        assert!(got.iter().all(|one| one.as_ref().err() == Some(kept)));
+        let served = index_with(refused, |_| panic!("the kept refusal was built again"));
+        assert_eq!(served.err().as_ref(), Some(kept));
+    }
+
+    /// In token-shape input a jump keyword is an unstructured node over the keyword, and a
+    /// field or tuple index an unstructured Field node per member that its chain goes on
+    /// past; a structure read on either panics.
+    #[test]
+    fn token_shape_keeps_jump_keywords_and_members() {
+        let scan = Scan::file(
+            "t",
+            "fn t() {\n    m! { return x; break 'a; continue; yield y; if c {} }\n    m! { a.b; c.0; d.1.2; e.f.g(); h.i? }\n}\n",
+        );
+        let tier2 = Seen::MacroTokens;
+        let jumps: Vec<_> = scan
+            .nodes()
+            .filter(|n| {
+                matches!(
+                    n.kind(),
+                    Kind::Return | Kind::Break | Kind::Continue | Kind::Yield
+                )
+            })
+            .iter()
+            .map(|n| (n.kind(), n.src(), n.seen()))
+            .collect();
+        assert_eq!(
+            jumps,
+            [
+                (Kind::Return, "return", tier2),
+                (Kind::Break, "break", tier2),
+                (Kind::Continue, "continue", tier2),
+                (Kind::Yield, "yield", tier2),
+            ]
+        );
+        assert!(scan.nodes().kind(Kind::If).is_empty());
+        let fields: Vec<_> = scan
+            .nodes()
+            .kind(Kind::Field)
+            .iter()
+            .map(|n| (n.path(), n.src(), n.seen()))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("b", "a.b", tier2),
+                ("0", "c.0", tier2),
+                ("2", "d.1.2", tier2),
+                ("1", "d.1", tier2),
+                ("f", "e.f", tier2),
+                ("i", "h.i", tier2),
+            ]
+        );
+        assert_eq!(scan.methods("g").expect_one().src(), "e.f.g()");
+        assert_eq!(scan.nodes().kind(Kind::Try).expect_one().src(), "h.i?");
+        let ret = scan.nodes().kind(Kind::Return).expect_one();
+        let field = scan.nodes().kind(Kind::Field).expect_first();
+        for msg in [panic_text(|| ret.expr()), panic_text(|| field.expr())] {
+            assert!(
+                msg.starts_with("t: `expr()` on the ") && msg.contains("token shape from `m!`"),
+                "{msg}"
+            );
+        }
+    }
+
+    /// An Arm's guard is its own node under the Arm, apart from the pattern.
+    #[test]
+    fn arm_guards_are_read_apart_from_their_pattern() {
+        let scan = Scan::file(
+            "t",
+            "fn t() {\n    match x {\n        A(v) if v > 1 => f(v),\n        _ => g(),\n    }\n}\n",
+        );
+        let arms = scan.nodes().kind(Kind::Arm);
+        let (guarded, plain) = (arms.expect_first(), arms.last().unwrap());
+        assert_eq!(guarded.pat(), Some(tokens("A(v)")));
+        let guard = guarded.guard().unwrap();
+        assert_eq!((guard.kind(), guard.src()), (Kind::Binary, "v > 1"));
+        assert_eq!(guard.parent(), Some(guarded));
+        assert!(plain.guard().is_none());
+        assert_eq!(
+            panic_text(|| scan.calls("f").expect_one().guard()),
+            "t: `guard()` on the Call on line 3, which is no Arm"
+        );
+    }
+
+    /// `lits()` holds every string-like literal, patterns and both macro tiers included,
+    /// each cooked; only a `".."` or `r".."` literal is read as a format string.
+    #[test]
+    fn lits_select_every_string_like_literal() {
+        let bs = '\\';
+        let text = format!(
+            "fn t() {{\n    a(\"s\", r\"r\", b\"b{bs}xff\", br\"br\", c\"c\", cr\"cr\", 'q', b'z', 1, \"x\"sfx);\n    if let b\"pat\" = y {{}}\n    m! {{ k => b\"tb\"; c\"tc\" }}\n}}\n"
+        );
+        let scan = Scan::file("t", &text);
+        let got: Vec<_> = scan
+            .lits()
+            .iter()
+            .map(|l| (l.value().map(str::to_string), l.suffix(), l.seen()))
+            .collect();
+        let (code, tier2) = (Seen::Code, Seen::MacroTokens);
+        let some = |s: &str| Some(s.to_string());
+        let lossy = format!("b{}", char::REPLACEMENT_CHARACTER);
+        assert_eq!(
+            got,
+            [
+                (some("s"), "", code),
+                (some("r"), "", code),
+                (some(&lossy), "", code),
+                (some("br"), "", code),
+                (some("c"), "", code),
+                (some("cr"), "", code),
+                (None, "sfx", code),
+                (some("pat"), "", code),
+                (some("tb"), "", tier2),
+                (some("tc"), "", tier2),
+            ]
+        );
+        let typed = Scan::file(
+            "t",
+            concat!(
+                "fn f(_: [u8; b\"p\".len()]) -> [u8; b\"r\".len()] {\n",
+                "    let _: [u8; b\"l\".len()] = g::<{ b\"t\".len() }>();\n",
+                "    let _ = |_: [u8; b\"c\".len()]| x as [u8; b\"a\".len()];\n",
+                "}\n",
+                "struct S { f: [u8; b\"s\".len()], g: [u8; n!()] }\n",
+                "const K: [u8; b\"k\".len()] = [0; 1];\n",
+                "static T: [u8; b\"u\".len()] = [0; 1];\n",
+                "impl Tr<{ b\"h\".len() }> for S {\n",
+                "    type A = [u8; b\"w\".len()];\n",
+                "    const C: [u8; b\"i\".len()] = [];\n",
+                "}\n",
+                "trait Q: Tr<{ b\"e\".len() }> {\n",
+                "    fn f(_: [u8; b\"y\".len()]);\n",
+                "    const D: [u8; b\"j\".len()];\n",
+                "    type B: Tr<{ b\"b\".len() }>;\n",
+                "}\n",
+                "enum E { V([u8; b\"v\".len()]) }\n",
+                "fn g() {\n",
+                "    let _ = || -> [u8; b\"o\".len()] { x };\n",
+                "    x.m::<{ b\"m\".len() }>();\n",
+                "    let _ = S::<{ b\"q\".len() }> {};\n",
+                "}\n",
+            ),
+        );
+        let values: Vec<_> = typed.lits().iter().filter_map(|l| l.value()).collect();
+        assert_eq!(
+            values,
+            [
+                "p", "r", "l", "t", "c", "a", "s", "k", "u", "h", "w", "i", "e", "y", "j", "b",
+                "v", "o", "m", "q"
+            ]
+        );
+        typed.macros("n").expect_one();
+        let bytes = Scan::file("t", "fn t() {\n    format!(b\"{x}\", c\"{y}\");\n}\n");
+        assert_eq!(bytes.lits().len(), 2);
+        assert!(bytes.nodes().kind(Kind::Path).is_empty());
+    }
+
+    /// A lone `;` is a statement over its semicolon with no expression, whatever precedes
+    /// the fn; no node's range is empty or reversed.
+    #[test]
+    fn a_lone_semicolon_is_a_statement_on_itself() {
+        for (label, text) in [
+            ("t", "fn t() {\n    a();\n    ;\n}\n"),
+            ("ws", "\n\n    fn t() { a(); ; }\n"),
+            ("doc", "//! inner\nfn t() { a(); ; }\n"),
+        ] {
+            let scan = Scan::file(label, text);
+            let stmts = scan.nodes().kind(Kind::Fn).expect_one().stmts();
+            let got: Vec<_> = stmts
+                .iter()
+                .map(|s| (s.kind(), s.src(), s.has_semi()))
+                .collect();
+            assert_eq!(
+                got,
+                [(Kind::Stmt, "a();", true), (Kind::Stmt, ";", true)],
+                "{label}"
+            );
+            let empty = stmts.last().unwrap();
+            assert!(empty.expr().is_none(), "{label}");
+            assert_eq!(scan.nodes().in_range(empty.at()).len(), 1, "{label}");
+            assert_eq!(
+                scan.calls("a").expect_one().stmt(),
+                stmts.first(),
+                "{label}"
+            );
+            assert!(
+                scan.nodes().iter().all(|n| n.at().start < n.at().end),
+                "{label}"
+            );
+        }
+        let mut walk = Walk {
+            label: "w",
+            text: "x",
+            tokens: &[],
+            nodes: Vec::new(),
+            seen: Seen::Code,
+            structured: true,
+            in_macro: None,
+        };
+        assert_eq!(
+            panic_text(|| walk.add(Kind::Path, 0..0, None)),
+            "w: a Path node over bytes 0..0, no source range"
+        );
+        let (start, end) = (1, 0);
+        let reversed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            walk.add(Kind::Path, start..end, None)
+        }));
+        assert_eq!(
+            reversed
+                .err()
+                .and_then(|payload| payload.downcast_ref::<String>().cloned()),
+            Some("w: a Path node over bytes 1..0, no source range".to_string()),
+            "a reversed range must refuse"
+        );
+    }
+
+    /// Captures read the cooked value by the std::fmt grammar, each spanning the source
+    /// spelling of its name, escapes included. A name follows Rust's identifier rules (a
+    /// no-break space after it is format white space), and an explicit named argument
+    /// is no capture.
+    #[test]
+    fn format_captures_follow_the_fmt_grammar_over_the_cooked_value() {
+        let bs = '\\';
+        let nbsp = char::from_u32(0xa0).unwrap();
+        let captured = |format: &str| {
+            let scan = Scan::file("t", &format!("fn t() {{\n    format!({format});\n}}\n"));
+            let names: Vec<(String, String)> = scan
+                .nodes()
+                .kind(Kind::Path)
+                .filter(|p| p.is_capture())
+                .iter()
+                .map(|p| (p.path().to_string(), p.src().to_string()))
+                .collect();
+            names
+        };
+        let plain = |names: &[&str]| -> Vec<(String, String)> {
+            names
+                .iter()
+                .map(|n| (n.to_string(), n.to_string()))
+                .collect()
+        };
+        for (format, want) in [
+            (format!("\"[{bs}x7btoken}}]\""), plain(&["token"])),
+            (format!("\"[{{token{bs}x3a>w$}}]\""), plain(&["token", "w"])),
+            ("\"[{token }]\"".to_string(), plain(&["token"])),
+            ("\"[{token:0w$}]\"".to_string(), plain(&["token", "w"])),
+            ("\"{x:w$ }\"".to_string(), plain(&["x", "w"])),
+            ("\"{v:+0w$}\"".to_string(), plain(&["v", "w"])),
+            ("\"{v:#0w$x}\"".to_string(), plain(&["v", "w"])),
+            ("\"{v:*>0w$}\"".to_string(), plain(&["v", "w"])),
+            ("\"{x:.p$}\"".to_string(), plain(&["x", "p"])),
+            (
+                format!("\"{bs}x7bGH_NETWORK_TIMEOUT:?}}\""),
+                plain(&["GH_NETWORK_TIMEOUT"]),
+            ),
+            (
+                "\"{:0$} {:1$} {0:.0$} {:w>5} {{x}} {:_<3} { :?} {} {:x} {:.*}\", a, b".to_string(),
+                plain(&[]),
+            ),
+            ("\"{x :?}\"".to_string(), plain(&["x"])),
+            ("\"{x  :w$}\"".to_string(), plain(&["x", "w"])),
+            (
+                format!("\"{{{bs}x74oken}} {{{bs}u{{77}}}}\""),
+                vec![
+                    ("token".to_string(), format!("{bs}x74oken")),
+                    ("w".to_string(), format!("{bs}u{{77}}")),
+                ],
+            ),
+            (format!("\"{{a}}{bs}\n        {{b}}\""), plain(&["a", "b"])),
+            (format!("\"{{token{bs}u{{a0}}}}\""), plain(&["token"])),
+            (format!("\"{{token{nbsp}}}\""), plain(&["token"])),
+            (
+                "\"{x} {y} {:w$} {v:.p$}\", 1, x = 0, w = 3, p = 2".to_string(),
+                plain(&["y", "v"]),
+            ),
+            ("\"{x}\", <T>::x = 0".to_string(), plain(&["x"])),
+        ] {
+            assert_eq!(captured(&format), want, "{format}");
+        }
+        let scan = Scan::file(
+            "t",
+            &format!("fn t() {{\n    format!(\"{{{bs}x74oken}}\");\n}}\n"),
+        );
+        let token = scan.paths("token").expect_one();
+        assert_eq!(
+            (token.text(), token.is("token")),
+            ("token".to_string(), true)
+        );
+        let idents = scan.idents("token");
+        assert_eq!(idents, [token.at()]);
+    }
+
+    /// `within`, `after`, `before` and `ordered` refuse a node or selection of another scan,
+    /// pointing at their caller.
+    #[test]
+    fn selections_refuse_a_node_of_another_scan() {
+        let a = Scan::file("a", "fn t() {\n    f(x);\n}\n");
+        let b = Scan::file("b", "fn t() {\n    f(x);\n}\n");
+        let f = b.calls("f").expect_one();
+        for (query, msg) in [
+            ("within", panic_text(|| a.nodes().within(&f))),
+            ("after", panic_text(|| a.nodes().after(&f))),
+            ("before", panic_text(|| a.nodes().before(&f))),
+            ("ordered", panic_text(|| a.ordered(&[&b.calls("f")]))),
+        ] {
+            assert_eq!(
+                msg,
+                format!("a: `{query}()` was handed a node or selection of another scan, `b`")
+            );
+        }
+        let line = line!() + 1;
+        let at = panic_at(|| a.nodes().within(&f));
+        assert_eq!(at, (file!().to_string(), line));
+        let own = a.calls("f").expect_one();
+        assert_eq!(a.nodes().within(&own).len(), 2);
+        assert!(a.ordered(&[&a.calls("f"), &a.paths("x")]));
+        for msg in [
+            panic_text(|| a.ordered(&[&a.calls("missing"), &b.calls("f")])),
+            panic_text(|| a.ordered(&[&a.paths("x"), &a.calls("f"), &b.calls("f")])),
+        ] {
+            assert_eq!(
+                msg,
+                "a: `ordered()` was handed a node or selection of another scan, `b`"
+            );
+        }
+        assert!(!a.ordered(&[&a.calls("missing"), &a.calls("f")]));
+        assert!(!a.ordered(&[&a.paths("x"), &a.calls("f")]));
+    }
+
+    /// `tries_in` places a Try at its `?`: a `?` applied to a block counts in a window that
+    /// opens inside the block, which the Try's own start lies before; only Trys of the
+    /// selection count, read structured and by token shape alike.
+    #[test]
+    fn tries_are_placed_at_their_question_mark() {
+        let scan = Scan::file(
+            "t",
+            "fn t() {\n    { push().await?; Err::<(), E>(e) }?;\n    c()?;\n    m! { @ { d() }? f(x?) }\n}\n",
+        );
+        let push = scan.calls("push").expect_one();
+        let c = scan.calls("c").expect_one();
+        let window = push.at().end..c.at().start;
+        let got: Vec<_> = scan
+            .nodes()
+            .tries_in(window.clone())
+            .iter()
+            .map(|t| t.src())
+            .collect();
+        assert_eq!(
+            got,
+            ["{ push().await?; Err::<(), E>(e) }?", "push().await?"]
+        );
+        assert!(scan.nodes().kind(Kind::Try).in_range(window).is_empty());
+        let rest: Vec<_> = scan
+            .nodes()
+            .tries_in(c.at().end..scan.text().len())
+            .iter()
+            .map(|t| (t.src(), t.seen()))
+            .collect();
+        let tier2 = Seen::MacroTokens;
+        assert_eq!(
+            rest,
+            [("c()?", Seen::Code), ("{ d() }?", tier2), ("x?", tier2)]
+        );
+        assert!(scan.nodes().tries_in(c.at()).is_empty());
+        assert!(scan.calls("c").tries_in(0..scan.text().len()).is_empty());
+        let all = scan.nodes().tries_in(0..scan.text().len());
+        assert_eq!(all.len(), scan.nodes().kind(Kind::Try).len());
+        let mut bent = Scan::file("b", "fn t() {\n    a()?;\n}\n");
+        let try_id = (0..bent.nodes.len())
+            .find(|&id| bent.nodes[id].kind == Kind::Try)
+            .unwrap();
+        bent.nodes[try_id].at.end -= 1;
+        assert_eq!(
+            panic_text(|| bent.nodes().tries_in(0..bent.text().len())),
+            "b: the Try on line 2 does not end in its `?`"
+        );
+    }
+
+    /// A method named by a raw keyword keeps its `r#` in `chain_names()`, so it never reads
+    /// as an Await; a raw method name that is no keyword reads plain, and the name queries
+    /// still read every method without its `r#`.
+    #[test]
+    fn chain_names_tell_raw_keyword_methods_from_awaits() {
+        let scan = Scan::file(
+            "t",
+            "fn t() {\n    a().r#await()?;\n    b().await?;\n    c().r#match().r#map_err(e);\n}\n",
+        );
+        let names = |f: &str| scan.calls(f).expect_one().chain_names();
+        assert_eq!(names("a"), ["r#await", "?"]);
+        assert_eq!(names("b"), ["await", "?"]);
+        assert_eq!(names("c"), ["r#match", "map_err"]);
+        assert_eq!(scan.methods("await").expect_one().src(), "a().r#await()");
+    }
+
+    /// A macro in pattern position is a Macro node under the pattern's owner whose input is
+    /// read as any macro's, so its literals, calls and paths count.
+    #[test]
+    fn pattern_macros_read_their_input() {
+        let scan = Scan::file(
+            "t",
+            "fn t() {\n    if let argv_pat!(&[\"push\", ..]) = extra { run(extra); }\n    match x { p!(@ \"tk\" g(y)) => {} Some(q!(h(z))) => {} _ => {} }\n    let r!(\"lt\") = w;\n}\n",
+        );
+        let lits: Vec<_> = scan
+            .lits()
+            .iter()
+            .map(|l| (l.value(), l.seen(), l.in_macro()))
+            .collect();
+        assert_eq!(
+            lits,
+            [
+                (Some("push"), Seen::MacroExprs, Some("argv_pat")),
+                (Some("tk"), Seen::MacroTokens, Some("p")),
+                (Some("lt"), Seen::MacroExprs, Some("r")),
+            ]
+        );
+        assert_eq!(scan.calls("g").expect_one().seen(), Seen::MacroTokens);
+        assert_eq!(scan.calls("h").expect_one().seen(), Seen::MacroExprs);
+        assert_eq!((scan.paths("y").len(), scan.paths("z").len()), (1, 1));
+        let arm = scan.nodes().kind(Kind::Arm).expect_first();
+        assert_eq!(scan.macros("p").expect_one().parent(), Some(arm));
+        let local = scan.nodes().kind(Kind::Local).expect_one();
+        assert_eq!(scan.macros("r").expect_one().parent(), Some(local));
+    }
+
+    /// A node whose range ends inside a flat token reads that token's part in `text()`: a
+    /// tuple field split out of the float `1.2` is what its source spells.
+    #[test]
+    fn split_tokens_read_as_their_spelled_part() {
+        let scan = Scan::file("t", "fn t() {\n    m! { @ d.1.2 }\n}\n");
+        let field = |member: &str| {
+            let fields = scan.nodes().kind(Kind::Field);
+            fields.filter(|f| f.path() == member).expect_one()
+        };
+        let inner = field("1");
+        assert_eq!((inner.src(), inner.text()), ("d.1", tokens("d.1")));
+        assert!(inner.is("d.1"));
+        assert!(!inner.is("d."));
+        let outer = field("2");
+        assert_eq!(outer.src(), "d.1.2");
+        assert!(outer.is("d.1.2"));
+    }
+
+    /// A token-shape call with an empty argument other than one trailing slot refuses the
+    /// scan, naming the call and its macro.
+    #[test]
+    fn token_shape_calls_refuse_an_empty_argument() {
+        for call in ["f(x,,y)", "f(,@ x)", "f(@ x,,)", "f(,)"] {
+            let text = format!("fn t() {{\n    m!(@ {call});\n}}\n");
+            assert_eq!(
+                panic_text(|| Scan::file("t", &text)),
+                "t: line 2: the call `f(..)` in `m!` input holds an empty argument",
+                "{call}"
+            );
+        }
+        let scan = Scan::file("t", "fn t() {\n    m!(@ f(@ x, y,) g());\n}\n");
+        let f = scan.calls("f").expect_one();
+        let args: Vec<_> = f.args().iter().map(|a| (a.kind(), a.src())).collect();
+        assert_eq!(args, [(Kind::Tokens, "@ x"), (Kind::Path, "y")]);
+        assert!(scan.calls("g").expect_one().args().is_empty());
+    }
+
+    /// A token-shape call splits its arguments at top-level commas only: never inside a
+    /// turbofish, a leading qualified path or a closure's parameters. A comma while
+    /// another `<` of its slot is open refuses the scan, naming the call and its macro.
+    #[test]
+    fn token_shape_calls_split_at_top_level_commas() {
+        let slots = |call: &str| {
+            let text = format!("fn t() {{\n    m!(@ {call});\n}}\n");
+            let scan = Scan::file("t", &text);
+            let f = scan.calls("f").expect_one();
+            let args: Vec<_> = f
+                .args()
+                .iter()
+                .map(|a| (a.kind(), a.src().to_string()))
+                .collect();
+            args
+        };
+        let two = |kind: Kind, first: &str| {
+            vec![(kind, first.to_string()), (Kind::Tokens, "@v".to_string())]
+        };
+        for (call, want) in [
+            ("f(pair::<A, B>(), @v)", two(Kind::Call, "pair::<A, B>()")),
+            ("f(pair::<A, B>(), @v,)", two(Kind::Call, "pair::<A, B>()")),
+            (
+                "f(<M<A, B> as Tr>::new(), @v)",
+                two(Kind::Call, "<M<A, B> as Tr>::new()"),
+            ),
+            ("f(|a, b| a + b, @v)", two(Kind::Closure, "|a, b| a + b")),
+            (
+                "f(|&a, &b| a + b, @v)",
+                two(Kind::Closure, "|&a, &b| a + b"),
+            ),
+            ("f(|| a, @v)", two(Kind::Closure, "|| a")),
+            (
+                "f(|| |a, b| a + b, @v)",
+                two(Kind::Closure, "|| |a, b| a + b"),
+            ),
+            (
+                "f(move || |a, b| a, @v)",
+                two(Kind::Closure, "move || |a, b| a"),
+            ),
+            (
+                "f(|x| |a, b| a + x, @v)",
+                two(Kind::Closure, "|x| |a, b| a + x"),
+            ),
+            ("f(move |a, b| a, @v)", two(Kind::Closure, "move |a, b| a")),
+            (
+                "f(async move |a, b| a, @v)",
+                two(Kind::Closure, "async move |a, b| a"),
+            ),
+            (
+                "f(&|a: i32, b: i32| a + b, @v)",
+                two(Kind::Reference, "&|a: i32, b: i32| a + b"),
+            ),
+            (
+                "f(&mut |a, b| a + b, @v)",
+                two(Kind::Reference, "&mut |a, b| a + b"),
+            ),
+            ("f(&&|a, b| a, @v)", two(Kind::Reference, "&&|a, b| a")),
+            ("f(x as Vec<u8>, @v)", two(Kind::Cast, "x as Vec<u8>")),
+            ("f(a <= b, @v)", two(Kind::Binary, "a <= b")),
+            ("f(a > b, @v)", two(Kind::Binary, "a > b")),
+            ("f(a || b, @v)", two(Kind::Binary, "a || b")),
+            ("f(a | b, @v)", two(Kind::Binary, "a | b")),
+            (
+                "f(handler = |a, b| a + b, @v)",
+                two(Kind::Assign, "handler = |a, b| a + b"),
+            ),
+            ("f(x || |a, b| a, @v)", two(Kind::Binary, "x || |a, b| a")),
+            ("f(x | |a, b| a, @v)", two(Kind::Binary, "x | |a, b| a")),
+            ("f(x && |a, b| a, @v)", two(Kind::Binary, "x && |a, b| a")),
+            ("f(x & |a, b| a, @v)", two(Kind::Binary, "x & |a, b| a")),
+            ("f(x + |a, b| a, @v)", two(Kind::Binary, "x + |a, b| a")),
+            ("f(x != |a, b| a, @v)", two(Kind::Binary, "x != |a, b| a")),
+            ("f(!|a, b| a, @v)", two(Kind::Unary, "!|a, b| a")),
+            ("f(k => |a, b| a, @v)", two(Kind::Tokens, "k => |a, b| a")),
+        ] {
+            assert_eq!(slots(call), want, "{call}");
+        }
+        for call in ["f(x as M<A, B>, @v)", "f(a < b, c > d, @v)"] {
+            let text = format!("fn t() {{\n    m!(@ {call});\n}}\n");
+            assert_eq!(
+                panic_text(|| Scan::file("t", &text)),
+                "t: line 2: the call `f(..)` in `m!` input holds a comma after a `<` that may open generics",
+                "{call}"
+            );
+        }
+    }
+
+    /// A format field that does not parse by the std::fmt grammar, or a lone `}`, refuses the
+    /// scan, naming it: no name counts as a capture, the ones read before the fault included.
+    #[test]
+    fn malformed_format_fields_refuse() {
+        let bs = '\\';
+        let nbsp = char::from_u32(0xa0).unwrap();
+        for (value, field) in [
+            ("{token", 0..6),
+            ("{r#type}", 0..8),
+            ("{x:w$ q}", 0..8),
+            ("{x} { y}", 4..8),
+            ("{x} }", 4..5),
+            ("}", 0..1),
+            ("{_}", 0..3),
+            ("{x:_$}", 0..6),
+            ("{x:._$}", 0..7),
+        ] {
+            assert_eq!(format_captures(value), Err(field), "{value}");
+        }
+        for spaced in ["{x :?}", "{x  :w$}"] {
+            let first = format_captures(spaced).map(|names| names.first().cloned());
+            assert_eq!(first, Ok(Some(1..2)), "{spaced}");
+        }
+        let x = 1..2;
+        assert_eq!(format_captures("{x} }}"), Ok(vec![x]));
+        let escaped = Scan::file("t", "fn t() {\n    format!(\"{x} }}\");\n}\n");
+        assert_eq!(escaped.idents("x").len(), 1);
+        for (lit, field) in [
+            ("\"{r#type}\"".to_string(), "{r#type}".to_string()),
+            ("\"{token\"".to_string(), "{token".to_string()),
+            ("\"{x:w$ q}\"".to_string(), "{x:w$ q}".to_string()),
+            ("\"{_}\"".to_string(), "{_}".to_string()),
+            (format!("\"{{{nbsp}x}}\""), format!("{{{nbsp}x}}")),
+            (format!("\"{{{bs}u{{301}}y}}\""), "{\u{301}y}".to_string()),
+        ] {
+            let text = format!("fn t() {{\n    format!({lit}, x = 1, y = 2);\n}}\n");
+            assert_eq!(
+                panic_text(|| Scan::file("t", &text)),
+                format!(
+                    "t: the format string on bytes 21..{} holds the field `{field}`, which does not parse",
+                    21 + lit.len()
+                ),
+                "{lit}"
+            );
+        }
+        for lit in ["\"{x} }\"", "\"}\""] {
+            let text = format!("fn t() {{\n    format!({lit}, x = 1);\n}}\n");
+            assert_eq!(
+                panic_text(|| Scan::file("t", &text)),
+                format!(
+                    "t: the format string on bytes 21..{} holds a lone `}}`, which rustc rejects",
+                    21 + lit.len()
+                ),
+                "{lit}"
+            );
+        }
+    }
+
+    /// A format argument name or explicit named argument spelled outside ASCII refuses the
+    /// scan: rustc matches the two NFC-normalized, so a spelling compare can pair them wrong.
+    #[test]
+    fn format_names_outside_ascii_refuse() {
+        let bs = '\\';
+        let acute = char::from_u32(0xe1).unwrap();
+        let mark = char::from_u32(0x301).unwrap();
+        for (args, refusal) in [
+            (
+                format!("\"{{{acute}}}\", a{mark} = 0"),
+                format!("has the named argument `a{mark}` spelled outside ASCII"),
+            ),
+            (
+                "\"{x}\", x = 0, y = 1".replace('y', &acute.to_string()),
+                format!("has the named argument `{acute}` spelled outside ASCII"),
+            ),
+            (
+                format!("\"{{caf{acute}}}\""),
+                format!("captures `caf{acute}` spelled outside ASCII"),
+            ),
+            (
+                format!("\"{{a{bs}u{{301}}}}\""),
+                format!("captures `a{mark}` spelled outside ASCII"),
+            ),
+        ] {
+            let text = format!("fn t() {{\n    format!({args});\n}}\n");
+            let panic = panic_text(|| Scan::file("t", &text));
+            assert!(
+                panic.starts_with("t: the format string on bytes ") && panic.ends_with(&refusal),
+                "{args}: {panic}"
+            );
+        }
+    }
+
+    /// A macro in a fn or method parameter's pattern is a Macro node under the fn whose
+    /// input is read as any macro's.
+    #[test]
+    fn parameter_pattern_macros_read_their_input() {
+        let scan = Scan::file(
+            "t",
+            "fn f(bind!(x): u8) {}\nimpl S {\n    fn g(&self, m!(@ h(y)): u8, z: u8) {}\n}\n",
+        );
+        let fns = scan.nodes().kind(Kind::Fn);
+        let named = |name: &str| fns.filter(|f| f.path() == name).expect_one();
+        assert_eq!(scan.macros("bind").expect_one().parent(), Some(named("f")));
+        assert_eq!(scan.macros("m").expect_one().parent(), Some(named("g")));
+        let x = scan.paths("x").expect_one();
+        assert_eq!((x.seen(), x.in_macro()), (Seen::MacroExprs, Some("bind")));
+        assert_eq!(scan.calls("h").expect_one().seen(), Seen::MacroTokens);
     }
 
     /// Every macro invocation in the crate's sources by name and tier (D10's bound); no file

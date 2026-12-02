@@ -1314,12 +1314,14 @@ mod tests {
         };
         let hedge = "timed_out_write(e, \"GitHub\", landed)";
         // A string spelling the markers (and `extra`) satisfies, counts toward and moves
-        // nothing. The decoy offers each marker as a string literal's value (the source
-        // holds it Debug-escaped).
+        // nothing. The decoy offers each marker as a raw string literal's value, so the source
+        // spells each marker verbatim, as a text search reads it.
         let decoy = |extra: &str| {
             let markers = "timed_out_write(e) project_write(x) write_request(x) write(&x) created_from_reply(&reply, x)";
             let text = format!("{markers} {extra}");
-            format!("let _ = {text:?}")
+            let decoy = format!("let _ = r#\"{text}\"#");
+            assert!(decoy.contains(&text), "the decoy spells `{text}` verbatim");
+            decoy
         };
         let unhedged = |s: &Scan| -> Result<(), String> {
             if !s.reach("timed_out_write").is_empty() {
@@ -1672,6 +1674,11 @@ mod tests {
                 "landed write",
             );
             let decoyed = appended(scan.label(), &posted, &decoy(landed));
+            assert!(
+                !posted.contains(landed) && decoyed.contains(landed),
+                "{}: a text search finds `{landed}` in the decoy alone",
+                scan.label()
+            );
             flips(
                 &names,
                 &scan,

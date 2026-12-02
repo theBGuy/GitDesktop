@@ -1757,12 +1757,14 @@ mod tests {
             if !first {
                 return Err("guard first".into());
             }
-            // The first `run` bound to an If on `inputs.is_empty()`; another `run` is not it.
+            // The first unannotated `let run =` bound to an If on `inputs.is_empty()`; another
+            // `run` is not it.
             let branch = s
                 .nodes()
                 .kind(Kind::Local)
                 .filter(|l| {
-                    l.pat().as_deref() == Some("run")
+                    l.text()
+                        .starts_with(&crate::source_scan::tokens("let run ="))
                         && l.expr().is_some_and(|i| {
                             i.kind() == Kind::If
                                 && i.cond().is_some_and(|c| c.is("inputs.is_empty()"))
@@ -1825,6 +1827,13 @@ mod tests {
         }
         let label = scan.label();
         let body = open_text(&scan);
+        let annotated = body.replacen("let run = if", "let run: _ = if", 1);
+        assert_ne!(annotated, body);
+        assert_eq!(
+            wired(&Scan::body(label, &annotated)),
+            Err("no-inputs arm".to_string()),
+            "{label}: an annotated `let run` must flip"
+        );
         const PLAIN_RUN: &str = "run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)";
         const JSON: &str = "let json = workflow_inputs_json(&inputs);";
         const STDIN_RUN: &str =

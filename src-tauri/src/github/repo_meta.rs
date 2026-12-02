@@ -583,12 +583,17 @@ pub(crate) mod tests {
                 "{name}: the stack eviction is not an `invalidate_stack_memo_after` path call"
             ));
         }
-        let after_attempt = stmt.prev().and_then(|p| p.expr()).is_some_and(|e| {
-            e.kind() == Kind::Await
-                || (e.kind() == Kind::Call
-                    && e.is_named("invalidate_repo_meta_after")
-                    && (e.args_are(&["&slug", "&result"]) || e.args_are(&["slug", "&result"])))
-        });
+        // The attempt is no let-else, whose `else` would run between it and the eviction.
+        let after_attempt = stmt
+            .prev()
+            .filter(|p| p.else_body().is_none())
+            .and_then(|p| p.expr())
+            .is_some_and(|e| {
+                e.kind() == Kind::Await
+                    || (e.kind() == Kind::Call
+                        && e.is_named("invalidate_repo_meta_after")
+                        && (e.args_are(&["&slug", "&result"]) || e.args_are(&["slug", "&result"])))
+            });
         if !after_attempt {
             return Some(format!("{name}: post-attempt ordering"));
         }
@@ -744,6 +749,18 @@ pub(crate) mod tests {
                 Some(format!("{name}: evict before propagation").as_str())
             );
         }
+        let dissolve = wiring_body(source, "gh_stack_dissolve");
+        let let_else = dissolve.replacen(
+            "let result = run_gh_api_write(&repo_path, &[\"api\", \"--method\", \"POST\", &endpoint]).await;",
+            "let result @ Ok(_) = run_gh_api_write(&repo_path, &[\"api\", \"--method\", \"POST\", &endpoint]).await \
+             else { return Err(AppError::Gh(\"x\".into())); };",
+            1,
+        );
+        assert_ne!(let_else, dissolve);
+        assert_eq!(
+            fault("gh_stack_dissolve", &let_else).as_deref(),
+            Some("gh_stack_dissolve: post-attempt ordering")
+        );
         let edit = wiring_body(source, "gh_pr_edit");
         let put = edit.replacen("\"PATCH\"", "\"PUT\"", 1);
         assert_ne!(put, edit);
@@ -802,7 +819,7 @@ pub(crate) mod tests {
     /// statement directly after the awaited attempt, and `result` propagates after it.
     /// The eviction, or a `?` or `map_err` after it, read by token shape panics on its `stmt()`,
     /// `expr()` or `receiver()` read (none today), failing closed; a `return` read by token shape
-    /// is no node.
+    /// is an unstructured Return node, whose structural reads panic the same way.
     fn eviction_fault(name: &str, scan: &Scan) -> Option<String> {
         let Some(evict) = scan
             .reach("invalidate_repo_meta_after")
@@ -897,11 +914,18 @@ pub(crate) mod tests {
                     )
                 }
             };
+            // A plain `let outcome = async {`: no annotation, no `move` block.
             let Some(block) = (capture.kind() == Kind::Local
-                && capture.pat() == Some(tokens("outcome")))
+                && capture.pat() == Some(tokens("outcome"))
+                && capture.text().starts_with(&tokens("let outcome =")))
             .then(|| capture.expr().and_then(|a| a.expr()))
             .flatten()
-            .filter(|b| b.kind() == Kind::Async) else {
+            .filter(|b| {
+                b.kind() == Kind::Async
+                    && b.text()
+                        .strip_prefix("async")
+                        .is_some_and(|rest| rest.trim_start().starts_with('{'))
+            }) else {
                 return Some(
                     "gh_pr_merge: capture the merge in `let outcome = async { .. }.await`".into(),
                 );
@@ -1085,6 +1109,22 @@ pub(crate) mod tests {
             ),
             (
                 "gh_pr_merge",
+                good_merge.clone(),
+                good_merge.replacen(
+                    "let outcome = async {",
+                    "let outcome: AppResult<()> = async {",
+                    1,
+                ),
+                "gh_pr_merge: capture the merge in `let outcome = async { .. }.await`",
+            ),
+            (
+                "gh_pr_merge",
+                good_merge.clone(),
+                good_merge.replacen("let outcome = async {", "let outcome = async move {", 1),
+                "gh_pr_merge: capture the merge in `let outcome = async { .. }.await`",
+            ),
+            (
+                "gh_pr_merge",
                 good_merge,
                 merge("gh_delete_remote_head_branch(b);\n    ", exit),
                 "gh_delete_remote_head_branch: captured exit",
@@ -1188,6 +1228,12 @@ pub(crate) mod tests {
         let named_at = |n: Node| n.receiver().map_or(n.at().start, |r| r.at().end);
         let fetch = scan.reach("run_gh_on_host").iter().map(named_at).min();
         for stamp in ["gh_auth_epoch", "repo_meta_generation"] {
+            if scan.calls(stamp).first().is_some_and(|c| !c.args_are(&[])) {
+                return Some(format!(
+                    "{}: {stamp}(): the stamp takes an argument",
+                    scan.label()
+                ));
+            }
             let stamped = scan.calls(stamp).first().map(|c| c.at().start);
             if stamped.zip(fetch).is_none_or(|(s, f)| s >= f) {
                 return Some(format!("{}: {stamp}(): stamp before fetch", scan.label()));
@@ -1207,6 +1253,25 @@ pub(crate) mod tests {
         let body = wiring_body(include_str!("repo_settings.rs"), name);
         let scan = Scan::body(&label, &body);
         assert_eq!(settings_read_fault(&scan), None);
+        for (what, keyed) in [
+            (
+                "a qualified keyed stamp",
+                body.replacen("gh_auth_epoch()", "cache::gh_auth_epoch(other_host)", 1),
+            ),
+            (
+                "a keyed stamp",
+                body.replacen("gh_auth_epoch()", "gh_auth_epoch(other_host)", 1),
+            ),
+        ] {
+            assert_ne!(keyed, body, "{what}");
+            assert_eq!(
+                settings_read_fault(&Scan::body(&label, &keyed)),
+                Some(format!(
+                    "{label}: gh_auth_epoch(): the stamp takes an argument"
+                )),
+                "{what} must flip"
+            );
+        }
         let fetch = scan
             .reach("run_gh_on_host")
             .first()
@@ -1287,6 +1352,9 @@ pub(crate) mod tests {
         /// or tuple elements, call or tier-1 macro arguments); one value: any string literal
         /// with that value, wherever it sits.
         Lits(&'static [&'static str]),
+        /// A string literal with this value that has a next sibling: a subcommand or method
+        /// with the argv's operands still after it.
+        LitBefore(&'static str),
         /// A literal (first) whose next sibling is a path named the second, not a callee.
         LitThenPath(&'static str, &'static str),
         /// A literal whose value ends with this.
@@ -1345,6 +1413,9 @@ pub(crate) mod tests {
                         })
                 })
             }),
+            Anchor::LitBefore(value) => {
+                lit(&|l| l.value() == Some(value) && next_sibling(l).is_some())
+            }
             Anchor::LitThenPath(value, path) => lit(&|l| {
                 l.value() == Some(value)
                     && next_sibling(l).is_some_and(|n| {
@@ -1374,11 +1445,12 @@ pub(crate) mod tests {
     }
 
     /// The first map at or after `from`: a `timed_out_write` call after the anchor's first node,
-    /// with the row's noun in the map's own `;`-statement.
+    /// with the row's noun as its landed-write argument, in its own `;`-statement.
     /// A non-rebinding map fails when any `let _ =` holding it binds anything but a `?`.
     /// A rebinding map is the `let result = result.map_err(..)` that the attempt's last `result`
     /// eviction precedes, whose own block reaches the awaited attempt `let result = ...await` by
-    /// `prev()`, and whose next statement opens with `result?`.
+    /// `prev()`, and whose next statement opens with `result?`. That attempt is the first
+    /// `let result` holding or following the write's anchor, and the eviction follows it.
     /// Returns where the next map is read from, or the clause that failed.
     /// A `?` at or after `from`, or a `map_err` that starts a rebind, read by token shape panics on
     /// its `expr()` or `receiver()` read (none today), failing closed.
@@ -1404,20 +1476,27 @@ pub(crate) mod tests {
             None => (token, None),
         };
         let noun = format!("LandedWrite::{variant}");
-        let named = scan.nodes().in_range(stmt.at()).iter().any(|n| {
-            n.at().start >= map.at().start
-                && n.is_named(&noun)
+        // The map's own landed-write argument, not a mention elsewhere in its statement.
+        let named = map.arg(2).is_some_and(|n| {
+            n.is_named(&noun)
                 && match literal {
                     None => n.kind() == Kind::Path,
                     Some(l) => {
-                        n.kind() == Kind::Call && n.arg(0).and_then(|a| a.value()) == Some(l)
+                        n.kind() == Kind::Call
+                            && n.args().len() == 1
+                            && n.arg(0).and_then(|a| a.value()) == Some(l)
                     }
                 }
         });
         if !named {
-            return Err(format!(
-                "the map's statement names no `{noun}` after the map"
-            ));
+            return Err(format!("the map's landed-write argument is not `{noun}`"));
+        }
+        // An exit inside the map's arguments would skip the hedge.
+        let jumps = scan
+            .nodes()
+            .filter(|n| matches!(n.kind(), Kind::Stmt | Kind::Local | Kind::Return));
+        if !jumps.within(&map).is_empty() {
+            return Err("the map's arguments hold a statement or an exit".into());
         }
         if !rebinds {
             let discarded = scan.nodes().kind(Kind::Local).iter().any(|l| {
@@ -1461,7 +1540,12 @@ pub(crate) mod tests {
                     })
             })
             .first()
-            .filter(|r| r.kind() == Kind::Local && r.expr().is_some_and(|e| rebind_of(&e)))
+            .filter(|r| {
+                r.kind() == Kind::Local
+                    && r.text().starts_with(&tokens("let result ="))
+                    && r.else_body().is_none()
+                    && r.expr().is_some_and(|e| rebind_of(&e))
+            })
             .ok_or("no `let result = result.map_err(..);` rebind")?;
         let eviction = last_result_eviction(scan, from, propagate.at().start)
             .ok_or("no eviction on `result` before `result?`")?;
@@ -1488,6 +1572,20 @@ pub(crate) mod tests {
             return Err(
                 "the nearest `let result` before the rebind is not the awaited attempt".into(),
             );
+        }
+        // The attempt is the write's own: the first `let result` holding or following the
+        // anchor, so a later request rebinding `result` cannot take the write's hedge.
+        let write = anchor_first(scan, anchor, from).ok_or("no write anchor")?;
+        let first = scan
+            .nodes()
+            .kind(Kind::Local)
+            .filter(|l| l.at().end > write.at().start && l.pat() == Some(tokens("result")))
+            .first();
+        if first.is_none_or(|l| l.at() != run.at()) {
+            return Err("the nearest `let result` before the rebind is not the write's".into());
+        }
+        if eviction.at().start < run.at().end {
+            return Err("the last eviction precedes the write's `let result`".into());
         }
         let then = propagate.stmt().filter(|s| {
             rebind.next().is_some_and(|n| n.at() == s.at())
@@ -1525,9 +1623,25 @@ pub(crate) mod tests {
     /// keeps the bare timeout; one after it is not told apart) and naming the row's noun. A
     /// rebinding map follows the attempt's evictions and directly precedes `result?`. It
     /// sees only its rows: a GitHub write with no row here is invisible to it.
+    /// A noun-carrying landed write holds with its noun as its one argument.
+    #[test]
+    fn a_noun_carrying_landed_write_takes_one_argument() {
+        let name = "edit_comment";
+        let label = format!("pr.rs: {name}");
+        let body = wiring_body(include_str!("pr.rs"), name);
+        let maps = [(Anchor::Path("EDIT_COMMENT_MUTATION"), false)];
+        let token = "Saved(\"comment\")";
+        assert_eq!(hedges(&Scan::body(&label, &body), &maps, token), Ok(()));
+        let extra = body.replacen(token, "Saved(\"comment\", extra)", 1);
+        assert_ne!(extra, body);
+        let why = hedges(&Scan::body(&label, &extra), &maps, token)
+            .expect_err("a second landed-write argument must flip");
+        assert!(why.contains("landed-write argument is not"), "{why}");
+    }
+
     #[test]
     fn every_listed_github_write_hedges_its_timeout() {
-        use Anchor::{Call, LitEnds, LitHas, LitThenPath, Lits, MethodOn, Path};
+        use Anchor::{Call, LitBefore, LitEnds, LitHas, LitThenPath, Lits, MethodOn, Path};
         let pr = include_str!("pr.rs");
         let release = include_str!("release.rs");
         let issue = include_str!("issue.rs");
@@ -1673,7 +1787,7 @@ pub(crate) mod tests {
             (
                 release,
                 "gh_release_upload_asset",
-                Lits(&["upload"]),
+                LitBefore("upload"),
                 "Changed",
                 1,
                 false,
@@ -1681,7 +1795,7 @@ pub(crate) mod tests {
             (
                 release,
                 "gh_release_delete_asset",
-                Lits(&["delete-asset"]),
+                LitBefore("delete-asset"),
                 "Changed",
                 1,
                 false,
@@ -1689,7 +1803,7 @@ pub(crate) mod tests {
             (
                 release,
                 "gh_release_sync_updater_notes",
-                Lits(&["upload"]),
+                LitBefore("upload"),
                 "Changed",
                 1,
                 false,
@@ -2001,7 +2115,7 @@ pub(crate) mod tests {
             (
                 lifecycle,
                 "gh_repo_set_archived",
-                Lits(&["PATCH"]),
+                LitBefore("PATCH"),
                 "Changed",
                 1,
                 true,
@@ -2009,7 +2123,7 @@ pub(crate) mod tests {
             (
                 lifecycle,
                 "gh_repo_rename",
-                Lits(&["PATCH"]),
+                LitBefore("PATCH"),
                 "Changed",
                 1,
                 true,
@@ -2017,7 +2131,7 @@ pub(crate) mod tests {
             (
                 lifecycle,
                 "gh_repo_set_visibility",
-                Lits(&["PATCH"]),
+                LitBefore("PATCH"),
                 "Changed",
                 1,
                 true,
@@ -2097,7 +2211,7 @@ pub(crate) mod tests {
             (
                 repo_settings,
                 "gh_repo_settings_update",
-                Lits(&["PATCH"]),
+                LitBefore("PATCH"),
                 "Saved(\"repository settings\")",
                 2,
                 true,
@@ -2169,7 +2283,7 @@ pub(crate) mod tests {
             (
                 security,
                 "apply_feature",
-                Lits(&["PATCH"]),
+                LitBefore("PATCH"),
                 "Changed",
                 2,
                 true,
@@ -2194,6 +2308,8 @@ pub(crate) mod tests {
         let mut propagating = 0;
         let mut nested_discards = 0;
         let mut broken = 0;
+        let mut cut_after = 0;
+        let mut second_requests = 0;
         for &(source, name, anchor, token, count, evicts) in rows {
             // A two-map row's later write: (anchor of its own run, whether its map rebinds).
             let later: &[(Anchor, bool)] = match name {
@@ -2218,7 +2334,7 @@ pub(crate) mod tests {
                 assert_eq!(fault.as_deref(), Some(want), "{name}: {what}");
             };
             let short = format!("{} `timed_out_write` calls for {count} maps", count - 1);
-            let fake_call = format!("timed_out_write(LandedWrite::{token})");
+            let fake_call = format!("timed_out_write(e, \"GitHub\", LandedWrite::{token})");
             let fake_stmt = format!("{fake_call}; ");
             let deleted = body.replacen("timed_out_write(", "mapped(", 1);
             flips(&deleted, &short, "a deleted map");
@@ -2242,6 +2358,18 @@ pub(crate) mod tests {
                     "a broken anchor shape",
                 );
                 broken += 1;
+            }
+            if let LitBefore(_) = anchor {
+                // The argv or argument list cut right after the anchor (its operands dropped).
+                let lit = anchor_first(&scan, anchor, 0).unwrap();
+                let list = lit.parent().unwrap().at();
+                let cut = format!("{}{}", &body[..lit.at().end], &body[list.end - 1..]);
+                flips(
+                    &cut,
+                    "map 1: the write's anchor does not start before the map",
+                    "an argv cut after its anchor",
+                );
+                cut_after += 1;
             }
             // A map ahead of the write: at the start of the statement holding the anchor.
             let lead = anchor_first(&scan, anchor, 0)
@@ -2268,7 +2396,47 @@ pub(crate) mod tests {
             // mutant without the `?` must flip.
             for (i, (map, &(_, rebinds))) in at_maps.iter().zip(&maps).enumerate() {
                 let m = map.at();
+                // An exit inside the map's own arguments skips the hedge.
+                let first = map.arg(0).unwrap().at();
+                let exits = format!(
+                    "{}{{ if e.to_string().is_empty() {{ return e; }} {} }}{}",
+                    &body[..first.start],
+                    &body[first.clone()],
+                    &body[first.end..]
+                );
+                flips(
+                    &exits,
+                    &format!(
+                        "map {}: the map's arguments hold a statement or an exit",
+                        i + 1
+                    ),
+                    "an exit inside the map's arguments",
+                );
                 if rebinds {
+                    // The rebind reads whole up to its `=` and has no let-else `else`.
+                    let r = scan
+                        .nodes()
+                        .kind(Kind::Local)
+                        .iter()
+                        .find(|l| inside(map, l) && l.pat() == Some(tokens("result")))
+                        .unwrap()
+                        .at();
+                    let rebind = format!(
+                        "map {}: no `let result = result.map_err(..);` rebind",
+                        i + 1
+                    );
+                    let typed = format!(
+                        "{}let result: AppResult<_>{}",
+                        &body[..r.start],
+                        &body[r.start + "let result".len()..]
+                    );
+                    flips(&typed, &rebind, "an annotated rebind");
+                    let let_else = format!(
+                        "{} else {{ return Err(x) }};{}",
+                        &body[..r.end - 1],
+                        &body[r.end..]
+                    );
+                    flips(&let_else, &rebind, "a let-else rebind");
                     // The map behind a statement of its own inside the rebind.
                     let nested = format!(
                         "{}{{ drop(()); {} }}{}",
@@ -2320,6 +2488,20 @@ pub(crate) mod tests {
                 };
                 flips(&swallowed, &discards, "a discarded map");
             }
+            if name == "gh_issue_close" {
+                let swapped = body.replacen(
+                    "\"GitHub\", crate::forge::LandedWrite::Changed)",
+                    "\"GitHub\", { let _ = (); let _ = crate::forge::LandedWrite::Changed; \
+                     crate::forge::LandedWrite::Saved(\"issue\") })",
+                    1,
+                );
+                assert_ne!(swapped, body);
+                flips(
+                    &swapped,
+                    "map 1: the map's landed-write argument is not `LandedWrite::Changed`",
+                    "a discarded variant ahead of the landed one",
+                );
+            }
             if count > 1 {
                 let last = body.rfind("timed_out_write(").unwrap();
                 let second = format!("{}mapped({}", &body[..last], &body[last + 16..]);
@@ -2339,7 +2521,7 @@ pub(crate) mod tests {
                 flips(
                     &renamed,
                     &format!(
-                        "map {count}: the map's statement names no `LandedWrite::{}` after the map",
+                        "map {count}: the map's landed-write argument is not `LandedWrite::{}`",
                         token.split_once('(').map_or(token, |(variant, _)| variant)
                     ),
                     "a later map's other noun",
@@ -2360,6 +2542,42 @@ pub(crate) mod tests {
                     &early,
                     "map 1: the map is not in the rebind's own expression",
                     "a map ahead of the eviction",
+                );
+                // The evictions hoisted above the write's `let result` evict before the write.
+                let ev = eviction.stmt().unwrap().at();
+                let run = scan
+                    .nodes()
+                    .kind(Kind::Local)
+                    .filter(|l| {
+                        l.at().end <= ev.start
+                            && l.pat() == Some(tokens("result"))
+                            && l.expr().is_some_and(|e| e.kind() == Kind::Await)
+                    })
+                    .last()
+                    .unwrap()
+                    .at();
+                let mut hoisted = body[run.start..].to_string();
+                let mut lifted = String::new();
+                let evictions: Vec<Node> = scan
+                    .nodes()
+                    .kind(Kind::Call)
+                    .filter(|c| {
+                        (run.end..=ev.start).contains(&c.at().start)
+                            && c.name().starts_with("invalidate_")
+                            && c.last_arg().is_some_and(|a| a.is("&result"))
+                    })
+                    .iter()
+                    .collect();
+                for c in evictions.iter().rev() {
+                    let s = c.stmt().unwrap().at();
+                    lifted = format!("{}\n    {lifted}", &body[s.clone()]);
+                    hoisted.replace_range(s.start - run.start..s.end - run.start, "");
+                }
+                let hoisted = format!("{}{lifted}{hoisted}", &body[..run.start]);
+                flips(
+                    &hoisted,
+                    "map 1: the last eviction precedes the write's `let result`",
+                    "an eviction above the write's `let result`",
                 );
                 // A statement opening the body that comes first in the `?` or rebind reach.
                 let first = scan.stmts().first().unwrap().at().start;
@@ -2448,6 +2666,24 @@ pub(crate) mod tests {
                     ),
                     "a non-awaited `let result` before the rebind",
                 );
+                // A second awaited request in a block after the write, rebinding `result` and
+                // taking the write's map, leaves a failed write unpropagated.
+                let indent = &body[start..rebind];
+                let after = end + body[end..].find(";\n").unwrap() + 2;
+                let second = format!(
+                    "{}if result.is_ok() {{\n{indent}let result = probe().await;\n{}{indent}}}\n{}",
+                    &body[..rebind],
+                    &body[rebind..after],
+                    &body[after..]
+                );
+                flips(
+                    &second,
+                    &format!(
+                        "map {k}: the nearest `let result` before the rebind is not the write's"
+                    ),
+                    "a second request's `let result` before the rebind",
+                );
+                second_requests += 1;
             }
             if name == "apply_feature" {
                 // The code-scanning map moved onto a toggle arm's run must flip.
@@ -2487,6 +2723,8 @@ pub(crate) mod tests {
             "no row ran the nested-statement `let _ =` control"
         );
         assert_eq!(broken, 3, "one anchor-shape control per variant");
+        assert_eq!(cut_after, 8, "one cut-argv control per `LitBefore` row");
+        assert!(second_requests > 0, "no row ran the second-request control");
     }
 
     #[test]

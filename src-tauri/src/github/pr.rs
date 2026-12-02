@@ -1673,6 +1673,43 @@ mod attach_tests {
             .collect()
     }
 
+    /// Every `"push"` literal in the body, one in macro input read by token shape included:
+    /// exactly two, each the first element of an array passed by reference as a direct argument
+    /// of a branch push call and followed by another element, so a push argv bound, built
+    /// elsewhere or written in a macro counts.
+    fn push_argvs_are_direct(scan: &Scan) -> Result<(), String> {
+        let pushes = scan.lits().filter(|l| l.value() == Some("push"));
+        if pushes.len() != 2 {
+            return Err(format!("{} `\"push\"` literals, want 2", pushes.len()));
+        }
+        let direct = pushes.iter().all(|l| {
+            let array = l
+                .parent()
+                .filter(|a| a.kind() == Kind::Array && a.elem(0) == Some(l));
+            let held = array
+                .and_then(|a| a.parent())
+                .filter(|r| r.kind() == Kind::Reference);
+            held.and_then(|r| r.parent().filter(|c| c.args().iter().any(|x| x == r)))
+                .is_some_and(|c| {
+                    c.kind() == Kind::Call
+                        && c.path() == "crate::git::remote::run_git_mutating_with_creds_for_branch"
+                })
+        });
+        if !direct {
+            return Err(
+                "a `[\"push\", ..]` array that is not a direct argument of a branch push call"
+                    .into(),
+            );
+        }
+        if pushes
+            .iter()
+            .any(|l| l.parent().and_then(|a| a.elem(1)).is_none())
+        {
+            return Err("a `[\"push\"]` array with nothing after its verb".into());
+        }
+        Ok(())
+    }
+
     /// The `?` operators ending inside `from..to`: a Try's range ends just past its `?`.
     fn tries_between(scan: &Scan, from: usize, to: usize) -> usize {
         let tries = scan.nodes().kind(Kind::Try);
@@ -1734,6 +1771,7 @@ mod attach_tests {
     /// The create's attach checks and the upstream metadata refusal precede both pushes,
     /// and each arm writes after its own push.
     fn create_orders_checks_pushes_and_writes(scan: &Scan) -> Result<(), String> {
+        push_argvs_are_direct(scan)?;
         let pushes = push_calls(scan);
         let writes: Vec<Node> = scan.reach("run_gh_maybe_attached").iter().collect();
         let ([p1, p2], [w1, w2]) = (&pushes[..], &writes[..]) else {
@@ -1791,6 +1829,108 @@ mod attach_tests {
         let why = create_orders_checks_pushes_and_writes(&Scan::body(name, &again))
             .expect_err(&format!("{name}: a second gh_attach_checks must flip"));
         assert!(why.contains("2 gh_attach_checks calls"), "{name}: {why}");
+        // An extra push through a bound argv, ahead of the checks.
+        let bound = body.replacen(
+            "let staged = gh_attach_checks(",
+            "let early = &[\"push\", \"origin\", head.as_str()];\n    \
+             run_git_mutating_with_creds_for_branch(state, &repo_path, &cred, early, NETWORK_TIMEOUT, &head).await?;\n    \
+             let staged = gh_attach_checks(",
+            1,
+        );
+        assert_ne!(bound, body);
+        let why = create_orders_checks_pushes_and_writes(&Scan::body(name, &bound))
+            .expect_err(&format!("{name}: a bound push argv must flip"));
+        assert!(
+            why.contains("3 `\"push\"` literals, want 2"),
+            "{name}: {why}"
+        );
+        // A third push argv in a `matches!` guard, read by token shape outside any call's
+        // arguments.
+        let guard = body.replacen(
+            "let staged = gh_attach_checks(",
+            "let _ = matches!(head, _ if [\"push\", \"origin\"] == x);\n    \
+             let staged = gh_attach_checks(",
+            1,
+        );
+        assert_ne!(guard, body);
+        let why = create_orders_checks_pushes_and_writes(&Scan::body(name, &guard))
+            .expect_err(&format!("{name}: a push in token-shape input must flip"));
+        assert!(
+            why.contains("3 `\"push\"` literals, want 2"),
+            "{name}: {why}"
+        );
+        // A third push written inside macro input, in a braced arm and in an unbraced one.
+        let run = "run_git_mutating_with_creds_for_branch(state, &repo_path, &cred, \
+                   &[\"push\", \"origin\", head.as_str()], NETWORK_TIMEOUT, &head).await?";
+        for arm in [format!("{{ {run}; }}"), format!("{run},")] {
+            let held = body.replacen(
+                "let staged = gh_attach_checks(",
+                &format!(
+                    "tokio::select! {{ _ = std::future::ready(()) => {arm} }}\n    \
+                     let staged = gh_attach_checks("
+                ),
+                1,
+            );
+            assert_ne!(held, body);
+            let why = create_orders_checks_pushes_and_writes(&Scan::body(name, &held))
+                .expect_err(&format!("{name}: a push in macro input must flip: {arm}"));
+            assert!(
+                why.contains("3 `\"push\"` literals, want 2"),
+                "{name}: {why}"
+            );
+        }
+        // The push literal heads an array: a second-position or tuple-held push argv is none.
+        for (what, argv) in [
+            (
+                "a second-position push",
+                "&[\"-u\", \"push\", \"origin\", &spec]",
+            ),
+            (
+                "a tuple-held push",
+                "&(\"push\", \"-u\", \"origin\", &spec)",
+            ),
+        ] {
+            let moved = body.replacen("&[\"push\", \"-u\", \"origin\", &spec]", argv, 1);
+            assert_ne!(moved, body);
+            let why = create_orders_checks_pushes_and_writes(&Scan::body(name, &moved))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(
+                why.contains("not a direct argument of a branch push"),
+                "{name}: {what}: {why}"
+            );
+        }
+        let bare = body.replacen("&[\"push\", \"-u\", \"origin\", &spec]", "&[\"push\"]", 1);
+        assert_ne!(bare, body);
+        let why = create_orders_checks_pushes_and_writes(&Scan::body(name, &bare)).expect_err(
+            &format!("{name}: a push argv holding only its verb must flip"),
+        );
+        assert!(why.contains("nothing after its verb"), "{name}: {why}");
+        let pattern = body.replacen(
+            "crate::git::remote::run_git_mutating_with_creds_for_branch(",
+            "if let argv_pat!(&[\"push\", ..]) = extra_argv { run_extra(extra_argv).await?; }\n        \
+             crate::git::remote::run_git_mutating_with_creds_for_branch(",
+            1,
+        );
+        assert_ne!(pattern, body);
+        let why = create_orders_checks_pushes_and_writes(&Scan::body(name, &pattern))
+            .expect_err(&format!("{name}: a push argv in a pattern macro must flip"));
+        assert!(
+            why.contains("3 `\"push\"` literals, want 2"),
+            "{name}: {why}"
+        );
+        // A push through another runner.
+        let other = body.replacen(
+            "crate::git::remote::run_git_mutating_with_creds_for_branch(",
+            "crate::git::remote::run_git_mutating_with_creds(",
+            1,
+        );
+        assert_ne!(other, body);
+        let why = create_orders_checks_pushes_and_writes(&Scan::body(name, &other))
+            .expect_err(&format!("{name}: a push through another runner must flip"));
+        assert!(
+            why.contains("not a direct argument of a branch push"),
+            "{name}: {why}"
+        );
     }
 
     /// Both arms of the choke point pipe the text through `run_gh_raw_in_dir`; neither calls
@@ -1807,24 +1947,25 @@ mod attach_tests {
         if !runs.iter().all(piped) {
             return Err("a run that does not pipe `body` after `&gh_write_argv(args)`".into());
         }
-        // The argv-then-text pair with an argument after it, at any position of any call,
-        // method or macro.
-        // A macro whose input is not read as expressions panics on its `args()` read (none
-        // today), failing closed.
-        let callers = scan
-            .nodes()
-            .filter(|n| matches!(n.kind(), Kind::Call | Kind::MethodCall | Kind::Macro));
-        let pipes: usize = callers
+        if !runs
             .iter()
-            .map(|c| {
-                let args: Vec<Node> = c.args().iter().collect();
-                args.windows(3)
-                    .filter(|w| w[0].is("&gh_write_argv(args)") && w[1].is("body"))
-                    .count()
-            })
-            .sum();
-        if pipes != 2 {
-            return Err(format!("{pipes} argv-and-text pipes, want 2"));
+            .all(|r| r.kind() == Kind::Call && r.path() == "run_gh_raw_in_dir")
+        {
+            return Err("a run that is not a bare `run_gh_raw_in_dir` call".into());
+        }
+        let timed = |r: Node| {
+            r.args().len() == 5
+                && r.arg(4)
+                    .is_some_and(|t| t.is("GH_NETWORK_TIMEOUT") || t.is("timeout"))
+        };
+        if !runs.iter().all(timed) {
+            return Err("a run whose fifth and last argument is not its timeout".into());
+        }
+        // Every `gh_write_argv` call in the body, one in a bound tuple or array or in macro input
+        // read by token shape included, is one of the two runs' piped argv.
+        let argvs = scan.calls("gh_write_argv").len();
+        if argvs != 2 {
+            return Err(format!("{argvs} gh_write_argv calls, want 2"));
         }
         if !scan.reach("run_gh").is_empty() {
             return Err("a run_gh call".into());
@@ -1841,6 +1982,59 @@ mod attach_tests {
             Ok(()),
             "{name}"
         );
+        const ARM: &str =
+            "run_gh_raw_in_dir(repo_path, &s.dir, &gh_write_argv(args), body, timeout)";
+        let alternate = body.replacen(
+            ARM,
+            "alternate::run_gh_raw_in_dir(repo_path, &s.dir, &gh_write_argv(args), body)",
+            1,
+        );
+        assert_ne!(alternate, body);
+        for (what, mutant, clause) in [
+            ("a qualified four-argument run", alternate, "not a bare"),
+            (
+                "a qualified run",
+                body.replacen(ARM, &format!("alternate::{ARM}"), 1),
+                "not a bare",
+            ),
+            (
+                "a method-form run",
+                body.replacen(ARM, &format!("x.{ARM}"), 1),
+                "not a bare",
+            ),
+            (
+                "a run without its timeout",
+                body.replacen(
+                    ARM,
+                    "run_gh_raw_in_dir(repo_path, &s.dir, &gh_write_argv(args), body)",
+                    1,
+                ),
+                "fifth and last",
+            ),
+            (
+                "a run with a sixth argument",
+                body.replacen(
+                    ARM,
+                    "run_gh_raw_in_dir(repo_path, &s.dir, &gh_write_argv(args), body, timeout, x)",
+                    1,
+                ),
+                "fifth and last",
+            ),
+            (
+                "a run with another fifth argument",
+                body.replacen(
+                    ARM,
+                    "run_gh_raw_in_dir(repo_path, &s.dir, &gh_write_argv(args), body, x)",
+                    1,
+                ),
+                "fifth and last",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = choke_point_pipes_both_arms(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
         let plain = "return run_gh(Some(repo_path), args, GH_NETWORK_TIMEOUT).await;";
         let at = body.find("let Some(s) = staged else {").unwrap();
         let reverted = format!("{}{plain}{}", &body[..at], &body[at..]);
@@ -1852,7 +2046,38 @@ mod attach_tests {
         assert_ne!(third, body);
         let why = choke_point_pipes_both_arms(&Scan::body(name, &third))
             .expect_err(&format!("{name}: a third pipe must flip"));
-        assert!(why.contains("3 argv-and-text pipes"), "{name}: {why}");
+        assert!(why.contains("3 gh_write_argv calls"), "{name}: {why}");
+        let bound = format!(
+            "{body};\n    let req = (&gh_write_argv(args), body, GH_NETWORK_TIMEOUT);\n    \
+             run_gh_input(Some(repo_path), req.0, req.1, req.2)"
+        );
+        let why = choke_point_pipes_both_arms(&Scan::body(name, &bound))
+            .expect_err(&format!("{name}: a tuple-bound pipe must flip"));
+        assert!(why.contains("3 gh_write_argv calls"), "{name}: {why}");
+        // A third argv-and-text pair in a `matches!` guard, read by token shape outside any
+        // call's arguments.
+        let guard =
+            format!("{body};\n    let _ = matches!(t, _ if (&gh_write_argv(args), body, t) == x);");
+        let why = choke_point_pipes_both_arms(&Scan::body(name, &guard))
+            .expect_err(&format!("{name}: a pipe in token-shape input must flip"));
+        assert!(
+            why.contains("3 gh_write_argv calls, want 2"),
+            "{name}: {why}"
+        );
+        // A third pipe written inside macro input, in a braced arm and in an unbraced one.
+        for arm in [
+            "{ run_gh_input(Some(repo_path), &gh_write_argv(args), body, t).await?; }",
+            "run_gh_input(Some(repo_path), &gh_write_argv(args), body, t).await?,",
+        ] {
+            let held =
+                format!("{body};\n    tokio::select! {{ _ = std::future::ready(()) => {arm} }}");
+            let why = choke_point_pipes_both_arms(&Scan::body(name, &held))
+                .expect_err(&format!("{name}: a pipe in macro input must flip: {arm}"));
+            assert!(
+                why.contains("3 gh_write_argv calls, want 2"),
+                "{name}: {why}"
+            );
+        }
         // Each pinned position flips alone: the argv off argument 2, the text off 3.
         for (what, from, to) in [
             (
@@ -2101,6 +2326,50 @@ mod attach_tests {
             write_kind_counts(&Scan::body("gh_pr_create_core", &one_arm), "PrCreate"),
             (2, 2),
             "gh_pr_create_core: the control must flip"
+        );
+        // A glob import spells `AttachedWrite::`, so a bare variant it lets in still counts.
+        let globbed = body
+            .replacen(
+                "validate_branch(&base)?;",
+                "use AttachedWrite::*;\n    validate_branch(&base)?;",
+                1,
+            )
+            .replacen(
+                "AttachedWrite::PrCreate",
+                "if draft { Create } else { AttachedWrite::PrCreate }",
+                1,
+            );
+        assert_ne!(
+            write_kind_counts(&Scan::body("gh_pr_create_core", &globbed), "PrCreate"),
+            (2, 2),
+            "gh_pr_create_core: a glob-imported bare variant must flip"
+        );
+        // Each of the two runs passes the kind as its write argument, so an alias spelling
+        // another kind fails even while a spare mention keeps the counts.
+        let direct = |scan: &Scan| {
+            let runs = scan.calls("run_gh_maybe_attached");
+            runs.len() == 2
+                && runs
+                    .iter()
+                    .all(|c| c.arg(5).is_some_and(|a| a.is("AttachedWrite::PrCreate")))
+        };
+        assert!(
+            direct(&Scan::body("gh_pr_create_core", &body)),
+            "gh_pr_create_core: a run does not pass `AttachedWrite::PrCreate`\n{body}"
+        );
+        let aliased = body
+            .replacen(
+                "validate_branch(&base)?;",
+                "use AttachedWrite as K;\n    let _spare = AttachedWrite::PrCreate;\n    validate_branch(&base)?;",
+                1,
+            )
+            .replacen("        AttachedWrite::PrCreate,", "        K::Create,", 1);
+        assert_ne!(aliased, body);
+        let aliased = Scan::body("gh_pr_create_core", &aliased);
+        assert_eq!(write_kind_counts(&aliased, "PrCreate"), (2, 2));
+        assert!(
+            !direct(&aliased),
+            "gh_pr_create_core: an aliased kind must flip"
         );
     }
 
@@ -2405,6 +2674,15 @@ mod attach_tests {
             {
                 return Err("the tail does not map an awaited async block".into());
             }
+            // `async {`: a `move` block would take the caller's values.
+            let plain = awaited.and_then(|r| r.expr()).is_some_and(|b| {
+                b.text()
+                    .strip_prefix("async")
+                    .is_some_and(|rest| rest.trim_start().starts_with('{'))
+            });
+            if !plain {
+                return Err("the mapped block is no plain `async {`".into());
+            }
             let mappers = scan.reach("after_push_error").len();
             if mappers != 1 {
                 return Err(format!("{mappers} after_push_error calls, want 1"));
@@ -2437,6 +2715,11 @@ mod attach_tests {
                 mapped(&Scan::body(name, &mutant)).expect_err(&format!("{name}: {what} must flip"));
             assert!(why.contains("awaited async block"), "{name}: {what}: {why}");
         }
+        let moved = body.replacen("    async {\n", "    async move {\n", 1);
+        assert_ne!(moved, body);
+        let why = mapped(&Scan::body(name, &moved))
+            .expect_err(&format!("{name}: a `move` block must flip"));
+        assert!(why.contains("no plain `async {`"), "{name}: {why}");
     }
 
     /// The two post-push sections of `gh_pr_create_core`: the upstream arm from its push
@@ -2446,6 +2729,7 @@ mod attach_tests {
     /// `run_gh_maybe_attached` has already led with the push fact; this guards a future
     /// fallible step there, which would return its own kind without the lead.
     fn post_push_returns_only_the_create(scan: &Scan) -> Result<(), String> {
+        push_argvs_are_direct(scan)?;
         let pushes = push_calls(scan);
         let [p1, p2] = pushes[..] else {
             return Err(format!("{} pushes, want 2", pushes.len()));
@@ -2460,20 +2744,46 @@ mod attach_tests {
                     "push {n} does not pass `&[\"push\", \"-u\", \"origin\", &spec]`"
                 ));
             }
+            // The push anchors its section only as a whole `.await?` statement, and its own
+            // arguments hold no `?`.
+            let chain = p.chain();
+            let Some(tried) = chain
+                .get(1)
+                .copied()
+                .filter(|_| p.chain_names() == ["await", "?"])
+            else {
+                return Err(format!("push {n} is not `.await?`"));
+            };
+            let whole = tried.stmt().is_some_and(|s| {
+                s.kind() == Kind::Stmt
+                    && s.has_semi()
+                    && s.expr().is_some_and(|e| e.at() == tried.at())
+            });
+            if !whole {
+                return Err(format!("push {n} is not a whole `.await?` statement"));
+            }
+            if !scan.nodes().kind(Kind::Try).within(&p).is_empty() {
+                return Err(format!("push {n} holds a `?` in its arguments"));
+            }
         }
         let (Some(s1), Some(s2)) = (p1.stmt(), p2.stmt()) else {
             return Err("a push outside a statement".into());
         };
-        // Exact `Ok` and `PrCreateOutcome` paths: a looser anchor could end section 1 early
-        // and leave a later `?` uncounted.
+        // Exact `Ok` (no turbofish) and `PrCreateOutcome` paths: a looser anchor could end
+        // section 1 early and leave a later `?` uncounted.
         let outcome = |v: Node| {
             v.kind() == Kind::Call
                 && v.path() == "Ok"
+                && v.src().starts_with("Ok(")
                 && v.arg(0)
                     .is_some_and(|s| s.kind() == Kind::Struct && s.path() == "PrCreateOutcome")
         };
-        let returns = scan.nodes().kind(Kind::Return);
-        let ret = returns
+        // Section 1 ends at the first outcome return after push 1, which comes before push 2.
+        // A Return read by token shape panics on its `expr()` read (none today), failing
+        // closed.
+        let ret = scan
+            .nodes()
+            .kind(Kind::Return)
             .iter()
             .find(|r| r.at().start >= s1.at().end && r.expr().is_some_and(outcome))
             .filter(|r| r.at().start < p2.at().start)
@@ -2501,6 +2811,42 @@ mod attach_tests {
         let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
         let scan = Scan::body(name, &body);
         assert_eq!(post_push_returns_only_the_create(&scan), Ok(()), "{name}");
+        let typed_exit = body.replacen(
+            "return Ok(PrCreateOutcome {",
+            "return Ok::<_, AppError>(PrCreateOutcome {",
+            1,
+        );
+        assert_ne!(typed_exit, body);
+        let why = post_push_returns_only_the_create(&Scan::body(name, &typed_exit))
+            .expect_err(&format!("{name}: a turbofish exit must flip"));
+        assert!(
+            why.contains("no `return Ok(PrCreateOutcome { .. })` between the pushes"),
+            "{name}: {why}"
+        );
+        let tried = body.replacen(
+            "return Ok(PrCreateOutcome {",
+            "validate_branch(&head)?;\n        return Ok(PrCreateOutcome {",
+            1,
+        );
+        assert_ne!(tried, body);
+        let why = post_push_returns_only_the_create(&Scan::body(name, &tried)).expect_err(
+            &format!("{name}: an added `?` in the upstream arm must flip"),
+        );
+        assert_eq!(why, "section 1 holds 2 `?`, want 1", "{name}");
+        // An exit ahead of the create's `result?` ends section 1 there.
+        let early = body.replacen(
+            "let out = result?;",
+            "if matches!(&result, Err(AppError::WriteTimedOut(_))) {\n            \
+             return Ok(PrCreateOutcome { pr: PrRef { number: 0, url: String::new() }, \
+             failed_attachments: Vec::new(), followup_error: None });\n        }\n        \
+             let out = result?;",
+            1,
+        );
+        assert_ne!(early, body);
+        let why = post_push_returns_only_the_create(&Scan::body(name, &early)).expect_err(
+            &format!("{name}: an earlier exit in the upstream arm must flip"),
+        );
+        assert_eq!(why, "section 1 holds 0 `?`, want 1", "{name}");
         for nth in [0, 1] {
             let at = push_calls(&scan)[nth].stmt().unwrap().at().end;
             let read = format!(
@@ -2530,7 +2876,96 @@ mod attach_tests {
                 format!("section {} holds no `let out = result?;`", nth + 1),
                 "{name}"
             );
+            // The push is a whole `.await?` statement whose arguments hold no `?`.
+            let (n, p) = (nth + 1, push_calls(&scan)[nth]);
+            let st = p
+                .stmt()
+                .unwrap_or_else(|| panic!("{name}: push {n}'s statement"))
+                .at();
+            let q = p.chain()[1].at().end - 1;
+            assert_eq!(&body[q..=q], "?", "{name}: push {n}");
+            let last = p
+                .last_arg()
+                .unwrap_or_else(|| panic!("{name}: push {n}'s last argument"))
+                .at();
+            for (what, mutant, clause) in [
+                (
+                    "an unchecked push",
+                    format!("{}.ok(){}", &body[..q], &body[q + 1..]),
+                    "is not `.await?`",
+                ),
+                (
+                    "a bound unchecked push",
+                    format!(
+                        "{}let _ = {}{}",
+                        &body[..st.start],
+                        &body[st.start..q],
+                        &body[q + 1..]
+                    ),
+                    "is not `.await?`",
+                ),
+                (
+                    "a bound push",
+                    format!("{}let _ = {}", &body[..st.start], &body[st.start..]),
+                    "is not a whole `.await?` statement",
+                ),
+                (
+                    "a push as a block's tail",
+                    format!(
+                        "{}let _pushed = {{ {} }}{}",
+                        &body[..st.start],
+                        &body[st.start..=q],
+                        &body[q + 1..]
+                    ),
+                    "is not a whole `.await?` statement",
+                ),
+                (
+                    "a fallible step beside the push",
+                    format!(
+                        "{}({}, step()?){}",
+                        &body[..st.start],
+                        &body[st.start..=q],
+                        &body[q + 1..]
+                    ),
+                    "is not a whole `.await?` statement",
+                ),
+                (
+                    "a push argument holding a `?`",
+                    format!(
+                        "{}{{ step().await?; {} }}{}",
+                        &body[..last.start],
+                        &body[last.clone()],
+                        &body[last.end..]
+                    ),
+                    "holds a `?` in its arguments",
+                ),
+                (
+                    "a push argument holding a `?` in macro input",
+                    format!(
+                        "{}{{ tokio::select! {{ _ = std::future::ready(()) => step()?, }} {} }}{}",
+                        &body[..last.start],
+                        &body[last.clone()],
+                        &body[last.end..]
+                    ),
+                    "holds a `?` in its arguments",
+                ),
+            ] {
+                let why = post_push_returns_only_the_create(&Scan::body(name, &mutant))
+                    .expect_err(&format!("{name}: push {n}: {what} must flip"));
+                assert_eq!(why, format!("push {n} {clause}"), "{name}: {what}");
+            }
         }
+        let bound = body.replacen(
+            "let staged = gh_attach_checks(",
+            "let early = &[\"push\", \"origin\", head.as_str()];\n    \
+             run_git_mutating_with_creds_for_branch(state, &repo_path, &cred, early, NETWORK_TIMEOUT, &head).await?;\n    \
+             let staged = gh_attach_checks(",
+            1,
+        );
+        assert_ne!(bound, body);
+        let why = post_push_returns_only_the_create(&Scan::body(name, &bound))
+            .expect_err(&format!("{name}: a bound push argv must flip"));
+        assert_eq!(why, "3 `\"push\"` literals, want 2", "{name}");
         // A `?` directly ahead of the upstream return is still inside section 1.
         let ret = body.find("return Ok(PrCreateOutcome {").unwrap();
         let late = format!(
@@ -2635,15 +3070,27 @@ mod attach_tests {
                 return Err("the eviction does not precede the map".into());
             }
             let saved = scan.calls("LandedWrite::Saved");
-            let noun = saved
-                .iter()
-                .any(|c| c.args().iter().any(|a| a.value() == Some("pull request")));
+            let noun = saved.iter().any(|c| {
+                c.args().len() == 1 && c.arg(0).and_then(|a| a.value()) == Some("pull request")
+            });
             if !noun {
                 return Err("no `LandedWrite::Saved(\"pull request\")`".into());
             }
             Ok(())
         }
         assert_eq!(holds(&Scan::body(name, &body)), Ok(()), "{name}");
+        let two_nouns = body.replacen(
+            "Saved(\"pull request\")",
+            "Saved(\"pull request\", \"issue\")",
+            1,
+        );
+        assert_ne!(two_nouns, body);
+        let why = holds(&Scan::body(name, &two_nouns))
+            .expect_err(&format!("{name}: a second landed-write argument must flip"));
+        assert!(
+            why.contains("no `LandedWrite::Saved(\"pull request\")`"),
+            "{name}: {why}"
+        );
         let moved = body.replacen("timed_out_write(", "mapped(", 1).replacen(
             "invalidate_",
             "timed_out_write(); invalidate_",
@@ -2699,9 +3146,7 @@ mod attach_tests {
     /// assignment and as `created_outcome`'s last argument.
     fn followup_reaches_the_outcome(scan: &Scan) -> Result<(), String> {
         let locals = scan.nodes().kind(Kind::Local);
-        let binds = locals.filter(|l| {
-            l.pat() == Some(tokens("mut followup")) && l.expr().is_some_and(|e| e.is("Ok(())"))
-        });
+        let binds = locals.filter(|l| l.is("let mut followup = Ok(());"));
         if binds.len() != 1 {
             return Err(format!(
                 "{} `let mut followup = Ok(());`, want 1",
@@ -2722,6 +3167,12 @@ mod attach_tests {
         };
         if run.path() != "run_gh" {
             return Err("the follow-up run is not a bare `run_gh`".into());
+        }
+        let jumps = scan
+            .nodes()
+            .filter(|n| matches!(n.kind(), Kind::Stmt | Kind::Local | Kind::Return));
+        if !jumps.within(&run).is_empty() {
+            return Err("the follow-up run's arguments hold a statement or a `return`".into());
         }
         let chain = run.chain();
         if run.chain_names() != ["await", "map"]
@@ -2760,6 +3211,47 @@ mod attach_tests {
             Ok(()),
             "{name}"
         );
+        let at = body
+            .find("followup = run_gh(")
+            .unwrap_or_else(|| panic!("{name}: the follow-up run"));
+        let arg = body[at..]
+            .find("&edit_args")
+            .map(|n| at + n)
+            .unwrap_or_else(|| panic!("{name}: the follow-up's `&edit_args`"));
+        let held_arg = format!(
+            "{}{{ let args = &edit_args; if args.is_empty() {{ return Err(AppError::InvalidArgument(\"empty edit\".into())); }} args }}{}",
+            &body[..arg],
+            &body[arg + "&edit_args".len()..]
+        );
+        let bind = "let mut followup = Ok(());";
+        let annotated = body.replacen(bind, "let mut followup: _ = Ok(());", 1);
+        let let_else = body.replacen(
+            bind,
+            "let mut followup = Ok(()) else { unreachable!() };",
+            1,
+        );
+        for (what, mutant, clause) in [
+            (
+                "a statement in the run's argument",
+                &held_arg,
+                "a statement or a `return`",
+            ),
+            (
+                "an annotated bind",
+                &annotated,
+                "`let mut followup = Ok(());`, want 1",
+            ),
+            (
+                "a let-else bind",
+                &let_else,
+                "`let mut followup = Ok(());`, want 1",
+            ),
+        ] {
+            assert_ne!(*mutant, body, "{name}: {what}");
+            let why = followup_reaches_the_outcome(&Scan::body(name, mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
         let outcome = "    Ok(crate::attachments::created_outcome(";
         let clauses = [
             "is not `run_gh(..).await.map(drop)`",
@@ -3095,10 +3587,12 @@ mod attach_tests {
     /// The stack memo is evicted after the attempt and before its error propagates.
     fn evicts_after_the_attempt(scan: &Scan) -> Result<(), String> {
         let attempts = scan.calls("run_gh_maybe_attached").filter(|c| {
-            c.chain_names() == ["await"]
+            c.path() == "run_gh_maybe_attached"
+                && c.chain_names() == ["await"]
                 && c.stmt().is_some_and(|s| {
                     s.kind() == Kind::Local
-                        && s.pat().as_deref() == Some("result")
+                        && s.text().starts_with(&tokens("let result ="))
+                        && s.else_body().is_none()
                         && s.expr().map(|e| e.at()) == c.chain().last().map(|n| n.at())
                 })
         });
@@ -3119,7 +3613,7 @@ mod attach_tests {
             return Err("the eviction is not `invalidate_stack_memo_after(&slug, &result)`".into());
         }
         let own = |s: &Node| s.expr().is_some_and(|e| e.at() == evict.at());
-        let Some(stmt) = evict.stmt().filter(own) else {
+        let Some(stmt) = evict.stmt().filter(|s| s.kind() == Kind::Stmt && own(s)) else {
             return Err("the eviction is not a statement of its own".into());
         };
         if stmt.prev().map(|p| p.at()) != attempt.stmt().map(|s| s.at()) {
@@ -3157,6 +3651,30 @@ mod attach_tests {
                 "wrapped",
                 body.replacen(attempt, "let result = x + run_gh_maybe_attached(", 1),
             ),
+            (
+                "annotated",
+                body.replacen(
+                    attempt,
+                    "let result: AppResult<_> = run_gh_maybe_attached(",
+                    1,
+                ),
+            ),
+            (
+                "let-else",
+                body.replacen(
+                    ".await;",
+                    ".await else {\n        return Ok(());\n    };",
+                    1,
+                ),
+            ),
+            (
+                "qualified",
+                body.replacen(
+                    attempt,
+                    "let result = crate::github::pr::run_gh_maybe_attached(",
+                    1,
+                ),
+            ),
         ] {
             assert_ne!(mutant, body, "{name}: {what}");
             let why = evicts_after_the_attempt(&Scan::body(name, &mutant))
@@ -3175,6 +3693,11 @@ mod attach_tests {
                 "apart",
                 "    drop(());\n    invalidate_stack_memo_after(&slug, &result);\n",
                 "does not directly follow",
+            ),
+            (
+                "bound",
+                "    let _ = invalidate_stack_memo_after(&slug, &result);\n",
+                "not a statement of its own",
             ),
             (
                 "method",
@@ -13371,6 +13894,26 @@ mod tests {
                 })
             });
             let check = check.ok_or("no `name.is_empty()`")?;
+            // The check is the condition of an `if` statement whose branch returns an Err.
+            let rejects = check
+                .stmt()
+                .filter(|s| s.kind() == Kind::Stmt)
+                .and_then(|s| s.expr())
+                .filter(|i| i.kind() == Kind::If)
+                .is_some_and(|i| {
+                    i.cond().is_some_and(|c| {
+                        c.at().start <= check.at().start && check.at().end <= c.at().end
+                    }) && i.stmts().iter().any(|st| {
+                        st.expr().is_some_and(|r| {
+                            r.kind() == Kind::Return
+                                && r.expr()
+                                    .is_some_and(|e| e.kind() == Kind::Call && e.path() == "Err")
+                        })
+                    })
+                });
+            if !rejects {
+                return Err("the name check is not an `if` that returns an Err".into());
+            }
             // The preflight is the very next statement after the name check's, so no
             // gh-reaching helper can slip in ahead of it.
             let next = check.stmt().and_then(|s| s.next());
@@ -13424,6 +13967,35 @@ mod tests {
         let name = "gh_publish_repo";
         let body = wiring_body(source, name);
         assert_eq!(guards_precede(&Scan::body(name, &body)), Ok(()), "{name}");
+        let asserted = body.replacen(
+            "    if name.is_empty() || name.starts_with('-') {\n        return Err(AppError::InvalidArgument(\n            \"a repository name is required\".into(),\n        ));\n    }",
+            "    debug_assert!(!name.is_empty() && !name.starts_with('-'));",
+            1,
+        );
+        assert_ne!(asserted, body);
+        let no_return = body.replacen(
+            "        return Err(AppError::InvalidArgument(",
+            "        let _ = Err::<(), _>(AppError::InvalidArgument(",
+            1,
+        );
+        let ok_return = body.replacen(
+            "        return Err(AppError::InvalidArgument(",
+            "        return Ok(AppError::InvalidArgument(",
+            1,
+        );
+        for (what, mutant) in [
+            ("a debug_assert! check", &asserted),
+            ("a check that returns no Err", &no_return),
+            ("a check that returns an Ok", &ok_return),
+        ] {
+            assert_ne!(*mutant, body, "{name}: {what}");
+            let why = guards_precede(&Scan::body(name, mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(
+                why.contains("not an `if` that returns an Err"),
+                "{name}: {what}: {why}"
+            );
+        }
         let adjacency = "not followed by the preflight";
         let mutants = [
             (
@@ -15208,13 +15780,33 @@ mod tests {
         let bind = reads.first().and_then(|c| {
             c.stmt().filter(|s| {
                 s.kind() == Kind::Local
-                    && s.pat() == Some(tokens("(mut prs, capped)"))
+                    && s.text().starts_with(&tokens("let (mut prs, capped) ="))
+                    && c.path() == "gh_closed_pr_list"
                     && s.expr().is_some_and(|e| e.at().start == c.at().start)
             })
         });
         let bind = bind.ok_or("the Closed read is not bound to `(mut prs, capped)`")?;
-        let returns = scan.nodes().kind(Kind::Return).after(&bind);
-        let first = returns.first().and_then(|r| r.expr());
+        // Counted from the bind's start, so a return inside the read's own arguments is first.
+        // A first return read by token shape panics on its `expr()` read (none today), failing
+        // closed.
+        let returns = scan
+            .nodes()
+            .kind(Kind::Return)
+            .filter(|r| r.at().start > bind.at().start);
+        // The handoff is a whole `;` statement of the bind's own block, so no branch holds it.
+        let first = returns.first();
+        let handoff = first.and_then(|r| r.stmt()).is_some_and(|st| {
+            st.kind() == Kind::Stmt
+                && st.has_semi()
+                && st.parent() == bind.parent()
+                && st.expr() == first
+        });
+        if !handoff {
+            return Err(
+                "the first return after the read is not a `;` statement of the read's block".into(),
+            );
+        }
+        let first = first.and_then(|r| r.expr());
         if !first.is_some_and(|v| v.is("Ok((prs, capped))")) {
             return Err("the first return after the read does not hand `capped` on".into());
         }
@@ -15229,6 +15821,47 @@ mod tests {
         let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
         let holds = |text: &str| closed_route_reports_capped(&Scan::body(name, text));
         assert_eq!(holds(&body), Ok(()), "{name}");
+        let two_returns = body.replacen(
+            "return Ok((prs, capped));",
+            "if prs.is_empty() { return Ok((prs, capped)) } return Ok((prs, false));",
+            1,
+        );
+        assert_ne!(two_returns, body);
+        let nested = body.replacen(
+            "return Ok((prs, capped));",
+            "if prs.is_empty() { return Ok((prs, capped)); } return Ok((prs, false));",
+            1,
+        );
+        let unsemi = body.replacen("return Ok((prs, capped));", "return Ok((prs, capped))", 1);
+        for (what, mutant) in [
+            ("a capped return inside an if", &two_returns),
+            ("a capped `return ..;` inside an if", &nested),
+            ("a return without its `;`", &unsemi),
+        ] {
+            assert_ne!(*mutant, body, "{name}: {what}");
+            let why = holds(mutant).expect_err(&format!("{name}: {what} must flip"));
+            assert!(
+                why.contains("not a `;` statement of the read's block"),
+                "{name}: {what}: {why}"
+            );
+        }
+        for (what, from, to) in [
+            (
+                "qualified",
+                "= gh_closed_pr_list(",
+                "= alternate::gh_closed_pr_list(",
+            ),
+            (
+                "annotated",
+                "let (mut prs, capped) =",
+                "let (mut prs, capped): _ =",
+            ),
+        ] {
+            let mutant = body.replacen(from, to, 1);
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = holds(&mutant).expect_err(&format!("{name}: a {what} bind must flip"));
+            assert!(why.contains("not bound"), "{name}: {what}: {why}");
+        }
         let bind = "let (mut prs, capped) = gh_closed_pr_list(";
         for (what, mutant, clause) in [
             (
@@ -15245,6 +15878,15 @@ mod tests {
                 "wrapped",
                 body.replacen(bind, "let (mut prs, capped) = x + gh_closed_pr_list(", 1),
                 "not bound",
+            ),
+            (
+                "an early return in the read's argument",
+                body.replacen(
+                    "&slug, limit).await?;",
+                    "&slug, { if limit == Some(0) { return Ok((Vec::new(), false)); } limit }).await?;",
+                    1,
+                ),
+                "first return",
             ),
         ] {
             assert_ne!(mutant, body, "{name}: {what}");
@@ -15656,11 +16298,9 @@ mod tests {
                     .is_some_and(|e| e.kind() == Kind::If && e.is(guard))
             });
             let s1 = s1.ok_or("no body statement `if text.is_empty() { return run_gh(..) }`")?;
+            // The whole Local, so an annotated or let-else binding is not it.
             let s2 = s1.next().filter(|s| {
-                s.kind() == Kind::Local
-                    && s.pat().as_deref() == Some("argv")
-                    && s.expr()
-                        .is_some_and(|e| e.is("text_flag_argv(args, flag, text)"))
+                s.kind() == Kind::Local && s.is("let argv = text_flag_argv(args, flag, text);")
             });
             let s2 = s2.ok_or("the guard is not followed by `let argv = text_flag_argv(..);`")?;
             let tail = s2.next().filter(|s| !s.has_semi());
@@ -15694,6 +16334,24 @@ mod tests {
                 helper.replacen(
                     "    let argv = text_flag_argv(",
                     "    let pause = ();\n    let argv = text_flag_argv(",
+                    1,
+                ),
+                no_argv,
+            ),
+            (
+                "an annotated argv",
+                helper.replacen(
+                    "let argv = text_flag_argv(",
+                    "let argv: Vec<&str> = text_flag_argv(",
+                    1,
+                ),
+                no_argv,
+            ),
+            (
+                "a let-else argv",
+                helper.replacen(
+                    "text_flag_argv(args, flag, text);",
+                    "text_flag_argv(args, flag, text) else { unreachable!() };",
                     1,
                 ),
                 no_argv,
@@ -20229,14 +20887,15 @@ mod merge_message_tests {
     use crate::forge::{MergeMessage, MergeMessages, NoMergeMessageReason};
     use crate::source_scan::{tokens, Kind, Node, Nodes, Scan};
 
-    /// The Tuple nodes that are `code` and the calls, methods and macros whose argument list
-    /// is `args`, in source order.
+    /// The Tuple nodes that are `code` and the calls, methods and `(..)` macros whose argument
+    /// list is `args`, in source order: a `[..]` or `{..}` macro input spells no `(..)` group.
     /// A macro whose input is not read as expressions panics on its `args()` read (none today),
     /// failing closed.
     fn group_like<'s>(scan: &'s Scan, code: &str, args: &[&str]) -> Nodes<'s> {
         scan.nodes().filter(|n| match n.kind() {
             Kind::Tuple => n.is(code),
-            Kind::Call | Kind::MethodCall | Kind::Macro => n.args_are(args),
+            Kind::Call | Kind::MethodCall => n.args_are(args),
+            Kind::Macro => n.src().ends_with(')') && n.args_are(args),
             _ => false,
         })
     }
@@ -20429,6 +21088,12 @@ mod merge_message_tests {
         assert!(
             !already_merged_before_cleanup(&Scan::body(name, &gone)),
             "{name}: gone"
+        );
+        let bracketed = body.replacen(PLAIN, BRACKETED, 1);
+        assert_ne!(bracketed, body);
+        assert!(
+            !already_merged_before_cleanup(&Scan::body(name, &bracketed)),
+            "{name}: a bracket macro's pair"
         );
         let late = gone.replacen(
             "Ok(PrMergeOutcome {",
@@ -21530,13 +22195,19 @@ mod merge_message_tests {
 
     /// The run is the one stdin runner, fed both halves of the built request.
     fn run_takes_the_request(scan: &Scan) -> Result<(), String> {
-        let request = scan
-            .calls("gh_merge_request")
-            .first()
-            .and_then(|c| c.stmt());
-        let request = request
-            .filter(|s| s.kind() == Kind::Local && s.pat() == Some(tokens("(argv, stdin)")))
-            .ok_or("no `let (argv, stdin) = gh_merge_request(..)`")?;
+        // The bind's initializer is the request call's own outermost link, so no wrapper
+        // reshapes the pair.
+        let call = scan.calls("gh_merge_request").first();
+        let request = call.and_then(|c| {
+            let whole = c.chain().last().map_or(c.at(), |l| l.at());
+            c.stmt().filter(|s| {
+                s.kind() == Kind::Local
+                    && s.text().starts_with(&tokens("let (argv, stdin) ="))
+                    && c.path() == "gh_merge_request"
+                    && s.expr().is_some_and(|e| e.at() == whole)
+            })
+        });
+        let request = request.ok_or("no `let (argv, stdin) = gh_merge_request(..)`")?;
         for flag in ["--body", "-b", "--delete-branch"] {
             if scan.lits().iter().any(|l| l.value() == Some(flag)) {
                 return Err(format!("a {flag:?} literal"));
@@ -21556,6 +22227,10 @@ mod merge_message_tests {
         }
         if !scan.reach("run_gh_raw").is_empty() {
             return Err("a run_gh_raw call".into());
+        }
+        // Only the `?` follows the call: a method between them could reshape the pair.
+        if call.is_some_and(|c| c.chain_names() != ["?"]) {
+            return Err("the request is not `gh_merge_request(..)?`".into());
         }
         Ok(())
     }
@@ -21637,6 +22312,23 @@ mod merge_message_tests {
         let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
         let scan = Scan::body(name, &body);
         assert_eq!(run_takes_the_request(&scan), Ok(()), "{name}");
+        for (what, from, to) in [
+            (
+                "qualified",
+                "= gh_merge_request(",
+                "= alternate::gh_merge_request(",
+            ),
+            ("annotated", "let (argv, stdin) =", "let (argv, stdin): _ ="),
+        ] {
+            let mutant = body.replacen(from, to, 1);
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = run_takes_the_request(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: a {what} bind must flip"));
+            assert!(
+                why.contains("no `let (argv, stdin)"),
+                "{name}: {what}: {why}"
+            );
+        }
         assert_eq!(slot_after_strategy(&scan), Ok(()), "{name}");
         assert_eq!(stacked_refused_before_async(&scan), Ok(()), "{name}");
         assert!(request_from_the_slot(&scan), "{name}");
@@ -21701,6 +22393,31 @@ mod merge_message_tests {
                 "a run_gh_raw call",
                 format!("{body};\n    run_gh_raw(x)"),
                 "a run_gh_raw call",
+            ),
+            (
+                "a request mapped before its bind",
+                {
+                    let c = scan.calls("gh_merge_request").expect_first().at();
+                    format!(
+                        "{}Result::map({}, |(argv, _)| (argv, String::new())){}",
+                        &body[..c.start],
+                        &body[c.clone()],
+                        &body[c.end..]
+                    )
+                },
+                "no `let (argv, stdin)",
+            ),
+            (
+                "a request mapped by method before its `?`",
+                {
+                    let c = scan.calls("gh_merge_request").expect_first().at();
+                    format!(
+                        "{}.map(|(argv, _)| (argv, String::new())){}",
+                        &body[..c.end],
+                        &body[c.end..]
+                    )
+                },
+                "the request is not `gh_merge_request(..)?`",
             ),
             (
                 "the request unpinned",
@@ -21812,7 +22529,17 @@ mod merge_message_tests {
         let why = stacked_on_its_branch(&Scan::body(name, &held))
             .expect_err(&format!("{name}: a receiver-held request must flip"));
         assert!(why.contains("out of order"), "{name}: {why}");
+        let bracketed = body.replacen(PLAIN, BRACKETED, 1);
+        assert_ne!(bracketed, body, "{name}: a bracket macro's pair");
+        let why = stacked_on_its_branch(&Scan::body(name, &bracketed))
+            .expect_err(&format!("{name}: a bracket macro's pair must flip"));
+        assert!(why.contains("out of order"), "{name}: {why}");
     }
+
+    /// The plain merge arm's value, and a mutant whose `vec!` holds that pair while the arm
+    /// returns another.
+    const PLAIN: &str = "(false, false)\n";
+    const BRACKETED: &str = "{ let _ = vec![false, false]; (true, false) }\n";
 
     const PRECHECK: &str = "gh_merge_precheck(&repo_path, &target, number).await?";
 
@@ -21821,9 +22548,20 @@ mod merge_message_tests {
     fn state_read_first(scan: &Scan) -> Result<(), String> {
         let is_read = |l: &Node| l.is(&format!("let stacked_probe = {PRECHECK};"));
         let asyncs = scan.nodes().kind(Kind::Async);
+        // The attempt is the Local `let outcome = <async block>.await`, its own awaited operand.
+        // A plain `async {` block: a `move` block would take the attempt's captures.
         let attempt = asyncs.iter().find(|a| {
-            a.stmt()
-                .is_some_and(|s| s.kind() == Kind::Local && s.pat().as_deref() == Some("outcome"))
+            a.text()
+                .strip_prefix("async")
+                .is_some_and(|rest| rest.trim_start().starts_with('{'))
+                && a.stmt().is_some_and(|s| {
+                    s.kind() == Kind::Local
+                        && s.text().starts_with(&tokens("let outcome ="))
+                        && s.else_body().is_none()
+                        && s.expr().is_some_and(|e| {
+                            e.kind() == Kind::Await && e.expr().is_some_and(|x| x.at() == a.at())
+                        })
+                })
         });
         let attempt = attempt.ok_or("no `let outcome = async { .. }`")?;
         let read = attempt.stmts().first().filter(|s| is_read(s));
@@ -21841,6 +22579,7 @@ mod merge_message_tests {
         }
         let picks = locals.iter().any(|l| {
             l.pat() == Some(tokens("(queued, stacked)"))
+                && l.text().starts_with(&tokens("let (queued, stacked) ="))
                 && l.expr().is_some_and(|e| {
                     e.kind() == Kind::If && e.cond().is_some_and(|c| c.is("stacked_probe"))
                 })
@@ -21884,6 +22623,71 @@ mod merge_message_tests {
                 .expect_err(&format!("{name}: {what} must flip"));
             assert!(why.contains("does not open"), "{name}: {what}: {why}");
         }
+        let boxed = {
+            let scan = Scan::body(name, &body);
+            let block = scan
+                .nodes()
+                .kind(Kind::Async)
+                .iter()
+                .find(|a| {
+                    a.stmt()
+                        .is_some_and(|s| s.text().starts_with(&tokens("let outcome =")))
+                })
+                .unwrap_or_else(|| panic!("{name}: no `let outcome` async block"))
+                .at();
+            let inner = &body[block.clone()];
+            format!(
+                "{}Box::pin({inner}){}",
+                &body[..block.start],
+                &body[block.end..]
+            )
+        };
+        assert_ne!(boxed, body);
+        let why = state_read_first(&Scan::body(name, &boxed))
+            .expect_err(&format!("{name}: a boxed attempt must flip"));
+        assert_eq!(why, "no `let outcome = async { .. }`", "{name}");
+        // An annotated attempt and a let-else attempt are no plain `let outcome = ..;`.
+        let local = Scan::body(name, &body)
+            .nodes()
+            .kind(Kind::Async)
+            .iter()
+            .find_map(|a| {
+                a.stmt()
+                    .filter(|s| s.text().starts_with(&tokens("let outcome =")))
+            })
+            .unwrap_or_else(|| panic!("{name}: no `let outcome` Local"))
+            .at();
+        assert!(body[local.clone()].ends_with(';'), "{name}");
+        let annotated = body.replacen("let outcome = async {", "let outcome: _ = async {", 1);
+        let let_else = format!(
+            "{} else {{ unreachable!() }};{}",
+            &body[..local.end - 1],
+            &body[local.end..]
+        );
+        let moved_block = body.replacen("let outcome = async {", "let outcome = async move {", 1);
+        for (what, mutant) in [
+            ("an annotated attempt", annotated),
+            ("a let-else attempt", let_else),
+            ("a `move` attempt", moved_block),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = state_read_first(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert_eq!(why, "no `let outcome = async { .. }`", "{name}: {what}");
+        }
+        // The stack pick reads whole up to its `=`, so an annotated binding is not it.
+        let typed_pick = body.replacen(
+            "let (queued, stacked) = if",
+            "let (queued, stacked): (bool, bool) = if",
+            1,
+        );
+        assert_ne!(typed_pick, body);
+        let why = state_read_first(&Scan::body(name, &typed_pick))
+            .expect_err(&format!("{name}: an annotated stack pick must flip"));
+        assert_eq!(
+            why, "no `let (queued, stacked) = if stacked_probe { .. }`",
+            "{name}: an annotated stack pick"
+        );
         // A read or a merge run ahead of the attempt, the attempt's own read kept.
         let attempt = "    let outcome = async {";
         let early_merge = "    gh_pr_merge_async(&repo_path, &target, number, &strategy).await?;\n";
@@ -21959,17 +22763,19 @@ mod merge_message_tests {
         assert!(!hands_the_sha(&Scan::body(name, &dropped)), "{name}");
     }
 
-    /// Each strategy maps to its own merge type; an arm's trailing comma is no part of its
-    /// body.
+    /// Each strategy maps to its own merge type through an unguarded arm; an arm's trailing
+    /// comma is no part of its body.
     fn arms_map_strategies(scan: &Scan) -> Result<(), String> {
         for (pat, kind) in [
             ("\"squash\"", "(MergeCommitKind::Squash, \"SQUASH\")"),
             ("\"merge\"", "(MergeCommitKind::Merge, \"MERGE\")"),
         ] {
             let arms = scan.nodes().kind(Kind::Arm);
-            let found = arms
-                .iter()
-                .any(|a| a.pat() == Some(tokens(pat)) && a.body().is_some_and(|b| b.is(kind)));
+            let found = arms.iter().any(|a| {
+                a.pat() == Some(tokens(pat))
+                    && a.guard().is_none()
+                    && a.body().is_some_and(|b| b.is(kind))
+            });
             if !found {
                 return Err(format!("no `{pat} => {kind}` arm"));
             }
@@ -21993,6 +22799,15 @@ mod merge_message_tests {
         assert_ne!(swapped, body, "{name}");
         let why = arms_map_strategies(&Scan::body(name, &swapped))
             .expect_err(&format!("{name}: swapped must flip"));
+        assert!(why.contains("no `\"squash\" =>"), "{name}: {why}");
+        let guarded = body.replacen(
+            "\"squash\" => (MergeCommitKind::Squash, \"SQUASH\"),",
+            "\"squash\" if false => (MergeCommitKind::Squash, \"SQUASH\"),",
+            1,
+        );
+        assert_ne!(guarded, body, "{name}");
+        let why = arms_map_strategies(&Scan::body(name, &guarded))
+            .expect_err(&format!("{name}: a guarded arm must flip"));
         assert!(why.contains("no `\"squash\" =>"), "{name}: {why}");
     }
 }

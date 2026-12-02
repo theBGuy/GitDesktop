@@ -9635,10 +9635,12 @@ mod tests {
 
     use crate::source_scan::{tokens, Kind, Node, Scan};
 
-    /// `node` is the whole expression of a statement ending in `;`, a `let` included.
+    /// `node` is the whole expression of a statement ending in `;`, a `let` included, with no
+    /// let-else `else`.
     fn ends_statement(node: &Node) -> bool {
-        node.stmt()
-            .is_some_and(|s| s.has_semi() && s.expr().is_some_and(|e| e.at() == node.at()))
+        node.stmt().is_some_and(|s| {
+            s.has_semi() && s.else_body().is_none() && s.expr().is_some_and(|e| e.at() == node.at())
+        })
     }
 
     /// `node` is the whole expression of a `;`-ended expression statement, not a `let`.
@@ -10597,8 +10599,8 @@ definitions:
         let src = include_str!("bitbucket.rs");
         let body = crate::github::repo_meta::tests::wiring_body(src, "pr_task_create");
         // The label pins the reply as the task's, whatever helper posts it.
-        // A labelled call read by token shape panics on its `chain()` read (none today), failing
-        // closed.
+        // A labelled call read by token shape panics on its `chain()` read (none today),
+        // failing closed.
         fn hedged(scan: &Scan) -> Result<(), String> {
             let Some(post) = labelled_call(scan, "task") else {
                 return Err("no call labelled `\"task\"`".into());
@@ -10624,6 +10626,11 @@ definitions:
             (
                 "\"task\").await?;",
                 "\"task\").await;",
+                "the `\"task\"` call is not `.await?` ending its statement",
+            ),
+            (
+                "\"task\").await?;",
+                "\"task\").await? else { return Err(x) };",
                 "the `\"task\"` call is not `.await?` ending its statement",
             ),
             (
@@ -11322,15 +11329,24 @@ definitions:
         // no reader.
         // A reader is a code identifier path (a call, a method, a path passed as a value, a `use`,
         // a type or an attribute) whose spelling contains `from_str`, `from_slice` or
-        // `serde_json::from_`, except one whose token spelling ends in `serde_json::from_value`
-        // (converting the classified value is not a parse), or a node whose name contains
-        // `from_reader`.
+        // `serde_json::from_`, except a spelling ending in `serde_json::from_value` (converting the
+        // classified value is not a parse) whose segments ahead of that ending name none of them,
+        // or a node whose name contains `from_reader`.
         let reads = |n: &Node| n.name().contains("from_reader");
         let named = |s: &Scan| {
             ["from_str", "from_slice", "serde_json::from_"]
                 .iter()
                 .flat_map(|r| s.idents(r))
-                .any(|at| !tokens(&s.text()[at]).ends_with(&tokens("serde_json::from_value")))
+                .any(|at| {
+                    let spelled = tokens(&s.text()[at]);
+                    spelled
+                        .strip_suffix(&tokens("serde_json::from_value"))
+                        .is_none_or(|ahead| {
+                            ["from_str", "from_slice", "serde_json::from_"]
+                                .iter()
+                                .any(|r| ahead.contains(&tokens(r)))
+                        })
+                })
         };
         let one_rule = |s: &Scan| -> Result<(), String> {
             let n = s.reach("created_reply").len();
@@ -11364,6 +11380,10 @@ definitions:
             (format!("{reader};\nserde_json::from_str(x)"), named_in_code),
             (format!("{reader};\nfrom_slice(x)"), named_in_code),
             (format!("{reader};\nfrom_str(x)"), named_in_code),
+            (
+                format!("{reader};\nfrom_str_adapter::serde_json::from_value(x)"),
+                named_in_code,
+            ),
             (format!("{reader};\nserde_json::from_reader(x)"), parses),
             (format!("{reader};\nfrom_reader(x)"), parses),
             (format!("{reader};\nx.map(from_reader)"), parses),
@@ -11488,6 +11508,7 @@ definitions:
         let source = include_str!("bitbucket.rs");
         let body = crate::github::repo_meta::tests::wiring_body(source, "create_pr");
         let mapper = crate::github::repo_meta::tests::wiring_body(source, "pr_post_error");
+        let mapper_scan = |text: &str| Scan::body("bitbucket.rs: pr_post_error", text);
         // The mapper is passed by name, so the token is its `map_err` call.
         let map = "map_err(pr_post_error)";
         let wrap = "The branch was pushed, but creating the pull request failed";
@@ -11496,7 +11517,7 @@ definitions:
                 .iter()
                 .find(|m| m.arg(0).is_some_and(|a| a.is("pr_post_error")))
         }
-        let split = |scan: &Scan, mapper: &str| -> Result<(), String> {
+        let split = |scan: &Scan, mapper: &Scan| -> Result<(), String> {
             for name in ["bb_send_request_split", "created_pr_response"] {
                 if scan.calls(name).is_empty() {
                     return Err(format!("no `{name}` call"));
@@ -11510,13 +11531,50 @@ definitions:
             if wrapped(scan).is_none() {
                 return Err(format!("no `{map}`"));
             }
-            if !mapper.contains(wrap) {
+            // The wrap leads the format input of the mapper's returned `AppError::Bitbucket`.
+            let led = mapper.calls("AppError::Bitbucket").iter().find(|c| {
+                c.path() == "AppError::Bitbucket"
+                    && c.arg(0).is_some_and(|f| {
+                        f.kind() == Kind::Macro
+                            && f.name() == "format"
+                            && f.arg(0)
+                                .and_then(|l| l.value())
+                                .is_some_and(|v| v.starts_with(wrap))
+                    })
+            });
+            let Some(led) = led else {
                 return Err("the mapper lost its wrap sentence".into());
+            };
+            // The led error is the mapper's value: a `;`-less tail holding it whole, climbing
+            // from an arm's body to its match, up to the mapper's last statement.
+            let mut value = led;
+            let returned = loop {
+                let Some(tail) = value
+                    .stmt()
+                    .filter(|s| !s.has_semi() && s.expr().is_some_and(|e| e.at() == value.at()))
+                else {
+                    break false;
+                };
+                if mapper.stmts().last() == Some(tail) {
+                    break true;
+                }
+                let arm = tail.parent().and_then(|block| {
+                    block
+                        .parent()
+                        .filter(|a| a.kind() == Kind::Arm && a.body() == Some(block))
+                });
+                match arm.and_then(|a| a.parent()) {
+                    Some(m) if m.kind() == Kind::Match => value = m,
+                    _ => break false,
+                }
+            };
+            if !returned {
+                return Err("the wrap is not the mapper's returned error".into());
             }
             Ok(())
         };
         let scan = Scan::body("bitbucket.rs: create_pr", &body);
-        if let Err(e) = split(&scan, &mapper) {
+        if let Err(e) = split(&scan, &mapper_scan(&mapper)) {
             panic!("{}: {e}", scan.label());
         }
         let rescan = |mutant: &str| Scan::body(scan.label(), mutant);
@@ -11544,7 +11602,7 @@ definitions:
         ] {
             assert_ne!(mutant, body, "{}: {clause}", scan.label());
             assert_eq!(
-                split(&rescan(&mutant), &mapper),
+                split(&rescan(&mutant), &mapper_scan(&mapper)),
                 Err(clause.to_string()),
                 "{}: {mutant}",
                 scan.label()
@@ -11552,10 +11610,72 @@ definitions:
         }
         let reworded = mapper.replace(wrap, "The pull request failed");
         assert_eq!(
-            split(&scan, &reworded),
+            split(&scan, &mapper_scan(&reworded)),
             Err("the mapper lost its wrap sentence".to_string()),
             "a reworded wrap must flip"
         );
+        // The wrap kept only in an unused literal, or in an error the mapper does not return.
+        let lead = format!("{wrap}: {{detail}}");
+        let generic = mapper.replacen(&lead, "failed: {detail}", 1);
+        assert_ne!(generic, mapper);
+        let detail = "let detail = crate::forge::error_detail(e);";
+        let at = mapper
+            .find(detail)
+            .unwrap_or_else(|| panic!("pr_post_error: no `{detail}`"))
+            + detail.len();
+        let decoy = format!(
+            "{}\n            let _lead = {wrap:?};{}",
+            &generic[..at],
+            &generic[at..]
+        );
+        let discarded = format!(
+            "{}\n            let _ = AppError::Bitbucket(format!({lead:?}));{}",
+            &generic[..at],
+            &generic[at..]
+        );
+        let led = mapper_scan(&mapper)
+            .calls("AppError::Bitbucket")
+            .expect_one()
+            .at();
+        let tail_block = format!(
+            "{}\n            let _discarded = {{ AppError::Bitbucket(format!({lead:?})) }};{}",
+            &generic[..at],
+            &generic[at..]
+        );
+        assert_eq!(
+            split(&scan, &mapper_scan(&tail_block)),
+            Err("the wrap is not the mapper's returned error".to_string()),
+            "a led error discarded as a block's tail must flip"
+        );
+        let nested = format!(
+            "{}other({}){}",
+            &mapper[..led.start],
+            &mapper[led.clone()],
+            &mapper[led.end..]
+        );
+        for (what, mutant, clause) in [
+            (
+                "an unused lead literal",
+                decoy,
+                "the mapper lost its wrap sentence",
+            ),
+            (
+                "a discarded led error",
+                discarded,
+                "the wrap is not the mapper's returned error",
+            ),
+            (
+                "a led error inside the returned one",
+                nested,
+                "the wrap is not the mapper's returned error",
+            ),
+        ] {
+            assert_eq!(
+                split(&scan, &mapper_scan(&mutant)),
+                Err(clause.to_string()),
+                "{what} must flip"
+            );
+        }
         // The reply is classified outside the wrap, so the hedge never says the create failed.
         let outside = |scan: &Scan| -> Result<(), String> {
             let Some(m) = wrapped(scan) else {
@@ -11695,7 +11815,7 @@ definitions:
         // failing closed.
         let message = |s: &Scan| -> Result<(), String> {
             let built = s.methods("map").filter(|m| {
-                m.arg(0).is_some_and(|a| a.is("bb_merge_message"))
+                m.args_are(&["bb_merge_message"])
                     && m.chain_names()
                         .get(..2)
                         .is_some_and(|n| n == ["transpose", "?"])
@@ -11723,6 +11843,14 @@ definitions:
         if let Err(e) = message(&scan) {
             panic!("{}: {e}", scan.label());
         }
+        let extra = body.replacen(".map(bb_merge_message)", ".map(bb_merge_message, extra)", 1);
+        assert_ne!(extra, body, "{}: no map", scan.label());
+        assert_eq!(
+            message(&rescan(&extra)),
+            Err("no `.map(bb_merge_message).transpose()?`".to_string()),
+            "{}: an extra map argument must flip",
+            scan.label()
+        );
         let late = "the message is not built before the first `load_credentials`";
         let unloaded = body.replacen("let creds = http::load_credentials().await?;", "", 1);
         assert_ne!(unloaded, body, "{}: no credentials load", scan.label());
@@ -11771,10 +11899,11 @@ definitions:
         // closed); this fn holds none.
         let kinds = |s: &Scan| -> Result<(), String> {
             let arm = |pat: &str, body: &str| {
-                s.nodes()
-                    .kind(Kind::Arm)
-                    .iter()
-                    .any(|a| a.pat() == Some(tokens(pat)) && a.body().is_some_and(|b| b.is(body)))
+                s.nodes().kind(Kind::Arm).iter().any(|a| {
+                    a.pat() == Some(tokens(pat))
+                        && a.guard().is_none()
+                        && a.body().is_some_and(|b| b.is(body))
+                })
             };
             if !arm("\"squash\"", "MergeCommitKind::Squash") {
                 return Err("no `\"squash\" => MergeCommitKind::Squash` arm".into());
@@ -11809,6 +11938,15 @@ definitions:
             (
                 "swapped arms",
                 swapped,
+                "no `\"squash\" => MergeCommitKind::Squash` arm",
+            ),
+            (
+                "a guarded squash arm",
+                body.replacen(
+                    "\"squash\" => MergeCommitKind::Squash,",
+                    "\"squash\" if false => MergeCommitKind::Squash,",
+                    1,
+                ),
                 "no `\"squash\" => MergeCommitKind::Squash` arm",
             ),
             (
@@ -11888,9 +12026,30 @@ definitions:
         // The error is the wrap fn's parameter, so the span checked is the whole fn up to the
         // wrap's literal: no `?`, and every `return` is a sentence inside the timed-out guard's
         // block or the return of the wrap itself.
-        // A `return` or `let` read by token shape is no node and is out of reach; the wrap fns hold
-        // neither.
+        // A `return` read by token shape counts too (its `expr()` read panics, failing closed, only
+        // when it sits in the guard's block or holds the wrap); a `let` read by token shape is no
+        // node, and the wrap fns hold none.
         let embeds = |scan: &Scan, wrap: &str| -> Result<(), String> {
+            // The `e` the guard, the returns and the wrap read is the fn's own parameter.
+            let sig = scan
+                .nodes()
+                .kind(Kind::Fn)
+                .iter()
+                .next()
+                .and_then(|f| f.text().split_once('{').map(|(sig, _)| sig.to_string()))
+                .unwrap_or_default();
+            if !(sig.contains("( e : AppError") || sig.contains(", e : AppError")) {
+                return Err("the error is not the parameter `e: AppError`".into());
+            }
+            let binds = scan
+                .nodes()
+                .filter(|n| matches!(n.kind(), Kind::Local | Kind::Let));
+            if binds
+                .iter()
+                .any(|l| l.pat().is_some_and(|p| p.split(' ').any(|t| t == "e")))
+            {
+                return Err("a binding shadows the parameter `e`".into());
+            }
             let wraps = scan
                 .lits()
                 .filter(|l| l.value().is_some_and(|v| v.contains(wrap)));
@@ -11904,6 +12063,25 @@ definitions:
             let token = token_of(wrap);
             if !w.value().is_some_and(|v| v.contains(token)) {
                 return Err(format!("the wrap does not embed `{token}`"));
+            }
+            // The capture follows its lead, so the partial-state line leads the message.
+            if !w
+                .value()
+                .is_some_and(|v| v.find(wrap).is_some_and(|i| v[i..].contains(token)))
+            {
+                return Err(format!("the wrap embeds `{token}` ahead of its lead"));
+            }
+            // Each name the token spells is a capture: an explicit argument overrides it.
+            let names: &[&str] = if token == "{e}" {
+                &["e"]
+            } else {
+                &["first", "rest"]
+            };
+            if names
+                .iter()
+                .any(|n| scan.paths(n).in_range(w.at()).is_empty())
+            {
+                return Err(format!("the wrap does not capture `{token}`"));
             }
             let ahead = |n: &Node| n.at().end <= w.at().start;
             if scan.nodes().kind(Kind::Try).iter().any(|t| ahead(&t)) {
@@ -11957,6 +12135,43 @@ definitions:
             if let Err(e) = embeds(&scan, wrap) {
                 panic!("{}: {e}", scan.label());
             }
+            let token = token_of(wrap);
+            let lead = body
+                .find(wrap)
+                .unwrap_or_else(|| panic!("{}: `{wrap}`", scan.label()));
+            let capture = body[lead..]
+                .find(token)
+                .map(|n| lead + n)
+                .unwrap_or_else(|| panic!("{}: `{wrap}` embeds no `{token}`", scan.label()));
+            let front = format!(
+                "{}{token}{}{}",
+                &body[..lead],
+                &body[lead..capture],
+                &body[capture + token.len()..]
+            );
+            let why = embeds(&Scan::body(scan.label(), &front), wrap).expect_err(&format!(
+                "{}: a capture ahead of its lead must flip",
+                scan.label()
+            ));
+            assert!(why.contains("ahead of its lead"), "{}: {why}", scan.label());
+            // An explicit argument naming any of the token's captures overrides it.
+            let lit_end = scan
+                .lits()
+                .filter(|l| l.value().is_some_and(|v| v.contains(wrap)))
+                .expect_one()
+                .at()
+                .end;
+            let named: &[&str] = if token == "{e}" {
+                &["e"]
+            } else {
+                &["first", "rest"]
+            };
+            for arg in named {
+                let overridden = format!("{}, {arg} = \"\"{}", &body[..lit_end], &body[lit_end..]);
+                let why = embeds(&Scan::body(scan.label(), &overridden), wrap)
+                    .expect_err(&format!("{}: an explicit `{arg}` must flip", scan.label()));
+                assert!(why.contains("does not capture"), "{}: {why}", scan.label());
+            }
             let flips = |what: &str, mutant: &str, clause: &str| {
                 assert_ne!(mutant, body, "{}: {what}", scan.label());
                 let got = embeds(&Scan::body(scan.label(), mutant), wrap);
@@ -11978,11 +12193,42 @@ definitions:
                 &insert(open, "return Err(e);\n    "),
                 dropping,
             );
+            let renamed = insert(
+                open,
+                "let e = AppError::Bitbucket(source.to_string());\n    ",
+            )
+            .replacen("e: AppError", "source: AppError", 1);
+            flips(
+                "a renamed parameter",
+                &renamed,
+                "the error is not the parameter `e: AppError`",
+            );
+            flips(
+                "a rebound error",
+                &insert(open, "let e = AppError::Bitbucket(e.to_string());\n    "),
+                "a binding shadows the parameter `e`",
+            );
             flips(
                 "an early `?`",
                 &insert(open, "let _ = x?;\n    "),
                 "a `?` ahead of the wrap",
             );
+            // An unbraced return in a `matches!` guard is read by token shape: its `expr()` read
+            // panics, failing closed.
+            let guarded = insert(
+                open,
+                "let _ = matches!(e, _ if return AppError::Bitbucket(format!(\"x\")));\n    ",
+            );
+            let read = Scan::body(scan.label(), &guarded);
+            let ret = read.nodes().kind(Kind::Return).expect_first();
+            let structured =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ret.expr().is_some()));
+            assert!(
+                structured.is_err(),
+                "{}: the guard's return is read structurally",
+                scan.label()
+            );
+            flips("a return in a token-shape guard", &guarded, dropping);
             flips(
                 "a second wrap literal",
                 &insert(open, &format!("let _ = {wrap:?};\n    ")),
@@ -12137,7 +12383,8 @@ definitions:
             "{}: an unwrapped review comment error must flip",
             submit_scan.label()
         );
-        // A `let`, `if let` or `return` read by token shape is no node and is out of reach;
+        // A `let` or `if let` read by token shape is no node and is out of reach; a `return`
+        // read by token shape is an unstructured Return node, whose structural reads panic.
         // review_submit holds none.
         let verdict_reaches = |s: &Scan| -> Result<(), String> {
             let Some(v) = s.nodes().kind(Kind::If).iter().find(|i| {
@@ -12489,23 +12736,31 @@ definitions:
             if push.chain_names() != ["await", "?"] || !expression_statement(&push.chain()[1]) {
                 return Err("the push is not an `.await?` statement".into());
             }
-            let Some(w) = push.chain()[1]
-                .stmt()
-                .and_then(|s| s.next())
-                .filter(|w| w.kind() == Kind::Local && w.pat() == Some(tokens("reply")))
-            else {
+            if !scan.nodes().kind(Kind::Try).within(&push).is_empty() {
+                return Err("the push holds a `?` in its arguments".into());
+            }
+            let Some(w) = push.chain()[1].stmt().and_then(|s| s.next()).filter(|w| {
+                w.kind() == Kind::Local && w.text().starts_with(&tokens("let reply ="))
+            }) else {
                 return Err("the statement after the push is not `let reply`".into());
             };
             let Some(init) = w.expr() else {
                 return Err("`let reply` has no initializer".into());
             };
+            if w.else_body().is_some() {
+                return Err("`let reply` has a let-else `else`".into());
+            }
             let wrapped = scan
                 .nodes()
                 .kind(Kind::Async)
                 .iter()
                 .find(|a| a.at().start == init.at().start)
                 .is_some_and(|a| {
-                    a.chain_names() == ["await", "map_err", "?"]
+                    // `async {`: a `move` block would take the request's buffers.
+                    a.text()
+                        .strip_prefix("async")
+                        .is_some_and(|rest| rest.trim_start().starts_with('{'))
+                        && a.chain_names() == ["await", "map_err", "?"]
                         && a.chain()[1].arg(0).is_some_and(|g| g.is("pr_post_error"))
                         && a.chain()[2].at() == init.at()
                 });
@@ -12535,6 +12790,51 @@ definitions:
         let scan = Scan::body("bitbucket.rs: create_pr", &pr);
         if let Err(e) = led(&scan) {
             panic!("{}: {e}", scan.label());
+        }
+        let in_arg = pr.replacen(
+            "run_git_mutating_with_creds_for_branch(\n        state,\n        repo_path,",
+            "run_git_mutating_with_creds_for_branch(\n        state,\n        \
+             { repo_base(repo_path).await?; repo_path },",
+            1,
+        );
+        assert_ne!(in_arg, pr);
+        assert_eq!(
+            led(&Scan::body("bitbucket.rs: create_pr", &in_arg)),
+            Err("the push holds a `?` in its arguments".to_string()),
+            "a `?` in the push's arguments must flip"
+        );
+        let let_else = pr.replacen(
+            ".map_err(pr_post_error)?;",
+            ".map_err(pr_post_error)? else { unreachable!() };",
+            1,
+        );
+        assert_ne!(let_else, pr);
+        assert_eq!(
+            led(&Scan::body("bitbucket.rs: create_pr", &let_else)),
+            Err("`let reply` has a let-else `else`".to_string()),
+            "a let-else reply must flip"
+        );
+        for (what, from, to, clause) in [
+            (
+                "an annotated reply",
+                "let reply = async {",
+                "let reply: _ = async {",
+                "the statement after the push is not `let reply`",
+            ),
+            (
+                "a moving async block",
+                "let reply = async {",
+                "let reply = async move {",
+                "`let reply` is not `async { .. }.await.map_err(pr_post_error)?`",
+            ),
+        ] {
+            let mutant = pr.replacen(from, to, 1);
+            assert_ne!(mutant, pr, "{what}");
+            assert_eq!(
+                led(&Scan::body("bitbucket.rs: create_pr", &mutant)),
+                Err(clause.to_string()),
+                "{what} must flip"
+            );
         }
         let push = pr.find("run_git_mutating_with_creds_for_branch(").unwrap();
         let at = pr[push..].find(".await?;").unwrap() + push + ".await?;".len();

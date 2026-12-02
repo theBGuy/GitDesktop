@@ -2872,8 +2872,8 @@ mod tests {
         // A `return None` ahead of the first provider detection of any callee suffix (a method's
         // name follows its receiver), and a plain mcp_pr_noun call; else the first unmet clause.
         // A detection (call or method) read by token shape panics on its receiver read (none
-        // today), failing closed; a return read by token shape is no node and leaves the clause
-        // unmet.
+        // today), failing closed; a return read by token shape is an unstructured Return whose
+        // `expr()` read panics, failing closed too.
         let early = |s: &Scan| -> Result<(), String> {
             let detect = s
                 .reach("detect_non_github")

@@ -3174,6 +3174,37 @@ mod tests {
             if !(holds_one && in_one) {
                 return Err("enclosed".into());
             }
+            // Each construction's statement is one of its closure's own statements, with no
+            // `return` or `?` ahead of it in the closure, so every run of the closure sends it.
+            let exits = s
+                .nodes()
+                .filter(|n| matches!(n.kind(), Kind::Return | Kind::Try));
+            let mut top = true;
+            let mut clear = true;
+            for f in sends.iter().filter_map(|c| c.arg(2)) {
+                let block = f.body().filter(|b| b.kind() == Kind::Block);
+                let Some(block) = block else {
+                    return Err("a closure block".into());
+                };
+                for b in built.within(&f).iter() {
+                    let stmt = b.stmt().filter(|st| block.stmts().iter().any(|t| t == *st));
+                    let Some(stmt) = stmt else {
+                        top = false;
+                        continue;
+                    };
+                    let early = exits
+                        .within(&block)
+                        .iter()
+                        .any(|e| e.at().start < stmt.at().start);
+                    clear &= !early;
+                }
+            }
+            if !top {
+                return Err("a top-level send".into());
+            }
+            if !clear {
+                return Err("no exit before the send".into());
+            }
             Ok(())
         };
         if let Err(clause) = enclosed(&scan) {
@@ -3236,7 +3267,38 @@ mod tests {
                 format!("{}\n{}{}", &without[..open], moved.src(), &without[open..])
             })
             .unwrap_or_else(|| panic!("{label}: no second send to nest"));
+        // The success closure's send behind an exit, or inside a branch of its closure.
+        let m = moved.at();
+        let ahead = |lead: &str| {
+            format!(
+                "{}{lead}\n            {}",
+                &body[..m.start],
+                &body[m.start..]
+            )
+        };
+        let returned = ahead(
+            "let login = login.filter(|name| { !name.trim().is_empty() });\n            \
+             if login.is_none() { return; }",
+        );
+        let tried = ahead("let login = Some(login.ok_or(())?);");
+        let branched = format!(
+            "{}if ready() {{ {} }}{}",
+            &body[..m.start],
+            moved.src(),
+            &body[m.end..]
+        );
         for (what, mutant, clause) in [
+            (
+                "a return ahead of the success send",
+                returned,
+                "no exit before the send",
+            ),
+            (
+                "a `?` ahead of the success send",
+                tried,
+                "no exit before the send",
+            ),
+            ("the success send in a branch", branched, "a top-level send"),
             (
                 "a send opened beside its construction",
                 body.replacen(send, &opened, 1),

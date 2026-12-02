@@ -1040,7 +1040,7 @@ mod tests {
             ("NotesWrite::Keep", "run_gh"),
             ("NotesWrite::Send(text)", "run_gh_text_write"),
         ];
-        // Each notes arm maps its own one run with the one `saved` map in the arm.
+        // Each notes arm, unguarded, maps its own one run with the one `saved` map in the arm.
         let edit_mapped = |s: &Scan| -> Result<(), String> {
             let Some(h) = one_hedge(s) else {
                 return Err("one hedge".into());
@@ -1056,14 +1056,14 @@ mod tests {
             if !in_saved {
                 return Err("hedge in saved".into());
             }
-            // The notes arm spelled last.
+            // The unguarded notes arm spelled last, among the arms the loop reads.
             // A run read by token shape panics on its chain read (none today), failing closed.
             let last = ARMS
                 .iter()
                 .filter_map(|(pattern, _)| {
                     s.nodes()
                         .kind(Kind::Arm)
-                        .filter(|a| a.pat() == Some(tokens(pattern)))
+                        .filter(|a| a.pat() == Some(tokens(pattern)) && a.guard().is_none())
                         .first()
                         .map(|a| a.at().start)
                 })
@@ -1072,7 +1072,7 @@ mod tests {
                 let arms = s
                     .nodes()
                     .kind(Kind::Arm)
-                    .filter(|a| a.pat() == Some(tokens(pattern)));
+                    .filter(|a| a.pat() == Some(tokens(pattern)) && a.guard().is_none());
                 let mapped = arms.first().filter(|_| arms.len() == 1).is_some_and(|arm| {
                     // The arm spelled last counts its maps to the fn's end.
                     let window = if Some(arm.at().start) == last {
@@ -1094,6 +1094,20 @@ mod tests {
                     return Err(format!("{pattern} maps its run"));
                 }
             }
+            // No other arm in the notes match can intercept a roster case.
+            let notes = s
+                .nodes()
+                .kind(Kind::Arm)
+                .filter(|a| a.pat() == Some(tokens(ARMS[0].0)) && a.guard().is_none())
+                .first()
+                .and_then(|a| a.parent());
+            let own = s.nodes().kind(Kind::Arm).filter(|a| a.parent() == notes);
+            let roster = |a: &Node| {
+                a.guard().is_none() && ARMS.iter().any(|(p, _)| a.pat() == Some(tokens(p)))
+            };
+            if own.len() != ARMS.len() || !own.iter().all(|a| roster(&a)) {
+                return Err("the notes match holds only the roster's arms".into());
+            }
             Ok(())
         };
         if let Err(clause) = edit_mapped(&edit) {
@@ -1103,6 +1117,36 @@ mod tests {
         const CLEAR: &str = "NotesWrite::Clear maps its run";
         let deleted = body.replacen("timed_out_write(", "mapped(", 1);
         flips(&edit_mapped, &edit, &deleted, "a deleted map", "one hedge");
+        // A guarded Send arm spelled ahead of the plain one, and a map after the match.
+        let send = edit
+            .nodes()
+            .kind(Kind::Arm)
+            .filter(|a| a.pat() == Some(tokens("NotesWrite::Send(text)")))
+            .expect_first();
+        let after_match = send
+            .parent()
+            .and_then(|m| m.stmt())
+            .unwrap_or_else(|| panic!("edit: the notes match's statement"))
+            .at()
+            .end;
+        let trailing = format!(
+            "{}\n    Ok::<(), AppError>(()).map_err(saved)?;{}",
+            &body[..after_match],
+            &body[after_match..]
+        );
+        let guarded_send = trailing.replacen(
+            "NotesWrite::Send(text) => {",
+            "NotesWrite::Send(text) if text.is_empty() => {}\n        NotesWrite::Send(text) => {",
+            1,
+        );
+        assert_ne!(guarded_send, trailing);
+        flips(
+            &edit_mapped,
+            &edit,
+            &guarded_send,
+            "a guarded Send arm ahead of a map after the match",
+            "NotesWrite::Send(text) maps its run",
+        );
         let noun = body.replacen("Saved(\"release\")", "Saved(\"tag\")", 1);
         flips(&edit_mapped, &edit, &noun, "another noun", "saved release");
         let renamed = body.replacen(
@@ -1139,6 +1183,43 @@ mod tests {
         );
         let bare_arm = body.replacen(".map_err(saved)?;", "?;", 1);
         flips(&edit_mapped, &edit, &bare_arm, "an unmapped arm", CLEAR);
+        let guarded = body.replacen("NotesWrite::Keep => {", "NotesWrite::Keep if false => {", 1);
+        flips(
+            &edit_mapped,
+            &edit,
+            &guarded,
+            "a guarded keep arm",
+            "NotesWrite::Keep maps its run",
+        );
+        for (what, arm) in [
+            (
+                "a guarded wildcard arm between Clear and Keep",
+                "_ if draft => {\n            run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)\n                .await\n                .map_err(saved)?;\n        }\n        NotesWrite::Keep => {",
+            ),
+            ("a wildcard arm ahead of Keep", "_ => {}\n        NotesWrite::Keep => {"),
+        ] {
+            let mutant = body.replacen("NotesWrite::Keep => {", arm, 1);
+            flips(
+                &edit_mapped,
+                &edit,
+                &mutant,
+                what,
+                "the notes match holds only the roster's arms",
+            );
+        }
+        // The arm count holds while a wildcard takes Keep's place and Keep maps elsewhere.
+        let moved = appended(
+            edit.label(),
+            &body.replacen("NotesWrite::Keep => {", "_ => {", 1),
+            "match x { NotesWrite::Keep => { run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT).await.map_err(saved)?; } }",
+        );
+        flips(
+            &edit_mapped,
+            &edit,
+            &moved,
+            "a Keep arm moved out of the notes match",
+            "the notes match holds only the roster's arms",
+        );
         let (head, keep) = body
             .split_once("NotesWrite::Keep =>")
             .unwrap_or_else(|| panic!("{}: a Keep arm", edit.label()));
@@ -1304,10 +1385,11 @@ mod tests {
         let src = include_str!("release.rs");
         let src = src.split("\nmod tests {").next().unwrap();
         let scan = Scan::of_fn("github/release.rs", src, "gh_release_edit");
+        // The unguarded arm of `pattern`.
         let arm = |s: &Scan, pattern: &str| {
             s.nodes()
                 .kind(Kind::Arm)
-                .filter(|a| a.pat() == Some(tokens(pattern)))
+                .filter(|a| a.pat() == Some(tokens(pattern)) && a.guard().is_none())
                 .first()
                 .map(|a| a.at())
         };
@@ -1432,6 +1514,11 @@ mod tests {
             (
                 "a keep run of another module",
                 body.replacen(KEEP_RUN, &format!("crate::github::{KEEP_RUN}"), 1),
+                "keep arm",
+            ),
+            (
+                "a guarded keep arm",
+                body.replacen("NotesWrite::Keep => {", "NotesWrite::Keep if false => {", 1),
                 "keep arm",
             ),
             (

@@ -1692,7 +1692,7 @@ mod tests {
     use crate::proc_tree::test_support::{
         remove_when_free, started_within, wait_until, Holder, Keeps, HANG_GUARD,
     };
-    use crate::source_scan::{Kind, Node, Scan};
+    use crate::source_scan::{tokens, Kind, Node, Scan};
 
     const RATE_NOW: i64 = 1_800_000_000;
 
@@ -3553,6 +3553,12 @@ mod tests {
             if key.first().is_none_or(|k| k.at().start < branch.at().end) {
                 return Err("before the key".into());
             }
+            if key
+                .first()
+                .is_some_and(|k| !k.text().starts_with(&tokens("let key =")))
+            {
+                return Err("the first key binding is no `let key =`".into());
+            }
             Ok(())
         };
         if let Err(clause) = holds(&scan) {
@@ -3626,6 +3632,11 @@ mod tests {
             &body.replacen("let key = (", "let key2 = (", 1),
             "no key binding",
             "before the key",
+        );
+        flips(
+            &body.replacen("let key = (", "let key: (String, RateBucket) = (", 1),
+            "an annotated key binding",
+            "the first key binding is no `let key =`",
         );
         flips(
             &body.replacen("    if bypassed {", "    if !bypassed {", 1),
@@ -5182,8 +5193,9 @@ mod tests {
         // Names the first capture `s` holds.
         // A `stdout` field read of any base, or a stdout-named field or method on a `child`-named
         // base, covers `child.stdout` and `.stdout.take(`.
-        // A stdout-named method read by token shape panics on its receiver read (none today),
-        // failing closed; a `.stdout` field read by token shape is no node and is not seen.
+        // A `.stdout` field read by token shape is a Field node, refused by the field clause
+        // before any base read; any other stdout-named field or method read by token shape
+        // panics on its base read (none today), failing closed.
         let captures = |s: &Scan| -> Result<(), String> {
             for path in [
                 "Stdio::piped",
@@ -5198,21 +5210,23 @@ mod tests {
             if !s.methods("output").is_empty() {
                 return Err(".output(".into());
             }
-            let on_child = s
-                .nodes()
-                .filter(|n| n.name().starts_with("stdout"))
-                .iter()
-                .any(|n| {
-                    let base = match n.kind() {
-                        Kind::Field => n.expr(),
-                        Kind::MethodCall => n.receiver(),
-                        _ => None,
-                    };
-                    base.is_some_and(|b| {
-                        matches!(b.kind(), Kind::Path | Kind::Field) && b.name().ends_with("child")
+            let on_child = || {
+                s.nodes()
+                    .filter(|n| n.name().starts_with("stdout"))
+                    .iter()
+                    .any(|n| {
+                        let base = match n.kind() {
+                            Kind::Field => n.expr(),
+                            Kind::MethodCall => n.receiver(),
+                            _ => None,
+                        };
+                        base.is_some_and(|b| {
+                            matches!(b.kind(), Kind::Path | Kind::Field)
+                                && b.name().ends_with("child")
+                        })
                     })
-                });
-            if !s.nodes().kind(Kind::Field).named("stdout").is_empty() || on_child {
+            };
+            if !s.nodes().kind(Kind::Field).named("stdout").is_empty() || on_child() {
                 return Err("no `.stdout` field read".into());
             }
             for name in ["spawn_gh_resolved", "exchange_with_stdin"] {
@@ -5301,6 +5315,10 @@ mod tests {
             ("no `.stdout` field read", "let _ = grandchild.stdout_x()"),
             ("no `.stdout` field read", "let _ = child.stdout_handle"),
             ("no `.stdout` field read", "let _ = self.child.stdout_x()"),
+            (
+                "no `.stdout` field read",
+                "let _ = matches!(child.stdout.take(), Some(_))",
+            ),
             ("spawn_gh_resolved(", "spawn_gh_resolved(a)"),
             ("exchange_with_stdin(", "exchange_with_stdin(a)"),
             ("run_gh", "run_gh_anything(a)"),

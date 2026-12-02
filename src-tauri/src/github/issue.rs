@@ -2322,8 +2322,11 @@ pub(crate) mod tests {
                 scan.label()
             ));
         }
+        // An annotated binding is no `let result =`.
         let local = result_bindings(scan).iter().any(|l| {
-            l.kind() == Kind::Local && l.expr().is_some_and(|e| e.at().start == c.at().start)
+            l.kind() == Kind::Local
+                && l.text().starts_with(&tokens("let result ="))
+                && l.expr().is_some_and(|e| e.at().start == c.at().start)
         });
         if !local {
             return Err(format!(
@@ -2376,8 +2379,8 @@ pub(crate) mod tests {
 
     /// A state write: exactly two early returns, and `steps` (each labelled selection's first node)
     /// in this order.
-    /// The count reads `return` expressions, so an identifier ending in `return` and a `return`
-    /// read by token shape are out of its reach (neither fn holds one).
+    /// The count reads `return` expressions, a `return` read by token shape included; an
+    /// identifier ending in `return` is out of its reach (neither fn holds one).
     /// The closing `Ok(..)` step reads calls, so a pattern spelling `Ok(..)` is out of its reach
     /// (neither fn holds one).
     fn write_steps(scan: &Scan, steps: &[(&str, &Nodes)]) -> Result<(), String> {
@@ -2592,6 +2595,8 @@ pub(crate) mod tests {
                     "x.Ok(IssueCloseOutcome::Closed(Some(reason))); let n =",
                 ),
                 ("let result = run_gh(", "let res = run_gh("),
+                ("let result = run_gh(", "let result: _ = run_gh("),
+                ("let result = run_gh(", "let result = alternate::run_gh("),
                 (
                     "    Ok(IssueCloseOutcome::Closed(Some(reason)))\n}",
                     "    if false { return Ok(IssueCloseOutcome::AlreadyClosed); }\n    \
@@ -2614,6 +2619,11 @@ pub(crate) mod tests {
                 ("number.to_string()", "(number + 1).to_string()"),
                 ("lens.as_deref()", "None"),
                 ("let result = run_gh(", "let result = run_gh_raw("),
+                (
+                    "let result = run_gh(",
+                    "tokio::select! { _ = std::future::ready(()) => \
+                     return Ok(IssueCloseOutcome::AlreadyClosed), }\n    let result = run_gh(",
+                ),
                 (
                     "let slug =",
                     "return Ok(IssueCloseOutcome::Closed(Some(reason))); let slug =",
@@ -2705,6 +2715,8 @@ pub(crate) mod tests {
                 ),
                 ("let n =", "x.Ok(IssueReopenOutcome::Reopened); let n ="),
                 ("let result = run_gh(", "let res = run_gh("),
+                ("let result = run_gh(", "let result: _ = run_gh("),
+                ("let result = run_gh(", "let result = alternate::run_gh("),
                 (
                     "    Ok(IssueReopenOutcome::Reopened)\n}",
                     "    if false { return Ok(IssueReopenOutcome::AlreadyOpen); }\n    \
@@ -2876,15 +2888,24 @@ pub(crate) mod tests {
         // and no reader.
         // A reader is a code identifier path (a call, a method, a path passed as a value, a `use`,
         // a type or an attribute) whose spelling contains `from_str`, `from_slice` or
-        // `serde_json::from_`, except one whose token spelling ends in `serde_json::from_value`
-        // (converting the classified value is not a parse), or a node whose name contains
-        // `from_reader`.
+        // `serde_json::from_`, except a spelling ending in `serde_json::from_value` (converting the
+        // classified value is not a parse) whose segments ahead of that ending name none of them,
+        // or a node whose name contains `from_reader`.
         let reads = |n: &Node| n.name().contains("from_reader");
         let named = |s: &Scan| {
             ["from_str", "from_slice", "serde_json::from_"]
                 .iter()
                 .flat_map(|r| s.idents(r))
-                .any(|at| !tokens(&s.text()[at]).ends_with(&tokens("serde_json::from_value")))
+                .any(|at| {
+                    let spelled = tokens(&s.text()[at]);
+                    spelled
+                        .strip_suffix(&tokens("serde_json::from_value"))
+                        .is_none_or(|ahead| {
+                            ["from_str", "from_slice", "serde_json::from_"]
+                                .iter()
+                                .any(|r| ahead.contains(&tokens(r)))
+                        })
+                })
         };
         let one_rule = |s: &Scan| -> Result<(), String> {
             let n = s.reach("created_reply").len();
@@ -2914,6 +2935,10 @@ pub(crate) mod tests {
             (format!("{reader};\nserde_json::from_str(x)"), named_in_code),
             (format!("{reader};\nfrom_slice(x)"), named_in_code),
             (format!("{reader};\nfrom_str(x)"), named_in_code),
+            (
+                format!("{reader};\nfrom_str_adapter::serde_json::from_value(x)"),
+                named_in_code,
+            ),
             (format!("{reader};\nserde_json::from_reader(x)"), parses),
             (format!("{reader};\nfrom_reader(x)"), parses),
             (
@@ -3204,12 +3229,13 @@ pub(crate) mod tests {
     /// (none today), failing closed.
     fn create_attached_wiring(scan: &Scan) -> Result<(), String> {
         let attempts = scan.nodes().kind(Kind::Local).filter(|l| {
-            l.pat() == Some(tokens("result"))
+            l.text().starts_with(&tokens("let result ="))
                 && l.else_body().is_none()
                 && l.expr().is_some_and(|e| {
                     e.kind() == Kind::Await
                         && scan.calls("run_gh_maybe_attached").iter().any(|c| {
-                            c.chain_names() == ["await"]
+                            c.path() == "run_gh_maybe_attached"
+                                && c.chain_names() == ["await"]
                                 && e.expr().is_some_and(|i| i.at() == c.at())
                         })
                 })
@@ -3274,6 +3300,30 @@ pub(crate) mod tests {
         if let Err(e) = create_attached_wiring(&scan) {
             panic!("{}: {e}", scan.label());
         }
+        let annotated = body.replacen(
+            "let result = run_gh_maybe_attached(",
+            "let result: AppResult<_> = run_gh_maybe_attached(",
+            1,
+        );
+        assert_ne!(annotated, body);
+        assert_eq!(
+            create_attached_wiring(&Scan::body(scan.label(), &annotated)),
+            Err("no `let result` awaiting `run_gh_maybe_attached`".to_string()),
+            "{}: an annotated attempt must flip",
+            scan.label()
+        );
+        let qualified = body.replacen(
+            "let result = run_gh_maybe_attached(",
+            "let result = crate::github::pr::run_gh_maybe_attached(",
+            1,
+        );
+        assert_ne!(qualified, body);
+        assert_eq!(
+            create_attached_wiring(&Scan::body(scan.label(), &qualified)),
+            Err("no `let result` awaiting `run_gh_maybe_attached`".to_string()),
+            "{}: a qualified attempt must flip",
+            scan.label()
+        );
         let evict = "invalidate_repo_meta_after(&slug, &result);";
         let mutants = [
             (

@@ -74,8 +74,10 @@ the length of the run; its exit code is the suite's.
   plus the modules that CALL each changed item, found with
   `git grep -n "<item>" -- src-tauri/src`. A test that only NAMES the item
   counts as a caller: source-scan rosters (`include_str!` over a sibling file,
-  such as `github/repo_meta.rs`'s timeout-hedge roster) find a write by its
-  call inside its function, so moving that call into a helper reds them.
+  such as `github/repo_meta.rs`'s timeout-hedge roster) find a write by an
+  anchor inside its function (a call, or for some rows adjacent argv literals
+  such as `gh_pr_merge`'s `"pr", "merge"`), so moving that anchor into a
+  helper reds them.
   Take the module set from the grep's output, never from memory. Frontend:
   `pnpm exec vitest related --run <changed src files> <edited test files>`,
   plus `node scripts/check-banned-patterns.mjs` on every frontend step: it
@@ -2254,11 +2256,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `DEFAULT_TIMEOUT`. A budget a test passes to product code under test, the
   lock-taking and retrying wrappers included, stays the product's (a helper
   that does so takes an allowlist row; guard: check-rust-invariants check L).
-- **Rust source-shape tests read syntax nodes:** a test that pins how
+- **Rust source-shape tests read syntax nodes:** a converted pin of how
   production code is written reads it through `crate::source_scan` (syn nodes
-  from the test-only `syn` and `proc-macro2` dev-dependencies), never through
-  text searches over fn bodies, and each pin keeps an in-memory mutation
-  control.
+  from the test-only `syn` and `proc-macro2` dev-dependencies) rather than a
+  text search over fn bodies, and each pin keeps an in-memory mutation
+  control. Some checks still match spellings (a whole-file substring count of
+  a helper or endpoint name over the production text, some with full-line
+  `//` comments dropped and some with comments kept), and some roster
+  rows anchor on adjacent argv literals rather than a call; a new pin reads
+  nodes.
 - **A test that writes a script and then runs it as a program** (a git hook, a
   fake tool on PATH) writes it with `crate::test_exec::write_executable`: on
   unix a `sh` child writes it, so no forked child of the test binary holds its

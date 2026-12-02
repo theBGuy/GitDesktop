@@ -1700,12 +1700,16 @@ mod tests {
             {
                 return Err("run awaited then unwrapped".into());
             }
+            if chain != ["await", "map_err", "?"] {
+                return Err("the run's `?` follows its `map_err`".into());
+            }
             let Some(stmt) = run.stmt() else {
                 return Err("run statement ends at its ?".into());
             };
-            let unwrapped = run.chain().last().map(|q| q.at().end);
+            // The Try is the statement's whole expression, so no wrapper reads the run.
+            let unwrapped = run.chain().last().map(|q| q.at());
             if !stmt.has_semi()
-                || stmt.expr().map(|e| e.at().end) != unwrapped
+                || stmt.expr().map(|e| e.at()) != unwrapped
                 || stmt.else_body().is_some()
             {
                 return Err("run statement ends at its ?".into());
@@ -1749,6 +1753,30 @@ mod tests {
             &create,
             &wrapped,
             "a wrapped run",
+            "run statement ends at its ?",
+        );
+        let unmapped = body.replacen(
+            ".map_err(|e| timed_out_write(e, \"GitHub\", LandedWrite::Created(\"discussion\")))?;",
+            "?;",
+            1,
+        );
+        flips(
+            &after_run,
+            &create,
+            &unmapped,
+            "a run without its mapper",
+            "the run's `?` follows its `map_err`",
+        );
+        let summed = body.replacen(
+            "let out = run_mutation_input(",
+            "let out = x + run_mutation_input(",
+            1,
+        );
+        flips(
+            &after_run,
+            &create,
+            &summed,
+            "a run inside a larger initializer",
             "run statement ends at its ?",
         );
         let inside = body.replacen(
@@ -1847,15 +1875,24 @@ mod tests {
         // no reader.
         // A reader is a code identifier path (a call, a method, a path passed as a value, a `use`,
         // a type or an attribute) whose spelling contains `from_str`, `from_slice` or
-        // `serde_json::from_`, except one whose token spelling ends in `serde_json::from_value`
-        // (converting the classified value is not a parse), or a node whose name contains
-        // `from_reader`.
+        // `serde_json::from_`, except a spelling ending in `serde_json::from_value` (converting the
+        // classified value is not a parse) whose segments ahead of that ending name none of them,
+        // or a node whose name contains `from_reader`.
         let reads = |n: &Node| n.name().contains("from_reader");
         let named = |s: &Scan| {
             ["from_str", "from_slice", "serde_json::from_"]
                 .iter()
                 .flat_map(|r| s.idents(r))
-                .any(|at| !tokens(&s.text()[at]).ends_with(&tokens("serde_json::from_value")))
+                .any(|at| {
+                    let spelled = tokens(&s.text()[at]);
+                    spelled
+                        .strip_suffix(&tokens("serde_json::from_value"))
+                        .is_none_or(|ahead| {
+                            ["from_str", "from_slice", "serde_json::from_"]
+                                .iter()
+                                .any(|r| ahead.contains(&tokens(r)))
+                        })
+                })
         };
         let one_rule = |s: &Scan| -> Result<(), String> {
             let n = s.reach("created_reply").len();
@@ -1882,6 +1919,7 @@ mod tests {
         for (stmt, clause) in [
             ("serde_json::from_str(x)", named_in_code),
             ("from_slice(x)", named_in_code),
+            ("from_str_adapter::serde_json::from_value(x)", named_in_code),
             ("serde_json::from_reader(x)", parses),
             ("from_reader(x)", parses),
             ("let _ = from_reader", parses),
