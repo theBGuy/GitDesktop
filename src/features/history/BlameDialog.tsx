@@ -382,7 +382,8 @@ function BlameLines({
     <div
       // Presentation wrapper so the virtualizer's positioning div doesn't sit
       // between the role="list" scroll container and its listitem rows in the
-      // a11y tree (same reasoning as CloneRepoDialog.tsx:474-476).
+      // a11y tree (same reasoning as CloneRepoDialog's role="presentation" row
+      // wrapper).
       role="presentation"
       className="relative w-full font-mono text-[11px] leading-relaxed"
       style={{ height: `${virtualizer.getTotalSize()}px` }}

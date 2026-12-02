@@ -158,7 +158,7 @@ pub(crate) mod tests {
     /// folder is named `folder`. Compares the last path component: the throwaway
     /// worktrees sit inside [`temp_base`]'s random dir, which can itself contain `folder`.
     pub(super) fn worktree_listed(porcelain: &str, folder: &str) -> bool {
-        crate::git::ops::parse_worktree_paths(porcelain)
+        crate::git::worktree::plain_listing_paths(porcelain)
             .iter()
             .any(|path| {
                 std::path::Path::new(path).file_name() == Some(std::ffi::OsStr::new(folder))

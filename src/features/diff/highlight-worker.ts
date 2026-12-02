@@ -16,8 +16,9 @@
  * Why ASTs, not a `getBundle()` transfer: a merged (`createInstance(data,
  * bundle)`) Shiki instance has no `oldFileResult`/`newFileResult.syntaxFile`, so
  * the view clone's no-arg `initSyntax()` re-reads empty syntax lines and wipes
- * the highlighting to plain (verified against core index.mjs:2392-2400 +
- * react:1631-1636). The bundle is also far heavier (a 12K-line file: ~45MB vs
+ * the highlighting to plain (verified against @git-diff-view/core 0.1.7
+ * `DiffFile.initSyntax` + @git-diff-view/react 0.1.7 `DiffViewWithRef`'s
+ * highlight effect). The bundle is also far heavier (a 12K-line file: ~45MB vs
  * ~17MB of ASTs) and its weight killed the WebView2 renderer live.
  *
  * Everything here is FAIL-OPEN: any failure (grammar load, tokenize throw)

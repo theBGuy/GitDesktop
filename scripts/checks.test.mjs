@@ -110,6 +110,7 @@ import {
   checkTestMarkerBranches,
   decodeRustSource,
   enclosingFn,
+  enclosingFnLookup,
   fnAttributes,
   GH_EXIT_ABSENCE_ALLOWLIST,
   ghExitAbsenceScope,
@@ -124,6 +125,7 @@ import {
   reportEmptyHangGuardScope,
   splitStaleEntries,
   staleAllowlistEntries,
+  stderrFieldValue,
   tallyHits,
   TEST_HANG_GUARD_ALLOWLIST,
   TEST_HANG_GUARD_NOTE,
@@ -5647,6 +5649,14 @@ test("diff drivers attribute const/static initializers separately from functions
     assert.equal(diffDriverHits(src, [{ ...row, item: false }])[0].allowlisted, false);
     assert.equal(diffDriverHits(src, [])[0].allowlisted, false);
   }
+  // A raw identifier item is attributed under its name.
+  const raw = diffDriverHits(
+    'const r#REQUESTED_ATTRS: [&str; 2] = ["diff", "filter"];',
+  );
+  assert.deepEqual(
+    raw.map((h) => [h.fn, h.allowlisted]),
+    [["REQUESTED_ATTRS", true]],
+  );
   const src = 'fn REQUESTED_ATTRS() { run(&["diff", "--no-color"]); }';
   assert.equal(diffDriverHits(src, [row])[0].allowlisted, false);
   assert.equal(diffDriverHits(src, [{ ...row, item: false }])[0].allowlisted, true);
@@ -5819,6 +5829,20 @@ test("marker branches follow `use` alias chains in either order", () => {
   }
   const threeHops = `use self::b as c;\n${second}\n${first}`;
   assert.equal(helperCallHits(threeHops, "c(&root);").length, 1);
+  // A raw identifier alias is read under its name.
+  assert.equal(
+    helperCallHits(
+      "use crate::helpers::tests::x_root as r#install_root;",
+      "r#install_root(&root);",
+    ).length,
+    1,
+  );
+  // A non-ASCII raw alias is never read as a bare `r`.
+  assert.equal(
+    helperCallHits("use crate::helpers::tests::x_root as r#é;", "r(&root);")
+      .length,
+    0,
+  );
   const cycle = "use self::p as q;\nuse self::q as p;";
   assert.equal(helperCallHits(cycle, "q(&root);").length, 0);
 });
@@ -6617,6 +6641,21 @@ test("merge guard checks const and static argv at their uses and definition", ()
     mergeGuardHits('const KINDS: [&str; 2] = ["log", "merge"];'),
     [],
   );
+  // A raw identifier item is read under its name, at its definition and uses.
+  assert.deepEqual(
+    mergeGuardHits('const r#METHODS: [&str; 2] = ["merge", "ff"];').map(
+      (h) => h.fn,
+    ),
+    ["METHODS"],
+  );
+  for (const use of ["FF", "r#FF"]) {
+    const src = `const r#FF: &[&str] = &["merge", "--no-edit"];\nfn unsafe_merge() { run(${use}); }`;
+    assert.deepEqual(
+      mergeGuardHits(src).map((h) => h.fn),
+      ["unsafe_merge"],
+      src,
+    );
+  }
 });
 
 test("merge guard requires the builder caller to check", () => {
@@ -6714,6 +6753,143 @@ test("lexRust keeps offsets and lines while blanking comments and literals", () 
   assert.ok(masked.includes("let b = 1;"));
   assert.ok(masked.includes("let d ="));
   assert.equal(lexRust(src).unterminated, -1);
+});
+
+/** Literals beside a raw identifier or a literal suffix (legal only inside a
+ *  macro), each with the `masked` text rustc's reading gives it: a raw string
+ *  opened at the `r"` would run its escaped quote on into the code after it. */
+const RAW_NAME_SUFFIX_SHAPES = [
+  [String.raw`r#r"\""`, "r#r    "],
+  [String.raw`"x"r"\""`, " ".repeat(8)],
+  [String.raw`b'a'r"\""`, " ".repeat(9)],
+  [String.raw`r#br"\""`, "r#br    "],
+  [String.raw`'a'r"\""`, " ".repeat(8)],
+  [String.raw`r#"x"#r"\""`, " ".repeat(11)],
+];
+
+test("lexRust reads a raw identifier and a literal suffix as rustc does", () => {
+  for (const [shape, blanked] of RAW_NAME_SUFFIX_SHAPES) {
+    const src = `m!(${shape});\nbar(); // "x`;
+    const { code, masked, unterminated } = lexRust(src);
+    assert.equal(unterminated, -1, shape);
+    const decoy = src.indexOf("bar();");
+    assert.equal(masked.slice(decoy, decoy + 6), "bar();", shape);
+    const comment = src.indexOf("//");
+    assert.equal(code.slice(comment).trim(), "", shape);
+    assert.equal(masked.slice(comment).trim(), "", shape);
+    assert.equal(masked.split("\n")[0], `m!(${blanked});`, shape);
+    // At the end of the file, with no newline after it.
+    const eof = lexRust(`let s = ${shape}`);
+    assert.equal(eof.unterminated, -1, shape);
+    assert.equal(eof.masked, `let s = ${blanked}`, shape);
+  }
+  // Control: `r#r`, `#`, then the raw string `r"x"`.
+  assert.equal(lexRust(`m!(r#r#r"x");`).masked, "m!(r#r#    );");
+  for (const src of [
+    "let r#match = 1;",
+    "let x = 1u8 + 1e5f32 + 0x1F_u32 + 1.0f64; m!(1r);",
+  ]) {
+    assert.equal(lexRust(src).masked, src);
+    assert.equal(lexRust(src).code, src);
+  }
+  // A suffix starts at `_` or XID_Start only: `1` after a string is a number.
+  assert.equal(lexRust(`m!("x"1);`).masked, "m!(   1);");
+  assert.equal(lexRust(`m!("x"_y, 'a'b);`).masked, "m!(     ,     );");
+  assert.equal(
+    lexRust(`let r#é = "x"; bar();`).masked,
+    "let r#é =    ; bar();",
+  );
+});
+
+test("literal scanner skips a raw identifier's name and a literal suffix", () => {
+  for (const shape of [
+    ...RAW_NAME_SUFFIX_SHAPES.map(([s]) => s),
+    String.raw`1r"\""`,
+    // `r#r`, `#`, then the raw string `r"\"`: only a RECURSIVE token-start
+    // rule reads the second `r#r` as a name and the third `r` as a start.
+    String.raw`r#r#r"\"`,
+    // Controls, read right by every rule.
+    String.raw`r#r#r"x"`,
+    String.raw`b"x"`,
+    String.raw`c"x"`,
+    String.raw`br#"a"#`,
+    "b'a'",
+    String.raw`'\''`,
+    "'a",
+  ]) {
+    assert.equal(
+      braceBody(`{ m!(${shape}); } tail }`, 0),
+      ` m!(${shape}); `,
+      shape,
+    );
+    assert.equal(
+      stderrFieldValue(`stderr: m!(${shape}), other: x`),
+      `m!(${shape})`,
+      shape,
+    );
+  }
+});
+
+test("literal scanner accepted gap: a suffix `r` before `#` reads as a raw identifier", () => {
+  // rustc: `"x"` suffixed `r`, `#`, the raw string `r"\"`, then a quote that
+  // opens a string. Per offset, literalEnd reads `r#r` and the string `"\""`.
+  const shape = String.raw`"x"r#r"\""`;
+  assert.equal(braceBody(`{ m!(${shape}); } tail }`, 0), ` m!(${shape}); `);
+  // lexRust scans in order and reads it as rustc does.
+  const src = `m!(${shape});`;
+  const { masked, unterminated } = lexRust(src);
+  assert.equal(unterminated, src.length - 3);
+  assert.equal(masked.slice(0, unterminated), "m!(    #    ");
+});
+
+test("identifier and suffix readers step by code point", () => {
+  // U+10400 is XID_Start and two UTF-16 units, neither a letter alone.
+  const astral = String.fromCodePoint(0x10400);
+  for (const [shape, blanked] of [
+    [String.raw`"x"${astral}r"\""`, " ".repeat(10)],
+    [String.raw`r#${astral}r"\""`, `r#${astral}r    `],
+    [String.raw`a${astral}r"\""`, `a${astral}r    `],
+  ]) {
+    const src = `m!(${shape}); bar();`;
+    const { masked, unterminated } = lexRust(src);
+    assert.equal(unterminated, -1, shape);
+    assert.equal(masked, `m!(${blanked}); bar();`, shape);
+    assert.equal(braceBody(`{ ${src} } tail }`, 0), ` ${src} `, shape);
+    assert.equal(
+      stderrFieldValue(`stderr: m!(${shape}), other: x`),
+      `m!(${shape})`,
+      shape,
+    );
+  }
+});
+
+test("token-start reading walks a long run of raw-identifier pairs", () => {
+  // rustc reads `r#r`, `#` per two pairs: an even run leaves `r"x"` a raw
+  // string, an odd one leaves `"x"` a plain string.
+  // The escaped-quote tails end at another quote raw than cooked, so a reader
+  // that gets the parity wrong runs past the macro.
+  for (const [pairs, tail, blanked] of [
+    [12000, 'r"x"', "    "],
+    [12001, 'r"x"', "r   "],
+    [12000, String.raw`r"\"" "`, " ".repeat(7)],
+    [12001, String.raw`r"\""`, "r    "],
+    [12000, "x", "x"],
+  ]) {
+    const run = "r#".repeat(pairs);
+    const src = `fn f() {\n    m!(${run}${tail});\n}`;
+    const started = performance.now();
+    assert.equal(braceBody(`{ ${src} } tail }`, 0), ` ${src} `, tail);
+    const hits = [];
+    checkStderrOnlyGitError("fixture.rs", src, src.split("\n"), hits);
+    assert.deepEqual(hits, [], tail);
+    assert.deepEqual(mergeGuardHits(src), [], tail);
+    assert.ok(performance.now() - started < 1000, tail);
+    assert.equal(
+      lexRust(src).masked.split("\n")[1],
+      `    m!(${run}${blanked});`,
+      tail,
+    );
+  }
 });
 
 test("merge guard fails closed on a literal or comment that never closes", () => {
@@ -6950,6 +7126,23 @@ test("merge guard requires every builder reference and alias to guard", () => {
     mergeGuardHits(
       "use crate::git::pull_guard::plain_merge_argv;\n" +
         "fn caller() { ignored_files_in_the_way(r, s, t); plain_merge_argv(r); }",
+    ),
+    [],
+  );
+  // A raw identifier alias is read under its name, never as a bare `r`.
+  assert.deepEqual(
+    mergeGuardHits(
+      "use crate::git::pull_guard::plain_merge_argv as r#build;\n" +
+        "fn caller() { r#build(repo, plain, flag); }\n" +
+        "fn other(r: u8) -> u8 { r }",
+    ).map((h) => h.fn),
+    ["caller"],
+  );
+  // A non-ASCII raw alias is never read as a bare `r`.
+  assert.deepEqual(
+    mergeGuardHits(
+      "use crate::git::pull_guard::plain_merge_argv as r#é;\n" +
+        "fn other(r: u8) -> u8 { r }",
     ),
     [],
   );
@@ -7243,6 +7436,11 @@ test("merge guard reads compound slice patterns as patterns", () => {
   }
   assert.deepEqual(
     mergeGuardHits('fn f(["merge", x]: [&str; 2]) -> &str { x }'),
+    [],
+  );
+  // A raw identifier fn's parameter pattern is a pattern too.
+  assert.deepEqual(
+    mergeGuardHits('fn r#f(["merge", x]: [&str; 2]) -> &str { x }'),
     [],
   );
   // Real argvs inside groups, comparisons and struct fields stay sites.
@@ -9107,6 +9305,435 @@ test("secret-shaped argv is caught next to a -f-family flag", () => {
   assert.deepEqual(none, []);
 });
 
+// Check B's hits for a fixture as `[line, fn]` pairs.
+const secretArgv = (text) => {
+  const lines = text.split("\n");
+  const hits = [];
+  checkSecretArgv("fixture.rs", text, lines, hits);
+  return hits.map((h) => [h.line, h.fn]);
+};
+// Each caught row, then its control with the key renamed `title=`.
+const secretArgvRows = (rows) => {
+  for (const [text, line] of rows) {
+    assert.deepEqual(secretArgv(text), [[line, "f"]], text);
+    const control = text.replace(
+      /token=|api_key\}?=|password=|secret=|Token=|API-KEY=|apikey=|Passwd=/g,
+      "title=",
+    );
+    assert.notEqual(control, text);
+    assert.deepEqual(secretArgv(control), [], control);
+  }
+};
+
+test("secret-shaped argv reads a flag's next group element however far below", () => {
+  secretArgvRows([
+    [
+      [
+        "fn f() {",
+        "    run(vec![",
+        '        "api",',
+        '        "-F",',
+        "        // one",
+        "        // two",
+        "        // three",
+        '        "token=x",',
+        "    ]);",
+        "}",
+      ].join("\n"),
+      4,
+    ],
+    // Each value below sits past the flag's window, so only its pairing arm
+    // (a tuple, a list element, a converted flag, a `String::from` wrap)
+    // reaches it.
+    [
+      'fn f() {\n    let p = [("-f",\n        // one\n        // two\n        "password=x")];\n}',
+      2,
+    ],
+    [
+      'fn f() {\n    run(&["-f",\n        // one\n        // two\n        "Token=x", "api"]);\n}',
+      2,
+    ],
+    [
+      'fn f() {\n    run(&["api", "-f".into(),\n        // one\n        // two\n        "API-KEY=x"]);\n}',
+      2,
+    ],
+    [
+      'fn f() {\n    run(&[String::from("-f"),\n        // one\n        // two\n        "apikey=x".into()]);\n}',
+      2,
+    ],
+  ]);
+});
+
+test("a raw string opener reads as one token at any hash count", () => {
+  // rustc caps the hashes at 255; past it the readers still agree with lexRust,
+  // up to an opener longer than 260 units (259 hashes).
+  for (const prefix of ["r", "br", "cr"]) {
+    for (const count of [14, 15, 16, 255, 256, 259]) {
+      const hashes = "#".repeat(count);
+      const literal = String.raw`${prefix}${hashes}"C:\"${hashes}`;
+      const src = [
+        "fn f(cmd: &mut Command) {",
+        `    let path = ${literal};`,
+        '    cmd.arg("-f").arg("token=x");',
+        "}",
+      ].join("\n");
+      const label = `${prefix} ${count}`;
+      assert.deepEqual(secretArgv(src), [[3, "f"]], label);
+      assert.equal(braceBody(`{ ${src} } tail }`, 0), ` ${src} `, label);
+      const { masked, unterminated } = lexRust(src);
+      assert.equal(unterminated, -1, label);
+      assert.equal(
+        masked.split("\n")[1],
+        `    let path = ${" ".repeat(literal.length)};`,
+        label,
+      );
+    }
+  }
+});
+
+test("lexRust and the per-offset readers share one char literal reader", () => {
+  const astral = String.fromCodePoint(0x10400);
+  // `_` inside `\u{…}`: a missed literal would pair `'` across two tokens and
+  // expose the `"` inside `'"'`.
+  for (const call of [
+    String.raw`m!('\u{4_1}'${astral}'"');`,
+    String.raw`m!('\u{1_F600}','"');`,
+  ]) {
+    const src = `fn f() {\n    ${call}\n    cmd.arg("-f").arg("token=x");\n}`;
+    assert.deepEqual(secretArgv(src), [[3, "f"]], call);
+    assert.equal(braceBody(`{ ${src} } tail }`, 0), ` ${src} `, call);
+  }
+  // The invalid `'\'` reads as one char literal in both, so the brace after it
+  // closes the block for each.
+  const text = String.raw`{ a'\'}'} } tail }`;
+  assert.equal(braceBody(text, 0), String.raw` a'\'`);
+  assert.ok(lexRust(text).masked.startsWith("{ a   }"));
+});
+
+test("secret-shaped argv reads the call chained after a flag-ending call", () => {
+  secretArgvRows([
+    [
+      [
+        "fn f(k: &str) {",
+        '    cmd.arg("-f")',
+        "        // one",
+        "        .arg(format!(",
+        '            "api_key={k}",',
+        "        ));",
+        "}",
+      ].join("\n"),
+      2,
+    ],
+    [
+      [
+        "fn f(k: &str) {",
+        '    cmd.arg("-f")',
+        "        // one",
+        "        // two",
+        "        .arg(format!(",
+        "            ",
+        '            "api_key={k}",',
+        "        ));",
+        "}",
+      ].join("\n"),
+      2,
+    ],
+    [
+      [
+        "fn f(t: &str) {",
+        '    cmd.args(["-q", "-f"])',
+        "        // one",
+        "        // two",
+        "        // three",
+        '        .arg(format!("token={t}"));',
+        "}",
+      ].join("\n"),
+      2,
+    ],
+    [
+      [
+        "fn f() {",
+        '    cmd.args(&vec!["-f"])',
+        "        // one",
+        "        // two",
+        "        // three",
+        '        .extend(["secret=x"]);',
+        "}",
+      ].join("\n"),
+      2,
+    ],
+  ]);
+});
+
+test("secret-shaped argv reads the receiver's next push after a statement", () => {
+  secretArgvRows([
+    [
+      [
+        "fn f(k: &str) {",
+        '    args.push("-F".to_string());',
+        "    let n = 1;",
+        '    other.push("x");',
+        "    log(n);",
+        '    args.push(format!("api_key={k}"));',
+        "}",
+      ].join("\n"),
+      2,
+    ],
+    [
+      [
+        "fn f() {",
+        '    args.push("-f");',
+        "    let n = 1;",
+        "    log(n);",
+        "    log(n);",
+        '    args.extend_from_slice(&["token=x"]);',
+        "}",
+      ].join("\n"),
+      2,
+    ],
+    [
+      [
+        "fn f() {",
+        '    args.args(["-f"]);',
+        "    let n = 1;",
+        "    log(n);",
+        "    log(n);",
+        '    args.arg("password=x");',
+        "}",
+      ].join("\n"),
+      2,
+    ],
+    [
+      'fn f() {\n    args.extend(["api", "-f"]);\n    log(1);\n    log(2);\n    args.push("Passwd=x");\n}',
+      2,
+    ],
+  ]);
+});
+
+test("secret-shaped argv resolves a bare identifier value to a let after the flag", () => {
+  secretArgvRows([
+    // Past the window: only the binding lookup reaches it.
+    [
+      'fn f(t: &str) {\n    args.push("-f");\n    log(1);\n    log(2);\n    let v = format!("token={t}");\n    args.push(&v);\n}',
+      2,
+    ],
+    // Its in-window twin: the window and the lookup both read it.
+    [
+      'fn f(t: &str) {\n    args.push("-f");\n    let v = format!("token={t}");\n    args.push(&v);\n}',
+      2,
+    ],
+    // Past the window too: a raw binding, a nested value, `v.as_str()`.
+    [
+      'fn f(t: &str) {\n    args.push("-f");\n    // one\n    // two\n    let r#v = format!("token={t}");\n    args.push(&r#v);\n}',
+      2,
+    ],
+    [
+      'fn f() {\n    args.push("-f");\n    // one\n    // two\n    let v = { let k = "token"; format!("token={k}") };\n    args.push(v);\n}',
+      2,
+    ],
+    [
+      'fn f() {\n    args.push("-f");\n    let v = "title=y";\n    // one\n    let v: String = "token=x".into();\n    args.push(v.as_str());\n}',
+      2,
+    ],
+  ]);
+  // The LAST let wins.
+  assert.deepEqual(
+    secretArgv(
+      'fn f() {\n    args.push("-f");\n    log(1);\n    log(2);\n    let v = "token=x";\n    let v = "title=y";\n    args.push(v);\n}',
+    ),
+    [],
+  );
+});
+
+test("secret-shaped argv judges every string literal in the value", () => {
+  // Each value sits past the flag's window, so only the pairing reads it.
+  const chained = (value) =>
+    `fn f(k: &str, t: &str, x: &str, u: &str) {\n    cmd.arg("-f")\n        // one\n        // two\n        .arg(${value});\n}`;
+  secretArgvRows(
+    [
+      'concat!("token=", "x")',
+      'format!("{api_key}={k}")',
+      'format!("token={t}").as_str()',
+      '&format!("token={t}")',
+      'format!("token={t}").into()',
+      // A char literal quote never shifts the pairing.
+      'join(x.split(\'"\'), "token=x")',
+      // Conservative by contract: a key-shaped redaction inside the value hits.
+      'u.replace("token=", "")',
+    ].map((value) => [chained(value), 2]),
+  );
+  assert.deepEqual(
+    secretArgv(
+      'fn f(x: &str) {\n    cmd.arg("-f").arg(g(\'"\', "a", token == "b"));\n}',
+    ),
+    [],
+  );
+  assert.deepEqual(
+    secretArgv(
+      'fn f(key: &str, v: &str) {\n    args.push("-f");\n    args.push(format!("{key}={v}"));\n}',
+    ),
+    [],
+  );
+});
+
+test("secret-shaped argv leaves unpaired flags and unrelated literals alone", () => {
+  const quiet = [
+    'fn f(t: &str) {\n    let v = format!("token={t}");\n    args.push("-f");\n    args.push(&v);\n}',
+    // generate.rs's shape at its real distance: the write is 5 lines below.
+    'fn f(p: &Path) {\n    git(&["add", "-A", "-f"]);\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    write(&p, "TOKEN=SECRET_MARKER\\n");\n}',
+    'fn f() {\n    // .arg("-f")\n    cmd.arg("token=x");\n}',
+    'fn f() {\n    cmd.arg(/* "-f" */ "token=x");\n}',
+    'fn f() {\n    args.push("-f");\n    args.push(&token_arg);\n}',
+    'fn f() {\n    args.push("-f");\n    log(1);\n    log(2);\n    other.push("token=x");\n}',
+    'fn f() {\n    run(&["api", "-f"]);\n    cmd.arg("-f");\n    args.push("-f");\n}\nfn g() {\n    args.push("token=x");\n}',
+    'fn f() {\n    cmd.arg("use \\"-f\\"").arg("token=x");\n}',
+    'fn f() {\n    cmd.arg("token=x");\n}',
+  ];
+  for (const text of quiet) assert.deepEqual(secretArgv(text), [], text);
+});
+
+test("secret-shaped argv keeps every window catch", () => {
+  const rows = [
+    'let mut a = Vec::from(["api", "-f"]);\n    a.push(format!("token={t}"));',
+    'let mut a = owned(&["api", "-f"]);\n    a.push(format!("token={t}"));',
+    'run_gh(&["api", "-f"], &[format!("token={t}")]);',
+    'gh(repo, &["api", "-f"], format!("token={t}"));',
+    'run(&concat(&["api", "-f"], &[&format!("token={t}")]));',
+    'field(("name", "-f"), format!("token={t}"));',
+    'args.push("-f");\n    args.append(&mut vec![format!("token={t}")]);',
+    'args.push("-f");\n    args.insert(1, format!("token={t}"));',
+    'args.push("-f");\n    add(&mut args, &format!("token={t}"));',
+    'args.push("-f");\n    args = with(args, format!("token={t}"));',
+    'cmd.arg("-f");\n    cmd.env("X", "y").arg(format!("token={t}"));',
+  ];
+  secretArgvRows(rows.map((body) => [`fn f(t: &str) {\n    ${body}\n}`, 2]));
+});
+
+test("secret-shaped argv falls back to the 3-line window where the shape is not recognized", () => {
+  secretArgvRows([
+    // A flag picked by if/else or a match arm: its innermost group is `{`.
+    [
+      'fn f(t: &str) {\n    cmd.arg(if raw { "-f" } else { "-F" })\n        .arg(format!("token={t}"));\n}',
+      2,
+    ],
+    [
+      'fn f(t: &str) {\n    cmd.arg(match raw { true => "-f", false => "-F" })\n        .arg(format!("token={t}"));\n}',
+      2,
+    ],
+    [
+      'fn f() {\n    match flag {\n        "-f" | "-F" => cmd.arg("token=x"),\n        _ => {}\n    }\n}',
+      3,
+    ],
+    // A block-tail push with no `;`.
+    [
+      'fn f(t: &str) {\n    if x { args.push("-f") }\n    args.push(format!("token={t}"));\n}',
+      2,
+    ],
+    // A bare identifier bound by a reassignment, not a `let`.
+    [
+      'fn f(t: &str) {\n    let mut v = String::new();\n    args.push("-f");\n    v = format!("token={t}");\n    args.push(&v);\n}',
+      3,
+    ],
+    // A splice.
+    [
+      'fn f(t: &str) {\n    args.splice(1..1, ["-f"]);\n    args.push(format!("token={t}"));\n}',
+      2,
+    ],
+    // A receiver that is no plain path.
+    [
+      'fn f(t: &str) {\n    cmd.as_mut().arg("-f");\n    cmd.as_mut().arg(format!("token={t}"));\n}',
+      2,
+    ],
+    // Wrappers: OsStr::new, `.iter()`, a re-sliced list.
+    [
+      'fn f(t: &str) {\n    cmd.args([\n        OsStr::new("-f"),\n        OsStr::new(&format!("token={t}")),\n    ]);\n}',
+      3,
+    ],
+    [
+      'fn f(t: &str) {\n    cmd.args(["-f"].iter())\n        .arg(format!("token={t}"));\n}',
+      2,
+    ],
+    [
+      'fn f(t: &str) {\n    cmd.args(&["-f"][..])\n        .arg(format!("token={t}"));\n}',
+      2,
+    ],
+    // A macro-wrapped or attribute-prefixed statement.
+    [
+      'fn f(t: &str) {\n    dbg!(args.push("-f"));\n    args.push(format!("token={t}"));\n}',
+      2,
+    ],
+    [
+      'fn f(t: &str) {\n    #[cfg(unix)] args.push("-f");\n    args.push(format!("token={t}"));\n}',
+      2,
+    ],
+  ]);
+});
+
+// The window always caught a raw flag (`r"-f"` holds `"-f"`); the pairing
+// follows one to a value past it.
+test("secret-shaped argv follows raw flags past the window, reads raw receivers and skips nested fns", () => {
+  secretArgvRows([
+    [
+      'fn f(t: &str) {\n    cmd.arg(r"-f")\n        // one\n        // two\n        .arg(format!("token={t}"));\n}',
+      2,
+    ],
+    [
+      'fn f() {\n    run(&[r#"-F"#,\n        // one\n        // two\n        "password=x"]);\n}',
+      2,
+    ],
+    [
+      'fn f(t: &str) {\n    r#args.push("-f");\n    log(1);\n    log(2);\n    r#args.push(format!("token={t}"));\n}',
+      2,
+    ],
+    [
+      'fn f(t: &str) {\n    args.push("-f");\n    fn g(args: &mut Vec<String>) {\n        args.push("x".into());\n    }\n    args.push(format!("token={t}"));\n}',
+      2,
+    ],
+  ]);
+});
+
+test("secret-shaped argv reads strings in the lexer's order past a suffixed literal", () => {
+  // rustc: `"x"` suffixed `r`, `#`, then the raw string `r"\"`. Read per
+  // offset, `r#r` is a raw identifier and `"\"` an escaped string that runs on
+  // into the flag's line.
+  secretArgvRows([
+    [
+      [
+        "fn f() {",
+        String.raw`    let _ = m!("x"r#r"\"`,
+        '        "-f", "token=abc");',
+        "}",
+      ].join("\n"),
+      3,
+    ],
+  ]);
+});
+
+test("secret-shaped argv stops at an unterminated byte or C string's token start", () => {
+  for (const prefix of ["b", "c", "br"])
+    assert.deepEqual(
+      secretArgv(`fn f() {\n    let _ = ("token=x", ${prefix}"-f`),
+      [[2, "<unreadable>"]],
+      prefix,
+    );
+});
+
+test("secret-shaped argv fails closed on an unterminated file and keeps the pair above", () => {
+  const text = [
+    "fn f(t: &str) {",
+    '    cmd.arg("-f")',
+    "        // one",
+    "        // two",
+    '        .arg(format!("token={t}"));',
+    "}",
+    'fn g() { let s = "open',
+  ].join("\n");
+  assert.deepEqual(secretArgv(text), [
+    [7, "<unreadable>"],
+    [2, "f"],
+  ]);
+});
+
 test("sync #[tauri::command] is caught, async is not, unreadable fails closed", () => {
   const sync = ["#[tauri::command]", "pub fn do_thing() -> u8 { 1 }"];
   const hits = [];
@@ -10378,12 +11005,515 @@ test("check L's note names what it cannot see", () => {
     /fails the census test \(testAttrsOutsideTestCode\) as soon as it holds a test attribute check L does not read as test code, as does a bare `#\[test\]` fn outside any module/,
     /what stays unseen there is a helper-only module under an unread gate \(or one whose test fns each carry their own `#\[cfg\(test\)\]`, or an inner-gated module whose single test fn comes first\)/,
     /the census counts only an attribute whose last path segment is `test`, so a test spelled through `cfg_attr` \(`#\[cfg_attr\(not\(miri\), test\)\]`\) or by a test macro of another name \(`#\[rstest\]`, `#\[test_case\(\.\.\)\]`\) is not counted/,
-    /out of reach by design: a fn named by a raw identifier or a non-ASCII name, which check L reads under the name's leading ASCII run \(`r` for `fn r#helper`, `h` for `fn hélper`\), so no allowlist row can target it and a row for that run covers every helper read under it in the file/,
-    /such a name with no leading ASCII word character, which is `<unreadable>` directly in a test module and silent when nested in a test fn \(except a direct runner argument, read as the test fn's\) or gated `#\[cfg\(test\)\]` outside any module/,
+    /out of reach by design: a fn named by a non-ASCII name, which check L reads under the name's leading ASCII run \(`h` for `fn hélper`\), so no allowlist row can target it and a row for that run covers every helper read under it in the file/,
+    /in its file\. A raw identifier is read under its name without `r#` \(`helper` for `fn r#helper`\)\.$/,
+    /a name with no leading ASCII word character after any `r#` \(`fn é`, `fn r#é`\), which is `<unreadable>` directly in a test module and silent when nested in a test fn \(except a direct runner argument, read as the test fn's\) or gated `#\[cfg\(test\)\]` outside any module/,
     /a `macro_rules!` body defined outside test code and used by tests/,
     /one allowlist row covers every same-named helper in its file/,
   ])
     assert.match(TEST_HANG_GUARD_NOTE, blind);
+});
+
+// A raw identifier names what rustc names: `fn r#x`, `let r#x` and a use `r#x`
+// are `x` to every check that reads a fn name, a binding or a bare use, and a
+// name `r` is never read out of a raw name's `r#`.
+
+test("sync #[tauri::command] reads a raw identifier's name", () => {
+  const run = (src) => {
+    const hits = [];
+    checkSyncCommands("fixture.rs", src, src.split("\n"), hits);
+    return hits.map((h) => h.fn);
+  };
+  assert.deepEqual(run("#[tauri::command]\nfn r#sync_cmd() {}"), ["sync_cmd"]);
+  // No ASCII word character after `r#`: fail closed, like `fn é`.
+  assert.deepEqual(run("#[tauri::command]\nfn r#é() {}"), ["<unresolved>"]);
+  assert.deepEqual(run("#[tauri::command]\nfn é() {}"), ["<unresolved>"]);
+});
+
+test("secret-shaped argv reports a raw identifier fn by its name", () => {
+  const lines = [
+    "fn r#send(token: &str) {",
+    '    cmd.arg("-f")',
+    '        .arg(format!("token={token}"));',
+    "}",
+  ];
+  const hits = [];
+  checkSecretArgv("fixture.rs", lines.join("\n"), lines, hits);
+  assert.deepEqual(
+    hits.map((h) => h.fn),
+    ["send"],
+  );
+});
+
+test("a raw-name fn FN_RE cannot read ends the allowlisted fn above it", () => {
+  const run = (check, file, text) => {
+    const hits = [];
+    check(file, text, text.split("\n"), hits);
+    return hits.map((h) => [h.line, h.fn, h.allowlisted]);
+  };
+  // A plain non-ASCII name stays the documented gap: its body is read as the
+  // fn's above it.
+  for (const sig of ["fn é", "fn é<T>", "fn é "]) {
+    const refspec = `pub fn branch_full_ref(name: &str) -> String {\n}\n${sig}(name: &str) -> String {\n    format!("refs/heads/{name}")\n}`;
+    assert.deepEqual(
+      run(checkRefspecTemplates, "git/branches/refs.rs", refspec),
+      [[4, "branch_full_ref", true]],
+      sig,
+    );
+    const argv = `fn ok() {}\n${sig}(cmd: &mut Command) {\n    cmd.args(["-f", "token=x"]);\n}`;
+    assert.deepEqual(
+      run(checkSecretArgv, "fixture.rs", argv),
+      [[3, "ok", false]],
+      sig,
+    );
+  }
+  for (const sig of ["fn r#é", "fn r#é<T>"]) {
+    const refspec = [
+      "pub fn branch_full_ref(name: &str) -> String {",
+      '    format!("refs/heads/{name}")',
+      "}",
+      `${sig}(name: &str) -> String {`,
+      '    format!("refs/heads/{name}")',
+      "}",
+    ].join("\n");
+    assert.deepEqual(
+      run(checkRefspecTemplates, "git/branches/refs.rs", refspec),
+      [
+        [2, "branch_full_ref", true],
+        [5, "<unresolved>", false],
+      ],
+      sig,
+    );
+    const argv = [
+      "fn ok() {}",
+      `${sig}(cmd: &mut Command) {`,
+      '    cmd.args(["-f", "token=x"]);',
+      "}",
+    ].join("\n");
+    assert.deepEqual(
+      run(checkSecretArgv, "fixture.rs", argv),
+      [[3, "<unresolved>", false]],
+      sig,
+    );
+    // The binding lookup stops there too, so no outer `let` answers.
+    const lines = [
+      "fn outer() {",
+      '    let x = "a";',
+      "}",
+      `${sig}() {`,
+      "    use_it(x);",
+      "}",
+    ];
+    assert.equal(
+      bindingInitializer(lines, 4, "x", { before: lines[4].length }),
+      null,
+      sig,
+    );
+  }
+});
+
+test("a fn-led line that declares no fn ends no fn", () => {
+  const run = (check, file, text) => {
+    const hits = [];
+    check(file, text, text.split("\n"), hits);
+    return hits.map((h) => [h.line, h.fn, h.allowlisted]);
+  };
+  // A fn-pointer type, a macro's `fn $n`, `fn` tokens inside a macro call or
+  // matcher, a bare `fn r#é`, and `fn` in a comment or string.
+  const shapes = [
+    "    let _ = stringify!(\n    fn é()\n    );",
+    "    let _ = quote! {\n        fn é() {}\n    };",
+    "    m!(\n    fn é(x)\n    );",
+    "    macro_rules! m {\n        (\n        fn é($x:expr)\n        ) => {};\n    }",
+    "    let _ = stringify!(\n    fn r#é\n    );",
+    "    type Callback =\n    fn (u8);",
+    "    let x: Vec<Box<\n    fn (u8)> = v;",
+    "    macro_rules! m { ($n:ident) => {\n    fn $n() {}\n    } }",
+    "    /* note\n    fn é is old */",
+    "    /* old\n    fn r#é(u8) {} */",
+    '    let s = "a\nfn r#é<T>(u8)";',
+    "    /* a\n    fn (u8) */",
+    '    let s = "a\nfn é x";',
+    '    let s = "a\n    fn (u8)";',
+    "    let f: fn(u8) = g;\n    let c = |x: u8| x;\n    let b: Box<dyn Fn(u8)> = h;",
+  ];
+  for (const shape of shapes) {
+    const refspec = `pub fn branch_full_ref(name: &str) -> String {\n${shape}\n    format!("refs/heads/{name}")\n}`;
+    const line = refspec.split("\n").length - 1;
+    assert.deepEqual(
+      run(checkRefspecTemplates, "git/branches/refs.rs", refspec),
+      [[line, "branch_full_ref", true]],
+      shape,
+    );
+    // Check D's binding lookup walks past it to the substituting `let`.
+    const stderr = `fn build(out: GitOutput) -> AppError {\n    let report = out.full_failure_text();\n${shape}\n    AppError::Git { code: out.code, stderr: report }\n}`;
+    assert.deepEqual(run(checkStderrOnlyGitError, "x.rs", stderr), [], shape);
+  }
+  // A raw-name declaration inside a macro call ends the function too: the scan
+  // reads lines, not macro context, and ending it fails safe.
+  const raw = `pub fn branch_full_ref(name: &str) -> String {\n    let _ = stringify!(\n    fn r#é()\n    );\n    format!("refs/heads/{name}")\n}`;
+  assert.deepEqual(run(checkRefspecTemplates, "git/branches/refs.rs", raw), [
+    [5, "<unresolved>", false],
+  ]);
+});
+
+test("enclosingFn lexes a file once however many candidate rows it walks", () => {
+  const text = `pub fn branch_full_ref(name: &str) -> String {\n    /*\n${"    fn r#é() {}\n".repeat(2000)}    */\n    format!("refs/heads/{name}")\n}`;
+  const hits = [];
+  const started = performance.now();
+  checkRefspecTemplates("git/branches/refs.rs", text, text.split("\n"), hits);
+  assert.ok(performance.now() - started < 1000);
+  assert.deepEqual(
+    hits.map((h) => [h.line, h.fn, h.allowlisted]),
+    [[2004, "branch_full_ref", true]],
+  );
+});
+
+test("enclosingFnLookup answers one query per hit over a file in linear time", () => {
+  const lines = Array.from({ length: 1000 }, (_, k) => [
+    `fn f${k}() {`,
+    "    /*",
+    "    fn r#é<T>(x: T) {}",
+    "    */",
+    "    hit();",
+    "}",
+  ]).flat();
+  const hitRows = lines.flatMap((row, i) => (row === "    hit();" ? [i] : []));
+  const started = performance.now();
+  const fnAt = enclosingFnLookup(lines);
+  const names = hitRows.map((i) => fnAt(i));
+  assert.ok(performance.now() - started < 1000);
+  assert.deepEqual(
+    names,
+    hitRows.map((_, k) => `f${k}`),
+  );
+});
+
+test("enclosingFnLookup tests a long header row once across its queries", () => {
+  const lines = [
+    "fn outer() {",
+    `fn r#é${" ".repeat(80_000)}() {`,
+    "    temp_dir();",
+    "}",
+    "}",
+  ];
+  const started = performance.now();
+  const fnAt = enclosingFnLookup(lines);
+  const names = new Set(Array.from({ length: 80_000 }, () => fnAt(2)));
+  assert.ok(performance.now() - started < 1000);
+  assert.deepEqual([...names], ["<unresolved>"]);
+});
+
+test("enclosingFn reads a lines array edited between calls as it now is", () => {
+  const lines = ["fn a() {", "    x();", "", "fn r#é() {", "    y();", "}"];
+  assert.equal(enclosingFn(lines, 4), "<unresolved>");
+  lines[3] = "    z();";
+  assert.equal(enclosingFn(lines, 4), "a");
+  // An edit above a declaration that turns it into string text.
+  lines[3] = "fn r#é() {";
+  assert.equal(enclosingFn(lines, 4), "<unresolved>");
+  lines[2] = '    let s = r"';
+  assert.equal(enclosingFn(lines, 4), "a");
+});
+
+test("check L reads a raw identifier helper under its name", () => {
+  const src = hangGuardModule(
+    [
+      "    async fn r#helper(dir: &Path, args: &[&str]) -> String {",
+      "        run_git(Some(dir), args, DEFAULT_TIMEOUT).await.unwrap().stdout",
+      "    }",
+    ].join("\n"),
+  );
+  assert.deepEqual(
+    hangGuardHits(src).map((h) => h.fn),
+    ["helper"],
+  );
+  // No ASCII word character after `r#`: unreadable, like `fn é`.
+  const unnamed = hangGuardModule(
+    [
+      "    async fn r#é(dir: &Path, args: &[&str]) -> String {",
+      "        run_git(Some(dir), args, DEFAULT_TIMEOUT).await.unwrap().stdout",
+      "    }",
+    ].join("\n"),
+  );
+  assert.deepEqual(
+    hangGuardHits(unnamed).map((h) => h.fn),
+    ["<unreadable>"],
+  );
+});
+
+test("marker branches follow a raw identifier helper and binding", () => {
+  const victim = 'fn victim() { switch("feature"); }';
+  const helper = `${markerHolder('"feature"', "r#install(&root);")}
+    fn r#install(root: &Path) { TestRootOverride::set(root); }`;
+  assert.deepEqual(
+    markerBranchHits(helper, victim).map((h) => h.fn),
+    ["holder"],
+  );
+  for (const [arg, decl] of [
+    ["b", 'let r#b = "feature";'],
+    ["r#b", 'let b = "feature";'],
+  ]) {
+    const src = markerHolder(
+      arg,
+      `TestRootOverride::set(&root);\n      ${decl}`,
+    );
+    const hits = markerBranchHits(src, victim);
+    assert.equal(hits.length, 1, arg);
+    assert.match(hits[0].fix, /unique/, arg);
+  }
+});
+
+test("merge guard reads a raw identifier argv receiver", () => {
+  for (const body of [
+    'let mut r#a = Vec::new(); r#a.insert(i, "merge"); run(&r#a);',
+    'let mut r#a; r#a = Vec::new(); r#a.insert(i, "merge"); run(&r#a);',
+  ]) {
+    assert.deepEqual(
+      mergeGuardHits(`fn f(repo: &Path, i: usize) { ${body} }`).map(
+        (h) => h.fn,
+      ),
+      ["f"],
+      body,
+    );
+  }
+});
+
+test("merge guard resolves a raw identifier verb binding", () => {
+  for (const body of [
+    'let r#v = "merge"; run(&[v, sha]);',
+    'let r#v = "merge"; run(&[r#v, sha]);',
+  ]) {
+    assert.deepEqual(
+      mergeGuardHits(`fn f(repo: &Path, sha: &str) { ${body} }`).map(
+        (h) => h.fn,
+      ),
+      ["f"],
+      body,
+    );
+  }
+});
+
+test("stderr-only check resolves a raw identifier binding", () => {
+  const hits = (decl, field) => {
+    const src = [
+      "fn f(out: Out) -> AppError {",
+      `    ${decl}`,
+      "    AppError::Git {",
+      "        code: 1,",
+      `        stderr: ${field},`,
+      "    }",
+      "}",
+    ].join("\n");
+    const out = [];
+    checkStderrOnlyGitError("fixture.rs", src, src.split("\n"), out);
+    return out;
+  };
+  for (const [decl, field] of [
+    ["let r#s = out.stderr;", "s"],
+    ["let s = out.stderr;", "r#s"],
+  ]) {
+    const found = hits(decl, field);
+    assert.equal(found.length, 1, field);
+    assert.match(found[0].fix, /report on STDOUT with stderr empty/, field);
+  }
+});
+
+test("binding lookup: a raw identifier declaration answers in both arms", () => {
+  const rows = ["let r#s = out.stderr;", "f(s);"];
+  assert.equal(
+    bindingInitializer(rows, 1, "s", { patterns: true, before: 2 }),
+    "out.stderr;",
+  );
+  assert.equal(
+    bindingInitializer(["let (a, r#t) = pair;", "f(t);"], 1, "t", {
+      patterns: true,
+      before: 2,
+    }),
+    "pair;",
+  );
+  assert.equal(bindingInitializer(rows, 1, "s", { before: 2 }), "out.stderr;");
+  // A raw declaration `r#s` never answers a lookup of the name `r`.
+  for (const patterns of [true, false]) {
+    assert.equal(
+      bindingInitializer(rows, 1, "r", { patterns, before: 2 }),
+      null,
+      String(patterns),
+    );
+  }
+  // A real name followed by `#` (inside a pattern macro) still answers.
+  for (const pattern of ["p!(v#)", "p!(r#v#tag)"]) {
+    assert.equal(
+      bindingInitializer([`let ${pattern} = out.stderr;`, "f(v);"], 1, "v", {
+        patterns: true,
+        before: 2,
+      }),
+      "out.stderr;",
+      pattern,
+    );
+  }
+});
+
+test("bare branch revs read a raw argv element under its name", () => {
+  const run = (decl, element) => {
+    const src = [
+      "fn f(repo: &Path, b: &str) {",
+      `    ${decl}`,
+      `    run(&["rev-parse", ${element}]);`,
+      "}",
+    ].join("\n");
+    const hits = [];
+    checkBareBranchRevs("git/fixture.rs", src, src.split("\n"), hits);
+    return hits.map((h) => [h.line, h.fn]);
+  };
+  for (const element of ["branch", "r#branch"]) {
+    assert.deepEqual(run("let branch = b;", element), [[3, "f"]], element);
+    assert.deepEqual(
+      run("let branch = branch_first_rev(repo, b)?;", element),
+      [],
+      element,
+    );
+  }
+});
+
+test("check H's parameter and runner readers take `r#` only before a word", () => {
+  // `fn r#é(` reads as `fn é(` does, never as a fn named `r`.
+  const shape = (name) => `fn ${name}(["merge", x]: [&str; 2]) {}`;
+  assert.deepEqual(
+    mergeGuardHits(shape("r#é")).map((h) => [h.line, h.allowlisted]),
+    mergeGuardHits(shape("é")).map((h) => [h.line, h.allowlisted]),
+  );
+  assert.deepEqual(
+    gitRunnerDeclarations(
+      "fn r#run_git_x() {}\nfn r#é() {}\nfn run_git_y() {}",
+    ),
+    ["run_git_x", "run_git_y"],
+  );
+});
+
+test("merge guard never reads a raw name's `r#` as a mention of `r`", () => {
+  // A const named `r` whose only text after it is a raw name `r#y`: unused.
+  const item = (binding) =>
+    'const r: [&str; 2] = ["merge", "x"];\n' +
+    `fn f() {\n    ignored_files_in_the_way(a, b, c);\n    let ${binding} = 1;\n}`;
+  assert.deepEqual(
+    mergeGuardHits(item("r#y")).map((h) => h.line),
+    mergeGuardHits(item("y")).map((h) => h.line),
+  );
+  assert.equal(mergeGuardHits(item("r#y")).length, 1);
+  // A builder aliased `r`: `r#y` is no reference to it.
+  assert.deepEqual(
+    mergeGuardHits(
+      "use crate::git::pull_guard::plain_merge_argv as r;\n" +
+        "fn caller() { let r#y = 1; }",
+    ),
+    [],
+  );
+  // A real name followed by `#` (a macro's `$f:ident #`) is still a mention.
+  assert.deepEqual(
+    mergeGuardHits(
+      "use crate::git::pull_guard::plain_merge_argv as build;\n" +
+        "fn caller() { invoke!(r#build#); }",
+    ).map((h) => [h.line, h.fn]),
+    [[2, "caller"]],
+  );
+  assert.deepEqual(
+    mergeGuardHits(
+      'const BUILD: [&str; 2] = ["merge", "x"];\n' +
+        "fn caller() { invoke!(r#BUILD#); }",
+    ).map((h) => [h.line, h.fn]),
+    [[2, "caller"]],
+  );
+  // A complete raw name followed by `#` and a name (`$f:ident # $tag:ident`).
+  assert.deepEqual(
+    mergeGuardHits(
+      "use crate::git::pull_guard::plain_merge_argv as build;\n" +
+        "fn caller() { invoke!(r#build#tag); }",
+    ).map((h) => [h.line, h.fn]),
+    [[2, "caller"]],
+  );
+  assert.deepEqual(
+    mergeGuardHits(
+      'const BUILD: [&str; 2] = ["merge", "x"];\n' +
+        "fn caller() { invoke!(r#BUILD#tag); }",
+    ).map((h) => [h.line, h.fn]),
+    [[2, "caller"]],
+  );
+});
+
+test("marker branches read `r#use` as a binding, not an import", () => {
+  assert.equal(
+    helperCallHits(
+      "fn g() { let r#use = x_root as install_root; }",
+      "install_root(&root);",
+    ).length,
+    0,
+  );
+  assert.equal(
+    helperCallHits(
+      "use crate::helpers::tests::x_root as install_root;",
+      "install_root(&root);",
+    ).length,
+    1,
+  );
+  // `#use` fed to a macro's `# $i:item` is still an import.
+  assert.equal(
+    helperCallHits(
+      "macro_rules! m { (# $i:item) => { $i } }\n" +
+        "m!(#use crate::helpers::tests::x_root as install_root;);",
+      "install_root(&root);",
+    ).length,
+    1,
+  );
+});
+
+test("check J reads a raw receiver or closure parameter under its name", () => {
+  const src = (raw) =>
+    [
+      "async fn probe_ok(repo: &str) -> bool {",
+      '    run_gh_raw(Some(repo), &["api", "x"], T)',
+      "        .await",
+      `        .map(|${raw}o| ${raw}o.code == 0)`,
+      "        .unwrap_or(false)",
+      "}",
+      "async fn get_ok(repo: &str) -> AppResult<bool> {",
+      `    let ${raw}out = run_gh_raw(Some(repo), &[], T).await?;`,
+      `    Ok(${raw}out.code == 0)`,
+      "}",
+      "async fn get_bool(repo: &str) -> bool {",
+      `    let Ok(${raw}out) = run_gh_raw(Some(repo), &[], T).await else { return false; };`,
+      `    if ${raw}out.code != 0 {`,
+      "        return false;",
+      "    }",
+      "    true",
+      "}",
+    ].join("\n");
+  for (const raw of ["", "r#"]) {
+    assert.deepEqual(
+      ghExitAbsenceHits(src(raw))
+        .map((h) => h.fn)
+        .sort(),
+      ["get_bool", "get_ok", "probe_ok"],
+      raw,
+    );
+  }
+});
+
+test("check D reads a raw `stderr` field access", () => {
+  for (const field of ["out.stderr", "out.r#stderr", "r#out.r#stderr"]) {
+    const src = [
+      "fn f(out: Out) -> AppError {",
+      "    AppError::Git {",
+      "        code: 1,",
+      `        stderr: ${field},`,
+      "    }",
+      "}",
+    ].join("\n");
+    const hits = [];
+    checkStderrOnlyGitError("fixture.rs", src, src.split("\n"), hits);
+    assert.equal(hits.length, 1, field);
+    assert.match(hits[0].fix, /report on STDOUT with stderr empty/, field);
+  }
 });
 
 // ----------------------------------------------------------- check-dead-surface
