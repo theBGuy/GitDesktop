@@ -411,27 +411,34 @@ pub async fn git_worktree_move(
     from_path: String,
     to_path: String,
 ) -> AppResult<()> {
-    let from = from_path.trim();
-    let to = to_path.trim();
-    if from.is_empty() || to.is_empty() {
+    move_worktree(&state, &repo_path, &from_path, &to_path).await
+}
+
+/// The body of `git_worktree_move`, callable without a Tauri `State`.
+async fn move_worktree(state: &AppState, repo_path: &str, from: &str, to: &str) -> AppResult<()> {
+    // `from` is a listed path, passed exactly or refused
+    // (`listed_worktree_path_arg`); `to` is typed.
+    let to = to.trim();
+    if from.trim().is_empty() || to.is_empty() {
         return Err(AppError::InvalidArgument(
             "both worktree paths are required".into(),
         ));
     }
     // A leading '-' would be parsed as a git option.
-    if from.starts_with('-') || to.starts_with('-') {
+    if from.trim_start().starts_with('-') || to.starts_with('-') {
         return Err(AppError::InvalidArgument(
             "paths must not start with '-'".into(),
         ));
     }
+    let from = listed_worktree_path_arg(from)?;
     if std::path::Path::new(to).exists() {
         return Err(AppError::InvalidArgument(format!(
             "{to} already exists — choose a new name"
         )));
     }
     run_git_worktree_admin(
-        &state,
-        &repo_path,
+        state,
+        repo_path,
         &["worktree", "move", from, to],
         DEFAULT_TIMEOUT,
     )
@@ -450,8 +457,18 @@ pub async fn git_worktree_lock(
     path: String,
     reason: Option<String>,
 ) -> AppResult<()> {
-    let path = worktree_path_arg(&path)?;
-    let reason = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    lock_worktree(&state, &repo_path, &path, reason.as_deref()).await
+}
+
+/// The body of `git_worktree_lock`, callable without a Tauri `State`.
+async fn lock_worktree(
+    state: &AppState,
+    repo_path: &str,
+    path: &str,
+    reason: Option<&str>,
+) -> AppResult<()> {
+    let path = listed_worktree_path_arg(path)?;
+    let reason = reason.map(str::trim).filter(|s| !s.is_empty());
     let mut args: Vec<&str> = vec!["worktree", "lock"];
     // `--reason` consumes the next token as its value, so a reason starting with
     // '-' is parsed as the value, not an option — no injection via the Vec API.
@@ -460,7 +477,7 @@ pub async fn git_worktree_lock(
         args.push(r);
     }
     args.push(path);
-    run_git_worktree_admin(&state, &repo_path, &args, DEFAULT_TIMEOUT).await?;
+    run_git_worktree_admin(state, repo_path, &args, DEFAULT_TIMEOUT).await?;
     Ok(())
 }
 
@@ -471,10 +488,15 @@ pub async fn git_worktree_unlock(
     repo_path: String,
     path: String,
 ) -> AppResult<()> {
-    let path = worktree_path_arg(&path)?;
+    unlock_worktree(&state, &repo_path, &path).await
+}
+
+/// The body of `git_worktree_unlock`, callable without a Tauri `State`.
+async fn unlock_worktree(state: &AppState, repo_path: &str, path: &str) -> AppResult<()> {
+    let path = listed_worktree_path_arg(path)?;
     run_git_worktree_admin(
-        &state,
-        &repo_path,
+        state,
+        repo_path,
         &["worktree", "unlock", path],
         DEFAULT_TIMEOUT,
     )
@@ -1209,8 +1231,8 @@ fn worktree_infos(records: &[WorktreeRecord]) -> Vec<WorktreeInfo> {
         .collect()
 }
 
-/// A worktree path argument trimmed, refused when blank or when a leading '-' would
-/// make git (or gh) read it as an option.
+/// A typed worktree path argument trimmed, refused when blank or when a leading '-'
+/// would make git (or gh) read it as an option.
 pub(crate) fn worktree_path_arg(path: &str) -> AppResult<&str> {
     let path = path.trim();
     if path.is_empty() {
@@ -1221,6 +1243,20 @@ pub(crate) fn worktree_path_arg(path: &str) -> AppResult<&str> {
     if path.starts_with('-') {
         return Err(AppError::InvalidArgument(
             "path must not start with '-'".into(),
+        ));
+    }
+    Ok(path)
+}
+
+/// A path git listed, passed exactly (an interior line break included), or
+/// refused when the path starts or ends with white space. Refusing is the
+/// conservative choice: trimmed, the path can name another worktree.
+fn listed_worktree_path_arg(path: &str) -> AppResult<&str> {
+    if worktree_path_arg(path)?.len() != path.len() {
+        return Err(AppError::InvalidArgument(
+            "the path git lists for this worktree starts or ends with white \
+             space; run this action with git directly"
+                .into(),
         ));
     }
     Ok(path)
@@ -1515,14 +1551,31 @@ fn wt_paths_match(a: &str, b: &str, windows: bool, same_dir: impl Fn(&str, &str)
 /// branch, unless its path differs from the caller's only in case, which reads
 /// as a case-insensitive volume.
 pub(crate) fn same_checkout(a: &str, b: &str) -> bool {
-    let (ca, cb) = (std::fs::canonicalize(a).ok(), std::fs::canonicalize(b).ok());
-    checkouts_match(
+    checkout_on_disk(
         a,
         b,
         cfg!(windows),
-        (ca.as_deref(), cb.as_deref()),
-        same_dir_on_disk,
+        |p| std::fs::canonicalize(p).ok(),
+        same_inode,
     )
+}
+
+/// [`same_checkout`] with the canonicalizer injected: a spelling match answers
+/// before any filesystem call, since the guards call it under a held lock. The
+/// case-only arm runs only after equal canonical paths failed, so its
+/// same-directory check needs only the inode half of [`same_dir_on_disk`].
+fn checkout_on_disk(
+    a: &str,
+    b: &str,
+    windows: bool,
+    canonicalize: impl Fn(&str) -> Option<PathBuf>,
+    same_dir: impl Fn(&str, &str) -> bool,
+) -> bool {
+    if same_wt_spelling(a, b, windows, windows) {
+        return true;
+    }
+    let (ca, cb) = (canonicalize(a), canonicalize(b));
+    checkouts_match(a, b, windows, (ca.as_deref(), cb.as_deref()), same_dir)
 }
 
 /// [`same_checkout`] with each side's canonical path (`None` when it can't be
@@ -2792,8 +2845,9 @@ detached
     /// every production listing goes through [`list_worktree_records`] and
     /// tries `-z` first. A plain text scan: it cannot see, among other shapes,
     /// an argv assembled at runtime, `concat!`, a raw-string `list` word
-    /// (`r"list"`; a raw `worktree` word, or both words in one raw string, is
-    /// caught), a `worktree` word converted in place (`"worktree".to_string()`,
+    /// (`r"list"`), a hashed raw `worktree` word (`r#"worktree"#`; one without
+    /// hashes, `r"worktree"`, or both words in one raw string, is caught), a
+    /// `worktree` word converted in place (`"worktree".to_string()`,
     /// `.into()`), a shell string (`"git worktree list …"`), or the two words
     /// held in separate consts. A link under the scan root fails the test
     /// ([`walk_sources`]). The compile-time half: both argv consts and
@@ -5195,6 +5249,148 @@ detached
     }
 
     #[test]
+    fn listed_worktree_path_arg_keeps_the_path_exact_or_refuses() {
+        for exact in ["/r/a\nb", "C:/x/wt"] {
+            assert_eq!(listed_worktree_path_arg(exact).unwrap(), exact);
+        }
+        for padded in ["/r/review\r", "/r/review ", " /r/wt"] {
+            assert!(
+                invalid_argument(listed_worktree_path_arg(padded)).contains("white space"),
+                "{padded:?}"
+            );
+        }
+        for blank in ["", "   ", "\t\r\n"] {
+            assert_eq!(
+                invalid_argument(listed_worktree_path_arg(blank)),
+                "a worktree path is required"
+            );
+        }
+        for option in ["-x", " -x", "\t--force"] {
+            assert_eq!(
+                invalid_argument(listed_worktree_path_arg(option)),
+                "path must not start with '-'"
+            );
+        }
+    }
+
+    /// Each listed path's lock state, in order; panics when one isn't listed.
+    #[cfg(unix)]
+    async fn lock_states<const N: usize>(repo: &str, paths: [&str; N]) -> [bool; N] {
+        let records = list_worktree_records(repo).await.unwrap();
+        paths.map(|p| {
+            records
+                .iter()
+                .find(|r| r.path == p)
+                .unwrap_or_else(|| panic!("{p:?} not listed: {records:?}"))
+                .locked
+                .is_some()
+        })
+    }
+
+    /// Two linked worktrees beside the main one, `name` and `name` + `suffix`,
+    /// built from git's spelling of the fixture dir; `None` on a git without
+    /// `worktree list -z`, whose plain listing can't keep the odd sibling's
+    /// full path.
+    #[cfg(unix)]
+    async fn sibling_worktrees(
+        marker: &str,
+        suffix: &str,
+    ) -> Option<(tempfile::TempDir, String, String, String)> {
+        let (g, repo_s) = setup_repo(marker).await;
+        if !git_lists_worktrees_with_z(&repo_s).await {
+            eprintln!("git without worktree list -z: skipping");
+            return None;
+        }
+        let main = list_worktree_records(&repo_s).await.unwrap()[0]
+            .path
+            .clone();
+        let base = Path::new(&main).parent().unwrap();
+        let plain = base.join("review").to_string_lossy().into_owned();
+        let odd = format!("{plain}{suffix}");
+        run(&repo_s, &["worktree", "add", "-q", "-b", "rv", &plain]).await;
+        run(&repo_s, &["worktree", "add", "-q", "-b", "rv-odd", &odd]).await;
+        Some((g, repo_s, plain, odd))
+    }
+
+    /// Lock and unlock refuse a listed path that ends in `\r`, leaving both
+    /// worktrees' lock state as it was: trimmed, it would name `review`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lock_and_unlock_refuse_a_trailing_cr_path() {
+        let Some((_g, repo, plain, cr)) = sibling_worktrees("lock-cr", "\r").await else {
+            return;
+        };
+        let state = AppState::default();
+        run(&repo, &["worktree", "lock", &plain]).await;
+        let refused = |r: AppResult<()>| {
+            assert!(invalid_argument(r).contains("white space"));
+        };
+        refused(lock_worktree(&state, &repo, &cr, None).await);
+        assert_eq!(lock_states(&repo, [&plain, &cr]).await, [true, false]);
+        refused(unlock_worktree(&state, &repo, &cr).await);
+        assert_eq!(lock_states(&repo, [&plain, &cr]).await, [true, false]);
+        run(&repo, &["worktree", "lock", &cr]).await;
+        refused(unlock_worktree(&state, &repo, &cr).await);
+        assert_eq!(lock_states(&repo, [&plain, &cr]).await, [true, true]);
+    }
+
+    /// A folder name with an interior line feed is locked and unlocked by its
+    /// exact listed path; the other worktree keeps its lock.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lock_and_unlock_act_on_an_interior_line_feed_path() {
+        let Some((_g, repo, plain, lf)) = sibling_worktrees("lock-lf", "\nx").await else {
+            return;
+        };
+        let state = AppState::default();
+        run(&repo, &["worktree", "lock", &plain]).await;
+        lock_worktree(&state, &repo, &lf, None).await.unwrap();
+        assert_eq!(lock_states(&repo, [&plain, &lf]).await, [true, true]);
+        unlock_worktree(&state, &repo, &lf).await.unwrap();
+        assert_eq!(lock_states(&repo, [&plain, &lf]).await, [true, false]);
+    }
+
+    /// Whether each path is listed as a worktree, in order.
+    #[cfg(unix)]
+    async fn listed_states<const N: usize>(repo: &str, paths: [&str; N]) -> [bool; N] {
+        let records = list_worktree_records(repo).await.unwrap();
+        paths.map(|p| records.iter().any(|r| r.path == p))
+    }
+
+    /// Move takes an interior-line-feed path exactly: that worktree moves and
+    /// `review` stays where it was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn move_acts_on_an_interior_line_feed_path() {
+        let Some((_g, repo, plain, lf)) = sibling_worktrees("move-lf", "\nx").await else {
+            return;
+        };
+        let to = format!("{plain}-moved");
+        move_worktree(&AppState::default(), &repo, &lf, &to)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed_states(&repo, [&plain, &lf, &to]).await,
+            [true, false, true]
+        );
+    }
+
+    /// Move refuses a listed `from` path that ends in `\r`: trimmed, it would
+    /// name `review`. Both worktrees stay listed and the target isn't created.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn move_refuses_a_trailing_cr_path() {
+        let Some((_g, repo, plain, cr)) = sibling_worktrees("move-cr", "\r").await else {
+            return;
+        };
+        let to = format!("{plain}-moved");
+        let refused = move_worktree(&AppState::default(), &repo, &cr, &to).await;
+        assert!(invalid_argument(refused).contains("white space"));
+        assert_eq!(listed_states(&repo, [&plain, &cr]).await, [true, true]);
+        assert!(!Path::new(&to).exists(), "the target was created");
+    }
+
+    #[test]
     fn ambiguous_worktree_path_refusals_are_lexical_and_windows_scoped() {
         let refused = [
             ("C:/x/wt.", "\"wt.\" ends in a dot or space"),
@@ -5632,6 +5828,26 @@ detached
             same,
             no
         ));
+    }
+
+    /// A spelling match answers without a filesystem read; any other pair
+    /// reads both canonical paths before the path rule decides.
+    #[test]
+    fn a_spelling_match_reads_nothing_from_disk() {
+        let reads = std::cell::Cell::new(0);
+        let unread = |_: &str| {
+            reads.set(reads.get() + 1);
+            None
+        };
+        let (yes, no) = (|_: &str, _: &str| true, |_: &str, _: &str| false);
+        assert!(checkout_on_disk("/r/repo/", "/r/repo", false, unread, no));
+        assert!(checkout_on_disk(r"C:\R\WT", "c:/r/wt", true, unread, no));
+        assert_eq!(reads.get(), 0, "a spelling match canonicalized");
+        assert!(!checkout_on_disk("/r/a", "/r/b", false, unread, yes));
+        assert!(checkout_on_disk("/r/Repo", "/r/repo", false, unread, yes));
+        assert_eq!(reads.get(), 4);
+        let one = |_: &str| Some(PathBuf::from("/private/var/r"));
+        assert!(checkout_on_disk("/var/r", "/private/var/r", false, one, no));
     }
 
     /// Equal canonical paths match even when they aren't UTF-8.
