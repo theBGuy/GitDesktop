@@ -917,32 +917,89 @@ pub async fn gh_repo_settings_update(
 #[cfg(test)]
 mod tests {
     use super::{write_access_from_repo_json, GhOutput};
+    use crate::source_scan::{Kind, Scan};
+
+    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
+    /// `label` names the fn, so a body that does not parse panics naming it.
+    fn appended(label: &str, body: &str, stmt: &str) -> String {
+        let tail = Scan::body(label, body)
+            .stmts()
+            .last()
+            .is_some_and(|last| !last.has_semi());
+        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+    }
+
+    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
+    /// appends again.
+    fn open_text(scan: &Scan) -> String {
+        scan.text()
+            .strip_suffix("\n}")
+            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
+            .to_string()
+    }
 
     /// Webhook create and update map their run's timeout to their own noun's hedge, right
-    /// on the run and before the reply is read. Read over the body with whitespace removed,
-    /// so rustfmt's wrap of the map can't unpin it.
+    /// on the run and before the reply is read. Read as code, so the map's layout and a
+    /// spelling in a string literal never count.
     #[test]
     fn webhook_writes_hedge_their_timeout() {
         let source = include_str!("repo_settings.rs");
-        let flat = |s: &str| s.split_whitespace().collect::<String>();
-        let call = |write: &str| {
-            format!(
-                "crate::forge::timed_out_write(e,\"GitHub\",crate::forge::LandedWrite::{write})"
-            )
-        };
-        let holds = |body: &str, write: &str| {
-            let call = call(write);
-            body.matches("timed_out_write(").count() == 1
-                && body.find(&call).is_some_and(|m| {
-                    let on_run = [".await.map_err(|e|", ".await.map_err(|e|{"]
-                        .iter()
-                        .any(|lead| body[..m].ends_with(lead));
-                    let parse = body
-                        .find("from_str(")
-                        .or_else(|| body.find("created_webhook("));
-                    let ran = body.find("run_gh_input(");
-                    on_run && ran.is_some_and(|r| r < m) && parse.is_some_and(|p| m < p)
-                })
+        let holds = |s: &Scan, write: &str| -> Result<(), String> {
+            let hedges = s.reach("timed_out_write");
+            let Some(h) = hedges.first().filter(|_| hedges.len() == 1) else {
+                return Err("one hedge".into());
+            };
+            let landed = format!("crate::forge::LandedWrite::{write}");
+            if h.path() != "crate::forge::timed_out_write"
+                || !h.args_are(&["e", "\"GitHub\"", &landed])
+            {
+                return Err("hedge shape".into());
+            }
+            // The run's own map, right after its await, takes one closure of the one parameter `e`
+            // that is the hedge.
+            // A run read by token shape panics on its chain read (none today), failing closed.
+            let runs = s.calls("run_gh_input");
+            let on_run = runs.len() == 1
+                && runs.first().is_some_and(|r| {
+                    let chain = r.chain_names();
+                    chain.len() >= 2
+                        && chain[0] == "await"
+                        && chain[1] == "map_err"
+                        && r.chain()
+                            .get(1)
+                            .filter(|m| m.args().len() == 1)
+                            .and_then(|m| m.arg(0))
+                            .filter(|c| c.text().starts_with("| e |"))
+                            .and_then(|c| c.body())
+                            .is_some_and(|b| {
+                                b.at() == h.at()
+                                    || (b.kind() == Kind::Block
+                                        && b.stmts().len() == 1
+                                        && b.stmts()
+                                            .first()
+                                            .and_then(|st| st.expr())
+                                            .is_some_and(|e| e.at() == h.at()))
+                            })
+                });
+            if !on_run {
+                return Err("on the run".into());
+            }
+            // The reply's reader of any suffix counts from its earliest spelled name: a method's
+            // receiver may hold another.
+            // A reader read by token shape panics on its receiver read (none today), failing
+            // closed.
+            let named_at = |name: &str| {
+                s.reach(name)
+                    .iter()
+                    .map(|p| p.receiver().map_or(p.at().start, |r| r.at().end))
+                    .min()
+            };
+            let parse = named_at("from_str").or_else(|| named_at("created_webhook"));
+            let before = parse.is_some_and(|p| h.at().start < p);
+            if !before {
+                return Err("before the parse".into());
+            }
+            Ok(())
         };
         for (name, write, other) in [
             (
@@ -956,33 +1013,234 @@ mod tests {
                 "Created(\"webhook\")",
             ),
         ] {
-            let body = flat(&crate::github::repo_meta::tests::wiring_body(source, name));
-            assert!(holds(&body, write), "{name}: {body}");
-            let controls = [
-                ("a dropped map", body.replace(&call(write), "e")),
+            let scan = Scan::of_fn("github/repo_settings.rs", source, name);
+            let label = scan.label();
+            if let Err(clause) = holds(&scan, write) {
+                panic!("{label}: {clause}");
+            }
+            let body = open_text(&scan);
+            let hedge = scan.reach("timed_out_write").expect_one().at();
+            let awaited = scan.calls("run_gh_input").expect_one().chain()[0].at().end;
+            for (what, mutant, clause) in [
+                (
+                    "a dropped map",
+                    format!("{}e{}", &body[..hedge.start], &body[hedge.end..]),
+                    "one hedge",
+                ),
+                (
+                    "a second hedge",
+                    appended(label, &body, "timed_out_write(e)"),
+                    "one hedge",
+                ),
+                (
+                    "another module's hedge",
+                    body.replacen(
+                        "crate::forge::timed_out_write(",
+                        "forge::timed_out_write(",
+                        1,
+                    ),
+                    "hedge shape",
+                ),
+                ("the other noun", body.replace(write, other), "hedge shape"),
+                (
+                    "the generic hedge",
+                    body.replace(write, "Changed"),
+                    "hedge shape",
+                ),
                 (
                     "an earlier ?",
-                    body.replace(".await.map_err(", ".await?.map_err("),
+                    format!("{}?{}", &body[..awaited], &body[awaited..]),
+                    "on the run",
+                ),
+                (
+                    "a map holding more than the hedge",
+                    body.replacen(
+                        ".map_err(|e| {\n        crate::forge::timed_out_write(",
+                        ".map_err(|e| {\n        x;\n        crate::forge::timed_out_write(",
+                        1,
+                    ),
+                    "on the run",
+                ),
+                (
+                    "a second run",
+                    appended(label, &body, "run_gh_input(a)"),
+                    "on the run",
                 ),
                 (
                     "a parse before the map",
-                    format!("serde_json::from_str(x);{body}"),
+                    body.replacen(
+                        "    validate_hook_input(&input)?;",
+                        "    serde_json::from_str(x);\n    validate_hook_input(&input)?;",
+                        1,
+                    ),
+                    "before the parse",
                 ),
-                ("the other noun", body.replace(write, other)),
-                ("the generic hedge", body.replace(write, "Changed")),
-            ];
-            for (label, mutant) in controls {
-                assert_ne!(mutant, body, "{name}: {label} changed nothing");
-                assert!(!holds(&mutant, write), "{name}: {label} must flip");
+                (
+                    "a suffixed parse before the map",
+                    body.replacen(
+                        "    validate_hook_input(&input)?;",
+                        "    xfrom_str(x);\n    validate_hook_input(&input)?;",
+                        1,
+                    ),
+                    "before the parse",
+                ),
+            ] {
+                assert_ne!(mutant, body, "{label}: {what} changed nothing");
+                let got = holds(&Scan::body(label, &mutant), write)
+                    .expect_err(&format!("{label}: {what} must flip"));
+                assert_eq!(got, clause, "{label}: {what}");
             }
+            let hedge_src = &body[hedge.clone()];
+            let closure_body = scan.calls("run_gh_input").expect_one().chain()[1]
+                .arg(0)
+                .and_then(|c| c.body())
+                .unwrap_or_else(|| panic!("{label}: the map's closure body"))
+                .at();
+            assert_eq!(
+                &body[awaited - 6..awaited],
+                ".await",
+                "{label}: the run's await"
+            );
+            for (what, mutant, clause) in [
+                (
+                    "a suffixed second hedge",
+                    appended(label, &body, "x.timed_out_write(e)"),
+                    "one hedge",
+                ),
+                (
+                    "an unawaited run",
+                    format!("{}.wait(){}", &body[..awaited - 6], &body[awaited..]),
+                    "on the run",
+                ),
+                (
+                    "a hedge on another map",
+                    body.replacen(".map_err(|e| {", ".or_else(|e| {", 1),
+                    "on the run",
+                ),
+                (
+                    "a hedge nested in the map's one statement",
+                    format!(
+                        "{}drop({hedge_src}){}",
+                        &body[..hedge.start],
+                        &body[hedge.end..]
+                    ),
+                    "on the run",
+                ),
+                (
+                    "a second map argument",
+                    body.replacen("})?;", "}, x)?;", 1),
+                    "on the run",
+                ),
+                (
+                    "a map closure of another parameter",
+                    body.replacen(".map_err(|e| {", ".map_err(|err| {", 1),
+                    "on the run",
+                ),
+                (
+                    "an earlier reader inside a method reader's receiver",
+                    body.replacen(
+                        "let out = run_gh_input(",
+                        "let out = g(from_str(x), run_gh_input(",
+                        1,
+                    )
+                    .replacen("})?;", "})?).from_str();", 1),
+                    "before the parse",
+                ),
+                (
+                    "a map running on past the hedge",
+                    format!("{};\n        x{}", &body[..hedge.end], &body[hedge.end..]),
+                    "on the run",
+                ),
+            ] {
+                assert_ne!(mutant, body, "{label}: {what} changed nothing");
+                let got = holds(&Scan::body(label, &mutant), write)
+                    .expect_err(&format!("{label}: {what} must flip"));
+                assert_eq!(got, clause, "{label}: {what}");
+            }
+            // A map whose closure is the hedge itself, unbraced, holds.
+            let unbraced = format!(
+                "{}{hedge_src}{}",
+                &body[..closure_body.start],
+                &body[closure_body.end..]
+            );
+            assert_ne!(unbraced, body, "{label}: an unbraced map");
+            assert_eq!(
+                holds(&Scan::body(label, &unbraced), write),
+                Ok(()),
+                "{label}: an unbraced map"
+            );
+            // A reader whose receiver holds the map still reads after the hedge.
+            let chained = body.replacen("})?;", "})?.from_str();", 1);
+            assert_ne!(chained, body, "{label}: a chained reader");
+            assert_eq!(
+                holds(&Scan::body(label, &chained), write),
+                Ok(()),
+                "{label}: a chained reader"
+            );
+            // Spellings in a string literal are no hedge, no run and no reader.
+            let decoy = appended(
+                label,
+                &body,
+                "let _ = \"crate::forge::timed_out_write(e) run_gh_input(x) from_str(x)\"",
+            );
+            assert_eq!(
+                holds(&Scan::body(label, &decoy), write),
+                Ok(()),
+                "{label}: a literal decoy"
+            );
         }
-        let create = flat(&crate::github::repo_meta::tests::wiring_body(
-            source,
-            "gh_hook_create",
-        ));
+        let create = Scan::of_fn("github/repo_settings.rs", source, "gh_hook_create");
+        let early = open_text(&create).replacen(
+            "    validate_hook_input(&input)?;",
+            "    xcreated_webhook(x);\n    validate_hook_input(&input)?;",
+            1,
+        );
+        assert_ne!(
+            early,
+            open_text(&create),
+            "{}: a suffixed reader ahead",
+            create.label()
+        );
+        let got = holds(&Scan::body(create.label(), &early), "Created(\"webhook\")").expect_err(
+            &format!("{}: a suffixed reader ahead must flip", create.label()),
+        );
+        assert_eq!(
+            got,
+            "before the parse",
+            "{}: a suffixed reader ahead",
+            create.label()
+        );
+        let reads = |s: &Scan| {
+            s.calls("created_webhook")
+                .iter()
+                .any(|c| c.args_are(&["&out.stdout_lossy()"]))
+        };
         assert!(
-            create.contains("created_webhook(&out.stdout_lossy())"),
-            "{create}"
+            reads(&create),
+            "{}: created_webhook(&out.stdout_lossy())",
+            create.label()
+        );
+        let raw = open_text(&create).replacen(
+            "created_webhook(&out.stdout_lossy())",
+            "created_webhook(&raw)",
+            1,
+        );
+        assert_ne!(raw, open_text(&create), "{}: another reply", create.label());
+        assert!(
+            !reads(&Scan::body(create.label(), &raw)),
+            "{}: another reply must flip",
+            create.label()
+        );
+        // A reader spelled in a string literal is no reader.
+        let decoy = appended(
+            create.label(),
+            &raw,
+            "let _ = \"created_webhook(&out.stdout_lossy())\"",
+        );
+        assert!(
+            !reads(&Scan::body(create.label(), &decoy)),
+            "{}: a literal decoy",
+            create.label()
         );
     }
 

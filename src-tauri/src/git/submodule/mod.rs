@@ -1764,13 +1764,13 @@ mod tests {
 
     /// One file's text as `child_side_spawns` reads it: CRLF-normalized, cut at the
     /// file's own test module (a file without one is read whole), and without mod.rs's
-    /// `mod child_repo`. Errs, so the scan never runs short, when the file does not lex,
-    /// when it opens a test module twice, when the in-code `}` matching that module's `{`
-    /// is missing or off column 0, when column-0 text sits inside the module or code
-    /// follows it, when its production text pulls in other source (`include!`, a `path`
-    /// attribute), or when a file other than mod.rs holds a `mod child_repo`. Every check
-    /// reads code through the lexer's mask, so a comment or literal neither trips one nor
-    /// hides code from it.
+    /// `mod child_repo`, its closing brace included. Errs, so the scan never runs short,
+    /// when the file does not lex, when it opens a test module twice, when the in-code
+    /// `}` matching that module's `{` is missing or off column 0, when column-0 text sits
+    /// inside the module or code follows it, when its production text pulls in other
+    /// source (`include!`, a `path` attribute), or when a file other than mod.rs holds a
+    /// `mod child_repo`. Every check reads code through the lexer's mask, so a comment or
+    /// literal neither trips one nor hides code from it.
     fn scanned_text(label: &str, source: &str) -> Result<String, String> {
         let source = source.replace("\r\n", "\n");
         let lexed = lex_rust(&source).map_err(|error| format!("{label}: {error}"))?;
@@ -1827,7 +1827,7 @@ mod tests {
         Ok(format!(
             "{}{}",
             &prod[..header.saturating_sub(1)],
-            &prod[close - 1..]
+            &prod[close + 1..]
         ))
     }
 

@@ -1020,6 +1020,28 @@ pub async fn gh_discussion_delete(repo_path: String, discussion_id: String) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_scan::{tokens, Kind, Node, Scan};
+
+    const LABEL: &str = "github/discussion.rs";
+
+    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
+    /// `label` names the fn, so a body that does not parse panics naming it.
+    fn appended(label: &str, body: &str, stmt: &str) -> String {
+        let tail = Scan::body(label, body)
+            .stmts()
+            .last()
+            .is_some_and(|last| !last.has_semi());
+        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+    }
+
+    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
+    /// appends again.
+    fn open_text(scan: &Scan) -> String {
+        scan.text()
+            .strip_suffix("\n}")
+            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
+            .to_string()
+    }
 
     /// The one function whose run Err maps through `discussion_write_error`.
     const MAPPED_IN: &str = "mutation_result";
@@ -1037,65 +1059,292 @@ mod tests {
         ),
     ];
 
-    /// Discussion writes hedge a timeout in one place: `discussion_write_error` holds the
-    /// generic `timed_out_write(` and is used once outside its definition, in `MAPPED_IN`,
-    /// which both spawn forms end in; the only other `timed_out_write(`s are the
-    /// `RE_LEADS` rows' own. Each control must flip.
+    /// Discussion writes hedge a timeout in one place: `discussion_write_error` nests the
+    /// generic `timed_out_write` inside its scope map and is named once outside its
+    /// definition, in `MAPPED_IN`, the one map both spawn forms end in; the only other
+    /// hedges are the `RE_LEADS` rows' own, each on its run's `map_err`. The clauses run
+    /// stricter-first, so each control names its own. Each control must flip.
     #[test]
     fn discussion_writes_hedge_their_timeout_in_one_place() {
         use crate::github::repo_meta::tests::wiring_body;
         let full = include_str!("discussion.rs").replace("\r\n", "\n");
-        let holds = |full: &str| {
+        let holds = |full: &str| -> Result<(), String> {
             let src = full.split("\nmod tests {").next().unwrap();
-            let mapper = wiring_body(src, "discussion_write_error");
-            let host = wiring_body(src, MAPPED_IN);
-            let uses = src.matches("discussion_write_error").count();
-            let spawns_end_in_it = [
-                ("run_mutation", "run_gh("),
-                ("run_mutation_input", "run_gh_input("),
-            ]
-            .iter()
-            .all(|(name, spawn)| {
-                let body = wiring_body(src, name);
-                body.contains(spawn) && body.matches("mutation_result(").count() == 1
-            });
-            let re_led = RE_LEADS.iter().all(|(name, token)| {
-                let body = wiring_body(src, name);
-                body.matches("timed_out_write(").count() == 1
-                    && body.contains(&format!("timed_out_write(e, \"GitHub\", {token})"))
-            });
-            src.matches("timed_out_write(").count() == 1 + RE_LEADS.len()
-                && mapper.contains("timed_out_write(")
-                && mapper.contains("discussion_scope_error(")
-                && uses == 2
-                && host.matches("discussion_write_error").count() == 1
-                && spawns_end_in_it
-                && re_led
+            let of = |name: &str| Scan::of_fn(LABEL, src, name);
+            let mapper = of("discussion_write_error");
+            let hedges = mapper.reach("timed_out_write");
+            let nested = hedges.len() == 1
+                && hedges.first().is_some_and(|h| {
+                    h.kind() == Kind::Call
+                        && h.is_named("timed_out_write")
+                        && mapper.calls("discussion_scope_error").iter().any(|s| {
+                            s.args().len() == 1 && s.arg(0).is_some_and(|a| a.at() == h.at())
+                        })
+                });
+            if !nested {
+                return Err("mapper: discussion_write_error".into());
+            }
+            // A run read by token shape panics on its chain read (none today), failing closed.
+            for (name, token) in RE_LEADS {
+                let body = of(name);
+                let (hedges, runs) = (
+                    body.reach("timed_out_write"),
+                    body.reach("run_mutation_input"),
+                );
+                let led = hedges.len() == 1
+                    && runs.len() == 1
+                    && hedges.first().zip(runs.first()).is_some_and(|(h, run)| {
+                        h.path() == "timed_out_write"
+                            && h.args_are(&["e", "\"GitHub\"", token])
+                            && run.path() == "run_mutation_input"
+                            && run.chain_names() == ["await", "map_err", "?"]
+                            && run.chain().get(1).is_some_and(|m| {
+                                m.args().len() == 1
+                                    && m.arg(0).is_some_and(|c| {
+                                        c.text().starts_with("| e |")
+                                            && c.body().is_some_and(|b| b.at() == h.at())
+                                    })
+                            })
+                    });
+                if !led {
+                    return Err(format!("re-leads: {name}"));
+                }
+            }
+            for (name, spawn) in [
+                ("run_mutation", "run_gh"),
+                ("run_mutation_input", "run_gh_input"),
+            ] {
+                let body = of(name);
+                let maps = body.reach("mutation_result");
+                let ends = maps.len() == 1
+                    && maps.first().is_some_and(|m| {
+                        m.kind() == Kind::Call
+                            && m.is_named("mutation_result")
+                            && !body.calls(spawn).within(&m).is_empty()
+                    });
+                if !ends {
+                    return Err(format!("spawns end in the map: {name}"));
+                }
+            }
+            if of(MAPPED_IN).idents("discussion_write_error").len() != 1 {
+                return Err(format!("host maps: {MAPPED_IN}"));
+            }
+            // The definition and the one use in `MAPPED_IN`.
+            let whole = Scan::file(LABEL, src);
+            if whole.idents("discussion_write_error").len() != 2 {
+                return Err("one use".into());
+            }
+            if whole.reach("timed_out_write").len() != 1 + RE_LEADS.len() {
+                return Err("four hedges".into());
+            }
+            Ok(())
         };
-        assert!(holds(&full));
+        if let Err(clause) = holds(&full) {
+            panic!("{LABEL}: {clause}");
+        }
+        let flips = |mutant: &str, what: &str, clause: &str| {
+            assert_ne!(mutant, full, "{LABEL}: {what}");
+            let got = holds(mutant).expect_err(&format!("{LABEL}: {what} must flip"));
+            assert_eq!(got, clause, "{LABEL}: {what}");
+        };
+        let label = |name: &str| format!("{LABEL}: {name}");
+        // An edit reaches only fn `name`'s open text, so a control cannot move another fn.
+        let in_fn = |name: &str, edit: &dyn Fn(&str) -> String| {
+            let body = open_text(&Scan::of_fn(LABEL, &full, name));
+            full.replacen(&body, &edit(&body), 1)
+        };
         let host = wiring_body(&full, MAPPED_IN);
         let unmapped = full.replacen(
             &host,
             &host.replace("discussion_write_error", "discussion_scope_error"),
             1,
         );
-        assert!(!holds(&unmapped), "an unmapped run must flip");
+        flips(&unmapped, "an unmapped run", "host maps: mutation_result");
+        let remapped = in_fn(MAPPED_IN, &|b| {
+            appended(&label(MAPPED_IN), b, "let _ = discussion_write_error")
+        });
+        flips(
+            &remapped,
+            "a second map in the host",
+            "host maps: mutation_result",
+        );
+        let method = full.replacen(
+            "fn discussion_scope_error(",
+            "fn x() { y.timed_out_write(); }\nfn discussion_scope_error(",
+            1,
+        );
+        flips(&method, "a hedge method", "four hedges");
         let doubled = full.replacen(
             "fn discussion_scope_error(",
             "fn x() { timed_out_write(); }\nfn discussion_scope_error(",
             1,
         );
-        assert!(!holds(&doubled), "a second map must flip");
+        flips(&doubled, "a second map", "four hedges");
+        let reused = full.replacen(
+            "fn discussion_scope_error(",
+            "fn x() { let _ = discussion_write_error; }\nfn discussion_scope_error(",
+            1,
+        );
+        flips(&reused, "a second use", "one use");
         let bypass = full.replacen("mutation_result(run_gh(", "Ok::<_, AppError>(run_gh(", 1);
-        assert!(!holds(&bypass), "an argv run past the mapping must flip");
+        flips(
+            &bypass,
+            "an argv run past the mapping",
+            "spawns end in the map: run_mutation",
+        );
+        let outside = full.replacen(
+            "    mutation_result(\n        run_gh_input(",
+            "    mutation_result(prior);\n    drop(\n        run_gh_input(",
+            1,
+        );
+        flips(
+            &outside,
+            "a stdin run outside the map",
+            "spawns end in the map: run_mutation_input",
+        );
+        let nested = full.replacen(
+            "discussion_scope_error(timed_out_write(e, \"GitHub\", LandedWrite::Changed))",
+            "timed_out_write(discussion_scope_error(e), \"GitHub\", LandedWrite::Changed)",
+            1,
+        );
+        let mapper = "mapper: discussion_write_error";
+        flips(&nested, "a hedge outside the scope map", mapper);
+        let twice = in_fn("discussion_write_error", &|b| {
+            appended(&label("discussion_write_error"), b, "timed_out_write(a)")
+        });
+        flips(&twice, "a second hedge in the mapper", mapper);
+        let suffixed = full.replacen(
+            "discussion_scope_error(timed_out_write(",
+            "discussion_scope_error(xtimed_out_write(",
+            1,
+        );
+        flips(&suffixed, "a suffix-named hedge in the mapper", mapper);
+        let method = full.replacen(
+            "discussion_scope_error(timed_out_write(",
+            "discussion_scope_error(e.timed_out_write(",
+            1,
+        );
+        flips(&method, "a hedge method in the mapper", mapper);
+        let second = full.replacen(
+            "discussion_scope_error(timed_out_write(e, \"GitHub\", LandedWrite::Changed))",
+            "discussion_scope_error(timed_out_write(e, \"GitHub\", LandedWrite::Changed), e)",
+            1,
+        );
+        flips(&second, "a second scope-map argument", mapper);
+        let suffixed = in_fn("run_mutation", &|b| {
+            b.replacen("mutation_result(", "xmutation_result(", 1)
+        });
+        flips(
+            &suffixed,
+            "a suffix-named map",
+            "spawns end in the map: run_mutation",
+        );
+        let method = in_fn("run_mutation", &|b| {
+            b.replacen("mutation_result(", "x.mutation_result(", 1)
+        });
+        flips(
+            &method,
+            "a map method",
+            "spawns end in the map: run_mutation",
+        );
+        let remapped = in_fn("run_mutation_input", &|b| {
+            appended(&label("run_mutation_input"), b, "mutation_result(x)")
+        });
+        flips(
+            &remapped,
+            "a second map",
+            "spawns end in the map: run_mutation_input",
+        );
         for (name, token) in RE_LEADS {
-            let body = wiring_body(&full, name);
             let site = format!(".map_err(|e| timed_out_write(e, \"GitHub\", {token}))");
-            assert!(body.contains(&site), "{name}: {body}");
-            let dropped = full.replacen(&body, &body.replacen(&site, "", 1), 1);
-            assert!(!holds(&dropped), "{name}: a dropped re-lead must flip");
-            let renamed = full.replacen(&body, &body.replacen(token, "LandedWrite::Changed", 1), 1);
-            assert!(!holds(&renamed), "{name}: a swapped noun must flip");
+            let lead = format!("re-leads: {name}");
+            let at = label(name);
+            for (edit, what) in [
+                (
+                    &(|b: &str| {
+                        appended(
+                            &at,
+                            b,
+                            "timed_out_write(e, \"GitHub\", LandedWrite::Posted)",
+                        )
+                    }) as &dyn Fn(&str) -> String,
+                    "a second hedge",
+                ),
+                (
+                    &|b: &str| {
+                        let extra =
+                            format!(".map_err(|e| timed_out_write(e, \"GitHub\", {token}), x)");
+                        b.replacen(&site, &extra, 1)
+                    },
+                    "a second map_err argument",
+                ),
+                (
+                    &|b: &str| b.replacen("|e| timed_out_write(", "|e| forge::timed_out_write(", 1),
+                    "a path-qualified hedge",
+                ),
+                (
+                    &|b: &str| b.replacen("run_mutation_input(", "xrun_mutation_input(", 1),
+                    "a suffix-named run",
+                ),
+                (
+                    &|b: &str| b.replacen(&format!("{site}?"), &site, 1),
+                    "a run left wrapped",
+                ),
+                (
+                    &|b: &str| {
+                        let held = format!(
+                            ".map_err(|e| {{ let x = timed_out_write(e, \"GitHub\", {token}); x }})"
+                        );
+                        b.replacen(&site, &held, 1)
+                    },
+                    "a hedge off the closure's body",
+                ),
+                (
+                    &|b: &str| b.replacen("|e| timed_out_write(", "|err| timed_out_write(", 1),
+                    "a map closure of another parameter",
+                ),
+                (
+                    &|b: &str| b.replacen("|e| timed_out_write(", "move |e| timed_out_write(", 1),
+                    "a `move` map closure",
+                ),
+            ] {
+                flips(&in_fn(name, edit), &format!("{name}: {what}"), &lead);
+            }
+            let dropped = in_fn(name, &|b| b.replacen(&site, "", 1));
+            flips(
+                &dropped,
+                &format!("{name}: a dropped re-lead"),
+                &format!("re-leads: {name}"),
+            );
+            let renamed = in_fn(name, &|b| b.replacen(token, "LandedWrite::Changed", 1));
+            flips(
+                &renamed,
+                &format!("{name}: a swapped noun"),
+                &format!("re-leads: {name}"),
+            );
+            let rerun = in_fn(name, &|b| appended(&at, b, "run_mutation_input(a, b)"));
+            flips(
+                &rerun,
+                &format!("{name}: a second run"),
+                &format!("re-leads: {name}"),
+            );
+        }
+        // A string spelling the markers satisfies, counts toward and moves nothing, in a
+        // re-lead fn and in the host of each per-fn clause.
+        let decoy = "let _ = \"timed_out_write(e) discussion_write_error mutation_result(x) run_mutation_input(a, b)\"";
+        for name in [
+            "gh_discussion_create",
+            MAPPED_IN,
+            "run_mutation_input",
+            "run_mutation",
+        ] {
+            let decoyed = in_fn(name, &|b| appended(&label(name), b, decoy));
+            assert_ne!(decoyed, full, "{LABEL}: {name}: decoy");
+            assert_eq!(
+                holds(&decoyed),
+                Ok(()),
+                "{LABEL}: {name}: a decoy literal must not flip"
+            );
         }
     }
 
@@ -1161,34 +1410,196 @@ mod tests {
     /// The text writes stay inside the stdin helper: no `-f` field, no direct spawn.
     #[test]
     fn discussion_text_writes_send_one_json_body() {
-        use crate::github::repo_meta::tests::wiring_body;
         let full = include_str!("discussion.rs");
         let src = full.split("\nmod tests {").next().unwrap();
-        let sends_json = |body: &str| {
-            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-            flat.contains("run_mutation_input(")
-                && !flat.contains("\"-f\"")
-                && !flat.contains("body=")
-                && !flat.contains("run_gh(")
-                && !flat.contains("run_gh_input(")
-                && !flat.contains("run_mutation(")
+        // The `-f` and `body=` clauses read literal values, so a field built by code alone
+        // (`body=x` unspaced) is not seen; rustfmt never leaves one.
+        let sends_json = |s: &Scan| -> Result<(), String> {
+            if s.calls("run_mutation_input").is_empty() {
+                return Err("stdin helper".into());
+            }
+            if s.lits().iter().any(|l| l.value() == Some("-f")) {
+                return Err("no -f".into());
+            }
+            if s.lits()
+                .iter()
+                .any(|l| l.value().is_some_and(|v| v.contains("body=")))
+            {
+                return Err("no body= field".into());
+            }
+            for spawn in ["run_gh", "run_gh_input", "run_mutation"] {
+                if !s.reach(spawn).is_empty() {
+                    return Err(format!("no direct spawn: {spawn}"));
+                }
+            }
+            Ok(())
+        };
+        // A control must change the text and fail exactly its named clause, so it cannot
+        // flip for an unrelated reason.
+        let flips = |check: &dyn Fn(&Scan) -> Result<(), String>,
+                     scan: &Scan,
+                     mutant: &str,
+                     what: &str,
+                     clause: &str| {
+            let label = scan.label();
+            assert_ne!(mutant, open_text(scan), "{label}: {what}");
+            let got =
+                check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
+            assert_eq!(got, clause, "{label}: {what}");
         };
         for (name, _) in RE_LEADS {
-            let body = wiring_body(src, name);
-            assert!(sends_json(&body), "{name}: {body}");
-            let direct =
-                format!("{body}\nrun_gh_input(Some(&repo_path), &GRAPHQL_INPUT_ARGS, &input, t)");
-            assert!(!sends_json(&direct), "{name}: a direct spawn must flip");
-            let argv = format!(
-                "{body}\nrun_gh(Some(repo_path), &[\"-f\", &format!(\"body={{body}}\")], t)"
+            let scan = Scan::of_fn(LABEL, src, name);
+            if let Err(clause) = sends_json(&scan) {
+                panic!("{}: {clause}", scan.label());
+            }
+            let body = open_text(&scan);
+            for (stmt, what, clause) in [
+                (
+                    "run_gh_input(Some(&repo_path), &GRAPHQL_INPUT_ARGS, &input, t)",
+                    "a direct spawn",
+                    "no direct spawn: run_gh_input",
+                ),
+                (
+                    "run_gh(Some(repo_path), &[\"-f\", &format!(\"body={body}\")], t)",
+                    "an argv field",
+                    "no -f",
+                ),
+                ("args.push(\"-f\")", "a pushed -f", "no -f"),
+                ("let _ = \"body=x\"", "a body= field", "no body= field"),
+                (
+                    "run_gh(Some(repo_path), &args, t)",
+                    "an argv spawn",
+                    "no direct spawn: run_gh",
+                ),
+                (
+                    "run_mutation(&repo_path, &args)",
+                    "an argv mutation",
+                    "no direct spawn: run_mutation",
+                ),
+            ] {
+                let mutant = appended(scan.label(), &body, stmt);
+                flips(&sends_json, &scan, &mutant, what, clause);
+            }
+            let renamed = body.replacen("run_mutation_input(", "other_input(", 1);
+            flips(
+                &sends_json,
+                &scan,
+                &renamed,
+                "a renamed helper",
+                "stdin helper",
             );
-            assert!(!sends_json(&argv), "{name}: an argv field must flip");
+            let method = appended(scan.label(), &body, "x.run_gh(y)");
+            flips(
+                &sends_json,
+                &scan,
+                &method,
+                "a spawn method",
+                "no direct spawn: run_gh",
+            );
         }
-        let helper = wiring_body(src, "run_mutation_input");
-        for token in ["run_gh_input(", "&GRAPHQL_INPUT_ARGS", "mutation_result("] {
-            assert!(helper.contains(token), "{token}: {helper}");
+        let ends_in_map = |s: &Scan| -> Result<(), String> {
+            if s.calls("mutation_result").is_empty() {
+                return Err("mutation result".into());
+            }
+            Ok(())
+        };
+        let helper_holds = |s: &Scan| -> Result<(), String> {
+            let spawns = s.reach("run_gh_input");
+            if spawns.len() != 1 {
+                return Err("one spawn".into());
+            }
+            let on_spawn = spawns.first().is_some_and(|c| {
+                c.kind() == Kind::Call
+                    && c.is_named("run_gh_input")
+                    && c.arg(1).is_some_and(|a| a.is("&GRAPHQL_INPUT_ARGS"))
+            });
+            if !on_spawn {
+                return Err("const on the spawn".into());
+            }
+            ends_in_map(s)
+        };
+        let helper = Scan::of_fn(LABEL, src, "run_mutation_input");
+        if let Err(clause) = helper_holds(&helper) {
+            panic!("{}: {clause}", helper.label());
         }
-        assert!(wiring_body(src, "run_mutation").contains("mutation_result("));
+        let body = open_text(&helper);
+        let elsewhere = appended(
+            helper.label(),
+            &body.replacen("&GRAPHQL_INPUT_ARGS", "&OTHER_ARGS", 1),
+            "let _ = &GRAPHQL_INPUT_ARGS",
+        );
+        flips(
+            &helper_holds,
+            &helper,
+            &elsewhere,
+            "a const off the spawn",
+            "const on the spawn",
+        );
+        let twice = appended(helper.label(), &body, "run_gh_input(a)");
+        flips(
+            &helper_holds,
+            &helper,
+            &twice,
+            "a second spawn",
+            "one spawn",
+        );
+        let suffixed = body.replacen("run_gh_input(", "xrun_gh_input(", 1);
+        flips(
+            &helper_holds,
+            &helper,
+            &suffixed,
+            "a suffix-named spawn",
+            "const on the spawn",
+        );
+        let method = body.replacen("run_gh_input(", "x.run_gh_input(", 1);
+        flips(
+            &helper_holds,
+            &helper,
+            &method,
+            "a spawn method",
+            "const on the spawn",
+        );
+        let unmapped = body.replacen("mutation_result(", "Ok::<_, AppError>(", 1);
+        flips(
+            &helper_holds,
+            &helper,
+            &unmapped,
+            "an unmapped spawn",
+            "mutation result",
+        );
+        let argv = Scan::of_fn(LABEL, src, "run_mutation");
+        if let Err(clause) = ends_in_map(&argv) {
+            panic!("{}: {clause}", argv.label());
+        }
+        let bypass = open_text(&argv).replacen("mutation_result(", "Ok::<_, AppError>(", 1);
+        flips(
+            &ends_in_map,
+            &argv,
+            &bypass,
+            "an unmapped spawn",
+            "mutation result",
+        );
+        // A string spelling the markers satisfies, counts toward and moves nothing.
+        let scan = Scan::of_fn(LABEL, src, RE_LEADS[0].0);
+        let decoyed = appended(
+            scan.label(),
+            &open_text(&scan),
+            "let _ = \"run_gh(x) run_gh_input(x) run_mutation(x)\"",
+        );
+        assert_eq!(
+            sends_json(&Scan::body(scan.label(), &decoyed)),
+            Ok(()),
+            "{}: a decoy literal must not flip",
+            scan.label()
+        );
+        let decoyed = appended(helper.label(), &unmapped, "let _ = \"mutation_result(x)\"");
+        flips(
+            &helper_holds,
+            &helper,
+            &decoyed,
+            "a decoy beside an unmapped spawn",
+            "mutation result",
+        );
     }
 
     #[test]
@@ -1218,58 +1629,334 @@ mod tests {
                 .map_err(|e| e.to_string());
             assert_eq!(got, Err(hedge.to_string()), "{reply:?}");
         }
-        let tolerant = |body: &str| {
-            body.contains("created_discussion_ref(") && !body.contains("gh_unreadable(")
-        };
         let source = include_str!("discussion.rs");
-        let body = crate::github::repo_meta::tests::wiring_body(source, "gh_discussion_create");
-        assert!(tolerant(&body), "{body}");
-        assert!(
-            !tolerant(&format!("{body}\ngh_unreadable(x)")),
-            "the control must flip"
-        );
-        // The reader reads only the run's `?`-unwrapped Ok, so a rejected write never
-        // reaches it (the re-lead sits between the `.await` and its `?`).
-        let after_run = |body: &str| {
-            let run = body.find("run_mutation_input(");
-            let reader = body.find("created_discussion_ref(");
-            run.zip(reader).is_some_and(|(run, reader)| {
-                run < reader && {
-                    let between = &body[run..reader];
-                    between.contains(".await") && between.contains(")?;")
-                }
-            })
+        let check = |name: &str, f: &dyn Fn(&Scan) -> Result<(), String>| {
+            let scan = Scan::of_fn(LABEL, source, name);
+            if let Err(clause) = f(&scan) {
+                panic!("{}: {clause}", scan.label());
+            }
+            scan
         };
-        assert!(after_run(&body), "{body}");
+        let flips = |f: &dyn Fn(&Scan) -> Result<(), String>,
+                     scan: &Scan,
+                     mutant: &str,
+                     what: &str,
+                     clause: &str| {
+            let label = scan.label();
+            assert_ne!(mutant, open_text(scan), "{label}: {what}");
+            let got =
+                f(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
+            assert_eq!(got, clause, "{label}: {what}");
+        };
+        let tolerant = |s: &Scan| -> Result<(), String> {
+            if s.calls("created_discussion_ref").is_empty() {
+                return Err("reader call".into());
+            }
+            if !s.reach("gh_unreadable").is_empty() {
+                return Err("no gh_unreadable".into());
+            }
+            Ok(())
+        };
+        let create = check("gh_discussion_create", &tolerant);
+        let body = open_text(&create);
+        let unreadable = appended(create.label(), &body, "gh_unreadable(x)");
+        flips(
+            &tolerant,
+            &create,
+            &unreadable,
+            "an unreadable map",
+            "no gh_unreadable",
+        );
+        let unread = body.replacen("created_discussion_ref(", "other_ref(", 1);
+        flips(
+            &tolerant,
+            &create,
+            &unread,
+            "a renamed reader",
+            "reader call",
+        );
+        // The reader reads only the run's `?`-unwrapped Ok, so a rejected write never reaches it
+        // (the re-lead sits between the `.await` and its `?`).
+        // The first run and reader of any suffix are read, and that run must be a
+        // `run_mutation_input` call.
+        // A run read by token shape panics on its `chain_names()` read (none today), failing
+        // closed.
+        let after_run = |s: &Scan| -> Result<(), String> {
+            let (Some(run), Some(reader)) = (
+                s.reach("run_mutation_input").first(),
+                s.reach("created_discussion_ref").first(),
+            ) else {
+                return Err("reader after the run".into());
+            };
+            if run.at().start >= reader.at().start {
+                return Err("reader after the run".into());
+            }
+            if run.kind() != Kind::Call || !run.is_named("run_mutation_input") {
+                return Err("the first run is a run_mutation_input call".into());
+            }
+            let chain = run.chain_names();
+            if chain.first().map(String::as_str) != Some("await")
+                || chain.last().map(String::as_str) != Some("?")
+            {
+                return Err("run awaited then unwrapped".into());
+            }
+            let Some(stmt) = run.stmt() else {
+                return Err("run statement ends at its ?".into());
+            };
+            let unwrapped = run.chain().last().map(|q| q.at().end);
+            if !stmt.has_semi()
+                || stmt.expr().map(|e| e.at().end) != unwrapped
+                || stmt.else_body().is_some()
+            {
+                return Err("run statement ends at its ?".into());
+            }
+            if reader.at().start < stmt.at().end {
+                return Err("reader after the run's statement".into());
+            }
+            Ok(())
+        };
+        if let Err(clause) = after_run(&create) {
+            panic!("{}: {clause}", create.label());
+        }
         let early = body
             .replacen("created_discussion_ref(", "@@reader@@", 1)
             .replacen("run_mutation_input(", "created_discussion_ref(", 1)
             .replacen("@@reader@@", "run_mutation_input(", 1);
-        assert!(!after_run(&early), "a reader ahead of the run must flip");
-        // The reader classifies through the one rule and parses nothing itself.
-        let reader = crate::github::repo_meta::tests::wiring_body(source, "created_discussion_ref");
-        // Converting the classified value (`from_value`) is not a parse of the reply.
-        let one_rule = |body: &str| {
-            let rest = body.replace("serde_json::from_value", "");
-            body.matches("created_reply(").count() == 1
-                && ![
-                    "from_str",
-                    "from_slice",
-                    "from_reader(",
-                    ".parse::<",
-                    "serde_json::from_",
-                ]
+        flips(
+            &after_run,
+            &create,
+            &early,
+            "a reader ahead of the run",
+            "reader after the run",
+        );
+        let kept = body.replacen(")))?;", ")));", 1);
+        flips(
+            &after_run,
+            &create,
+            &kept,
+            "an un-unwrapped run",
+            "run awaited then unwrapped",
+        );
+        let wrapped = body
+            .replacen(
+                "let out = run_mutation_input(",
+                "let out = Some(run_mutation_input(",
+                1,
+            )
+            .replacen(")))?;", ")))?);", 1);
+        flips(
+            &after_run,
+            &create,
+            &wrapped,
+            "a wrapped run",
+            "run statement ends at its ?",
+        );
+        let inside = body.replacen(
+            "run_mutation_input(&repo_path, &input)",
+            "run_mutation_input(&repo_path, &created_discussion_ref(&input))",
+            1,
+        );
+        flips(
+            &after_run,
+            &create,
+            &inside,
+            "a reader inside the run",
+            "reader after the run's statement",
+        );
+        let run_at = "let out = run_mutation_input(";
+        for (from, to, what, clause) in [
+            (
+                "run_mutation_input(&repo_path, &input)",
+                "run_mutation_input(&repo_path, &input).clone()",
+                "a run read before its await",
+                "run awaited then unwrapped",
+            ),
+            (
+                run_at,
+                "let _ = xrun_mutation_input(a);\n    let out = run_mutation_input(",
+                "an earlier suffix-named run",
+                "the first run is a run_mutation_input call",
+            ),
+            (
+                run_at,
+                "let _ = x.run_mutation_input(a).await?;\n    let out = run_mutation_input(",
+                "an earlier method run",
+                "the first run is a run_mutation_input call",
+            ),
+            (
+                run_at,
+                "let _ = xrun_mutation_input(a).await?;\n    let out = run_mutation_input(",
+                "an earlier longer-named run",
+                "the first run is a run_mutation_input call",
+            ),
+            (
+                run_at,
+                "let _ = xcreated_discussion_ref(a);\n    let out = run_mutation_input(",
+                "an earlier suffix-named reader",
+                "reader after the run",
+            ),
+        ] {
+            flips(
+                &after_run,
+                &create,
+                &body.replacen(from, to, 1),
+                what,
+                clause,
+            );
+        }
+        let blocked = body
+            .replacen(run_at, "let out = { run_mutation_input(", 1)
+            .replacen(")))?;", ")))? };", 1);
+        flips(
+            &after_run,
+            &create,
+            &blocked,
+            "a run as a block's tail",
+            "run statement ends at its ?",
+        );
+        let let_else = body.replacen(")))?;", ")))? else { todo!() };", 1);
+        flips(
+            &after_run,
+            &create,
+            &let_else,
+            "a let-else run",
+            "run statement ends at its ?",
+        );
+        let ahead = body.replacen(
+            run_at,
+            "let _ = \"created_discussion_ref(x)\";\n    let out = run_mutation_input(",
+            1,
+        );
+        assert_ne!(ahead, body, "{}: a decoy ahead of the run", create.label());
+        assert_eq!(
+            after_run(&Scan::body(create.label(), &ahead)),
+            Ok(()),
+            "{}: a decoy ahead of the run must not flip",
+            create.label()
+        );
+        let method = appended(create.label(), &body, "x.gh_unreadable(y)");
+        flips(
+            &tolerant,
+            &create,
+            &method,
+            "an unreadable method",
+            "no gh_unreadable",
+        );
+        // A reader fn classifies its reply through the one rule and parses nothing itself, the rule
+        // the bitbucket.rs, gitlab.rs and issue.rs readers are held to: no `parse` method call and
+        // no reader.
+        // A reader is a code identifier path (a call, a method, a path passed as a value, a `use`,
+        // a type or an attribute) whose spelling contains `from_str`, `from_slice` or
+        // `serde_json::from_`, except one whose token spelling ends in `serde_json::from_value`
+        // (converting the classified value is not a parse), or a node whose name contains
+        // `from_reader`.
+        let reads = |n: &Node| n.name().contains("from_reader");
+        let named = |s: &Scan| {
+            ["from_str", "from_slice", "serde_json::from_"]
                 .iter()
-                .any(|token| rest.contains(token))
+                .flat_map(|r| s.idents(r))
+                .any(|at| !tokens(&s.text()[at]).ends_with(&tokens("serde_json::from_value")))
         };
-        assert!(one_rule(&reader), "{reader}");
-        assert!(!one_rule(&format!("{reader}\nserde_json::from_str(x)")));
-        assert!(!one_rule(&format!("{reader}\nfrom_slice(x)")));
-        assert!(!one_rule(&format!("{reader}\nserde_json::from_reader(x)")));
-        assert!(!one_rule(&format!("{reader}\nfrom_reader(x)")));
-        assert!(!one_rule(&format!("{reader}\nx.parse::<Value>()")));
-        assert!(one_rule(&format!("{reader}\nserde_json::from_value(x)")));
-        assert!(!one_rule(&reader.replace("created_reply(", "own_parse(")));
+        let one_rule = |s: &Scan| -> Result<(), String> {
+            let n = s.reach("created_reply").len();
+            if n != 1 {
+                return Err(format!("expected one `created_reply` in reach, found {n}"));
+            }
+            if s.nodes().iter().any(|n| reads(&n)) {
+                return Err("a reader node parses the reply".into());
+            }
+            if named(s) {
+                return Err("a reader is named in code".into());
+            }
+            if !s.methods("parse").is_empty() {
+                return Err("a `parse` method call".into());
+            }
+            Ok(())
+        };
+        let reader = check("created_discussion_ref", &one_rule);
+        let text = open_text(&reader);
+        let (parses, named_in_code) = (
+            "a reader node parses the reply",
+            "a reader is named in code",
+        );
+        for (stmt, clause) in [
+            ("serde_json::from_str(x)", named_in_code),
+            ("from_slice(x)", named_in_code),
+            ("serde_json::from_reader(x)", parses),
+            ("from_reader(x)", parses),
+            ("let _ = from_reader", parses),
+            ("x.map(from_reader)", parses),
+            ("x.map(serde_json::from_str)", named_in_code),
+            ("use serde_json::from_str", named_in_code),
+            ("use serde_json::from_slice", named_in_code),
+            ("x.parse::<Value>()", "a `parse` method call"),
+            ("x.parse()", "a `parse` method call"),
+            (
+                "x.created_reply(y)",
+                "expected one `created_reply` in reach, found 2",
+            ),
+            ("serde_json::from_bytes(x)", named_in_code),
+            ("from_str(x)", named_in_code),
+            ("use simd_json::from_slice", named_in_code),
+            ("use simd_json::from_str", named_in_code),
+            ("use serde_json::from_bytes", named_in_code),
+        ] {
+            let mutant = appended(reader.label(), &text, stmt);
+            flips(&one_rule, &reader, &mutant, stmt, clause);
+        }
+        let converted = appended(reader.label(), &text, "serde_json::from_value(x)");
+        assert_eq!(
+            one_rule(&Scan::body(reader.label(), &converted)),
+            Ok(()),
+            "{}: a conversion is not a parse",
+            reader.label()
+        );
+        let imported = appended(reader.label(), &text, "use serde_json::from_value");
+        assert_eq!(
+            one_rule(&Scan::body(reader.label(), &imported)),
+            Ok(()),
+            "{}: a conversion's import is not a parse",
+            reader.label()
+        );
+        let spaced = appended(reader.label(), &text, "serde_json :: from_value(x)");
+        assert_eq!(
+            one_rule(&Scan::body(reader.label(), &spaced)),
+            Ok(()),
+            "{}: a spaced conversion is not a parse",
+            reader.label()
+        );
+        let own = text.replacen("created_reply(", "own_parse(", 1);
+        flips(
+            &one_rule,
+            &reader,
+            &own,
+            "an own parse",
+            "expected one `created_reply` in reach, found 0",
+        );
+        // A string spelling the markers satisfies, counts toward and moves nothing.
+        let decoy = "let _ = \"serde_json::from_str(x) from_reader x.parse() created_reply(x) gh_unreadable(x)\"";
+        let decoyed = appended(reader.label(), &text, decoy);
+        assert_eq!(
+            one_rule(&Scan::body(reader.label(), &decoyed)),
+            Ok(()),
+            "{}: a decoy literal must not flip",
+            reader.label()
+        );
+        let decoyed = appended(reader.label(), &own, decoy);
+        flips(
+            &one_rule,
+            &reader,
+            &decoyed,
+            "a decoy beside an own parse",
+            "expected one `created_reply` in reach, found 0",
+        );
+        let decoyed = appended(create.label(), &body, decoy);
+        assert_eq!(
+            tolerant(&Scan::body(create.label(), &decoyed)),
+            Ok(()),
+            "{}: a decoy literal must not flip",
+            create.label()
+        );
     }
 
     #[test]

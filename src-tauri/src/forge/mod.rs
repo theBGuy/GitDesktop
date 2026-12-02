@@ -6158,6 +6158,7 @@ pub(crate) async fn forge_pr_create_with_attachments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_scan::{Kind, Node, Scan};
 
     /// The Issues panel reads `rows` and `capped` off this page, exactly as the PR
     /// panel reads [`PrListPage`].
@@ -6190,28 +6191,126 @@ mod tests {
         assert_eq!(wire["rows"][0]["createdAt"], serde_json::json!(""));
     }
 
+    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
+    /// `label` names the fn, so a body that does not parse panics naming it.
+    fn appended(label: &str, body: &str, stmt: &str) -> String {
+        let tail = Scan::body(label, body)
+            .stmts()
+            .last()
+            .is_some_and(|last| !last.has_semi());
+        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+    }
+
+    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
+    /// appends again.
+    fn open_text(scan: &Scan) -> String {
+        scan.text()
+            .strip_suffix("\n}")
+            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
+            .to_string()
+    }
+
+    /// `check` holds on the open text of `scan` edited to `mutant` no longer, and names `clause`.
+    fn flips(
+        check: &dyn Fn(&Scan) -> Result<(), String>,
+        scan: &Scan,
+        mutant: &str,
+        what: &str,
+        clause: &str,
+    ) {
+        let label = scan.label();
+        assert_ne!(mutant, open_text(scan), "{label}: {what}");
+        let got =
+            check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
+        assert_eq!(got, clause, "{label}: {what}");
+    }
+
+    /// `check` holds on the open text of `scan` edited to `mutant` too.
+    fn holds(check: &dyn Fn(&Scan) -> Result<(), String>, scan: &Scan, mutant: &str, what: &str) {
+        let label = scan.label();
+        assert_ne!(mutant, open_text(scan), "{label}: {what}");
+        assert_eq!(check(&Scan::body(label, mutant)), Ok(()), "{label}: {what}");
+    }
+
     /// The MCP-facing edit is the save without the clear signal, so `update_release`
     /// with empty notes keeps them; only the save is a Tauri command.
     #[test]
     fn release_edit_is_the_save_without_a_clear() {
         let src = include_str!("mod.rs").replace("\r\n", "\n");
         let src = src.split("\nmod tests {").next().unwrap();
-        let wrapper = |src: &str| {
-            let body = crate::github::repo_meta::tests::wiring_body(src, "forge_release_edit");
-            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-            flat.contains(
-                "forge_release_save( repo_path, tag, title, notes, prerelease, draft, latest, None, )",
-            )
+        let scan = Scan::of_fn("forge/mod.rs", src, "forge_release_edit");
+        // The one save of any callee suffix is the plain call, handed no clear.
+        let wrapper = |s: &Scan| -> Result<(), String> {
+            let saves = s.reach("forge_release_save");
+            if saves.len() != 1 {
+                return Err("one save".into());
+            }
+            let plain = saves.first().is_some_and(|c| {
+                c.kind() == Kind::Call
+                    && c.is_named("forge_release_save")
+                    && c.args_are(&[
+                        "repo_path",
+                        "tag",
+                        "title",
+                        "notes",
+                        "prerelease",
+                        "draft",
+                        "latest",
+                        "None",
+                    ])
+            });
+            if !plain {
+                return Err("the save without a clear".into());
+            }
+            Ok(())
         };
-        assert!(wrapper(src));
-        let at = src.find("pub async fn forge_release_edit(").unwrap();
-        let cleared = format!(
-            "{}{}",
-            &src[..at],
-            src[at..].replacen("latest, None,", "latest, Some(true),", 1)
+        if let Err(clause) = wrapper(&scan) {
+            panic!("{}: {clause}", scan.label());
+        }
+        let body = open_text(&scan);
+        let label = scan.label();
+        let save = "forge_release_save(";
+        let decoy = "let _ = \"forge_release_save(repo_path, tag, None) forge_release_save(a)\"";
+        for (what, mutant, clause) in [
+            (
+                "a wrapper that clears",
+                body.replacen("latest, None,", "latest, Some(true),", 1),
+                "the save without a clear",
+            ),
+            (
+                "a second save",
+                appended(label, &body, "forge_release_save(a)"),
+                "one save",
+            ),
+            (
+                "a suffixed second save",
+                appended(label, &body, "x.forge_release_save(a)"),
+                "one save",
+            ),
+            (
+                "a method save",
+                body.replacen(save, "x.forge_release_save(", 1),
+                "the save without a clear",
+            ),
+            (
+                "a longer-named save",
+                body.replacen(save, "xforge_release_save(", 1),
+                "the save without a clear",
+            ),
+            (
+                "a literal save",
+                appended(label, &body.replacen(save, "other_save(", 1), decoy),
+                "one save",
+            ),
+        ] {
+            flips(&wrapper, &scan, &mutant, what, clause);
+        }
+        holds(
+            &wrapper,
+            &scan,
+            &appended(label, &body, decoy),
+            "a literal save",
         );
-        assert_ne!(cleared, src, "the clearing mutant changed nothing");
-        assert!(!wrapper(&cleared), "a wrapper that clears must flip");
         let head = |name: &str| {
             let at = src.find(&format!("pub async fn {name}(")).unwrap();
             src[..at].rsplit("\n\n").next().unwrap().to_string()
@@ -6226,26 +6325,121 @@ mod tests {
     fn release_save_keeps_notes_unless_asked_and_hands_both_arms_the_flag() {
         let src = include_str!("mod.rs").replace("\r\n", "\n");
         let src = src.split("\nmod tests {").next().unwrap();
-        let pinned = |src: &str| {
-            let body = crate::github::repo_meta::tests::wiring_body(src, "forge_release_save");
-            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-            flat.contains("let clear = clear_notes.unwrap_or(false);")
-                && flat.contains("gitlab::edit_release(&repo_path, &tag, &title, &notes, clear)")
-                && flat.contains(
-                    "github::edit_release( &repo_path, &tag, &title, &notes, prerelease, draft, latest, clear, )",
-                )
+        let scan = Scan::of_fn("forge/mod.rs", src, "forge_release_save");
+        let pinned = |s: &Scan| -> Result<(), String> {
+            // The default is that whole statement: no annotation, no `mut`, no let-else.
+            let default = s.nodes().iter().any(|n| {
+                n.kind() == Kind::Local && n.is("let clear = clear_notes.unwrap_or(false);")
+            });
+            if !default {
+                return Err("absent flag keeps".into());
+            }
+            // Each forge's one save, of any module prefix, is handed the default's flag.
+            let one = |module: &str, args: &[&str]| {
+                let saves = s
+                    .nodes()
+                    .kind(Kind::Call)
+                    .filter(|c| c.path().ends_with(module));
+                saves.len() == 1
+                    && saves
+                        .first()
+                        .is_some_and(|c| c.is_named(module) && c.args_are(args))
+            };
+            let gitlab = ["&repo_path", "&tag", "&title", "&notes", "clear"];
+            if !one("gitlab::edit_release", &gitlab) {
+                return Err("gitlab arm".into());
+            }
+            let github = [
+                "&repo_path",
+                "&tag",
+                "&title",
+                "&notes",
+                "prerelease",
+                "draft",
+                "latest",
+                "clear",
+            ];
+            if !one("github::edit_release", &github) {
+                return Err("github arm".into());
+            }
+            Ok(())
         };
-        assert!(pinned(src));
-        let at = src.find("pub async fn forge_release_save(").unwrap();
-        for (from, to) in [
-            ("unwrap_or(false)", "unwrap_or(true)"),
-            ("&notes, clear)", "&notes, false)"),
-            ("latest, clear,", "latest, false,"),
-        ] {
-            let mutant = format!("{}{}", &src[..at], src[at..].replacen(from, to, 1));
-            assert_ne!(mutant, src, "{from}");
-            assert!(!pinned(&mutant), "mutant passed: {from} -> {to}");
+        if let Err(clause) = pinned(&scan) {
+            panic!("{}: {clause}", scan.label());
         }
+        let body = open_text(&scan);
+        let label = scan.label();
+        let gl = "gitlab::edit_release(";
+        let decoy = "let _ = \"gitlab::edit_release(&repo_path, &tag, &title, &notes, clear)\"";
+        for (what, mutant, clause) in [
+            (
+                "a default that clears",
+                body.replacen("unwrap_or(false)", "unwrap_or(true)", 1),
+                "absent flag keeps",
+            ),
+            (
+                "an annotated default",
+                body.replacen("let clear = ", "let clear: bool = ", 1),
+                "absent flag keeps",
+            ),
+            (
+                "the default as token-shape macro input",
+                body.replacen(
+                    "let clear = clear_notes.unwrap_or(false);",
+                    "m!(=> f(let clear = clear_notes.unwrap_or(false);));",
+                    1,
+                ),
+                "absent flag keeps",
+            ),
+            (
+                "a GitLab save without the flag",
+                body.replacen("&notes, clear)", "&notes, false)", 1),
+                "gitlab arm",
+            ),
+            (
+                "a GitHub save without the flag",
+                body.replacen("latest, clear,", "latest, false,", 1),
+                "github arm",
+            ),
+            (
+                "a second GitLab save",
+                appended(label, &body, "gitlab::edit_release(a)"),
+                "gitlab arm",
+            ),
+            (
+                "a second GitHub save",
+                appended(label, &body, "github::edit_release(a)"),
+                "github arm",
+            ),
+            (
+                "a longer-named GitLab save",
+                body.replacen(gl, "xgitlab::edit_release(", 1),
+                "gitlab arm",
+            ),
+            (
+                "a longer-named GitHub save",
+                body.replacen("github::edit_release(", "xgithub::edit_release(", 1),
+                "github arm",
+            ),
+            (
+                "a literal GitLab save",
+                appended(label, &body.replacen(gl, "gitlab::other(", 1), decoy),
+                "gitlab arm",
+            ),
+            (
+                "a second longer-named GitLab save",
+                appended(label, &body, "xgitlab::edit_release(a)"),
+                "gitlab arm",
+            ),
+        ] {
+            flips(&pinned, &scan, &mutant, what, clause);
+        }
+        holds(
+            &pinned,
+            &scan,
+            &appended(label, &body, decoy),
+            "a literal save",
+        );
     }
 
     /// Runs the walker over canned page sizes; returns its result and the pages asked for.
@@ -9459,21 +9653,153 @@ mod tests {
     /// Validation precedes provider detection, so an invalid message spawns nothing.
     #[test]
     fn forge_pr_merge_validates_before_detecting_the_provider() {
-        let body =
-            crate::github::repo_meta::tests::wiring_body(include_str!("mod.rs"), "forge_pr_merge");
-        let ordered = |b: &str| match (
-            b.find("validate_merge_message(m)?;"),
-            b.find("detect_non_github(&repo_path)"),
-        ) {
-            (Some(check), Some(detect)) => check < detect,
-            _ => false,
+        let scan = Scan::of_fn("forge/mod.rs", include_str!("mod.rs"), "forge_pr_merge");
+        let ordered = |s: &Scan| -> Result<(), String> {
+            // The first validation of any callee suffix is a whole `validate_merge_message(m)?;`.
+            // A validation read by token shape panics on its chain read (none today), failing
+            // closed.
+            let check = s.reach("validate_merge_message").first().filter(|c| {
+                c.kind() == Kind::Call
+                    && c.is_named("validate_merge_message")
+                    && c.args_are(&["m"])
+                    && c.chain_names() == ["?"]
+                    && c.stmt().is_some_and(|st| {
+                        st.has_semi()
+                            && st.else_body().is_none()
+                            && st.expr().is_some_and(|e| {
+                                c.chain().first().is_some_and(|q| e.at().end == q.at().end)
+                            })
+                    })
+            });
+            let Some(check) = check else {
+                return Err("validates each message".into());
+            };
+            // The earliest detection of any callee suffix, by where its name sits: a method's
+            // follows its receiver.
+            // A call or method read by token shape panics on its receiver read (none today),
+            // failing closed.
+            let detect = s
+                .reach("detect_non_github")
+                .iter()
+                .min_by_key(|d| named_at(*d))
+                .filter(|d| d.args_are(&["&repo_path"]));
+            let Some(detect) = detect else {
+                return Err("detects the provider".into());
+            };
+            if check.at().start >= named_at(detect) {
+                return Err("validation first".into());
+            }
+            Ok(())
         };
-        assert!(ordered(&body), "{body}");
-        let check = "    for m in [&squash_message, &merge_message]";
-        let at = body.find(check).unwrap();
-        let early = "    let found = detect_non_github(&repo_path).await;\n";
-        let moved = format!("{}{early}{}", &body[..at], &body[at..]);
-        assert!(!ordered(&moved));
+        if let Err(clause) = ordered(&scan) {
+            panic!("{}: {clause}", scan.label());
+        }
+        let body = open_text(&scan);
+        let label = scan.label();
+        let lead = "    for m in [";
+        let ahead = |stmt: &str| body.replacen(lead, &format!("    {stmt}\n{lead}"), 1);
+        let call = "validate_merge_message(m)?;";
+        // A detection whose receiver holds an earlier one, spanning the validation.
+        let open = format!("    let _ = {{\n    detect_non_github(&repo_path);\n{lead}");
+        let loop_end = "        validate_merge_message(m)?;\n    }\n";
+        let close = format!("{loop_end}    }}\n    .detect_non_github(&repo_path);\n");
+        let held = body.replacen(lead, &open, 1).replacen(loop_end, &close, 1);
+        for (what, mutant, clause) in [
+            (
+                "a detection ahead of the validation",
+                ahead("let found = detect_non_github(&repo_path).await;"),
+                "validation first",
+            ),
+            (
+                "a detection held in a later one's receiver",
+                held,
+                "validation first",
+            ),
+            (
+                "an earlier method validation",
+                ahead("x.validate_merge_message(m)?;"),
+                "validates each message",
+            ),
+            (
+                "an earlier longer-named validation",
+                ahead("xvalidate_merge_message(m)?;"),
+                "validates each message",
+            ),
+            (
+                "another message validated",
+                body.replacen(call, "validate_merge_message(x)?;", 1),
+                "validates each message",
+            ),
+            (
+                "a validation without `?`",
+                body.replacen(call, "validate_merge_message(m);", 1),
+                "validates each message",
+            ),
+            (
+                "a validation without `;`",
+                body.replacen(call, "validate_merge_message(m)?", 1),
+                "validates each message",
+            ),
+            (
+                "an awaited validation",
+                body.replacen(call, "validate_merge_message(m).await;", 1),
+                "validates each message",
+            ),
+            (
+                "a wrapped validation",
+                body.replacen(call, "drop(validate_merge_message(m)?);", 1),
+                "validates each message",
+            ),
+            (
+                "a let-else validation",
+                body.replacen(
+                    call,
+                    "let () = validate_merge_message(m)? else { continue };",
+                    1,
+                ),
+                "validates each message",
+            ),
+            (
+                "a literal validation",
+                appended(
+                    label,
+                    &body.replacen(call, "other(m)?;", 1),
+                    "let _ = \"validate_merge_message(m)?;\"",
+                ),
+                "validates each message",
+            ),
+            (
+                "an earlier method detection",
+                ahead("x.detect_non_github(&repo_path);"),
+                "validation first",
+            ),
+            (
+                "an earlier longer-named detection",
+                ahead("xdetect_non_github(&repo_path);"),
+                "validation first",
+            ),
+            (
+                "another repository detected",
+                body.replacen("detect_non_github(&repo_path)", "detect_non_github(&x)", 1),
+                "detects the provider",
+            ),
+        ] {
+            flips(&ordered, &scan, &mutant, what, clause);
+        }
+        // Both markers spelled in a string literal ahead of the validation reorder nothing.
+        let decoy = ahead("let _ = \"detect_non_github(&repo_path) validate_merge_message(m)?;\";");
+        holds(&ordered, &scan, &decoy, "a literal detection ahead");
+        // A method detection whose receiver holds the validation names its callee after it.
+        let wrap = format!("{loop_end}    }}\n    .detect_non_github(&repo_path);\n");
+        let wrapped = body
+            .replacen(lead, &format!("    let _ = {{\n{lead}"), 1)
+            .replacen(loop_end, &wrap, 1);
+        holds(
+            &ordered,
+            &scan,
+            &wrapped,
+            "a detection whose receiver holds the validation",
+        );
     }
 
     /// Arming auto-merge runs the same shape checks ahead of its GitLab-only gate, whose
@@ -9644,94 +9970,604 @@ mod tests {
         );
     }
 
-    fn head_checked_before_every_arm(body: &str) -> bool {
-        let call = "merge_head_refusal(provider, &messages, sha.as_deref())?;";
-        let (Some(detect), Some(check)) = (body.find("detect_non_github("), body.find(call)) else {
-            return false;
+    /// Where a call names its callee: a method's name follows its receiver, so it sits after
+    /// anything the receiver holds.
+    /// A call or method read by token shape panics on its receiver read (none today), failing
+    /// closed.
+    fn named_at(n: Node<'_>) -> usize {
+        n.receiver().map_or(n.at().start, |r| r.at().end)
+    }
+
+    /// Ok when the one head refusal is a whole top-level `..?;` statement after the provider
+    /// detection and ahead of every forge arm; else the first unmet clause.
+    /// A refusal read by token shape panics on its chain read (none today), failing closed.
+    fn head_checked_before_every_arm(s: &Scan) -> Result<(), String> {
+        let refusals = s.reach("merge_head_refusal");
+        let check = refusals.first().filter(|c| {
+            refusals.len() == 1
+                && c.kind() == Kind::Call
+                && c.is_named("merge_head_refusal")
+                && c.args_are(&["provider", "&messages", "sha.as_deref()"])
+                && c.chain_names() == ["?"]
+                && c.stmt().is_some_and(|st| {
+                    st.has_semi()
+                        && st.else_body().is_none()
+                        && st.expr().is_some_and(|e| {
+                            c.chain().first().is_some_and(|q| e.at().end == q.at().end)
+                        })
+                })
+        });
+        let Some(check) = check else {
+            return Err("one refusal".into());
         };
-        detect < check
-            && ["gitlab::merge_mr(", "bitbucket::merge_pr(", "gh_pr_merge("]
-                .iter()
-                .all(|arm| body.find(arm).is_some_and(|at| check < at))
+        let top = check
+            .stmt()
+            .is_some_and(|st| s.stmts().iter().any(|t| t.at() == st.at()));
+        if !top {
+            return Err("top level".into());
+        }
+        let detected = s
+            .calls("detect_non_github")
+            .first()
+            .is_some_and(|d| d.at().start < check.at().start);
+        if !detected {
+            return Err("after detect".into());
+        }
+        // Each arm's earliest call of any module prefix or callee suffix.
+        let module = |path: &str| {
+            s.nodes()
+                .kind(Kind::Call)
+                .filter(|c| c.path().ends_with(path))
+                .first()
+                .map(|c| c.at().start)
+        };
+        let arms = [
+            module("gitlab::merge_mr"),
+            module("bitbucket::merge_pr"),
+            s.reach("gh_pr_merge").iter().map(named_at).min(),
+        ];
+        if !arms
+            .iter()
+            .all(|a| a.is_some_and(|at| check.at().start < at))
+        {
+            return Err("before every arm".into());
+        }
+        Ok(())
     }
 
     #[test]
     fn forge_pr_merge_checks_the_head_before_every_arm() {
-        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let body = flat(&crate::github::repo_meta::tests::wiring_body(
-            include_str!("mod.rs"),
-            "forge_pr_merge",
-        ));
-        assert!(head_checked_before_every_arm(&body), "{body}");
-        let call = "merge_head_refusal(provider, &messages, sha.as_deref())?;";
-        let moved = format!("{} {call}", body.replacen(call, "", 1));
-        assert!(!head_checked_before_every_arm(&moved));
-        let unbound = body.replacen(call, "merge_head_refusal(provider, &messages, None)?;", 1);
-        assert_ne!(unbound, body);
-        assert!(!head_checked_before_every_arm(&unbound));
+        let scan = Scan::of_fn("forge/mod.rs", include_str!("mod.rs"), "forge_pr_merge");
+        if let Err(clause) = head_checked_before_every_arm(&scan) {
+            panic!("{}: {clause}", scan.label());
+        }
+        let body = open_text(&scan);
+        let label = scan.label();
+        let call = "merge_head_refusal(provider, &messages, sha.as_deref())?";
+        let stmt = format!("    {call};\n");
+        let without = body.replacen(&stmt, "", 1);
+        let ahead = |line: &str| body.replacen(&stmt, &format!("    {line}\n{stmt}"), 1);
+        let check = &head_checked_before_every_arm;
+        let decoy = "let _ = \"gitlab::merge_mr( bitbucket::merge_pr( gh_pr_merge( merge_head_refusal(a) detect_non_github( merge_head_refusal(provider, &messages, sha.as_deref())?;\"";
+        for (what, mutant, clause) in [
+            (
+                "a refusal after the arms",
+                appended(label, &without, call),
+                "before every arm",
+            ),
+            (
+                "a refusal without the head",
+                body.replacen(call, "merge_head_refusal(provider, &messages, None)?", 1),
+                "one refusal",
+            ),
+            (
+                "a refusal inside a block",
+                body.replacen(&stmt, &format!("    if true {{\n    {call};\n    }}\n"), 1),
+                "top level",
+            ),
+            (
+                "a second refusal",
+                appended(label, &body, "merge_head_refusal(a)"),
+                "one refusal",
+            ),
+            (
+                "a suffixed second refusal",
+                appended(label, &body, "x.merge_head_refusal(a)"),
+                "one refusal",
+            ),
+            (
+                "a method refusal",
+                body.replacen(call, &format!("x.{call}"), 1),
+                "one refusal",
+            ),
+            (
+                "a longer-named refusal",
+                body.replacen(call, &format!("x{call}"), 1),
+                "one refusal",
+            ),
+            (
+                "a refusal without `?`",
+                body.replacen(
+                    &stmt,
+                    "    merge_head_refusal(provider, &messages, sha.as_deref());\n",
+                    1,
+                ),
+                "one refusal",
+            ),
+            (
+                "an awaited refusal",
+                body.replacen(
+                    &stmt,
+                    "    merge_head_refusal(provider, &messages, sha.as_deref()).await;\n",
+                    1,
+                ),
+                "one refusal",
+            ),
+            (
+                "a tail refusal",
+                format!("{without};\n    {call}"),
+                "one refusal",
+            ),
+            (
+                "a wrapped refusal",
+                body.replacen(&stmt, &format!("    drop({call});\n"), 1),
+                "one refusal",
+            ),
+            (
+                "a let-else refusal",
+                body.replacen(
+                    &stmt,
+                    &format!("    let () = {call} else {{ unreachable!() }};\n"),
+                    1,
+                ),
+                "one refusal",
+            ),
+            (
+                "a literal refusal",
+                appended(
+                    label,
+                    &body.replacen("merge_head_refusal(", "other(", 1),
+                    decoy,
+                ),
+                "one refusal",
+            ),
+            (
+                "a refusal ahead of the detection",
+                without.replacen(
+                    "    let provider = ",
+                    &format!("{stmt}    let provider = "),
+                    1,
+                ),
+                "after detect",
+            ),
+            (
+                "a GitHub merge ahead of the refusal",
+                ahead("x.gh_pr_merge(a);"),
+                "before every arm",
+            ),
+            (
+                "a GitLab merge ahead of the refusal",
+                ahead("crate::forge::gitlab::merge_mr(a);"),
+                "before every arm",
+            ),
+            (
+                "a Bitbucket merge ahead of the refusal",
+                ahead("bitbucket::merge_pr(a);"),
+                "before every arm",
+            ),
+            (
+                "a longer-named GitLab merge ahead of the refusal",
+                ahead("xgitlab::merge_mr(a);"),
+                "before every arm",
+            ),
+            (
+                "a longer-named Bitbucket merge ahead of the refusal",
+                ahead("xbitbucket::merge_pr(a);"),
+                "before every arm",
+            ),
+        ] {
+            flips(check, &scan, &mutant, what, clause);
+        }
+        // Markers spelled in a string literal ahead of the refusal reorder and count nothing.
+        holds(
+            check,
+            &scan,
+            &ahead(&format!("{decoy};")),
+            "a literal arm ahead",
+        );
     }
 
-    /// True when the GitHub arm reads its flag from `list_prs_page` and no GitHub list
-    /// read sits in an arm that also spells a literal `false`.
-    fn github_arm_reads_capped(body: &str) -> bool {
-        body.contains("_ => github::list_prs_page(")
-            && body.match_indices("github::list_prs").all(|(at, _)| {
-                let arm = &body[at..];
-                !arm[..arm.find("=>").unwrap_or(arm.len())].contains("false")
-            })
+    /// Ok when the one `_` arm is exactly the GitHub page read's `?`, and no spelling of a GitHub
+    /// list read is followed by a `false` before the next arm's body (or the fn's end), so that
+    /// arm's pattern is still read; else the first unmet clause.
+    /// A `github::list_prs_page` call read by token shape panics on its chain read (none today),
+    /// failing closed.
+    fn github_arm_reads_capped(s: &Scan) -> Result<(), String> {
+        // Every `_` arm counts, a guarded one too (`pat()` leaves the guard out).
+        // The one `_` arm has no guard: its text runs straight from `_` into `=>`.
+        let wild = s
+            .nodes()
+            .kind(Kind::Arm)
+            .filter(|a| a.pat().as_deref() == Some("_"));
+        let Some(arm) = wild
+            .first()
+            .filter(|a| wild.len() == 1 && a.text().starts_with("_ =>"))
+        else {
+            return Err("one `_` arm".into());
+        };
+        let reads = s
+            .nodes()
+            .kind(Kind::Call)
+            .within(&arm)
+            .filter(|c| c.path().ends_with("github::list_prs_page"));
+        let page = reads.first().filter(|c| {
+            reads.len() == 1
+                && c.path() == "github::list_prs_page"
+                && c.args_are(&["&repo_path", "&state", "limit", "lens", "filter"])
+                && c.chain_names() == ["await", "?"]
+        });
+        let Some(page) = page else {
+            return Err("github arm".into());
+        };
+        let whole = page
+            .chain()
+            .get(1)
+            .is_some_and(|q| arm.body().is_some_and(|b| b.at() == q.at()));
+        if !whole {
+            return Err("arm is the read".into());
+        }
+        let falses = s.idents("false");
+        let capped = s.idents("github::list_prs").iter().all(|read| {
+            let limit = s
+                .nodes()
+                .kind(Kind::Arm)
+                .iter()
+                .find(|a| a.at().start > read.start)
+                .and_then(|a| a.body())
+                .map_or(s.text().len(), |b| b.at().start);
+            !falses
+                .iter()
+                .any(|f| f.start >= read.start && f.end <= limit)
+        });
+        if !capped {
+            return Err("no literal false".into());
+        }
+        Ok(())
     }
 
     /// The GitHub arm takes its cap flag from the read, never a literal `false`.
     #[test]
     fn forge_pr_list_page_reports_github_capped() {
-        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let body = flat(&crate::github::repo_meta::tests::wiring_body(
-            include_str!("mod.rs"),
-            "forge_pr_list_page",
-        ));
+        let scan = Scan::of_fn("forge/mod.rs", include_str!("mod.rs"), "forge_pr_list_page");
+        if let Err(clause) = github_arm_reads_capped(&scan) {
+            panic!("{}: {clause}", scan.label());
+        }
+        let body = open_text(&scan);
+        let label = scan.label();
         let arm = "_ => github::list_prs_page(&repo_path, &state, limit, lens, filter).await?,";
-        assert!(body.contains(arm), "{body}");
-        assert!(github_arm_reads_capped(&body), "{body}");
-        let old = body.replacen(
-            arm,
-            "_ => ( github::list_prs(&repo_path, &state, limit, lens, filter).await?, false, ),",
-            1,
+        let read = "github::list_prs_page(&repo_path, &state, limit, lens, filter)";
+        let check = &github_arm_reads_capped;
+        let old = "_ => (github::list_prs(&repo_path, &state, limit, lens, filter).await?, false),";
+        // A list read named in a pattern ahead of the match, a `false` in that pattern.
+        let lead = "    let (rows, capped) = ";
+        let pattern = format!("    if let github::list_prs_x(false) = y {{}}\n{lead}");
+        for (what, mutant, clause) in [
+            (
+                "the old list read",
+                body.replacen(arm, old, 1),
+                "github arm",
+            ),
+            (
+                "the page's flag dropped",
+                body.replacen(
+                    arm,
+                    &format!("_ => {read}.await.map(|(rows, _)| (rows, false))?,"),
+                    1,
+                ),
+                "github arm",
+            ),
+            (
+                "a second `_` arm",
+                appended(label, &body, "match 0 { _ => 0 }"),
+                "one `_` arm",
+            ),
+            (
+                "swapped arguments",
+                body.replacen(
+                    "limit, lens, filter).await?",
+                    "limit, filter, lens).await?",
+                    1,
+                ),
+                "github arm",
+            ),
+            (
+                "a longer-named read",
+                body.replacen("_ => github::", "_ => xgithub::", 1),
+                "github arm",
+            ),
+            (
+                "a crate-qualified read",
+                body.replacen("_ => github::", "_ => crate::github::", 1),
+                "github arm",
+            ),
+            (
+                "a guarded `_` arm",
+                body.replacen("_ => github::", "_ if true => github::", 1),
+                "one `_` arm",
+            ),
+            (
+                "a second, guarded `_` arm ahead",
+                body.replacen(
+                    "_ => github::",
+                    "_ if limit == Some(0) => (Vec::new(), false),\n        _ => github::",
+                    1,
+                ),
+                "one `_` arm",
+            ),
+            (
+                "a longer-named second read in the arm",
+                body.replacen(
+                    arm,
+                    &format!("_ => {{ let r = {read}.await?; xgithub::list_prs_page(a); r }}"),
+                    1,
+                ),
+                "github arm",
+            ),
+            (
+                "a literal read",
+                appended(
+                    label,
+                    &body.replacen("_ => github::list_prs_page(", "_ => github::other(", 1),
+                    &format!("let _ = \"{arm}\""),
+                ),
+                "github arm",
+            ),
+            (
+                "a second read in the arm",
+                body.replacen(
+                    arm,
+                    &format!("_ => {{ let r = {read}.await?; github::list_prs_page(a); r }}"),
+                    1,
+                ),
+                "github arm",
+            ),
+            (
+                "a read wrapped in a block",
+                body.replacen(arm, &format!("_ => {{ {read}.await? }}"), 1),
+                "arm is the read",
+            ),
+            (
+                "a later list read with a literal false",
+                appended(label, &body, "let _ = github::list_prs(a, false)"),
+                "no literal false",
+            ),
+            (
+                "a `false` named in a type after a list read",
+                appended(label, &body, "let _ = github::list_prs::<is_false>(a)"),
+                "no literal false",
+            ),
+            (
+                "a list read named in a pattern",
+                body.replacen(lead, &pattern, 1),
+                "no literal false",
+            ),
+            (
+                "a `false` in the next arm's pattern",
+                appended(
+                    label,
+                    &body,
+                    "match x { y if github::list_prs_x => 0, false => 1 }",
+                ),
+                "no literal false",
+            ),
+        ] {
+            flips(check, &scan, &mutant, what, clause);
+        }
+        // Both markers spelled in a string literal read nothing.
+        let decoy = appended(
+            label,
+            &body,
+            "let _ = \"_ => github::list_prs_page(a) github::list_prs(b, false)\"",
         );
-        assert_ne!(old, body);
-        assert!(!github_arm_reads_capped(&old));
-        let dropped = body.replacen(
-            arm,
-            "_ => github::list_prs_page(&repo_path, &state, limit, lens, filter).await.map(|(rows, _)| (rows, false))?,",
-            1,
-        );
-        assert_ne!(dropped, body);
-        assert!(!github_arm_reads_capped(&dropped));
+        holds(check, &scan, &decoy, "a literal list read");
+        // A page read outside the `_` arm is no read of that arm.
+        let outside = appended(label, &body, "let _ = github::list_prs_page(a)");
+        holds(check, &scan, &outside, "a page read outside the arm");
     }
 
     #[test]
     fn auto_merge_command_keeps_each_message_in_its_own_slot() {
-        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let body = flat(&crate::github::repo_meta::tests::wiring_body(
+        let scan = Scan::of_fn(
+            "forge/mod.rs",
             include_str!("mod.rs"),
             "forge_gl_mr_auto_merge",
-        ));
-        let slots = "MergeMessages { squash: squash_message, merge: merge_message, }";
-        assert!(body.contains(slots), "{body}");
-        let swapped = body.replacen(
-            slots,
-            "MergeMessages { squash: merge_message, merge: squash_message, }",
-            1,
         );
-        assert!(!swapped.contains(slots));
-        // The arm receives that struct itself, not an empty or partial copy.
-        let handoff = "sha.as_deref(), &messages ) )";
-        assert!(body.contains(handoff), "{body}");
-        for to in [
-            "sha.as_deref(), &MergeMessages::default() ) )",
-            "sha.as_deref(), &MergeMessages { squash: messages.squash, merge: None } ) )",
-        ] {
-            assert!(!body.replacen(handoff, to, 1).contains(handoff), "{to}");
+        let slots = |s: &Scan| -> Result<(), String> {
+            // The arm receives the struct itself, not an empty or partial copy.
+            // The call is the GitLab gate's own last argument.
+            // A `gl_only!` whose input is not read as expressions panics on its `args()` read
+            // (none today), failing closed.
+            let runs = s.reach("auto_merge_mr");
+            let handed = runs.first().is_some_and(|c| {
+                let n = c.args().len();
+                runs.len() == 1
+                    && c.is_named("gitlab::auto_merge_mr")
+                    && s.macros("gl_only")
+                        .iter()
+                        .any(|m| m.last_arg().is_some_and(|a| a.at() == c.at()))
+                    && n.checked_sub(2)
+                        .and_then(|i| c.arg(i))
+                        .is_some_and(|a| a.is("sha.as_deref()"))
+                    && c.last_arg().is_some_and(|a| a.is("&messages"))
+            });
+            if !handed {
+                return Err("handed over".into());
+            }
+            let built = s
+                .nodes()
+                .kind(Kind::Struct)
+                .filter(|m| m.path().ends_with("MergeMessages"));
+            let own = built.first().is_some_and(|m| {
+                built.len() == 1
+                    && m.is_named("MergeMessages")
+                    && m.fields().len() == 2
+                    && m.field("squash").is_some_and(|v| v.is("squash_message"))
+                    && m.field("merge").is_some_and(|v| v.is("merge_message"))
+            });
+            if !own {
+                return Err("own slots".into());
+            }
+            Ok(())
+        };
+        if let Err(clause) = slots(&scan) {
+            panic!("{}: {clause}", scan.label());
         }
+        let body = open_text(&scan);
+        let label = scan.label();
+        let run = scan
+            .reach("auto_merge_mr")
+            .first()
+            .unwrap_or_else(|| panic!("{label}: no auto-merge call"));
+        let splice = |node: Option<Node<'_>>, to: &str| {
+            let at = node
+                .unwrap_or_else(|| panic!("{label}: no argument to splice"))
+                .at();
+            format!("{}{to}{}", &body[..at.start], &body[at.end..])
+        };
+        let last = run.last_arg();
+        let sha = run.args().len().checked_sub(2).and_then(|i| run.arg(i));
+        let am = "gitlab::auto_merge_mr(";
+        let tail = "&messages\n        )\n";
+        let merge = "        merge: merge_message,\n";
+        for (what, mutant, clause) in [
+            (
+                "swapped slots",
+                body.replacen(
+                    "squash: squash_message,\n        merge: merge_message,",
+                    "squash: merge_message,\n        merge: squash_message,",
+                    1,
+                ),
+                "own slots",
+            ),
+            (
+                "an empty copy",
+                splice(last, "&MergeMessages::default()"),
+                "handed over",
+            ),
+            (
+                "a partial copy",
+                splice(
+                    last,
+                    "&MergeMessages { squash: messages.squash, merge: None }",
+                ),
+                "handed over",
+            ),
+            ("an unpinned head", splice(sha, "None"), "handed over"),
+            (
+                "a second literal",
+                appended(
+                    label,
+                    &body,
+                    "let _ = MergeMessages { squash: None, merge: None }",
+                ),
+                "own slots",
+            ),
+            (
+                "a second auto-merge call",
+                appended(label, &body, "gitlab::auto_merge_mr(a)"),
+                "handed over",
+            ),
+            (
+                "a suffixed second auto-merge call",
+                appended(label, &body, "x.auto_merge_mr(a)"),
+                "handed over",
+            ),
+            (
+                "a method auto-merge",
+                body.replacen(am, "gitlab.auto_merge_mr(", 1),
+                "handed over",
+            ),
+            (
+                "another forge's auto-merge",
+                body.replacen(am, "github::auto_merge_mr(", 1),
+                "handed over",
+            ),
+            (
+                "an auto-merge outside the GitLab gate",
+                body.replacen("gl_only!(", "bb_only!(", 1),
+                "handed over",
+            ),
+            (
+                "an empty squash slot",
+                body.replacen("squash: squash_message,", "squash: None,", 1),
+                "own slots",
+            ),
+            (
+                "an empty merge slot",
+                body.replacen("merge: merge_message,", "merge: None,", 1),
+                "own slots",
+            ),
+            (
+                "a third slot",
+                body.replacen(merge, &format!("{merge}        extra: None,\n"), 1),
+                "own slots",
+            ),
+            (
+                "a longer-named literal",
+                body.replacen("MergeMessages {", "XMergeMessages {", 1),
+                "own slots",
+            ),
+            (
+                "a second longer-named literal",
+                appended(
+                    label,
+                    &body,
+                    "let _ = XMergeMessages { squash: None, merge: None }",
+                ),
+                "own slots",
+            ),
+            (
+                "a literal hand-off",
+                appended(
+                    label,
+                    &body.replacen(am, "gitlab::other(", 1),
+                    "let _ = \"gitlab::auto_merge_mr(&repo_path, number, &strategy, delete_branch, sha.as_deref(), &messages)\"",
+                ),
+                "handed over",
+            ),
+            (
+                "literal slots",
+                appended(
+                    label,
+                    &body.replacen("MergeMessages {", "Other {", 1),
+                    "let _ = \"MergeMessages { squash: squash_message, merge: merge_message }\"",
+                ),
+                "own slots",
+            ),
+            (
+                "a hand-off chained inside the gate",
+                body.replacen(tail, "&messages\n        ).map(f)\n", 1),
+                "handed over",
+            ),
+            (
+                "a hand-off wrapped inside the gate",
+                body.replacen(am, &format!("wrap({am}"), 1)
+                    .replacen(tail, "&messages\n        ))\n", 1),
+                "handed over",
+            ),
+        ] {
+            flips(&slots, &scan, &mutant, what, clause);
+        }
+        // Another struct literal is no slot copy.
+        let other = appended(label, &body, "let _ = Other { a: 1 }");
+        holds(&slots, &scan, &other, "another struct literal");
+        // The struct and the hand-off spelled in a string literal count for nothing.
+        let decoy = appended(
+            label,
+            &body,
+            "let _ = \"MergeMessages { squash: None } gitlab::auto_merge_mr(&messages)\"",
+        );
+        holds(&slots, &scan, &decoy, "a literal hand-off");
     }
 
     #[test]

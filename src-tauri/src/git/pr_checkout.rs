@@ -729,6 +729,7 @@ mod tests {
     use super::*;
     use crate::git::runner::TEST_GIT_HANG_GUARD;
     use crate::git::worktree::diverged_message;
+    use crate::source_scan::{tokens, Kind, Scan};
 
     async fn run(repo: &str, args: &[&str]) -> String {
         run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
@@ -1881,6 +1882,40 @@ mod tests {
         }
     }
 
+    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
+    /// appends again.
+    fn open_text(scan: &Scan) -> String {
+        scan.text()
+            .strip_suffix("\n}")
+            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
+            .to_string()
+    }
+
+    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
+    /// `label` names the fn, so a body that does not parse panics naming it.
+    fn appended(label: &str, body: &str, stmt: &str) -> String {
+        let tail = Scan::body(label, body)
+            .stmts()
+            .last()
+            .is_some_and(|last| !last.has_semi());
+        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+    }
+
+    /// `check` holds on the open text of `scan` edited to `mutant` no longer, and names `clause`.
+    fn flips(
+        check: &dyn Fn(&Scan) -> Result<(), String>,
+        scan: &Scan,
+        mutant: &str,
+        what: &str,
+        clause: &str,
+    ) {
+        let label = scan.label();
+        assert_ne!(mutant, open_text(scan), "{label}: {what}");
+        let got =
+            check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
+        assert_eq!(got, clause, "{label}: {what}");
+    }
+
     /// Each forge's arm calls that forge's own lookup; every swapped arm fails the pin.
     #[test]
     fn checkout_source_dispatches_each_forge_to_its_own_lookup() {
@@ -1890,31 +1925,151 @@ mod tests {
             "crate::forge::bitbucket::pr_checkout_source(repo_path, number)",
             "crate::github::pr::gh_pr_checkout_source(repo_path, number, lens)",
         );
-        let ok = |body: &str| {
-            let arm = |key: &str, call: &str| {
-                body.lines().any(|l| {
-                    let l = l.trim();
-                    l.starts_with(key) && l.contains(call)
-                })
-            };
-            arm("\"GitLab\" =>", gl) && arm("\"Bitbucket\" =>", bb) && arm("_ =>", gh)
+        // One unguarded arm per forge pattern, whose value is the awaited plain call of that
+        // forge's lookup with the command's own arguments; else the first unmet clause.
+        let ok = |s: &Scan| -> Result<(), String> {
+            for (pattern, path, args) in [
+                (
+                    "\"GitLab\"",
+                    "crate::forge::gitlab::mr_checkout_source",
+                    &["repo_path", "number"][..],
+                ),
+                (
+                    "\"Bitbucket\"",
+                    "crate::forge::bitbucket::pr_checkout_source",
+                    &["repo_path", "number"][..],
+                ),
+                (
+                    "_",
+                    "crate::github::pr::gh_pr_checkout_source",
+                    &["repo_path", "number", "lens"][..],
+                ),
+            ] {
+                let arms = s
+                    .nodes()
+                    .kind(Kind::Arm)
+                    .filter(|a| a.text().starts_with(&format!("{} =>", tokens(pattern))));
+                if arms.len() != 1 {
+                    return Err(format!("one {pattern} arm"));
+                }
+                let looks_up = arms.first().is_some_and(|arm| {
+                    let value = arm.body().map(|b| b.at());
+                    !s.nodes()
+                        .kind(Kind::Call)
+                        .filter(|c| c.path() == path && c.args_are(args))
+                        .filter(|c| c.chain_names() == ["await"])
+                        .filter(|c| c.chain().first().map(|n| n.at()) == value)
+                        .is_empty()
+                });
+                if !looks_up {
+                    return Err(format!("{pattern} arm calls its lookup"));
+                }
+            }
+            Ok(())
         };
-        let body = crate::github::repo_meta::tests::wiring_body(
+        let scan = Scan::of_fn(
+            "git/pr_checkout.rs",
             include_str!("pr_checkout.rs"),
             "checkout_source",
         );
-        assert!(ok(&body), "{body}");
+        if let Err(clause) = ok(&scan) {
+            panic!("{}: {clause}", scan.label());
+        }
+        let body = open_text(&scan);
+        let label = scan.label();
+        let (on_gl, on_bb, on_gh) = (
+            "\"GitLab\" arm calls its lookup",
+            "\"Bitbucket\" arm calls its lookup",
+            "_ arm calls its lookup",
+        );
         let literal = |call: &str| call.replacen("number", "1", 1);
         let swaps = [
-            (gl.to_string(), bb.to_string()),
-            (bb.to_string(), gl.to_string()),
-            (gh.to_string(), gl.to_string()),
-            (gl.to_string(), literal(gl)),
-            (bb.to_string(), literal(bb)),
-            (gh.to_string(), literal(gh)),
+            (gl.to_string(), bb.to_string(), on_gl),
+            (bb.to_string(), gl.to_string(), on_bb),
+            (gh.to_string(), gl.to_string(), on_gh),
+            (gl.to_string(), literal(gl), on_gl),
+            (bb.to_string(), literal(bb), on_bb),
+            (gh.to_string(), literal(gh), on_gh),
         ];
-        for (from, to) in swaps {
-            assert!(!ok(&body.replacen(&from, &to, 1)), "{from} -> {to}");
+        for (from, to, clause) in swaps {
+            let mutant = body.replacen(&from, &to, 1);
+            flips(&ok, &scan, &mutant, &format!("{from} -> {to}"), clause);
+        }
+        let crossed = body
+            .replacen(gl, "@@", 1)
+            .replacen(bb, gl, 1)
+            .replacen("@@", bb, 1);
+        let renamed = body.replacen("gitlab::mr_checkout_source(", "gitlab::other(", 1);
+        let gl_arm = scan
+            .nodes()
+            .kind(Kind::Arm)
+            .filter(|a| a.text().starts_with("\"GitLab\" =>"))
+            .first()
+            .unwrap_or_else(|| panic!("{label}: no GitLab arm"))
+            .at();
+        let block = format!(
+            "{}\"GitLab\" => {{\n    let _ = {gl}.await;\n    {bb}.await\n}}{}",
+            &body[..gl_arm.start],
+            &body[gl_arm.end..]
+        );
+        for (what, mutant, clause) in [
+            (
+                "a guarded GitLab arm",
+                body.replacen("\"GitLab\" =>", "\"GitLab\" if true =>", 1),
+                "one \"GitLab\" arm",
+            ),
+            (
+                "a guarded Bitbucket arm",
+                body.replacen("\"Bitbucket\" =>", "\"Bitbucket\" if true =>", 1),
+                "one \"Bitbucket\" arm",
+            ),
+            (
+                "a guarded fallback arm",
+                body.replacen("_ =>", "_ if true =>", 1),
+                "one _ arm",
+            ),
+            ("an awaited lookup ahead of another value", block, on_gl),
+            (
+                "a lookup under `?`",
+                body.replacen(&format!("{gl}.await"), &format!("{gl}?"), 1),
+                on_gl,
+            ),
+            (
+                "another crate path",
+                body.replacen(gl, &gl.replacen("forge::", "other::", 1), 1),
+                on_gl,
+            ),
+            (
+                "a path ending in the lookup's whole path",
+                body.replacen(gl, &format!("x::{gl}"), 1),
+                on_gl,
+            ),
+            ("the GitLab and Bitbucket calls crossed", crossed, on_gl),
+            (
+                "a second arm per pattern",
+                appended(
+                    label,
+                    &body,
+                    "match forge { \"GitLab\" => (), \"Bitbucket\" => (), _ => () }",
+                ),
+                "one \"GitLab\" arm",
+            ),
+            (
+                "a macro lookup",
+                body.replacen("mr_checkout_source(", "mr_checkout_source!(", 1),
+                on_gl,
+            ),
+            (
+                "a literal lookup",
+                appended(
+                    label,
+                    &renamed,
+                    "let _ = \"GitLab => crate::forge::gitlab::mr_checkout_source(repo_path, number)\"",
+                ),
+                on_gl,
+            ),
+        ] {
+            flips(&ok, &scan, &mutant, what, clause);
         }
     }
 
@@ -1994,18 +2149,182 @@ mod tests {
     /// The command gates its path before any lookup; the tests above call the core.
     #[test]
     fn worktree_command_gates_the_path_before_dispatch() {
-        let body = crate::github::repo_meta::tests::wiring_body(
+        /// `body` with `stmt` as its first statement.
+        fn ahead(body: &str, stmt: &str) -> String {
+            body.replacen("{\n", &format!("{{\n    {stmt}\n"), 1)
+        }
+        /// `check` holds on the open text of `scan` edited to `mutant` too.
+        fn holds(
+            check: &dyn Fn(&Scan) -> Result<(), String>,
+            scan: &Scan,
+            mutant: &str,
+            what: &str,
+        ) {
+            let label = scan.label();
+            assert_ne!(mutant, open_text(scan), "{label}: {what}");
+            assert_eq!(check(&Scan::body(label, mutant)), Ok(()), "{label}: {what}");
+        }
+        // Each gate's first plain call starts ahead of the first lookup of any callee suffix (a
+        // method's name follows its receiver); else the first unmet clause.
+        // A lookup or refusal read by token shape panics on its receiver or chain read (none
+        // today), failing closed.
+        let gated = |s: &Scan| -> Result<(), String> {
+            let Some(dispatch) = s
+                .reach("checkout_source")
+                .iter()
+                .map(|n| n.receiver().map_or(n.at().start, |r| r.at().end))
+                .min()
+            else {
+                return Err("dispatch".into());
+            };
+            let first = |at: Option<usize>| at.is_some_and(|at| at < dispatch);
+            if !first(s.calls("worktree_path_arg").first().map(|c| c.at().start)) {
+                return Err("path arg".into());
+            }
+            let refusal = s
+                .calls("refuse_ambiguous_worktree_path")
+                .filter(|c| c.args_are(&["path", "cfg!(windows)"]) && c.chain_names() == ["?"])
+                .first();
+            if !first(refusal.map(|c| c.at().start)) {
+                return Err("ambiguity".into());
+            }
+            if !first(s.calls("force_mode").first().map(|c| c.at().start)) {
+                return Err("force".into());
+            }
+            Ok(())
+        };
+        let scan = Scan::of_fn(
+            "git/pr_checkout.rs",
             include_str!("pr_checkout.rs"),
             "native_pr_checkout_worktree",
         );
-        let at = |needle: &str| {
-            body.find(needle)
-                .unwrap_or_else(|| panic!("{needle} missing from the command"))
-        };
-        let dispatch = at("checkout_source(");
-        assert!(at("worktree_path_arg(") < dispatch);
-        assert!(at("refuse_ambiguous_worktree_path(path, cfg!(windows))?") < dispatch);
-        assert!(at("force_mode(") < dispatch);
+        if let Err(clause) = gated(&scan) {
+            panic!("{}: {clause}", scan.label());
+        }
+        let body = open_text(&scan);
+        let refusal = "    refuse_ambiguous_worktree_path(";
+        let mode = "    let mode = force_mode(";
+        for (what, mutant, clause) in [
+            (
+                "an early lookup",
+                ahead(
+                    &body,
+                    "let early = checkout_source(&repo_path, number, \"x\", None).await;",
+                ),
+                "path arg",
+            ),
+            (
+                "a lookup ahead of the refusal",
+                body.replacen(refusal, &format!("    checkout_source(a);\n{refusal}"), 1),
+                "ambiguity",
+            ),
+            (
+                "a lookup ahead of the force gate",
+                body.replacen(mode, &format!("    checkout_source(a);\n{mode}"), 1),
+                "force",
+            ),
+            (
+                "an unconditional refusal",
+                body.replacen("cfg!(windows)", "false", 1),
+                "ambiguity",
+            ),
+            (
+                "an unchecked refusal",
+                body.replacen("cfg!(windows))?", "cfg!(windows))", 1),
+                "ambiguity",
+            ),
+            (
+                "a refusal checked under a method",
+                body.replacen("cfg!(windows))?", "cfg!(windows))?.x()", 1),
+                "ambiguity",
+            ),
+            (
+                "a literal path gate",
+                ahead(
+                    &body.replacen("worktree_path_arg(", "other(", 1),
+                    "let _ = \"worktree_path_arg(&path)\";",
+                ),
+                "path arg",
+            ),
+            (
+                "a literal refusal",
+                ahead(
+                    &body.replacen(refusal, "    other(", 1),
+                    "let _ = \"refuse_ambiguous_worktree_path(path, cfg!(windows))?\";",
+                ),
+                "ambiguity",
+            ),
+            (
+                "a literal force gate",
+                ahead(
+                    &body.replacen("force_mode(", "other(", 1),
+                    "let _ = \"force_mode(force, expected_head.as_deref())?\";",
+                ),
+                "force",
+            ),
+            (
+                "no lookup",
+                body.replacen("checkout_source(&repo_path", "other(&repo_path", 1),
+                "dispatch",
+            ),
+            (
+                "a longer-named path gate",
+                body.replacen("worktree_path_arg(", "xworktree_path_arg(", 1),
+                "path arg",
+            ),
+            (
+                "a longer-named refusal",
+                body.replacen(refusal, "    xrefuse_ambiguous_worktree_path(", 1),
+                "ambiguity",
+            ),
+            (
+                "a longer-named force gate",
+                body.replacen("force_mode(", "xforce_mode(", 1),
+                "force",
+            ),
+            (
+                "an early suffixed lookup",
+                ahead(&body, "xcheckout_source(a);"),
+                "path arg",
+            ),
+            (
+                "an early method lookup",
+                ahead(&body, "x.checkout_source(a);"),
+                "path arg",
+            ),
+            (
+                "an early lookup inside a method lookup's receiver",
+                ahead(
+                    &body,
+                    "(checkout_source(a), worktree_path_arg(&p)).checkout_source(b);",
+                ),
+                "path arg",
+            ),
+        ] {
+            flips(&gated, &scan, &mutant, what, clause);
+        }
+        holds(
+            &gated,
+            &scan,
+            &ahead(
+                &body,
+                "(worktree_path_arg(&p), refuse_ambiguous_worktree_path(path, cfg!(windows))?, \
+                 force_mode(f, None)).checkout_source(a);",
+            ),
+            "the gates inside a lookup's receiver",
+        );
+        holds(
+            &gated,
+            &scan,
+            &ahead(&body, "let _ = \"checkout_source(a)\";"),
+            "a literal lookup ahead",
+        );
+        holds(
+            &gated,
+            &scan,
+            &ahead(&body, "refuse_ambiguous_worktree_path(other, false);"),
+            "another refusal ahead",
+        );
     }
 
     /// The force guard: a commit made while the forced retry waits on its lock is

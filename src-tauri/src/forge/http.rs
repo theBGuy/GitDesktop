@@ -848,6 +848,7 @@ async fn incomplete_body_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_scan::{Kind, Scan};
 
     /// Every `bb_post_json` create: JSON and an empty body are accepted, anything else
     /// the forge took is the may-already-exist hedge, under kind `bitbucket`.
@@ -1515,17 +1516,66 @@ mod tests {
         }
     }
 
+    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
+    /// `label` names the fn, so a body that does not parse panics naming it.
+    fn appended(label: &str, body: &str, stmt: &str) -> String {
+        let tail = Scan::body(label, body)
+            .stmts()
+            .last()
+            .is_some_and(|last| !last.has_semi());
+        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+    }
+
+    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
+    /// appends again.
+    fn open_text(scan: &Scan) -> String {
+        scan.text()
+            .strip_suffix("\n}")
+            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
+            .to_string()
+    }
+
     /// The rule is written once; deleting its connect arm must flip the pin. No inert fixture
     /// yields a connect TIMEOUT, so that arm is pinned by source only.
     #[test]
     fn the_sent_write_rule_excludes_a_connect_timeout() {
-        let body = crate::github::repo_meta::tests::wiring_body(
+        let scan = Scan::of_fn(
+            "forge/http.rs",
             include_str!("http.rs"),
             "sent_write_timed_out",
         );
-        let holds = |b: &str| b.contains("e.is_timeout() && !e.is_connect()");
-        assert!(holds(&body), "{body}");
-        assert!(!holds(&body.replace(" && !e.is_connect()", "")));
+        let holds = |s: &Scan| {
+            s.nodes()
+                .iter()
+                .any(|n| n.is("e.is_timeout() && !e.is_connect()"))
+        };
+        let label = scan.label();
+        assert!(holds(&scan), "{label}: no rule excluding a connect timeout");
+        let body = open_text(&scan);
+        let connect_dropped = body.replace(" && !e.is_connect()", "");
+        assert_ne!(connect_dropped, body, "{label}: the connect arm");
+        let dropped = Scan::body(label, &connect_dropped);
+        assert!(
+            !holds(&dropped),
+            "{label}: a rule without its connect arm must flip"
+        );
+        // The rule spelled in a string literal is no rule.
+        let decoy = appended(
+            label,
+            &connect_dropped,
+            "let _ = \"e.is_timeout() && !e.is_connect()\"",
+        );
+        assert!(
+            !holds(&Scan::body(label, &decoy)),
+            "{label}: a literal rule must not hold"
+        );
+        // The rule is one whole node: an operand that goes on past it makes another rule.
+        let longer = body.replacen("!e.is_connect()", "!e.is_connect().not()", 1);
+        assert_ne!(longer, body, "{label}: a longer operand");
+        assert!(
+            !holds(&Scan::body(label, &longer)),
+            "{label}: a longer operand must flip"
+        );
         let src = include_str!("http.rs").replace("\r\n", "\n");
         let rule = src.split("\nmod tests {").next().unwrap();
         assert_eq!(rule.matches("is_timeout() && !").count(), 1);
@@ -1534,16 +1584,118 @@ mod tests {
     /// A non-GET send through the split helper is a write; a GET is not.
     #[test]
     fn the_split_helper_marks_every_non_get_as_a_write() {
-        let body = crate::github::repo_meta::tests::wiring_body(
+        /// `check` holds on the open text of `scan` edited to `mutant` no longer, and names
+        /// `clause`.
+        fn flips(
+            check: &dyn Fn(&Scan) -> Result<(), String>,
+            scan: &Scan,
+            mutant: &str,
+            what: &str,
+            clause: &str,
+        ) {
+            let label = scan.label();
+            assert_ne!(mutant, open_text(scan), "{label}: {what}");
+            let got =
+                check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
+            assert_eq!(got, clause, "{label}: {what}");
+        }
+        let scan = Scan::of_fn(
+            "forge/http.rs",
             include_str!("http.rs"),
             "bb_send_request_split",
         );
-        let marks = |b: &str| {
-            b.contains("(method != reqwest::Method::GET).then_some(LandedWrite::Changed)")
-                && b.contains("bb_send_split(req, \"Bitbucket request failed\", landed)")
+        let marks = |s: &Scan| -> Result<(), String> {
+            // `landed` itself holds the non-GET marker.
+            // Parentheses around the comparison are seen through.
+            let marked = s.nodes().kind(Kind::Local).iter().any(|l| {
+                l.pat().as_deref() == Some("landed")
+                    && l.expr().is_some_and(|e| {
+                        e.name() == "then_some"
+                            && e.args_are(&["LandedWrite::Changed"])
+                            && e.receiver()
+                                .is_some_and(|r| r.is("method != reqwest::Method::GET"))
+                    })
+            });
+            if !marked {
+                return Err("non-GET marks a write".into());
+            }
+            let passed = s
+                .calls("bb_send_split")
+                .iter()
+                .any(|c| c.args_are(&["req", "\"Bitbucket request failed\"", "landed"]));
+            if !passed {
+                return Err("passes it on".into());
+            }
+            Ok(())
         };
-        assert!(marks(&body), "{body}");
-        assert!(!marks(&body.replace(", landed)", ", None)")));
+        if let Err(clause) = marks(&scan) {
+            panic!("{}: {clause}", scan.label());
+        }
+        let body = open_text(&scan);
+        let label = scan.label();
+        const MARKER: &str =
+            "let landed = (method != reqwest::Method::GET).then_some(LandedWrite::Changed);";
+        const IF_LET: &str =
+            "if let landed = (method != reqwest::Method::GET).then_some(LandedWrite::Changed) {}";
+        for (what, from, to, clause) in [
+            ("an unmarked send", ", landed)", ", None)", "passes it on"),
+            (
+                "a GET marked as a write",
+                "!= reqwest::Method::GET",
+                "== reqwest::Method::GET",
+                "non-GET marks a write",
+            ),
+            (
+                "another landed write",
+                "then_some(LandedWrite::Changed)",
+                "then_some(LandedWrite::Posted)",
+                "non-GET marks a write",
+            ),
+            (
+                "another marking method",
+                ".then_some(LandedWrite::Changed)",
+                ".then(LandedWrite::Changed)",
+                "non-GET marks a write",
+            ),
+            (
+                "the marker bound to another name",
+                "let landed = (method",
+                "let landed = None;\n    let marked = (method",
+                "non-GET marks a write",
+            ),
+            (
+                "the marker in an `if let`",
+                MARKER,
+                IF_LET,
+                "non-GET marks a write",
+            ),
+        ] {
+            flips(&marks, &scan, &body.replacen(from, to, 1), what, clause);
+        }
+        // The marker and the send spelled in a string literal mark and pass nothing.
+        let decoy = r##"let _ = r#"let landed = (method != reqwest::Method::GET).then_some(LandedWrite::Changed); bb_send_split(req, "Bitbucket request failed", landed)"#"##;
+        let renamed = body.replacen("bb_send_split(", "other_split(", 1);
+        flips(
+            &marks,
+            &scan,
+            &appended(label, &renamed, decoy),
+            "a literal send",
+            "passes it on",
+        );
+        let rebound = body.replacen("let landed = (method", "let other = (method", 1);
+        flips(
+            &marks,
+            &scan,
+            &appended(label, &rebound, decoy),
+            "a literal marker",
+            "non-GET marks a write",
+        );
+        let decoyed = appended(label, &body, decoy);
+        assert_eq!(
+            marks(&Scan::body(label, &decoyed)),
+            Ok(()),
+            "{label}: a literal"
+        );
     }
 
     #[test]

@@ -74,9 +74,9 @@ the length of the run; its exit code is the suite's.
   plus the modules that CALL each changed item, found with
   `git grep -n "<item>" -- src-tauri/src`. A test that only NAMES the item
   counts as a caller: source-scan rosters (`include_str!` over a sibling file,
-  such as `github/repo_meta.rs`'s timeout-hedge roster) find a write by text
-  inside its function, so moving that text into a helper reds them. Take the
-  module set from the grep's output, never from memory. Frontend:
+  such as `github/repo_meta.rs`'s timeout-hedge roster) find a write by its
+  call inside its function, so moving that call into a helper reds them.
+  Take the module set from the grep's output, never from memory. Frontend:
   `pnpm exec vitest related --run <changed src files> <edited test files>`,
   plus `node scripts/check-banned-patterns.mjs` on every frontend step: it
   scans `src/test/` too, and tsc, biome and vitest all pass code it fails; the
@@ -101,7 +101,8 @@ the length of the run; its exit code is the suite's.
   - the shared runners and their process-wide state:
     `src-tauri/src/git/runner.rs` (the one spawn path under every git call)
     and `src-tauri/src/github/runner.rs` (auth epoch, body cache, rate gate);
-  - shared test helpers: `git grep -n "mod test_support" -- src-tauri/src`;
+  - shared test helpers: `git grep -n "mod test_support" -- src-tauri/src`,
+    and the source-shape scanner `src-tauri/src/source_scan.rs`;
   - what every module compiles against: `src-tauri/src/error.rs`, `state.rs`,
     `lib.rs`, `build.rs`, `Cargo.toml`, `Cargo.lock`;
   - the rest, measured: an item whose caller grep spans more than five
@@ -2253,6 +2254,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `DEFAULT_TIMEOUT`. A budget a test passes to product code under test, the
   lock-taking and retrying wrappers included, stays the product's (a helper
   that does so takes an allowlist row; guard: check-rust-invariants check L).
+- **Rust source-shape tests read syntax nodes:** a test that pins how
+  production code is written reads it through `crate::source_scan` (syn nodes
+  from the test-only `syn` and `proc-macro2` dev-dependencies), never through
+  text searches over fn bodies, and each pin keeps an in-memory mutation
+  control.
 - **A test that writes a script and then runs it as a program** (a git hook, a
   fake tool on PATH) writes it with `crate::test_exec::write_executable`: on
   unix a `sh` child writes it, so no forked child of the test binary holds its

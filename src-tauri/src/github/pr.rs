@@ -1598,6 +1598,7 @@ async fn release_settled_edit(staged: &StagedRefs, run: &GhEditRun) {
 #[cfg(test)]
 mod attach_tests {
     use super::*;
+    use crate::source_scan::{tokens, Kind, Node, Scan};
 
     fn names() -> Vec<String> {
         (1..=3).map(|i| format!("image-{i}.png")).collect()
@@ -1655,15 +1656,46 @@ mod attach_tests {
         assert_eq!(argv.iter().filter(|a| **a == "--body-file").count(), 1);
     }
 
-    fn flat(body: &str) -> String {
-        body.split_whitespace().collect::<Vec<_>>().join(" ")
+    /// The calls passing `&["push", ..]` as a direct argument, in source order.
+    fn push_calls<'s>(scan: &'s Scan) -> Vec<Node<'s>> {
+        let calls = scan.reach("");
+        calls
+            .iter()
+            .filter(|c| {
+                c.args().iter().any(|a| {
+                    a.kind() == Kind::Reference
+                        && a.expr().is_some_and(|e| {
+                            e.kind() == Kind::Array
+                                && e.elem(0).and_then(|p| p.value()) == Some("push")
+                        })
+                })
+            })
+            .collect()
+    }
+
+    /// The `?` operators ending inside `from..to`: a Try's range ends just past its `?`.
+    fn tries_between(scan: &Scan, from: usize, to: usize) -> usize {
+        let tries = scan.nodes().kind(Kind::Try);
+        let count = tries
+            .iter()
+            .filter(|t| from < t.at().end && t.at().end <= to)
+            .count();
+        count
     }
 
     /// A route hands the text to the choke point, never argv: no `"--body"` literal, and
-    /// `calls` writes through `run_gh_maybe_attached(`.
-    fn route_keeps_text_off_argv(body: &str, calls: usize) -> bool {
-        let flat = flat(body);
-        !flat.contains("\"--body\"") && flat.matches("run_gh_maybe_attached(").count() == calls
+    /// `calls` writes reach `run_gh_maybe_attached`.
+    fn route_keeps_text_off_argv(scan: &Scan, calls: usize) -> Result<(), String> {
+        if scan.lits().iter().any(|l| l.value() == Some("--body")) {
+            return Err("a \"--body\" literal".into());
+        }
+        let writes = scan.reach("run_gh_maybe_attached").len();
+        if writes != calls {
+            return Err(format!(
+                "{writes} run_gh_maybe_attached calls, want {calls}"
+            ));
+        }
+        Ok(())
     }
 
     #[test]
@@ -1680,68 +1712,166 @@ mod attach_tests {
         ];
         for (source, name, calls) in routes {
             let body = crate::github::repo_meta::tests::wiring_body(source, name);
-            assert!(route_keeps_text_off_argv(&body, calls), "{name}: {body}");
-            let at = body.find("run_gh_maybe_attached(").unwrap();
-            let leaked = format!("{}\"--body\", &body, {}", &body[..at], &body[at..]);
-            assert!(!route_keeps_text_off_argv(&leaked, calls), "{name}");
+            let scan = Scan::body(name, &body);
+            assert_eq!(route_keeps_text_off_argv(&scan, calls), Ok(()), "{name}");
+            let leaked = body.replacen(
+                "run_gh_maybe_attached(",
+                "run_gh_maybe_attached(\"--body\", ",
+                1,
+            );
+            assert_ne!(leaked, body);
+            let why = route_keeps_text_off_argv(&Scan::body(name, &leaked), calls)
+                .expect_err(&format!("{name}: a \"--body\" literal must flip"));
+            assert!(why.contains("--body"), "{name}: {why}");
+            let extra = format!("{body};\n    run_gh_maybe_attached()");
+            assert_ne!(extra, body);
+            let why = route_keeps_text_off_argv(&Scan::body(name, &extra), calls)
+                .expect_err(&format!("{name}: an extra write must flip"));
+            assert!(why.contains("calls, want"), "{name}: {why}");
         }
     }
 
     /// The create's attach checks and the upstream metadata refusal precede both pushes,
     /// and each arm writes after its own push.
-    fn create_orders_checks_pushes_and_writes(body: &str) -> bool {
-        let flat = flat(body);
-        let pushes: Vec<usize> = flat.match_indices("&[\"push\", ").map(|(i, _)| i).collect();
-        let writes: Vec<usize> = flat
-            .match_indices("run_gh_maybe_attached(")
-            .map(|(i, _)| i)
-            .collect();
-        let before_first_push = |token: &str| flat.find(token).is_some_and(|i| i < pushes[0]);
-        pushes.len() == 2
-            && writes.len() == 2
-            && before_first_push("gh_attach_checks(")
-            && before_first_push("reject_upstream_create_metadata(")
-            && pushes[0] < writes[0]
-            && writes[0] < pushes[1]
-            && pushes[1] < writes[1]
+    fn create_orders_checks_pushes_and_writes(scan: &Scan) -> Result<(), String> {
+        let pushes = push_calls(scan);
+        let writes: Vec<Node> = scan.reach("run_gh_maybe_attached").iter().collect();
+        let ([p1, p2], [w1, w2]) = (&pushes[..], &writes[..]) else {
+            return Err(format!(
+                "{} pushes and {} writes, want 2 and 2",
+                pushes.len(),
+                writes.len()
+            ));
+        };
+        let checks = scan.reach("gh_attach_checks");
+        if checks.len() != 1 {
+            return Err(format!("{} gh_attach_checks calls, want 1", checks.len()));
+        }
+        let first_push = p1.at().start;
+        if checks.first().is_none_or(|c| c.at().start >= first_push) {
+            return Err("gh_attach_checks does not precede the first push".into());
+        }
+        let refusal = scan.calls("reject_upstream_create_metadata").first();
+        if refusal.is_none_or(|c| c.at().start >= first_push) {
+            return Err("reject_upstream_create_metadata does not precede the first push".into());
+        }
+        let starts = [p1, w1, p2, w2].map(|n| n.at().start);
+        if !starts.windows(2).all(|w| w[0] < w[1]) {
+            return Err("pushes and writes do not alternate push, write, push, write".into());
+        }
+        Ok(())
     }
 
     #[test]
     fn pr_create_checks_before_either_push_and_writes_after_each() {
-        let body = crate::github::repo_meta::tests::wiring_body(
-            include_str!("pr.rs"),
-            "gh_pr_create_core",
+        let name = "gh_pr_create_core";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        let scan = Scan::body(name, &body);
+        assert_eq!(
+            create_orders_checks_pushes_and_writes(&scan),
+            Ok(()),
+            "{name}"
         );
-        assert!(create_orders_checks_pushes_and_writes(&body), "{body}");
-        let flat = flat(&body);
-        let check = "gh_attach_checks(";
-        assert_eq!(flat.matches(check).count(), 1, "{flat}");
-        let without = flat.replacen(check, "checks_were_here(", 1);
-        let push = without.find("&[\"push\", ").unwrap() + "&[\"push\", ".len();
-        let moved = format!("{}{check} {}", &without[..push], &without[push..]);
-        assert!(!create_orders_checks_pushes_and_writes(&moved));
+        let moved = body
+            .replacen("gh_attach_checks(", "checks_were_here(", 1)
+            .replacen(
+                "let result = run_gh_maybe_attached(",
+                "gh_attach_checks();\n        let result = run_gh_maybe_attached(",
+                1,
+            );
+        assert_ne!(moved, body);
+        let why = create_orders_checks_pushes_and_writes(&Scan::body(name, &moved))
+            .expect_err(&format!("{name}: moved checks must flip"));
+        assert!(
+            why.contains("gh_attach_checks does not precede"),
+            "{name}: {why}"
+        );
+        let again = format!("{body};\n    gh_attach_checks(x)");
+        assert_ne!(again, body);
+        let why = create_orders_checks_pushes_and_writes(&Scan::body(name, &again))
+            .expect_err(&format!("{name}: a second gh_attach_checks must flip"));
+        assert!(why.contains("2 gh_attach_checks calls"), "{name}: {why}");
     }
 
-    /// Both arms of the choke point pipe the text through `run_gh_raw_in_dir`, and the
-    /// no-image arm no longer goes through `run_gh(`.
-    fn choke_point_pipes_both_arms(body: &str) -> bool {
-        let flat = flat(body);
-        flat.matches("run_gh_raw_in_dir(").count() == 2
-            && flat.matches("&gh_write_argv(args), body,").count() == 2
-            && !flat.contains("run_gh(")
+    /// Both arms of the choke point pipe the text through `run_gh_raw_in_dir`; neither calls
+    /// `run_gh`.
+    fn choke_point_pipes_both_arms(scan: &Scan) -> Result<(), String> {
+        let runs = scan.reach("run_gh_raw_in_dir");
+        if runs.len() != 2 {
+            return Err(format!("{} run_gh_raw_in_dir calls, want 2", runs.len()));
+        }
+        let piped = |r: Node| {
+            r.arg(2).is_some_and(|a| a.is("&gh_write_argv(args)"))
+                && r.arg(3).is_some_and(|a| a.is("body"))
+        };
+        if !runs.iter().all(piped) {
+            return Err("a run that does not pipe `body` after `&gh_write_argv(args)`".into());
+        }
+        // The argv-then-text pair with an argument after it, at any position of any call,
+        // method or macro.
+        // A macro whose input is not read as expressions panics on its `args()` read (none
+        // today), failing closed.
+        let callers = scan
+            .nodes()
+            .filter(|n| matches!(n.kind(), Kind::Call | Kind::MethodCall | Kind::Macro));
+        let pipes: usize = callers
+            .iter()
+            .map(|c| {
+                let args: Vec<Node> = c.args().iter().collect();
+                args.windows(3)
+                    .filter(|w| w[0].is("&gh_write_argv(args)") && w[1].is("body"))
+                    .count()
+            })
+            .sum();
+        if pipes != 2 {
+            return Err(format!("{pipes} argv-and-text pipes, want 2"));
+        }
+        if !scan.reach("run_gh").is_empty() {
+            return Err("a run_gh call".into());
+        }
+        Ok(())
     }
 
     #[test]
     fn the_choke_point_pipes_the_text_on_both_arms() {
-        let body = crate::github::repo_meta::tests::wiring_body(
-            include_str!("pr.rs"),
-            "run_gh_maybe_attached",
+        let name = "run_gh_maybe_attached";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        assert_eq!(
+            choke_point_pipes_both_arms(&Scan::body(name, &body)),
+            Ok(()),
+            "{name}"
         );
-        assert!(choke_point_pipes_both_arms(&body), "{body}");
         let plain = "return run_gh(Some(repo_path), args, GH_NETWORK_TIMEOUT).await;";
         let at = body.find("let Some(s) = staged else {").unwrap();
         let reverted = format!("{}{plain}{}", &body[..at], &body[at..]);
-        assert!(!choke_point_pipes_both_arms(&reverted));
+        assert_ne!(reverted, body);
+        let why = choke_point_pipes_both_arms(&Scan::body(name, &reverted))
+            .expect_err(&format!("{name}: a run_gh arm must flip"));
+        assert!(why.contains("a run_gh call"), "{name}: {why}");
+        let third = format!("{body};\n    run_gh_input(x, &gh_write_argv(args), body, t)");
+        assert_ne!(third, body);
+        let why = choke_point_pipes_both_arms(&Scan::body(name, &third))
+            .expect_err(&format!("{name}: a third pipe must flip"));
+        assert!(why.contains("3 argv-and-text pipes"), "{name}: {why}");
+        // Each pinned position flips alone: the argv off argument 2, the text off 3.
+        for (what, from, to) in [
+            (
+                "argv",
+                "&s.dir, &gh_write_argv(args), body,",
+                "&gh_write_argv(args), &s.dir, body,",
+            ),
+            (
+                "text",
+                "&gh_write_argv(args), body, timeout)",
+                "&gh_write_argv(args), timeout, body)",
+            ),
+        ] {
+            let moved = body.replacen(from, to, 1);
+            assert_ne!(moved, body, "{what}");
+            let why = choke_point_pipes_both_arms(&Scan::body(name, &moved))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains("does not pipe"), "{name}: {what}: {why}");
+        }
     }
 
     #[test]
@@ -1937,25 +2067,28 @@ mod attach_tests {
         }
     }
 
-    /// How often a body passes `AttachedWrite::{kind}`, and any write kind at all.
-    fn write_kind_counts(body: &str, kind: &str) -> (usize, usize) {
-        let all = body.matches("AttachedWrite::").count();
-        let own = body.matches(&format!("AttachedWrite::{kind}")).count();
-        (own, all)
+    /// How often a scan mentions `AttachedWrite::{kind}`, and how many identifier paths
+    /// hold `AttachedWrite::` at all (a longer or prefixed path included).
+    fn write_kind_counts(scan: &Scan, kind: &str) -> (usize, usize) {
+        let own = scan.paths(&format!("AttachedWrite::{kind}")).len();
+        (own, scan.idents("AttachedWrite::").len())
     }
 
     /// `name` passes `AttachedWrite::{kind}` exactly `count` times and no other write
     /// kind, so a swapped variant goes red.
+    #[track_caller]
     fn assert_write_kind(source: &str, name: &str, kind: &str, count: usize) {
         let body = crate::github::repo_meta::tests::wiring_body(source, name);
+        let scan = Scan::body(name, &body);
         assert_eq!(
-            write_kind_counts(&body, kind),
+            write_kind_counts(&scan, kind),
             (count, count),
-            "{name}: {body}"
+            "{}",
+            scan.label()
         );
     }
 
-    /// The prefix count tells `PrCreate` from `Create`, so one arm passing the issue
+    /// The exact-path count tells `PrCreate` from `Create`, so one arm passing the issue
     /// kind goes red.
     #[test]
     fn pr_create_passes_the_pr_create_kind_on_both_arms() {
@@ -1963,10 +2096,11 @@ mod attach_tests {
         assert_write_kind(source, "gh_pr_create_core", "PrCreate", 2);
         let body = crate::github::repo_meta::tests::wiring_body(source, "gh_pr_create_core");
         let one_arm = body.replacen("AttachedWrite::PrCreate", "AttachedWrite::Create", 1);
+        assert_ne!(one_arm, body);
         assert_ne!(
-            write_kind_counts(&one_arm, "PrCreate"),
+            write_kind_counts(&Scan::body("gh_pr_create_core", &one_arm), "PrCreate"),
             (2, 2),
-            "the control must flip"
+            "gh_pr_create_core: the control must flip"
         );
     }
 
@@ -2120,23 +2254,50 @@ mod attach_tests {
     #[test]
     fn the_choke_point_maps_both_arms_run_errors() {
         let source = include_str!("pr.rs");
-        let body = crate::github::repo_meta::tests::wiring_body(source, "run_gh_maybe_attached");
-        let mapped = |body: &str| {
-            let runs: Vec<usize> = body
-                .match_indices("run_gh_raw_in_dir(")
-                .map(|(i, _)| i)
-                .collect();
-            runs.len() == 2
-                && runs.iter().all(|&at| {
-                    body[at..]
-                        .find("gh_write_error(")
-                        .is_some_and(|map| !body[at..at + map].contains('?'))
-                })
-        };
-        assert!(mapped(&body), "{body}");
-        let bare = body.replacen(".await;", ".await?;", 1);
-        assert_ne!(bare, body);
-        assert!(!mapped(&bare), "the control must flip");
+        let name = "run_gh_maybe_attached";
+        let body = crate::github::repo_meta::tests::wiring_body(source, name);
+        fn mapped(scan: &Scan) -> Result<(), String> {
+            let runs = scan.reach("run_gh_raw_in_dir");
+            if runs.len() != 2 {
+                return Err(format!("{} run_gh_raw_in_dir calls, want 2", runs.len()));
+            }
+            let maps = scan.reach("gh_write_error");
+            for (n, run) in runs.iter().enumerate() {
+                let start = run.at().start;
+                let Some(m) = maps.iter().find(|m| m.at().start > start) else {
+                    return Err(format!("run {n} has no gh_write_error after it"));
+                };
+                // A method-form map's receiver is inside the window: it runs before the map.
+                // A map read by token shape panics on its receiver read (none today), failing
+                // closed.
+                let end = if m.kind() == Kind::MethodCall {
+                    m.receiver().map_or(m.at().start, |r| r.at().end)
+                } else {
+                    m.at().start
+                };
+                if tries_between(scan, start, end) != 0 {
+                    return Err(format!("a `?` between run {n} and its gh_write_error"));
+                }
+            }
+            Ok(())
+        }
+        assert_eq!(mapped(&Scan::body(name, &body)), Ok(()), "{name}");
+        // A `?` on the run, on the map's receiver, or inside a method-form map's receiver.
+        for (what, from, to) in [
+            ("bare", ".await;", ".await?;"),
+            ("tried", "run.map_err(", "run?.map_err("),
+            (
+                "method",
+                "run.map_err(|e| gh_write_error(e, write, None, true))",
+                "run?.gh_write_error(e, write, None, true)",
+            ),
+        ] {
+            let mutant = body.replacen(from, to, 1);
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why =
+                mapped(&Scan::body(name, &mutant)).expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains("a `?` between run 0"), "{name}: {what}: {why}");
+        }
     }
 
     /// A pull request create's Err after the push leads with the push fact under kind
@@ -2223,79 +2384,171 @@ mod attach_tests {
     /// maps once, so no exit skips the push lead.
     #[test]
     fn the_choke_point_maps_every_exit_after_the_push() {
-        let body = crate::github::repo_meta::tests::wiring_body(
-            include_str!("pr.rs"),
-            "run_gh_maybe_attached",
+        let name = "run_gh_maybe_attached";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        fn mapped(scan: &Scan) -> Result<(), String> {
+            let tail = scan.stmts().last().filter(|s| !s.has_semi());
+            let tail = tail.and_then(|s| s.expr()).ok_or("no tail expression")?;
+            if !(tail.kind() == Kind::MethodCall && tail.name() == "map_err") {
+                return Err("the tail is not a map_err".into());
+            }
+            if !tail
+                .arg(0)
+                .is_some_and(|a| a.is("|e| after_push_error(e, write)"))
+            {
+                return Err("the tail's map_err is not `|e| after_push_error(e, write)`".into());
+            }
+            let awaited = tail.receiver().filter(|r| r.kind() == Kind::Await);
+            if !awaited
+                .and_then(|r| r.expr())
+                .is_some_and(|b| b.kind() == Kind::Async)
+            {
+                return Err("the tail does not map an awaited async block".into());
+            }
+            let mappers = scan.reach("after_push_error").len();
+            if mappers != 1 {
+                return Err(format!("{mappers} after_push_error calls, want 1"));
+            }
+            Ok(())
+        }
+        assert_eq!(mapped(&Scan::body(name, &body)), Ok(()), "{name}");
+        let unmapped = body.replacen("\n    .map_err(|e| after_push_error(e, write))", "", 1);
+        assert_ne!(unmapped, body);
+        let why = mapped(&Scan::body(name, &unmapped))
+            .expect_err(&format!("{name}: an unmapped tail must flip"));
+        assert!(why.contains("not a map_err"), "{name}: {why}");
+        let bypass = body.replacen(
+            "    async {\n",
+            "    fn x(e: AppError, write: AttachedWrite) -> AppError {\n        after_push_error(e, write)\n    }\n    async {\n",
+            1,
         );
-        let flat = flat(&body);
-        let mapped = |flat: &str| {
-            let Some(map) = flat.find(".await .map_err(|e| after_push_error(e, write))") else {
-                return false;
-            };
-            flat.matches("after_push_error(").count() == 1
-                && flat.find("async {").is_some_and(|block| block < map)
-                && flat[map..]
-                    .trim_end()
-                    .ends_with("after_push_error(e, write))")
-        };
-        assert!(mapped(&flat), "{flat}");
-        let unmapped = flat.replacen(" .map_err(|e| after_push_error(e, write))", "", 1);
-        assert!(!mapped(&unmapped), "the control must flip");
-        let bypass = format!("{flat} fn x() {{ after_push_error(e, write) }}");
-        assert!(!mapped(&bypass), "a second mapper must flip");
-    }
-
-    const PUSH_ARGV: &str = "&[\"push\", \"-u\", \"origin\", &spec],";
-
-    /// Where the push call starting at `push` ends: just past its own `.await?;`.
-    fn after_push_call(flat: &str, push: usize) -> Option<usize> {
-        Some(flat[push..].find(".await?;")? + push + ".await?;".len())
+        assert_ne!(bypass, body);
+        let why = mapped(&Scan::body(name, &bypass))
+            .expect_err(&format!("{name}: a second mapper must flip"));
+        assert!(why.contains("2 after_push_error calls"), "{name}: {why}");
+        // The mapped receiver is the awaited async block: neither half may go.
+        let unawaited = body.replacen("\n    .await\n    .map_err(", "\n    .map_err(", 1);
+        let wrapped = body
+            .replacen("    async {\n", "    wrap(async {\n", 1)
+            .replacen("\n    }\n    .await\n", "\n    })\n    .await\n", 1);
+        for (what, mutant) in [("unawaited", unawaited), ("wrapped", wrapped)] {
+            assert_ne!(mutant, body, "{what}");
+            let why =
+                mapped(&Scan::body(name, &mutant)).expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains("awaited async block"), "{name}: {what}: {why}");
+        }
     }
 
     /// The two post-push sections of `gh_pr_create_core`: the upstream arm from its push
-    /// call to its `return Ok(PrCreateOutcome`, and the origin arm from its push call to
-    /// the end. The origin arm's pre-push reads sit between the two and are not in either.
-    /// Each section's only `?` is the create's own `result?`, which `run_gh_maybe_attached`
-    /// has already led with the push fact; this guards a future fallible step there, which
-    /// would return its own kind, a `git` one included, without the lead.
-    fn post_push_returns_only_the_create(flat: &str) -> bool {
-        let pushes: Vec<usize> = flat.match_indices(PUSH_ARGV).map(|(i, _)| i).collect();
-        let [upstream, origin] = pushes[..] else {
-            return false;
+    /// statement to its `return Ok(PrCreateOutcome { .. })`, and the origin arm from its push
+    /// statement to the end. The origin arm's pre-push reads sit between the two and are in
+    /// neither. Each section's only `?` is the create's own `result?`, which
+    /// `run_gh_maybe_attached` has already led with the push fact; this guards a future
+    /// fallible step there, which would return its own kind without the lead.
+    fn post_push_returns_only_the_create(scan: &Scan) -> Result<(), String> {
+        let pushes = push_calls(scan);
+        let [p1, p2] = pushes[..] else {
+            return Err(format!("{} pushes, want 2", pushes.len()));
         };
-        let sections = after_push_call(flat, upstream).and_then(|start| {
-            let end = flat[start..].find("return Ok(PrCreateOutcome")? + start;
-            let rest = after_push_call(flat, origin)?;
-            (end < origin).then(|| [&flat[start..end], &flat[rest..]])
-        });
-        sections.is_some_and(|sections| {
-            sections
+        for (n, p) in [(1, p1), (2, p2)] {
+            let argv = p
+                .args()
                 .iter()
-                .all(|s| s.matches('?').count() == 1 && s.contains("let out = result?;"))
-        })
+                .any(|a| a.is("&[\"push\", \"-u\", \"origin\", &spec]"));
+            if !argv {
+                return Err(format!(
+                    "push {n} does not pass `&[\"push\", \"-u\", \"origin\", &spec]`"
+                ));
+            }
+        }
+        let (Some(s1), Some(s2)) = (p1.stmt(), p2.stmt()) else {
+            return Err("a push outside a statement".into());
+        };
+        // Exact `Ok` and `PrCreateOutcome` paths: a looser anchor could end section 1 early
+        // and leave a later `?` uncounted.
+        let outcome = |v: Node| {
+            v.kind() == Kind::Call
+                && v.path() == "Ok"
+                && v.arg(0)
+                    .is_some_and(|s| s.kind() == Kind::Struct && s.path() == "PrCreateOutcome")
+        };
+        let returns = scan.nodes().kind(Kind::Return);
+        let ret = returns
+            .iter()
+            .find(|r| r.at().start >= s1.at().end && r.expr().is_some_and(outcome))
+            .filter(|r| r.at().start < p2.at().start)
+            .ok_or("no `return Ok(PrCreateOutcome { .. })` between the pushes")?;
+        let sections = [
+            (1, s1.at().end..ret.at().start),
+            (2, s2.at().end..scan.text().len()),
+        ];
+        for (n, range) in sections {
+            let tries = tries_between(scan, range.start, range.end);
+            if tries != 1 {
+                return Err(format!("section {n} holds {tries} `?`, want 1"));
+            }
+            let locals = scan.nodes().kind(Kind::Local).in_range(range);
+            if !locals.iter().any(|l| l.is("let out = result?;")) {
+                return Err(format!("section {n} holds no `let out = result?;`"));
+            }
+        }
+        Ok(())
     }
 
     #[test]
     fn a_pr_create_returns_nothing_unled_after_either_push() {
-        let body = crate::github::repo_meta::tests::wiring_body(
-            include_str!("pr.rs"),
-            "gh_pr_create_core",
-        );
-        let flat = flat(&body);
-        assert!(post_push_returns_only_the_create(&flat), "{flat}");
+        let name = "gh_pr_create_core";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        let scan = Scan::body(name, &body);
+        assert_eq!(post_push_returns_only_the_create(&scan), Ok(()), "{name}");
         for nth in [0, 1] {
-            let push = flat.match_indices(PUSH_ARGV).nth(nth).unwrap().0;
-            let at = after_push_call(&flat, push).unwrap();
+            let at = push_calls(&scan)[nth].stmt().unwrap().at().end;
             let read = format!(
-                "{} repo_base(repo_path).await?;{}",
-                &flat[..at],
-                &flat[at..]
+                "{}\n    repo_base(repo_path).await?;{}",
+                &body[..at],
+                &body[at..]
             );
+            assert_ne!(read, body);
+            let why = post_push_returns_only_the_create(&Scan::body(name, &read))
+                .expect_err(&format!("{name}: a read after push {nth} must flip"));
             assert!(
-                !post_push_returns_only_the_create(&read),
-                "a read after push {nth} must flip"
+                why.contains(&format!("section {} holds 2", nth + 1)),
+                "{name}: a read after push {nth}: {why}"
+            );
+            // The section's `let` reads whole, so an annotated spelling is not it.
+            let typed = format!(
+                "{}{}",
+                &body[..at],
+                body[at..].replacen("let out = result?;", "let out: GhOutput = result?;", 1)
+            );
+            assert_ne!(typed, body);
+            let why = post_push_returns_only_the_create(&Scan::body(name, &typed)).expect_err(
+                &format!("{name}: an annotated `let out` after push {nth} must flip"),
+            );
+            assert_eq!(
+                why,
+                format!("section {} holds no `let out = result?;`", nth + 1),
+                "{name}"
             );
         }
+        // A `?` directly ahead of the upstream return is still inside section 1.
+        let ret = body.find("return Ok(PrCreateOutcome {").unwrap();
+        let late = format!(
+            "{}repo_base(repo_path).await?;\n            {}",
+            &body[..ret],
+            &body[ret..]
+        );
+        assert_ne!(late, body);
+        let why = post_push_returns_only_the_create(&Scan::body(name, &late))
+            .expect_err(&format!("{name}: a late read must flip"));
+        assert!(why.contains("section 1 holds 2"), "{name}: {why}");
+        // The first push loses `-u`: its argv pin flips alone.
+        let argv = "&[\"push\", \"-u\", \"origin\", &spec]";
+        let untracked = body.replacen(argv, "&[\"push\", \"origin\", &spec]", 1);
+        assert_ne!(untracked, body);
+        let why = post_push_returns_only_the_create(&Scan::body(name, &untracked))
+            .expect_err(&format!("{name}: an untracked push must flip"));
+        assert!(why.contains("push 1 does not pass"), "{name}: {why}");
     }
 
     /// Both `gh api` write helpers map their run's timeout to the generic hedge before the
@@ -2305,27 +2558,53 @@ mod attach_tests {
         let source = include_str!("pr.rs");
         let map =
             "crate::forge::timed_out_write(e, \"GitHub\", crate::forge::LandedWrite::Changed)";
-        let holds = |body: &str, run: &str| {
-            body.matches("timed_out_write(").count() == 1
-                && body
-                    .find(run)
-                    .zip(body.find(map))
-                    .is_some_and(|(r, m)| r < m)
-                && body
-                    .find(map)
-                    .zip(body.find("gh_api_write_result("))
-                    .is_some_and(|(m, x)| m < x)
-        };
+        fn holds(scan: &Scan, run: &str) -> Result<(), String> {
+            let maps = scan.reach("timed_out_write");
+            let Some(map) = maps.first().filter(|_| maps.len() == 1) else {
+                return Err(format!("{} timed_out_write calls, want 1", maps.len()));
+            };
+            let changed = ["e", "\"GitHub\"", "crate::forge::LandedWrite::Changed"];
+            if !(map.kind() == Kind::Call
+                && map.is_named("crate::forge::timed_out_write")
+                && map.args_are(&changed))
+            {
+                return Err(
+                    "the map is not `crate::forge::timed_out_write(e, .., Changed)`".into(),
+                );
+            }
+            let result = scan.reach("gh_api_write_result");
+            if !scan.ordered(&[&scan.calls(run), &maps, &result]) {
+                return Err(format!(
+                    "{run}, the map and gh_api_write_result out of order"
+                ));
+            }
+            Ok(())
+        }
         for (name, run) in [
-            ("run_gh_api_write", "run_gh_raw("),
-            ("run_gh_api_write_json", "run_gh_api_json("),
+            ("run_gh_api_write", "run_gh_raw"),
+            ("run_gh_api_write_json", "run_gh_api_json"),
         ] {
             let body = crate::github::repo_meta::tests::wiring_body(source, name);
-            assert!(holds(&body, run), "{name}: {body}");
-            assert!(
-                !holds(&body.replace(map, "mapped(e)"), run),
-                "{name}: control"
-            );
+            assert_eq!(holds(&Scan::body(name, &body), run), Ok(()), "{name}");
+            let unmapped = body.replace(map, "mapped(e)");
+            assert_ne!(unmapped, body);
+            let why = holds(&Scan::body(name, &unmapped), run)
+                .expect_err(&format!("{name}: an unmapped run must flip"));
+            assert!(why.contains("0 timed_out_write"), "{name}: control: {why}");
+            // The map's path and its argument list each flip alone; a method form fails the
+            // path too, since a method call's path is its name.
+            let posted = map.replace("Changed", "Posted");
+            for (what, to) in [
+                ("path", map.replacen("crate::forge::", "crate::other::", 1)),
+                ("method", map.replacen("crate::forge::", "forge.", 1)),
+                ("args", posted),
+            ] {
+                let mutant = body.replace(map, &to);
+                assert_ne!(mutant, body, "{name}: {what}");
+                let why = holds(&Scan::body(name, &mutant), run)
+                    .expect_err(&format!("{name}: {what} must flip"));
+                assert!(why.contains("the map is not"), "{name}: {what}: {why}");
+            }
         }
     }
 
@@ -2334,28 +2613,59 @@ mod attach_tests {
     /// and the eviction skips only `GhNotFound`, so it reads either form alike.
     #[test]
     fn the_rest_pr_edit_hedges_its_timeout_after_the_eviction() {
-        let body =
-            crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), "gh_pr_edit");
-        let holds = |body: &str| {
-            let Some(map) = body.find("timed_out_write(") else {
-                return false;
+        let name = "gh_pr_edit";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        fn holds(scan: &Scan) -> Result<(), String> {
+            let maps = scan.reach("timed_out_write");
+            let Some(map) = maps.first().filter(|_| maps.len() == 1) else {
+                return Err(format!("{} timed_out_write calls, want 1", maps.len()));
             };
-            body.matches("timed_out_write(").count() == 1
-                && body.find("run_gh_api_write_json(").is_some_and(|w| w < map)
-                && body.find("invalidate_").is_some_and(|e| e < map)
-        };
-        assert!(holds(&body), "{body}");
-        assert!(
-            body.contains("LandedWrite::Saved(\"pull request\")"),
-            "{body}"
-        );
+            if map.kind() != Kind::Call || !map.is_named("timed_out_write") {
+                return Err("the map is not a timed_out_write call".into());
+            }
+            let before = |n: Option<Node>| n.is_some_and(|n| n.at().start < map.at().start);
+            if !before(scan.calls("run_gh_api_write_json").first()) {
+                return Err("the write does not precede the map".into());
+            }
+            let evictions = scan.nodes().kind(Kind::Call);
+            let eviction = evictions
+                .iter()
+                .find(|c| c.name().starts_with("invalidate_"));
+            if !before(eviction) {
+                return Err("the eviction does not precede the map".into());
+            }
+            let saved = scan.calls("LandedWrite::Saved");
+            let noun = saved
+                .iter()
+                .any(|c| c.args().iter().any(|a| a.value() == Some("pull request")));
+            if !noun {
+                return Err("no `LandedWrite::Saved(\"pull request\")`".into());
+            }
+            Ok(())
+        }
+        assert_eq!(holds(&Scan::body(name, &body)), Ok(()), "{name}");
         let moved = body.replacen("timed_out_write(", "mapped(", 1).replacen(
             "invalidate_",
             "timed_out_write(); invalidate_",
             1,
         );
         let deleted = body.replacen("timed_out_write(", "mapped(", 1);
-        assert!(!holds(&moved) && !holds(&deleted), "the controls must flip");
+        let noun = body.replacen("\"pull request\"", "\"issue\"", 1);
+        let map = "crate::forge::timed_out_write(";
+        let longer = body.replacen(map, "crate::forge::xtimed_out_write(", 1);
+        let method = body.replacen(map, "e.timed_out_write(", 1);
+        for (mutant, clause) in [
+            (moved, "the eviction does not precede the map"),
+            (deleted, "0 timed_out_write"),
+            (noun, "Saved"),
+            (longer, "the map is not a timed_out_write call"),
+            (method, "the map is not a timed_out_write call"),
+        ] {
+            assert_ne!(mutant, body);
+            let why = holds(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {clause} must flip"));
+            assert!(why.contains(clause), "{name}: {why}");
+        }
     }
 
     #[test]
@@ -2384,36 +2694,79 @@ mod attach_tests {
     }
 
     /// The created PR's follow-up result reaches `created_outcome` as it came back: no
-    /// `?`, wrapper or early return, so a failed follow-up is Ok with its cause. Read with
-    /// whitespace removed; the bare `followup` (not `followup_error`) may appear only at
-    /// its binding, its one assignment and as `created_outcome`'s last argument.
-    fn followup_reaches_the_outcome(body: &str) -> bool {
-        let flat: String = body.split_whitespace().collect();
-        let Some(at) = flat.find("followup=run_gh(") else {
-            return false;
+    /// `?`, wrapper or early return, so a failed follow-up is Ok with its cause. The bare
+    /// identifier `followup` (not `followup_error`) appears only at its binding, its one
+    /// assignment and as `created_outcome`'s last argument.
+    fn followup_reaches_the_outcome(scan: &Scan) -> Result<(), String> {
+        let locals = scan.nodes().kind(Kind::Local);
+        let binds = locals.filter(|l| {
+            l.pat() == Some(tokens("mut followup")) && l.expr().is_some_and(|e| e.is("Ok(())"))
+        });
+        if binds.len() != 1 {
+            return Err(format!(
+                "{} `let mut followup = Ok(());`, want 1",
+                binds.len()
+            ));
+        }
+        let assigns = scan.nodes().kind(Kind::Assign);
+        let assigns = assigns.filter(|a| a.lhs().is_some_and(|l| l.is("followup")));
+        let Some(assign) = assigns.first().filter(|_| assigns.len() == 1) else {
+            return Err(format!("{} assignments to followup, want 1", assigns.len()));
         };
-        let call = &flat[at..];
-        let call = &call[..call.find(';').unwrap_or(call.len())];
-        let outcome = "crate::attachments::created_outcome(PrRef{number,url},staged.as_ref(),\
-                       failed,followup";
-        let passed = [",)", ")"]
-            .iter()
-            .any(|end| flat.contains(&format!("{outcome}{end}")));
-        call.ends_with(".map(drop)")
-            && flat.contains("letmutfollowup=Ok(());")
-            && passed
-            && flat.matches("followup").count() - flat.matches("followup_").count() == 3
+        let runs = scan.calls("run_gh").within(&assign);
+        let Some(run) = runs.first().filter(|_| runs.len() == 1) else {
+            return Err(format!(
+                "{} run_gh calls in the assignment, want 1",
+                runs.len()
+            ));
+        };
+        if run.path() != "run_gh" {
+            return Err("the follow-up run is not a bare `run_gh`".into());
+        }
+        let chain = run.chain();
+        if run.chain_names() != ["await", "map"]
+            || !chain.get(1).is_some_and(|m| m.args_are(&["drop"]))
+            || chain.last().map(|n| n.at()) != assign.rhs().map(|r| r.at())
+        {
+            return Err("the assignment is not `run_gh(..).await.map(drop)`".into());
+        }
+        let outcomes = scan.calls("crate::attachments::created_outcome");
+        let args = [
+            "PrRef { number, url }",
+            "staged.as_ref()",
+            "failed",
+            "followup",
+        ];
+        if !(outcomes.len() == 1 && outcomes.first().is_some_and(|c| c.args_are(&args))) {
+            return Err("created_outcome does not take `followup` as it came back".into());
+        }
+        // Ahead of the count, which a shadowing `let` also moves, so its control names it.
+        if locals.iter().any(|l| l.pat() == Some(tokens("followup"))) {
+            return Err("a shadowing `let followup`".into());
+        }
+        let bare = scan.idents("followup").len() - scan.idents("followup_").len();
+        if bare != 3 {
+            return Err(format!("`followup` named {bare} times, want 3"));
+        }
+        Ok(())
     }
 
     #[test]
     fn pr_create_followup_failure_is_a_created_outcome() {
-        let body = crate::github::repo_meta::tests::wiring_body(
-            include_str!("pr.rs"),
-            "gh_pr_create_core",
+        let name = "gh_pr_create_core";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        assert_eq!(
+            followup_reaches_the_outcome(&Scan::body(name, &body)),
+            Ok(()),
+            "{name}"
         );
-        assert!(followup_reaches_the_outcome(&body), "{body}");
         let outcome = "    Ok(crate::attachments::created_outcome(";
-        for mutated in [
+        let clauses = [
+            "is not `run_gh(..).await.map(drop)`",
+            "created_outcome does not take",
+            "`followup` named 4 times",
+        ];
+        for (mutated, clause) in [
             body.replacen(".map(drop);", ".map(drop)\n            .map_err(wrap);", 1),
             body.replacen("        followup,\n    )", "        followup?,\n    )", 1),
             body.replacen(
@@ -2421,9 +2774,67 @@ mod attach_tests {
                 &format!("    if followup.is_err() {{\n        return Err(e);\n    }}\n{outcome}"),
                 1,
             ),
-        ] {
+        ]
+        .into_iter()
+        .zip(clauses)
+        {
             assert_ne!(mutated, body);
-            assert!(!followup_reaches_the_outcome(&mutated));
+            let why = followup_reaches_the_outcome(&Scan::body(name, &mutated))
+                .expect_err(&format!("{name}: {clause} must flip"));
+            assert!(why.contains(clause), "{name}: {why}");
+        }
+        // The chain, the assignment's value and the shadowing `let` each flip alone.
+        let shadow =
+            "        let followup = followup;\n    Ok(crate::attachments::created_outcome(";
+        for (what, mutant, clause) in [
+            (
+                "chain",
+                body.replacen(".map(drop);", ".map(drop).into();", 1),
+                "is not `run_gh(..).await.map(drop)`",
+            ),
+            (
+                "value",
+                body.replacen(".map(drop);", ".map(drop) == x;", 1),
+                "is not `run_gh(..).await.map(drop)`",
+            ),
+            (
+                "shadow",
+                body.replacen(outcome, shadow, 1),
+                "a shadowing `let followup`",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{what}");
+            let why = followup_reaches_the_outcome(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
+        // The outcome's segment-aligned path, the bare run, and each "exactly one" pin.
+        for (what, mutant, clause) in [
+            (
+                "outcome path",
+                body.replacen(outcome, "    Ok(crate::other::created_outcome(", 1),
+                "created_outcome does not take",
+            ),
+            (
+                "run path",
+                body.replacen("followup = run_gh(", "followup = gh::run_gh(", 1),
+                "not a bare `run_gh`",
+            ),
+            (
+                "second binding",
+                format!("{body};\n    let mut followup = Ok(());"),
+                "2 `let mut followup = Ok(());`",
+            ),
+            (
+                "second assignment",
+                format!("{body};\n    followup = other"),
+                "2 assignments to followup",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = followup_reaches_the_outcome(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
         }
     }
 
@@ -2682,45 +3093,177 @@ mod attach_tests {
     }
 
     /// The stack memo is evicted after the attempt and before its error propagates.
-    fn evicts_after_the_attempt(body: &str) -> bool {
-        let marker = "invalidate_stack_memo_after(&slug, &result);";
-        body.contains("let result = run_gh_maybe_attached(")
-            && body.find(marker).is_some_and(|at| {
-                body[..at].trim_end().ends_with(".await;")
-                    && body[at..].contains("let out = result?;")
-            })
+    fn evicts_after_the_attempt(scan: &Scan) -> Result<(), String> {
+        let attempts = scan.calls("run_gh_maybe_attached").filter(|c| {
+            c.chain_names() == ["await"]
+                && c.stmt().is_some_and(|s| {
+                    s.kind() == Kind::Local
+                        && s.pat().as_deref() == Some("result")
+                        && s.expr().map(|e| e.at()) == c.chain().last().map(|n| n.at())
+                })
+        });
+        let Some(attempt) = attempts.first().filter(|_| attempts.len() == 1) else {
+            return Err("no one `let result = run_gh_maybe_attached(..).await;`".into());
+        };
+        let evictions = scan.reach("invalidate_stack_memo_after");
+        let Some(evict) = evictions.first().filter(|_| evictions.len() == 1) else {
+            return Err(format!(
+                "{} invalidate_stack_memo_after calls, want 1",
+                evictions.len()
+            ));
+        };
+        if !(evict.kind() == Kind::Call
+            && evict.is_named("invalidate_stack_memo_after")
+            && evict.args_are(&["&slug", "&result"]))
+        {
+            return Err("the eviction is not `invalidate_stack_memo_after(&slug, &result)`".into());
+        }
+        let own = |s: &Node| s.expr().is_some_and(|e| e.at() == evict.at());
+        let Some(stmt) = evict.stmt().filter(own) else {
+            return Err("the eviction is not a statement of its own".into());
+        };
+        if stmt.prev().map(|p| p.at()) != attempt.stmt().map(|s| s.at()) {
+            return Err("the eviction does not directly follow the attempt".into());
+        }
+        let later = scan.nodes().kind(Kind::Local).after(&stmt);
+        if !later.iter().any(|l| l.is("let out = result?;")) {
+            return Err("no `let out = result?;` after the eviction".into());
+        }
+        Ok(())
     }
 
     #[test]
     fn pr_edit_attached_evicts_the_stack_memo_after_the_attempt() {
-        let body = crate::github::repo_meta::tests::wiring_body(
-            include_str!("pr.rs"),
-            "gh_pr_edit_attached",
+        let name = "gh_pr_edit_attached";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        assert_eq!(
+            evicts_after_the_attempt(&Scan::body(name, &body)),
+            Ok(()),
+            "{name}"
         );
-        assert!(evicts_after_the_attempt(&body), "{body}");
         let mutated = body.replacen("    invalidate_stack_memo_after(&slug, &result);\n", "", 1);
         assert_ne!(mutated, body);
-        assert!(!evicts_after_the_attempt(&mutated));
+        let why = evicts_after_the_attempt(&Scan::body(name, &mutated))
+            .expect_err(&format!("{name}: a missing eviction must flip"));
+        assert!(
+            why.contains("0 invalidate_stack_memo_after"),
+            "{name}: {why}"
+        );
+        // A `?` on the attempt, or an initializer that only holds it, has no one attempt.
+        let attempt = "let result = run_gh_maybe_attached(";
+        for (what, mutant) in [
+            ("tried", body.replacen(".await;", ".await?;", 1)),
+            (
+                "wrapped",
+                body.replacen(attempt, "let result = x + run_gh_maybe_attached(", 1),
+            ),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = evicts_after_the_attempt(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains("no one `let result"), "{name}: {what}: {why}");
+        }
+        // The eviction's own statement and its place right after the attempt flip alone.
+        let evict = "    invalidate_stack_memo_after(&slug, &result);\n";
+        for (what, to, clause) in [
+            (
+                "nested",
+                "    drop(invalidate_stack_memo_after(&slug, &result));\n",
+                "not a statement of its own",
+            ),
+            (
+                "apart",
+                "    drop(());\n    invalidate_stack_memo_after(&slug, &result);\n",
+                "does not directly follow",
+            ),
+            (
+                "method",
+                "    x.invalidate_stack_memo_after(&slug, &result);\n",
+                "the eviction is not",
+            ),
+            (
+                "args",
+                "    invalidate_stack_memo_after(&slug, &result, x);\n",
+                "the eviction is not",
+            ),
+            (
+                "longer",
+                "    xinvalidate_stack_memo_after(&slug, &result);\n",
+                "the eviction is not",
+            ),
+        ] {
+            let mutant = body.replacen(evict, to, 1);
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = evicts_after_the_attempt(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
+        // The `let out` reads whole, so an annotated spelling is not it.
+        let typed = body.replacen("let out = result?;", "let out: GhOutput = result?;", 1);
+        assert_ne!(typed, body);
+        let why = evicts_after_the_attempt(&Scan::body(name, &typed))
+            .expect_err(&format!("{name}: an annotated `let out` must flip"));
+        assert_eq!(why, "no `let out = result?;` after the eviction", "{name}");
     }
 
     /// The edit routes never reach the create-side read-back-first heuristics, which
     /// would read a dropped body's old description as "everything posted".
-    fn avoids_create_heuristics(body: &str) -> bool {
-        !body.contains("attach_failed_after(") && !body.contains("partial_failed(")
+    fn avoids_create_heuristics(scan: &Scan) -> Result<(), String> {
+        if !scan.reach("attach_failed_after").is_empty() {
+            return Err("an attach_failed_after call".into());
+        }
+        if !scan.reach("partial_failed").is_empty() {
+            return Err("a partial_failed call".into());
+        }
+        Ok(())
     }
 
     #[test]
     fn attached_pr_edits_settle_through_the_edit_classifier() {
         use crate::github::repo_meta::tests::wiring_body;
         let source = include_str!("pr.rs");
-        let settle = wiring_body(source, "settle_attached_edit");
-        assert!(settle.contains("classify_gh_edit_run("), "{settle}");
-        let edit = wiring_body(source, "gh_pr_edit_attached");
-        assert!(edit.contains("settle_attached_edit("), "{edit}");
-        for body in [settle, edit] {
-            assert!(avoids_create_heuristics(&body), "{body}");
-            let mutated = format!("{body}\n    attach_failed_after(x);");
-            assert!(!avoids_create_heuristics(&mutated));
+        for (name, callee, renamed) in [
+            (
+                "settle_attached_edit",
+                "classify_gh_edit_run(",
+                "classify_run(",
+            ),
+            (
+                "gh_pr_edit_attached",
+                "settle_attached_edit(",
+                "settle_edit(",
+            ),
+        ] {
+            let body = wiring_body(source, name);
+            let calls_through = |body: &str| {
+                let scan = Scan::body(name, body);
+                !scan.calls(callee.trim_end_matches('(')).is_empty()
+            };
+            assert!(calls_through(&body), "{name}: no call of {callee}");
+            let bypass = body.replacen(callee, renamed, 1);
+            assert_ne!(bypass, body);
+            assert!(
+                !calls_through(&bypass),
+                "{name}: the presence control must flip"
+            );
+            let scan = Scan::body(name, &body);
+            assert_eq!(avoids_create_heuristics(&scan), Ok(()), "{}", scan.label());
+            for (mutated, clause) in [
+                (
+                    format!("{body};\n    attach_failed_after(x);"),
+                    "an attach_failed_after call",
+                ),
+                (
+                    format!("{body};\n    x.partial_failed(y);"),
+                    "a partial_failed call",
+                ),
+            ] {
+                assert_ne!(mutated, body, "{name}");
+                let scan = Scan::body(name, &mutated);
+                let why = avoids_create_heuristics(&scan)
+                    .expect_err(&format!("{}: {clause} must flip", scan.label()));
+                assert!(why.contains(clause), "{}: {why}", scan.label());
+            }
         }
     }
 
@@ -11932,6 +12475,7 @@ mod tests {
     use crate::github::test_support::{
         gh_output, ANSWERED_STDERR, HELD_REST_STDERR, NOT_FOUND_STDERR,
     };
+    use crate::source_scan::{tokens, Kind, Node, Scan};
 
     #[test]
     fn forge_user_list_github_reviewers_drop_the_excluded_login() {
@@ -12162,17 +12706,111 @@ mod tests {
     fn viewer_login_routes_keep_timeouts_and_fork_freshness() {
         use crate::github::repo_meta::tests::wiring_body;
         let source = include_str!("pr.rs");
-        let body = |name: &str| wiring_body(source, name);
-        assert!(body("gh_viewer_login").contains("viewer_login_core(None, GH_TIMEOUT)"));
-        assert!(body("current_login")
-            .contains("viewer_login_core(Some(repo_path), GH_NETWORK_TIMEOUT)"));
-        assert!(body("gh_pr_comments_paginated")
-            .contains("viewer_login_core(Some(repo_path), GH_TIMEOUT)"));
-        let fresh = body("gh_viewer_login_fresh");
-        assert!(fresh.contains("run_gh(None,"));
-        assert!(!fresh.contains("viewer_login_core"));
-        let fork = wiring_body(include_str!("../forge/github.rs"), "fork_repo");
-        assert!(fork.contains("gh_viewer_login_fresh().await?"));
+        fn core_with(scan: &Scan, args: &[&str]) -> Result<(), String> {
+            let calls = scan.calls("viewer_login_core");
+            let found = calls.iter().any(|c| c.args_are(args));
+            if !found {
+                return Err(format!("no `viewer_login_core({})`", args.join(", ")));
+            }
+            Ok(())
+        }
+        fn fresh_reads(scan: &Scan) -> Result<(), String> {
+            let runs = scan.calls("run_gh");
+            let plain = runs
+                .iter()
+                .any(|c| c.args().len() > 1 && c.arg(0).is_some_and(|a| a.is("None")));
+            if !plain {
+                return Err("no `run_gh(None, ..)`".into());
+            }
+            if !scan.idents("viewer_login_core").is_empty() {
+                return Err("a viewer_login_core mention".into());
+            }
+            Ok(())
+        }
+        fn fork_reads_fresh(scan: &Scan) -> Result<(), String> {
+            let calls = scan.calls("gh_viewer_login_fresh");
+            let found = calls.iter().any(|c| {
+                let chain = c.chain_names();
+                c.args().is_empty() && chain.len() >= 2 && chain[0] == "await" && chain[1] == "?"
+            });
+            if !found {
+                return Err("no `gh_viewer_login_fresh().await?`".into());
+            }
+            Ok(())
+        }
+        let fork_source = include_str!("../forge/github.rs");
+        type Check = fn(&Scan) -> Result<(), String>;
+        let rows: [(&str, &str, Check, (&str, &str)); 5] = [
+            (
+                "gh_viewer_login",
+                source,
+                |s| core_with(s, &["None", "GH_TIMEOUT"]),
+                (
+                    "viewer_login_core(None, GH_TIMEOUT)",
+                    "viewer_login_core(None, GH_NETWORK_TIMEOUT)",
+                ),
+            ),
+            (
+                "current_login",
+                source,
+                |s| core_with(s, &["Some(repo_path)", "GH_NETWORK_TIMEOUT"]),
+                (
+                    "viewer_login_core(Some(repo_path), GH_NETWORK_TIMEOUT)",
+                    "viewer_login_core(Some(repo_path), GH_TIMEOUT)",
+                ),
+            ),
+            (
+                "gh_pr_comments_paginated",
+                source,
+                |s| core_with(s, &["Some(repo_path)", "GH_TIMEOUT"]),
+                (
+                    "viewer_login_core(Some(repo_path), GH_TIMEOUT)",
+                    "viewer_login_core(None, GH_TIMEOUT)",
+                ),
+            ),
+            (
+                "gh_viewer_login_fresh",
+                source,
+                fresh_reads,
+                ("run_gh(None,", "run_gh(Some(repo_path),"),
+            ),
+            (
+                "fork_repo",
+                fork_source,
+                fork_reads_fresh,
+                ("gh_viewer_login_fresh()", "gh_viewer_login()"),
+            ),
+        ];
+        for (name, file, holds, (from, to)) in rows {
+            let body = wiring_body(file, name);
+            assert_eq!(holds(&Scan::body(name, &body)), Ok(()), "{name}");
+            let mutant = body.replacen(from, to, 1);
+            assert_ne!(mutant, body, "{name}");
+            let why = holds(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: the control must flip"));
+            assert!(why.starts_with("no `"), "{name}: {why}");
+        }
+        // The fresh read's one-argument run and a mention of the cached core each flip alone.
+        let name = "gh_viewer_login_fresh";
+        let body = wiring_body(source, name);
+        let run = "run_gh(None, &[\"api\", \"user\", \"-q\", \".login\"], GH_TIMEOUT)";
+        for (what, mutant, clause) in [
+            (
+                "one argument",
+                body.replacen(run, "run_gh(None)", 1),
+                "no `run_gh(None, ..)`",
+            ),
+            (
+                "core named",
+                format!("{body};\n    let _ = viewer_login_core;"),
+                "a viewer_login_core mention",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = fresh_reads(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
     }
 
     #[test]
@@ -12723,23 +13361,37 @@ mod tests {
     #[test]
     fn github_publish_guards_precede_the_network_existing_origin() {
         use crate::github::repo_meta::tests::wiring_body;
-        fn guards_precede(body: &str) -> bool {
-            let (Some(name), Some(preflight), Some(network)) = (
-                body.find("name.is_empty()"),
-                body.find("gh_publish_preflight(&repo_path).await?"),
-                body.find("run_gh("),
-            ) else {
-                return false;
-            };
-            // The preflight is the very next statement after the name check's block, so
-            // no gh-reaching helper can slip in ahead of it.
-            let Some(close) = body[name..].find("\n    }\n").map(|i| name + i + 7) else {
-                return false;
-            };
-            let adjacent = body[close..]
-                .trim_start()
-                .starts_with("let branch = gh_publish_preflight(&repo_path).await?;");
-            adjacent && name < preflight && preflight < network && !body.contains("\"--push\"")
+        fn guards_precede(scan: &Scan) -> Result<(), String> {
+            // The first `is_empty` on a name (a path or field whose name ends with `name`)
+            // anchors the check; the preflight orders are measured from its receiver.
+            let tests = scan.methods("is_empty");
+            let check = tests.iter().find(|m| {
+                m.receiver().is_some_and(|r| {
+                    matches!(r.kind(), Kind::Path | Kind::Field) && r.name().ends_with("name")
+                })
+            });
+            let check = check.ok_or("no `name.is_empty()`")?;
+            // The preflight is the very next statement after the name check's, so no
+            // gh-reaching helper can slip in ahead of it.
+            let next = check.stmt().and_then(|s| s.next());
+            let preflight =
+                next.filter(|l| l.is("let branch = gh_publish_preflight(&repo_path).await?;"));
+            let preflight = preflight.ok_or("the name check is not followed by the preflight")?;
+            let earlier = scan.reach("gh_publish_preflight");
+            if earlier.iter().any(|p| p.at().start < check.at().start) {
+                return Err("a preflight call before the name check".into());
+            }
+            let networks = scan.reach("run_gh");
+            if networks
+                .first()
+                .is_none_or(|n| n.at().start < preflight.at().end)
+            {
+                return Err("a gh call before the preflight".into());
+            }
+            if scan.lits().iter().any(|l| l.value() == Some("--push")) {
+                return Err("a \"--push\" literal".into());
+            }
+            Ok(())
         }
         fn inserted_before(body: &str, needle: &str, line: &str) -> String {
             let mut out = Vec::new();
@@ -12769,15 +13421,30 @@ mod tests {
             out.join("\n")
         }
         let source = include_str!("pr.rs");
-        let body = wiring_body(source, "gh_publish_repo");
-        assert!(guards_precede(&body), "{body}");
+        let name = "gh_publish_repo";
+        let body = wiring_body(source, name);
+        assert_eq!(guards_precede(&Scan::body(name, &body)), Ok(()), "{name}");
+        let adjacency = "not followed by the preflight";
         let mutants = [
-            ("preflight deleted", without(&body, "gh_publish_preflight(")),
+            (
+                "preflight deleted",
+                without(&body, "gh_publish_preflight("),
+                adjacency,
+            ),
             (
                 "preflight after the create",
-                moved_after(&body, "gh_publish_preflight(", "&args, GH_NETWORK_TIMEOUT"),
+                moved_after(
+                    &body,
+                    "gh_publish_preflight(",
+                    ".map_err(|e| gh_publish_create_error(name, e))?;",
+                ),
+                adjacency,
             ),
-            ("name check deleted", without(&body, "name.is_empty()")),
+            (
+                "name check deleted",
+                body.replacen("name.is_empty() || ", "", 1),
+                "no `name.is_empty()`",
+            ),
             (
                 "a statement before the preflight",
                 inserted_before(
@@ -12785,26 +13452,184 @@ mod tests {
                     "gh_publish_preflight(",
                     "    gh_wrapper(&repo_path).await?;",
                 ),
+                adjacency,
             ),
         ];
-        for (what, mutant) in mutants {
-            assert_ne!(mutant, body, "{what}: the mutation changed nothing");
-            assert!(!guards_precede(&mutant), "{what}");
+        for (what, mutant, clause) in mutants {
+            assert_ne!(mutant, body, "{name}: {what}: the mutation changed nothing");
+            let why = guards_precede(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
         }
-        let preflight = wiring_body(source, "gh_publish_preflight");
-        let branch = preflight.find("publish_branch(repo_path).await?").unwrap();
-        let origin = preflight
-            .find("refuse_existing_origin(repo_path).await?")
-            .unwrap();
-        assert!(branch < origin, "{preflight}");
-        let push = wiring_body(source, "gh_publish_push");
-        assert!(push.contains("publish_refspec(branch)"), "{push}");
-        assert!(push.contains("NETWORK_TIMEOUT") && !push.contains("GH_NETWORK_TIMEOUT"));
-        assert!(
-            push.contains("run_git_mutating_with_creds_for_branch(")
-                && push.contains("NETWORK_TIMEOUT,\n            branch,\n        )"),
-            "the push re-checks the published branch at spawn: {push}"
+        // Each order flips with adjacency intact: a gh call inside the name check, a
+        // preflight ahead of it, and a preflight inside its condition ahead of the name.
+        let refusal = "        return Err(AppError::InvalidArgument(";
+        let gh_early = "        run_gh(None, &[], t).await?;";
+        let preflight = "gh_publish_preflight(&repo_path).await?";
+        let in_cond = format!("if {preflight}.is_empty() || name.is_empty() || ");
+        for (what, mutant, clause) in [
+            (
+                "a gh call in the name check",
+                inserted_before(&body, refusal, gh_early),
+                "a gh call before the preflight",
+            ),
+            (
+                "a preflight ahead of the name check",
+                inserted_before(
+                    &body,
+                    "    let name = name.trim();",
+                    &format!("    {preflight};"),
+                ),
+                "a preflight call before the name check",
+            ),
+            (
+                "a preflight in the condition",
+                body.replacen("if name.is_empty() || ", &in_cond, 1),
+                "a preflight call before the name check",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = guards_precede(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
+
+        // Adjacency, the preflight's whole `let` and the `--push` literal each flip alone.
+        for (what, mutant, clause) in [
+            (
+                "a gap before the preflight",
+                inserted_before(&body, "gh_publish_preflight(", "    let pause = ();"),
+                "not followed by the preflight",
+            ),
+            (
+                "an annotated preflight",
+                body.replacen(
+                    "let branch = gh_publish_preflight(",
+                    "let branch: String = gh_publish_preflight(",
+                    1,
+                ),
+                "not followed by the preflight",
+            ),
+            (
+                "a --push flag",
+                format!("{body};\n    args.push(\"--push\")"),
+                "\"--push\" literal",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = guards_precede(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
+        fn preflight_orders_guards(scan: &Scan) -> Result<(), String> {
+            let guard = |n: &Node| n.args_are(&["repo_path"]) && n.chain_names() == ["await", "?"];
+            let branch = scan.calls("publish_branch").first().filter(guard);
+            let branch = branch.ok_or("no `publish_branch(repo_path).await?`")?;
+            let origin = scan.reach("refuse_existing_origin").first().filter(|n| {
+                n.kind() == Kind::Call && n.is_named("refuse_existing_origin") && guard(n)
+            });
+            let origin = origin.ok_or("no `refuse_existing_origin(repo_path).await?` first")?;
+            if branch.at().start >= origin.at().start {
+                return Err("the origin guard runs before the branch read".into());
+            }
+            Ok(())
+        }
+        let name = "gh_publish_preflight";
+        let preflight = wiring_body(source, name);
+        assert_eq!(
+            preflight_orders_guards(&Scan::body(name, &preflight)),
+            Ok(()),
+            "{name}"
         );
+        let read = "let branch = crate::git::remote::publish_branch(repo_path).await?;";
+        let guard = "crate::git::remote::refuse_existing_origin(repo_path).await?;";
+        let unguarded = preflight.replacen(
+            "refuse_existing_origin(repo_path).await?",
+            "refuse_existing_origin(repo_path).await",
+            1,
+        );
+        let swapped = preflight
+            .replacen(read, "READ_SLOT", 1)
+            .replacen(guard, read, 1)
+            .replacen("READ_SLOT", guard, 1);
+        // The first origin guard in reach is the one read: an earlier method or longer name
+        // is no guard.
+        let early = |line: &str| preflight.replacen(read, &format!("{read}\n    {line}"), 1);
+        let method = early("x.refuse_existing_origin(repo_path).await?;");
+        let longer = early("xrefuse_existing_origin(repo_path).await?;");
+        for (mutant, clause) in [
+            (unguarded, "no `refuse"),
+            (swapped, "runs before"),
+            (
+                method,
+                "no `refuse_existing_origin(repo_path).await?` first",
+            ),
+            (
+                longer,
+                "no `refuse_existing_origin(repo_path).await?` first",
+            ),
+        ] {
+            assert_ne!(mutant, preflight, "{name}");
+            let why = preflight_orders_guards(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {clause} must flip"));
+            assert!(why.contains(clause), "{name}: {why}");
+        }
+
+        fn push_rechecks_branch(scan: &Scan) -> Result<(), String> {
+            let specs = scan.calls("publish_refspec");
+            if !specs.iter().any(|c| c.args_are(&["branch"])) {
+                return Err("no `publish_refspec(branch)`".into());
+            }
+            if !scan.idents("GH_NETWORK_TIMEOUT").is_empty() {
+                return Err("a GH_NETWORK_TIMEOUT".into());
+            }
+            if scan.paths("NETWORK_TIMEOUT").is_empty() {
+                return Err("no NETWORK_TIMEOUT".into());
+            }
+            let pushes = scan.calls("run_git_mutating_with_creds_for_branch");
+            let Some(push) = pushes.first().filter(|_| pushes.len() == 1) else {
+                return Err(format!("{} pushes, want 1", pushes.len()));
+            };
+            let n = push.args().len();
+            let tail = n >= 2
+                && push.arg(n - 2).is_some_and(|a| a.is("NETWORK_TIMEOUT"))
+                && push.last_arg().is_some_and(|a| a.is("branch"));
+            if !tail {
+                return Err("the push does not end with `NETWORK_TIMEOUT, branch`".into());
+            }
+            Ok(())
+        }
+        let name = "gh_publish_push";
+        let push = wiring_body(source, name);
+        assert_eq!(
+            push_rechecks_branch(&Scan::body(name, &push)),
+            Ok(()),
+            "{name}: the push re-checks the published branch at spawn"
+        );
+        let gh_timeout = push.replacen("NETWORK_TIMEOUT,", "GH_NETWORK_TIMEOUT,", 1);
+        let unpinned = push.replacen(
+            "            branch,\n        )",
+            "            name,\n        )",
+            1,
+        );
+        // The timeout must be the second-to-last argument, not just present.
+        let spaced = push.replacen(
+            "            NETWORK_TIMEOUT,\n",
+            "            NETWORK_TIMEOUT,\n            extra,\n",
+            1,
+        );
+        let second = format!("{push};\n    run_git_mutating_with_creds_for_branch(x)");
+        for (mutant, clause) in [
+            (gh_timeout, "GH_NETWORK"),
+            (unpinned, "does not end"),
+            (spaced, "does not end"),
+            (second, "2 pushes, want 1"),
+        ] {
+            assert_ne!(mutant, push, "{name}");
+            let why = push_rechecks_branch(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {clause} must flip"));
+            assert!(why.contains(clause), "{name}: {why}");
+        }
     }
 
     /// The three blobs `gh pr merge` writes to stderr when it refuses, assembled from
@@ -14378,33 +15203,54 @@ mod tests {
     }
 
     /// The Closed route's first return after its read hands that read's flag on.
-    fn closed_route_reports_capped(body: &str) -> bool {
-        let bind = "let (mut prs, capped) = gh_closed_pr_list(";
-        let Some(at) = body.find(bind) else {
-            return false;
-        };
-        body[at..]
-            .split("return ")
-            .nth(1)
-            .is_some_and(|ret| ret.starts_with("Ok((prs, capped));"))
+    fn closed_route_reports_capped(scan: &Scan) -> Result<(), String> {
+        let reads = scan.calls("gh_closed_pr_list");
+        let bind = reads.first().and_then(|c| {
+            c.stmt().filter(|s| {
+                s.kind() == Kind::Local
+                    && s.pat() == Some(tokens("(mut prs, capped)"))
+                    && s.expr().is_some_and(|e| e.at().start == c.at().start)
+            })
+        });
+        let bind = bind.ok_or("the Closed read is not bound to `(mut prs, capped)`")?;
+        let returns = scan.nodes().kind(Kind::Return).after(&bind);
+        let first = returns.first().and_then(|r| r.expr());
+        if !first.is_some_and(|v| v.is("Ok((prs, capped))")) {
+            return Err("the first return after the read does not hand `capped` on".into());
+        }
+        Ok(())
     }
 
     /// No seam reaches `gh_pr_list_page` without spawning gh, so its Closed route is
     /// pinned by shape.
     #[test]
     fn gh_pr_list_page_reports_the_closed_list_cap() {
-        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let body = flat(&crate::github::repo_meta::tests::wiring_body(
-            include_str!("pr.rs"),
-            "gh_pr_list_page",
-        ));
-        assert!(closed_route_reports_capped(&body), "{body}");
-        let dropped = body.replacen("return Ok((prs, capped));", "return Ok((prs, false));", 1);
-        assert_ne!(dropped, body);
-        assert!(!closed_route_reports_capped(&dropped));
-        let unbound = body.replacen("let (mut prs, capped) =", "let (mut prs, _) =", 1);
-        assert_ne!(unbound, body);
-        assert!(!closed_route_reports_capped(&unbound));
+        let name = "gh_pr_list_page";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        let holds = |text: &str| closed_route_reports_capped(&Scan::body(name, text));
+        assert_eq!(holds(&body), Ok(()), "{name}");
+        let bind = "let (mut prs, capped) = gh_closed_pr_list(";
+        for (what, mutant, clause) in [
+            (
+                "dropped",
+                body.replacen("return Ok((prs, capped));", "return Ok((prs, false));", 1),
+                "first return",
+            ),
+            (
+                "unbound",
+                body.replacen("let (mut prs, capped) =", "let (mut prs, _) =", 1),
+                "not bound",
+            ),
+            (
+                "wrapped",
+                body.replacen(bind, "let (mut prs, capped) = x + gh_closed_pr_list(", 1),
+                "not bound",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = holds(&mutant).expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
     }
 
     #[tokio::test]
@@ -14585,20 +15431,55 @@ mod tests {
     fn the_rest_pr_edit_sends_its_text_as_a_json_body() {
         use crate::github::repo_meta::tests::wiring_body;
         let source = include_str!("pr.rs");
-        let flat = |name: &str| {
-            let body = wiring_body(source, name);
-            body.split_whitespace().collect::<Vec<_>>().join(" ")
+        let no_argv_text = |text: &str| {
+            let scan = Scan::body("gh_pr_edit", text);
+            let lits = scan.lits();
+            let found = lits
+                .iter()
+                .any(|l| l.value().is_some_and(|v| v == "-f" || v.contains("body=")));
+            !found
         };
-        let no_argv_text = |body: &str| !body.contains("\"-f\"") && !body.contains("body=");
-        let edit = flat("gh_pr_edit");
-        assert!(no_argv_text(&edit), "{edit}");
+        let edit = wiring_body(source, "gh_pr_edit");
+        assert!(no_argv_text(&edit), "gh_pr_edit");
         let restored = edit.replacen("let payload", "let f = [\"-f\"]; let payload", 1);
-        assert!(!no_argv_text(&restored), "the control must flip");
+        assert_ne!(restored, edit);
+        assert!(
+            !no_argv_text(&restored),
+            "gh_pr_edit: the control must flip"
+        );
 
-        let write = flat("run_gh_api_write_json");
-        assert!(write.contains("run_gh_api_json("), "{write}");
-        assert!(write.contains("gh_api_write_result("), "{write}");
-        assert!(!write.contains("gh_output_ok("), "{write}");
+        let name = "run_gh_api_write_json";
+        let both_streams = |text: &str| -> Result<(), String> {
+            let scan = Scan::body(name, text);
+            if scan.calls("run_gh_api_json").is_empty() {
+                return Err("no run_gh_api_json call".into());
+            }
+            if scan.calls("gh_api_write_result").is_empty() {
+                return Err("no gh_api_write_result call".into());
+            }
+            if !scan.reach("gh_output_ok").is_empty() {
+                return Err("a gh_output_ok call".into());
+            }
+            Ok(())
+        };
+        let write = wiring_body(source, name);
+        assert_eq!(both_streams(&write), Ok(()), "{name}");
+        for (what, mutant, clause) in [
+            (
+                "stderr only",
+                write.replacen("gh_api_write_result(out)", "gh_output_ok(out)", 1),
+                "no gh_api_write_result call",
+            ),
+            (
+                "an exit-only read beside",
+                format!("{write};\n    x.gh_output_ok(out)"),
+                "a gh_output_ok call",
+            ),
+        ] {
+            assert_ne!(mutant, write, "{name}: {what}");
+            let why = both_streams(&mutant).expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
     }
 
     /// The three GraphQL edits send `{"query": DOC, "variables": {"id", "body"}}` on
@@ -14633,9 +15514,24 @@ mod tests {
             "EDIT_REVIEW_COMMENT_MUTATION",
             "REPLY_THREAD_MUTATION",
         ];
-        let sends_only = |body: &str, own: &str| {
-            docs.iter()
-                .all(|d| body.contains(&format!("id_body_input({d},")) == (*d == own))
+        let sends_only = |name: &str, body: &str, own: &str| -> Result<(), String> {
+            let scan = Scan::body(name, body);
+            let sends = scan.calls("id_body_input");
+            let sends_own = sends
+                .iter()
+                .any(|c| c.args().len() > 1 && c.arg(0).is_some_and(|a| a.is(own)));
+            if !sends_own {
+                return Err(format!("no `id_body_input({own}, ..)`"));
+            }
+            let reached = scan.reach("id_body_input");
+            let others = docs
+                .iter()
+                .filter(|d| **d != own)
+                .any(|d| reached.iter().any(|c| c.arg(0).is_some_and(|a| a.is(d))));
+            if others {
+                return Err("another edit's document".into());
+            }
+            Ok(())
         };
         let rows = [
             ("edit_comment", "EDIT_COMMENT_MUTATION"),
@@ -14644,17 +15540,31 @@ mod tests {
         ];
         for (name, own) in rows {
             let body = wiring_body(source, name);
-            assert!(sends_only(&body, own), "{name}: {body}");
+            assert_eq!(sends_only(name, &body, own), Ok(()), "{name}");
         }
-        let swapped = wiring_body(source, "edit_comment").replacen(
-            "EDIT_COMMENT_MUTATION",
-            "EDIT_REVIEW_COMMENT_MUTATION",
-            1,
-        );
+        let body = wiring_body(source, "edit_comment");
+        let swapped = body.replacen("EDIT_COMMENT_MUTATION", "EDIT_REVIEW_COMMENT_MUTATION", 1);
+        assert_ne!(swapped, body, "edit_comment");
+        let why = sends_only("edit_comment", &swapped, "EDIT_COMMENT_MUTATION")
+            .expect_err("edit_comment: a swapped constant must flip");
         assert!(
-            !sends_only(&swapped, "EDIT_COMMENT_MUTATION"),
-            "a swapped constant must flip"
+            why.contains("no `id_body_input(EDIT_COMMENT_MUTATION"),
+            "edit_comment: {why}"
         );
+        // Another edit's document anywhere flips alone, a one-argument method form included.
+        for other in [
+            "id_body_input(EDIT_REVIEW_COMMENT_MUTATION, id, body)",
+            "x.id_body_input(REPLY_THREAD_MUTATION)",
+        ] {
+            let mutant = format!("{body};\n    {other}");
+            assert_ne!(mutant, body, "edit_comment: {other}");
+            let why = sends_only("edit_comment", &mutant, "EDIT_COMMENT_MUTATION")
+                .expect_err(&format!("edit_comment: {other} must flip"));
+            assert!(
+                why.contains("another edit's document"),
+                "edit_comment: {other}: {why}"
+            );
+        }
         assert!(super::EDIT_COMMENT_MUTATION.contains("{updateIssueComment("));
         assert!(super::EDIT_REVIEW_COMMENT_MUTATION.contains("{updatePullRequestReviewComment("));
         assert!(super::REPLY_THREAD_MUTATION.contains("{addPullRequestReviewThreadReply("));
@@ -14667,26 +15577,56 @@ mod tests {
         use crate::github::repo_meta::tests::wiring_body;
         let source = include_str!("pr.rs");
         let source = source.split("\nmod tests {").next().unwrap();
-        let sends_json = |body: &str| {
-            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-            flat.contains("&GRAPHQL_INPUT_ARGS")
-                && flat.contains("run_gh_input(")
-                && !flat.contains("\"-f\"")
-                && !flat.contains("body=")
-                && !flat.contains("run_gh(")
-                && flat.matches("timed_out_write(").count() == 1
-        };
+        fn sends_json(scan: &Scan) -> Result<(), String> {
+            let inputs = scan.calls("run_gh_input");
+            if !inputs
+                .iter()
+                .any(|c| c.arg(1).is_some_and(|a| a.is("&GRAPHQL_INPUT_ARGS")))
+            {
+                return Err("no `run_gh_input(_, &GRAPHQL_INPUT_ARGS, ..)`".into());
+            }
+            let lits = scan.lits();
+            if lits
+                .iter()
+                .any(|l| l.value().is_some_and(|v| v == "-f" || v.contains("body=")))
+            {
+                return Err("a `-f` or `body=` literal".into());
+            }
+            if !scan.reach("run_gh").is_empty() {
+                return Err("a run_gh call".into());
+            }
+            let maps = scan.reach("timed_out_write").len();
+            if maps != 1 {
+                return Err(format!("{maps} timed_out_write calls, want 1"));
+            }
+            Ok(())
+        }
         for name in [
             "edit_comment",
             "edit_review_comment",
             "gh_pr_reply_review_thread",
         ] {
             let body = wiring_body(source, name);
-            assert!(sends_json(&body), "{name}: {body}");
+            assert_eq!(sends_json(&Scan::body(name, &body)), Ok(()), "{name}");
             let argv = format!(
-                "{body}\nrun_gh(Some(repo_path), &[\"-f\", &format!(\"body={{body}}\")], t)"
+                "{body};\n    run_gh(Some(repo_path), &[\"-f\", &format!(\"body={{body}}\")], t)"
             );
-            assert!(!sends_json(&argv), "{name}: an argv field must flip");
+            let retry = format!("{body};\n    retry_run_gh(x)");
+            // The constant moved off the call, still named elsewhere in the body.
+            let off_call = format!(
+                "{};\n    let _ = &GRAPHQL_INPUT_ARGS;",
+                body.replacen("&GRAPHQL_INPUT_ARGS,", "&other,", 1)
+            );
+            for (what, mutant, clause) in [
+                ("an argv field", argv, "literal"),
+                ("a prefixed run_gh", retry, "a run_gh call"),
+                ("the argv off the call", off_call, "no `run_gh_input("),
+            ] {
+                assert_ne!(mutant, body, "{name}: {what}");
+                let why = sends_json(&Scan::body(name, &mutant))
+                    .expect_err(&format!("{name}: {what} must flip"));
+                assert!(why.contains(clause), "{name}: {what}: {why}");
+            }
         }
     }
 
@@ -14706,35 +15646,138 @@ mod tests {
         let source = include_str!("pr.rs");
         let source = source.split("\nmod tests {").next().unwrap();
         // Empty text runs the plain call; any other text takes the flag and stdin.
-        let one_choke_point = |body: &str| {
-            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-            flat.contains(
-                "if text.is_empty() { return run_gh(Some(repo_path), args, GH_NETWORK_TIMEOUT)\
-                 .await; } let argv = text_flag_argv(args, flag, text); \
-                 run_gh_input(Some(repo_path), &argv, text, GH_NETWORK_TIMEOUT).await",
-            )
-        };
-        let helper = wiring_body(source, "run_gh_text_write");
-        assert!(one_choke_point(&helper), "{helper}");
-        let bypass = helper.replacen("text_flag_argv(args, flag, text)", "args.to_vec()", 1);
-        assert!(!one_choke_point(&bypass), "a flagless stdin arm must flip");
-        let inverted = helper.replacen("if text.is_empty()", "if !text.is_empty()", 1);
-        assert!(!one_choke_point(&inverted), "an inverted guard must flip");
+        fn one_choke_point(scan: &Scan) -> Result<(), String> {
+            let guard = "if text.is_empty() { return run_gh(Some(repo_path), args, \
+                         GH_NETWORK_TIMEOUT).await; }";
+            let stdin = "run_gh_input(Some(repo_path), &argv, text, GH_NETWORK_TIMEOUT).await";
+            let stmts = scan.stmts();
+            let s1 = stmts.iter().find(|s| {
+                s.expr()
+                    .is_some_and(|e| e.kind() == Kind::If && e.is(guard))
+            });
+            let s1 = s1.ok_or("no body statement `if text.is_empty() { return run_gh(..) }`")?;
+            let s2 = s1.next().filter(|s| {
+                s.kind() == Kind::Local
+                    && s.pat().as_deref() == Some("argv")
+                    && s.expr()
+                        .is_some_and(|e| e.is("text_flag_argv(args, flag, text)"))
+            });
+            let s2 = s2.ok_or("the guard is not followed by `let argv = text_flag_argv(..);`")?;
+            let tail = s2.next().filter(|s| !s.has_semi());
+            if !tail.is_some_and(|s| s.expr().is_some_and(|e| e.is(stdin))) {
+                return Err("the argv is not followed by the tail `run_gh_input(..).await`".into());
+            }
+            Ok(())
+        }
+        let name = "run_gh_text_write";
+        let helper = wiring_body(source, name);
+        assert_eq!(
+            one_choke_point(&Scan::body(name, &helper)),
+            Ok(()),
+            "{name}"
+        );
+        let no_guard = "no body statement";
+        let no_argv = "not followed by `let argv";
+        for (what, mutant, clause) in [
+            (
+                "a flagless stdin arm",
+                helper.replacen("text_flag_argv(args, flag, text)", "args.to_vec()", 1),
+                no_argv,
+            ),
+            (
+                "an inverted guard",
+                helper.replacen("if text.is_empty()", "if !text.is_empty()", 1),
+                no_guard,
+            ),
+            (
+                "a statement between the guard and the argv",
+                helper.replacen(
+                    "    let argv = text_flag_argv(",
+                    "    let pause = ();\n    let argv = text_flag_argv(",
+                    1,
+                ),
+                no_argv,
+            ),
+            (
+                "a stdin run that is no tail",
+                format!("{helper};\n    todo!()"),
+                "not followed by the tail",
+            ),
+            (
+                "the three statements in an inner block",
+                format!(
+                    "{}\n    }}",
+                    helper.replacen(
+                        "    if text.is_empty() {",
+                        "    {\n    if text.is_empty() {",
+                        1
+                    )
+                ),
+                no_guard,
+            ),
+        ] {
+            assert_ne!(mutant, helper, "{name}: {what}");
+            let why = one_choke_point(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
 
-        let on_stdin = |body: &str| {
-            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-            flat.contains("run_gh_text_write(")
-                && flat.contains("\"--body-file\", body.trim())")
-                && !flat.contains("\"--body\"")
-                && !flat.contains("run_gh(")
-                && flat.matches("timed_out_write(").count() == 1
-        };
-        let review = wiring_body(source, "gh_pr_review");
-        assert!(on_stdin(&review), "{review}");
-        let argv = format!("{review}\nargs.push(\"--body\"); run_gh(Some(&repo_path), &args, t)");
-        assert!(!on_stdin(&argv), "an argv body must flip");
-        let untrimmed = review.replacen("body.trim()", "body", 1);
-        assert!(!on_stdin(&untrimmed), "an untrimmed body must flip");
+        fn on_stdin(scan: &Scan) -> Result<(), String> {
+            let writes = scan.calls("run_gh_text_write");
+            let Some(write) = writes.first().filter(|_| writes.len() == 1) else {
+                return Err(format!("{} run_gh_text_write calls, want 1", writes.len()));
+            };
+            let piped = write.args().len() == 4
+                && write.arg(2).and_then(|a| a.value()) == Some("--body-file")
+                && write.arg(3).is_some_and(|a| a.is("body.trim()"));
+            if !piped {
+                return Err("the write does not end with `\"--body-file\", body.trim()`".into());
+            }
+            if scan.lits().iter().any(|l| l.value() == Some("--body")) {
+                return Err("a \"--body\" literal".into());
+            }
+            if !scan.reach("run_gh").is_empty() {
+                return Err("a run_gh call".into());
+            }
+            let maps = scan.reach("timed_out_write").len();
+            if maps != 1 {
+                return Err(format!("{maps} timed_out_write calls, want 1"));
+            }
+            Ok(())
+        }
+        let name = "gh_pr_review";
+        let review = wiring_body(source, name);
+        assert_eq!(on_stdin(&Scan::body(name, &review)), Ok(()), "{name}");
+        let argv = format!(
+            "{review};\n    args.push(\"--body\");\n    run_gh(Some(&repo_path), &args, t)"
+        );
+        let second = format!(
+            "{review};\n    run_gh_text_write(&repo_path, &args, \"--body-file\", body.trim())"
+        );
+        for (what, mutant, clause) in [
+            ("an argv body", argv, "\"--body\" literal"),
+            (
+                "an untrimmed body",
+                review.replacen("body.trim()", "body", 1),
+                "does not end",
+            ),
+            (
+                "a fifth argument",
+                review.replacen("body.trim()", "body.trim(), extra", 1),
+                "does not end",
+            ),
+            ("a second write", second, "2 run_gh_text_write calls"),
+            (
+                "a method-form run_gh",
+                format!("{review};\n    x.run_gh(y)"),
+                "a run_gh call",
+            ),
+        ] {
+            assert_ne!(mutant, review, "{name}: {what}");
+            let why = on_stdin(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
     }
 
     /// gh puts only the top-level message on stderr and the REASON in the body's
@@ -19130,15 +20173,37 @@ mod checkout_source_tests {
     /// The view is read through the same lens the fetch remote follows.
     #[test]
     fn gh_checkout_source_reads_the_view_through_the_lens() {
-        let body = crate::github::repo_meta::tests::wiring_body(
-            include_str!("pr.rs"),
-            "gh_pr_checkout_source",
-        );
-        assert!(body.contains("gh_lens_slug(repo_path, lens)"), "{body}");
-        assert!(
-            body.contains("gh_checkout_source_from(pr, lens, number)"),
-            "{body}"
-        );
+        use crate::source_scan::Scan;
+        let name = "gh_pr_checkout_source";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        let through_lens = |text: &str| -> Result<(), String> {
+            let scan = Scan::body(name, text);
+            let slugs = scan.calls("gh_lens_slug");
+            if !slugs.iter().any(|c| c.args_are(&["repo_path", "lens"])) {
+                return Err("no `gh_lens_slug(repo_path, lens)`".into());
+            }
+            let views = scan.calls("gh_checkout_source_from");
+            if !views.iter().any(|c| c.args_are(&["pr", "lens", "number"])) {
+                return Err("no `gh_checkout_source_from(pr, lens, number)`".into());
+            }
+            Ok(())
+        };
+        assert_eq!(through_lens(&body), Ok(()), "{name}");
+        for (from, to) in [
+            (
+                "gh_lens_slug(repo_path, lens)",
+                "gh_lens_slug(repo_path, None)",
+            ),
+            (
+                "gh_checkout_source_from(pr, lens, number)",
+                "gh_checkout_source_from(pr, None, number)",
+            ),
+        ] {
+            let mutant = body.replacen(from, to, 1);
+            assert_ne!(mutant, body, "{name}");
+            let why = through_lens(&mutant).expect_err(&format!("{name}: {to} must flip"));
+            assert!(why.contains(&format!("no `{from}`")), "{name}: {why}");
+        }
     }
 }
 
@@ -19162,6 +20227,19 @@ pub(crate) mod hostile_input {
 mod merge_message_tests {
     use super::*;
     use crate::forge::{MergeMessage, MergeMessages, NoMergeMessageReason};
+    use crate::source_scan::{tokens, Kind, Node, Nodes, Scan};
+
+    /// The Tuple nodes that are `code` and the calls, methods and macros whose argument list
+    /// is `args`, in source order.
+    /// A macro whose input is not read as expressions panics on its `args()` read (none today),
+    /// failing closed.
+    fn group_like<'s>(scan: &'s Scan, code: &str, args: &[&str]) -> Nodes<'s> {
+        scan.nodes().filter(|n| match n.kind() {
+            Kind::Tuple => n.is(code),
+            Kind::Call | Kind::MethodCall | Kind::Macro => n.args_are(args),
+            _ => false,
+        })
+    }
 
     fn msg(title: &str, body: &str) -> MergeMessage {
         MergeMessage {
@@ -19318,37 +20396,51 @@ mod merge_message_tests {
     }
 
     const ALREADY_MERGED: &str =
-        "if merged_before_with_message(message.is_some(), number, &out.stderr) {";
+        "merged_before_with_message(message.is_some(), number, &out.stderr)";
+
+    /// The `if` nodes testing gh's already-merged answer.
+    fn merged_checks<'s>(scan: &'s Scan) -> Nodes<'s> {
+        scan.nodes()
+            .kind(Kind::If)
+            .filter(|i| i.cond().is_some_and(|c| c.is(ALREADY_MERGED)))
+    }
 
     /// The already-merged check runs on the plain branch after gh answered, before the
     /// cleanup that would delete the head branch.
-    fn already_merged_before_cleanup(f: &str) -> bool {
-        match (
-            f.find("run_gh_input_raw_on_host("),
-            f.find(ALREADY_MERGED),
-            f.find("(false, false)"),
-            f.find("gh_delete_remote_head_branch("),
-        ) {
-            (Some(a), Some(b), Some(c), Some(d)) => a < b && b < c && c < d,
-            _ => false,
-        }
+    fn already_merged_before_cleanup(scan: &Scan) -> bool {
+        scan.ordered(&[
+            &scan.calls("run_gh_input_raw_on_host"),
+            &merged_checks(scan),
+            &group_like(scan, "(false, false)", &["false", "false"]),
+            &scan.reach("gh_delete_remote_head_branch"),
+        ])
     }
 
     #[test]
     fn gh_pr_merge_fails_an_already_merged_answer_before_its_cleanup() {
-        let body =
-            crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), "gh_pr_merge");
-        let f = flat(&body);
-        assert!(already_merged_before_cleanup(&f), "{f}");
-        let gone = f.replacen(ALREADY_MERGED, "", 1);
-        assert!(!already_merged_before_cleanup(&gone));
+        let name = "gh_pr_merge";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        assert!(
+            already_merged_before_cleanup(&Scan::body(name, &body)),
+            "{name}"
+        );
+        let gone = body.replacen(ALREADY_MERGED, "false", 1);
+        assert_ne!(gone, body);
+        assert!(
+            !already_merged_before_cleanup(&Scan::body(name, &gone)),
+            "{name}: gone"
+        );
         let late = gone.replacen(
             "Ok(PrMergeOutcome {",
-            &format!("{ALREADY_MERGED} Ok(PrMergeOutcome {{"),
+            &format!(
+                "if {ALREADY_MERGED} {{\n            return Err(AppError::Gh(ALREADY_MERGED_REFUSAL.to_string()));\n        }}\n        Ok(PrMergeOutcome {{"
+            ),
             1,
         );
-        assert!(late.contains(ALREADY_MERGED), "{late}");
-        assert!(!already_merged_before_cleanup(&late));
+        assert_ne!(late, gone, "{name}");
+        let scan = Scan::body(name, &late);
+        assert_eq!(merged_checks(&scan).len(), 1, "{name}: the moved check");
+        assert!(!already_merged_before_cleanup(&scan), "{name}: late");
     }
 
     /// All 16 input rows. A delete is decided only for a ticked delete with no queue flag,
@@ -19444,73 +20536,112 @@ mod merge_message_tests {
     fn merge_flow_runs_every_gh_call_on_its_one_target() {
         // runner.rs's runners that resolve the host from the repo on every call.
         const PER_CALL: [&str; 7] = [
-            "run_gh(",
-            "run_gh_raw(",
-            "run_gh_input(",
-            "run_gh_input_raw(",
-            "run_gh_raw_in_dir(",
-            "run_gh_cached_get(",
-            "run_gh_cached_get_raw(",
+            "run_gh",
+            "run_gh_raw",
+            "run_gh_input",
+            "run_gh_input_raw",
+            "run_gh_raw_in_dir",
+            "run_gh_cached_get",
+            "run_gh_cached_get_raw",
         ];
         // Whatever re-reads a remote or re-derives a slug or host.
         const RESOLVERS: [&str; 6] = [
-            "git_remote_url(",
-            "slug_from_remote_url(",
-            "gh_host_for_url(",
-            "gh_host_for_repo(",
-            "gh_lens_slug(",
-            "gh_origin_slug(",
+            "git_remote_url",
+            "slug_from_remote_url",
+            "gh_host_for_url",
+            "gh_host_for_repo",
+            "gh_lens_slug",
+            "gh_origin_slug",
         ];
         // gh_pr_merge's one read of the lens remote's URL, and of origin's only for upstream.
         const LENS_READ: &str = "let url = crate::git::remote::git_remote_url(repo_path.clone(), remote.to_string()).await?;";
         const ORIGIN_READ: &str = "let origin_url = if remote == \"origin\" { Some(url) } else { crate::git::remote::git_remote_url(repo_path.clone(), \"origin\".to_string()) .await .ok() };";
-        const MERGE_RESOLVES: [(&str, usize); 6] = [
-            ("git_remote_url(", 2),
-            ("slug_from_remote_url(remote, &url)?", 1),
-            ("gh_host_for_url(&origin_url)", 1),
-            ("gh_host_for_repo(", 0),
-            ("gh_lens_slug(", 0),
-            ("gh_origin_slug(", 0),
-        ];
-        let resolves_once = |name: &str, body: &str| {
-            if name == "gh_pr_merge" {
-                body.matches(LENS_READ).count() == 1
-                    && body.matches(ORIGIN_READ).count() == 1
-                    && MERGE_RESOLVES
-                        .iter()
-                        .all(|&(call, n)| body.matches(call).count() == n)
-            } else {
-                RESOLVERS.iter().all(|call| !body.contains(call))
+        let one_local = |scan: &Scan, stmt: &str| {
+            scan.nodes().kind(Kind::Local).filter(|l| l.is(stmt)).len() == 1
+        };
+        let resolves_once = |scan: &Scan| -> Result<(), String> {
+            if scan.label() != "gh_pr_merge" {
+                return match RESOLVERS.iter().find(|r| !scan.reach(r).is_empty()) {
+                    Some(r) => Err(format!("a {r} call")),
+                    None => Ok(()),
+                };
             }
-        };
-        // Each `_on_host(` call's host argument is `host`, bound once from the target.
-        let passes_target_host = |name: &str, body: &str| {
-            let binding = if name == "gh_delete_remote_head_branch" {
-                "let host = merged.target().host.as_deref();"
-            } else {
-                "let host = target.host.as_deref();"
+            if !one_local(scan, LENS_READ) || !one_local(scan, ORIGIN_READ) {
+                return Err("no one lens read and one origin read".into());
+            }
+            let one = |name: &str, args: &[&str]| {
+                let calls = scan.reach(name);
+                let n = calls.len();
+                calls
+                    .first()
+                    .filter(|c| n == 1 && c.kind() == Kind::Call && c.args_are(args))
             };
-            body.matches("let host = ").count() == 1
-                && body.contains(binding)
-                && body.match_indices("_on_host(").all(|(at, call)| {
-                    let args = body[at + call.len()..].trim_start();
-                    args.starts_with("Some(repo_path), host,")
-                        || args.starts_with("Some(&repo_path), host,")
-                })
+            let reads = scan.reach("git_remote_url").len();
+            if reads != 2 {
+                return Err(format!("{reads} git_remote_url calls, want 2"));
+            }
+            let slug = one("slug_from_remote_url", &["remote", "&url"]);
+            if slug.is_none_or(|c| c.chain_names() != ["?"]) {
+                return Err("not one `slug_from_remote_url(remote, &url)?` call".into());
+            }
+            if one("gh_host_for_url", &["&origin_url"]).is_none() {
+                return Err("not one `gh_host_for_url(&origin_url)` call".into());
+            }
+            let others = ["gh_host_for_repo", "gh_lens_slug", "gh_origin_slug"];
+            if let Some(r) = others.iter().find(|r| !scan.reach(r).is_empty()) {
+                return Err(format!("a {r} call"));
+            }
+            Ok(())
         };
-        let pinned = |name: &str, body: &str| {
-            let runs_on_host = body.match_indices("run_gh").all(|(at, _)| {
-                let ident: String = body[at..]
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                ident.ends_with("_on_host")
+        // Each `_on_host` call's host argument is `host`, bound once from the target.
+        let passes_target_host = |scan: &Scan| -> Result<(), String> {
+            let binding = if scan.label() == "gh_delete_remote_head_branch" {
+                "merged.target().host.as_deref()"
+            } else {
+                "target.host.as_deref()"
+            };
+            // Every `host` binding, `let` or `if let`, counts toward the one.
+            let hosts = scan.nodes().filter(|n| {
+                matches!(n.kind(), Kind::Local | Kind::Let) && n.pat().as_deref() == Some("host")
             });
-            runs_on_host
-                && body.contains("_on_host(")
-                && !PER_CALL.iter().any(|runner| body.contains(runner))
-                && resolves_once(name, body)
-                && passes_target_host(name, body)
+            if hosts.len() != 1 {
+                return Err(format!("{} `host` bindings, want 1", hosts.len()));
+            }
+            if !hosts
+                .first()
+                .is_some_and(|h| h.is(&format!("let host = {binding};")))
+            {
+                return Err(format!("no `let host = {binding};`"));
+            }
+            let calls = scan.reach("_on_host");
+            let pinned = calls.iter().all(|c| {
+                c.arg(0)
+                    .is_some_and(|a| a.is("Some(repo_path)") || a.is("Some(&repo_path)"))
+                    && c.arg(1).is_some_and(|a| a.is("host"))
+            });
+            if !pinned {
+                return Err("an `_on_host` call without the repo and `host`".into());
+            }
+            Ok(())
+        };
+        let pinned = |scan: &Scan| -> Result<(), String> {
+            // Every identifier holding `run_gh` (a call, a method or a value) runs on a host.
+            let text = scan.text();
+            if !scan
+                .idents("run_gh")
+                .into_iter()
+                .all(|r| text[r].ends_with("_on_host"))
+            {
+                return Err("a `run_gh` identifier not ending in `_on_host`".into());
+            }
+            if scan.reach("_on_host").is_empty() {
+                return Err("no `_on_host` call".into());
+            }
+            if let Some(r) = PER_CALL.iter().find(|r| !scan.reach(r).is_empty()) {
+                return Err(format!("a per-call runner {r}"));
+            }
+            resolves_once(scan)?;
+            passes_target_host(scan)
         };
         let source = include_str!("pr.rs");
         for name in [
@@ -19520,45 +20651,146 @@ mod merge_message_tests {
             "gh_reports_merged_within",
             "gh_delete_remote_head_branch",
         ] {
-            let body = flat(&crate::github::repo_meta::tests::wiring_body(source, name));
-            assert!(pinned(name, &body), "{name}: {body}");
+            let body = crate::github::repo_meta::tests::wiring_body(source, name);
+            let scan = Scan::body(name, &body);
+            assert_eq!(pinned(&scan), Ok(()), "{name}");
             let per_call = body.replacen("_on_host(", "(", 1);
             assert_ne!(per_call, body, "{name}");
-            assert!(!pinned(name, &per_call), "{name}: per-call runner");
-            for resolve in [
-                "gh_host_for_repo(repo_path)",
-                "gh_lens_slug(repo_path, None)",
-                "crate::git::remote::git_remote_url(repo_path.clone(), remote.to_string())",
+            let why = pinned(&Scan::body(name, &per_call))
+                .expect_err(&format!("{name}: a per-call runner must flip"));
+            assert!(why.contains("not ending in `_on_host`"), "{name}: {why}");
+            for (resolve, callee) in [
+                ("gh_host_for_repo(repo_path)", "gh_host_for_repo"),
+                ("gh_lens_slug(repo_path, None)", "gh_lens_slug"),
+                (
+                    "crate::git::remote::git_remote_url(repo_path.clone(), remote.to_string())",
+                    "git_remote_url",
+                ),
+                ("x.gh_host_for_repo(repo_path)", "gh_host_for_repo"),
             ] {
-                let again = format!("{body} {resolve}");
-                assert!(!pinned(name, &again), "{name}: second resolve {resolve}");
+                let again = format!("{body};\n    {resolve}");
+                assert_ne!(again, body, "{name}: {resolve}");
+                let why = pinned(&Scan::body(name, &again))
+                    .expect_err(&format!("{name}: {resolve} must flip"));
+                assert!(why.contains(callee), "{name}: {resolve}: {why}");
             }
             // The last pinned call (the ref DELETE in the cleanup) loses the target's host.
-            let last = body.rfind("_on_host(").unwrap();
-            let unpinned = format!(
-                "{}{}",
-                &body[..last],
-                body[last..].replacen(", host,", ", None,", 1)
-            );
+            let host = scan
+                .reach("_on_host")
+                .last()
+                .and_then(|c| c.arg(1))
+                .unwrap();
+            let unpinned = format!("{}None{}", &body[..host.at().start], &body[host.at().end..]);
             assert_ne!(unpinned, body, "{name}");
-            assert!(!pinned(name, &unpinned), "{name}: host dropped");
+            let why = pinned(&Scan::body(name, &unpinned))
+                .expect_err(&format!("{name}: an unpinned host must flip"));
+            assert!(why.contains("without the repo and `host`"), "{name}: {why}");
         }
-        let runner = include_str!("runner.rs");
-        for (name, call) in [
+        // gh_pr_merge's one-resolve and one-binding clauses each flip alone.
+        let name = "gh_pr_merge";
+        let body = crate::github::repo_meta::tests::wiring_body(source, name);
+        let binding = "let host = target.host.as_deref();";
+        let host_url = "crate::github::runner::gh_host_for_url(&origin_url)";
+        for (what, mutant, clause) in [
             (
-                "run_gh_raw_on_host",
-                "run_gh_raw_resolved(&gh, repo_path, host, args, timeout)",
+                "a second slug resolve",
+                format!("{body};\n    slug_from_remote_url(other, &x)"),
+                "not one `slug_from_remote_url",
             ),
             (
-                "run_gh_input_raw_on_host",
-                "run_gh_gated(&gh, host, args, rate_gate(), epoch,",
+                "a second host resolve",
+                format!("{body};\n    gh_host_for_url(&x)"),
+                "not one `gh_host_for_url",
+            ),
+            (
+                "a method-form host resolve",
+                body.replacen(host_url, "origin_url.gh_host_for_url()", 1),
+                "not one `gh_host_for_url",
+            ),
+            (
+                "a second host binding",
+                format!("{body};\n    let host = None;"),
+                "2 `host` bindings",
+            ),
+            (
+                "an `if let` host binding",
+                body.replacen(binding, "if let host = target.host.as_deref() {}", 1),
+                "no `let host = target.host.as_deref();`",
+            ),
+            (
+                "an annotated host binding",
+                body.replacen(
+                    binding,
+                    "let host: Option<&str> = target.host.as_deref();",
+                    1,
+                ),
+                "no `let host = target.host.as_deref();`",
+            ),
+            (
+                "an annotated lens read",
+                body.replacen("let url = crate::git", "let url: String = crate::git", 1),
+                "no one lens read and one origin read",
+            ),
+            (
+                "an annotated origin read",
+                body.replacen(
+                    "let origin_url = if",
+                    "let origin_url: Option<String> = if",
+                    1,
+                ),
+                "no one lens read and one origin read",
             ),
         ] {
-            let body = flat(&crate::github::repo_meta::tests::wiring_body(runner, name));
-            assert!(
-                body.contains(call) && !body.contains("gh_host_for_repo("),
-                "{name}: {body}"
-            );
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why =
+                pinned(&Scan::body(name, &mutant)).expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
+        let runner = include_str!("runner.rs");
+        let runs_on = |scan: &Scan| -> Result<(), String> {
+            let pinned = if scan.label() == "run_gh_raw_on_host" {
+                let runs = scan.calls("run_gh_raw_resolved");
+                let args = ["&gh", "repo_path", "host", "args", "timeout"];
+                let found = runs.iter().any(|c| c.args_are(&args));
+                found
+            } else {
+                let lead = ["&gh", "host", "args", "rate_gate()", "epoch"];
+                let runs = scan.calls("run_gh_gated");
+                let found = runs.iter().any(|c| {
+                    lead.iter()
+                        .enumerate()
+                        .all(|(i, a)| c.arg(i).is_some_and(|n| n.is(a)))
+                });
+                found
+            };
+            if !pinned {
+                return Err("the run does not pass the caller's host".into());
+            }
+            if !scan.reach("gh_host_for_repo").is_empty() {
+                return Err("a gh_host_for_repo call".into());
+            }
+            Ok(())
+        };
+        for (name, call) in [
+            ("run_gh_raw_on_host", "run_gh_raw_resolved"),
+            ("run_gh_input_raw_on_host", "run_gh_gated"),
+        ] {
+            let body = crate::github::repo_meta::tests::wiring_body(runner, name);
+            let scan = Scan::body(name, &body);
+            assert_eq!(runs_on(&scan), Ok(()), "{name}");
+            let at = if call == "run_gh_gated" { 1 } else { 2 };
+            let host = scan.calls(call).first().and_then(|c| c.arg(at)).unwrap();
+            assert!(host.is("host"), "{name}");
+            let unpinned = format!("{}None{}", &body[..host.at().start], &body[host.at().end..]);
+            assert_ne!(unpinned, body, "{name}");
+            let why = runs_on(&Scan::body(name, &unpinned))
+                .expect_err(&format!("{name}: an unpinned host must flip"));
+            assert!(why.contains("caller's host"), "{name}: {why}");
+            let again = format!("{body};\n    gh_host_for_repo(repo_path)");
+            assert_ne!(again, body, "{name}");
+            let why = runs_on(&Scan::body(name, &again))
+                .expect_err(&format!("{name}: a host resolve must flip"));
+            assert!(why.contains("gh_host_for_repo"), "{name}: {why}");
         }
     }
 
@@ -19625,20 +20857,36 @@ mod merge_message_tests {
     /// inconclusive `stack` as not stacked.
     #[test]
     fn defaults_read_fails_on_an_inconclusive_stack_probe() {
-        const PROBE: &str = "if gh_pr_stack_probe(repo_path, &slug, number).await? {";
-        let pinned = |b: &str| b.contains(PROBE) && !b.contains("unwrap_or(false)");
-        let body = flat(&crate::github::repo_meta::tests::wiring_body(
-            include_str!("pr.rs"),
-            "gh_pr_merge_message_defaults",
-        ));
-        assert!(pinned(&body), "{body}");
+        const PROBE: &str = "gh_pr_stack_probe(repo_path, &slug, number).await?";
+        fn pinned(scan: &Scan) -> Result<(), String> {
+            let ifs = scan.nodes().kind(Kind::If);
+            if !ifs.iter().any(|i| i.cond().is_some_and(|c| c.is(PROBE))) {
+                return Err(format!("no `if {PROBE}`"));
+            }
+            let defaults = scan.reach("unwrap_or");
+            if defaults.iter().any(|d| d.args_are(&["false"])) {
+                return Err("an `unwrap_or(false)`".into());
+            }
+            Ok(())
+        }
+        let name = "gh_pr_merge_message_defaults";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        assert_eq!(pinned(&Scan::body(name, &body)), Ok(()), "{name}");
         let collapsed = body.replacen(
             PROBE,
-            "if gh_pr_stack_probe(repo_path, &slug, number).await.unwrap_or(false) {",
+            "gh_pr_stack_probe(repo_path, &slug, number).await.unwrap_or(false)",
             1,
         );
-        assert_ne!(collapsed, body);
-        assert!(!pinned(&collapsed));
+        assert_ne!(collapsed, body, "{name}");
+        let why = pinned(&Scan::body(name, &collapsed))
+            .expect_err(&format!("{name}: collapsed must flip"));
+        assert!(why.contains("no `if "), "{name}: {why}");
+        // The absence alone, through a method form elsewhere in the body.
+        let elsewhere = format!("{body};\n    x.unwrap_or(false)");
+        assert_ne!(elsewhere, body, "{name}");
+        let why = pinned(&Scan::body(name, &elsewhere))
+            .expect_err(&format!("{name}: an unwrap_or(false) must flip"));
+        assert!(why.contains("unwrap_or(false)"), "{name}: {why}");
     }
 
     fn gh_read(code: i32, stdout: &str, stderr: &str) -> AppResult<GhOutput> {
@@ -20001,22 +21249,96 @@ mod merge_message_tests {
     /// that answer carried.
     #[test]
     fn defaults_read_queries_its_strategys_type_and_returns_the_parsed_head() {
-        let body = flat(&crate::github::repo_meta::tests::wiring_body(
-            include_str!("pr.rs"),
-            "gh_pr_merge_message_defaults",
-        ));
-        for wired in [
-            r#""squash" => (MergeCommitKind::Squash, "SQUASH"),"#,
-            r#""merge" => (MergeCommitKind::Merge, "MERGE"),"#,
-            r#"let query = format!("query={}", merge_defaults_query(merge_type));"#,
-            "let stdout = out.stdout_lossy();",
-            "head_sha: merge_defaults_head_from(&stdout),",
-        ] {
-            assert!(body.contains(wired), "{wired}\n{body}");
+        fn wired(scan: &Scan) -> Result<(), String> {
+            arms_map_strategies(scan)?;
+            let local = |stmt: &str| scan.nodes().kind(Kind::Local).iter().any(|l| l.is(stmt));
+            if !local(r#"let query = format!("query={}", merge_defaults_query(merge_type));"#) {
+                return Err("no `let query = format!(\"query={}\", ..(merge_type))`".into());
+            }
+            if !local("let stdout = out.stdout_lossy();") {
+                return Err("no `let stdout = out.stdout_lossy()`".into());
+            }
+            let queries = scan.reach("merge_defaults_query").len();
+            if queries != 1 {
+                return Err(format!("{queries} merge_defaults_query calls, want 1"));
+            }
+            // No code identifier holds `head_sha` but the three field names.
+            let named = scan.idents("head_sha").len();
+            if named != 3 {
+                return Err(format!("`head_sha` named {named} times, want 3"));
+            }
+            let structs = scan.nodes().kind(Kind::Struct);
+            let heads: Vec<Node> = structs.iter().filter_map(|s| s.field("head_sha")).collect();
+            let none = heads.iter().filter(|h| h.is("None")).count();
+            let parsed = heads
+                .iter()
+                .filter(|h| h.is("merge_defaults_head_from(&stdout)"))
+                .count();
+            if (heads.len(), none, parsed) != (3, 2, 1) {
+                return Err("the heads are not two `None` and the parsed one".into());
+            }
+            Ok(())
         }
-        assert_eq!(body.matches("merge_defaults_query(").count(), 1, "{body}");
-        assert_eq!(body.matches("head_sha:").count(), 3, "{body}");
-        assert_eq!(body.matches("head_sha: None").count(), 2, "{body}");
+        let name = "gh_pr_merge_message_defaults";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        assert_eq!(wired(&Scan::body(name, &body)), Ok(()), "{name}");
+        for (what, mutant, clause) in [
+            (
+                "head",
+                body.replacen(
+                    "head_sha: merge_defaults_head_from(&stdout)",
+                    "head_sha: None",
+                    1,
+                ),
+                "the heads are not",
+            ),
+            (
+                "type",
+                body.replacen(
+                    "merge_defaults_query(merge_type)",
+                    "merge_defaults_query(\"SQUASH\")",
+                    1,
+                ),
+                "no `let query",
+            ),
+            (
+                "arms",
+                body.replacen("\"SQUASH\"),", "\"TMP\"),", 1)
+                    .replacen("\"MERGE\"),", "\"SQUASH\"),", 1)
+                    .replacen("\"TMP\"),", "\"MERGE\"),", 1),
+                "no `\"squash\" =>",
+            ),
+            (
+                "a head_sha read",
+                format!("{body};\n    x.head_sha"),
+                "`head_sha` named 4 times",
+            ),
+            (
+                "stdout",
+                body.replacen("out.stdout_lossy()", "out.stdout_text()", 1),
+                "no `let stdout",
+            ),
+            (
+                "a second query",
+                format!("{body};\n    merge_defaults_query(merge_type)"),
+                "2 merge_defaults_query calls",
+            ),
+            (
+                "an annotated query",
+                body.replacen("let query = format!", "let query: String = format!", 1),
+                "no `let query",
+            ),
+            (
+                "an annotated stdout",
+                body.replacen("let stdout = ", "let stdout: String = ", 1),
+                "no `let stdout",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why =
+                wired(&Scan::body(name, &mutant)).expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
     }
 
     #[test]
@@ -20198,216 +21520,479 @@ mod merge_message_tests {
         ));
     }
 
-    fn flat(body: &str) -> String {
-        body.split_whitespace().collect::<Vec<_>>().join(" ")
-    }
-
-    const RUN: &str =
-        "run_gh_input_raw_on_host(Some(&repo_path), host, &argv, &stdin, GH_NETWORK_TIMEOUT)";
+    const RUN: [&str; 5] = [
+        "Some(&repo_path)",
+        "host",
+        "&argv",
+        "&stdin",
+        "GH_NETWORK_TIMEOUT",
+    ];
 
     /// The run is the one stdin runner, fed both halves of the built request.
-    fn run_takes_the_request(body: &str) -> bool {
-        let f = flat(body);
-        let (Some(req), Some(run)) = (
-            f.find("let (argv, stdin) = gh_merge_request("),
-            f.find("run_gh_input_raw_on_host("),
-        ) else {
-            return false;
+    fn run_takes_the_request(scan: &Scan) -> Result<(), String> {
+        let request = scan
+            .calls("gh_merge_request")
+            .first()
+            .and_then(|c| c.stmt());
+        let request = request
+            .filter(|s| s.kind() == Kind::Local && s.pat() == Some(tokens("(argv, stdin)")))
+            .ok_or("no `let (argv, stdin) = gh_merge_request(..)`")?;
+        for flag in ["--body", "-b", "--delete-branch"] {
+            if scan.lits().iter().any(|l| l.value() == Some(flag)) {
+                return Err(format!("a {flag:?} literal"));
+            }
+        }
+        let runs = scan.reach("run_gh_input_raw_on_host");
+        let Some(run) = runs.first().filter(|_| runs.len() == 1) else {
+            return Err(format!(
+                "{} run_gh_input_raw_on_host calls, want 1",
+                runs.len()
+            ));
         };
-        !f.contains("\"--body\"")
-            && !f.contains("\"-b\"")
-            && !f.contains("\"--delete-branch\"")
-            && f.matches("run_gh_input_raw_on_host(").count() == 1
-            && !f.contains("run_gh_raw(")
-            && req < run
-            && f.contains(RUN)
+        let after = run.at().start > request.at().start;
+        let named = run.kind() == Kind::Call && run.is_named("run_gh_input_raw_on_host");
+        if !(named && after && run.args_are(&RUN)) {
+            return Err("the run is not `run_gh_input_raw_on_host(.., &argv, &stdin, ..)` after the request".into());
+        }
+        if !scan.reach("run_gh_raw").is_empty() {
+            return Err("a run_gh_raw call".into());
+        }
+        Ok(())
     }
 
-    const SLOT: &str =
-        "let message = crate::forge::single_commit_message(&strategy, &[\"rebase\"], messages)?;";
+    const SLOT: &str = "crate::forge::single_commit_message(&strategy, &[\"rebase\"], messages)?";
 
-    fn slot_after_strategy(body: &str) -> bool {
-        let f = flat(body);
-        match (
-            f.find("\"--rebase\""),
-            f.find("single_commit_message(&strategy, &[\"rebase\"], messages)?"),
-            f.find("lens_remote("),
-        ) {
-            (Some(a), Some(b), Some(c)) => a < b && b < c,
-            _ => false,
-        }
+    /// Where a call names its callee: a method's name follows its receiver, so it sits after
+    /// anything the receiver holds.
+    /// A call or method read by token shape panics on its receiver read (none today), failing
+    /// closed.
+    fn named_at(n: Node<'_>) -> usize {
+        n.receiver().map_or(n.at().start, |r| r.at().end)
     }
 
-    const REFUSAL: &str = "stacked_message_refusal(true, message.as_ref())?;";
-
-    fn stacked_refused_before_async(body: &str) -> bool {
-        let f = flat(body);
-        match (
-            f.find("gh_merge_precheck("),
-            f.find(REFUSAL),
-            f.find("gh_pr_merge_async("),
-        ) {
-            (Some(a), Some(b), Some(c)) => a < b && b < c,
-            _ => false,
+    fn slot_after_strategy(scan: &Scan) -> Result<(), String> {
+        let rebase = scan.lits().filter(|l| l.value() == Some("--rebase"));
+        let slots = scan.reach("single_commit_message").filter(|c| {
+            c.args_are(&["&strategy", "&[\"rebase\"]", "messages"])
+                && c.chain_names().first().map(String::as_str) == Some("?")
+        });
+        let order = (
+            rebase.first().map(|l| l.at().start),
+            slots.iter().map(named_at).min(),
+            scan.reach("lens_remote").iter().map(named_at).min(),
+        );
+        if !matches!(order, (Some(a), Some(b), Some(c)) if a < b && b < c) {
+            return Err("`--rebase`, the message slot and the lens remote out of order".into());
         }
+        let locals = scan.nodes().kind(Kind::Local);
+        if !locals
+            .iter()
+            .any(|l| l.is(&format!("let message = {SLOT};")))
+        {
+            return Err(format!("no `let message = {SLOT};`"));
+        }
+        Ok(())
+    }
+
+    fn stacked_refused_before_async(scan: &Scan) -> Result<(), String> {
+        // The refusal is its own `;` statement, so a scrutinee or tail form never counts.
+        let refusals = scan.reach("stacked_message_refusal").filter(|c| {
+            c.args_are(&["true", "message.as_ref()"])
+                && c.chain_names() == ["?"]
+                && c.stmt().is_some_and(|s| {
+                    s.has_semi() && s.expr().map(|e| e.at()) == c.chain().last().map(|t| t.at())
+                })
+        });
+        let order = (
+            scan.calls("gh_merge_precheck")
+                .first()
+                .map(|c| c.at().start),
+            refusals.iter().map(named_at).min(),
+            scan.reach("gh_pr_merge_async").iter().map(named_at).min(),
+        );
+        if !matches!(order, (Some(a), Some(b), Some(c)) if a < b && b < c) {
+            return Err(
+                "the precheck, the stacked refusal and the async merge out of order".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The request is built from the slot the merge chose, never from nothing, and from
+    /// the sha the merge was handed.
+    const REQUEST: [&str; 3] = [
+        "&[\"pr\", \"merge\", &n, method, \"--repo\", &slug]",
+        "message.as_ref()",
+        "sha.as_deref()",
+    ];
+
+    fn request_from_the_slot(scan: &Scan) -> bool {
+        let requests = scan.calls("gh_merge_request");
+        requests.first().is_some_and(|c| c.args_are(&REQUEST))
     }
 
     #[test]
     fn gh_pr_merge_sends_the_message_through_stdin_after_its_checks() {
-        let body =
-            crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), "gh_pr_merge");
-        assert!(run_takes_the_request(&body), "{body}");
-        assert!(slot_after_strategy(&body), "{body}");
-        assert!(stacked_refused_before_async(&body), "{body}");
+        let name = "gh_pr_merge";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        let scan = Scan::body(name, &body);
+        assert_eq!(run_takes_the_request(&scan), Ok(()), "{name}");
+        assert_eq!(slot_after_strategy(&scan), Ok(()), "{name}");
+        assert_eq!(stacked_refused_before_async(&scan), Ok(()), "{name}");
+        assert!(request_from_the_slot(&scan), "{name}");
+        assert_eq!(stacked_on_its_branch(&scan), Ok(()), "{name}");
 
-        let f = flat(&body);
-        let at = f.find("run_gh_input_raw_on_host(").unwrap();
-        let leaked = format!("{}\"--body\", &body, {}", &f[..at], &f[at..]);
-        assert!(!run_takes_the_request(&leaked));
-        assert!(!run_takes_the_request(&f.replacen(
-            "run_gh_input_raw_on_host(",
-            "run_gh_raw_on_host(",
-            1
-        )));
-        assert!(!run_takes_the_request(&f.replacen(
-            "&stdin, GH_NETWORK_TIMEOUT",
-            "\"\", GH_NETWORK_TIMEOUT",
-            1
-        )));
+        for (what, mutant, clause) in [
+            (
+                "leaked",
+                body.replacen(
+                    "run_gh_input_raw_on_host(Some(&repo_path)",
+                    "run_gh_input_raw_on_host(\"--body\", Some(&repo_path)",
+                    1,
+                ),
+                "a \"--body\" literal",
+            ),
+            (
+                "runner",
+                body.replacen("run_gh_input_raw_on_host(", "run_gh_raw_on_host(", 1),
+                "0 run_gh_input_raw_on_host calls",
+            ),
+            (
+                "stdin",
+                body.replacen("&stdin, GH_NETWORK_TIMEOUT", "\"\", GH_NETWORK_TIMEOUT", 1),
+                "the run is not",
+            ),
+            (
+                "a method-form run",
+                body.replacen(
+                    "run_gh_input_raw_on_host(Some(&repo_path)",
+                    "x.run_gh_input_raw_on_host(Some(&repo_path)",
+                    1,
+                ),
+                "the run is not",
+            ),
+            (
+                "a longer-named run",
+                body.replacen(
+                    "run_gh_input_raw_on_host(Some(&repo_path)",
+                    "xrun_gh_input_raw_on_host(Some(&repo_path)",
+                    1,
+                ),
+                "the run is not",
+            ),
+            (
+                "a second run",
+                format!("{body};\n    run_gh_input_raw_on_host(x)"),
+                "2 run_gh_input_raw_on_host calls",
+            ),
+            (
+                "the request after the run",
+                format!(
+                    "{};\n    let (argv, stdin) = gh_merge_request(x);",
+                    body.replacen(
+                        "let (argv, stdin) = gh_merge_request(",
+                        "let (argv, stdin) = request(",
+                        1
+                    )
+                ),
+                "the run is not",
+            ),
+            (
+                "a run_gh_raw call",
+                format!("{body};\n    run_gh_raw(x)"),
+                "a run_gh_raw call",
+            ),
+            (
+                "the request unpinned",
+                body.replacen("let (argv, stdin)", "let (argv, input)", 1),
+                "no `let (argv, stdin)",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = run_takes_the_request(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
 
-        assert!(f.contains(SLOT), "{f}");
-        let moved = f.replacen(SLOT, "", 1).replacen(
+        let slot = format!("let message = {SLOT};\n    ");
+        let moved = body.replacen(&slot, "", 1).replacen(
             "let method = match",
-            &format!("{SLOT} let method = match"),
+            &format!("{slot}let method = match"),
             1,
         );
-        assert!(!slot_after_strategy(&moved));
+        let renamed = body.replacen(
+            "let message = crate::forge::",
+            "let msg = crate::forge::",
+            1,
+        );
+        let annotated = body.replacen(
+            "let message = crate::forge::",
+            "let message: Option<String> = crate::forge::",
+            1,
+        );
+        // A slot method whose receiver holds the lens remote sits past that remote.
+        let held = body.replacen(
+            "let message = crate::forge::",
+            "let _ = (lens_remote(x), 0).single_commit_message(&strategy, &[\"rebase\"], messages)?;\n    let message = crate::forge::",
+            1,
+        );
+        for (what, mutant, clause) in [
+            ("moved", moved, "out of order"),
+            ("renamed", renamed, "no `let message ="),
+            ("annotated", annotated, "no `let message ="),
+            ("receiver-held", held, "out of order"),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = slot_after_strategy(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
 
-        let moved = f.replacen(REFUSAL, "", 1);
-        let at = moved.find("gh_pr_merge_async(").unwrap() + "gh_pr_merge_async(".len();
-        let moved = format!("{}{REFUSAL} {}", &moved[..at], &moved[at..]);
-        assert!(moved.contains("gh_pr_merge_async("), "{moved}");
-        assert!(!stacked_refused_before_async(&moved));
-        assert!(!stacked_refused_before_async(&f.replacen(
+        let refusal = "            stacked_message_refusal(true, message.as_ref())?;\n";
+        let attempt = "            let result = gh_pr_merge_async(&repo_path, &target, number, &strategy).await?;\n";
+        let late =
+            body.replacen(refusal, "", 1)
+                .replacen(attempt, &format!("{attempt}{refusal}"), 1);
+        let unflagged = body.replacen(
             "stacked_message_refusal(true,",
             "stacked_message_refusal(false,",
-            1
-        )));
+            1,
+        );
+        let scrutinee = body.replacen(
+            refusal,
+            "            match stacked_message_refusal(true, message.as_ref())? {\n                _ => {}\n            }\n",
+            1,
+        );
+        // A refusal method whose receiver holds the async merge sits past that merge.
+        let held = body.replacen(
+            refusal,
+            &format!(
+                "            let _ = (gh_pr_merge_async(x), 0).stacked_message_refusal(true, message.as_ref())?;\n{refusal}"
+            ),
+            1,
+        );
+        for (what, mutant) in [
+            ("late", late),
+            ("unflagged", unflagged),
+            ("a scrutinee", scrutinee),
+            ("receiver-held", held),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = stacked_refused_before_async(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains("out of order"), "{name}: {what}: {why}");
+        }
 
-        assert!(f.contains(REQUEST), "{f}");
         for slot in ["message.as_ref(),", "sha.as_deref(),"] {
-            let dropped = f.replacen(REQUEST, &REQUEST.replace(slot, "None,"), 1);
-            assert_ne!(dropped, f, "{slot}");
-            assert!(!dropped.contains(REQUEST), "{slot}");
+            let dropped = body.replacen(slot, "None,", 1);
+            assert_ne!(dropped, body, "{slot}");
+            assert!(
+                !request_from_the_slot(&Scan::body(name, &dropped)),
+                "{name}: {slot}"
+            );
         }
 
         // `stacked` is true on the stack branch and false on the plain one.
-        assert!(stacked_on_its_branch(&f), "{f}");
-        let swapped = f
+        let swapped = body
             .replacen("(queued, true)", "(queued, @@)", 1)
             .replacen("(false, false)", "(false, true)", 1)
             .replacen("(queued, @@)", "(queued, false)", 1);
-        assert_ne!(swapped, f);
-        assert!(!stacked_on_its_branch(&swapped));
+        assert_ne!(swapped, body, "{name}");
+        let why = stacked_on_its_branch(&Scan::body(name, &swapped))
+            .expect_err(&format!("{name}: swapped must flip"));
+        assert!(why.contains("out of order"), "{name}: {why}");
+        // A request method whose receiver holds `(false, false)` sits past that tuple.
+        let request = "let (argv, stdin) = gh_merge_request(";
+        let held = body.replacen(
+            request,
+            &format!("let _ = ((false, false), 0).gh_merge_request(x);\n        {request}"),
+            1,
+        );
+        assert_ne!(held, body, "{name}");
+        let why = stacked_on_its_branch(&Scan::body(name, &held))
+            .expect_err(&format!("{name}: a receiver-held request must flip"));
+        assert!(why.contains("out of order"), "{name}: {why}");
     }
 
-    const PRECHECK: &str =
-        "let stacked_probe = gh_merge_precheck(&repo_path, &target, number).await?;";
+    const PRECHECK: &str = "gh_merge_precheck(&repo_path, &target, number).await?";
 
     /// The state read is the first statement of the captured attempt, ahead of both
     /// merge runs, and its verdict alone picks the stack branch.
-    fn state_read_first(f: &str) -> bool {
-        const OPEN: &str = "let outcome = async { ";
-        let (Some(open), Some(read), Some(stack), Some(plain)) = (
-            f.find(OPEN),
-            f.find(PRECHECK),
-            f.find("gh_pr_merge_async("),
-            f.find("run_gh_input_raw_on_host("),
-        ) else {
-            return false;
+    fn state_read_first(scan: &Scan) -> Result<(), String> {
+        let is_read = |l: &Node| l.is(&format!("let stacked_probe = {PRECHECK};"));
+        let asyncs = scan.nodes().kind(Kind::Async);
+        let attempt = asyncs.iter().find(|a| {
+            a.stmt()
+                .is_some_and(|s| s.kind() == Kind::Local && s.pat().as_deref() == Some("outcome"))
+        });
+        let attempt = attempt.ok_or("no `let outcome = async { .. }`")?;
+        let read = attempt.stmts().first().filter(|s| is_read(s));
+        let read = read.ok_or("the attempt does not open with the state read")?;
+        let locals = scan.nodes().kind(Kind::Local);
+        if locals.iter().find(|l| is_read(l)).map(|l| l.at()) != Some(read.at()) {
+            return Err("a state read ahead of the attempt's".into());
+        }
+        let after = |name: &str| {
+            let runs = scan.reach(name);
+            runs.first().is_some_and(|r| read.at().start < r.at().start)
         };
-        read == open + OPEN.len()
-            && read < stack
-            && read < plain
-            && f.contains("let (queued, stacked) = if stacked_probe {")
+        if !(after("gh_pr_merge_async") && after("run_gh_input_raw_on_host")) {
+            return Err("a merge run ahead of the state read".into());
+        }
+        let picks = locals.iter().any(|l| {
+            l.pat() == Some(tokens("(queued, stacked)"))
+                && l.expr().is_some_and(|e| {
+                    e.kind() == Kind::If && e.cond().is_some_and(|c| c.is("stacked_probe"))
+                })
+        });
+        if !picks {
+            return Err("no `let (queued, stacked) = if stacked_probe { .. }`".into());
+        }
+        Ok(())
     }
 
     #[test]
     fn gh_pr_merge_reads_state_before_any_merge() {
-        let f = flat(&crate::github::repo_meta::tests::wiring_body(
-            include_str!("pr.rs"),
-            "gh_pr_merge",
-        ));
-        assert!(state_read_first(&f), "{f}");
-        let removed = f.replacen(&format!("{PRECHECK} "), "", 1);
+        let name = "gh_pr_merge";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        assert_eq!(state_read_first(&Scan::body(name, &body)), Ok(()), "{name}");
+        let read = format!("        let stacked_probe = {PRECHECK};\n");
+        let removed = body.replacen(&read, "", 1);
         let moved = {
             let run = removed.find("run_gh_input_raw_on_host(").unwrap();
-            let at = run + removed[run..].find(';').unwrap() + 1;
-            format!("{} {PRECHECK}{}", &removed[..at], &removed[at..])
+            let at = run + removed[run..].find(";\n").unwrap() + 2;
+            format!("{}{read}{}", &removed[..at], &removed[at..])
         };
-        let fail_open = f.replacen(
+        let fail_open = body.replacen(
             PRECHECK,
-            "let stacked_probe = gh_merge_precheck(&repo_path, &target, number).await.unwrap_or(false);",
+            "gh_merge_precheck(&repo_path, &target, number).await.unwrap_or(false)",
+            1,
+        );
+        let annotated = body.replacen(
+            "let stacked_probe = gh_merge",
+            "let stacked_probe: bool = gh_merge",
             1,
         );
         for (what, mutant) in [
             ("removed", removed),
             ("moved", moved),
             ("fail-open", fail_open),
+            ("annotated", annotated),
         ] {
-            assert_ne!(mutant, f, "{what}");
-            assert!(!state_read_first(&mutant), "{what}");
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = state_read_first(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains("does not open"), "{name}: {what}: {why}");
+        }
+        // A read or a merge run ahead of the attempt, the attempt's own read kept.
+        let attempt = "    let outcome = async {";
+        let early_merge = "    gh_pr_merge_async(&repo_path, &target, number, &strategy).await?;\n";
+        for (what, ahead, clause) in [
+            (
+                "an earlier read",
+                format!("    let stacked_probe = {PRECHECK};\n"),
+                "a state read ahead of the attempt's",
+            ),
+            (
+                "an earlier merge",
+                early_merge.to_string(),
+                "a merge run ahead of the state read",
+            ),
+        ] {
+            let mutant = body.replacen(attempt, &format!("{ahead}{attempt}"), 1);
+            assert_ne!(mutant, body, "{name}: {what}");
+            let why = state_read_first(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert!(why.contains(clause), "{name}: {what}: {why}");
         }
     }
 
-    fn stacked_on_its_branch(f: &str) -> bool {
-        match (
-            f.find("gh_pr_merge_async("),
-            f.find("(queued, true)"),
-            f.find("gh_merge_request("),
-            f.find("(false, false)"),
-        ) {
-            (Some(a), Some(b), Some(c), Some(d)) => {
-                a < b && b < c && c < d && f.contains("queued, stacked")
-            }
-            _ => false,
+    fn stacked_on_its_branch(scan: &Scan) -> Result<(), String> {
+        let start = |n: Nodes| n.first().map(|x| x.at().start);
+        let order = (
+            start(scan.calls("gh_pr_merge_async")),
+            start(group_like(scan, "(queued, true)", &["queued", "true"])),
+            scan.reach("gh_merge_request").iter().map(named_at).min(),
+            start(group_like(scan, "(false, false)", &["false", "false"])),
+        );
+        if !matches!(order, (Some(a), Some(b), Some(c), Some(d)) if a < b && b < c && c < d) {
+            return Err(
+                "the async merge, `(queued, true)`, the request and `(false, false)` out of order"
+                    .into(),
+            );
         }
+        let locals = scan.nodes().kind(Kind::Local);
+        if !locals
+            .iter()
+            .any(|l| l.pat() == Some(tokens("(queued, stacked)")))
+        {
+            return Err("no `let (queued, stacked)`".into());
+        }
+        Ok(())
     }
 
     #[test]
     fn forge_pr_merge_hands_its_sha_to_the_github_arm() {
-        const ARM: &str = "crate::github::pr::gh_pr_merge( repo_path, number, strategy, delete_branch, sha, lens, messages, )";
-        let body = flat(&crate::github::repo_meta::tests::wiring_body(
-            include_str!("../forge/mod.rs"),
-            "forge_pr_merge",
-        ));
-        assert!(body.contains(ARM), "{body}");
-        let dropped = body.replacen(ARM, &ARM.replace(" sha,", " None,"), 1);
+        const ARM: [&str; 7] = [
+            "repo_path",
+            "number",
+            "strategy",
+            "delete_branch",
+            "sha",
+            "lens",
+            "messages",
+        ];
+        let name = "forge_pr_merge";
+        let hands_the_sha = |scan: &Scan| {
+            let arms = scan.calls("crate::github::pr::gh_pr_merge");
+            let found = arms.iter().any(|c| c.args_are(&ARM));
+            found
+        };
+        let body =
+            crate::github::repo_meta::tests::wiring_body(include_str!("../forge/mod.rs"), name);
+        let scan = Scan::body(name, &body);
+        assert!(hands_the_sha(&scan), "{name}");
+        let arm = scan.calls("crate::github::pr::gh_pr_merge").first();
+        let sha = arm.and_then(|c| c.arg(4)).unwrap();
+        let dropped = format!("{}None{}", &body[..sha.at().start], &body[sha.at().end..]);
         assert_ne!(dropped, body);
-        assert!(!dropped.contains(ARM));
+        assert!(!hands_the_sha(&Scan::body(name, &dropped)), "{name}");
     }
 
-    /// The request is built from the slot the merge chose, never from nothing, and from
-    /// the sha the merge was handed.
-    const REQUEST: &str =
-        "gh_merge_request( &[\"pr\", \"merge\", &n, method, \"--repo\", &slug], message.as_ref(), sha.as_deref(), )";
+    /// Each strategy maps to its own merge type; an arm's trailing comma is no part of its
+    /// body.
+    fn arms_map_strategies(scan: &Scan) -> Result<(), String> {
+        for (pat, kind) in [
+            ("\"squash\"", "(MergeCommitKind::Squash, \"SQUASH\")"),
+            ("\"merge\"", "(MergeCommitKind::Merge, \"MERGE\")"),
+        ] {
+            let arms = scan.nodes().kind(Kind::Arm);
+            let found = arms
+                .iter()
+                .any(|a| a.pat() == Some(tokens(pat)) && a.body().is_some_and(|b| b.is(kind)));
+            if !found {
+                return Err(format!("no `{pat} => {kind}` arm"));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn defaults_read_maps_each_strategy_to_its_own_merge_type() {
-        let body = flat(&crate::github::repo_meta::tests::wiring_body(
-            include_str!("pr.rs"),
-            "gh_pr_merge_message_defaults",
-        ));
-        let pairs = |b: &str| {
-            b.contains("\"squash\" => (MergeCommitKind::Squash, \"SQUASH\"),")
-                && b.contains("\"merge\" => (MergeCommitKind::Merge, \"MERGE\"),")
-        };
-        assert!(pairs(&body), "{body}");
+        let name = "gh_pr_merge_message_defaults";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        assert_eq!(
+            arms_map_strategies(&Scan::body(name, &body)),
+            Ok(()),
+            "{name}"
+        );
         let swapped = body
             .replacen("\"SQUASH\"),", "\"TMP\"),", 1)
             .replacen("\"MERGE\"),", "\"SQUASH\"),", 1)
             .replacen("\"TMP\"),", "\"MERGE\"),", 1);
-        assert_ne!(swapped, body);
-        assert!(!pairs(&swapped));
+        assert_ne!(swapped, body, "{name}");
+        let why = arms_map_strategies(&Scan::body(name, &swapped))
+            .expect_err(&format!("{name}: swapped must flip"));
+        assert!(why.contains("no `\"squash\" =>"), "{name}: {why}");
     }
 }

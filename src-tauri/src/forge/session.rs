@@ -2591,6 +2591,7 @@ fn today_civil_days() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_scan::{Kind, Node, Scan, Seen};
 
     fn probe_signature(result: &AppResult<GhJsonProbe>) -> String {
         match result {
@@ -2791,34 +2792,90 @@ mod tests {
             }
         }
         let source = include_str!("session.rs");
-        for (name, needle, retry) in [
-            (
-                "github_health",
-                "gh_status_json(Some(host), true)",
-                Some("gh_status_json_fresh(Some(host), true)"),
-            ),
-            (
-                "github_auth_on_host",
-                "gh_status_json(Some(host), true)",
-                None,
-            ),
-            (
-                "github_hosts_health_for_poller",
-                "gh_status_json(None, true)",
-                None,
-            ),
-            ("gh_cli_auth_status", "gh_status_json(None, false)", None),
-            (
-                "github_accounts_health",
-                "gh_status_json(None, false)",
-                Some("gh_status_json_fresh(None, false)"),
-            ),
+        for (name, host, active, retry) in [
+            ("github_health", "Some(host)", "true", true),
+            ("github_auth_on_host", "Some(host)", "true", false),
+            ("github_hosts_health_for_poller", "None", "true", false),
+            ("gh_cli_auth_status", "None", "false", false),
+            ("github_accounts_health", "None", "false", true),
         ] {
-            let body = crate::github::repo_meta::tests::wiring_body(source, name);
-            assert!(body.contains(needle), "{name}");
-            if let Some(retry) = retry {
-                assert!(body.contains(retry), "{name}: retry must reach gh");
+            let scan = Scan::of_fn("forge/session.rs", source, name);
+            let explicit = |s: &Scan| -> Result<(), String> {
+                let probes =
+                    |callee: &str| s.calls(callee).iter().any(|c| c.args_are(&[host, active]));
+                if !probes("gh_status_json") {
+                    return Err("status probe".into());
+                }
+                if retry && !probes("gh_status_json_fresh") {
+                    return Err("retry must reach gh".into());
+                }
+                Ok(())
+            };
+            if let Err(clause) = explicit(&scan) {
+                panic!("{}: {clause}", scan.label());
             }
+            let body = open_text(&scan);
+            let label = scan.label();
+            let flipped = if active == "true" { "false" } else { "true" };
+            let flip = |callee: &str| {
+                body.replacen(
+                    &format!("{callee}({host}, {active})"),
+                    &format!("{callee}({host}, {flipped})"),
+                    1,
+                )
+            };
+            let status = flip("gh_status_json");
+            flips(
+                &explicit,
+                &scan,
+                &status,
+                "the probe's flag flipped",
+                "status probe",
+            );
+            flips(
+                &explicit,
+                &scan,
+                &body.replacen("gh_status_json(", "xgh_status_json(", 1),
+                "a longer-named probe",
+                "status probe",
+            );
+            if retry {
+                let fresh = flip("gh_status_json_fresh");
+                flips(
+                    &explicit,
+                    &scan,
+                    &fresh,
+                    "the retry's flag flipped",
+                    "retry must reach gh",
+                );
+                flips(
+                    &explicit,
+                    &scan,
+                    &body.replacen("gh_status_json_fresh(", "xgh_status_json_fresh(", 1),
+                    "a longer-named retry",
+                    "retry must reach gh",
+                );
+                let decoy = format!("let _ = \"gh_status_json_fresh({host}, {active})\"");
+                let renamed = body.replacen("gh_status_json_fresh(", "other_fresh(", 1);
+                flips(
+                    &explicit,
+                    &scan,
+                    &appended(label, &renamed, &decoy),
+                    "a literal retry",
+                    "retry must reach gh",
+                );
+            }
+            // The probe spelled in a string literal probes nothing.
+            let decoy = format!("let _ = \"gh_status_json({host}, {active})\"");
+            let renamed = body.replacen("gh_status_json(", "other_status(", 1);
+            let literal = appended(label, &renamed, &decoy);
+            flips(
+                &explicit,
+                &scan,
+                &literal,
+                "a literal probe",
+                "status probe",
+            );
         }
     }
 
@@ -3021,26 +3078,272 @@ mod tests {
         assert_eq!(epoch.load(Ordering::SeqCst), before);
     }
 
+    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
+    /// `label` names the fn, so a body that does not parse panics naming it.
+    fn appended(label: &str, body: &str, stmt: &str) -> String {
+        let tail = Scan::body(label, body)
+            .stmts()
+            .last()
+            .is_some_and(|last| !last.has_semi());
+        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+    }
+
+    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
+    /// appends again.
+    fn open_text(scan: &Scan) -> String {
+        scan.text()
+            .strip_suffix("\n}")
+            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
+            .to_string()
+    }
+
+    /// `check` holds on the open text of `scan` edited to `mutant` no longer, and names `clause`.
+    fn flips(
+        check: &dyn Fn(&Scan) -> Result<(), String>,
+        scan: &Scan,
+        mutant: &str,
+        what: &str,
+        clause: &str,
+    ) {
+        let label = scan.label();
+        assert_ne!(mutant, open_text(scan), "{label}: {what}");
+        let got =
+            check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
+        assert_eq!(got, clause, "{label}: {what}");
+    }
+
     #[test]
     fn reconnect_finished_constructions_are_inside_the_presend_helper() {
-        let body = crate::github::repo_meta::tests::wiring_body(
+        let scan = Scan::of_fn(
+            "forge/session.rs",
             include_str!("session.rs"),
             "run_reconnect_child",
         );
-        assert_eq!(body.matches("ReconnectEvent::Finished {").count(), 3);
-        assert_eq!(body.matches("send_reconnect_finished(").count(), 3);
-        for (prefix, _) in body.match_indices("ReconnectEvent::Finished {") {
-            let before = &body[..prefix];
-            let call = before
-                .rfind("send_reconnect_finished(")
-                .expect("pre-send helper");
-            let closure = &before[call..];
-            assert!(closure.contains("is_github, gh_auth_epoch_counter(), || {"));
-            assert!(
-                !closure.contains("});"),
-                "helper must still enclose the send"
-            );
+        let enclosed = |s: &Scan| -> Result<(), String> {
+            let finished = |n: &Node<'_>| n.path().ends_with("ReconnectEvent::Finished");
+            // A construction in token-shape macro input (a `select!` arm) is refused outright.
+            // No send's closure in code can hold it.
+            let in_tokens = s
+                .nodes()
+                .iter()
+                .any(|n| n.seen() == Seen::MacroTokens && finished(&n));
+            if in_tokens {
+                return Err("none in macro tokens".into());
+            }
+            // Every send of any callee suffix takes the flag, the epoch and a no-argument closure.
+            let sends = s.reach("send_reconnect_finished");
+            let pinned = sends.len() == 3
+                && sends.iter().all(|c| {
+                    c.args().len() == 3
+                        && c.arg(0).is_some_and(|a| a.is("is_github"))
+                        && c.arg(1).is_some_and(|a| a.is("gh_auth_epoch_counter()"))
+                        && c.arg(2).is_some_and(|a| a.text().starts_with("|| {"))
+                });
+            if !pinned {
+                return Err("three sends".into());
+            }
+            let built = s.nodes().kind(Kind::Struct).filter(|n| finished(n));
+            if built.len() != 3 {
+                return Err("three constructions".into());
+            }
+            // No pattern or other spelling in code adds a fourth `ReconnectEvent::Finished {`.
+            let braced = s
+                .idents("ReconnectEvent::Finished")
+                .into_iter()
+                .filter(|at| s.text()[at.end..].trim_start().starts_with('{'))
+                .count()
+                == 3;
+            if !braced {
+                return Err("three braced spellings".into());
+            }
+            // Each send's closure holds a construction; each construction sits in one closure.
+            // With three of each, that is one per closure.
+            let holds_one = sends
+                .iter()
+                .all(|c| c.arg(2).is_some_and(|f| !built.within(&f).is_empty()));
+            let in_one = built.iter().all(|b| {
+                sends
+                    .iter()
+                    .filter(|c| {
+                        c.arg(2)
+                            .is_some_and(|f| built.within(&f).iter().any(|w| w.at() == b.at()))
+                    })
+                    .count()
+                    == 1
+            });
+            if !(holds_one && in_one) {
+                return Err("enclosed".into());
+            }
+            Ok(())
+        };
+        if let Err(clause) = enclosed(&scan) {
+            panic!("{}: {clause}", scan.label());
         }
+        let body = open_text(&scan);
+        let label = scan.label();
+        let send = "send_reconnect_finished(is_github, gh_auth_epoch_counter(), || {";
+        let opened = format!("{}}});\n        bare(|| {{", send);
+        let arm = "_ = &mut deadline => {";
+        let early =
+            "let _early = ReconnectEvent::Finished { ok: false, login: None, message: None };";
+        let in_select = format!("{arm}\n                {early}");
+        let fourth = "let _ = XReconnectEvent::Finished { ok: true, login: None, message: None }";
+        let first_end = "        });\n        return Ok(());";
+        let sends = scan.reach("send_reconnect_finished");
+        let built = scan
+            .nodes()
+            .kind(Kind::Struct)
+            .filter(|n| n.path().ends_with("ReconnectEvent::Finished"));
+        let stmts: Vec<Node<'_>> = [
+            built.first(),
+            sends.iter().nth(1),
+            sends.iter().nth(2),
+            built.iter().nth(1),
+        ]
+        .into_iter()
+        .map(|n| {
+            n.and_then(|n| n.stmt())
+                .unwrap_or_else(|| panic!("{label}: no construction or send to move"))
+        })
+        .collect();
+        let (a, b, c, moved) = (stmts[0], stmts[1], stmts[2], stmts[3]);
+        let hoisted = format!(
+            "{}{}{}{}\n{}{}",
+            &body[..a.at().start],
+            b.src(),
+            &body[a.at().end..b.at().start],
+            &body[b.at().end..c.at().end],
+            a.src(),
+            &body[c.at().end..],
+        );
+        let into = sends
+            .first()
+            .and_then(|s| s.arg(2))
+            .and_then(|f| f.body())
+            .unwrap_or_else(|| panic!("{label}: no first closure"));
+        let without = format!("{}{}", &body[..moved.at().start], &body[moved.at().end..]);
+        let open = into.at().start + 1;
+        let doubled = format!("{}\n{}{}", &without[..open], moved.src(), &without[open..]);
+        let nested = sends
+            .first()
+            .and_then(|a| a.arg(2))
+            .and_then(|f| f.body())
+            .zip(sends.iter().nth(1).and_then(|b| b.stmt()))
+            .map(|(into, moved)| {
+                let at = moved.at();
+                let without = format!("{}{}", &body[..at.start], &body[at.end..]);
+                let open = into.at().start + 1;
+                format!("{}\n{}{}", &without[..open], moved.src(), &without[open..])
+            })
+            .unwrap_or_else(|| panic!("{label}: no second send to nest"));
+        for (what, mutant, clause) in [
+            (
+                "a send opened beside its construction",
+                body.replacen(send, &opened, 1),
+                "enclosed",
+            ),
+            (
+                "a send on another epoch",
+                body.replacen("gh_auth_epoch_counter()", "other_epoch()", 1),
+                "three sends",
+            ),
+            (
+                "a construction in a `select!` arm",
+                body.replacen(arm, &in_select, 1),
+                "none in macro tokens",
+            ),
+            (
+                "a send of another flag",
+                body.replacen(
+                    "send_reconnect_finished(is_github,",
+                    "send_reconnect_finished(true,",
+                    1,
+                ),
+                "three sends",
+            ),
+            (
+                "a `move` closure",
+                body.replacen(
+                    "gh_auth_epoch_counter(), || {",
+                    "gh_auth_epoch_counter(), move || {",
+                    1,
+                ),
+                "three sends",
+            ),
+            (
+                "a closure with a parameter",
+                body.replacen(
+                    "gh_auth_epoch_counter(), || {",
+                    "gh_auth_epoch_counter(), |e| {",
+                    1,
+                ),
+                "three sends",
+            ),
+            (
+                "a fourth argument",
+                body.replacen(first_end, "        }, x);\n        return Ok(());", 1),
+                "three sends",
+            ),
+            (
+                "a fourth send",
+                appended(label, &body, "x.send_reconnect_finished(a)"),
+                "three sends",
+            ),
+            (
+                "a renamed send",
+                body.replacen("send_reconnect_finished(", "other_send(", 1),
+                "three sends",
+            ),
+            (
+                "a fourth construction",
+                appended(label, &body, fourth),
+                "three constructions",
+            ),
+            (
+                "a renamed construction",
+                body.replacen("ReconnectEvent::Finished {", "ReconnectEvent::Other {", 1),
+                "three constructions",
+            ),
+            ("one send nested in another", nested, "enclosed"),
+            (
+                "a send nested in place of a construction hoisted out",
+                hoisted,
+                "enclosed",
+            ),
+            (
+                "one closure holding two constructions, another none",
+                doubled,
+                "enclosed",
+            ),
+            (
+                "a fourth spelling in a pattern",
+                appended(
+                    label,
+                    &body,
+                    "if let ReconnectEvent::Finished { .. } = x {}",
+                ),
+                "three braced spellings",
+            ),
+        ] {
+            flips(&enclosed, &scan, &mutant, what, clause);
+        }
+        // The send and the construction spelled in a string literal count for nothing.
+        let decoy = "let _ = \"send_reconnect_finished(a) ReconnectEvent::Finished { ok }\"";
+        let decoyed = appended(label, &body, decoy);
+        assert_ne!(decoyed, body, "{label}: a literal");
+        assert_eq!(
+            enclosed(&Scan::body(label, &decoyed)),
+            Ok(()),
+            "{label}: a literal"
+        );
+        // The event's path read as a value is no construction.
+        let valued = appended(label, &body, "let _ = ReconnectEvent::Finished");
+        assert_ne!(valued, body, "{label}: a path value");
+        assert_eq!(
+            enclosed(&Scan::body(label, &valued)),
+            Ok(()),
+            "{label}: a path value"
+        );
     }
 
     // ── gh JSON parse fixtures ──

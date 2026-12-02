@@ -713,6 +713,7 @@ pub async fn gh_release_download_asset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_scan::{tokens, Kind, Node, Scan};
 
     /// Every optional flag appends only when its value is non-empty/true; a fully
     /// bare call carries none of them.
@@ -741,77 +742,548 @@ mod tests {
         );
     }
 
+    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
+    /// `label` names the fn, so a body that does not parse panics naming it.
+    fn appended(label: &str, body: &str, stmt: &str) -> String {
+        let tail = Scan::body(label, body)
+            .stmts()
+            .last()
+            .is_some_and(|last| !last.has_semi());
+        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+    }
+
+    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
+    /// appends again.
+    fn open_text(scan: &Scan) -> String {
+        scan.text()
+            .strip_suffix("\n}")
+            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
+            .to_string()
+    }
+
+    /// `check` holds on the open text of `scan` edited to `mutant` no longer, and names `clause`.
+    fn flips(
+        check: &dyn Fn(&Scan) -> Result<(), String>,
+        scan: &Scan,
+        mutant: &str,
+        what: &str,
+        clause: &str,
+    ) {
+        let label = scan.label();
+        assert_ne!(mutant, open_text(scan), "{label}: {what}");
+        let got =
+            check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
+        assert_eq!(got, clause, "{label}: {what}");
+    }
+
     /// The create hands its trimmed notes to the one stdin choke point, and each release
-    /// write maps its timeout to the hedge with its noun: the create once after its run,
+    /// write maps its timeout to the hedge with its noun: the create on its run's own map,
     /// the edit through one closure each notes arm applies to its own run (its plan is
     /// pinned below).
     #[test]
     fn release_writes_send_their_notes_on_stdin() {
         let src = include_str!("release.rs");
         let src = src.split("\nmod tests {").next().unwrap();
-        let on_stdin = |body: &str| {
-            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-            flat.contains("run_gh_text_write(")
-                && flat.contains("\"--notes-file\", notes.trim())")
-                && !flat.contains("run_gh(")
+        let of = |name: &str| Scan::of_fn("github/release.rs", src, name);
+        /// The fn's one node of a `timed_out_write` callee suffix, when it is a call of that name.
+        fn one_hedge<'s>(s: &'s Scan) -> Option<Node<'s>> {
+            let hedges = s.reach("timed_out_write");
+            hedges.first().filter(|h| {
+                hedges.len() == 1 && h.kind() == Kind::Call && h.is_named("timed_out_write")
+            })
+        }
+        /// The hedge's landed write is a `variant` call of the one argument "release".
+        fn lands_release(h: Node<'_>, variant: &str) -> bool {
+            h.arg(2).is_some_and(|w| {
+                w.kind() == Kind::Call && w.is_named(variant) && w.args_are(&["\"release\""])
+            })
+        }
+        /// `inner` lies inside `outer`'s range.
+        fn inside(inner: Node<'_>, outer: Node<'_>) -> bool {
+            outer.at().start <= inner.at().start && inner.at().end <= outer.at().end
+        }
+        let on_stdin = |s: &Scan| -> Result<(), String> {
+            let stdin = s.calls("run_gh_text_write").iter().any(|c| {
+                let n = c.args().len();
+                n >= 2
+                    && c.arg(n - 2).and_then(|a| a.value()) == Some("--notes-file")
+                    && c.last_arg().is_some_and(|a| a.is("notes.trim()"))
+            });
+            if !stdin {
+                return Err("stdin write".into());
+            }
+            if !s.reach("run_gh").is_empty() {
+                return Err("no argv run".into());
+            }
+            Ok(())
         };
-        let body = crate::github::repo_meta::tests::wiring_body(src, "gh_release_create");
-        assert!(on_stdin(&body), "{body}");
-        let argv = format!("{body}\nrun_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)");
-        assert!(!on_stdin(&argv), "an argv run must flip");
-
-        let create_mapped = |body: &str| {
-            body.matches("timed_out_write(").count() == 1
-                && body.contains("LandedWrite::Created(\"release\")")
-                && body
-                    .find("run_gh_text_write(")
-                    .zip(body.find("timed_out_write("))
-                    .is_some_and(|(run, map)| run < map)
-        };
-        assert!(create_mapped(&body), "{body}");
-        let deleted = body.replacen("timed_out_write(", "mapped(", 1);
-        assert!(!create_mapped(&deleted), "create: a deleted map must flip");
-
-        let edit = crate::github::repo_meta::tests::wiring_body(src, "gh_release_edit");
-        // Each notes arm, read up to the next arm, maps its own run once.
-        let arms = [
-            ("NotesWrite::Clear =>", "run_gh_input("),
-            ("NotesWrite::Keep =>", "run_gh("),
-            ("NotesWrite::Send(text) =>", "run_gh_text_write("),
-        ];
-        let edit_mapped = |body: &str| {
-            body.matches("timed_out_write(").count() == 1
-                && body.contains("LandedWrite::Saved(\"release\")")
-                && arms.iter().all(|(arm, run)| {
-                    body.split_once(arm).is_some_and(|(_, rest)| {
-                        let own = rest.split("NotesWrite::").next().unwrap();
-                        own.matches(".map_err(saved)").count() == 1
-                            && own
-                                .find(run)
-                                .zip(own.find(".map_err(saved)"))
-                                .is_some_and(|(run, map)| run < map)
+        let create_mapped = |s: &Scan| -> Result<(), String> {
+            let Some(h) = one_hedge(s) else {
+                return Err("one hedge".into());
+            };
+            if !lands_release(h, "LandedWrite::Created") {
+                return Err("created release".into());
+            }
+            // The hedge sits in the one argument of the run's own map, between its await and `?`.
+            // A run read by token shape panics on its chain read (none today), failing closed.
+            let on_run = s.calls("run_gh_text_write").first().is_some_and(|r| {
+                r.chain_names() == ["await", "map_err", "?"]
+                    && r.chain().get(1).is_some_and(|m| {
+                        m.args().len() == 1 && m.arg(0).is_some_and(|a| inside(h, a))
                     })
-                })
+            });
+            if !on_run {
+                return Err("on the run".into());
+            }
+            Ok(())
         };
-        assert!(edit_mapped(&edit), "{edit}");
-        let deleted = edit.replacen("timed_out_write(", "mapped(", 1);
-        assert!(!edit_mapped(&deleted), "edit: a deleted map must flip");
-        let bare_arm = edit.replacen(".map_err(saved)?;", "?;", 1);
-        assert!(!edit_mapped(&bare_arm), "edit: an unmapped arm must flip");
-        let (head, keep) = edit.split_once("NotesWrite::Keep =>").unwrap();
+        let create = of("gh_release_create");
+        for check in [
+            &on_stdin as &dyn Fn(&Scan) -> Result<(), String>,
+            &create_mapped,
+        ] {
+            if let Err(clause) = check(&create) {
+                panic!("{}: {clause}", create.label());
+            }
+        }
+        let body = open_text(&create);
+        let argv = appended(
+            create.label(),
+            &body,
+            "run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)",
+        );
+        flips(&on_stdin, &create, &argv, "an argv run", "no argv run");
+        let suffixed = appended(create.label(), &body, "x.run_gh(a)");
+        flips(
+            &on_stdin,
+            &create,
+            &suffixed,
+            "a suffixed argv run",
+            "no argv run",
+        );
+        let flag = body.replacen(
+            "\"--notes-file\", notes.trim()",
+            "\"--notes\", notes.trim()",
+            1,
+        );
+        flips(
+            &on_stdin,
+            &create,
+            &flag,
+            "an argv notes flag",
+            "stdin write",
+        );
+        let untrimmed = body.replacen(
+            "\"--notes-file\", notes.trim()",
+            "\"--notes-file\", notes",
+            1,
+        );
+        flips(
+            &on_stdin,
+            &create,
+            &untrimmed,
+            "untrimmed notes",
+            "stdin write",
+        );
+        let untied_pair = appended(
+            create.label(),
+            &body.replacen(
+                "run_gh_text_write(&repo_path, &arg_refs, \"--notes-file\", notes.trim())",
+                "run_gh_text_write(&repo_path, &arg_refs, \"--x\", x)",
+                1,
+            ),
+            "f(\"--notes-file\", notes.trim())",
+        );
+        flips(
+            &on_stdin,
+            &create,
+            &untied_pair,
+            "the notes pair on another call",
+            "stdin write",
+        );
+
+        let deleted = body.replacen("timed_out_write(", "mapped(", 1);
+        flips(
+            &create_mapped,
+            &create,
+            &deleted,
+            "a deleted map",
+            "one hedge",
+        );
+        let second = appended(create.label(), &body, "timed_out_write(e, x, y)");
+        flips(
+            &create_mapped,
+            &create,
+            &second,
+            "a second hedge",
+            "one hedge",
+        );
+        let noun = body.replacen("Created(\"release\")", "Created(\"tag\")", 1);
+        flips(
+            &create_mapped,
+            &create,
+            &noun,
+            "another noun",
+            "created release",
+        );
+        let two = body.replacen("Created(\"release\")", "Created(\"release\", x)", 1);
+        flips(
+            &create_mapped,
+            &create,
+            &two,
+            "a second landed-write argument",
+            "created release",
+        );
+        let variant = body.replacen("LandedWrite::Created(", "LandedWrite::Saved(", 1);
+        flips(
+            &create_mapped,
+            &create,
+            &variant,
+            "another landed write",
+            "created release",
+        );
+        let untied = appended(
+            create.label(),
+            &body.replacen(
+                "crate::forge::LandedWrite::Created(\"release\")",
+                "crate::forge::LandedWrite::Changed",
+                1,
+            ),
+            "let _ = LandedWrite::Created(\"release\")",
+        );
+        flips(
+            &create_mapped,
+            &create,
+            &untied,
+            "a landed write off the hedge",
+            "created release",
+        );
+        let suffixed_hedge = appended(create.label(), &body, "x.timed_out_write(e)");
+        flips(
+            &create_mapped,
+            &create,
+            &suffixed_hedge,
+            "a suffixed second hedge",
+            "one hedge",
+        );
+        for (spelling, what) in [
+            ("crate::forge::xtimed_out_write(", "a longer-named hedge"),
+            ("e.timed_out_write(", "a hedge method"),
+        ] {
+            let mutant = body.replacen("crate::forge::timed_out_write(", spelling, 1);
+            flips(&create_mapped, &create, &mutant, what, "one hedge");
+        }
+        let macro_write = body.replacen(
+            "LandedWrite::Created(\"release\")",
+            "LandedWrite::Created!(\"release\")",
+            1,
+        );
+        flips(
+            &create_mapped,
+            &create,
+            &macro_write,
+            "a landed-write macro",
+            "created release",
+        );
+        let kept = body.replacen("        })?;", "        }).ok();", 1);
+        flips(
+            &create_mapped,
+            &create,
+            &kept,
+            "an un-unwrapped run",
+            "on the run",
+        );
+        let arity = body.replacen("        })?;", "        }, x)?;", 1);
+        flips(
+            &create_mapped,
+            &create,
+            &arity,
+            "a second map argument",
+            "on the run",
+        );
+        let or_else = body.replacen(
+            ".map_err(|e| {",
+            ".map_err(|e| e)\n        .or_else(|e| {",
+            1,
+        );
+        flips(
+            &create_mapped,
+            &create,
+            &or_else,
+            "a map off the run",
+            "on the run",
+        );
+        let mapper = create
+            .calls("run_gh_text_write")
+            .expect_one()
+            .chain()
+            .get(1)
+            .and_then(|m| m.arg(0))
+            .unwrap_or_else(|| panic!("{}: the run's map", create.label()))
+            .at();
+        let hoisted = appended(
+            create.label(),
+            &format!("{}std::convert::identity{}", &body[..mapper.start], &body[mapper.end..]),
+            "let _x = |e: AppError| crate::forge::timed_out_write(e, \"GitHub\", crate::forge::LandedWrite::Created(\"release\"))",
+        );
+        flips(
+            &create_mapped,
+            &create,
+            &hoisted,
+            "a hedge off the run's map",
+            "on the run",
+        );
+
+        let edit = of("gh_release_edit");
+        const ARMS: [(&str, &str); 3] = [
+            ("NotesWrite::Clear", "run_gh_input"),
+            ("NotesWrite::Keep", "run_gh"),
+            ("NotesWrite::Send(text)", "run_gh_text_write"),
+        ];
+        // Each notes arm maps its own one run with the one `saved` map in the arm.
+        let edit_mapped = |s: &Scan| -> Result<(), String> {
+            let Some(h) = one_hedge(s) else {
+                return Err("one hedge".into());
+            };
+            if !lands_release(h, "LandedWrite::Saved") {
+                return Err("saved release".into());
+            }
+            let in_saved = s.nodes().kind(Kind::Local).iter().any(|l| {
+                l.pat().as_deref() == Some("saved")
+                    && l.expr()
+                        .is_some_and(|c| c.kind() == Kind::Closure && inside(h, c))
+            });
+            if !in_saved {
+                return Err("hedge in saved".into());
+            }
+            // The notes arm spelled last.
+            // A run read by token shape panics on its chain read (none today), failing closed.
+            let last = ARMS
+                .iter()
+                .filter_map(|(pattern, _)| {
+                    s.nodes()
+                        .kind(Kind::Arm)
+                        .filter(|a| a.pat() == Some(tokens(pattern)))
+                        .first()
+                        .map(|a| a.at().start)
+                })
+                .max();
+            for (pattern, run) in ARMS {
+                let arms = s
+                    .nodes()
+                    .kind(Kind::Arm)
+                    .filter(|a| a.pat() == Some(tokens(pattern)));
+                let mapped = arms.first().filter(|_| arms.len() == 1).is_some_and(|arm| {
+                    // The arm spelled last counts its maps to the fn's end.
+                    let window = if Some(arm.at().start) == last {
+                        s.methods("map_err")
+                            .in_range(arm.at().start..s.text().len())
+                    } else {
+                        s.methods("map_err").within(&arm)
+                    };
+                    let maps = window.filter(|m| m.args_are(&["saved"]));
+                    let runs = s.calls(run).within(&arm);
+                    maps.len() == 1
+                        && runs.len() == 1
+                        && runs.first().is_some_and(|r| {
+                            r.chain_names() == ["await", "map_err", "?"]
+                                && r.chain().get(1).is_some_and(|m| m.args_are(&["saved"]))
+                        })
+                });
+                if !mapped {
+                    return Err(format!("{pattern} maps its run"));
+                }
+            }
+            Ok(())
+        };
+        if let Err(clause) = edit_mapped(&edit) {
+            panic!("{}: {clause}", edit.label());
+        }
+        let body = open_text(&edit);
+        const CLEAR: &str = "NotesWrite::Clear maps its run";
+        let deleted = body.replacen("timed_out_write(", "mapped(", 1);
+        flips(&edit_mapped, &edit, &deleted, "a deleted map", "one hedge");
+        let noun = body.replacen("Saved(\"release\")", "Saved(\"tag\")", 1);
+        flips(&edit_mapped, &edit, &noun, "another noun", "saved release");
+        let renamed = body.replacen(
+            "let saved = |e: AppError| {",
+            "let saved2 = |e: AppError| {",
+            1,
+        );
+        flips(
+            &edit_mapped,
+            &edit,
+            &renamed,
+            "a renamed closure",
+            "hedge in saved",
+        );
+        let eager = body.replacen("let saved = |e: AppError| {", "let saved = {", 1);
+        flips(
+            &edit_mapped,
+            &edit,
+            &eager,
+            "a saved value that is no closure",
+            "hedge in saved",
+        );
+        let hedged = body.replacen(
+            "let saved = |e: AppError| {",
+            "let saved = |e: AppError| e;\n    let hedged = |e: AppError| {",
+            1,
+        );
+        flips(
+            &edit_mapped,
+            &edit,
+            &hedged,
+            "a hedge outside `saved`",
+            "hedge in saved",
+        );
+        let bare_arm = body.replacen(".map_err(saved)?;", "?;", 1);
+        flips(&edit_mapped, &edit, &bare_arm, "an unmapped arm", CLEAR);
+        let (head, keep) = body
+            .split_once("NotesWrite::Keep =>")
+            .unwrap_or_else(|| panic!("{}: a Keep arm", edit.label()));
         let swapped = format!(
             "{}NotesWrite::Keep =>{}",
             head.replacen(
-                "release_edit_args(",
-                ".map_err(saved)?; release_edit_args(",
+                "let args = release_edit_args(",
+                "early().map_err(saved)?;\n    let args = release_edit_args(",
                 1
             ),
             keep.replacen(".map_err(saved)?;", "?;", 1)
         );
-        assert_eq!(swapped.matches(".map_err(saved)?;").count(), 3);
-        assert!(
-            !edit_mapped(&swapped),
-            "edit: a map moved off its arm must flip"
+        let swapped_maps = Scan::body(edit.label(), &swapped)
+            .methods("map_err")
+            .filter(|m| m.arg(0).is_some_and(|a| a.is("saved")))
+            .len();
+        assert_eq!(
+            swapped_maps,
+            3,
+            "{}: swapped keeps three maps",
+            edit.label()
+        );
+        flips(
+            &edit_mapped,
+            &edit,
+            &swapped,
+            "a map moved off its arm",
+            "NotesWrite::Keep maps its run",
+        );
+        let twin = appended(edit.label(), &body, "match x { NotesWrite::Clear => {} }");
+        flips(&edit_mapped, &edit, &twin, "a second Clear arm", CLEAR);
+        let extra_map = body.replacen(
+            "NotesWrite::Clear => {",
+            "NotesWrite::Clear => {\n            x.map_err(saved);",
+            1,
+        );
+        flips(
+            &edit_mapped,
+            &edit,
+            &extra_map,
+            "a second map in the arm",
+            CLEAR,
+        );
+        let extra_run = body.replacen(
+            ".map_err(saved)?;",
+            ".map_err(saved)?;\n            run_gh_input(a);",
+            1,
+        );
+        flips(
+            &edit_mapped,
+            &edit,
+            &extra_run,
+            "a second run in the arm",
+            CLEAR,
+        );
+        let unwrapped = body.replacen(".map_err(saved)?;", ".map_err(saved).ok();", 1);
+        flips(
+            &edit_mapped,
+            &edit,
+            &unwrapped,
+            "an un-unwrapped run",
+            CLEAR,
+        );
+        let wide = body.replacen(".map_err(saved)?;", ".map_err(saved, x)?;", 1);
+        flips(&edit_mapped, &edit, &wide, "a second map argument", CLEAR);
+        let wide_run = body
+            .replacen(".map_err(saved)?;", ".map_err(saved, x)?;", 1)
+            .replacen(
+                "NotesWrite::Clear => {",
+                "NotesWrite::Clear => {\n            x.map_err(saved);",
+                1,
+            );
+        flips(
+            &edit_mapped,
+            &edit,
+            &wide_run,
+            "a second argument on the run's map",
+            CLEAR,
+        );
+        let late = appended(edit.label(), &body, "x.map_err(saved)");
+        flips(
+            &edit_mapped,
+            &edit,
+            &late,
+            "a map after the last arm",
+            "NotesWrite::Send(text) maps its run",
+        );
+        // A two-argument map in the arm is not its `saved` map.
+        let kept = body.replacen(
+            "NotesWrite::Clear => {",
+            "NotesWrite::Clear => {\n            x.map_err(saved, y);",
+            1,
+        );
+        assert_ne!(kept, body, "{}: a two-argument map", edit.label());
+        assert_eq!(
+            edit_mapped(&Scan::body(edit.label(), &kept)),
+            Ok(()),
+            "{}: a two-argument map",
+            edit.label()
+        );
+        let other = body
+            .replacen(".map_err(saved)?;", ".map_err(other)?;", 1)
+            .replacen(
+                "NotesWrite::Clear => {",
+                "NotesWrite::Clear => {\n            x.map_err(saved);",
+                1,
+            );
+        flips(
+            &edit_mapped,
+            &edit,
+            &other,
+            "the run mapped elsewhere",
+            CLEAR,
+        );
+
+        // Spellings in a string literal are no hedge and no argv run.
+        let create_body = open_text(&create);
+        let decoy = appended(
+            create.label(),
+            &create_body,
+            "let _ = \"run_gh(x) crate::forge::timed_out_write(e) .map_err(saved)\"",
+        );
+        let decoyed = Scan::body(create.label(), &decoy);
+        assert_eq!(
+            on_stdin(&decoyed),
+            Ok(()),
+            "{}: a literal decoy",
+            create.label()
+        );
+        assert_eq!(
+            create_mapped(&decoyed),
+            Ok(()),
+            "{}: a literal decoy",
+            create.label()
+        );
+        let edit_decoy = appended(
+            edit.label(),
+            &open_text(&edit),
+            "let _ = \"run_gh(x) crate::forge::timed_out_write(e) .map_err(saved)\"",
+        );
+        assert_eq!(
+            edit_mapped(&Scan::body(edit.label(), &edit_decoy)),
+            Ok(()),
+            "{}: a literal decoy",
+            edit.label()
         );
     }
 
@@ -831,52 +1303,279 @@ mod tests {
     fn release_edit_clears_notes_through_an_empty_notes_file() {
         let src = include_str!("release.rs");
         let src = src.split("\nmod tests {").next().unwrap();
-        let body = crate::github::repo_meta::tests::wiring_body(src, "gh_release_edit");
-        let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        let wired = |flat: &str| {
-            flat.contains("match release_notes_write(notes.trim(), clear_notes) {")
-                && flat.contains(
-                    "NotesWrite::Keep => { run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)",
-                )
-                && flat.contains("&[\"--notes-file\", \"-\"]")
-                && flat.contains("run_gh_input(Some(&repo_path), &clear, \"\", GH_NETWORK_TIMEOUT)")
-                && flat.contains(
-                    "NotesWrite::Send(text) => { run_gh_text_write(&repo_path, &arg_refs, \"--notes-file\", text)",
-                )
-                && flat.matches("run_gh(").count() == 1
-                && !flat.contains("\"--notes\"")
-                && !flat.contains("\"-n\"")
-                && !flat.contains("\"--notes=")
+        let scan = Scan::of_fn("github/release.rs", src, "gh_release_edit");
+        let arm = |s: &Scan, pattern: &str| {
+            s.nodes()
+                .kind(Kind::Arm)
+                .filter(|a| a.pat() == Some(tokens(pattern)))
+                .first()
+                .map(|a| a.at())
         };
-        assert!(wired(&flat), "{flat}");
-        let start = flat.find("NotesWrite::Clear =>").unwrap();
-        let end = flat.find("NotesWrite::Keep =>").unwrap();
-        let no_clear = format!("{}{}", &flat[..start], &flat[end..]);
-        assert!(!wired(&no_clear), "dropping the clear arm must flip");
-        let argv = format!("{flat} args.push(\"--notes\".into());");
-        assert!(!wired(&argv), "a notes argv flag must flip");
-        let second = format!("{flat} run_gh(Some(&repo_path), &x, GH_NETWORK_TIMEOUT)");
-        assert!(!wired(&second), "a second argv run must flip");
-        let short = format!("{flat} args.push(\"-n\".into());");
-        assert!(!wired(&short), "a short notes flag must flip");
-        let inline = format!("{flat} args.push(format!(\"--notes={{}}\", notes.trim()));");
-        assert!(!wired(&inline), "an inline notes flag must flip");
-        let resend = flat.replacen(
-            "\"--notes-file\", text)",
-            "\"--notes-file\", notes.trim())",
-            1,
+        // The arm's braced body starts with a `run` call (that exact callee) taking `args`.
+        let opens_with = |s: &Scan, pattern: &str, run: &str, args: &[&str]| {
+            let Some(at) = arm(s, pattern) else {
+                return false;
+            };
+            let arms = s.nodes().kind(Kind::Arm).in_range(at);
+            let first = arms
+                .first()
+                .and_then(|a| a.body())
+                .filter(|b| b.kind() == Kind::Block)
+                .and_then(|b| b.stmts().first());
+            first.is_some_and(|f| {
+                s.calls(run)
+                    .iter()
+                    .any(|c| c.path() == run && c.at().start == f.at().start && c.args_are(args))
+            })
+        };
+        let wired = |s: &Scan| -> Result<(), String> {
+            // The one plan is a call of exactly `release_notes_write`, the match's scrutinee.
+            let plans = s.calls("release_notes_write");
+            let planned = plans.len() == 1
+                && plans.first().is_some_and(|p| {
+                    p.path() == "release_notes_write"
+                        && p.args_are(&["notes.trim()", "clear_notes"])
+                        && s.nodes()
+                            .kind(Kind::Match)
+                            .iter()
+                            .any(|m| m.expr().is_some_and(|e| e.at() == p.at()))
+                });
+            if !planned {
+                return Err("planned once".into());
+            }
+            let keep = ["Some(&repo_path)", "&arg_refs", "GH_NETWORK_TIMEOUT"];
+            if !opens_with(s, "NotesWrite::Keep", "run_gh", &keep) {
+                return Err("keep arm".into());
+            }
+            let send = ["&repo_path", "&arg_refs", "\"--notes-file\"", "text"];
+            if !opens_with(s, "NotesWrite::Send(text)", "run_gh_text_write", &send) {
+                return Err("send arm".into());
+            }
+            // The clear's stdin flag pair and its empty-stdin run are both its arm's own.
+            let clears = arm(s, "NotesWrite::Clear").is_some_and(|at| {
+                let in_arm = s.nodes().in_range(at);
+                let pair = in_arm.iter().any(|n| n.is("&[\"--notes-file\", \"-\"]"));
+                let run = in_arm.iter().any(|c| {
+                    c.kind() == Kind::Call
+                        && c.is_named("run_gh_input")
+                        && c.args_are(&["Some(&repo_path)", "&clear", "\"\"", "GH_NETWORK_TIMEOUT"])
+                });
+                pair && run
+            });
+            if !clears {
+                return Err("clear arm".into());
+            }
+            if s.reach("run_gh").len() != 1 {
+                return Err("one argv run".into());
+            }
+            let flag = s.lits().iter().any(|l| {
+                l.value()
+                    .is_some_and(|v| v == "--notes" || v == "-n" || v.starts_with("--notes="))
+            });
+            if flag {
+                return Err("no notes flag".into());
+            }
+            Ok(())
+        };
+        if let Err(clause) = wired(&scan) {
+            panic!("{}: {clause}", scan.label());
+        }
+        let body = open_text(&scan);
+        let clear_arm = arm(&scan, "NotesWrite::Clear")
+            .unwrap_or_else(|| panic!("{}: a Clear arm", scan.label()));
+        const ARR: &str = "let clear = [arg_refs.as_slice(), &[\"--notes-file\", \"-\"]].concat();";
+        const KEEP_RUN: &str = "run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)";
+        const PLAN: &str = "release_notes_write(notes.trim(), clear_notes)";
+        for (what, mutant, clause) in [
+            (
+                "a second plan",
+                appended(scan.label(), &body, PLAN),
+                "planned once",
+            ),
+            (
+                "an untrimmed plan",
+                body.replacen(PLAN, "release_notes_write(notes, clear_notes)", 1),
+                "planned once",
+            ),
+            (
+                "a plan bound before the match",
+                body.replacen(
+                    &format!("match {PLAN} {{"),
+                    &format!("let plan = {PLAN};\n    match plan {{"),
+                    1,
+                ),
+                "planned once",
+            ),
+            (
+                "a plan of another path",
+                body.replacen(
+                    "match release_notes_write(",
+                    "match self::release_notes_write(",
+                    1,
+                ),
+                "planned once",
+            ),
+            (
+                "a keep that changes its call",
+                body.replacen(
+                    KEEP_RUN,
+                    "run_gh_text_write(&repo_path, &arg_refs, \"--notes-file\", notes.trim())",
+                    1,
+                ),
+                "keep arm",
+            ),
+            (
+                "a keep run that is no statement's start",
+                body.replacen(KEEP_RUN, &format!("x({KEEP_RUN})"), 1),
+                "keep arm",
+            ),
+            (
+                "a keep run of another module",
+                body.replacen(KEEP_RUN, &format!("crate::github::{KEEP_RUN}"), 1),
+                "keep arm",
+            ),
+            (
+                "a keep run on another timeout",
+                body.replacen(
+                    KEEP_RUN,
+                    "run_gh(Some(&repo_path), &arg_refs, GH_TIMEOUT)",
+                    1,
+                ),
+                "keep arm",
+            ),
+            (
+                "a send that re-reads the notes",
+                body.replacen(
+                    "\"--notes-file\", text)",
+                    "\"--notes-file\", notes.trim())",
+                    1,
+                ),
+                "send arm",
+            ),
+            (
+                "a dropped clear arm",
+                format!("{}{}", &body[..clear_arm.start], &body[clear_arm.end..]),
+                "clear arm",
+            ),
+            (
+                "a hoisted flag pair",
+                body.replacen(ARR, "", 1).replacen(
+                    "match release_notes_write(",
+                    &format!("{ARR}\n    match release_notes_write("),
+                    1,
+                ),
+                "clear arm",
+            ),
+            (
+                "a third flag",
+                body.replacen(
+                    "&[\"--notes-file\", \"-\"]",
+                    "&[\"--notes-file\", \"-\", \"x\"]",
+                    1,
+                ),
+                "clear arm",
+            ),
+            (
+                "another stdin flag",
+                body.replacen("&[\"--notes-file\", \"-\"]", "&[\"--file\", \"-\"]", 1),
+                "clear arm",
+            ),
+            (
+                "a named stdin file",
+                body.replacen(
+                    "&[\"--notes-file\", \"-\"]",
+                    "&[\"--notes-file\", \"+\"]",
+                    1,
+                ),
+                "clear arm",
+            ),
+            (
+                "a non-empty stdin",
+                body.replacen(
+                    "&clear, \"\", GH_NETWORK_TIMEOUT",
+                    "&clear, \"x\", GH_NETWORK_TIMEOUT",
+                    1,
+                ),
+                "clear arm",
+            ),
+            (
+                "a mutable flag pair",
+                body.replacen(
+                    "&[\"--notes-file\", \"-\"]",
+                    "&mut [\"--notes-file\", \"-\"]",
+                    1,
+                ),
+                "clear arm",
+            ),
+            (
+                "the clear's run out of its arm",
+                appended(
+                    scan.label(),
+                    &body.replacen(
+                        "run_gh_input(Some(&repo_path), &clear, \"\", GH_NETWORK_TIMEOUT)",
+                        "run_other(Some(&repo_path), &clear, \"\", GH_NETWORK_TIMEOUT)",
+                        1,
+                    ),
+                    "run_gh_input(Some(&repo_path), &clear, \"\", GH_NETWORK_TIMEOUT)",
+                ),
+                "clear arm",
+            ),
+            (
+                "a method clear run",
+                body.replacen(
+                    "run_gh_input(Some(&repo_path), &clear,",
+                    "x.run_gh_input(Some(&repo_path), &clear,",
+                    1,
+                ),
+                "clear arm",
+            ),
+            (
+                "a second argv run",
+                appended(
+                    scan.label(),
+                    &body,
+                    "run_gh(Some(&repo_path), &x, GH_NETWORK_TIMEOUT)",
+                ),
+                "one argv run",
+            ),
+            (
+                "a suffixed argv run",
+                appended(scan.label(), &body, "xrun_gh(a)"),
+                "one argv run",
+            ),
+            (
+                "a notes argv flag",
+                appended(scan.label(), &body, "args.push(\"--notes\".into())"),
+                "no notes flag",
+            ),
+            (
+                "a short notes flag",
+                appended(scan.label(), &body, "args.push(\"-n\".into())"),
+                "no notes flag",
+            ),
+            (
+                "an inline notes flag",
+                appended(
+                    scan.label(),
+                    &body,
+                    "args.push(format!(\"--notes={}\", notes.trim()))",
+                ),
+                "no notes flag",
+            ),
+        ] {
+            flips(&wired, &scan, &mutant, what, clause);
+        }
+        // Spellings in a string literal are no plan and no run.
+        let decoy = appended(
+            scan.label(),
+            &body,
+            &format!("let _ = \"{PLAN} {KEEP_RUN}\""),
         );
-        assert_ne!(resend, flat);
-        assert!(!wired(&resend), "a send that re-reads the notes must flip");
-        let keep_notes = flat.replacen(
-            "run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)",
-            "run_gh_text_write(&repo_path, &arg_refs, \"--notes-file\", notes.trim())",
-            1,
-        );
-        assert_ne!(keep_notes, flat);
-        assert!(
-            !wired(&keep_notes),
-            "a keep that changes its call must flip"
+        assert_eq!(
+            wired(&Scan::body(scan.label(), &decoy)),
+            Ok(()),
+            "{}: a literal decoy",
+            scan.label()
         );
     }
 

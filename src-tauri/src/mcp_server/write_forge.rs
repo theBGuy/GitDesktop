@@ -2021,6 +2021,7 @@ impl GitDesktopMcp {
 mod tests {
     use super::super::CiId;
     use super::*;
+    use crate::source_scan::{Kind, Scan};
     use rmcp::handler::server::wrapper::Parameters;
 
     #[test]
@@ -2827,27 +2828,161 @@ mod tests {
         &source[start..start + end]
     }
 
+    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
+    /// appends again.
+    fn open_text(scan: &Scan) -> String {
+        scan.text()
+            .strip_suffix("\n}")
+            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
+            .to_string()
+    }
+
+    /// `body` with `stmt` as its first statement.
+    fn ahead(body: &str, stmt: &str) -> String {
+        body.replacen("{\n", &format!("{{\n    {stmt}\n"), 1)
+    }
+
+    /// `check` holds on the open text of `scan` edited to `mutant` no longer, and names `clause`.
+    fn flips(
+        check: &dyn Fn(&Scan) -> Result<(), String>,
+        scan: &Scan,
+        mutant: &str,
+        what: &str,
+        clause: &str,
+    ) {
+        let label = scan.label();
+        assert_ne!(mutant, open_text(scan), "{label}: {what}");
+        let got =
+            check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
+        assert_eq!(got, clause, "{label}: {what}");
+    }
+
+    /// `check` holds on the open text of `scan` edited to `mutant` too.
+    fn holds(check: &dyn Fn(&Scan) -> Result<(), String>, scan: &Scan, mutant: &str, what: &str) {
+        let label = scan.label();
+        assert_ne!(mutant, open_text(scan), "{label}: {what}");
+        assert_eq!(check(&Scan::body(label, mutant)), Ok(()), "{label}: {what}");
+    }
+
     /// A known number returns before any provider detection; the noun comes from the
     /// provider; every create tool attaches the warning.
     #[test]
     fn created_warnings_are_wired_into_every_create_tool() {
-        use crate::github::repo_meta::tests::wiring_body;
         let source = include_str!("write_forge.rs");
-        let early = |body: &str| {
-            body.find("return None")
-                .zip(body.find("detect_non_github("))
-                .is_some_and(|(r, d)| r < d)
-                && body.contains("mcp_pr_noun(")
+        // A `return None` ahead of the first provider detection of any callee suffix (a method's
+        // name follows its receiver), and a plain mcp_pr_noun call; else the first unmet clause.
+        // A detection (call or method) read by token shape panics on its receiver read (none
+        // today), failing closed; a return read by token shape is no node and leaves the clause
+        // unmet.
+        let early = |s: &Scan| -> Result<(), String> {
+            let detect = s
+                .reach("detect_non_github")
+                .iter()
+                .map(|n| n.receiver().map_or(n.at().start, |r| r.at().end))
+                .min();
+            let known = s
+                .nodes()
+                .kind(Kind::Return)
+                .filter(|r| r.expr().is_some_and(|e| e.is("None")))
+                .first();
+            if known.zip(detect).is_none_or(|(r, d)| r.at().start >= d) {
+                return Err("known number returns first".into());
+            }
+            if s.calls("mcp_pr_noun").is_empty() {
+                return Err("noun from provider".into());
+            }
+            Ok(())
         };
-        let body = wiring_body(source, "created_pr_warning");
-        assert!(early(&body), "{body}");
-        let swapped = body
-            .replacen("return None", "@@", 1)
-            .replacen("detect_non_github(", "return None", 1)
-            .replacen("@@", "detect_non_github(", 1);
-        assert!(!early(&swapped), "the order control must flip");
-        let literal = body.replace("mcp_pr_noun(provider)", "\"pull request\"");
-        assert!(!early(&literal), "the noun control must flip");
+        let scan = Scan::of_fn("mcp_server/write_forge.rs", source, "created_pr_warning");
+        if let Err(clause) = early(&scan) {
+            panic!("{}: {clause}", scan.label());
+        }
+        let body = open_text(&scan);
+        let first = "known number returns first";
+        for (what, mutant, clause) in [
+            (
+                "a detection ahead of the known number",
+                ahead(
+                    &body,
+                    "let early = crate::forge::detect_non_github(repo).await;",
+                ),
+                first,
+            ),
+            (
+                "a literal noun",
+                body.replace("mcp_pr_noun(provider)", "\"pull request\""),
+                "noun from provider",
+            ),
+            (
+                "a longer-named noun",
+                body.replacen("mcp_pr_noun(", "xmcp_pr_noun(", 1),
+                "noun from provider",
+            ),
+            (
+                "a return of something else",
+                body.replacen("return None;", "return Some(String::new());", 1),
+                first,
+            ),
+            (
+                "a binding instead of the return",
+                body.replacen("return None;", "let _x = None;", 1),
+                first,
+            ),
+            (
+                "an early suffixed detection",
+                ahead(&body, "xdetect_non_github(a);"),
+                first,
+            ),
+            (
+                "an early method detection",
+                ahead(&body, "x.detect_non_github(a);"),
+                first,
+            ),
+            (
+                "an early detection inside a method detection's receiver",
+                ahead(
+                    &body,
+                    "(detect_non_github(a), { return None }).detect_non_github(b);",
+                ),
+                first,
+            ),
+            (
+                "a literal noun call",
+                ahead(
+                    &body.replacen("mcp_pr_noun(provider)", "other(provider)", 1),
+                    "let _ = \"mcp_pr_noun(provider)\";",
+                ),
+                "noun from provider",
+            ),
+            (
+                "a literal known-number return",
+                ahead(
+                    &body.replacen("return None;", "let _x = None;", 1),
+                    "let _ = \"return None\";",
+                ),
+                first,
+            ),
+        ] {
+            flips(&early, &scan, &mutant, what, clause);
+        }
+        holds(
+            &early,
+            &scan,
+            &ahead(&body, "if false { return Some(String::new()); }"),
+            "another return ahead",
+        );
+        holds(
+            &early,
+            &scan,
+            &ahead(&body, "(return None).detect_non_github(a);"),
+            "a return inside a detection's receiver",
+        );
+        holds(
+            &early,
+            &scan,
+            &ahead(&body, "let _ = \"detect_non_github(repo)\";"),
+            "a literal detection ahead",
+        );
         let tools = [
             "create_pull_request",
             "create_issue",
@@ -2890,33 +3025,212 @@ mod tests {
         for (name, calls) in [
             (
                 "pr_title_body_to_preserve",
-                vec!["gh_pr_title_body(", "forge_pr_view("],
+                vec!["gh_pr_title_body", "forge_pr_view"],
             ),
             (
                 "issue_title_body_to_preserve",
-                vec!["gh_issue_title_body(", "forge_issue_view("],
+                vec!["gh_issue_title_body", "forge_issue_view"],
             ),
             (
                 "labelable_node_id",
                 vec![
-                    "gh_pr_node_id(",
-                    "gh_issue_node_id(",
-                    "forge_pr_view(",
-                    "forge_issue_view(",
+                    "gh_pr_node_id",
+                    "gh_issue_node_id",
+                    "forge_pr_view",
+                    "forge_issue_view",
                 ],
             ),
         ] {
-            let body =
-                crate::github::repo_meta::tests::wiring_body(include_str!("write_forge.rs"), name);
-            assert!(body.contains("on_github("), "{name}");
-            for call in &calls {
-                assert!(body.contains(call), "{name}: {call}");
+            // Ok when the fn asks on_github and calls each listed callee.
+            // With one lean read and one fallback, the first lean call sits in the then branch of
+            // the `if` on on_github, and the fallback of any callee suffix whose name comes first
+            // (a method's name follows its receiver) sits in its else branch, which orders the two.
+            // Else the first unmet clause.
+            // A fallback read by token shape panics on its receiver read (none today), failing
+            // closed.
+            let lean = |s: &Scan| -> Result<(), String> {
+                if s.calls("on_github").is_empty() {
+                    return Err("asks on_github".into());
+                }
+                for c in &calls {
+                    if s.calls(c).is_empty() {
+                        return Err(format!("calls {c}"));
+                    }
+                }
+                if let [read, fallback] = calls.as_slice() {
+                    let branch = s
+                        .nodes()
+                        .kind(Kind::If)
+                        .filter(|i| i.cond().is_some_and(|c| c.is("on_github(repo).await")))
+                        .first();
+                    let in_then = branch.and_then(|i| i.body()).is_some_and(|t| {
+                        s.calls(read).first().is_some_and(|r| {
+                            s.calls(read).within(&t).iter().any(|w| w.at() == r.at())
+                        })
+                    });
+                    if !in_then {
+                        return Err("lean read in the GitHub branch".into());
+                    }
+                    let in_else = branch.and_then(|i| i.else_body()).is_some_and(|e| {
+                        s.reach(fallback)
+                            .iter()
+                            .min_by_key(|n| n.receiver().map_or(n.at().start, |r| r.at().end))
+                            .is_some_and(|f| {
+                                s.reach(fallback)
+                                    .within(&e)
+                                    .iter()
+                                    .any(|w| w.at() == f.at())
+                            })
+                    });
+                    if !in_else {
+                        return Err("fallback in the else branch".into());
+                    }
+                }
+                Ok(())
+            };
+            let scan = Scan::of_fn(
+                "mcp_server/write_forge.rs",
+                include_str!("write_forge.rs"),
+                name,
+            );
+            if let Err(clause) = lean(&scan) {
+                panic!("{}: {clause}", scan.label());
             }
-            if calls.len() == 2 {
-                assert!(
-                    body.find(calls[0]).unwrap() < body.find(calls[1]).unwrap(),
-                    "{name}: GitHub lean read must precede the forge fallback"
+            let body = open_text(&scan);
+            let mut controls = vec![
+                (
+                    "a renamed on_github".to_string(),
+                    body.replacen("on_github(", "other(", 1),
+                    "asks on_github".to_string(),
+                ),
+                (
+                    "a longer-named on_github".to_string(),
+                    body.replacen("on_github(", "xon_github(", 1),
+                    "asks on_github".to_string(),
+                ),
+                (
+                    "a literal on_github".to_string(),
+                    ahead(
+                        &body.replacen("on_github(", "other(", 1),
+                        "let _ = \"on_github(repo)\";",
+                    ),
+                    "asks on_github".to_string(),
+                ),
+            ];
+            for c in &calls {
+                for to in ["other(".to_string(), format!("x{c}(")] {
+                    controls.push((
+                        format!("{c} renamed to {to}"),
+                        body.replacen(&format!("{c}("), &to, 1),
+                        format!("calls {c}"),
+                    ));
+                }
+                controls.push((
+                    format!("a literal {c}"),
+                    ahead(
+                        &body.replacen(&format!("{c}("), "other(", 1),
+                        &format!("let _ = \"{c}(repo)\";"),
+                    ),
+                    format!("calls {c}"),
+                ));
+            }
+            if let [read, fallback] = calls.as_slice() {
+                let (in_then, in_else) = (
+                    "lean read in the GitHub branch".to_string(),
+                    "fallback in the else branch".to_string(),
                 );
+                let stmt = scan
+                    .calls(read)
+                    .first()
+                    .and_then(|c| c.stmt())
+                    .unwrap_or_else(|| panic!("{}: no lean read statement", scan.label()));
+                let moved = format!(
+                    "{}todo!(){}",
+                    &body[..stmt.at().start],
+                    &body[stmt.at().end..]
+                )
+                .replacen(
+                    "} else {",
+                    &format!("}} else {{\n        let lean = {};", stmt.src()),
+                    1,
+                );
+                controls.extend([
+                    (
+                        "another condition".to_string(),
+                        body.replacen("on_github(repo)", "on_github(other)", 1),
+                        in_then.clone(),
+                    ),
+                    (
+                        "a negated condition".to_string(),
+                        body.replacen("if on_github(repo).await", "if !on_github(repo).await", 1),
+                        in_then.clone(),
+                    ),
+                    (
+                        "a fallback after the branch".to_string(),
+                        format!(
+                            "{};\n    {fallback}(a)",
+                            body.replacen(&format!("{fallback}("), "other(", 1)
+                        ),
+                        in_else.clone(),
+                    ),
+                    (
+                        "a fallback after the lean read in the GitHub branch".to_string(),
+                        format!(
+                            "{}{{ let lean = {}; {fallback}(a); lean }}{}",
+                            &body[..stmt.at().start],
+                            stmt.src(),
+                            &body[stmt.at().end..]
+                        ),
+                        in_else.clone(),
+                    ),
+                    (
+                        "the lean read in the else branch".to_string(),
+                        moved,
+                        in_then.clone(),
+                    ),
+                    (
+                        "a lean read ahead of the branch".to_string(),
+                        ahead(&body, &format!("{read}(a);")),
+                        in_then,
+                    ),
+                    (
+                        "a fallback ahead of the branch".to_string(),
+                        ahead(&body, &format!("{fallback}(a);")),
+                        in_else.clone(),
+                    ),
+                    (
+                        "a suffixed fallback ahead".to_string(),
+                        ahead(&body, &format!("x{fallback}(a);")),
+                        in_else.clone(),
+                    ),
+                    (
+                        "a method fallback ahead".to_string(),
+                        ahead(&body, &format!("x.{fallback}(a);")),
+                        in_else,
+                    ),
+                ]);
+                let wrapped = body.replacen("    if on_github(", "    (if on_github(", 1);
+                holds(
+                    &lean,
+                    &scan,
+                    &format!("{wrapped}).{fallback}(x)"),
+                    "the branch inside a method fallback's receiver",
+                );
+                holds(
+                    &lean,
+                    &scan,
+                    &ahead(&body, &format!("let _ = \"{fallback}(a)\";")),
+                    "a literal fallback ahead",
+                );
+                holds(
+                    &lean,
+                    &scan,
+                    &ahead(&body, "if other(repo).await {}"),
+                    "another if ahead",
+                );
+            }
+            for (what, mutant, clause) in &controls {
+                flips(&lean, &scan, mutant, what, clause);
             }
         }
     }

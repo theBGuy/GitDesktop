@@ -922,6 +922,7 @@ pub async fn attachment_discard(session: String, names: Option<Vec<String>>) -> 
 pub(crate) mod tests {
     use super::*;
     use crate::image_sniff::{gif_fixture, jpeg_fixture, png_fixture, webp_lossy_fixture};
+    use crate::source_scan::Scan;
     use base64::Engine;
 
     fn b64(bytes: &[u8]) -> String {
@@ -1556,16 +1557,7 @@ pub(crate) mod tests {
         discard_in(root.path(), other, Some(&names(&["image-1.png"]))).unwrap();
         assert!(!root.path().join(other).exists());
 
-        use crate::github::repo_meta::tests::wiring_body;
-        let filtered = |body: &str| {
-            body.find("has_exact_entry(")
-                .zip(body.find("remove_file("))
-                .is_some_and(|(f, r)| f < r)
-        };
-        let body = wiring_body(include_str!("attachments.rs"), "discard_in");
-        assert!(filtered(&body), "{body}");
-        let dropped = body.replace("has_exact_entry(", "kept(");
-        assert!(!filtered(&dropped), "the control must flip");
+        pin_exact_entry_filter("discard_in");
     }
 
     #[test]
@@ -1673,16 +1665,85 @@ pub(crate) mod tests {
         release_in(&dir, &["A.png".to_string()], &[]);
         assert!(!dir.exists());
 
-        use crate::github::repo_meta::tests::wiring_body;
-        let filtered = |body: &str| {
-            body.find("has_exact_entry(")
-                .zip(body.find("remove_file("))
-                .is_some_and(|(f, r)| f < r)
-        };
-        let body = wiring_body(include_str!("attachments.rs"), "release_in");
-        assert!(filtered(&body), "{body}");
+        pin_exact_entry_filter("release_in");
+    }
+
+    /// Whether the first `has_exact_entry` call starts ahead of every `remove_file` call or method
+    /// of any callee suffix, a method's name sitting after its receiver.
+    /// A call or method read by token shape panics on its receiver read (none today), failing
+    /// closed.
+    fn exact_entry_filter_precedes_removal(scan: &Scan) -> bool {
+        let removal = scan
+            .reach("remove_file")
+            .iter()
+            .map(|n| n.receiver().map_or(n.at().start, |r| r.at().end))
+            .min();
+        scan.calls("has_exact_entry")
+            .first()
+            .zip(removal)
+            .is_some_and(|(filter, removal)| filter.at().start < removal)
+    }
+
+    /// The filter pin on the production fn `name`, and the controls it must answer.
+    fn pin_exact_entry_filter(name: &str) {
+        let scan = Scan::of_fn("attachments.rs", include_str!("attachments.rs"), name);
+        let label = scan.label();
+        assert!(
+            exact_entry_filter_precedes_removal(&scan),
+            "{label}: no has_exact_entry call ahead of every remove_file"
+        );
+        let body = scan
+            .text()
+            .strip_suffix("\n}")
+            .unwrap_or_else(|| panic!("{label}: no closing brace"));
+        let at_top = |text: &str, stmt: &str| text.replacen("{\n", &format!("{{\n    {stmt}\n"), 1);
+        let ahead = |stmt: &str| at_top(body, stmt);
         let dropped = body.replace("has_exact_entry(", "kept(");
-        assert!(!filtered(&dropped), "the control must flip");
+        for (what, mutant, holds) in [
+            ("a dropped filter", dropped.clone(), false),
+            (
+                "a literal filter",
+                at_top(&dropped, "let _ = \"has_exact_entry(&listed, n)\";"),
+                false,
+            ),
+            (
+                "a longer-named filter",
+                body.replace("has_exact_entry(", "xhas_exact_entry("),
+                false,
+            ),
+            (
+                "an earlier suffixed removal",
+                ahead("xremove_file(a);"),
+                false,
+            ),
+            (
+                "an earlier method removal",
+                ahead("x.remove_file(a);"),
+                false,
+            ),
+            (
+                "an earlier removal inside a method removal's receiver",
+                ahead("(remove_file(a), has_exact_entry(&l, b)).remove_file(c);"),
+                false,
+            ),
+            (
+                "a filter inside a removal's receiver",
+                ahead("has_exact_entry(&l, a).remove_file(b);"),
+                true,
+            ),
+            (
+                "a literal removal ahead",
+                ahead("let _ = \"remove_file(a)\";"),
+                true,
+            ),
+        ] {
+            assert_ne!(mutant, body, "{label}: {what}");
+            assert_eq!(
+                exact_entry_filter_precedes_removal(&Scan::body(label, &mutant)),
+                holds,
+                "{label}: {what}"
+            );
+        }
     }
 
     /// A named discard whose session folder can't be listed for a reason other than its

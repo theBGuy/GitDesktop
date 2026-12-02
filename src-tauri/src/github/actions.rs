@@ -1667,6 +1667,7 @@ pub async fn gh_workflow_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_scan::{Kind, Node, Scan};
     use serde_json::json;
 
     /// A dispatch WITH inputs adds `--json` as the last element and nothing else;
@@ -1703,39 +1704,315 @@ mod tests {
         assert_eq!(workflow_inputs_json(&HashMap::new()), "{}");
     }
 
+    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
+    /// `label` names the fn, so a body that does not parse panics naming it.
+    fn appended(label: &str, body: &str, stmt: &str) -> String {
+        let tail = Scan::body(label, body)
+            .stmts()
+            .last()
+            .is_some_and(|last| !last.has_semi());
+        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+    }
+
+    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
+    /// appends again.
+    fn open_text(scan: &Scan) -> String {
+        scan.text()
+            .strip_suffix("\n}")
+            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
+            .to_string()
+    }
+
     /// Inputs go to gh on stdin behind `--json`; a dispatch without inputs keeps the
     /// plain `run_gh` call, and the key guard runs before either.
     #[test]
     fn workflow_dispatch_sends_its_inputs_on_stdin() {
         let src = include_str!("actions.rs").replace("\r\n", "\n");
         let src = src.split("\nmod tests {").next().unwrap();
-        let body = crate::github::repo_meta::tests::wiring_body(src, "gh_workflow_run");
-        let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        let wired = |flat: &str| {
-            let guard = flat.find("\"invalid input key: {k}\"");
-            let builder =
-                flat.find("workflow_run_args(&slug, &workflow, &git_ref, !inputs.is_empty())");
-            guard.is_some()
-                && builder.is_some()
-                && guard < builder
-                && flat.contains("let run = if inputs.is_empty() { run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)")
-                && flat.contains("let json = workflow_inputs_json(&inputs); run_gh_input(Some(&repo_path), &arg_refs, &json, GH_NETWORK_TIMEOUT)")
-                && flat.contains("humanize_dispatch_error(&msg, &git_ref)")
-                && flat.contains("evict_probe_entries(&repo_path, &slug, &git_ref)")
-                && !flat.contains("\"-f\"")
-                && !flat.contains("format!(\"{k}={v}\")")
+        let scan = Scan::of_fn("github/actions.rs", src, "gh_workflow_run");
+        // `stmt` starts with a call of exactly `run` taking `args`.
+        fn opens_with(s: &Scan, stmt: Node<'_>, run: &str, args: &[&str]) -> bool {
+            s.calls(run)
+                .iter()
+                .any(|c| c.path() == run && c.at().start == stmt.at().start && c.args_are(args))
+        }
+        let wired = |s: &Scan| -> Result<(), String> {
+            // The builder of any suffix spelled first counts from where its name is spelled: a
+            // method's receiver may hold the guard, or another builder.
+            // A builder read by token shape panics on its receiver read (none today), failing
+            // closed.
+            let guard = s
+                .lits()
+                .filter(|l| l.value() == Some("invalid input key: {k}"))
+                .first();
+            let named_at = |b: &Node| b.receiver().map_or(b.at().start, |r| r.at().end);
+            let builder = s
+                .reach("workflow_run_args")
+                .iter()
+                .min_by_key(|b| named_at(b));
+            let first = guard.zip(builder).is_some_and(|(g, b)| {
+                g.at().start < named_at(&b)
+                    && b.args_are(&["&slug", "&workflow", "&git_ref", "!inputs.is_empty()"])
+            });
+            if !first {
+                return Err("guard first".into());
+            }
+            // The first `run` bound to an If on `inputs.is_empty()`; another `run` is not it.
+            let branch = s
+                .nodes()
+                .kind(Kind::Local)
+                .filter(|l| {
+                    l.pat().as_deref() == Some("run")
+                        && l.expr().is_some_and(|i| {
+                            i.kind() == Kind::If
+                                && i.cond().is_some_and(|c| c.is("inputs.is_empty()"))
+                        })
+                })
+                .first()
+                .and_then(|l| l.expr());
+            let plain = ["Some(&repo_path)", "&arg_refs", "GH_NETWORK_TIMEOUT"];
+            let no_inputs = branch.is_some_and(|i| {
+                i.stmts()
+                    .first()
+                    .is_some_and(|f| opens_with(s, f, "run_gh", &plain))
+            });
+            if !no_inputs {
+                return Err("no-inputs arm".into());
+            }
+            let stdin = [
+                "Some(&repo_path)",
+                "&arg_refs",
+                "&json",
+                "GH_NETWORK_TIMEOUT",
+            ];
+            let inputs = branch
+                .and_then(|i| i.else_body())
+                .filter(|e| e.kind() == Kind::Block)
+                .is_some_and(|e| {
+                    e.stmts().iter().any(|l| {
+                        l.is(JSON)
+                            && l.next()
+                                .is_some_and(|n| opens_with(s, n, "run_gh_input", &stdin))
+                    })
+                });
+            if !inputs {
+                return Err("inputs arm".into());
+            }
+            let humanized = s
+                .calls("humanize_dispatch_error")
+                .iter()
+                .any(|c| c.args_are(&["&msg", "&git_ref"]));
+            if !humanized {
+                return Err("humanized".into());
+            }
+            let evicts = s
+                .calls("evict_probe_entries")
+                .iter()
+                .any(|c| c.args_are(&["&repo_path", "&slug", "&git_ref"]));
+            if !evicts {
+                return Err("evicts".into());
+            }
+            if s.lits().iter().any(|l| l.value() == Some("-f")) {
+                return Err("no -f".into());
+            }
+            if s.lits().iter().any(|l| l.value() == Some("{k}={v}")) {
+                return Err("no k=v".into());
+            }
+            Ok(())
         };
-        assert!(wired(&flat), "{flat}");
-        let argv = format!("{flat} args.push(\"-f\".into()); args.push(format!(\"{{k}}={{v}}\"));");
-        assert!(!wired(&argv), "inputs back on argv must flip");
-        let no_plain = flat.replacen(
-            "run_gh(Some(&repo_path)",
-            "run_gh_input(Some(&repo_path)",
+        if let Err(clause) = wired(&scan) {
+            panic!("{}: {clause}", scan.label());
+        }
+        let label = scan.label();
+        let body = open_text(&scan);
+        const PLAIN_RUN: &str = "run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)";
+        const JSON: &str = "let json = workflow_inputs_json(&inputs);";
+        const STDIN_RUN: &str =
+            "run_gh_input(Some(&repo_path), &arg_refs, &json, GH_NETWORK_TIMEOUT)";
+        for (what, mutant, clause) in [
+            (
+                "a builder ahead of the guard",
+                body.replacen(
+                    "    validate_ref(&git_ref)?;",
+                    "    x.workflow_run_args(&slug, &workflow, &git_ref, !inputs.is_empty());\n    validate_ref(&git_ref)?;",
+                    1,
+                ),
+                "guard first",
+            ),
+            (
+                "an earlier builder inside a method builder's receiver",
+                body.replacen(
+                    "let args = workflow_run_args(&slug",
+                    "let args = g(workflow_run_args(a)).workflow_run_args(&slug",
+                    1,
+                ),
+                "guard first",
+            ),
+            (
+                "the json pair out of the else",
+                appended(
+                    label,
+                    &body.replacen(JSON, "let json2 = workflow_inputs_json(&inputs);", 1),
+                    &format!("{JSON}\n{STDIN_RUN}"),
+                ),
+                "inputs arm",
+            ),
+            (
+                "another guard",
+                body.replacen("\"invalid input key: {k}\"", "\"bad key: {k}\"", 1),
+                "guard first",
+            ),
+            (
+                "a builder always asking for json",
+                body.replacen("&git_ref, !inputs.is_empty())", "&git_ref, true)", 1),
+                "guard first",
+            ),
+            (
+                "losing the no-inputs run_gh arm",
+                body.replacen(
+                    "run_gh(Some(&repo_path)",
+                    "run_gh_input(Some(&repo_path)",
+                    1,
+                ),
+                "no-inputs arm",
+            ),
+            (
+                "an inverted branch",
+                body.replacen("if inputs.is_empty() {", "if !inputs.is_empty() {", 1),
+                "no-inputs arm",
+            ),
+            (
+                "a plain run that is no statement's start",
+                body.replacen(PLAIN_RUN, &format!("x({PLAIN_RUN})"), 1),
+                "no-inputs arm",
+            ),
+            (
+                "a plain run of another module",
+                body.replacen(PLAIN_RUN, &format!("crate::github::{PLAIN_RUN}"), 1),
+                "no-inputs arm",
+            ),
+            (
+                "a plain run on another timeout",
+                body.replacen(
+                    PLAIN_RUN,
+                    "run_gh(Some(&repo_path), &arg_refs, GH_TIMEOUT)",
+                    1,
+                ),
+                "no-inputs arm",
+            ),
+            (
+                "a renamed json",
+                body.replacen(JSON, "let json2 = workflow_inputs_json(&inputs);", 1),
+                "inputs arm",
+            ),
+            (
+                "inputs read from elsewhere",
+                body.replacen(JSON, "let json = String::new();", 1),
+                "inputs arm",
+            ),
+            (
+                "an annotated json",
+                body.replacen(
+                    JSON,
+                    "let json: String = workflow_inputs_json(&inputs);",
+                    1,
+                ),
+                "inputs arm",
+            ),
+            (
+                "a let-else json",
+                body.replacen(
+                    JSON,
+                    "let json = workflow_inputs_json(&inputs) else { return x };",
+                    1,
+                ),
+                "inputs arm",
+            ),
+            (
+                "another stdin",
+                body.replacen("&json, GH_NETWORK_TIMEOUT", "&other, GH_NETWORK_TIMEOUT", 1),
+                "inputs arm",
+            ),
+            (
+                "another ref in the message",
+                body.replacen(
+                    "humanize_dispatch_error(&msg, &git_ref)",
+                    "humanize_dispatch_error(&msg, &slug)",
+                    1,
+                ),
+                "humanized",
+            ),
+            (
+                "another ref evicted",
+                body.replacen(
+                    "evict_probe_entries(&repo_path, &slug, &git_ref)",
+                    "evict_probe_entries(&repo_path, &slug, &slug)",
+                    1,
+                ),
+                "evicts",
+            ),
+            (
+                "inputs back on argv",
+                appended(
+                    label,
+                    &body,
+                    "args.push(\"-f\".into()); args.push(format!(\"{k}={v}\"))",
+                ),
+                "no -f",
+            ),
+            (
+                "a field flag",
+                appended(label, &body, "args.push(\"-f\".into())"),
+                "no -f",
+            ),
+            (
+                "a key=value argument",
+                appended(label, &body, "args.push(format!(\"{k}={v}\"))"),
+                "no k=v",
+            ),
+            (
+                "a key=value literal",
+                appended(label, &body, "let _ = \"{k}={v}\""),
+                "no k=v",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{label}: {what}");
+            let got = wired(&Scan::body(label, &mutant))
+                .expect_err(&format!("{label}: {what} must flip"));
+            assert_eq!(got, clause, "{label}: {what}");
+        }
+        // A guard held in a method builder's receiver is still spelled before its name.
+        let renamed = body.replacen("\"invalid input key: {k}\"", "\"bad key: {k}\"", 1);
+        assert_ne!(renamed, body, "{label}: a receiver-held guard");
+        let held = renamed.replacen(
+            "workflow_run_args(&slug",
+            "f(\"invalid input key: {k}\").workflow_run_args(&slug",
             1,
         );
-        assert!(
-            !wired(&no_plain),
-            "losing the no-inputs run_gh arm must flip"
+        assert_ne!(held, renamed, "{label}: a receiver-held guard");
+        assert_eq!(
+            wired(&Scan::body(label, &held)),
+            Ok(()),
+            "{label}: a receiver-held guard"
+        );
+        // Another `run` binding ahead is not the branch.
+        let other_run = body.replacen("    let args = ", "    let run = 0;\n    let args = ", 1);
+        assert_ne!(other_run, body, "{label}: another run binding");
+        assert_eq!(
+            wired(&Scan::body(label, &other_run)),
+            Ok(()),
+            "{label}: another run binding"
+        );
+        // A spelling in a string literal is no call.
+        let decoy = appended(
+            label,
+            &body.replacen("humanize_dispatch_error(", "humanize(", 1),
+            "let _ = \"humanize_dispatch_error(&msg, &git_ref)\"",
+        );
+        assert_eq!(
+            wired(&Scan::body(label, &decoy)),
+            Err("humanized".to_string()),
+            "{label}: a renamed call beside its spelling"
         );
     }
 

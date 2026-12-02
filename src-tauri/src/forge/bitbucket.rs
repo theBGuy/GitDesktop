@@ -9633,41 +9633,118 @@ mod tests {
     const BB_GUARD: &str =
         "bb_merge_guard_outcome(pr_merge_state_read(&creds, &base, number).await)?;";
 
-    /// Over a flattened merge body: the state guard follows the repo base and precedes
-    /// the payload and the POST.
-    fn merge_pr_guards_state_first(body: &str) -> bool {
-        let at = |needle: &str| body.find(needle);
-        let (Some(base), Some(guard), Some(payload), Some(send)) = (
-            at("repo_base("),
-            at(BB_GUARD),
-            at("merge_payload("),
-            at("bb_send_request_split("),
-        ) else {
-            return false;
+    use crate::source_scan::{tokens, Kind, Node, Scan};
+
+    /// `node` is the whole expression of a statement ending in `;`, a `let` included.
+    fn ends_statement(node: &Node) -> bool {
+        node.stmt()
+            .is_some_and(|s| s.has_semi() && s.expr().is_some_and(|e| e.at() == node.at()))
+    }
+
+    /// `node` is the whole expression of a `;`-ended expression statement, not a `let`.
+    fn expression_statement(node: &Node) -> bool {
+        ends_statement(node) && node.stmt().is_some_and(|s| s.kind() == Kind::Stmt)
+    }
+
+    /// The call whose last argument is the string literal `label`.
+    fn labelled_call<'s>(scan: &'s Scan, label: &str) -> Option<Node<'s>> {
+        scan.lits()
+            .iter()
+            .filter(|l| l.value() == Some(label))
+            .find_map(|l| {
+                l.parent().filter(|c| {
+                    matches!(c.kind(), Kind::Call | Kind::MethodCall)
+                        && c.last_arg().is_some_and(|a| a.at() == l.at())
+                })
+            })
+    }
+
+    /// `body` with the call opened by `open` and closed by `close` (a `;`-ended text) set in
+    /// parentheses, each edit asserted.
+    fn parenthesised(label: &str, body: &str, open: &str, close: &str) -> String {
+        let opened = body.replacen(open, &format!("({open}"), 1);
+        assert_ne!(opened, body, "{label}: no `{open}`");
+        let closed = opened.replacen(close, &close.replacen(';', ");", 1), 1);
+        assert_ne!(closed, opened, "{label}: no `{close}`");
+        closed
+    }
+
+    /// `merge_pr`'s state guard: the one call in reach, propagated by its own statement, after the
+    /// repo base and before the payload and the POST.
+    /// A guard call read by token shape panics on its `chain()` read (none today), failing closed.
+    fn merge_pr_guards_state_first(scan: &Scan) -> Result<(), String> {
+        let reach = scan.reach("bb_merge_guard_outcome");
+        if reach.len() != 1 {
+            return Err(format!(
+                "expected one `bb_merge_guard_outcome` in reach, found {}",
+                reach.len()
+            ));
+        }
+        let Some(guard) = scan.calls("bb_merge_guard_outcome").first() else {
+            return Err("the guard is not a path call of `bb_merge_guard_outcome`".into());
         };
-        body.matches(BB_GUARD).count() == 1 && base < guard && guard < payload && guard < send
+        if !guard.args_are(&["pr_merge_state_read(&creds, &base, number).await"]) {
+            return Err(
+                "the guard does not read `pr_merge_state_read(&creds, &base, number).await`".into(),
+            );
+        }
+        if guard.chain_names() != ["?"] {
+            return Err("the guard's result is not propagated with `?`".into());
+        }
+        if !expression_statement(&guard.chain()[0]) {
+            return Err("the guard's `?` is not its own statement".into());
+        }
+        if scan
+            .calls("repo_base")
+            .first()
+            .is_none_or(|b| b.at().start >= guard.at().start)
+        {
+            return Err("`repo_base` does not start before the guard".into());
+        }
+        for name in ["merge_payload", "bb_send_request_split"] {
+            if scan
+                .reach(name)
+                .first()
+                .is_none_or(|n| guard.at().start >= n.at().start)
+            {
+                return Err(format!(
+                    "the guard does not start before the first `{name}` in reach"
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[test]
     fn merge_pr_reads_state_before_the_merge_post() {
-        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let body = flat(&crate::github::repo_meta::tests::wiring_body(
-            include_str!("bitbucket.rs"),
-            "merge_pr",
-        ));
-        assert!(merge_pr_guards_state_first(&body), "{body}");
-        let removed = body.replacen(&format!("{BB_GUARD} "), "", 1);
+        let body =
+            crate::github::repo_meta::tests::wiring_body(include_str!("bitbucket.rs"), "merge_pr");
+        let scan = Scan::body("bitbucket.rs: merge_pr", &body);
+        if let Err(e) = merge_pr_guards_state_first(&scan) {
+            panic!("{}: {e}", scan.label());
+        }
+        let removed = body.replacen(BB_GUARD, "", 1);
         let moved = {
             let from = removed.find("bb_send_request_split(").unwrap();
             let at = from + removed[from..].find(';').unwrap() + 1;
-            format!("{} {BB_GUARD}{}", &removed[..at], &removed[at..])
+            format!("{}\n    {BB_GUARD}{}", &removed[..at], &removed[at..])
         };
+        let unpropagated = "the guard's result is not propagated with `?`";
         let mutants = [
-            ("removed", removed),
-            ("after the POST", moved),
+            (
+                "removed",
+                removed,
+                "expected one `bb_merge_guard_outcome` in reach, found 0",
+            ),
+            (
+                "after the POST",
+                moved,
+                "the guard does not start before the first `merge_payload` in reach",
+            ),
             (
                 "fail-open .ok()",
                 body.replacen(BB_GUARD, &BB_GUARD.replace(")?;", ").ok();"), 1),
+                unpropagated,
             ),
             (
                 "fail-open let _",
@@ -9676,11 +9753,51 @@ mod tests {
                     &format!("let _ = {};", BB_GUARD.trim_end_matches("?;")),
                     1,
                 ),
+                unpropagated,
+            ),
+            (
+                "bound `?`",
+                body.replacen(BB_GUARD, &format!("let _ = {BB_GUARD}"), 1),
+                "the guard's `?` is not its own statement",
+            ),
+            (
+                "ahead of the repo base",
+                body.replacen(BB_GUARD, "", 1).replacen(
+                    "let base = repo_base(",
+                    &format!("{BB_GUARD}\n    let base = repo_base("),
+                    1,
+                ),
+                "`repo_base` does not start before the guard",
+            ),
+            (
+                "renamed",
+                body.replacen(BB_GUARD, &format!("own_{BB_GUARD}"), 1),
+                "the guard is not a path call of `bb_merge_guard_outcome`",
+            ),
+            (
+                "a second in reach",
+                format!("{body}\nx.bb_merge_guard_outcome(y)"),
+                "expected one `bb_merge_guard_outcome` in reach, found 2",
+            ),
+            (
+                "another read",
+                body.replacen(BB_GUARD, &BB_GUARD.replace("number", "0"), 1),
+                "the guard does not read `pr_merge_state_read(&creds, &base, number).await`",
+            ),
+            (
+                "a send ahead of the guard",
+                body.replacen(
+                    BB_GUARD,
+                    &format!("x.bb_send_request_split(y);\n    {BB_GUARD}"),
+                    1,
+                ),
+                "the guard does not start before the first `bb_send_request_split` in reach",
             ),
         ];
-        for (what, mutant) in mutants {
-            assert_ne!(mutant, body, "{what}");
-            assert!(!merge_pr_guards_state_first(&mutant), "{what}: {mutant}");
+        for (what, mutant, clause) in mutants {
+            assert_ne!(mutant, body, "{}: {what}", scan.label());
+            let got = merge_pr_guards_state_first(&Scan::body(scan.label(), &mutant));
+            assert_eq!(got, Err(clause.to_string()), "{}: {what}", scan.label());
         }
     }
 
@@ -9752,16 +9869,82 @@ mod tests {
             include_str!("bitbucket.rs"),
             "merge_message_defaults",
         );
-        assert!(
-            body.contains("let list = squash_draft_commits(read)?;"),
-            "{body}"
-        );
-        assert!(body.contains("let known = list.is_some();"), "{body}");
-        assert!(body.contains("(list, known)"), "{body}");
-        assert!(
-            body.contains(".filter(|name| !name.is_empty() && known);"),
-            "{body}"
-        );
+        // A matching `.filter(..)` read by token shape panics on its `stmt()` read (none today),
+        // failing closed.
+        fn unknown_when_truncated(scan: &Scan) -> Result<(), String> {
+            let local = |stmt: &str| scan.nodes().kind(Kind::Local).iter().any(|l| l.is(stmt));
+            if !local("let list = squash_draft_commits(read)?;") {
+                return Err("no `let list = squash_draft_commits(read)?`".into());
+            }
+            if !local("let known = list.is_some();") {
+                return Err("no `let known = list.is_some()`".into());
+            }
+            if !scan
+                .nodes()
+                .kind(Kind::Tuple)
+                .iter()
+                .any(|t| t.is("(list, known)"))
+            {
+                return Err("no `(list, known)` tuple".into());
+            }
+            if !scan.methods("filter").iter().any(|f| {
+                f.arg(0)
+                    .is_some_and(|a| a.is("|name| !name.is_empty() && known"))
+                    && ends_statement(&f)
+            }) {
+                return Err(
+                    "no statement-ending `.filter(|name| !name.is_empty() && known)`".into(),
+                );
+            }
+            Ok(())
+        }
+        let scan = Scan::body("bitbucket.rs: merge_message_defaults", &body);
+        if let Err(e) = unknown_when_truncated(&scan) {
+            panic!("{}: {e}", scan.label());
+        }
+        for (from, to, clause) in [
+            (
+                "squash_draft_commits(read)?",
+                "squash_draft_commits(read).ok().flatten()",
+                "no `let list = squash_draft_commits(read)?`",
+            ),
+            (
+                "let list = ",
+                "let list: Option<Vec<String>> = ",
+                "no `let list = squash_draft_commits(read)?`",
+            ),
+            (
+                "squash_draft_commits(read)?;",
+                "squash_draft_commits(read)? else { unreachable!() };",
+                "no `let list = squash_draft_commits(read)?`",
+            ),
+            (
+                "let known = list.is_some();",
+                "let known = true;",
+                "no `let known = list.is_some()`",
+            ),
+            (
+                "let known = list.is_some();",
+                "let known: bool = list.is_some();",
+                "no `let known = list.is_some()`",
+            ),
+            ("(list, known)", "(list, true)", "no `(list, known)` tuple"),
+            (
+                "!name.is_empty() && known)",
+                "!name.is_empty())",
+                "no statement-ending `.filter(|name| !name.is_empty() && known)`",
+            ),
+            (
+                "!name.is_empty() && known);",
+                "!name.is_empty() && known).map(|n| n);",
+                "no statement-ending `.filter(|name| !name.is_empty() && known)`",
+            ),
+        ] {
+            let mutant = body.replacen(from, to, 1);
+            assert_ne!(mutant, body, "{}: {from}", scan.label());
+            let got = unknown_when_truncated(&Scan::body(scan.label(), &mutant));
+            assert_eq!(got, Err(clause.to_string()), "{}: {from}", scan.label());
+        }
     }
 
     #[tokio::test]
@@ -10413,7 +10596,59 @@ definitions:
         assert_eq!(created_task(raw).unwrap().id, "9");
         let src = include_str!("bitbucket.rs");
         let body = crate::github::repo_meta::tests::wiring_body(src, "pr_task_create");
-        assert!(body.contains("\"task\").await?;") && body.contains("created_task(created)"));
+        // The label pins the reply as the task's, whatever helper posts it.
+        // A labelled call read by token shape panics on its `chain()` read (none today), failing
+        // closed.
+        fn hedged(scan: &Scan) -> Result<(), String> {
+            let Some(post) = labelled_call(scan, "task") else {
+                return Err("no call labelled `\"task\"`".into());
+            };
+            if post.chain_names() != ["await", "?"] || !ends_statement(&post.chain()[1]) {
+                return Err("the `\"task\"` call is not `.await?` ending its statement".into());
+            }
+            if !scan
+                .calls("created_task")
+                .iter()
+                .any(|c| c.args_are(&["created"]))
+            {
+                return Err("no `created_task(created)`".into());
+            }
+            Ok(())
+        }
+        let scan = Scan::body("bitbucket.rs: pr_task_create", &body);
+        if let Err(e) = hedged(&scan) {
+            panic!("{}: {e}", scan.label());
+        }
+        for (from, to, clause) in [
+            ("\"task\")", "\"tasks\")", "no call labelled `\"task\"`"),
+            (
+                "\"task\").await?;",
+                "\"task\").await;",
+                "the `\"task\"` call is not `.await?` ending its statement",
+            ),
+            (
+                "created_task(created)",
+                "Ok(created)",
+                "no `created_task(created)`",
+            ),
+        ] {
+            let mutant = body.replacen(from, to, 1);
+            assert_ne!(mutant, body, "{}: {from}", scan.label());
+            let got = hedged(&Scan::body(scan.label(), &mutant));
+            assert_eq!(got, Err(clause.to_string()), "{}: {from}", scan.label());
+        }
+        let mutant = parenthesised(
+            scan.label(),
+            &body,
+            "http::bb_post_json(",
+            "\"task\").await?;",
+        );
+        assert_eq!(
+            hedged(&Scan::body(scan.label(), &mutant)),
+            Err("the `\"task\"` call is not `.await?` ending its statement".to_string()),
+            "{}: a parenthesised post",
+            scan.label()
+        );
     }
 
     /// A fork is polled and opened by its `full_name`, so an accepted reply without
@@ -10443,7 +10678,54 @@ definitions:
         }
         let src = include_str!("bitbucket.rs");
         let body = crate::github::repo_meta::tests::wiring_body(src, "fork_repo");
-        assert!(body.contains("\"fork\").await?;") && body.contains("forked_repo(&reply)?"));
+        // The label pins the reply as the fork's, whatever helper posts it.
+        // A labelled call, or a `forked_repo(&reply)` call, read by token shape panics on its
+        // `chain()` read (none today), failing closed.
+        fn hedged(scan: &Scan) -> Result<(), String> {
+            let Some(post) = labelled_call(scan, "fork") else {
+                return Err("no call labelled `\"fork\"`".into());
+            };
+            if post.chain_names() != ["await", "?"] || !ends_statement(&post.chain()[1]) {
+                return Err("the `\"fork\"` call is not `.await?` ending its statement".into());
+            }
+            if !scan.calls("forked_repo").iter().any(|c| {
+                c.args_are(&["&reply"]) && c.chain_names().first().is_some_and(|n| n == "?")
+            }) {
+                return Err("no `forked_repo(&reply)?`".into());
+            }
+            Ok(())
+        }
+        let scan = Scan::body("bitbucket.rs: fork_repo", &body);
+        if let Err(e) = hedged(&scan) {
+            panic!("{}: {e}", scan.label());
+        }
+        let awaited = "the `\"fork\"` call is not `.await?` ending its statement";
+        for (from, to, clause) in [
+            ("\"fork\")", "\"forks\")", "no call labelled `\"fork\"`"),
+            ("\"fork\").await?;", "\"fork\").await;", awaited),
+            (
+                "forked_repo(&reply)?",
+                "forked_repo(&reply).ok()",
+                "no `forked_repo(&reply)?`",
+            ),
+        ] {
+            let mutant = body.replacen(from, to, 1);
+            assert_ne!(mutant, body, "{}: {from}", scan.label());
+            let got = hedged(&Scan::body(scan.label(), &mutant));
+            assert_eq!(got, Err(clause.to_string()), "{}: {from}", scan.label());
+        }
+        let mutant = parenthesised(
+            scan.label(),
+            &body,
+            "http::bb_post_json(",
+            "\"fork\").await?;",
+        );
+        assert_eq!(
+            hedged(&Scan::body(scan.label(), &mutant)),
+            Err(awaited.to_string()),
+            "{}: a parenthesised post",
+            scan.label()
+        );
     }
 
     #[test]
@@ -10822,27 +11104,67 @@ definitions:
     /// origin check). The mutation controls run on the carved text.
     #[test]
     fn bitbucket_publish_guards_precede_the_network_existing_origin() {
-        fn guards_precede(body: &str) -> bool {
-            let network = [
-                "load_credentials(",
-                "bb_send_request",
-                "seed_git_credential(",
-                "run_git_mutating_with_creds_for_branch(",
-            ]
-            .iter()
-            .filter_map(|marker| body.find(marker))
-            .min();
-            let origin = body.find("refuse_existing_origin(repo_path).await?;");
-            let fail_open = body.lines().any(|line| {
-                line.contains("refuse_existing_origin(")
-                    && (line.contains("unwrap_or(") || line.contains(".ok()"))
-            });
-            match (body.find("publish_branch("), origin, network) {
-                (Some(branch), Some(origin), Some(network)) => {
-                    branch < network && origin < network && !fail_open
-                }
-                _ => false,
+        // The first network or keyring call: the three calls in reach, and any node or code
+        // identifier whose path holds `bb_send_request` (a call, a method, a macro, a value or a
+        // `use` under a longer name).
+        // The origin check fails open when the outermost `;`-ended statement holding it discards
+        // the refusal.
+        // An origin check `refuse_existing_origin(repo_path)` read by token shape panics on its
+        // `chain()` read (none today), failing closed.
+        fn guards_precede(scan: &Scan) -> Result<(), String> {
+            let firsts = [
+                scan.reach("load_credentials").first(),
+                scan.nodes()
+                    .filter(|n| n.path().contains("bb_send_request"))
+                    .first(),
+                scan.reach("seed_git_credential").first(),
+                scan.reach("run_git_mutating_with_creds_for_branch").first(),
+            ];
+            let send = scan.idents("bb_send_request").first().map(|r| r.start);
+            let Some(network) = firsts
+                .iter()
+                .flatten()
+                .map(|n| n.at().start)
+                .chain(send)
+                .min()
+            else {
+                return Err("no network or keyring call".into());
+            };
+            let Some(branch) = scan.calls("publish_branch").first() else {
+                return Err("no `publish_branch` call".into());
+            };
+            let Some(origin) = scan.calls("refuse_existing_origin").iter().find(|c| {
+                c.args_are(&["repo_path"])
+                    && c.chain_names() == ["await", "?"]
+                    && expression_statement(&c.chain()[1])
+            }) else {
+                return Err("no `refuse_existing_origin(repo_path).await?;` statement".into());
+            };
+            if branch.at().start >= network {
+                return Err("`publish_branch` does not start before the network".into());
             }
+            if origin.at().start >= network {
+                return Err("the origin check does not start before the network".into());
+            }
+            let statements = scan
+                .nodes()
+                .filter(|n| matches!(n.kind(), Kind::Stmt | Kind::Local) && n.has_semi());
+            let fail_open = scan.reach("refuse_existing_origin").iter().any(|r| {
+                statements
+                    .iter()
+                    .find(|s| s.at().start <= r.at().start && r.at().end <= s.at().end)
+                    .is_some_and(|s| {
+                        !scan.reach("unwrap_or").in_range(s.at()).is_empty()
+                            || !scan.methods("ok").in_range(s.at()).is_empty()
+                    })
+            });
+            if fail_open {
+                return Err("an origin check discards its refusal".into());
+            }
+            if scan.lits().iter().any(|l| l.value() == Some("get-url")) {
+                return Err("an inline `get-url` origin read".into());
+            }
+            Ok(())
         }
         fn without(body: &str, needle: &str) -> String {
             body.lines()
@@ -10865,25 +11187,97 @@ definitions:
             include_str!("bitbucket.rs"),
             "publish_repo",
         );
-        assert!(guards_precede(&body), "{body}");
-        assert!(
-            !body.contains("\"get-url\""),
-            "the inline origin read is gone"
-        );
+        let scan = Scan::body("bitbucket.rs: publish_repo", &body);
+        if let Err(e) = guards_precede(&scan) {
+            panic!("{}: {e}", scan.label());
+        }
+        const ORIGIN: &str = "crate::git::remote::refuse_existing_origin(repo_path).await?;";
+        let first = scan.stmts().expect_first().at().start;
         let mutants = [
             (
                 "origin check deleted",
                 without(&body, "refuse_existing_origin("),
+                "no `refuse_existing_origin(repo_path).await?;` statement",
             ),
             (
                 "origin check after load_credentials",
                 moved_after(&body, "refuse_existing_origin(", "load_credentials("),
+                "the origin check does not start before the network",
             ),
-            ("publish_branch deleted", without(&body, "publish_branch(")),
+            (
+                "publish_branch deleted",
+                without(&body, "publish_branch("),
+                "no `publish_branch` call",
+            ),
+            (
+                "a fail-open twin",
+                body.replacen(
+                    ORIGIN,
+                    &format!(
+                        "let _ = {}.ok();\n    {ORIGIN}",
+                        ORIGIN.trim_end_matches("?;")
+                    ),
+                    1,
+                ),
+                "an origin check discards its refusal",
+            ),
+            (
+                "an inline origin read",
+                format!(
+                    "{}let _ = [\"get-url\"];\n    {}",
+                    &body[..first],
+                    &body[first..]
+                ),
+                "an inline `get-url` origin read",
+            ),
+            (
+                "a bound origin check",
+                body.replacen(ORIGIN, &format!("let _ = {ORIGIN}"), 1),
+                "no `refuse_existing_origin(repo_path).await?;` statement",
+            ),
+            (
+                "an unwrap_or twin",
+                body.replacen(
+                    ORIGIN,
+                    &format!(
+                        "let _ = {}.unwrap_or(());\n    {ORIGIN}",
+                        ORIGIN.trim_end_matches("?;")
+                    ),
+                    1,
+                ),
+                "an origin check discards its refusal",
+            ),
+            (
+                "a twin discarding a block's refusal",
+                body.replacen(
+                    ORIGIN,
+                    &format!(
+                        "let _ = async {{ {} }}.await.ok();\n    {ORIGIN}",
+                        ORIGIN.trim_end_matches("?;")
+                    ),
+                    1,
+                ),
+                "an origin check discards its refusal",
+            ),
+            (
+                "publish_branch after load_credentials",
+                moved_after(&body, "publish_branch(", "load_credentials("),
+                "`publish_branch` does not start before the network",
+            ),
+            (
+                "a send named ahead of the origin check",
+                body.replacen(
+                    "publish_branch(repo_path).await?;",
+                    "publish_branch(repo_path).await?;\n    use crate::forge::http::bb_send_request_split;",
+                    1,
+                ),
+                "the origin check does not start before the network",
+            ),
         ];
-        for (what, mutant) in mutants {
-            assert_ne!(mutant, body, "{what}: the mutation changed nothing");
-            assert!(!guards_precede(&mutant), "{what}");
+        for (what, mutant, clause) in mutants {
+            assert_ne!(mutant, body, "{}: {what}", scan.label());
+            let got = guards_precede(&Scan::body(scan.label(), &mutant));
+            assert_eq!(got, Err(clause.to_string()), "{}: {what}", scan.label());
         }
     }
 
@@ -10919,34 +11313,128 @@ definitions:
             let got = created_pr_ref(body).map(|_| ()).map_err(|e| e.to_string());
             assert_eq!(got, Err(hedge.to_string()), "{body:?}");
         }
-        // The reader classifies through the one rule and parses nothing itself.
         let reader = crate::github::repo_meta::tests::wiring_body(
             include_str!("bitbucket.rs"),
             "created_pr_ref",
         );
-        // Converting the classified value (`from_value`) is not a parse of the reply.
-        let one_rule = |body: &str| {
-            let rest = body.replace("serde_json::from_value", "");
-            body.matches("created_reply(").count() == 1
-                && ![
-                    "from_str",
-                    "from_slice",
-                    "from_reader(",
-                    ".parse::<",
-                    "serde_json::from_",
-                ]
+        // A reader fn classifies its reply through the one rule and parses nothing itself, the rule
+        // the discussion.rs, gitlab.rs and issue.rs readers are held to: no `parse` method call and
+        // no reader.
+        // A reader is a code identifier path (a call, a method, a path passed as a value, a `use`,
+        // a type or an attribute) whose spelling contains `from_str`, `from_slice` or
+        // `serde_json::from_`, except one whose token spelling ends in `serde_json::from_value`
+        // (converting the classified value is not a parse), or a node whose name contains
+        // `from_reader`.
+        let reads = |n: &Node| n.name().contains("from_reader");
+        let named = |s: &Scan| {
+            ["from_str", "from_slice", "serde_json::from_"]
                 .iter()
-                .any(|token| rest.contains(token))
+                .flat_map(|r| s.idents(r))
+                .any(|at| !tokens(&s.text()[at]).ends_with(&tokens("serde_json::from_value")))
         };
-        assert!(one_rule(&reader), "{reader}");
-        assert!(reader.contains("serde_json::from_value"), "{reader}");
-        assert!(!one_rule(&format!("{reader}\nserde_json::from_str(x)")));
-        assert!(!one_rule(&format!("{reader}\nfrom_slice(x)")));
-        assert!(!one_rule(&format!("{reader}\nserde_json::from_reader(x)")));
-        assert!(!one_rule(&format!("{reader}\nfrom_reader(x)")));
-        assert!(!one_rule(&format!("{reader}\nx.parse::<Value>()")));
-        assert!(!one_rule(&reader.replace("from_value", "from_slice")));
-        assert!(!one_rule(&reader.replace("created_reply(", "own_parse(")));
+        let one_rule = |s: &Scan| -> Result<(), String> {
+            let n = s.reach("created_reply").len();
+            if n != 1 {
+                return Err(format!("expected one `created_reply` in reach, found {n}"));
+            }
+            if s.nodes().iter().any(|n| reads(&n)) {
+                return Err("a reader node parses the reply".into());
+            }
+            if named(s) {
+                return Err("a reader is named in code".into());
+            }
+            if !s.methods("parse").is_empty() {
+                return Err("a `parse` method call".into());
+            }
+            Ok(())
+        };
+        let scan = Scan::body("bitbucket.rs: created_pr_ref", &reader);
+        if let Err(e) = one_rule(&scan) {
+            panic!("{}: {e}", scan.label());
+        }
+        assert!(
+            !scan.calls("serde_json::from_value").is_empty(),
+            "{}: no `serde_json::from_value` call",
+            scan.label()
+        );
+        let parses = "a reader node parses the reply";
+        let named_in_code = "a reader is named in code";
+        // The body ends in a tail expression, so an appended statement follows a `;`.
+        let mutants = [
+            (format!("{reader};\nserde_json::from_str(x)"), named_in_code),
+            (format!("{reader};\nfrom_slice(x)"), named_in_code),
+            (format!("{reader};\nfrom_str(x)"), named_in_code),
+            (format!("{reader};\nserde_json::from_reader(x)"), parses),
+            (format!("{reader};\nfrom_reader(x)"), parses),
+            (format!("{reader};\nx.map(from_reader)"), parses),
+            (format!("{reader};\nlet _ = from_reader;"), parses),
+            (
+                format!("{reader};\nx.map(serde_json::from_str)"),
+                named_in_code,
+            ),
+            (
+                format!("{reader};\nserde_json::from_bytes(x)"),
+                named_in_code,
+            ),
+            (
+                format!("{reader};\nuse serde_json::from_str;"),
+                named_in_code,
+            ),
+            (
+                format!("{reader};\nuse serde_json::from_slice;"),
+                named_in_code,
+            ),
+            (
+                format!("{reader};\nuse serde_json::from_bytes;"),
+                named_in_code,
+            ),
+            (
+                format!("{reader};\nuse simd_json::from_slice;"),
+                named_in_code,
+            ),
+            (
+                format!("{reader};\nuse simd_json::from_str;"),
+                named_in_code,
+            ),
+            (
+                format!("{reader};\nx.parse::<Value>()"),
+                "a `parse` method call",
+            ),
+            (format!("{reader};\nx.parse()"), "a `parse` method call"),
+            (reader.replace("from_value", "from_slice"), named_in_code),
+            (
+                reader.replace("created_reply(", "own_parse("),
+                "expected one `created_reply` in reach, found 0",
+            ),
+            (
+                format!("{reader};\nx.created_reply(y)"),
+                "expected one `created_reply` in reach, found 2",
+            ),
+        ];
+        for (mutant, clause) in mutants {
+            assert_ne!(mutant, reader, "{}: {clause}", scan.label());
+            let got = one_rule(&Scan::body(scan.label(), &mutant));
+            assert_eq!(got, Err(clause.to_string()), "{}: {mutant}", scan.label());
+        }
+        // A conversion, its import, a spaced conversion and a literal spelling every clause's
+        // callee are no parse.
+        for kept in [
+            "serde_json::from_value(x)",
+            "use serde_json::from_value;",
+            "serde_json :: from_value(x)",
+            "let _ = \"serde_json::from_str(x) from_reader x.parse() created_reply(x)\";",
+        ] {
+            let got = one_rule(&Scan::body(scan.label(), &format!("{reader};\n{kept}")));
+            assert_eq!(got, Ok(()), "{}: `{kept}` must stay Ok", scan.label());
+        }
+        let unconverted = reader.replace("from_value", "from_slice");
+        assert!(
+            Scan::body(scan.label(), &unconverted)
+                .calls("serde_json::from_value")
+                .is_empty(),
+            "{}: the `from_slice` mutant still converts",
+            scan.label()
+        );
     }
 
     /// A received 2xx establishes the create; its body is then classified (an unread body is
@@ -11003,43 +11491,120 @@ definitions:
         // The mapper is passed by name, so the token is its `map_err` call.
         let map = "map_err(pr_post_error)";
         let wrap = "The branch was pushed, but creating the pull request failed";
-        let split = |body: &str, mapper: &str| {
-            body.contains("bb_send_request_split(")
-                && body.contains("created_pr_response(")
-                && !body.contains("bb_post_json(")
-                && !body.contains("bb_send(")
-                && body.contains(map)
-                && mapper.contains(wrap)
+        fn wrapped<'s>(scan: &'s Scan) -> Option<Node<'s>> {
+            scan.methods("map_err")
+                .iter()
+                .find(|m| m.arg(0).is_some_and(|a| a.is("pr_post_error")))
+        }
+        let split = |scan: &Scan, mapper: &str| -> Result<(), String> {
+            for name in ["bb_send_request_split", "created_pr_response"] {
+                if scan.calls(name).is_empty() {
+                    return Err(format!("no `{name}` call"));
+                }
+            }
+            for name in ["bb_post_json", "bb_send"] {
+                if !scan.reach(name).is_empty() {
+                    return Err(format!("`{name}` in reach"));
+                }
+            }
+            if wrapped(scan).is_none() {
+                return Err(format!("no `{map}`"));
+            }
+            if !mapper.contains(wrap) {
+                return Err("the mapper lost its wrap sentence".into());
+            }
+            Ok(())
         };
-        assert!(split(&body, &mapper), "{body}\n{mapper}");
-        assert!(
-            !split(&format!("{body}\nbb_post_json(x)"), &mapper),
-            "bb_post_json control"
-        );
-        let plain = body.replace("bb_send_request_split(", "bb_send(");
-        assert!(!split(&plain, &mapper), "bb_send control");
-        assert!(
-            !split(&format!("{body}\nbb_send(x)"), &mapper),
-            "a bb_send beside the split send must flip"
-        );
-        let unmapped = body.replace(map, "plain(");
-        assert!(!split(&unmapped, &mapper), "an unmapped wrap must flip");
+        let scan = Scan::body("bitbucket.rs: create_pr", &body);
+        if let Err(e) = split(&scan, &mapper) {
+            panic!("{}: {e}", scan.label());
+        }
+        let rescan = |mutant: &str| Scan::body(scan.label(), mutant);
+        // The body ends in a tail expression, so an appended statement follows a `;`.
+        for (mutant, clause) in [
+            (
+                format!("{body};\nbb_post_json(x)"),
+                "`bb_post_json` in reach",
+            ),
+            (
+                body.replace("bb_send_request_split(", "bb_send("),
+                "no `bb_send_request_split` call",
+            ),
+            (format!("{body};\nbb_send(x)"), "`bb_send` in reach"),
+            (format!("{body};\nx.bb_send(y)"), "`bb_send` in reach"),
+            (body.replace(map, "plain()"), "no `map_err(pr_post_error)`"),
+            (
+                body.replacen(
+                    "created_pr_response(status, body)",
+                    "x.created_pr_response(status, body)",
+                    1,
+                ),
+                "no `created_pr_response` call",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{}: {clause}", scan.label());
+            assert_eq!(
+                split(&rescan(&mutant), &mapper),
+                Err(clause.to_string()),
+                "{}: {mutant}",
+                scan.label()
+            );
+        }
         let reworded = mapper.replace(wrap, "The pull request failed");
-        assert!(!split(&body, &reworded), "a reworded wrap must flip");
+        assert_eq!(
+            split(&scan, &reworded),
+            Err("the mapper lost its wrap sentence".to_string()),
+            "a reworded wrap must flip"
+        );
         // The reply is classified outside the wrap, so the hedge never says the create failed.
-        let outside = |body: &str| {
-            body.find(map)
-                .zip(body.find("created_pr_ref("))
-                .is_some_and(|(w, r)| w < r)
+        let outside = |scan: &Scan| -> Result<(), String> {
+            let Some(m) = wrapped(scan) else {
+                return Err(format!("no `{map}`"));
+            };
+            let Some(r) = scan.reach("created_pr_ref").first() else {
+                return Err("no `created_pr_ref` in reach".into());
+            };
+            if r.at().start < m.at().end {
+                return Err("`created_pr_ref` inside the wrap".into());
+            }
+            Ok(())
         };
-        assert!(outside(&body), "{body}");
-        let inside = body.replacen("created_pr_ref(&reply)", "", 1).replacen(
-            map,
-            &format!("created_pr_ref(x); {map}"),
+        if let Err(e) = outside(&scan) {
+            panic!("{}: {e}", scan.label());
+        }
+        let unread = body.replacen("created_pr_ref(&reply)", "", 1);
+        assert_ne!(unread, body, "{}: no reader to move", scan.label());
+        let inside = unread.replacen(
+            "sent.and_then(",
+            "created_pr_ref(x);\n        sent.and_then(",
             1,
         );
-        assert_ne!(inside, body);
-        assert!(!outside(&inside), "a reader inside the wrap must flip");
+        assert_ne!(inside, unread, "{}: no wrap to move into", scan.label());
+        for (what, mutant, clause) in [
+            (
+                "a reader inside the wrap",
+                inside,
+                "`created_pr_ref` inside the wrap",
+            ),
+            (
+                "no wrap",
+                body.replacen(map, "plain()", 1),
+                "no `map_err(pr_post_error)`",
+            ),
+            (
+                "no reader",
+                body.replace("created_pr_ref(", "pr_ref("),
+                "no `created_pr_ref` in reach",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{}: {what}", scan.label());
+            assert_eq!(
+                outside(&rescan(&mutant)),
+                Err(clause.to_string()),
+                "{}: {what} must flip",
+                scan.label()
+            );
+        }
     }
 
     /// A 200 merged and a 202 queues its task whether or not the body read; any other status
@@ -11083,41 +11648,116 @@ definitions:
         }
         let body =
             crate::github::repo_meta::tests::wiring_body(include_str!("bitbucket.rs"), "merge_pr");
-        let split = |b: &str| {
-            b.contains("bb_send_request_split(")
-                && b.contains("merge_answer(")
-                && !b.contains("bb_send(")
+        let scan = Scan::body("bitbucket.rs: merge_pr", &body);
+        let rescan = |mutant: &str| Scan::body(scan.label(), mutant);
+        let split = |s: &Scan| -> Result<(), String> {
+            for name in ["bb_send_request_split", "merge_answer"] {
+                if s.calls(name).is_empty() {
+                    return Err(format!("no `{name}` call"));
+                }
+            }
+            if !s.reach("bb_send").is_empty() {
+                return Err("`bb_send` in reach".into());
+            }
+            Ok(())
         };
-        assert!(split(&body), "{body}");
-        assert!(
-            !split(&body.replace("bb_send_request_split(", "bb_send(")),
-            "bb_send control"
-        );
-        assert!(
-            !split(&format!("{body}\nbb_send(x)")),
-            "a bb_send beside the split send must flip"
-        );
-
-        // The payload carries the composed message, built and capped before credentials load.
-        let message = |b: &str| {
-            let built = b.find(".map(bb_merge_message).transpose()?");
-            let creds = b.find("load_credentials(");
-            b.contains("merge_payload(merge_strategy, delete_branch, text.as_deref())")
-                && matches!((built, creds), (Some(m), Some(c)) if m < c)
-        };
-        assert!(message(&body), "{body}");
-        for mutant in [
-            body.replacen("text.as_deref())", "None)", 1),
-            body.replacen(".map(bb_merge_message).transpose()?", "", 1),
-            body.replacen("let creds = http::load_credentials().await?;", "", 1)
-                .replacen(
-                    "let merge_strategy",
-                    "let creds = http::load_credentials().await?; let merge_strategy",
+        if let Err(e) = split(&scan) {
+            panic!("{}: {e}", scan.label());
+        }
+        // The body ends in a block-like `match`, so a bare appended call parses.
+        for (mutant, clause) in [
+            (
+                body.replace("bb_send_request_split(", "bb_send("),
+                "no `bb_send_request_split` call",
+            ),
+            (format!("{body}\nbb_send(x)"), "`bb_send` in reach"),
+            (
+                body.replacen(
+                    "merge_answer(status, location, body)",
+                    "x.merge_answer(status, location, body)",
                     1,
                 ),
+                "no `merge_answer` call",
+            ),
         ] {
-            assert_ne!(mutant, body);
-            assert!(!message(&mutant), "{mutant}");
+            assert_ne!(mutant, body, "{}: {clause}", scan.label());
+            assert_eq!(
+                split(&rescan(&mutant)),
+                Err(clause.to_string()),
+                "{}: {mutant}",
+                scan.label()
+            );
+        }
+
+        // The payload carries the composed message, built and capped before credentials load: no
+        // `load_credentials` starts ahead of the built call's receiver end.
+        // A `.map(bb_merge_message)` read by token shape panics on its `chain()` read (none today),
+        // failing closed.
+        let message = |s: &Scan| -> Result<(), String> {
+            let built = s.methods("map").filter(|m| {
+                m.arg(0).is_some_and(|a| a.is("bb_merge_message"))
+                    && m.chain_names()
+                        .get(..2)
+                        .is_some_and(|n| n == ["transpose", "?"])
+            });
+            let Some(built) = built.first().and_then(|m| m.receiver()) else {
+                return Err("no `.map(bb_merge_message).transpose()?`".into());
+            };
+            if s.reach("load_credentials")
+                .first()
+                .is_none_or(|l| l.at().start < built.at().end)
+            {
+                return Err("the message is not built before the first `load_credentials`".into());
+            }
+            if !s
+                .calls("merge_payload")
+                .iter()
+                .any(|c| c.args_are(&["merge_strategy", "delete_branch", "text.as_deref()"]))
+            {
+                return Err(
+                    "no `merge_payload(merge_strategy, delete_branch, text.as_deref())`".into(),
+                );
+            }
+            Ok(())
+        };
+        if let Err(e) = message(&scan) {
+            panic!("{}: {e}", scan.label());
+        }
+        let late = "the message is not built before the first `load_credentials`";
+        let unloaded = body.replacen("let creds = http::load_credentials().await?;", "", 1);
+        assert_ne!(unloaded, body, "{}: no credentials load", scan.label());
+        let early = unloaded.replacen(
+            "let merge_strategy",
+            "let creds = http::load_credentials().await?; let merge_strategy",
+            1,
+        );
+        assert_ne!(early, unloaded, "{}: no `let merge_strategy`", scan.label());
+        for (mutant, clause) in [
+            (
+                body.replacen("text.as_deref())", "None)", 1),
+                "no `merge_payload(merge_strategy, delete_branch, text.as_deref())`",
+            ),
+            (
+                body.replacen(".map(bb_merge_message).transpose()?", "", 1),
+                "no `.map(bb_merge_message).transpose()?`",
+            ),
+            (early, late),
+            (
+                body.replacen(
+                    "message.as_ref().map(bb_merge_message)",
+                    "pick(http::load_credentials(), message.as_ref()).map(bb_merge_message)",
+                    1,
+                ),
+                late,
+            ),
+        ] {
+            assert_ne!(mutant, body, "{}: {clause}", scan.label());
+            assert_eq!(
+                message(&rescan(&mutant)),
+                Err(clause.to_string()),
+                "{}: {mutant}",
+                scan.label()
+            );
         }
     }
 
@@ -11127,12 +11767,33 @@ definitions:
             include_str!("bitbucket.rs"),
             "merge_message_defaults",
         );
-        let kinds = |b: &str| {
-            b.contains("\"squash\" => MergeCommitKind::Squash,")
-                && b.contains("_ => MergeCommitKind::Merge,")
-                && b.contains("if kind == MergeCommitKind::Squash {")
+        // A `match` arm or `if` read by token shape is no node, so its clause stays unmet (fails
+        // closed); this fn holds none.
+        let kinds = |s: &Scan| -> Result<(), String> {
+            let arm = |pat: &str, body: &str| {
+                s.nodes()
+                    .kind(Kind::Arm)
+                    .iter()
+                    .any(|a| a.pat() == Some(tokens(pat)) && a.body().is_some_and(|b| b.is(body)))
+            };
+            if !arm("\"squash\"", "MergeCommitKind::Squash") {
+                return Err("no `\"squash\" => MergeCommitKind::Squash` arm".into());
+            }
+            if !arm("_", "MergeCommitKind::Merge") {
+                return Err("no `_ => MergeCommitKind::Merge` arm".into());
+            }
+            if !s.nodes().kind(Kind::If).iter().any(|i| {
+                i.cond()
+                    .is_some_and(|c| c.is("kind == MergeCommitKind::Squash"))
+            }) {
+                return Err("no `if kind == MergeCommitKind::Squash`".into());
+            }
+            Ok(())
         };
-        assert!(kinds(&body), "{body}");
+        let scan = Scan::body("bitbucket.rs: merge_message_defaults", &body);
+        if let Err(e) = kinds(&scan) {
+            panic!("{}: {e}", scan.label());
+        }
         let swapped = body
             .replacen(
                 "\"squash\" => MergeCommitKind::Squash,",
@@ -11144,7 +11805,39 @@ definitions:
                 "_ => MergeCommitKind::Squash,",
                 1,
             );
-        assert!(!kinds(&swapped));
+        for (what, mutant, clause) in [
+            (
+                "swapped arms",
+                swapped,
+                "no `\"squash\" => MergeCommitKind::Squash` arm",
+            ),
+            (
+                "a squash fallback",
+                body.replacen(
+                    "_ => MergeCommitKind::Merge,",
+                    "_ => MergeCommitKind::Squash,",
+                    1,
+                ),
+                "no `_ => MergeCommitKind::Merge` arm",
+            ),
+            (
+                "an inverted `if`",
+                body.replacen(
+                    "if kind == MergeCommitKind::Squash",
+                    "if kind != MergeCommitKind::Squash",
+                    1,
+                ),
+                "no `if kind == MergeCommitKind::Squash`",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{}: {what}", scan.label());
+            assert_eq!(
+                kinds(&Scan::body(scan.label(), &mutant)),
+                Err(clause.to_string()),
+                "{}: {what}",
+                scan.label()
+            );
+        }
     }
 
     /// Each compound wrap embeds the step's error, an unread-reply hedge included (a timed-out
@@ -11185,85 +11878,170 @@ definitions:
             }
         };
         const SPLIT: &str = "let (first, rest) = paren_parts(&e);";
-        let start_of = |body: &str, at: usize| {
-            let before = &body[..at];
-            [
-                before.rfind("if let Err(e)"),
-                before.rfind("map_err(|e|"),
-                before.rfind("(e: AppError"),
-            ]
-            .into_iter()
-            .flatten()
-            .max()
-        };
-        // From the error's binding to the wrap: no `?`, and every `return` is this wrap's or a
-        // bare sentence still inside the timed-out arm's block (brace depth from its guard's
-        // `{` never back to zero; braces in its strings balance).
-        const GUARD: &str = "if matches!(e, AppError::WriteTimedOut(_)) {";
-        let in_guard = |before: &str| {
-            before.rfind(GUARD).is_some_and(|g| {
-                let mut depth = 1i32;
-                before[g + GUARD.len()..].chars().all(|c| {
-                    depth += i32::from(c == '{') - i32::from(c == '}');
-                    depth > 0
+        // `AppError::Bitbucket(format!(..))`.
+        fn bitbucket_format(n: &Node) -> bool {
+            n.kind() == Kind::Call
+                && n.is_named("AppError::Bitbucket")
+                && n.arg(0)
+                    .is_some_and(|a| a.kind() == Kind::Macro && a.name() == "format")
+        }
+        // The error is the wrap fn's parameter, so the span checked is the whole fn up to the
+        // wrap's literal: no `?`, and every `return` is a sentence inside the timed-out guard's
+        // block or the return of the wrap itself.
+        // A `return` or `let` read by token shape is no node and is out of reach; the wrap fns hold
+        // neither.
+        let embeds = |scan: &Scan, wrap: &str| -> Result<(), String> {
+            let wraps = scan
+                .lits()
+                .filter(|l| l.value().is_some_and(|v| v.contains(wrap)));
+            if wraps.len() != 1 {
+                return Err(format!(
+                    "expected one literal holding the wrap, found {}",
+                    wraps.len()
+                ));
+            }
+            let w = wraps.expect_one();
+            let token = token_of(wrap);
+            if !w.value().is_some_and(|v| v.contains(token)) {
+                return Err(format!("the wrap does not embed `{token}`"));
+            }
+            let ahead = |n: &Node| n.at().end <= w.at().start;
+            if scan.nodes().kind(Kind::Try).iter().any(|t| ahead(&t)) {
+                return Err("a `?` ahead of the wrap".into());
+            }
+            let guard = scan
+                .nodes()
+                .kind(Kind::If)
+                .iter()
+                .find(|i| {
+                    i.cond()
+                        .is_some_and(|c| c.is("matches!(e, AppError::WriteTimedOut(_))"))
                 })
-            })
+                .and_then(|i| i.body());
+            let contains = |outer: &Node, inner: &Node| {
+                outer.at().start <= inner.at().start && inner.at().end <= outer.at().end
+            };
+            let sentence = |r: &Node| {
+                guard.is_some_and(|g| contains(&g, r))
+                    && r.expr().is_some_and(|e| bitbucket_format(&e))
+            };
+            let wrapping = |r: &Node| {
+                contains(r, &w)
+                    && r.expr().is_some_and(|e| {
+                        e.kind() == Kind::Call
+                            && e.is_named("Err")
+                            && e.arg(0).is_some_and(|a| bitbucket_format(&a))
+                    })
+            };
+            let returns = scan.nodes().kind(Kind::Return);
+            if returns
+                .iter()
+                .any(|r| r.at().start < w.at().start && !sentence(&r) && !wrapping(&r))
+            {
+                return Err("a `return` ahead of the wrap drops the error".into());
+            }
+            let split = scan
+                .nodes()
+                .kind(Kind::Local)
+                .iter()
+                .any(|l| l.at().start < w.at().start && l.is(SPLIT));
+            if token != "{e}" && !split {
+                return Err("no `let (first, rest) = paren_parts(&e)` ahead of the wrap".into());
+            }
+            Ok(())
         };
-        let embeds = |body: &str, wrap: &str| {
-            body.find(wrap).is_some_and(|at| {
-                let Some(s) = start_of(body, at) else {
-                    return false;
-                };
-                let seg = &body[s..at];
-                let direct = seg.match_indices("return").all(|(r, _)| {
-                    let rest = &seg[r..];
-                    (rest.starts_with("return AppError::Bitbucket(format!(") && in_guard(&seg[..r]))
-                        || (rest.starts_with("return Err(AppError::Bitbucket(format!(")
-                            && !rest.contains(';'))
-                });
-                let tail = &body[at..];
-                let end = tail.find("))").unwrap_or(tail.len());
-                let token = token_of(wrap);
-                let split = token == "{e}" || seg.contains(SPLIT);
-                direct && split && !seg.contains('?') && tail[..end].contains(token)
-            })
-        };
+        let dropping = "a `return` ahead of the wrap drops the error";
         for (name, wrap) in roster {
             let body = wiring_body(source, name);
-            assert!(embeds(&body, wrap), "{name}: {wrap}");
-            let at = body.find(wrap).unwrap();
-            let s = start_of(&body, at).unwrap();
-            let open = s + body[s..].find('{').unwrap() + 1;
-            let early = format!("{} return Err(e);{}", &body[..open], &body[open..]);
-            assert!(!embeds(&early, wrap), "{name}: an early return must flip");
+            let scan = Scan::body(&format!("bitbucket.rs: {name}"), &body);
+            if let Err(e) = embeds(&scan, wrap) {
+                panic!("{}: {e}", scan.label());
+            }
+            let flips = |what: &str, mutant: &str, clause: &str| {
+                assert_ne!(mutant, body, "{}: {what}", scan.label());
+                let got = embeds(&Scan::body(scan.label(), mutant), wrap);
+                assert_eq!(
+                    got,
+                    Err(clause.to_string()),
+                    "{}: {what} must flip",
+                    scan.label()
+                );
+            };
+            let w = scan
+                .lits()
+                .filter(|l| l.value().is_some_and(|v| v.contains(wrap)))
+                .expect_one();
+            let open = scan.stmts().expect_first().at().start;
+            let insert = |at: usize, code: &str| format!("{}{code}{}", &body[..at], &body[at..]);
+            flips(
+                "an early return",
+                &insert(open, "return Err(e);\n    "),
+                dropping,
+            );
+            flips(
+                "an early `?`",
+                &insert(open, "let _ = x?;\n    "),
+                "a `?` ahead of the wrap",
+            );
+            flips(
+                "a second wrap literal",
+                &insert(open, &format!("let _ = {wrap:?};\n    ")),
+                "expected one literal holding the wrap, found 2",
+            );
             // A conditional bare return that drops `e`, ahead of the guard and after its block.
             let bare =
                 "if e.to_string().is_empty() { return AppError::Bitbucket(format!(\"x\")); } ";
-            let ctor = body[..at].rfind("AppError::Bitbucket(format!(").unwrap();
+            let ctor = scan
+                .calls("AppError::Bitbucket")
+                .filter(|c| c.at().start <= w.at().start && w.at().end <= c.at().end)
+                .expect_one()
+                .at()
+                .start;
             for cut in [open, ctor] {
-                let mutant = format!("{}{bare}{}", &body[..cut], &body[cut..]);
-                assert!(
-                    !embeds(&mutant, wrap),
-                    "{name}: a dropping return must flip"
-                );
+                flips("a dropping return", &insert(cut, bare), dropping);
             }
             let token = token_of(wrap);
-            let tail_end = at + body[at..].find("))").unwrap();
-            let dropped = format!("{}{}", &body[..at], body[at..].replacen(token, "", 1));
-            assert!(
-                body[at..tail_end].contains(token) && !embeds(&dropped, wrap),
-                "{name}: a wrap without its error must flip"
+            let dropped = format!(
+                "{}{}{}",
+                &body[..w.at().start],
+                body[w.at()].replacen(token, "", 1),
+                &body[w.at().end..]
+            );
+            flips(
+                "a wrap without its error",
+                &dropped,
+                &format!("the wrap does not embed `{token}`"),
             );
             if token != "{e}" {
-                let call = s + body[s..at].find(SPLIT).unwrap();
-                let unsplit = format!(
-                    "{}let (first, rest) = (e.to_string(), String::new());{}",
-                    &body[..call],
-                    &body[call + SPLIT.len()..]
+                let unsplit = body.replacen(
+                    SPLIT,
+                    "let (first, rest) = (e.to_string(), String::new());",
+                    1,
                 );
-                assert!(
-                    !embeds(&unsplit, wrap),
-                    "{name}: an unsplit error must flip"
+                flips(
+                    "an unsplit error",
+                    &unsplit,
+                    "no `let (first, rest) = paren_parts(&e)` ahead of the wrap",
+                );
+                let refutable = body.replacen(
+                    SPLIT,
+                    "let (first, rest) = paren_parts(&e) else { unreachable!() };",
+                    1,
+                );
+                flips(
+                    "a let-else split",
+                    &refutable,
+                    "no `let (first, rest) = paren_parts(&e)` ahead of the wrap",
+                );
+                let annotated = body.replacen(
+                    SPLIT,
+                    "let (first, rest): (String, String) = paren_parts(&e);",
+                    1,
+                );
+                flips(
+                    "an annotated split",
+                    &annotated,
+                    "no `let (first, rest) = paren_parts(&e)` ahead of the wrap",
                 );
             }
         }
@@ -11274,73 +12052,250 @@ definitions:
             let listed = roster.iter().filter(|(n, _)| *n == name).count();
             assert_eq!(wraps, listed, "{name}: an unlisted {{e}} wrap");
         }
-        // Each caller hands the step's error to its wrap fn with nothing in between (read
-        // whitespace-free), and a verdict error reaches its fn past no `return`, `?` or rebind.
-        let flat = |name: &str| wiring_body(source, name).replace(char::is_whitespace, "");
-        let handoffs = [
-            (
-                "request_changes_pr",
-                "ifletErr(e)=comment_pr(repo_path,number,body).await{\
-                 returnErr(change_request_comment_error(e));}",
-            ),
-            (
-                "review_submit",
-                "\"reviewsummary\").await.map_err(review_summary_error)?;",
-            ),
-            (
-                "review_submit",
-                "ifletErr(e)=http::bb_post_json::<serde_json::Value>(&creds,&endpoint,&payload,\
-                 \"reviewcomment\").await{returnErr(review_comment_error(e,i,total));}",
-            ),
-        ];
-        for (name, handoff) in handoffs {
-            assert!(flat(name).contains(handoff), "{name}: {handoff}");
-        }
-        // No statement in the span may rebind `e` (a shadowing `let e =` / `let mut e =`).
-        let rebinds = |span: &str| {
-            ["{", ";", "}"].iter().any(|b| {
-                span.contains(&format!("{b}lete=")) || span.contains(&format!("{b}letmute="))
+        // Each caller hands the step's error to its wrap fn with nothing in between, and a
+        // verdict error reaches its fn past no `return`, `?` or rebind.
+        const CHANGE_REQUEST: &str = "if let Err(e) = comment_pr(repo_path, number, body).await \
+            { return Err(change_request_comment_error(e)); }";
+        const REVIEW_COMMENT: &str = "if let Err(e) = http::bb_post_json::<serde_json::Value>(\
+            &creds, &endpoint, &payload, \"review comment\").await \
+            { return Err(review_comment_error(e, i, total)); }";
+        let has_if = |s: &Scan, code: &str| s.nodes().kind(Kind::If).iter().any(|i| i.is(code));
+        // The summary's labelled call read by token shape panics on its `chain()` read (none
+        // today), failing closed.
+        let summary_handoff = |s: &Scan| {
+            labelled_call(s, "review summary").is_some_and(|c| {
+                c.chain_names() == ["await", "map_err", "?"]
+                    && c.chain()[1]
+                        .arg(0)
+                        .is_some_and(|a| a.is("review_summary_error"))
+                    && expression_statement(&c.chain()[2])
             })
         };
-        let verdict_reaches = |body: &str| {
-            let from = body.find("ifletErr(e)=verdict_result{");
-            let to = body.find("returnErr(verdict_step_error(e,action,&landed));}");
-            from.zip(to).is_some_and(|(f, t)| {
-                f < t && {
-                    let span = &body[f..t];
-                    !span.contains("return") && !span.contains('?') && !rebinds(span)
-                }
-            })
-        };
-        let submit = flat("review_submit");
-        assert!(verdict_reaches(&submit), "{submit}");
-        let early = submit.replacen(
-            "ifletErr(e)=verdict_result{",
-            "ifletErr(e)=verdict_result{returnErr(e);",
-            1,
+        let request = wiring_body(source, "request_changes_pr");
+        let request_scan = Scan::body("bitbucket.rs: request_changes_pr", &request);
+        let submit = wiring_body(source, "review_submit");
+        let submit_scan = Scan::body("bitbucket.rs: review_submit", &submit);
+        let rescan = |mutant: &str| Scan::body(submit_scan.label(), mutant);
+        assert!(
+            has_if(&request_scan, CHANGE_REQUEST),
+            "{}: the comment error is not handed to `change_request_comment_error`",
+            request_scan.label()
         );
         assert!(
-            !verdict_reaches(&early),
-            "an early verdict return must flip"
+            summary_handoff(&submit_scan),
+            "{}: the summary error is not handed to `review_summary_error`",
+            submit_scan.label()
         );
-        for rebind in ["lete=AppError::Bitbucket(e.to_string());", "letmute=e;"] {
-            let shadowed = submit.replacen(
-                "ifletErr(e)=verdict_result{",
-                &format!("ifletErr(e)=verdict_result{{{rebind}"),
-                1,
-            );
+        assert!(
+            has_if(&submit_scan, REVIEW_COMMENT),
+            "{}: the comment error is not handed to `review_comment_error`",
+            submit_scan.label()
+        );
+        let unwrapped = request.replacen("Err(change_request_comment_error(e))", "Err(e)", 1);
+        assert_ne!(
+            unwrapped,
+            request,
+            "{}: no wrapped comment error",
+            request_scan.label()
+        );
+        assert!(
+            !has_if(
+                &Scan::body(request_scan.label(), &unwrapped),
+                CHANGE_REQUEST
+            ),
+            "{}: an unwrapped change-request comment error must flip",
+            request_scan.label()
+        );
+        const SUMMARY_POST: &str = "http::bb_post_json::<serde_json::Value>(&creds, &endpoint, \
+            &payload, \"review summary\")";
+        for (what, mutant) in [
+            (
+                "an unmapped summary error",
+                submit.replacen(".map_err(review_summary_error)", "", 1),
+            ),
+            (
+                "a bound summary post",
+                submit.replacen(SUMMARY_POST, &format!("let _ = {SUMMARY_POST}"), 1),
+            ),
+        ] {
+            assert_ne!(mutant, submit, "{}: {what}", submit_scan.label());
             assert!(
-                shadowed != submit && !verdict_reaches(&shadowed),
-                "a rebind of the verdict error must flip: {rebind}"
+                !summary_handoff(&rescan(&mutant)),
+                "{}: {what} must flip",
+                submit_scan.label()
             );
         }
-        let publish = wiring_body(source, "publish_repo");
-        assert!(
-            publish.contains("LandedWrite::Created(\"repository\")"),
-            "{publish}"
+        let bare = submit.replacen("review_comment_error(e, i, total)", "e", 1);
+        assert_ne!(
+            bare,
+            submit,
+            "{}: no wrapped review comment",
+            submit_scan.label()
         );
-        assert!(publish
-            .contains(".map_err(|e| crate::forge::timed_out_write(e, \"Bitbucket\", landed))?;"));
+        assert!(
+            !has_if(&rescan(&bare), REVIEW_COMMENT),
+            "{}: an unwrapped review comment error must flip",
+            submit_scan.label()
+        );
+        // A `let`, `if let` or `return` read by token shape is no node and is out of reach;
+        // review_submit holds none.
+        let verdict_reaches = |s: &Scan| -> Result<(), String> {
+            let Some(v) = s.nodes().kind(Kind::If).iter().find(|i| {
+                i.cond().is_some_and(|c| {
+                    c.kind() == Kind::Let
+                        && c.pat() == Some(tokens("Err(e)"))
+                        && c.expr().is_some_and(|x| x.is("verdict_result"))
+                })
+            }) else {
+                return Err("no `if let Err(e) = verdict_result`".into());
+            };
+            let returns = s.nodes().kind(Kind::Return).within(&v);
+            if returns.len() != 1 {
+                return Err(format!(
+                    "expected one `return` in the verdict arm, found {}",
+                    returns.len()
+                ));
+            }
+            let r = returns.expect_one();
+            if !r.is("return Err(verdict_step_error(e, action, &landed))") {
+                return Err(
+                    "the verdict arm does not return its error through `verdict_step_error`".into(),
+                );
+            }
+            if !expression_statement(&r) {
+                return Err("the verdict `return` is not a `;`-ended statement".into());
+            }
+            if r.stmt().is_none_or(|st| st.next().is_some()) {
+                return Err("the verdict `return` is not the arm's last statement".into());
+            }
+            if !s.nodes().kind(Kind::Try).within(&v).is_empty() {
+                return Err("a `?` in the verdict arm".into());
+            }
+            let rebinds = |kind: Kind, pats: &[&str]| {
+                s.nodes()
+                    .kind(kind)
+                    .within(&v)
+                    .iter()
+                    .any(|l| pats.iter().any(|p| l.pat() == Some(tokens(p))))
+            };
+            if rebinds(Kind::Local, &["e", "mut e"]) {
+                return Err("a `let` rebinds `e` in the verdict arm".into());
+            }
+            if rebinds(Kind::Let, &["mut e"]) {
+                return Err("an `if let` or `while let` rebinds `mut e` in the verdict arm".into());
+            }
+            Ok(())
+        };
+        if let Err(e) = verdict_reaches(&submit_scan) {
+            panic!("{}: {e}", submit_scan.label());
+        }
+        const VERDICT: &str = "if let Err(e) = verdict_result {";
+        const VERDICT_RETURN: &str = "return Err(verdict_step_error(e, action, &landed));";
+        let rebound = "a `let` rebinds `e` in the verdict arm";
+        for (from, to, clause) in [
+            (
+                VERDICT,
+                format!("{VERDICT}\n        return Err(e);"),
+                "expected one `return` in the verdict arm, found 2",
+            ),
+            (
+                VERDICT,
+                format!("{VERDICT}\n        let e = AppError::Bitbucket(e.to_string());"),
+                rebound,
+            ),
+            (
+                VERDICT,
+                format!("{VERDICT}\n        let mut e = e;"),
+                rebound,
+            ),
+            (
+                VERDICT,
+                format!("{VERDICT}\n        if let mut e = e {{}}"),
+                "an `if let` or `while let` rebinds `mut e` in the verdict arm",
+            ),
+            (
+                VERDICT,
+                format!("{VERDICT}\n        approve_pr(repo_path, number).await?;"),
+                "a `?` in the verdict arm",
+            ),
+            (
+                VERDICT_RETURN,
+                VERDICT_RETURN.replace("&landed", "\"\""),
+                "the verdict arm does not return its error through `verdict_step_error`",
+            ),
+            (
+                VERDICT_RETURN,
+                format!("{VERDICT_RETURN}\n        drop(());"),
+                "the verdict `return` is not the arm's last statement",
+            ),
+            (
+                VERDICT_RETURN,
+                VERDICT_RETURN.trim_end_matches(';').to_string(),
+                "the verdict `return` is not a `;`-ended statement",
+            ),
+        ] {
+            let mutant = submit.replacen(from, &to, 1);
+            assert_ne!(mutant, submit, "{}: {to}", submit_scan.label());
+            assert_eq!(
+                verdict_reaches(&rescan(&mutant)),
+                Err(clause.to_string()),
+                "{}: {to}",
+                submit_scan.label()
+            );
+        }
+        // The repository create hedges its timeout with the created-repository noun.
+        // A matching `.map_err(..)` read by token shape panics on its `chain()` read (none today),
+        // failing closed.
+        let publish = wiring_body(source, "publish_repo");
+        let publish_scan = Scan::body("bitbucket.rs: publish_repo", &publish);
+        let hedged = |s: &Scan| -> Result<(), String> {
+            if !s
+                .calls("LandedWrite::Created")
+                .iter()
+                .any(|c| c.arg(0).and_then(|a| a.value()) == Some("repository"))
+            {
+                return Err("no `LandedWrite::Created(\"repository\")`".into());
+            }
+            let mapped = s.methods("map_err").iter().any(|m| {
+                m.arg(0).is_some_and(|a| {
+                    a.is("|e| crate::forge::timed_out_write(e, \"Bitbucket\", landed)")
+                }) && m.chain_names().first().is_some_and(|n| n == "?")
+                    && ends_statement(&m.chain()[0])
+            });
+            if !mapped {
+                return Err("no statement-ending `.map_err(|e| timed_out_write(..))?`".into());
+            }
+            Ok(())
+        };
+        if let Err(e) = hedged(&publish_scan) {
+            panic!("{}: {e}", publish_scan.label());
+        }
+        for (from, to, clause) in [
+            (
+                "LandedWrite::Created(\"repository\")",
+                "LandedWrite::Created(\"repo\")",
+                "no `LandedWrite::Created(\"repository\")`",
+            ),
+            (
+                "timed_out_write(",
+                "mapped(",
+                "no statement-ending `.map_err(|e| timed_out_write(..))?`",
+            ),
+            (
+                "landed))?;",
+                "landed))?.0;",
+                "no statement-ending `.map_err(|e| timed_out_write(..))?`",
+            ),
+        ] {
+            let mutant = publish.replacen(from, to, 1);
+            assert_ne!(mutant, publish, "{}: {from}", publish_scan.label());
+            assert_eq!(
+                hedged(&Scan::body(publish_scan.label(), &mutant)),
+                Err(clause.to_string()),
+                "{}: {from}",
+                publish_scan.label()
+            );
+        }
     }
 
     /// A timed-out review step gets its own may-or-may-not sentence under kind `bitbucket`,
@@ -11515,35 +12470,161 @@ definitions:
     #[test]
     fn create_pr_returns_nothing_unled_after_the_push() {
         use crate::github::repo_meta::tests::wiring_body;
-        let flat = |body: &str| body.split_whitespace().collect::<Vec<_>>().join(" ");
-        let pr = flat(&wiring_body(include_str!("bitbucket.rs"), "create_pr"));
-        let after_push = |body: &str| -> Option<String> {
-            let push = body.find("run_git_mutating_with_creds_for_branch(")?;
-            let start = body[push..].find(".await?;")? + push + ".await?;".len();
-            Some(body[start..].to_string())
-        };
-        // Everything up to the wrap's close, then the reader, the section's only `?`s.
-        let led = |body: &str| {
-            after_push(body).is_some_and(|s| {
-                let Some((block, rest)) = s.split_once("} .await .map_err(pr_post_error)?;") else {
-                    return false;
-                };
-                block.trim_start().starts_with("let reply = async {")
-                    && !rest.contains('?')
-                    && rest.contains("created_pr_ref(&reply)")
-            })
-        };
-        assert!(led(&pr), "{pr}");
+        let pr = wiring_body(include_str!("bitbucket.rs"), "create_pr");
+        // The statement after the push opens the wrapped `async` block and binds its result whole;
+        // after it, only the reader, and no `?` (one whose `?` lies past the wrap counts wherever
+        // it starts).
+        // The first push in reach, read by token shape, panics on its `chain()` read (none today),
+        // failing closed.
+        fn led(scan: &Scan) -> Result<(), String> {
+            let Some(push) = scan.reach("run_git_mutating_with_creds_for_branch").first() else {
+                return Err("no push in reach".into());
+            };
+            if push.kind() != Kind::Call || !push.is_named("run_git_mutating_with_creds_for_branch")
+            {
+                return Err(
+                    "the first push is not a `run_git_mutating_with_creds_for_branch` call".into(),
+                );
+            }
+            if push.chain_names() != ["await", "?"] || !expression_statement(&push.chain()[1]) {
+                return Err("the push is not an `.await?` statement".into());
+            }
+            let Some(w) = push.chain()[1]
+                .stmt()
+                .and_then(|s| s.next())
+                .filter(|w| w.kind() == Kind::Local && w.pat() == Some(tokens("reply")))
+            else {
+                return Err("the statement after the push is not `let reply`".into());
+            };
+            let Some(init) = w.expr() else {
+                return Err("`let reply` has no initializer".into());
+            };
+            let wrapped = scan
+                .nodes()
+                .kind(Kind::Async)
+                .iter()
+                .find(|a| a.at().start == init.at().start)
+                .is_some_and(|a| {
+                    a.chain_names() == ["await", "map_err", "?"]
+                        && a.chain()[1].arg(0).is_some_and(|g| g.is("pr_post_error"))
+                        && a.chain()[2].at() == init.at()
+                });
+            if !wrapped {
+                return Err(
+                    "`let reply` is not `async { .. }.await.map_err(pr_post_error)?`".into(),
+                );
+            }
+            let after = |n: &Node| n.at().start >= w.at().end;
+            if scan
+                .nodes()
+                .kind(Kind::Try)
+                .iter()
+                .any(|t| t.at().end > w.at().end)
+            {
+                return Err("a `?` after the wrap".into());
+            }
+            if !scan
+                .calls("created_pr_ref")
+                .iter()
+                .any(|c| c.args_are(&["&reply"]) && after(&c))
+            {
+                return Err("no `created_pr_ref(&reply)` after the wrap".into());
+            }
+            Ok(())
+        }
+        let scan = Scan::body("bitbucket.rs: create_pr", &pr);
+        if let Err(e) = led(&scan) {
+            panic!("{}: {e}", scan.label());
+        }
         let push = pr.find("run_git_mutating_with_creds_for_branch(").unwrap();
         let at = pr[push..].find(".await?;").unwrap() + push + ".await?;".len();
-        let read = format!("{} repo_base(repo_path).await?;{}", &pr[..at], &pr[at..]);
-        assert!(!led(&read), "a read after the push must flip");
-        let late = pr.replacen(
-            "created_pr_ref(&reply)",
-            "repo_base(repo_path).await?; created_pr_ref(&reply)",
-            1,
+        let read = format!(
+            "{}\n    repo_base(repo_path).await?;{}",
+            &pr[..at],
+            &pr[at..]
         );
-        assert!(!led(&late), "a read after the wrap must flip");
+        let opens = scan
+            .reach("run_git_mutating_with_creds_for_branch")
+            .expect_first()
+            .at()
+            .start;
+        let awaited = at - ".await?;".len();
+        let unpushed = "the push is not an `.await?` statement";
+        let unnamed = "the first push is not a `run_git_mutating_with_creds_for_branch` call";
+        let spelled = "crate::git::remote::run_git_mutating_with_creds_for_branch(";
+        for (what, mutant, clause) in [
+            (
+                "a method-form push",
+                pr.replacen(spelled, "x.run_git_mutating_with_creds_for_branch(", 1),
+                unnamed,
+            ),
+            (
+                "a longer-named push",
+                pr.replacen(
+                    spelled,
+                    "crate::git::remote::xrun_git_mutating_with_creds_for_branch(",
+                    1,
+                ),
+                unnamed,
+            ),
+            (
+                "a read after the push",
+                read,
+                "the statement after the push is not `let reply`",
+            ),
+            (
+                "a read after the wrap",
+                pr.replacen(
+                    "created_pr_ref(&reply)",
+                    "repo_base(repo_path).await?; created_pr_ref(&reply)",
+                    1,
+                ),
+                "a `?` after the wrap",
+            ),
+            (
+                "another mapper",
+                pr.replacen("map_err(pr_post_error)", "map_err(pr_failed)", 1),
+                "`let reply` is not `async { .. }.await.map_err(pr_post_error)?`",
+            ),
+            (
+                "another reply read",
+                pr.replacen("created_pr_ref(&reply)", "created_pr_ref(&body)", 1),
+                "no `created_pr_ref(&reply)` after the wrap",
+            ),
+            (
+                "a bound push",
+                format!("{}let _ = {}", &pr[..opens], &pr[opens..]),
+                unpushed,
+            ),
+            (
+                "a discarded push",
+                format!("{}.await.ok();{}", &pr[..awaited], &pr[at..]),
+                unpushed,
+            ),
+            (
+                "a compared wrap",
+                pr.replacen(
+                    "map_err(pr_post_error)?;",
+                    "map_err(pr_post_error)? == x;",
+                    1,
+                ),
+                "`let reply` is not `async { .. }.await.map_err(pr_post_error)?`",
+            ),
+            (
+                "a `?` past the wrap in a block opened before it",
+                format!("{}async {{ {}\n}}\n.await?", &pr[..opens], &pr[opens..]),
+                "a `?` after the wrap",
+            ),
+        ] {
+            assert_ne!(mutant, pr, "{}: {what}", scan.label());
+            let got = led(&Scan::body(scan.label(), &mutant));
+            assert_eq!(
+                got,
+                Err(clause.to_string()),
+                "{}: {what} must flip",
+                scan.label()
+            );
+        }
     }
 
     fn clone_body(body: &AppResult<String>) -> AppResult<String> {
