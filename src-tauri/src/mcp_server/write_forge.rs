@@ -2021,7 +2021,7 @@ impl GitDesktopMcp {
 mod tests {
     use super::super::CiId;
     use super::*;
-    use crate::source_scan::{tokens, Kind, Scan};
+    use crate::source_scan::{flips, holds, lex_rust, open_text, tokens, Kind, Scan};
     use rmcp::handler::server::wrapper::Parameters;
 
     #[test]
@@ -2828,40 +2828,9 @@ mod tests {
         &source[start..start + end]
     }
 
-    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
-    /// appends again.
-    fn open_text(scan: &Scan) -> String {
-        scan.text()
-            .strip_suffix("\n}")
-            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
-            .to_string()
-    }
-
     /// `body` with `stmt` as its first statement.
     fn ahead(body: &str, stmt: &str) -> String {
         body.replacen("{\n", &format!("{{\n    {stmt}\n"), 1)
-    }
-
-    /// `check` holds on the open text of `scan` edited to `mutant` no longer, and names `clause`.
-    fn flips(
-        check: &dyn Fn(&Scan) -> Result<(), String>,
-        scan: &Scan,
-        mutant: &str,
-        what: &str,
-        clause: &str,
-    ) {
-        let label = scan.label();
-        assert_ne!(mutant, open_text(scan), "{label}: {what}");
-        let got =
-            check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
-        assert_eq!(got, clause, "{label}: {what}");
-    }
-
-    /// `check` holds on the open text of `scan` edited to `mutant` too.
-    fn holds(check: &dyn Fn(&Scan) -> Result<(), String>, scan: &Scan, mutant: &str, what: &str) {
-        let label = scan.label();
-        assert_ne!(mutant, open_text(scan), "{label}: {what}");
-        assert_eq!(check(&Scan::body(label, mutant)), Ok(()), "{label}: {what}");
     }
 
     /// A known number returns before any provider detection; the noun comes from the
@@ -3144,7 +3113,13 @@ mod tests {
                     else {
                         return Err("no match on `(target, on_github(repo).await)`".into());
                     };
-                    let mut arms: Vec<_> = s.nodes().kind(Kind::Arm).within(&m).iter().collect();
+                    // The match's own arms: a match nested in an arm's body adds none.
+                    let mut arms: Vec<_> = s
+                        .nodes()
+                        .kind(Kind::Arm)
+                        .filter(|a| a.parent() == Some(m))
+                        .iter()
+                        .collect();
                     arms.sort_by_key(|a| a.at().start);
                     let want = [
                         ("(\"mr\", true)", pr_read),
@@ -3262,6 +3237,41 @@ mod tests {
                     .filter(|a| a.pat() == Some(tokens("(\"mr\", true)")))
                     .expect_one()
                     .at();
+                // `text` with the first arm's pattern guarded: its arrow found with comments
+                // and literals blanked, the pattern's end trimmed with comments blanked.
+                let guard_first = |text: &str| {
+                    let s = Scan::body(scan.label(), text);
+                    let arm = s
+                        .nodes()
+                        .kind(Kind::Arm)
+                        .filter(|a| a.pat() == Some(tokens("(\"mr\", true)")))
+                        .expect_one()
+                        .at();
+                    let lexed = lex_rust(s.text()).unwrap_or_else(|e| panic!("{}: {e}", s.label()));
+                    let arrow = arm.start + lexed.masked_view()[arm.start..].find("=>").unwrap();
+                    let pat_end = arm.start + lexed.code_view()[arm.start..arrow].trim_end().len();
+                    format!("{} if number > 0{}", &text[..pat_end], &text[pat_end..])
+                };
+                // A match nested in the first arm's body adds no arm to the target match.
+                let value = scan
+                    .nodes()
+                    .kind(Kind::Arm)
+                    .filter(|a| a.pat() == Some(tokens("(\"mr\", true)")))
+                    .expect_one()
+                    .body()
+                    .unwrap_or_else(|| panic!("{}: the first arm's body", scan.label()))
+                    .at();
+                holds(
+                    &lean,
+                    &scan,
+                    &format!(
+                        "{}{{ match number {{ 0 => {{}} _ => {{}} }} {} }}{}",
+                        &body[..value.start],
+                        &body[value.clone()],
+                        &body[value.end..]
+                    ),
+                    "a match nested in the first arm's body",
+                );
                 controls.extend([
                     (
                         "the two lean reads swapped".to_string(),
@@ -3286,12 +3296,16 @@ mod tests {
                     ),
                     (
                         "a guard on the first arm".to_string(),
-                        {
-                            let head = &body[first_arm.start..];
-                            let pat_end =
-                                first_arm.start + head[..head.find("=>").unwrap()].trim_end().len();
-                            format!("{} if number > 0{}", &body[..pat_end], &body[pat_end..])
-                        },
+                        guard_first(&body),
+                        "no unguarded `(\"mr\", true)` arm in its place".to_string(),
+                    ),
+                    (
+                        "a guard on the first arm behind a commented arrow".to_string(),
+                        guard_first(&body.replacen(
+                            "(\"mr\", true) =>",
+                            "(\"mr\", true) /* => x */ =>",
+                            1,
+                        )),
                         "no unguarded `(\"mr\", true)` arm in its place".to_string(),
                     ),
                 ]);

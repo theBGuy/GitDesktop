@@ -1598,7 +1598,7 @@ async fn release_settled_edit(staged: &StagedRefs, run: &GhEditRun) {
 #[cfg(test)]
 mod attach_tests {
     use super::*;
-    use crate::source_scan::{tokens, Kind, Node, Scan};
+    use crate::source_scan::{respell_first_callee, tokens, Kind, Node, Scan};
 
     fn names() -> Vec<String> {
         (1..=3).map(|i| format!("image-{i}.png")).collect()
@@ -1971,7 +1971,8 @@ mod attach_tests {
         if !arm_times("cwd", "GH_NETWORK_TIMEOUT") || !arm_times("&s.dir", "timeout") {
             return Err("an arm whose timeout is not its own".into());
         }
-        // The staged run's `timeout` is the attach bound: the last `timeout` binding before it.
+        // The staged run's `timeout` is the attach bound: the last `timeout` binding before it
+        // whose block holds the run, so a binding scoped to an inner block never counts.
         let attach = "let timeout = attach_timeout(s.names.len());";
         let staged = runs
             .iter()
@@ -1982,6 +1983,9 @@ mod attach_tests {
                 .iter()
                 .filter(|l| {
                     l.at().start < run.at().start
+                        && l.parent().is_some_and(|b| {
+                            b.at().start <= run.at().start && run.at().end <= b.at().end
+                        })
                         && l.pat().is_some_and(|p| {
                             p.split(|c: char| !(c.is_alphanumeric() || c == '_'))
                                 .any(|w| w == "timeout")
@@ -2117,6 +2121,16 @@ mod attach_tests {
                 format!(
                     "{}\n        let timeout = GH_NETWORK_TIMEOUT;{}",
                     &body[..attach_let.end],
+                    &body[attach_let.end..]
+                ),
+                LAST_BINDING,
+            ),
+            (
+                "the attach bound in an inner block under a network bound",
+                format!(
+                    "{}let timeout = GH_NETWORK_TIMEOUT;\n        {{ {} let _ = timeout; }}{}",
+                    &body[..attach_let.start],
+                    &body[attach_let.clone()],
                     &body[attach_let.end..]
                 ),
                 LAST_BINDING,
@@ -3156,20 +3170,6 @@ mod attach_tests {
         }
     }
 
-    /// `text` (one fn, as `Scan::body` reads it) with its first `timed_out_write` callee's
-    /// name respelled `to`, found by node so a quoted or commented spelling never takes it.
-    fn respell_first_map(text: &str, to: &str) -> String {
-        let name = "timed_out_write";
-        let at = Scan::body("map", text)
-            .paths(name)
-            .filter(|p| p.is_callee())
-            .iter()
-            .map(|p| p.at().end - name.len())
-            .min()
-            .expect("a `timed_out_write` call");
-        format!("{}{to}{}", &text[..at], &text[at + name.len()..])
-    }
-
     /// The REST pull request edit re-leads its timeout with its noun once, after the write
     /// and after the eviction. Its write helper already maps the timeout under `Changed`,
     /// and the eviction skips only `GhNotFound`, so it reads either form alike.
@@ -3218,18 +3218,35 @@ mod attach_tests {
             why.contains("no `LandedWrite::Saved(\"pull request\")`"),
             "{name}: {why}"
         );
-        let moved = respell_first_map(&body, "mapped").replacen(
-            "invalidate_",
-            "timed_out_write(); invalidate_",
-            1,
-        );
-        let deleted = respell_first_map(&body, "mapped");
+        let deleted = respell_first_callee(name, &body, "timed_out_write", "mapped");
+        // A map put ahead of the eviction statement, found by the node `holds` reads, so a
+        // comment or literal naming `invalidate_` never takes it.
+        let ahead_of_eviction = |text: &str| {
+            let at = Scan::body(name, text)
+                .nodes()
+                .kind(Kind::Call)
+                .iter()
+                .find(|c| c.name().starts_with("invalidate_"))
+                .and_then(|c| c.stmt())
+                .unwrap_or_else(|| panic!("{name}: the eviction statement"))
+                .at()
+                .start;
+            format!("{}timed_out_write(); {}", &text[..at], &text[at..])
+        };
+        let moved = ahead_of_eviction(&deleted);
+        let first = Scan::body(name, &deleted).stmts().expect_first().at().start;
+        let commented = ahead_of_eviction(&format!(
+            "{}// invalidate_ names the eviction\n    {}",
+            &deleted[..first],
+            &deleted[first..]
+        ));
         let noun = body.replacen("\"pull request\"", "\"issue\"", 1);
         let map = "crate::forge::timed_out_write(";
         let longer = body.replacen(map, "crate::forge::xtimed_out_write(", 1);
         let method = body.replacen(map, "e.timed_out_write(", 1);
         for (mutant, clause) in [
             (moved, "the eviction does not precede the map"),
+            (commented, "the eviction does not precede the map"),
             (deleted, "0 timed_out_write"),
             (noun, "Saved"),
             (longer, "the map is not a timed_out_write call"),
@@ -22984,25 +23001,11 @@ mod merge_message_tests {
         assert!(!hands_the_sha(&Scan::body(name, &dropped)), "{name}");
     }
 
-    /// Each strategy maps to its own merge type through an unguarded arm; an arm's trailing
-    /// comma is no part of its body.
+    /// Each strategy maps to its own merge type through an unguarded arm of the first
+    /// `match strategy`; an arm's trailing comma is no part of its body.
     fn arms_map_strategies(scan: &Scan) -> Result<(), String> {
-        for (pat, kind) in [
-            ("\"squash\"", "(MergeCommitKind::Squash, \"SQUASH\")"),
-            ("\"merge\"", "(MergeCommitKind::Merge, \"MERGE\")"),
-        ] {
-            let arms = scan.nodes().kind(Kind::Arm);
-            let found = arms.iter().any(|a| {
-                a.pat() == Some(tokens(pat))
-                    && a.guard().is_none()
-                    && a.body().is_some_and(|b| b.is(kind))
-            });
-            if !found {
-                return Err(format!("no `{pat} => {kind}` arm"));
-            }
-        }
-        // The first `match strategy` holds exactly its four unguarded arms, in order, so no
-        // earlier or guarded arm can take a strategy's merge type.
+        // Only that match's direct arms count, for the bodies and the order alike: a match
+        // nested in an arm's body adds none, so a decoy there can't stand in for a strategy.
         let mut matches: Vec<_> = scan
             .nodes()
             .kind(Kind::Match)
@@ -23013,8 +23016,28 @@ mod merge_message_tests {
         let Some(m) = matches.first() else {
             return Err("no `match strategy`".into());
         };
-        let mut arms: Vec<_> = scan.nodes().kind(Kind::Arm).within(m).iter().collect();
+        let mut arms: Vec<_> = scan
+            .nodes()
+            .kind(Kind::Arm)
+            .filter(|a| a.parent().as_ref() == Some(m))
+            .iter()
+            .collect();
         arms.sort_by_key(|a| a.at().start);
+        for (pat, kind) in [
+            ("\"squash\"", "(MergeCommitKind::Squash, \"SQUASH\")"),
+            ("\"merge\"", "(MergeCommitKind::Merge, \"MERGE\")"),
+        ] {
+            let found = arms.iter().any(|a| {
+                a.pat() == Some(tokens(pat))
+                    && a.guard().is_none()
+                    && a.body().is_some_and(|b| b.is(kind))
+            });
+            if !found {
+                return Err(format!("no `{pat} => {kind}` arm"));
+            }
+        }
+        // Exactly its four unguarded arms, in order, so no earlier or guarded arm can take a
+        // strategy's merge type.
         let pats: Vec<_> = arms
             .iter()
             .map(|a| (a.pat(), a.guard().is_none()))
@@ -23071,5 +23094,39 @@ mod merge_message_tests {
             Err(STRATEGY_ORDER.to_string()),
             "{name}: a guarded squash-to-merge arm ahead must flip"
         );
+        let fallback = Scan::body(name, &body)
+            .nodes()
+            .kind(Kind::Arm)
+            .filter(|a| a.pat() == Some(tokens("_")))
+            .expect_first()
+            .body()
+            .unwrap_or_else(|| panic!("{name}: the `_` arm's body"))
+            .at()
+            .start
+            + 1;
+        let nested = format!(
+            "{} match strategy.is_empty() {{ true => {{}} false => {{}} }}{}",
+            &body[..fallback],
+            &body[fallback..]
+        );
+        assert_eq!(
+            arms_map_strategies(&Scan::body(name, &nested)),
+            Ok(()),
+            "{name}: a match nested in the `_` arm must hold"
+        );
+        let decoy = format!(
+            "{} match other {{ \"squash\" => (MergeCommitKind::Squash, \"SQUASH\"), _ => {{}} }}{}",
+            &body[..fallback],
+            &body[fallback..]
+        )
+        .replacen(
+            "\"squash\" => (MergeCommitKind::Squash, \"SQUASH\"),",
+            "\"squash\" => (MergeCommitKind::Merge, \"MERGE\"),",
+            1,
+        );
+        let why = arms_map_strategies(&Scan::body(name, &decoy)).expect_err(&format!(
+            "{name}: a squash-to-merge arm behind a nested squash decoy must flip"
+        ));
+        assert!(why.contains("no `\"squash\" =>"), "{name}: {why}");
     }
 }

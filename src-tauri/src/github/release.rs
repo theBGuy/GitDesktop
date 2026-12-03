@@ -713,7 +713,9 @@ pub async fn gh_release_download_asset(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{tokens, Kind, Node, Scan};
+    use crate::source_scan::{
+        appended, flips, open_text, respell_first_callee, tokens, Kind, Node, Scan,
+    };
 
     /// Every optional flag appends only when its value is non-empty/true; a fully
     /// bare call carries none of them.
@@ -740,67 +742,6 @@ mod tests {
                 "--latest",
             ]
         );
-    }
-
-    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
-    /// `label` names the fn, so a body that does not parse panics naming it.
-    fn appended(label: &str, body: &str, stmt: &str) -> String {
-        match Scan::body(label, body).stmts().last() {
-            Some(last) if !last.has_semi() => {
-                let end = last.at().end;
-                format!("{};{}\n{stmt};", &body[..end], &body[end..])
-            }
-            _ => format!("{body}\n{stmt};"),
-        }
-    }
-
-    /// A tail followed by a line comment takes its `;` at the tail's own end.
-    #[test]
-    fn appended_closes_a_commented_tail() {
-        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
-        let last = Scan::body("t", &out)
-            .stmts()
-            .last()
-            .map(|l| l.src().to_string());
-        assert_eq!(last.as_deref(), Some("b();"), "{out}");
-    }
-
-    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
-    /// appends again.
-    fn open_text(scan: &Scan) -> String {
-        scan.text()
-            .strip_suffix("\n}")
-            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
-            .to_string()
-    }
-
-    /// `check` holds on the open text of `scan` edited to `mutant` no longer, and names `clause`.
-    fn flips(
-        check: &dyn Fn(&Scan) -> Result<(), String>,
-        scan: &Scan,
-        mutant: &str,
-        what: &str,
-        clause: &str,
-    ) {
-        let label = scan.label();
-        assert_ne!(mutant, open_text(scan), "{label}: {what}");
-        let got =
-            check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
-        assert_eq!(got, clause, "{label}: {what}");
-    }
-
-    /// `text` (one fn, as `Scan::body` reads it) with its first `timed_out_write` callee's
-    /// name respelled `to`, found by node so a quoted or commented spelling never takes it.
-    fn respell_first_map(text: &str, to: &str) -> String {
-        let name = "timed_out_write";
-        let at = Scan::body("map", text)
-            .paths(name)
-            .filter(|p| p.is_callee())
-            .iter()
-            .map(|p| p.at().end - name.len())
-            .min()
-            .expect("a `timed_out_write` call");
-        format!("{}{to}{}", &text[..at], &text[at + name.len()..])
     }
 
     /// The create hands its trimmed notes to the one stdin choke point, and each release
@@ -929,7 +870,7 @@ mod tests {
             "stdin write",
         );
 
-        let deleted = respell_first_map(&body, "mapped");
+        let deleted = respell_first_callee(create.label(), &body, "timed_out_write", "mapped");
         flips(
             &create_mapped,
             &create,
@@ -1142,7 +1083,7 @@ mod tests {
         }
         let body = open_text(&edit);
         const CLEAR: &str = "NotesWrite::Clear maps its run";
-        let deleted = respell_first_map(&body, "mapped");
+        let deleted = respell_first_callee(edit.label(), &body, "timed_out_write", "mapped");
         flips(&edit_mapped, &edit, &deleted, "a deleted map", "one hedge");
         // A guarded Send arm spelled ahead of the plain one, and a map after the match.
         let send = edit

@@ -848,7 +848,7 @@ async fn incomplete_body_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{Kind, Scan};
+    use crate::source_scan::{appended, flips, open_text, Kind, Scan};
 
     /// Every `bb_post_json` create: JSON and an empty body are accepted, anything else
     /// the forge took is the may-already-exist hedge, under kind `bitbucket`.
@@ -1516,38 +1516,6 @@ mod tests {
         }
     }
 
-    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
-    /// `label` names the fn, so a body that does not parse panics naming it.
-    fn appended(label: &str, body: &str, stmt: &str) -> String {
-        match Scan::body(label, body).stmts().last() {
-            Some(last) if !last.has_semi() => {
-                let end = last.at().end;
-                format!("{};{}\n{stmt};", &body[..end], &body[end..])
-            }
-            _ => format!("{body}\n{stmt};"),
-        }
-    }
-
-    /// A tail followed by a line comment takes its `;` at the tail's own end.
-    #[test]
-    fn appended_closes_a_commented_tail() {
-        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
-        let last = Scan::body("t", &out)
-            .stmts()
-            .last()
-            .map(|l| l.src().to_string());
-        assert_eq!(last.as_deref(), Some("b();"), "{out}");
-    }
-
-    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
-    /// appends again.
-    fn open_text(scan: &Scan) -> String {
-        scan.text()
-            .strip_suffix("\n}")
-            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
-            .to_string()
-    }
-
     /// The rule is written once; deleting its connect arm must flip the pin. No inert fixture
     /// yields a connect TIMEOUT, so that arm is pinned by source only.
     #[test]
@@ -1597,21 +1565,6 @@ mod tests {
     /// A non-GET send through the split helper is a write; a GET is not.
     #[test]
     fn the_split_helper_marks_every_non_get_as_a_write() {
-        /// `check` holds on the open text of `scan` edited to `mutant` no longer, and names
-        /// `clause`.
-        fn flips(
-            check: &dyn Fn(&Scan) -> Result<(), String>,
-            scan: &Scan,
-            mutant: &str,
-            what: &str,
-            clause: &str,
-        ) {
-            let label = scan.label();
-            assert_ne!(mutant, open_text(scan), "{label}: {what}");
-            let got =
-                check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
-            assert_eq!(got, clause, "{label}: {what}");
-        }
         let scan = Scan::of_fn(
             "forge/http.rs",
             include_str!("http.rs"),

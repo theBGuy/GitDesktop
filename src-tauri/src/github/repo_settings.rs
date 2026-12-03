@@ -917,39 +917,7 @@ pub async fn gh_repo_settings_update(
 #[cfg(test)]
 mod tests {
     use super::{write_access_from_repo_json, GhOutput};
-    use crate::source_scan::{Kind, Scan};
-
-    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
-    /// `label` names the fn, so a body that does not parse panics naming it.
-    fn appended(label: &str, body: &str, stmt: &str) -> String {
-        match Scan::body(label, body).stmts().last() {
-            Some(last) if !last.has_semi() => {
-                let end = last.at().end;
-                format!("{};{}\n{stmt};", &body[..end], &body[end..])
-            }
-            _ => format!("{body}\n{stmt};"),
-        }
-    }
-
-    /// A tail followed by a line comment takes its `;` at the tail's own end.
-    #[test]
-    fn appended_closes_a_commented_tail() {
-        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
-        let last = Scan::body("t", &out)
-            .stmts()
-            .last()
-            .map(|l| l.src().to_string());
-        assert_eq!(last.as_deref(), Some("b();"), "{out}");
-    }
-
-    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
-    /// appends again.
-    fn open_text(scan: &Scan) -> String {
-        scan.text()
-            .strip_suffix("\n}")
-            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
-            .to_string()
-    }
+    use crate::source_scan::{appended, open_text, Kind, Scan};
 
     /// Webhook create and update map their run's timeout to their own noun's hedge, right
     /// on the run and before the reply is read. Read as code, so the map's layout and a

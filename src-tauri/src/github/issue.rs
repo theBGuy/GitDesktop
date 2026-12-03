@@ -2060,7 +2060,7 @@ pub(crate) mod tests {
     use crate::error::AppError;
     use crate::forge::CloseReason;
     use crate::github::test_support::{gh_output, HELD_REST_STDERR};
-    use crate::source_scan::{tokens, Kind, Node, Nodes, Scan};
+    use crate::source_scan::{respell_first_callee, tokens, Kind, Node, Nodes, Scan};
 
     #[test]
     fn issue_close_args_spell_not_planned_the_way_gh_accepts() {
@@ -3826,20 +3826,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// `text` (one fn, as `Scan::body` reads it) with its first `timed_out_write` callee's
-    /// name respelled `to`, found by node so a quoted or commented spelling never takes it.
-    fn respell_first_map(text: &str, to: &str) -> String {
-        let name = "timed_out_write";
-        let at = Scan::body("map", text)
-            .paths(name)
-            .filter(|p| p.is_callee())
-            .iter()
-            .map(|p| p.at().end - name.len())
-            .min()
-            .expect("a `timed_out_write` call");
-        format!("{}{to}{}", &text[..at], &text[at + name.len()..])
-    }
-
     /// Each REST issue write calls `timed_out_write` once, after the write. The create's raw
     /// result reaches its eviction first (which skips only `GhNotFound`), then a bare timeout
     /// is mapped with its noun; the edit re-leads the one its helper already mapped under
@@ -3908,7 +3894,7 @@ pub(crate) mod tests {
             if let Err(e) = holds(&scan, write, evicts, kind) {
                 panic!("{}: {e}", scan.label());
             }
-            let deleted = respell_first_map(&body, "mapped");
+            let deleted = respell_first_callee(scan.label(), &body, "timed_out_write", "mapped");
             let anchor = if evicts { "invalidate_" } else { write };
             let moved = deleted.replacen(anchor, &format!("timed_out_write(); {anchor}"), 1);
             let ahead = if evicts {

@@ -767,9 +767,18 @@ mod tests {
     /// the fn spans and each fn's scan all index the one LF text the index holds.
     fn unrechecked_pushes(file: &str, text: &str) -> Vec<String> {
         let indexed = crate::source_scan::index(file, text);
-        column0_fn_spans(&indexed, file)
+        unrechecked_in(file, &indexed, column0_fn_spans(&indexed, file))
+    }
+
+    /// `unrechecked_pushes` over `spans`, the column-0 fns already read from `indexed`.
+    fn unrechecked_in(
+        file: &str,
+        indexed: &Indexed,
+        spans: Vec<(&FnItem, std::ops::Range<usize>)>,
+    ) -> Vec<String> {
+        spans
             .into_iter()
-            .filter(|(item, body)| pushes_unrechecked(file, &indexed, item, body.clone()))
+            .filter(|(item, body)| pushes_unrechecked(file, indexed, item, body.clone()))
             .map(|(item, _)| item.name.clone())
             .collect()
     }
@@ -979,8 +988,10 @@ mod tests {
                     verdicts
                         .entry((file.to_string(), text.clone()))
                         .or_insert_with(|| {
-                            assert!(!column0_fns(file, text).is_empty(), "{file}: no fn read");
-                            unrechecked_pushes(file, text)
+                            let indexed = crate::source_scan::index(file, text);
+                            let spans = column0_fn_spans(&indexed, file);
+                            assert!(!spans.is_empty(), "{file}: no fn read");
+                            unrechecked_in(file, &indexed, spans)
                         })
                         .iter()
                         .cloned(),
@@ -990,6 +1001,14 @@ mod tests {
         };
         let mut flagged = flag(&files);
         flagged.sort();
+        let fnless = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            flag(&[("fnless", "const X: u8 = 0;\n".to_string())])
+        }))
+        .expect_err("a text without a fn must panic");
+        assert_eq!(
+            fnless.downcast_ref::<String>().map(String::as_str),
+            Some("fnless: no fn read")
+        );
         let mut exempt = EXEMPT.map(str::to_string).to_vec();
         exempt.sort();
         assert_eq!(

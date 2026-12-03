@@ -1667,7 +1667,7 @@ pub async fn gh_workflow_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{Kind, Node, Scan};
+    use crate::source_scan::{appended, lex_rust, open_text, Kind, Node, Scan};
     use serde_json::json;
 
     /// A dispatch WITH inputs adds `--json` as the last element and nothing else;
@@ -1702,38 +1702,6 @@ mod tests {
             assert_eq!(object[k].as_str(), Some(v.as_str()), "{k}");
         }
         assert_eq!(workflow_inputs_json(&HashMap::new()), "{}");
-    }
-
-    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
-    /// `label` names the fn, so a body that does not parse panics naming it.
-    fn appended(label: &str, body: &str, stmt: &str) -> String {
-        match Scan::body(label, body).stmts().last() {
-            Some(last) if !last.has_semi() => {
-                let end = last.at().end;
-                format!("{};{}\n{stmt};", &body[..end], &body[end..])
-            }
-            _ => format!("{body}\n{stmt};"),
-        }
-    }
-
-    /// A tail followed by a line comment takes its `;` at the tail's own end.
-    #[test]
-    fn appended_closes_a_commented_tail() {
-        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
-        let last = Scan::body("t", &out)
-            .stmts()
-            .last()
-            .map(|l| l.src().to_string());
-        assert_eq!(last.as_deref(), Some("b();"), "{out}");
-    }
-
-    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
-    /// appends again.
-    fn open_text(scan: &Scan) -> String {
-        scan.text()
-            .strip_suffix("\n}")
-            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
-            .to_string()
     }
 
     /// Inputs go to gh on stdin behind `--json`; a dispatch without inputs keeps the
@@ -1840,7 +1808,8 @@ mod tests {
         }
         let label = scan.label();
         let body = open_text(&scan);
-        // The `let run` bound to the If, by its node: its `=` and the pattern's end before it.
+        // The `let run` bound to the If, by its node: its `=` (the last of code before the
+        // initializer, comments and literals blanked) and the pattern's end before it.
         let run_eq = |text: &str| {
             let s = Scan::body(label, text);
             let l = s
@@ -1852,7 +1821,14 @@ mod tests {
                     })
                 })
                 .expect_one();
-            let eq = l.at().start + l.src().find('=').expect("a `let` with an initializer");
+            let init = l.expr().expect("a `let` with an initializer").at().start;
+            let masked = lex_rust(s.text())
+                .unwrap_or_else(|e| panic!("{label}: {e}"))
+                .masked_view();
+            let eq = l.at().start
+                + masked[l.at().start..init]
+                    .rfind('=')
+                    .expect("a `let` with an initializer");
             (
                 l.at().start + l.src()[..eq - l.at().start].trim_end().len(),
                 eq,
@@ -1867,13 +1843,20 @@ mod tests {
         let reflowed = format!("{}=\n        {}", &body[..eq], body[eq + 1..].trim_start());
         assert_ne!(reflowed, body);
         assert_eq!(wired(&Scan::body(label, &reflowed)), Ok(()), "{label}");
-        for base in [&body, &reflowed] {
+        // A comment holding `=` between the binding and its `=` never takes the annotation.
+        let commented = body.replacen("let run = if", "let run /* a=b */ = if", 1);
+        assert_ne!(commented, body);
+        for (what, base) in [
+            ("an annotated `let run`", &body),
+            ("an annotated reflowed `let run`", &reflowed),
+            ("an annotated `let run` with a commented `=`", &commented),
+        ] {
             let annotated = annotate(base);
             assert_ne!(&annotated, base);
             assert_eq!(
                 wired(&Scan::body(label, &annotated)),
                 Err("no-inputs arm".to_string()),
-                "{label}: an annotated `let run` must flip"
+                "{label}: {what} must flip"
             );
         }
         const PLAIN_RUN: &str = "run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)";

@@ -11944,21 +11944,9 @@ definitions:
         // A `match` arm or `if` read by token shape is no node, so its clause stays unmet (fails
         // closed); this fn holds none.
         let kinds = |s: &Scan| -> Result<(), String> {
-            let arm = |pat: &str, body: &str| {
-                s.nodes().kind(Kind::Arm).iter().any(|a| {
-                    a.pat() == Some(tokens(pat))
-                        && a.guard().is_none()
-                        && a.body().is_some_and(|b| b.is(body))
-                })
-            };
-            if !arm("\"squash\"", "MergeCommitKind::Squash") {
-                return Err("no `\"squash\" => MergeCommitKind::Squash` arm".into());
-            }
-            if !arm("_", "MergeCommitKind::Merge") {
-                return Err("no `_ => MergeCommitKind::Merge` arm".into());
-            }
-            // The first `match` on the mapped strategy holds exactly its three unguarded arms, in
-            // order, so no earlier or guarded arm can take a strategy's kind.
+            // Only the direct arms of the first `match` on the mapped strategy count, for the
+            // bodies and the order alike: a match nested in an arm's body adds none, so a decoy
+            // there can't stand in for a strategy.
             let mut matches: Vec<_> = s
                 .nodes()
                 .kind(Kind::Match)
@@ -11972,8 +11960,28 @@ definitions:
             let Some(m) = matches.first() else {
                 return Err("no `match map_merge_strategy(strategy)?`".into());
             };
-            let mut arms: Vec<_> = s.nodes().kind(Kind::Arm).within(m).iter().collect();
+            let mut arms: Vec<_> = s
+                .nodes()
+                .kind(Kind::Arm)
+                .filter(|a| a.parent().as_ref() == Some(m))
+                .iter()
+                .collect();
             arms.sort_by_key(|a| a.at().start);
+            let arm = |pat: &str, body: &str| {
+                arms.iter().any(|a| {
+                    a.pat() == Some(tokens(pat))
+                        && a.guard().is_none()
+                        && a.body().is_some_and(|b| b.is(body))
+                })
+            };
+            if !arm("\"squash\"", "MergeCommitKind::Squash") {
+                return Err("no `\"squash\" => MergeCommitKind::Squash` arm".into());
+            }
+            if !arm("_", "MergeCommitKind::Merge") {
+                return Err("no `_ => MergeCommitKind::Merge` arm".into());
+            }
+            // Exactly its three unguarded arms, in order, so no earlier or guarded arm can take a
+            // strategy's kind.
             let pats: Vec<_> = arms
                 .iter()
                 .map(|a| (a.pat(), a.guard().is_none()))
@@ -12006,6 +12014,47 @@ definitions:
             "{}\"squash\" if true => MergeCommitKind::Merge,\n        {}",
             &body[..squash_arm.start],
             &body[squash_arm.start..]
+        );
+        let block = scan
+            .nodes()
+            .kind(Kind::Arm)
+            .filter(|a| a.pat() == Some(tokens("\"fast_forward\"")))
+            .expect_one()
+            .body()
+            .filter(|b| b.kind() == Kind::Block)
+            .unwrap_or_else(|| panic!("{}: the fast-forward arm's block", scan.label()))
+            .at()
+            .start
+            + 1;
+        let nested = format!(
+            "{} match 0 {{ _ => {{}} }}{}",
+            &body[..block],
+            &body[block..]
+        );
+        assert_eq!(
+            kinds(&Scan::body(scan.label(), &nested)),
+            Ok(()),
+            "{}: a match nested in the fast-forward arm must hold",
+            scan.label()
+        );
+        // The outer squash arm sits after the fast-forward block, so it is respelled before the
+        // decoy lands ahead of it.
+        let respelled = body.replacen(
+            "\"squash\" => MergeCommitKind::Squash,",
+            "\"squash\" => MergeCommitKind::Merge,",
+            1,
+        );
+        assert_ne!(respelled, body, "{}", scan.label());
+        let decoy = format!(
+            "{} match x {{ \"squash\" => MergeCommitKind::Squash, _ => MergeCommitKind::Merge }};{}",
+            &respelled[..block],
+            &respelled[block..]
+        );
+        assert_eq!(
+            kinds(&Scan::body(scan.label(), &decoy)),
+            Err("no `\"squash\" => MergeCommitKind::Squash` arm".to_string()),
+            "{}: a squash-to-merge arm behind a nested squash decoy must flip",
+            scan.label()
         );
         let swapped = body
             .replacen(

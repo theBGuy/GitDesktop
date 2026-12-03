@@ -626,39 +626,7 @@ pub async fn gh_delete_project(repo_path: String, project_id: String) -> AppResu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{Kind, Scan};
-
-    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
-    /// `label` names the fn, so a body that does not parse panics naming it.
-    fn appended(label: &str, body: &str, stmt: &str) -> String {
-        match Scan::body(label, body).stmts().last() {
-            Some(last) if !last.has_semi() => {
-                let end = last.at().end;
-                format!("{};{}\n{stmt};", &body[..end], &body[end..])
-            }
-            _ => format!("{body}\n{stmt};"),
-        }
-    }
-
-    /// A tail followed by a line comment takes its `;` at the tail's own end.
-    #[test]
-    fn appended_closes_a_commented_tail() {
-        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
-        let last = Scan::body("t", &out)
-            .stmts()
-            .last()
-            .map(|l| l.src().to_string());
-        assert_eq!(last.as_deref(), Some("b();"), "{out}");
-    }
-
-    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
-    /// appends again.
-    fn open_text(scan: &Scan) -> String {
-        scan.text()
-            .strip_suffix("\n}")
-            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
-            .to_string()
-    }
+    use crate::source_scan::{appended, open_text, respell_first_callee, Kind, Scan};
 
     #[test]
     fn item_projects_truncation_follows_the_selected_entity_page_info() {
@@ -1287,20 +1255,6 @@ mod tests {
         ));
     }
 
-    /// `text` (one fn, as `Scan::body` reads it) with its first `timed_out_write` callee's
-    /// name respelled `to`, found by node so a quoted or commented spelling never takes it.
-    fn respell_first_map(text: &str, to: &str) -> String {
-        let name = "timed_out_write";
-        let at = Scan::body("map", text)
-            .paths(name)
-            .filter(|p| p.is_callee())
-            .iter()
-            .map(|p| p.at().end - name.len())
-            .min()
-            .expect("a `timed_out_write` call");
-        format!("{}{to}{}", &text[..at], &text[at + name.len()..])
-    }
-
     /// Every Projects write helper maps a timeout before its scope hint, and each call site
     /// names its landed write; the read runner `request` keeps a bare timeout. Each control
     /// must flip its own clause.
@@ -1439,7 +1393,8 @@ mod tests {
             let scan = scan(file, name);
             holds(&hedged, &scan);
             let body = open_text(&scan);
-            let renamed = respell_first_map(&body, "passthrough");
+            let renamed =
+                respell_first_callee(scan.label(), &body, "timed_out_write", "passthrough");
             flips(&hedged, &scan, &renamed, "an unhedged run", "one hedge");
             let twice = appended(scan.label(), &body, hedge);
             flips(&hedged, &scan, &twice, "a second hedge", "one hedge");
@@ -1466,7 +1421,12 @@ mod tests {
             };
             flips(&hedged, &scan, &unwrapped, "a hedge off its map", "wrapped");
             let requalified = match path {
-                "timed_out_write" => respell_first_map(&body, "crate::forge::timed_out_write"),
+                "timed_out_write" => respell_first_callee(
+                    scan.label(),
+                    &body,
+                    "timed_out_write",
+                    "crate::forge::timed_out_write",
+                ),
                 _ => body.replacen(&format!("{path}("), "timed_out_write(", 1),
             };
             flips(

@@ -1692,7 +1692,7 @@ mod tests {
     use crate::proc_tree::test_support::{
         remove_when_free, started_within, wait_until, Holder, Keeps, HANG_GUARD,
     };
-    use crate::source_scan::{tokens, Kind, Node, Scan};
+    use crate::source_scan::{appended, open_text, tokens, Kind, Node, Scan};
 
     const RATE_NOW: i64 = 1_800_000_000;
 
@@ -4251,38 +4251,6 @@ mod tests {
         assert_quick(started);
         assert_eq!(out.code, 3);
         assert!(out.stderr.contains("refused"), "stderr: {}", out.stderr);
-    }
-
-    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
-    /// `label` names the fn, so a body that does not parse panics naming it.
-    fn appended(label: &str, body: &str, stmt: &str) -> String {
-        match Scan::body(label, body).stmts().last() {
-            Some(last) if !last.has_semi() => {
-                let end = last.at().end;
-                format!("{};{}\n{stmt};", &body[..end], &body[end..])
-            }
-            _ => format!("{body}\n{stmt};"),
-        }
-    }
-
-    /// A tail followed by a line comment takes its `;` at the tail's own end.
-    #[test]
-    fn appended_closes_a_commented_tail() {
-        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
-        let last = Scan::body("t", &out)
-            .stmts()
-            .last()
-            .map(|l| l.src().to_string());
-        assert_eq!(last.as_deref(), Some("b();"), "{out}");
-    }
-
-    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
-    /// appends again.
-    fn open_text(scan: &Scan) -> String {
-        scan.text()
-            .strip_suffix("\n}")
-            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
-            .to_string()
     }
 
     /// The open text of `scan` with argument `n` of its first `callee` call replaced by `to`.

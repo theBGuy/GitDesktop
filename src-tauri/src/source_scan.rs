@@ -3185,9 +3185,102 @@ impl<'s> Node<'s> {
     }
 }
 
+// Mutation builders and control checks the source-shape pins share: one copy, so a fix to
+// one reaches every pin that builds its controls with it.
+
+/// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
+/// `label` names the fn, so a body that does not parse panics naming it.
+pub(crate) fn appended(label: &str, body: &str, stmt: &str) -> String {
+    match Scan::body(label, body).stmts().last() {
+        Some(last) if !last.has_semi() => {
+            let end = last.at().end;
+            format!("{};{}\n{stmt};", &body[..end], &body[end..])
+        }
+        _ => format!("{body}\n{stmt};"),
+    }
+}
+
+/// `body` with the bytes at `at` replaced by `with`: a mutation builder.
+pub(crate) fn spliced(body: &str, at: std::ops::Range<usize>, with: &str) -> String {
+    format!("{}{with}{}", &body[..at.start], &body[at.end..])
+}
+
+/// `text` (one fn, as `Scan::body` reads it) with its first `name` callee respelled `to`,
+/// found by node so a quoted or commented spelling never takes it; `label` names the fn in
+/// a parse refusal.
+pub(crate) fn respell_first_callee(label: &str, text: &str, name: &str, to: &str) -> String {
+    let at = Scan::body(label, text)
+        .paths(name)
+        .filter(|p| p.is_callee())
+        .iter()
+        .map(|p| p.at().end - name.len())
+        .min()
+        .unwrap_or_else(|| panic!("{label}: no `{name}` call"));
+    format!("{}{to}{}", &text[..at], &text[at + name.len()..])
+}
+
+/// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
+/// appends again.
+pub(crate) fn open_text(scan: &Scan) -> String {
+    scan.text()
+        .strip_suffix("\n}")
+        .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
+        .to_string()
+}
+
+/// `check` holds on the open text of `scan` edited to `mutant` no longer, and names `clause`.
+pub(crate) fn flips(
+    check: &dyn Fn(&Scan) -> Result<(), String>,
+    scan: &Scan,
+    mutant: &str,
+    what: &str,
+    clause: &str,
+) {
+    let label = scan.label();
+    assert_ne!(mutant, open_text(scan), "{label}: {what}");
+    let got = check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
+    assert_eq!(got, clause, "{label}: {what}");
+}
+
+/// `check` holds on the open text of `scan` edited to `mutant` too.
+pub(crate) fn holds(
+    check: &dyn Fn(&Scan) -> Result<(), String>,
+    scan: &Scan,
+    mutant: &str,
+    what: &str,
+) {
+    let label = scan.label();
+    assert_ne!(mutant, open_text(scan), "{label}: {what}");
+    assert_eq!(check(&Scan::body(label, mutant)), Ok(()), "{label}: {what}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tail followed by a line comment takes its `;` at the tail's own end.
+    #[test]
+    fn appended_closes_a_commented_tail() {
+        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
+        let last = Scan::body("t", &out)
+            .stmts()
+            .last()
+            .map(|l| l.src().to_string());
+        assert_eq!(last.as_deref(), Some("b();"), "{out}");
+    }
+
+    /// The first callee spelling of the name is respelled, never a quoted or commented one,
+    /// and a body without the call panics naming the fn.
+    #[test]
+    fn respell_first_callee_takes_the_first_call() {
+        let text = "fn f() {\n    // x::m(\n    let _ = \"m(\";\n    x::m(1);\n    m(2);";
+        let out = respell_first_callee("f", text, "m", "n");
+        assert_eq!(out, text.replacen("x::m(1)", "x::n(1)", 1));
+        let missing = std::panic::catch_unwind(|| respell_first_callee("f", "fn f() {", "m", "n"))
+            .expect_err("no call must panic");
+        let why = missing.downcast_ref::<String>().map(String::as_str);
+        assert_eq!(why, Some("f: no `m` call"));
+    }
 
     fn letter(lex: Lex) -> char {
         match lex {

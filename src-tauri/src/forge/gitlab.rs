@@ -4707,7 +4707,9 @@ pub async fn post_note_with_images(
 #[cfg(test)]
 mod attach_tests {
     use super::*;
-    use crate::source_scan::{tokens, Kind, Node, Scan, Seen};
+    use crate::source_scan::{
+        appended, lex_rust, respell_first_callee, spliced, tokens, Kind, Node, Scan, Seen,
+    };
 
     fn out(code: i32, stdout: &str, stderr: &str) -> GlabOutput {
         GlabOutput {
@@ -4794,29 +4796,6 @@ mod attach_tests {
 
     /// A `LandedWrite` kind as data: the variant and, for a noun-carrying one, its noun.
     type Landed = (&'static str, Option<&'static str>);
-
-    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first,
-    /// so the result parses either way.
-    fn appended(label: &str, body: &str, stmt: &str) -> String {
-        match Scan::body(label, body).stmts().last() {
-            Some(last) if !last.has_semi() => {
-                let end = last.at().end;
-                format!("{};{}\n{stmt};", &body[..end], &body[end..])
-            }
-            _ => format!("{body}\n{stmt};"),
-        }
-    }
-
-    /// A tail followed by a line comment takes its `;` at the tail's own end.
-    #[test]
-    fn appended_closes_a_commented_tail() {
-        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
-        let last = Scan::body("t", &out)
-            .stmts()
-            .last()
-            .map(|l| l.src().to_string());
-        assert_eq!(last.as_deref(), Some("b();"), "{out}");
-    }
 
     /// The first call of `names[0]`, then each later name at its earliest name position over
     /// every `Scan::reach` match (a method's past its receiver), strictly increasing: an earlier
@@ -4949,11 +4928,6 @@ mod attach_tests {
             let scan = Scan::body("t", &format!("fn t(kind: K) {{\n    {code}"));
             assert_eq!(landed_count(&scan, saved), want, "{code}");
         }
-    }
-
-    /// `body` with the bytes at `at` replaced by `with`: a mutation builder.
-    fn spliced(body: &str, at: std::ops::Range<usize>, with: &str) -> String {
-        format!("{}{with}{}", &body[..at.start], &body[at.end..])
     }
 
     /// `call`'s own postfix chain starts with `names`.
@@ -6183,14 +6157,18 @@ mod attach_tests {
             "create_issue_in: a swapped noun must flip"
         );
         // rustfmt's one-argument-per-line form of the same call, built from the real body and
-        // closed at the call's own `)`, so a body already in that form respells to itself.
+        // closed at the call's own `)`, so a body already in that form respells to itself. The
+        // call opens at the first `(` of code after its start, never one in a comment.
         let respell = |text: &str| -> String {
             let s = Scan::body(name, text);
+            let masked = lex_rust(s.text())
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+                .masked_view();
             let call = s.calls("created_ref").expect_first();
             let args: Vec<_> = call.args().iter().collect();
             let lines: String = args.iter().map(|a| format!("\n    {},", a.src())).collect();
             let start = call.at().start;
-            let open = start + text[start..].find('(').expect("the call opens") + 1;
+            let open = start + masked[start..].find('(').expect("the call opens") + 1;
             format!("{}{lines}\n{}", &text[..open], &text[call.at().end - 1..])
         };
         let respelled = respell(&mr);
@@ -6199,6 +6177,17 @@ mod attach_tests {
             respell(&respelled),
             respelled,
             "create_mr: a one-argument-per-line reader must respell to itself"
+        );
+        let commented = mr.replacen("created_ref(", "created_ref /* (x) */ (", 1);
+        assert_ne!(commented, mr);
+        assert!(
+            named(
+                &Scan::body(name, &respell(&commented)),
+                mr_landed,
+                "merge request",
+                "true"
+            ),
+            "create_mr: a comment holding `(` after the callee must respell to a reader"
         );
         for body in [&mr, &respelled] {
             assert!(
@@ -6634,25 +6623,50 @@ mod attach_tests {
             flips(&tail_value),
             "an upload in its arm block's tail must flip"
         );
-        // The upload arm's pattern, from the arm's start to the end of the head before its `=>`.
-        let arm = scan
-            .nodes()
-            .kind(Kind::Arm)
-            .filter(|a| {
-                a.pat() == Some(tokens("Some(s)"))
-                    && !scan.reach("upload_and_rewrite").within(a).is_empty()
-            })
-            .expect_one()
-            .at();
-        let pat_end = arm.start
-            + mr[arm.start..][..mr[arm.start..].find("=>").unwrap()]
-                .trim_end()
-                .len();
+        // The upload arm's pattern, from the arm's start to the end of the code before its `=>`:
+        // the arrow is found with comments and literals blanked, the end trimmed with comments
+        // blanked, so a comment between the pattern and its arrow never moves either.
+        let pat_of = |s: &Scan| {
+            let arm = s
+                .nodes()
+                .kind(Kind::Arm)
+                .filter(|a| {
+                    a.pat() == Some(tokens("Some(s)"))
+                        && !s.reach("upload_and_rewrite").within(a).is_empty()
+                })
+                .expect_one()
+                .at();
+            let lexed = lex_rust(s.text()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let arrow = arm.start + lexed.masked_view()[arm.start..].find("=>").unwrap();
+            let pat_end = arm.start + lexed.code_view()[arm.start..arrow].trim_end().len();
+            (arm, pat_end)
+        };
+        let (arm, pat_end) = pat_of(&scan);
         // Each mutant's arm as spliced: the upload pattern guarded, or the other pattern bare.
         let guarded_arm: fn(&Node) -> bool =
             |a| a.pat() == Some(tokens("Some(s)")) && a.guard().is_some_and(|g| g.is("!draft"));
         let other_arm: fn(&Node) -> bool =
             |a| a.pat() == Some(tokens("Some(_)")) && a.guard().is_none();
+        let commented = mr.replacen(
+            "Some(s) => upload_and_rewrite(",
+            "Some(s) /* => x */ => upload_and_rewrite(",
+            1,
+        );
+        assert_ne!(commented, mr);
+        let (_, commented_end) = pat_of(&Scan::body(name, &commented));
+        let guarded = format!(
+            "{} if !draft{}",
+            &commented[..commented_end],
+            &commented[commented_end..]
+        );
+        assert!(
+            Scan::body(name, &guarded)
+                .nodes()
+                .kind(Kind::Arm)
+                .iter()
+                .any(|a| guarded_arm(&a)),
+            "a guarded upload arm behind a commented arrow: the arm as spliced"
+        );
         for (what, mutant, landed) in [
             (
                 "a guarded upload arm",
@@ -7962,20 +7976,6 @@ mod attach_tests {
         callers
     }
 
-    /// `text` (one fn, as `Scan::body` reads it) with its first `timed_out_write` callee's
-    /// name respelled `to`, found by node so a quoted or commented spelling never takes it.
-    fn respell_first_map(text: &str, to: &str) -> String {
-        let name = "timed_out_write";
-        let at = Scan::body("map", text)
-            .paths(name)
-            .filter(|p| p.is_callee())
-            .iter()
-            .map(|p| p.at().end - name.len())
-            .min()
-            .expect("a `timed_out_write` call");
-        format!("{}{to}{}", &text[..at], &text[at + name.len()..])
-    }
-
     /// A timed-out GitLab write says it may have landed: the helper maps its one run
     /// once, and each of its callers passes exactly its own write kind.
     #[test]
@@ -7993,7 +7993,8 @@ mod attach_tests {
             "{}: its run is not mapped once\n{helper}",
             helper_scan.label()
         );
-        let deleted = respell_first_map(&helper, "mapped");
+        let deleted =
+            respell_first_callee(helper_scan.label(), &helper, "timed_out_write", "mapped");
         assert!(
             !mapped(&Scan::body("glab_write_fields", &deleted)),
             "the delete control must flip"
@@ -8509,7 +8510,8 @@ mod attach_tests {
             "{}: its run is not mapped once\n{helper}",
             helper_scan.label()
         );
-        let unmapped = respell_first_map(&helper, "mapped");
+        let unmapped =
+            respell_first_callee(helper_scan.label(), &helper, "timed_out_write", "mapped");
         assert!(
             !mapped(&Scan::body("glab_write", &unmapped)),
             "a deleted helper map must flip"
@@ -17088,34 +17090,7 @@ mod my_work_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{tokens, Kind, Node, Scan, Seen};
-
-    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
-    fn appended(label: &str, body: &str, stmt: &str) -> String {
-        match Scan::body(label, body).stmts().last() {
-            Some(last) if !last.has_semi() => {
-                let end = last.at().end;
-                format!("{};{}\n{stmt};", &body[..end], &body[end..])
-            }
-            _ => format!("{body}\n{stmt};"),
-        }
-    }
-
-    /// A tail followed by a line comment takes its `;` at the tail's own end.
-    #[test]
-    fn appended_closes_a_commented_tail() {
-        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
-        let last = Scan::body("t", &out)
-            .stmts()
-            .last()
-            .map(|l| l.src().to_string());
-        assert_eq!(last.as_deref(), Some("b();"), "{out}");
-    }
-
-    /// `body` with the bytes at `at` replaced by `with`: a mutation builder.
-    fn spliced(body: &str, at: std::ops::Range<usize>, with: &str) -> String {
-        format!("{}{with}{}", &body[..at.start], &body[at.end..])
-    }
+    use crate::source_scan::{appended, spliced, tokens, Kind, Node, Scan, Seen};
 
     /// `body` with the statement at `from` moved to the statement boundary `to`.
     fn moved_to(body: &str, from: std::ops::Range<usize>, to: usize) -> String {

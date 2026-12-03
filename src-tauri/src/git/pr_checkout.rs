@@ -729,7 +729,7 @@ mod tests {
     use super::*;
     use crate::git::runner::TEST_GIT_HANG_GUARD;
     use crate::git::worktree::diverged_message;
-    use crate::source_scan::{tokens, Kind, Scan};
+    use crate::source_scan::{appended, flips, holds, open_text, tokens, Kind, Scan};
 
     async fn run(repo: &str, args: &[&str]) -> String {
         run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
@@ -1882,53 +1882,6 @@ mod tests {
         }
     }
 
-    /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
-    /// appends again.
-    fn open_text(scan: &Scan) -> String {
-        scan.text()
-            .strip_suffix("\n}")
-            .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
-            .to_string()
-    }
-
-    /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
-    /// `label` names the fn, so a body that does not parse panics naming it.
-    fn appended(label: &str, body: &str, stmt: &str) -> String {
-        match Scan::body(label, body).stmts().last() {
-            Some(last) if !last.has_semi() => {
-                let end = last.at().end;
-                format!("{};{}\n{stmt};", &body[..end], &body[end..])
-            }
-            _ => format!("{body}\n{stmt};"),
-        }
-    }
-
-    /// A tail followed by a line comment takes its `;` at the tail's own end.
-    #[test]
-    fn appended_closes_a_commented_tail() {
-        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
-        let last = Scan::body("t", &out)
-            .stmts()
-            .last()
-            .map(|l| l.src().to_string());
-        assert_eq!(last.as_deref(), Some("b();"), "{out}");
-    }
-
-    /// `check` holds on the open text of `scan` edited to `mutant` no longer, and names `clause`.
-    fn flips(
-        check: &dyn Fn(&Scan) -> Result<(), String>,
-        scan: &Scan,
-        mutant: &str,
-        what: &str,
-        clause: &str,
-    ) {
-        let label = scan.label();
-        assert_ne!(mutant, open_text(scan), "{label}: {what}");
-        let got =
-            check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
-        assert_eq!(got, clause, "{label}: {what}");
-    }
-
     /// Each forge's arm calls that forge's own lookup; every swapped arm fails the pin.
     #[test]
     fn checkout_source_dispatches_each_forge_to_its_own_lookup() {
@@ -1990,7 +1943,12 @@ mod tests {
             let Some(m) = matches.first() else {
                 return Err("no `match forge`".into());
             };
-            let mut arms: Vec<_> = s.nodes().kind(Kind::Arm).within(m).iter().collect();
+            let mut arms: Vec<_> = s
+                .nodes()
+                .kind(Kind::Arm)
+                .filter(|a| a.parent().as_ref() == Some(m))
+                .iter()
+                .collect();
             arms.sort_by_key(|a| a.at().start);
             let pats: Vec<_> = arms.iter().map(|a| a.pat()).collect();
             if pats != ["\"GitLab\"", "\"Bitbucket\"", "_"].map(|p| Some(tokens(p))) {
@@ -2245,17 +2203,6 @@ mod tests {
         /// `body` with `stmt` as its first statement.
         fn ahead(body: &str, stmt: &str) -> String {
             body.replacen("{\n", &format!("{{\n    {stmt}\n"), 1)
-        }
-        /// `check` holds on the open text of `scan` edited to `mutant` too.
-        fn holds(
-            check: &dyn Fn(&Scan) -> Result<(), String>,
-            scan: &Scan,
-            mutant: &str,
-            what: &str,
-        ) {
-            let label = scan.label();
-            assert_ne!(mutant, open_text(scan), "{label}: {what}");
-            assert_eq!(check(&Scan::body(label, mutant)), Ok(()), "{label}: {what}");
         }
         // Each gate's first plain call starts ahead of the first lookup of any callee suffix (a
         // method's name follows its receiver); else the first unmet clause.

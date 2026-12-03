@@ -243,7 +243,7 @@ pub(crate) fn transfer_destination(value: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::source_scan::{tokens, Kind, Node, Scan, Seen};
+    use crate::source_scan::{lex_rust, tokens, Kind, Node, Scan, Seen};
 
     /// The text of the first fn item named `name` in `source` (`source_scan::fn_text`): from
     /// its `fn` keyword to just before its body's `}`, comment text and quoted `//`-led lines
@@ -920,17 +920,33 @@ pub(crate) mod tests {
         if !propagates {
             return Some(format!("{name}: propagate only after eviction"));
         }
-        if name == "gh_repo_delete"
-            && !scan
+        if name == "gh_repo_delete" {
+            // Fork deletion's all-repo eviction sits in the run of eviction statements that
+            // opens right after the attempt, so no exit or propagation comes between them.
+            let run: Vec<Node> = std::iter::successors(stmt, |s| s.next())
+                .take_while(|s| {
+                    s.kind() == Kind::Stmt
+                        && s.has_semi()
+                        && s.expr().is_some_and(|e| {
+                            e.kind() == Kind::Call
+                                && e.name().starts_with("invalidate_")
+                                && e.name().ends_with("_after")
+                        })
+                })
+                .collect();
+            let in_run = scan
                 .calls("invalidate_all_repo_meta_after")
                 .iter()
                 .any(|c| {
                     c.args_are(&["&result"])
                         && expression_statement(&c)
-                            .is_some_and(|st| scan.stmts().iter().any(|s| s.at() == st.at()))
-                })
-        {
-            return Some("gh_repo_delete: fork deletion must also evict parent metadata".into());
+                            .is_some_and(|st| run.iter().any(|s| s.at() == st.at()))
+                });
+            if !in_run {
+                return Some(
+                    "gh_repo_delete: fork deletion must also evict parent metadata".into(),
+                );
+            }
         }
         if matches!(name, "gh_pr_create_core" | "gh_repo_settings_update") {
             let found = scan.reach("invalidate_repo_meta_after").len();
@@ -1125,6 +1141,18 @@ pub(crate) mod tests {
                 "gh_repo_delete",
                 format!("fn gh_repo_delete() {{\n    {attempt}{evict}invalidate_all_repo_meta_after(&result);\n    result?;"),
                 format!("fn gh_repo_delete() {{\n    {attempt}{evict}if fork {{ invalidate_all_repo_meta_after(&result); }}\n    result?;"),
+                "gh_repo_delete: fork deletion must also evict parent metadata",
+            ),
+            (
+                "gh_repo_delete",
+                format!("fn gh_repo_delete() {{\n    {attempt}{evict}invalidate_all_repo_meta_after(&result);\n    result?;"),
+                format!("fn gh_repo_delete() {{\n    {attempt}{evict}if result.is_err() {{\n        return result;\n    }}\n    invalidate_all_repo_meta_after(&result);\n    result?;"),
+                "gh_repo_delete: fork deletion must also evict parent metadata",
+            ),
+            (
+                "gh_repo_delete",
+                format!("fn gh_repo_delete() {{\n    {attempt}{evict}invalidate_all_repo_meta_after(&result);\n    result?;"),
+                format!("fn gh_repo_delete() {{\n    {attempt}{evict}result?;\n    invalidate_all_repo_meta_after(&result);"),
                 "gh_repo_delete: fork deletion must also evict parent metadata",
             ),
             (
@@ -2616,39 +2644,47 @@ pub(crate) mod tests {
             if count > 1 {
                 let second = respell(&body, firsts[firsts.len() - 1], "mapped");
                 flips(&second, &short, "a deleted later map");
-                let noun = format!("LandedWrite::{token}");
-                // The last map's own landed-write argument, read by node.
-                let last_map = scan
-                    .reach("timed_out_write")
-                    .filter(|m| m.kind() == Kind::Call && m.name() == "timed_out_write")
-                    .iter()
-                    .max_by_key(|m| m.at().start)
-                    .and_then(|m| m.arg(2))
-                    .unwrap_or_else(|| panic!("{name}: the last map's landed write"));
-                assert!(
-                    last_map.src().ends_with(&noun),
-                    "{name}: {}",
-                    last_map.src()
-                );
-                let at = last_map.at().end - noun.len();
+                let variant = token.split_once('(').map_or(token, |(variant, _)| variant);
+                let noun = format!("LandedWrite::{variant}");
                 let other = if token == "Changed" {
                     "Posted"
                 } else {
                     "Changed"
                 };
-                let renamed = format!(
-                    "{}LandedWrite::{other}{}",
-                    &body[..at],
-                    &body[at + noun.len()..]
-                );
-                flips(
-                    &renamed,
-                    &format!(
-                        "map {count}: the map's landed-write argument is not `LandedWrite::{}`",
-                        token.split_once('(').map_or(token, |(variant, _)| variant)
-                    ),
-                    "a later map's other noun",
-                );
+                // The last map's own landed-write argument, read by node and replaced whole,
+                // and the start of its noun literal when it takes one.
+                let last_map_of = |s: &Scan| -> (std::ops::Range<usize>, Option<usize>) {
+                    let last_map = s
+                        .reach("timed_out_write")
+                        .filter(|m| m.kind() == Kind::Call && m.name() == "timed_out_write")
+                        .iter()
+                        .max_by_key(|m| m.at().start)
+                        .and_then(|m| m.arg(2))
+                        .unwrap_or_else(|| panic!("{name}: the last map's landed write"));
+                    assert!(last_map.is_named(&noun), "{name}: {}", last_map.src());
+                    (last_map.at(), last_map.arg(0).map(|lit| lit.at().start))
+                };
+                let renamed = |text: &str| {
+                    let (at, _) = last_map_of(&Scan::body(name, text));
+                    format!(
+                        "{}LandedWrite::{other}{}",
+                        &text[..at.start],
+                        &text[at.end..]
+                    )
+                };
+                let other_noun =
+                    format!("map {count}: the map's landed-write argument is not `{noun}`");
+                flips(&renamed(&body), &other_noun, "a later map's other noun");
+                if let (_, Some(lit)) = last_map_of(&scan) {
+                    // The noun spelled as a raw string reads alike and flips alike.
+                    let raw = format!("{}r{}", &body[..lit], &body[lit..]);
+                    assert!(holds(&raw), "{name}: a raw-string noun must hold");
+                    flips(
+                        &renamed(&raw),
+                        &other_noun,
+                        "a raw-string later map's other noun",
+                    );
+                }
             }
             if evicts {
                 let propagate = scan
@@ -2810,36 +2846,66 @@ pub(crate) mod tests {
             }
             if name == "apply_feature" {
                 // The code-scanning map moved onto a toggle arm's run must flip.
-                // By node: the `.map_err(..)` holding the last map, cut from its receiver's end
-                // to its close, then put after the first statement-ending `.await?`.
-                let last = firsts[firsts.len() - 1];
-                let map_err = scan
-                    .methods("map_err")
-                    .iter()
-                    .filter(|m| m.at().start <= last && last < m.at().end)
-                    .max_by_key(|m| m.at().start)
-                    .unwrap_or_else(|| panic!("{name}: the last map's `.map_err`"));
-                let start = map_err.receiver().unwrap().at().end;
-                let end = map_err.at().end;
-                let cut = format!("{}{}", &body[..start], &body[end..]);
-                let cut_scan = Scan::body(name, &cut);
-                let to = cut_scan
-                    .nodes()
-                    .kind(Kind::Try)
-                    .iter()
-                    .filter(|t| {
-                        t.expr().is_some_and(|e| e.kind() == Kind::Await)
-                            && t.stmt().is_some_and(|s| s.at().end == t.at().end + 1)
-                    })
-                    .map(|t| t.at().end - 1)
-                    .min()
-                    .unwrap_or_else(|| panic!("{name}: a statement-ending `.await?`"));
-                let moved = format!("{}{}{}", &cut[..to], &body[start..end], &cut[to..]);
-                assert_ne!(moved, cut);
+                // By node: the `.map_err(..)` holding the last map, cut from its `.` (the first
+                // of code after its receiver, which a parenthesised receiver's `)` precedes) to
+                // its close, then put after the first statement-ending `.await?`.
+                let on_another_arm = |text: &str| {
+                    let s = Scan::body(name, text);
+                    let firsts = map_names(text);
+                    let last = firsts[firsts.len() - 1];
+                    let map_err = s
+                        .methods("map_err")
+                        .iter()
+                        .filter(|m| m.at().start <= last && last < m.at().end)
+                        .max_by_key(|m| m.at().start)
+                        .unwrap_or_else(|| panic!("{name}: the last map's `.map_err`"));
+                    let receiver = map_err.receiver().unwrap().at();
+                    let masked = lex_rust(s.text())
+                        .unwrap_or_else(|e| panic!("{name}: {e}"))
+                        .masked_view();
+                    let start = receiver.end
+                        + masked[receiver.end..]
+                            .find('.')
+                            .unwrap_or_else(|| panic!("{name}: the `.map_err` dot"));
+                    let end = map_err.at().end;
+                    let cut = format!("{}{}", &text[..start], &text[end..]);
+                    let cut_scan = Scan::body(name, &cut);
+                    let to = cut_scan
+                        .nodes()
+                        .kind(Kind::Try)
+                        .iter()
+                        .filter(|t| {
+                            t.expr().is_some_and(|e| e.kind() == Kind::Await)
+                                && t.stmt().is_some_and(|s| s.at().end == t.at().end + 1)
+                        })
+                        .map(|t| t.at().end - 1)
+                        .min()
+                        .unwrap_or_else(|| panic!("{name}: a statement-ending `.await?`"));
+                    let moved = format!("{}{}{}", &cut[..to], &text[start..end], &cut[to..]);
+                    assert_ne!(moved, cut);
+                    (receiver, moved)
+                };
+                let (receiver, moved) = on_another_arm(&body);
                 flips(
                     &moved,
                     "map 2: the write's anchor does not start before the map",
                     "a map on another arm",
+                );
+                // The same move from behind a parenthesised receiver, which the pin accepts.
+                let parened = format!(
+                    "{}({}){}",
+                    &body[..receiver.start],
+                    &body[receiver.clone()],
+                    &body[receiver.end..]
+                );
+                assert!(
+                    holds(&parened),
+                    "{name}: a parenthesised receiver must hold"
+                );
+                flips(
+                    &on_another_arm(&parened).1,
+                    "map 2: the write's anchor does not start before the map",
+                    "a map on another arm behind a parenthesised receiver",
                 );
             }
             if name == "gh_workflow_run" {

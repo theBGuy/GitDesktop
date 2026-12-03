@@ -2260,11 +2260,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   production code is written reads it through `crate::source_scan` (syn nodes
   from the test-only `syn` and `proc-macro2` dev-dependencies) rather than a
   text search over fn bodies, and each pin keeps an in-memory mutation
-  control. Some checks still match spellings (a whole-file substring count of
-  a helper or endpoint name over the production text, some with full-line
-  `//` comments dropped and some with comments kept), and some roster
-  rows anchor on adjacent argv literals rather than a call; a new pin reads
-  nodes.
+  control, using the shared builders and control checks in `source_scan`
+  (`appended`, `spliced`, `respell_first_callee`, `open_text`, `flips`,
+  `holds`) rather than a module-local copy. Some checks still match spellings
+  (a whole-file substring count of a helper or endpoint name over the
+  production text, some with full-line `//` comments dropped and some with
+  comments kept), and some roster rows anchor on adjacent argv literals
+  rather than a call; a new pin reads nodes.
 - **A test that writes a script and then runs it as a program** (a git hook, a
   fake tool on PATH) writes it with `crate::test_exec::write_executable`: on
   unix a `sh` child writes it, so no forked child of the test binary holds its
