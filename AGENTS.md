@@ -8,15 +8,11 @@ boundaries only.
 
 ## Binding context — read before substantive work
 
-`CLAUDE.md` and `.claude/skills/gd-conventions/SKILL.md` are the binding agent
-context: the standing brief and the repo playbook of conventions and gotchas.
-`CONTRIBUTING.md` holds the human conventions, `PRODUCT.md` the product intent.
+`CLAUDE.md` is the binding agent brief. Consult the local playbook at
+`.claude/skills/gd-conventions/SKILL.md` when installed. `CONTRIBUTING.md`
+holds the human conventions, `PRODUCT.md` the product intent.
 
 ## Hard boundaries
-
-`.claude/skills/gd-conventions/SKILL.md` is the canonical playbook, and
-`.claude/rules/repo-safety.md` excerpts the first four rules below; read
-either in the tree.
 
 - **Never edit `src/components/ui/`** — vendored shadcn/Base UI primitives; fix
   at the feature or call site (that folder's `README.md` inventories the
@@ -41,15 +37,9 @@ either in the tree.
   names. A run that must not create files (a reviewer's) runs the check form
   scoped to the package's own files instead, reports tree-wide formatting as
   unverified, and never runs any `--write` form.
-- **A skill edited in one tree is edited in both.** The skills you load from
-  `.agents/skills/<name>` have a committed twin at `.claude/skills/<name>`, and
-  nothing propagates an edit between them — editing only the copy you read
-  leaves the other store stale. `scripts/check-skill-mirrors.mjs` is a required
-  `guards` step and fails on any difference beyond line endings, the two trees'
-  `.claude/`-vs-`.agents/` path references, the `/cmd`-vs-`$cmd` sigil, and
-  harness-only frontmatter keys. Skills it deliberately skips are declared in
-  that script with their reason, and its header states the one difference the
-  path rewrite cannot see.
+- **Keep local skill mirrors in sync.** When a skill has copies in both
+  `.agents/skills/` and `.claude/skills/`, update both. Run
+  `node scripts/check-skill-mirrors.mjs` to check locally.
 
 ## Verification commands
 

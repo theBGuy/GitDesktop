@@ -13,8 +13,7 @@ dist-ssr
 *.local
 
 # Editor directories and files
-.vscode/*
-!.vscode/extensions.json
+/.vscode/
 .idea
 .DS_Store
 *.suo
@@ -22,26 +21,19 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
-/.impeccable/critique/
-/.claude/skills/logo-creator/
-/.claude/worktrees/
 /design/
 /docs/
 .env
 /~/
-/.impeccable/critique/2026-06-11T15-21-04Z__src-features-welcome-welcomescreen-tsx.md
 /claude_strings.txt
 /.playwright-mcp/
 /.env.claude
-/.claude/settings.local.json
 
-# Impeccable hook state lands in whatever dir the agent shell is in, and its
-# self-written info/exclude entry is ignored by git inside linked worktrees.
-**/.impeccable/hook.cache.json
-**/.impeccable/hook.pending.json
-**/.impeccable/config.local.json
-
-# The owner's /delegate skill and agent definitions are junction-mounted here
-# from a private skills repo (personal workflow, not shipped with the project)
-/.claude/skills/delegate/
-/.claude/agents/
+# Local development tooling
+/.agents/
+/.claude/
+/.codex/
+**/.impeccable/
+/.mcp.json
+/.worktreeinclude
+/skills-lock.json

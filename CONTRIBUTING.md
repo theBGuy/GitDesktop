@@ -164,9 +164,7 @@ tooltips), the thirteen Rust invariants (one line each in the list below),
 blog OG-card references (every post's `ogImage` must resolve to a committed
 card plus its `.webp` sibling — a missing file ships as a 404 social card),
 Tauri IPC drift (every registered command needs a caller, every `invoke()`
-a registration), drift between the two trees that ship the same skills
-(`.claude/skills/` for Claude Code, `.agents/skills/` for the other agent
-lanes), the major.minor parity of each Tauri package's npm and crate
+a registration), the major.minor parity of each Tauri package's npm and crate
 halves (each declared npm half needing a crate half to compare against),
 a single resolved version in `pnpm-lock.yaml` for each CodeMirror/Lezer
 core package, and parity between the AppImage guard's allowed exports and
@@ -216,16 +214,8 @@ setup-node mistake or a missing bound, and `INLINE_EXEMPT` waives an inline
 program at one named step. An entry in either goes stale once its site no
 longer fails a rule it may waive.
 
-Skill-mirror drift declares its skips rather than allowlisting sites: the ones
-rewritten per harness, and the ones living in a single tree, each entry naming
-the reason it belongs there. Those two lists do **not** ratchet the way the
-allowlists above do. The gate reports some stale skips as a `NOTE`: a *committed*
-single-tree skill that has gone absent from both trees, or an exempt skill whose
-copies now match exactly. Entries that are gitignored junction mounts are listed
-in `EXPECTED_ABSENT` and stay quiet, since being absent is their normal state off
-the machine that mounts them. A skip can still go stale with no signal at all, so
-treat both lists as reviewed prose a reader has to re-justify, not as
-self-cleaning.
+Local agent and editor configuration is ignored. If you maintain both local
+skill trees, run `node scripts/check-skill-mirrors.mjs` to check for drift.
 
 `knip` and `jscpd` run in the same workflow's `advisory` job — non-blocking on
 purpose. The job publishes unused-export and duplicate-code reports to the run

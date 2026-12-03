@@ -116,8 +116,7 @@ Linux, macOS, and Windows.
   guard in the same PR (a Biome restricted-import entry, a guard-script
   pattern/allowlist rule, or a pinning test) — flag a class fix without one.
   An accepted finding's siblings are swept in the same batch or recorded with
-  a count. A new reusable primitive documents itself in
-  `.claude/skills/gd-conventions/SKILL.md` in the same PR.
+  a count. Document a new reusable primitive's conventions in the same PR.
 
 ## Scoping & state discipline
 

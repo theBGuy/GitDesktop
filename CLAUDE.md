@@ -57,12 +57,9 @@ the AI-hidden experience. (See the Claude project-memory topic
 
 ## Blog posts — anti-AI-tell copy rules and ship checklist (`site/src/content/blog/`)
 
-Before drafting, editing or shipping a post, read `.claude/rules/blog.md`. It
-loads by itself when a file under `site/src/content/blog/`, `design/linkedin/` or
-`site/public/og/` is opened, and holds the copy rules, the `pubDate` scheduling
-mechanics and the ship checklist. One part no diff or CI check will catch: a post
-ships with its cover set, so confirm `design/linkedin/<slug>/cover.png` exists on
-disk before calling a post shipped.
+The local `.claude/rules/blog.md`, when installed, holds the copy rules, the
+`pubDate` scheduling mechanics and the ship checklist. Before calling a post
+shipped, confirm `design/linkedin/<slug>/cover.png` exists on disk.
 
 ## Reader-facing prose outside the blog (README, changelog fragments, in-app guide, site copy)
 
