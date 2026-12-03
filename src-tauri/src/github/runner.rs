@@ -4256,11 +4256,24 @@ mod tests {
     /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
     /// `label` names the fn, so a body that does not parse panics naming it.
     fn appended(label: &str, body: &str, stmt: &str) -> String {
-        let tail = Scan::body(label, body)
+        match Scan::body(label, body).stmts().last() {
+            Some(last) if !last.has_semi() => {
+                let end = last.at().end;
+                format!("{};{}\n{stmt};", &body[..end], &body[end..])
+            }
+            _ => format!("{body}\n{stmt};"),
+        }
+    }
+
+    /// A tail followed by a line comment takes its `;` at the tail's own end.
+    #[test]
+    fn appended_closes_a_commented_tail() {
+        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
+        let last = Scan::body("t", &out)
             .stmts()
             .last()
-            .is_some_and(|last| !last.has_semi());
-        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+            .map(|l| l.src().to_string());
+        assert_eq!(last.as_deref(), Some("b();"), "{out}");
     }
 
     /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`

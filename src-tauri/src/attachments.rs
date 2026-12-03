@@ -1698,7 +1698,24 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("{label}: no closing brace"));
         let at_top = |text: &str, stmt: &str| text.replacen("{\n", &format!("{{\n    {stmt}\n"), 1);
         let ahead = |stmt: &str| at_top(body, stmt);
-        let dropped = body.replace("has_exact_entry(", "kept(");
+        // Every callee spelling of the filter replaced by `to`, found by span, so the spelling
+        // between the name and its `(` never decides a control.
+        let respell = |text: &str, to: &str| -> String {
+            let s = Scan::body(label, text);
+            let mut at: Vec<_> = s
+                .paths("has_exact_entry")
+                .iter()
+                .filter(|p| p.is_callee())
+                .map(|p| p.at())
+                .collect();
+            at.sort_by_key(|r| std::cmp::Reverse(r.start));
+            let mut out = text.to_string();
+            for r in at {
+                out.replace_range(r, to);
+            }
+            out
+        };
+        let dropped = respell(body, "kept");
         for (what, mutant, holds) in [
             ("a dropped filter", dropped.clone(), false),
             (
@@ -1708,7 +1725,7 @@ pub(crate) mod tests {
             ),
             (
                 "a longer-named filter",
-                body.replace("has_exact_entry(", "xhas_exact_entry("),
+                respell(body, "xhas_exact_entry"),
                 false,
             ),
             (
@@ -1742,6 +1759,19 @@ pub(crate) mod tests {
                 exact_entry_filter_precedes_removal(&Scan::body(label, &mutant)),
                 holds,
                 "{label}: {what}"
+            );
+        }
+        let commented = respell(body, "has_exact_entry /* filter */");
+        assert!(
+            exact_entry_filter_precedes_removal(&Scan::body(label, &commented)),
+            "{label}: a comment after the filter's name must hold"
+        );
+        for to in ["kept", "xhas_exact_entry"] {
+            let mutant = respell(&commented, to);
+            assert_ne!(mutant, commented, "{label}: {to}");
+            assert!(
+                !exact_entry_filter_precedes_removal(&Scan::body(label, &mutant)),
+                "{label}: `{to}` over a commented filter must flip"
             );
         }
     }

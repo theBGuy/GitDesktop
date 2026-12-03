@@ -7441,6 +7441,7 @@ mod my_work_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_scan::{tokens, Kind, Node, Scan};
 
     #[test]
     fn an_unanswered_sign_in_probe_rejects_instead_of_reading_signed_out() {
@@ -9633,8 +9634,6 @@ mod tests {
     const BB_GUARD: &str =
         "bb_merge_guard_outcome(pr_merge_state_read(&creds, &base, number).await)?;";
 
-    use crate::source_scan::{tokens, Kind, Node, Scan};
-
     /// `node` is the whole expression of a statement ending in `;`, a `let` included, with no
     /// let-else `else`.
     fn ends_statement(node: &Node) -> bool {
@@ -9646,6 +9645,13 @@ mod tests {
     /// `node` is the whole expression of a `;`-ended expression statement, not a `let`.
     fn expression_statement(node: &Node) -> bool {
         ends_statement(node) && node.stmt().is_some_and(|s| s.kind() == Kind::Stmt)
+    }
+
+    /// `node`'s statement is one of the fn body's own, not one nested in a block under a
+    /// condition.
+    fn body_statement(scan: &Scan, node: &Node) -> bool {
+        node.stmt()
+            .is_some_and(|st| scan.stmts().iter().any(|s| s.at() == st.at()))
     }
 
     /// The call whose last argument is the string literal `label`.
@@ -9696,6 +9702,9 @@ mod tests {
         if !expression_statement(&guard.chain()[0]) {
             return Err("the guard's `?` is not its own statement".into());
         }
+        if !body_statement(scan, &guard.chain()[0]) {
+            return Err("the guard is not a statement of the fn body".into());
+        }
         if scan
             .calls("repo_base")
             .first()
@@ -9732,7 +9741,23 @@ mod tests {
             format!("{}\n    {BB_GUARD}{}", &removed[..at], &removed[at..])
         };
         let unpropagated = "the guard's result is not propagated with `?`";
+        let guard_at = scan
+            .reach("bb_merge_guard_outcome")
+            .expect_one()
+            .stmt()
+            .unwrap()
+            .at();
         let mutants = [
+            (
+                "under a condition",
+                format!(
+                    "{}if delete_branch {{ {} }}{}",
+                    &body[..guard_at.start],
+                    &body[guard_at.clone()],
+                    &body[guard_at.end..]
+                ),
+                "the guard is not a statement of the fn body",
+            ),
             (
                 "removed",
                 removed,
@@ -11147,6 +11172,9 @@ definitions:
             }) else {
                 return Err("no `refuse_existing_origin(repo_path).await?;` statement".into());
             };
+            if !body_statement(scan, &origin.chain()[1]) {
+                return Err("the origin check is not a statement of the fn body".into());
+            }
             if branch.at().start >= network {
                 return Err("`publish_branch` does not start before the network".into());
             }
@@ -11201,6 +11229,24 @@ definitions:
         const ORIGIN: &str = "crate::git::remote::refuse_existing_origin(repo_path).await?;";
         let first = scan.stmts().expect_first().at().start;
         let mutants = [
+            (
+                "origin check under a condition",
+                {
+                    let o = scan
+                        .reach("refuse_existing_origin")
+                        .expect_one()
+                        .stmt()
+                        .unwrap()
+                        .at();
+                    format!(
+                        "{}if private {{ {} }}{}",
+                        &body[..o.start],
+                        &body[o.clone()],
+                        &body[o.end..]
+                    )
+                },
+                "the origin check is not a statement of the fn body",
+            ),
             (
                 "origin check deleted",
                 without(&body, "refuse_existing_origin("),
@@ -11911,6 +11957,33 @@ definitions:
             if !arm("_", "MergeCommitKind::Merge") {
                 return Err("no `_ => MergeCommitKind::Merge` arm".into());
             }
+            // The first `match` on the mapped strategy holds exactly its three unguarded arms, in
+            // order, so no earlier or guarded arm can take a strategy's kind.
+            let mut matches: Vec<_> = s
+                .nodes()
+                .kind(Kind::Match)
+                .filter(|m| {
+                    m.expr()
+                        .is_some_and(|e| e.is("map_merge_strategy(strategy)?"))
+                })
+                .iter()
+                .collect();
+            matches.sort_by_key(|m| m.at().start);
+            let Some(m) = matches.first() else {
+                return Err("no `match map_merge_strategy(strategy)?`".into());
+            };
+            let mut arms: Vec<_> = s.nodes().kind(Kind::Arm).within(m).iter().collect();
+            arms.sort_by_key(|a| a.at().start);
+            let pats: Vec<_> = arms
+                .iter()
+                .map(|a| (a.pat(), a.guard().is_none()))
+                .collect();
+            if pats != ["\"fast_forward\"", "\"squash\"", "_"].map(|p| (Some(tokens(p)), true)) {
+                return Err(
+                    "the strategy `match` arms are not \"fast_forward\", \"squash\", _, unguarded"
+                        .into(),
+                );
+            }
             if !s.nodes().kind(Kind::If).iter().any(|i| {
                 i.cond()
                     .is_some_and(|c| c.is("kind == MergeCommitKind::Squash"))
@@ -11923,6 +11996,17 @@ definitions:
         if let Err(e) = kinds(&scan) {
             panic!("{}: {e}", scan.label());
         }
+        let squash_arm = scan
+            .nodes()
+            .kind(Kind::Arm)
+            .filter(|a| a.pat() == Some(tokens("\"squash\"")))
+            .expect_one()
+            .at();
+        let guarded_ahead = format!(
+            "{}\"squash\" if true => MergeCommitKind::Merge,\n        {}",
+            &body[..squash_arm.start],
+            &body[squash_arm.start..]
+        );
         let swapped = body
             .replacen(
                 "\"squash\" => MergeCommitKind::Squash,",
@@ -11935,6 +12019,11 @@ definitions:
                 1,
             );
         for (what, mutant, clause) in [
+            (
+                "a guarded squash-to-merge arm ahead",
+                guarded_ahead,
+                "the strategy `match` arms are not \"fast_forward\", \"squash\", _, unguarded",
+            ),
             (
                 "swapped arms",
                 swapped,
@@ -12155,12 +12244,11 @@ definitions:
             ));
             assert!(why.contains("ahead of its lead"), "{}: {why}", scan.label());
             // An explicit argument naming any of the token's captures overrides it.
-            let lit_end = scan
+            let w = scan
                 .lits()
                 .filter(|l| l.value().is_some_and(|v| v.contains(wrap)))
-                .expect_one()
-                .at()
-                .end;
+                .expect_one();
+            let lit_end = w.at().end;
             let named: &[&str] = if token == "{e}" {
                 &["e"]
             } else {
@@ -12182,10 +12270,6 @@ definitions:
                     scan.label()
                 );
             };
-            let w = scan
-                .lits()
-                .filter(|l| l.value().is_some_and(|v| v.contains(wrap)))
-                .expect_one();
             let open = scan.stmts().expect_first().at().start;
             let insert = |at: usize, code: &str| format!("{}{code}{}", &body[..at], &body[at..]);
             flips(
@@ -12246,7 +12330,6 @@ definitions:
             for cut in [open, ctor] {
                 flips("a dropping return", &insert(cut, bare), dropping);
             }
-            let token = token_of(wrap);
             let dropped = format!(
                 "{}{}{}",
                 &body[..w.at().start],
@@ -12412,7 +12495,8 @@ definitions:
             if !expression_statement(&r) {
                 return Err("the verdict `return` is not a `;`-ended statement".into());
             }
-            if r.stmt().is_none_or(|st| st.next().is_some()) {
+            let last = v.stmts().iter().last().map(|l| l.at());
+            if r.stmt().is_none_or(|st| Some(st.at()) != last) {
                 return Err("the verdict `return` is not the arm's last statement".into());
             }
             if !s.nodes().kind(Kind::Try).within(&v).is_empty() {
@@ -12490,6 +12574,26 @@ definitions:
                 submit_scan.label()
             );
         }
+        // The verdict return nested under a condition, built from its statement's span.
+        let ret = submit_scan
+            .calls("verdict_step_error")
+            .expect_one()
+            .stmt()
+            .unwrap()
+            .at();
+        let nested = format!(
+            "{}if !landed.is_empty() {{ {} }}{}",
+            &submit[..ret.start],
+            &submit[ret.clone()],
+            &submit[ret.end..]
+        );
+        assert_ne!(nested, submit, "{}", submit_scan.label());
+        assert_eq!(
+            verdict_reaches(&rescan(&nested)),
+            Err("the verdict `return` is not the arm's last statement".to_string()),
+            "{}: the verdict return under a condition",
+            submit_scan.label()
+        );
         // The repository create hedges its timeout with the created-repository noun.
         // A matching `.map_err(..)` read by token shape panics on its `chain()` read (none today),
         // failing closed.
@@ -12791,11 +12895,16 @@ definitions:
         if let Err(e) = led(&scan) {
             panic!("{}: {e}", scan.label());
         }
-        let in_arg = pr.replacen(
-            "run_git_mutating_with_creds_for_branch(\n        state,\n        repo_path,",
-            "run_git_mutating_with_creds_for_branch(\n        state,\n        \
-             { repo_base(repo_path).await?; repo_path },",
-            1,
+        let slot = scan
+            .reach("run_git_mutating_with_creds_for_branch")
+            .expect_one()
+            .arg(1)
+            .unwrap()
+            .at();
+        let in_arg = format!(
+            "{}{{ repo_base(repo_path).await?; repo_path }}{}",
+            &pr[..slot.start],
+            &pr[slot.end..]
         );
         assert_ne!(in_arg, pr);
         assert_eq!(

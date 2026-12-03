@@ -243,6 +243,7 @@ pub(crate) fn transfer_destination(value: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::source_scan::{tokens, Kind, Node, Scan, Seen};
 
     /// The text of the first fn item named `name` in `source` (`source_scan::fn_text`): from
     /// its `fn` keyword to just before its body's `}`, comment text and quoted `//`-led lines
@@ -519,8 +520,6 @@ pub(crate) mod tests {
         );
     }
 
-    use crate::source_scan::{tokens, Kind, Node, Scan, Seen};
-
     /// The `;`-ended statement that `node` is the whole expression of, unless it is a `let`.
     fn expression_statement<'s>(node: &Node<'s>) -> Option<Node<'s>> {
         let stmt = node.stmt()?;
@@ -583,19 +582,38 @@ pub(crate) mod tests {
                 "{name}: the stack eviction is not an `invalidate_stack_memo_after` path call"
             ));
         }
-        // The attempt is no let-else, whose `else` would run between it and the eviction.
-        let after_attempt = stmt
-            .prev()
-            .filter(|p| p.else_body().is_none())
-            .and_then(|p| p.expr())
-            .is_some_and(|e| {
-                e.kind() == Kind::Await
-                    || (e.kind() == Kind::Call
-                        && e.is_named("invalidate_repo_meta_after")
-                        && (e.args_are(&["&slug", "&result"]) || e.args_are(&["slug", "&result"])))
-            });
+        // The attempt is the awaited `let result`, no let-else, whose `else` would run between it
+        // and the eviction, and no other awaited statement.
+        let attempt = |p: &Node| {
+            p.kind() == Kind::Local
+                && p.pat().is_some_and(|pat| pat == "result")
+                && p.else_body().is_none()
+                && p.expr().is_some_and(|e| e.kind() == Kind::Await)
+        };
+        let after_attempt = stmt.prev().is_some_and(|p| {
+            attempt(&p)
+                || (p.else_body().is_none()
+                    && p.expr().is_some_and(|e| {
+                        e.kind() == Kind::Call
+                            && e.is_named("invalidate_repo_meta_after")
+                            && (e.args_are(&["&slug", "&result"])
+                                || e.args_are(&["slug", "&result"]))
+                    }))
+        });
         if !after_attempt {
             return Some(format!("{name}: post-attempt ordering"));
+        }
+        // A repo-metadata eviction before it directly follows the attempt in the same block, so
+        // no condition can skip the stack eviction while the attempt runs.
+        let prev = stmt.prev().filter(|p| p.else_body().is_none());
+        let via_meta = prev
+            .and_then(|p| p.expr())
+            .is_some_and(|e| e.kind() == Kind::Call);
+        let attempt_first = prev.and_then(|p| p.prev()).is_some_and(|p| attempt(&p));
+        if via_meta && !attempt_first {
+            return Some(format!(
+                "{name}: the repo-metadata eviction does not follow the attempt"
+            ));
         }
         let propagations = scan
             .nodes()
@@ -687,6 +705,7 @@ pub(crate) mod tests {
         let fault = |name: &str, body: &str| {
             stack_eviction_fault(name, &Scan::body(&format!("pr.rs: {name}"), body))
         };
+        let mut via_meta = 0;
         for name in STACK_WRITES {
             let body = wiring_body(source, name);
             let scan = Scan::body(&format!("pr.rs: {name}"), &body);
@@ -731,6 +750,49 @@ pub(crate) mod tests {
                 fault(name, &parted).as_deref(),
                 Some(format!("{name}: post-attempt ordering").as_str())
             );
+            // Both evictions nested under a condition past the attempt.
+            let prev = evict.stmt().and_then(|s| s.prev()).unwrap();
+            if prev.expr().is_some_and(|e| e.kind() == Kind::Call) {
+                via_meta += 1;
+                let nested = format!(
+                    "{}if true {{ {} }}{}",
+                    &body[..prev.at().start],
+                    &body[prev.at().start..stmt.end],
+                    &body[stmt.end..]
+                );
+                assert_eq!(
+                    fault(name, &nested).as_deref(),
+                    Some(
+                        format!("{name}: the repo-metadata eviction does not follow the attempt")
+                            .as_str()
+                    )
+                );
+                // The meta and stack evictions under a condition behind another await.
+                let behind = format!(
+                    "{}if c {{ other().await; {} }}{}",
+                    &body[..prev.at().start],
+                    &body[prev.at().start..stmt.end],
+                    &body[stmt.end..]
+                );
+                assert_eq!(
+                    fault(name, &behind).as_deref(),
+                    Some(
+                        format!("{name}: the repo-metadata eviction does not follow the attempt")
+                            .as_str()
+                    )
+                );
+            }
+            // The stack eviction alone under a condition behind another await.
+            let behind = format!(
+                "{}if c {{ other().await; {} }}{}",
+                &body[..stmt.start],
+                &body[stmt.start..stmt.end],
+                &body[stmt.end..]
+            );
+            assert_eq!(
+                fault(name, &behind).as_deref(),
+                Some(format!("{name}: post-attempt ordering").as_str())
+            );
             // Cut from the last `?` back, so each earlier offset stays valid.
             let mut unpropagated = body.clone();
             let tries = scan.nodes().kind(Kind::Try).after(&evict);
@@ -749,6 +811,10 @@ pub(crate) mod tests {
                 Some(format!("{name}: evict before propagation").as_str())
             );
         }
+        assert!(
+            via_meta > 0,
+            "no stack write evicts after a repo-metadata eviction"
+        );
         let dissolve = wiring_body(source, "gh_stack_dissolve");
         let let_else = dissolve.replacen(
             "let result = run_gh_api_write(&repo_path, &[\"api\", \"--method\", \"POST\", &endpoint]).await;",
@@ -858,7 +924,11 @@ pub(crate) mod tests {
             && !scan
                 .calls("invalidate_all_repo_meta_after")
                 .iter()
-                .any(|c| c.args_are(&["&result"]) && expression_statement(&c).is_some())
+                .any(|c| {
+                    c.args_are(&["&result"])
+                        && expression_statement(&c)
+                            .is_some_and(|st| scan.stmts().iter().any(|s| s.at() == st.at()))
+                })
         {
             return Some("gh_repo_delete: fork deletion must also evict parent metadata".into());
         }
@@ -1049,6 +1119,12 @@ pub(crate) mod tests {
                 "gh_repo_delete",
                 format!("fn gh_repo_delete() {{\n    {attempt}{evict}invalidate_all_repo_meta_after(&result);\n    result?;"),
                 format!("fn gh_repo_delete() {{\n    {attempt}{evict}let _ = invalidate_all_repo_meta_after(&result);\n    result?;"),
+                "gh_repo_delete: fork deletion must also evict parent metadata",
+            ),
+            (
+                "gh_repo_delete",
+                format!("fn gh_repo_delete() {{\n    {attempt}{evict}invalidate_all_repo_meta_after(&result);\n    result?;"),
+                format!("fn gh_repo_delete() {{\n    {attempt}{evict}if fork {{ invalidate_all_repo_meta_after(&result); }}\n    result?;"),
                 "gh_repo_delete: fork deletion must also evict parent metadata",
             ),
             (
@@ -2336,9 +2412,44 @@ pub(crate) mod tests {
             let short = format!("{} `timed_out_write` calls for {count} maps", count - 1);
             let fake_call = format!("timed_out_write(e, \"GitHub\", LandedWrite::{token})");
             let fake_stmt = format!("{fake_call}; ");
-            let deleted = body.replacen("timed_out_write(", "mapped(", 1);
+            // Each map's callee name by its node, so a `timed_out_write(` spelled inside a
+            // literal never takes a control's edit.
+            let map_names = |text: &str| -> Vec<usize> {
+                let s = Scan::body(name, text);
+                s.reach("timed_out_write")
+                    .filter(|m| m.kind() == Kind::Call && m.name() == "timed_out_write")
+                    .iter()
+                    .map(|m| {
+                        let callee = s
+                            .paths("timed_out_write")
+                            .filter(|p| p.is_callee() && p.parent() == Some(m))
+                            .expect_one();
+                        callee.at().end - "timed_out_write".len()
+                    })
+                    .collect()
+            };
+            let respell = |text: &str, at: usize, to: &str| {
+                let end = at + "timed_out_write".len();
+                format!("{}{to}{}", &text[..at], &text[end..])
+            };
+            let firsts = map_names(&body);
+            let deleted = respell(&body, firsts[0], "mapped");
             flips(&deleted, &short, "a deleted map");
-            let prefixed = body.replacen("timed_out_write(", "xtimed_out_write(", 1);
+            // The same deletion behind a quoted spelling still deletes the map.
+            let at = scan.stmts().expect_first().at().start;
+            let quoted = format!(
+                "{}let _ = \"timed_out_write(\"; {}",
+                &body[..at],
+                &body[at..]
+            );
+            assert!(holds(&quoted), "{name}: a quoted spelling ahead of the map");
+            let quoted_deleted = respell(&quoted, map_names(&quoted)[0], "mapped");
+            assert_eq!(
+                hedges(&Scan::body(name, &quoted_deleted), &maps, token).err(),
+                Some(short.clone()),
+                "{name}: a deleted map behind a quoted spelling"
+            );
+            let prefixed = respell(&body, firsts[0], "xtimed_out_write");
             flips(
                 &prefixed,
                 "map 1: no `timed_out_write(..)` call",
@@ -2503,11 +2614,23 @@ pub(crate) mod tests {
                 );
             }
             if count > 1 {
-                let last = body.rfind("timed_out_write(").unwrap();
-                let second = format!("{}mapped({}", &body[..last], &body[last + 16..]);
+                let second = respell(&body, firsts[firsts.len() - 1], "mapped");
                 flips(&second, &short, "a deleted later map");
                 let noun = format!("LandedWrite::{token}");
-                let at = body.rfind(&noun).unwrap();
+                // The last map's own landed-write argument, read by node.
+                let last_map = scan
+                    .reach("timed_out_write")
+                    .filter(|m| m.kind() == Kind::Call && m.name() == "timed_out_write")
+                    .iter()
+                    .max_by_key(|m| m.at().start)
+                    .and_then(|m| m.arg(2))
+                    .unwrap_or_else(|| panic!("{name}: the last map's landed write"));
+                assert!(
+                    last_map.src().ends_with(&noun),
+                    "{name}: {}",
+                    last_map.src()
+                );
+                let at = last_map.at().end - noun.len();
                 let other = if token == "Changed" {
                     "Posted"
                 } else {
@@ -2687,11 +2810,31 @@ pub(crate) mod tests {
             }
             if name == "apply_feature" {
                 // The code-scanning map moved onto a toggle arm's run must flip.
-                let last = body.rfind("timed_out_write(").unwrap();
-                let start = body[..last].rfind(".map_err(").unwrap();
-                let end = start + body[start..].find(")?;").unwrap() + 1;
+                // By node: the `.map_err(..)` holding the last map, cut from its receiver's end
+                // to its close, then put after the first statement-ending `.await?`.
+                let last = firsts[firsts.len() - 1];
+                let map_err = scan
+                    .methods("map_err")
+                    .iter()
+                    .filter(|m| m.at().start <= last && last < m.at().end)
+                    .max_by_key(|m| m.at().start)
+                    .unwrap_or_else(|| panic!("{name}: the last map's `.map_err`"));
+                let start = map_err.receiver().unwrap().at().end;
+                let end = map_err.at().end;
                 let cut = format!("{}{}", &body[..start], &body[end..]);
-                let moved = cut.replacen(".await?;", &format!(".await{}?;", &body[start..end]), 1);
+                let cut_scan = Scan::body(name, &cut);
+                let to = cut_scan
+                    .nodes()
+                    .kind(Kind::Try)
+                    .iter()
+                    .filter(|t| {
+                        t.expr().is_some_and(|e| e.kind() == Kind::Await)
+                            && t.stmt().is_some_and(|s| s.at().end == t.at().end + 1)
+                    })
+                    .map(|t| t.at().end - 1)
+                    .min()
+                    .unwrap_or_else(|| panic!("{name}: a statement-ending `.await?`"));
+                let moved = format!("{}{}{}", &cut[..to], &body[start..end], &cut[to..]);
                 assert_ne!(moved, cut);
                 flips(
                     &moved,

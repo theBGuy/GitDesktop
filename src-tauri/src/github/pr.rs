@@ -1961,6 +1961,39 @@ mod attach_tests {
         if !runs.iter().all(timed) {
             return Err("a run whose fifth and last argument is not its timeout".into());
         }
+        // Each arm its own timeout: the unstaged run on `cwd` the network bound, the staged run
+        // on `&s.dir` the attach bound its staged names compute.
+        let arm_times = |dir: &str, timeout: &str| {
+            runs.iter().any(|r| {
+                r.arg(1).is_some_and(|d| d.is(dir)) && r.arg(4).is_some_and(|t| t.is(timeout))
+            })
+        };
+        if !arm_times("cwd", "GH_NETWORK_TIMEOUT") || !arm_times("&s.dir", "timeout") {
+            return Err("an arm whose timeout is not its own".into());
+        }
+        // The staged run's `timeout` is the attach bound: the last `timeout` binding before it.
+        let attach = "let timeout = attach_timeout(s.names.len());";
+        let staged = runs
+            .iter()
+            .find(|r| r.arg(1).is_some_and(|d| d.is("&s.dir")));
+        let last = staged.and_then(|run| {
+            scan.nodes()
+                .kind(Kind::Local)
+                .iter()
+                .filter(|l| {
+                    l.at().start < run.at().start
+                        && l.pat().is_some_and(|p| {
+                            p.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                                .any(|w| w == "timeout")
+                        })
+                })
+                .max_by_key(|l| l.at().start)
+        });
+        if !last.is_some_and(|l| l.is(attach)) {
+            return Err(format!(
+                "the last `timeout` binding before the staged run is not `{attach}`"
+            ));
+        }
         // Every `gh_write_argv` call in the body, one in a bound tuple or array or in macro input
         // read by token shape included, is one of the two runs' piped argv.
         let argvs = scan.calls("gh_write_argv").len();
@@ -2034,6 +2067,64 @@ mod attach_tests {
             let why = choke_point_pipes_both_arms(&Scan::body(name, &mutant))
                 .expect_err(&format!("{name}: {what} must flip"));
             assert!(why.contains(clause), "{name}: {what}: {why}");
+        }
+        // Each arm's timeout by its own nodes: the two runs' fifth arguments, swapped one at a
+        // time, and the staged bound's argument.
+        let scan = Scan::body(name, &body);
+        let timeout_of = |dir: &str| {
+            scan.reach("run_gh_raw_in_dir")
+                .iter()
+                .find(|r| r.arg(1).is_some_and(|d| d.is(dir)))
+                .and_then(|r| r.arg(4))
+                .unwrap_or_else(|| panic!("{name}: the run on `{dir}`"))
+                .at()
+        };
+        let spliced = |at: std::ops::Range<usize>, to: &str| {
+            format!("{}{to}{}", &body[..at.start], &body[at.end..])
+        };
+        let bound = scan
+            .calls("attach_timeout")
+            .expect_one()
+            .arg(0)
+            .unwrap_or_else(|| panic!("{name}: the attach bound's argument"))
+            .at();
+        let attach_let = scan
+            .calls("attach_timeout")
+            .expect_one()
+            .stmt()
+            .unwrap_or_else(|| panic!("{name}: the attach bound's statement"))
+            .at();
+        const LAST_BINDING: &str = "the last `timeout` binding before the staged run is not \
+                                    `let timeout = attach_timeout(s.names.len());`";
+        for (what, mutant, clause) in [
+            (
+                "the staged arm on the network bound",
+                spliced(timeout_of("&s.dir"), "GH_NETWORK_TIMEOUT"),
+                "an arm whose timeout is not its own",
+            ),
+            (
+                "the unstaged arm on the attach bound",
+                spliced(timeout_of("cwd"), "timeout"),
+                "an arm whose timeout is not its own",
+            ),
+            (
+                "an attach bound of one name",
+                spliced(bound, "1"),
+                LAST_BINDING,
+            ),
+            (
+                "a network bound shadowing the attach bound",
+                format!(
+                    "{}\n        let timeout = GH_NETWORK_TIMEOUT;{}",
+                    &body[..attach_let.end],
+                    &body[attach_let.end..]
+                ),
+                LAST_BINDING,
+            ),
+        ] {
+            let why = choke_point_pipes_both_arms(&Scan::body(name, &mutant))
+                .expect_err(&format!("{name}: {what} must flip"));
+            assert_eq!(why, clause, "{name}: {what}");
         }
         let plain = "return run_gh(Some(repo_path), args, GH_NETWORK_TIMEOUT).await;";
         let at = body.find("let Some(s) = staged else {").unwrap();
@@ -2788,8 +2879,9 @@ mod attach_tests {
             .find(|r| r.at().start >= s1.at().end && r.expr().is_some_and(outcome))
             .filter(|r| r.at().start < p2.at().start)
             .ok_or("no `return Ok(PrCreateOutcome { .. })` between the pushes")?;
+        // Section 1 takes the return itself, so a `?` inside the returned outcome counts.
         let sections = [
-            (1, s1.at().end..ret.at().start),
+            (1, s1.at().end..ret.at().end),
             (2, s2.at().end..scan.text().len()),
         ];
         for (n, range) in sections {
@@ -2831,6 +2923,27 @@ mod attach_tests {
         assert_ne!(tried, body);
         let why = post_push_returns_only_the_create(&Scan::body(name, &tried)).expect_err(
             &format!("{name}: an added `?` in the upstream arm must flip"),
+        );
+        assert_eq!(why, "section 1 holds 2 `?`, want 1", "{name}");
+        // A fallible conversion inside the returned outcome, spliced at its field's value.
+        let failed = scan
+            .nodes()
+            .kind(Kind::Return)
+            .filter(|r| {
+                r.expr().and_then(|ok| ok.arg(0)).is_some_and(|outcome| {
+                    outcome.kind() == Kind::Struct && outcome.path() == "PrCreateOutcome"
+                })
+            })
+            .expect_first()
+            .expr()
+            .and_then(|ok| ok.arg(0))
+            .and_then(|outcome| outcome.field("failed_attachments"))
+            .unwrap_or_else(|| panic!("{name}: the returned outcome's `failed_attachments`"))
+            .at()
+            .end;
+        let converted = format!("{}?{}", &body[..failed], &body[failed..]);
+        let why = post_push_returns_only_the_create(&Scan::body(name, &converted)).expect_err(
+            &format!("{name}: a `?` inside the returned outcome must flip"),
         );
         assert_eq!(why, "section 1 holds 2 `?`, want 1", "{name}");
         // An exit ahead of the create's `result?` ends section 1 there.
@@ -3043,6 +3156,20 @@ mod attach_tests {
         }
     }
 
+    /// `text` (one fn, as `Scan::body` reads it) with its first `timed_out_write` callee's
+    /// name respelled `to`, found by node so a quoted or commented spelling never takes it.
+    fn respell_first_map(text: &str, to: &str) -> String {
+        let name = "timed_out_write";
+        let at = Scan::body("map", text)
+            .paths(name)
+            .filter(|p| p.is_callee())
+            .iter()
+            .map(|p| p.at().end - name.len())
+            .min()
+            .expect("a `timed_out_write` call");
+        format!("{}{to}{}", &text[..at], &text[at + name.len()..])
+    }
+
     /// The REST pull request edit re-leads its timeout with its noun once, after the write
     /// and after the eviction. Its write helper already maps the timeout under `Changed`,
     /// and the eviction skips only `GhNotFound`, so it reads either form alike.
@@ -3091,12 +3218,12 @@ mod attach_tests {
             why.contains("no `LandedWrite::Saved(\"pull request\")`"),
             "{name}: {why}"
         );
-        let moved = body.replacen("timed_out_write(", "mapped(", 1).replacen(
+        let moved = respell_first_map(&body, "mapped").replacen(
             "invalidate_",
             "timed_out_write(); invalidate_",
             1,
         );
-        let deleted = body.replacen("timed_out_write(", "mapped(", 1);
+        let deleted = respell_first_map(&body, "mapped");
         let noun = body.replacen("\"pull request\"", "\"issue\"", 1);
         let map = "crate::forge::timed_out_write(";
         let longer = body.replacen(map, "crate::forge::xtimed_out_write(", 1);
@@ -13934,6 +14061,18 @@ mod tests {
             if scan.lits().iter().any(|l| l.value() == Some("--push")) {
                 return Err("a \"--push\" literal".into());
             }
+            // The whole condition, so a weakened operator or a dropped half is no name check.
+            let whole = check
+                .stmt()
+                .and_then(|s| s.expr())
+                .and_then(|i| i.cond())
+                .is_some_and(|c| c.is("name.is_empty() || name.starts_with('-')"));
+            if !whole {
+                return Err(
+                    "the name check's condition is not `name.is_empty() || name.starts_with('-')`"
+                        .into(),
+                );
+            }
             Ok(())
         }
         fn inserted_before(body: &str, needle: &str, line: &str) -> String {
@@ -13967,6 +14106,32 @@ mod tests {
         let name = "gh_publish_repo";
         let body = wiring_body(source, name);
         assert_eq!(guards_precede(&Scan::body(name, &body)), Ok(()), "{name}");
+        // Both halves of the name check required, spliced at the condition's own operands.
+        let scan = Scan::body(name, &body);
+        let cond = scan
+            .methods("is_empty")
+            .filter(|m| m.receiver().is_some_and(|r| r.is("name")))
+            .expect_first()
+            .stmt()
+            .and_then(|s| s.expr())
+            .and_then(|i| i.cond())
+            .unwrap_or_else(|| panic!("{name}: the name check's condition"));
+        let (lhs, rhs) = (cond.lhs().unwrap(), cond.rhs().unwrap());
+        let both = format!(
+            "{}{} && {}{}",
+            &body[..cond.at().start],
+            lhs.src(),
+            rhs.src(),
+            &body[cond.at().end..]
+        );
+        assert_eq!(
+            guards_precede(&Scan::body(name, &both)),
+            Err(
+                "the name check's condition is not `name.is_empty() || name.starts_with('-')`"
+                    .into()
+            ),
+            "{name}: a name check needing both halves must flip"
+        );
         let asserted = body.replacen(
             "    if name.is_empty() || name.starts_with('-') {\n        return Err(AppError::InvalidArgument(\n            \"a repository name is required\".into(),\n        ));\n    }",
             "    debug_assert!(!name.is_empty() && !name.starts_with('-'));",
@@ -16220,11 +16385,20 @@ mod tests {
         let source = include_str!("pr.rs");
         let source = source.split("\nmod tests {").next().unwrap();
         fn sends_json(scan: &Scan) -> Result<(), String> {
-            let inputs = scan.calls("run_gh_input");
-            if !inputs
-                .iter()
-                .any(|c| c.arg(1).is_some_and(|a| a.is("&GRAPHQL_INPUT_ARGS")))
-            {
+            // Exactly one run of any spelling ending in `run_gh_input`, and that one the
+            // GraphQL stdin call.
+            let inputs = scan.reach("run_gh_input");
+            if inputs.len() != 1 {
+                return Err(format!("{} run_gh_input calls, want 1", inputs.len()));
+            }
+            let run = inputs.expect_one();
+            if run.kind() != Kind::Call || run.path() != "run_gh_input" {
+                return Err(format!(
+                    "the run is not a `run_gh_input(..)` call: {}",
+                    run.src()
+                ));
+            }
+            if !run.arg(1).is_some_and(|a| a.is("&GRAPHQL_INPUT_ARGS")) {
                 return Err("no `run_gh_input(_, &GRAPHQL_INPUT_ARGS, ..)`".into());
             }
             let lits = scan.lits();
@@ -16259,7 +16433,33 @@ mod tests {
                 "{};\n    let _ = &GRAPHQL_INPUT_ARGS;",
                 body.replacen("&GRAPHQL_INPUT_ARGS,", "&other,", 1)
             );
+            let second = format!(
+                "{body};\n    run_gh_input(Some(&repo_path), &GRAPHQL_INPUT_ARGS, &x, \
+                 GH_NETWORK_TIMEOUT).await?"
+            );
+            // Another function's run in the one run's place, spliced at its call span.
+            let run_at = Scan::body(name, &body)
+                .reach("run_gh_input")
+                .expect_one()
+                .at();
+            let renamed =
+                |lead: &str| format!("{}{lead}{}", &body[..run_at.start], &body[run_at.start..]);
             for (what, mutant, clause) in [
+                (
+                    "a longer-named run",
+                    renamed("x"),
+                    "the run is not a `run_gh_input(..)` call",
+                ),
+                (
+                    "a method-form run",
+                    renamed("x."),
+                    "the run is not a `run_gh_input(..)` call",
+                ),
+                (
+                    "a second unmapped run",
+                    second,
+                    "2 run_gh_input calls, want 1",
+                ),
                 ("an argv field", argv, "literal"),
                 ("a prefixed run_gh", retry, "a run_gh call"),
                 ("the argv off the call", off_call, "no `run_gh_input("),
@@ -22334,43 +22534,64 @@ mod merge_message_tests {
         assert!(request_from_the_slot(&scan), "{name}");
         assert_eq!(stacked_on_its_branch(&scan), Ok(()), "{name}");
 
-        for (what, mutant, clause) in [
-            (
-                "leaked",
-                body.replacen(
-                    "run_gh_input_raw_on_host(Some(&repo_path)",
-                    "run_gh_input_raw_on_host(\"--body\", Some(&repo_path)",
-                    1,
+        // The runner controls splice the run's own nodes, so a reflowed call takes each edit too.
+        let run_mutants = |text: &str| {
+            let s = Scan::body(name, text);
+            let run = s.calls("run_gh_input_raw_on_host").expect_first();
+            let start = run.at().start;
+            let first = run.arg(0).expect("the run's first argument").at().start;
+            let stdin = run.arg(3).expect("the run's stdin argument").at();
+            [
+                (
+                    "leaked",
+                    format!("{}\"--body\", {}", &text[..first], &text[first..]),
+                    "a \"--body\" literal",
                 ),
-                "a \"--body\" literal",
-            ),
+                (
+                    "stdin",
+                    format!("{}\"\"{}", &text[..stdin.start], &text[stdin.end..]),
+                    "the run is not",
+                ),
+                (
+                    "a method-form run",
+                    format!("{}x.{}", &text[..start], &text[start..]),
+                    "the run is not",
+                ),
+                (
+                    "a longer-named run",
+                    format!("{}x{}", &text[..start], &text[start..]),
+                    "the run is not",
+                ),
+            ]
+        };
+        let call = scan.calls("run_gh_input_raw_on_host").expect_first().at();
+        let reflowed = format!(
+            "{}{}{}",
+            &body[..call.start],
+            body[call.clone()]
+                .replacen('(', "(\n                ", 1)
+                .replace(", ", ",\n                "),
+            &body[call.end..]
+        );
+        assert_ne!(reflowed, body);
+        assert_eq!(
+            run_takes_the_request(&Scan::body(name, &reflowed)),
+            Ok(()),
+            "{name}: a reflowed run"
+        );
+        for base in [&body, &reflowed] {
+            for (what, mutant, clause) in run_mutants(base) {
+                assert_ne!(&mutant, base, "{name}: {what}");
+                let why = run_takes_the_request(&Scan::body(name, &mutant))
+                    .expect_err(&format!("{name}: {what} must flip"));
+                assert!(why.contains(clause), "{name}: {what}: {why}");
+            }
+        }
+        for (what, mutant, clause) in [
             (
                 "runner",
                 body.replacen("run_gh_input_raw_on_host(", "run_gh_raw_on_host(", 1),
                 "0 run_gh_input_raw_on_host calls",
-            ),
-            (
-                "stdin",
-                body.replacen("&stdin, GH_NETWORK_TIMEOUT", "\"\", GH_NETWORK_TIMEOUT", 1),
-                "the run is not",
-            ),
-            (
-                "a method-form run",
-                body.replacen(
-                    "run_gh_input_raw_on_host(Some(&repo_path)",
-                    "x.run_gh_input_raw_on_host(Some(&repo_path)",
-                    1,
-                ),
-                "the run is not",
-            ),
-            (
-                "a longer-named run",
-                body.replacen(
-                    "run_gh_input_raw_on_host(Some(&repo_path)",
-                    "xrun_gh_input_raw_on_host(Some(&repo_path)",
-                    1,
-                ),
-                "the run is not",
             ),
             (
                 "a second run",
@@ -22780,8 +23001,33 @@ mod merge_message_tests {
                 return Err(format!("no `{pat} => {kind}` arm"));
             }
         }
+        // The first `match strategy` holds exactly its four unguarded arms, in order, so no
+        // earlier or guarded arm can take a strategy's merge type.
+        let mut matches: Vec<_> = scan
+            .nodes()
+            .kind(Kind::Match)
+            .filter(|m| m.expr().is_some_and(|e| e.is("strategy")))
+            .iter()
+            .collect();
+        matches.sort_by_key(|m| m.at().start);
+        let Some(m) = matches.first() else {
+            return Err("no `match strategy`".into());
+        };
+        let mut arms: Vec<_> = scan.nodes().kind(Kind::Arm).within(m).iter().collect();
+        arms.sort_by_key(|a| a.at().start);
+        let pats: Vec<_> = arms
+            .iter()
+            .map(|a| (a.pat(), a.guard().is_none()))
+            .collect();
+        if pats != STRATEGY_ARMS.map(|p| (Some(tokens(p)), true)) {
+            return Err(STRATEGY_ORDER.into());
+        }
         Ok(())
     }
+
+    const STRATEGY_ARMS: [&str; 4] = ["\"squash\"", "\"merge\"", "\"rebase\"", "_"];
+    const STRATEGY_ORDER: &str =
+        "the `match strategy` arms are not \"squash\", \"merge\", \"rebase\", _, unguarded";
 
     #[test]
     fn defaults_read_maps_each_strategy_to_its_own_merge_type() {
@@ -22809,5 +23055,21 @@ mod merge_message_tests {
         let why = arms_map_strategies(&Scan::body(name, &guarded))
             .expect_err(&format!("{name}: a guarded arm must flip"));
         assert!(why.contains("no `\"squash\" =>"), "{name}: {why}");
+        let squash_arm = Scan::body(name, &body)
+            .nodes()
+            .kind(Kind::Arm)
+            .filter(|a| a.pat() == Some(tokens("\"squash\"")))
+            .expect_one()
+            .at();
+        let guarded_ahead = format!(
+            "{}\"squash\" if true => (MergeCommitKind::Merge, \"MERGE\"),\n        {}",
+            &body[..squash_arm.start],
+            &body[squash_arm.start..]
+        );
+        assert_eq!(
+            arms_map_strategies(&Scan::body(name, &guarded_ahead)),
+            Err(STRATEGY_ORDER.to_string()),
+            "{name}: a guarded squash-to-merge arm ahead must flip"
+        );
     }
 }

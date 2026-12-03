@@ -6194,11 +6194,24 @@ mod tests {
     /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
     /// `label` names the fn, so a body that does not parse panics naming it.
     fn appended(label: &str, body: &str, stmt: &str) -> String {
-        let tail = Scan::body(label, body)
+        match Scan::body(label, body).stmts().last() {
+            Some(last) if !last.has_semi() => {
+                let end = last.at().end;
+                format!("{};{}\n{stmt};", &body[..end], &body[end..])
+            }
+            _ => format!("{body}\n{stmt};"),
+        }
+    }
+
+    /// A tail followed by a line comment takes its `;` at the tail's own end.
+    #[test]
+    fn appended_closes_a_commented_tail() {
+        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
+        let last = Scan::body("t", &out)
             .stmts()
             .last()
-            .is_some_and(|last| !last.has_semi());
-        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+            .map(|l| l.src().to_string());
+        assert_eq!(last.as_deref(), Some("b();"), "{out}");
     }
 
     /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
@@ -9698,12 +9711,37 @@ mod tests {
         let label = scan.label();
         let lead = "    for m in [";
         let ahead = |stmt: &str| body.replacen(lead, &format!("    {stmt}\n{lead}"), 1);
-        let call = "validate_merge_message(m)?;";
+        // The validation statement replaced by `to`, found by span, so its spelling never decides
+        // a control.
+        let swap = |text: &str, to: &str| -> String {
+            let st = Scan::body(label, text)
+                .reach("validate_merge_message")
+                .expect_one()
+                .stmt()
+                .unwrap_or_else(|| panic!("{label}: the validation is a statement"))
+                .at();
+            format!("{}{to}{}", &text[..st.start], &text[st.end..])
+        };
+        // The body with the body statement holding the validation wrapped in `pre` and `post`,
+        // found by span like `swap`.
+        let around = |pre: &str, post: &str| -> String {
+            let v = scan.reach("validate_merge_message").expect_one().at();
+            let l = scan
+                .stmts()
+                .iter()
+                .find(|st| st.at().start <= v.start && v.end <= st.at().end)
+                .unwrap_or_else(|| panic!("{label}: the validation sits in a body statement"))
+                .at();
+            format!(
+                "{}{pre}{}{post}{}",
+                &body[..l.start],
+                &body[l.clone()],
+                &body[l.end..]
+            )
+        };
+        let close = "\n    }\n    .detect_non_github(&repo_path);";
         // A detection whose receiver holds an earlier one, spanning the validation.
-        let open = format!("    let _ = {{\n    detect_non_github(&repo_path);\n{lead}");
-        let loop_end = "        validate_merge_message(m)?;\n    }\n";
-        let close = format!("{loop_end}    }}\n    .detect_non_github(&repo_path);\n");
-        let held = body.replacen(lead, &open, 1).replacen(loop_end, &close, 1);
+        let held = around("let _ = {\n    detect_non_github(&repo_path);\n    ", close);
         for (what, mutant, clause) in [
             (
                 "a detection ahead of the validation",
@@ -9727,35 +9765,34 @@ mod tests {
             ),
             (
                 "another message validated",
-                body.replacen(call, "validate_merge_message(x)?;", 1),
+                swap(&body, "validate_merge_message(x)?;"),
                 "validates each message",
             ),
             (
                 "a validation without `?`",
-                body.replacen(call, "validate_merge_message(m);", 1),
+                swap(&body, "validate_merge_message(m);"),
                 "validates each message",
             ),
             (
                 "a validation without `;`",
-                body.replacen(call, "validate_merge_message(m)?", 1),
+                swap(&body, "validate_merge_message(m)?"),
                 "validates each message",
             ),
             (
                 "an awaited validation",
-                body.replacen(call, "validate_merge_message(m).await;", 1),
+                swap(&body, "validate_merge_message(m).await;"),
                 "validates each message",
             ),
             (
                 "a wrapped validation",
-                body.replacen(call, "drop(validate_merge_message(m)?);", 1),
+                swap(&body, "drop(validate_merge_message(m)?);"),
                 "validates each message",
             ),
             (
                 "a let-else validation",
-                body.replacen(
-                    call,
+                swap(
+                    &body,
                     "let () = validate_merge_message(m)? else { continue };",
-                    1,
                 ),
                 "validates each message",
             ),
@@ -9763,7 +9800,7 @@ mod tests {
                 "a literal validation",
                 appended(
                     label,
-                    &body.replacen(call, "other(m)?;", 1),
+                    &swap(&body, "other(m)?;"),
                     "let _ = \"validate_merge_message(m)?;\"",
                 ),
                 "validates each message",
@@ -9786,14 +9823,27 @@ mod tests {
         ] {
             flips(&ordered, &scan, &mutant, what, clause);
         }
+        // A comment inside the validation changes nothing, and the swaps still flip over it.
+        let commented = swap(&body, "validate_merge_message(/* supplied */ m)?;");
+        holds(
+            &ordered,
+            &scan,
+            &commented,
+            "a comment inside the validation",
+        );
+        for to in [
+            "validate_merge_message(x)?;",
+            "validate_merge_message(m);",
+            "drop(validate_merge_message(m)?);",
+        ] {
+            let mutant = swap(&commented, to);
+            flips(&ordered, &scan, &mutant, to, "validates each message");
+        }
         // Both markers spelled in a string literal ahead of the validation reorder nothing.
         let decoy = ahead("let _ = \"detect_non_github(&repo_path) validate_merge_message(m)?;\";");
         holds(&ordered, &scan, &decoy, "a literal detection ahead");
         // A method detection whose receiver holds the validation names its callee after it.
-        let wrap = format!("{loop_end}    }}\n    .detect_non_github(&repo_path);\n");
-        let wrapped = body
-            .replacen(lead, &format!("    let _ = {{\n{lead}"), 1)
-            .replacen(loop_end, &wrap, 1);
+        let wrapped = around("let _ = {\n    ", close);
         holds(
             &ordered,
             &scan,

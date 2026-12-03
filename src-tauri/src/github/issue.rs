@@ -2060,6 +2060,7 @@ pub(crate) mod tests {
     use crate::error::AppError;
     use crate::forge::CloseReason;
     use crate::github::test_support::{gh_output, HELD_REST_STDERR};
+    use crate::source_scan::{tokens, Kind, Node, Nodes, Scan};
 
     #[test]
     fn issue_close_args_spell_not_planned_the_way_gh_accepts() {
@@ -2271,8 +2272,6 @@ pub(crate) mod tests {
             .unwrap()
             .to_string()
     }
-
-    use crate::source_scan::{tokens, Kind, Node, Nodes, Scan};
 
     /// The `let` statements that read as `stmt` whole, so an annotation, a `mut` or a
     /// let-else is not one.
@@ -3287,6 +3286,47 @@ pub(crate) mod tests {
         if !unwrapped.is_empty() {
             return Err("a `followup` unwrapped with `?`".into());
         }
+        // The follow-up's result reaches the outcome whole: bound bare from its awaited call,
+        // and the one outcome's last argument.
+        let bound = scan.nodes().kind(Kind::Local).filter(|l| {
+            l.text().starts_with(&tokens("let followup ="))
+                && l.else_body().is_none()
+                && l.expr().is_some_and(|e| {
+                    e.kind() == Kind::Await
+                        && e.expr().is_some_and(|c| {
+                            c.kind() == Kind::Call && c.path() == "issue_create_followup"
+                        })
+                })
+        });
+        if bound.is_empty() {
+            return Err("no `let followup = issue_create_followup(..).await;`".into());
+        }
+        // No shadow replaces that binding before the outcome reads it.
+        let bindings = scan.nodes().kind(Kind::Local).filter(|l| {
+            l.pat().is_some_and(|p| {
+                p.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .any(|w| w == "followup")
+            })
+        });
+        if bindings.len() != 1 {
+            return Err(format!(
+                "{} `let` bindings of `followup`, want 1",
+                bindings.len()
+            ));
+        }
+        let outcomes = scan
+            .reach("created_outcome")
+            .filter(|c| c.kind() == Kind::Call && c.name() == "created_outcome");
+        let whole = outcomes.len() == 1
+            && outcomes
+                .first()
+                .and_then(|c| c.last_arg())
+                .is_some_and(|a| a.is("followup"));
+        if !whole {
+            return Err(
+                "the one `created_outcome(..)` call's last argument is not `followup`".into(),
+            );
+        }
         Ok(())
     }
 
@@ -3325,7 +3365,41 @@ pub(crate) mod tests {
             scan.label()
         );
         let evict = "invalidate_repo_meta_after(&slug, &result);";
+        // The follow-up's own nodes: a `?` after its await, and the outcome's last argument
+        // replaced.
+        let followup = scan
+            .nodes()
+            .kind(Kind::Local)
+            .filter(|l| l.text().starts_with(&tokens("let followup =")))
+            .expect_one();
+        let bound_at = followup.at();
+        let awaited = followup
+            .expr()
+            .unwrap_or_else(|| panic!("{}: the follow-up's initializer", scan.label()))
+            .at();
+        let last = scan
+            .reach("created_outcome")
+            .expect_one()
+            .last_arg()
+            .unwrap_or_else(|| panic!("{}: the outcome's last argument", scan.label()))
+            .at();
         let mutants = [
+            (
+                format!("{}?{}", &body[..awaited.end], &body[awaited.end..]),
+                "no `let followup = issue_create_followup(..).await;`",
+            ),
+            (
+                format!("{}Ok(()){}", &body[..last.start], &body[last.end..]),
+                "the one `created_outcome(..)` call's last argument is not `followup`",
+            ),
+            (
+                format!(
+                    "{}\n    let followup = Ok(());{}",
+                    &body[..bound_at.end],
+                    &body[bound_at.end..]
+                ),
+                "2 `let` bindings of `followup`, want 1",
+            ),
             (
                 body.replacen(evict, "", 1),
                 "no `invalidate_repo_meta_after(&slug, &result);` in reach",
@@ -3752,6 +3826,20 @@ pub(crate) mod tests {
         }
     }
 
+    /// `text` (one fn, as `Scan::body` reads it) with its first `timed_out_write` callee's
+    /// name respelled `to`, found by node so a quoted or commented spelling never takes it.
+    fn respell_first_map(text: &str, to: &str) -> String {
+        let name = "timed_out_write";
+        let at = Scan::body("map", text)
+            .paths(name)
+            .filter(|p| p.is_callee())
+            .iter()
+            .map(|p| p.at().end - name.len())
+            .min()
+            .expect("a `timed_out_write` call");
+        format!("{}{to}{}", &text[..at], &text[at + name.len()..])
+    }
+
     /// Each REST issue write calls `timed_out_write` once, after the write. The create's raw
     /// result reaches its eviction first (which skips only `GhNotFound`), then a bare timeout
     /// is mapped with its noun; the edit re-leads the one its helper already mapped under
@@ -3820,7 +3908,7 @@ pub(crate) mod tests {
             if let Err(e) = holds(&scan, write, evicts, kind) {
                 panic!("{}: {e}", scan.label());
             }
-            let deleted = body.replacen("timed_out_write(", "mapped(", 1);
+            let deleted = respell_first_map(&body, "mapped");
             let anchor = if evicts { "invalidate_" } else { write };
             let moved = deleted.replacen(anchor, &format!("timed_out_write(); {anchor}"), 1);
             let ahead = if evicts {

@@ -745,11 +745,24 @@ mod tests {
     /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
     /// `label` names the fn, so a body that does not parse panics naming it.
     fn appended(label: &str, body: &str, stmt: &str) -> String {
-        let tail = Scan::body(label, body)
+        match Scan::body(label, body).stmts().last() {
+            Some(last) if !last.has_semi() => {
+                let end = last.at().end;
+                format!("{};{}\n{stmt};", &body[..end], &body[end..])
+            }
+            _ => format!("{body}\n{stmt};"),
+        }
+    }
+
+    /// A tail followed by a line comment takes its `;` at the tail's own end.
+    #[test]
+    fn appended_closes_a_commented_tail() {
+        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
+        let last = Scan::body("t", &out)
             .stmts()
             .last()
-            .is_some_and(|last| !last.has_semi());
-        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+            .map(|l| l.src().to_string());
+        assert_eq!(last.as_deref(), Some("b();"), "{out}");
     }
 
     /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
@@ -774,6 +787,20 @@ mod tests {
         let got =
             check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
         assert_eq!(got, clause, "{label}: {what}");
+    }
+
+    /// `text` (one fn, as `Scan::body` reads it) with its first `timed_out_write` callee's
+    /// name respelled `to`, found by node so a quoted or commented spelling never takes it.
+    fn respell_first_map(text: &str, to: &str) -> String {
+        let name = "timed_out_write";
+        let at = Scan::body("map", text)
+            .paths(name)
+            .filter(|p| p.is_callee())
+            .iter()
+            .map(|p| p.at().end - name.len())
+            .min()
+            .expect("a `timed_out_write` call");
+        format!("{}{to}{}", &text[..at], &text[at + name.len()..])
     }
 
     /// The create hands its trimmed notes to the one stdin choke point, and each release
@@ -902,7 +929,7 @@ mod tests {
             "stdin write",
         );
 
-        let deleted = body.replacen("timed_out_write(", "mapped(", 1);
+        let deleted = respell_first_map(&body, "mapped");
         flips(
             &create_mapped,
             &create,
@@ -1115,7 +1142,7 @@ mod tests {
         }
         let body = open_text(&edit);
         const CLEAR: &str = "NotesWrite::Clear maps its run";
-        let deleted = body.replacen("timed_out_write(", "mapped(", 1);
+        let deleted = respell_first_map(&body, "mapped");
         flips(&edit_mapped, &edit, &deleted, "a deleted map", "one hedge");
         // A guarded Send arm spelled ahead of the plain one, and a map after the match.
         let send = edit
@@ -1433,17 +1460,45 @@ mod tests {
             if !opens_with(s, "NotesWrite::Send(text)", "run_gh_text_write", &send) {
                 return Err("send arm".into());
             }
-            // The clear's stdin flag pair and its empty-stdin run are both its arm's own.
-            let clears = arm(s, "NotesWrite::Clear").is_some_and(|at| {
-                let in_arm = s.nodes().in_range(at);
-                let pair = in_arm.iter().any(|n| n.is("&[\"--notes-file\", \"-\"]"));
-                let run = in_arm.iter().any(|c| {
-                    c.kind() == Kind::Call
-                        && c.is_named("run_gh_input")
-                        && c.args_are(&["Some(&repo_path)", "&clear", "\"\"", "GH_NETWORK_TIMEOUT"])
+            // The clear's stdin flag pair and its empty-stdin run are both its arm's own: the
+            // arm block's first statement is the `let clear` of that pair and its second the
+            // run's, and no guarded Clear arm sits ahead of it.
+            let guarded = s
+                .nodes()
+                .kind(Kind::Arm)
+                .iter()
+                .any(|a| a.pat() == Some(tokens("NotesWrite::Clear")) && a.guard().is_some());
+            let clears = !guarded
+                && arm(s, "NotesWrite::Clear").is_some_and(|at| {
+                    let own: Vec<_> = s
+                        .nodes()
+                        .kind(Kind::Arm)
+                        .in_range(at.clone())
+                        .first()
+                        .and_then(|a| a.body())
+                        .filter(|b| b.kind() == Kind::Block)
+                        .map(|b| b.stmts().iter().collect())
+                        .unwrap_or_default();
+                    let in_arm = s.nodes().in_range(at);
+                    let pair = in_arm.iter().any(|n| n.is("&[\"--notes-file\", \"-\"]"));
+                    let lets = own
+                        .first()
+                        .is_some_and(|l| l.kind() == Kind::Local && l.is(ARR));
+                    let run = in_arm.iter().any(|c| {
+                        c.kind() == Kind::Call
+                            && c.is_named("run_gh_input")
+                            && c.args_are(&[
+                                "Some(&repo_path)",
+                                "&clear",
+                                "\"\"",
+                                "GH_NETWORK_TIMEOUT",
+                            ])
+                            && c.stmt()
+                                .zip(own.get(1))
+                                .is_some_and(|(st, second)| st.at() == second.at())
+                    });
+                    pair && lets && run
                 });
-                pair && run
-            });
             if !clears {
                 return Err("clear arm".into());
             }
@@ -1466,6 +1521,19 @@ mod tests {
         let clear_arm = arm(&scan, "NotesWrite::Clear")
             .unwrap_or_else(|| panic!("{}: a Clear arm", scan.label()));
         const ARR: &str = "let clear = [arg_refs.as_slice(), &[\"--notes-file\", \"-\"]].concat();";
+        let clear_let = scan
+            .nodes()
+            .kind(Kind::Local)
+            .filter(|l| l.is(ARR))
+            .expect_one()
+            .at();
+        let clear_run = scan
+            .calls("run_gh_input")
+            .filter(|c| c.arg(1).is_some_and(|a| a.is("&clear")))
+            .expect_one()
+            .stmt()
+            .unwrap_or_else(|| panic!("{}: the clear run's statement", scan.label()))
+            .at();
         const KEEP_RUN: &str = "run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)";
         const PLAN: &str = "release_notes_write(notes.trim(), clear_notes)";
         for (what, mutant, clause) in [
@@ -1542,6 +1610,45 @@ mod tests {
             (
                 "a dropped clear arm",
                 format!("{}{}", &body[..clear_arm.start], &body[clear_arm.end..]),
+                "clear arm",
+            ),
+            (
+                "a draft-only flag pair",
+                format!(
+                    "{}let clear = if draft {{ arg_refs.clone() }} else {{ \
+                     [arg_refs.as_slice(), &[\"--notes-file\", \"-\"]].concat() }};{}",
+                    &body[..clear_let.start],
+                    &body[clear_let.end..]
+                ),
+                "clear arm",
+            ),
+            (
+                "a guarded flagless Clear arm ahead",
+                format!(
+                    "{}NotesWrite::Clear if draft => {{ run_gh_input(Some(&repo_path), \
+                     &arg_refs, \"\", GH_NETWORK_TIMEOUT).await.map_err(saved)?; }}\n        {}",
+                    &body[..clear_arm.start],
+                    &body[clear_arm.start..]
+                ),
+                "clear arm",
+            ),
+            (
+                "the pair and its run under a draft condition",
+                format!(
+                    "{}if draft {{ {} }}{}",
+                    &body[..clear_let.start],
+                    &body[clear_let.start..clear_run.end],
+                    &body[clear_run.end..]
+                ),
+                "clear arm",
+            ),
+            (
+                "a draft return ahead of the pair",
+                format!(
+                    "{}if draft {{ return Ok(()); }}\n            {}",
+                    &body[..clear_let.start],
+                    &body[clear_let.start..]
+                ),
                 "clear arm",
             ),
             (

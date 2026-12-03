@@ -922,11 +922,24 @@ mod tests {
     /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
     /// `label` names the fn, so a body that does not parse panics naming it.
     fn appended(label: &str, body: &str, stmt: &str) -> String {
-        let tail = Scan::body(label, body)
+        match Scan::body(label, body).stmts().last() {
+            Some(last) if !last.has_semi() => {
+                let end = last.at().end;
+                format!("{};{}\n{stmt};", &body[..end], &body[end..])
+            }
+            _ => format!("{body}\n{stmt};"),
+        }
+    }
+
+    /// A tail followed by a line comment takes its `;` at the tail's own end.
+    #[test]
+    fn appended_closes_a_commented_tail() {
+        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
+        let last = Scan::body("t", &out)
             .stmts()
             .last()
-            .is_some_and(|last| !last.has_semi());
-        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+            .map(|l| l.src().to_string());
+        assert_eq!(last.as_deref(), Some("b();"), "{out}");
     }
 
     /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
@@ -994,7 +1007,10 @@ mod tests {
                     .map(|p| p.receiver().map_or(p.at().start, |r| r.at().end))
                     .min()
             };
-            let parse = named_at("from_str").or_else(|| named_at("created_webhook"));
+            let parse = [named_at("from_str"), named_at("created_webhook")]
+                .into_iter()
+                .flatten()
+                .min();
             let before = parse.is_some_and(|p| h.at().start < p);
             if !before {
                 return Err("before the parse".into());
@@ -1082,6 +1098,21 @@ mod tests {
                         "    xfrom_str(x);\n    validate_hook_input(&input)?;",
                         1,
                     ),
+                    "before the parse",
+                ),
+                (
+                    "a webhook reader before the map",
+                    {
+                        // Spliced at the validation statement's own span.
+                        let at = Scan::body(label, &body)
+                            .calls("validate_hook_input")
+                            .expect_one()
+                            .stmt()
+                            .unwrap()
+                            .at()
+                            .start;
+                        format!("{}created_webhook(x);\n    {}", &body[..at], &body[at..])
+                    },
                     "before the parse",
                 ),
             ] {

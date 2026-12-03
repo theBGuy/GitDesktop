@@ -969,17 +969,19 @@ mod tests {
             wrong.is_empty(),
             "roster texts differ from their labels' files: {wrong:?}"
         );
-        // A text's verdict depends only on its label and text, so each control re-scans only
-        // the text it changed.
+        // A text's verdict depends only on its label and text, so each control re-scans, and
+        // re-checks for a fn, only the text it changed.
         let mut verdicts = std::collections::HashMap::<(String, String), Vec<String>>::new();
         let mut flag = |files: &[(&str, String)]| {
             let mut flagged = Vec::new();
             for (file, text) in files {
-                assert!(!column0_fns(file, text).is_empty(), "{file}: no fn read");
                 flagged.extend(
                     verdicts
                         .entry((file.to_string(), text.clone()))
-                        .or_insert_with(|| unrechecked_pushes(file, text))
+                        .or_insert_with(|| {
+                            assert!(!column0_fns(file, text).is_empty(), "{file}: no fn read");
+                            unrechecked_pushes(file, text)
+                        })
                         .iter()
                         .cloned(),
                 );

@@ -631,11 +631,24 @@ mod tests {
     /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
     /// `label` names the fn, so a body that does not parse panics naming it.
     fn appended(label: &str, body: &str, stmt: &str) -> String {
-        let tail = Scan::body(label, body)
+        match Scan::body(label, body).stmts().last() {
+            Some(last) if !last.has_semi() => {
+                let end = last.at().end;
+                format!("{};{}\n{stmt};", &body[..end], &body[end..])
+            }
+            _ => format!("{body}\n{stmt};"),
+        }
+    }
+
+    /// A tail followed by a line comment takes its `;` at the tail's own end.
+    #[test]
+    fn appended_closes_a_commented_tail() {
+        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
+        let last = Scan::body("t", &out)
             .stmts()
             .last()
-            .is_some_and(|last| !last.has_semi());
-        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+            .map(|l| l.src().to_string());
+        assert_eq!(last.as_deref(), Some("b();"), "{out}");
     }
 
     /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
@@ -1274,6 +1287,20 @@ mod tests {
         ));
     }
 
+    /// `text` (one fn, as `Scan::body` reads it) with its first `timed_out_write` callee's
+    /// name respelled `to`, found by node so a quoted or commented spelling never takes it.
+    fn respell_first_map(text: &str, to: &str) -> String {
+        let name = "timed_out_write";
+        let at = Scan::body("map", text)
+            .paths(name)
+            .filter(|p| p.is_callee())
+            .iter()
+            .map(|p| p.at().end - name.len())
+            .min()
+            .expect("a `timed_out_write` call");
+        format!("{}{to}{}", &text[..at], &text[at + name.len()..])
+    }
+
     /// Every Projects write helper maps a timeout before its scope hint, and each call site
     /// names its landed write; the read runner `request` keeps a bare timeout. Each control
     /// must flip its own clause.
@@ -1412,7 +1439,7 @@ mod tests {
             let scan = scan(file, name);
             holds(&hedged, &scan);
             let body = open_text(&scan);
-            let renamed = body.replacen("timed_out_write(", "passthrough(", 1);
+            let renamed = respell_first_map(&body, "passthrough");
             flips(&hedged, &scan, &renamed, "an unhedged run", "one hedge");
             let twice = appended(scan.label(), &body, hedge);
             flips(&hedged, &scan, &twice, "a second hedge", "one hedge");
@@ -1439,9 +1466,7 @@ mod tests {
             };
             flips(&hedged, &scan, &unwrapped, "a hedge off its map", "wrapped");
             let requalified = match path {
-                "timed_out_write" => {
-                    body.replacen("timed_out_write(", "crate::forge::timed_out_write(", 1)
-                }
+                "timed_out_write" => respell_first_map(&body, "crate::forge::timed_out_write"),
                 _ => body.replacen(&format!("{path}("), "timed_out_write(", 1),
             };
             flips(

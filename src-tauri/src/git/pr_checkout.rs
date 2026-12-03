@@ -1894,11 +1894,24 @@ mod tests {
     /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
     /// `label` names the fn, so a body that does not parse panics naming it.
     fn appended(label: &str, body: &str, stmt: &str) -> String {
-        let tail = Scan::body(label, body)
+        match Scan::body(label, body).stmts().last() {
+            Some(last) if !last.has_semi() => {
+                let end = last.at().end;
+                format!("{};{}\n{stmt};", &body[..end], &body[end..])
+            }
+            _ => format!("{body}\n{stmt};"),
+        }
+    }
+
+    /// A tail followed by a line comment takes its `;` at the tail's own end.
+    #[test]
+    fn appended_closes_a_commented_tail() {
+        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
+        let last = Scan::body("t", &out)
             .stmts()
             .last()
-            .is_some_and(|last| !last.has_semi());
-        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+            .map(|l| l.src().to_string());
+        assert_eq!(last.as_deref(), Some("b();"), "{out}");
     }
 
     /// `check` holds on the open text of `scan` edited to `mutant` no longer, and names `clause`.
@@ -1948,7 +1961,7 @@ mod tests {
                 let arms = s
                     .nodes()
                     .kind(Kind::Arm)
-                    .filter(|a| a.text().starts_with(&format!("{} =>", tokens(pattern))));
+                    .filter(|a| a.pat() == Some(tokens(pattern)));
                 if arms.len() != 1 {
                     return Err(format!("one {pattern} arm"));
                 }
@@ -1964,6 +1977,27 @@ mod tests {
                 if !looks_up {
                     return Err(format!("{pattern} arm calls its lookup"));
                 }
+            }
+            // The first `match forge` holds exactly the three unguarded arms, in order, so no
+            // earlier or guarded arm can take a provider's value.
+            let mut matches: Vec<_> = s
+                .nodes()
+                .kind(Kind::Match)
+                .filter(|m| m.expr().is_some_and(|e| e.is("forge")))
+                .iter()
+                .collect();
+            matches.sort_by_key(|m| m.at().start);
+            let Some(m) = matches.first() else {
+                return Err("no `match forge`".into());
+            };
+            let mut arms: Vec<_> = s.nodes().kind(Kind::Arm).within(m).iter().collect();
+            arms.sort_by_key(|a| a.at().start);
+            let pats: Vec<_> = arms.iter().map(|a| a.pat()).collect();
+            if pats != ["\"GitLab\"", "\"Bitbucket\"", "_"].map(|p| Some(tokens(p))) {
+                return Err("the `match forge` arms are not \"GitLab\", \"Bitbucket\", _".into());
+            }
+            if arms.iter().any(|a| a.guard().is_some()) {
+                return Err("a guarded arm in the `match forge`".into());
             }
             Ok(())
         };
@@ -1983,6 +2017,26 @@ mod tests {
             "_ arm calls its lookup",
         );
         let literal = |call: &str| call.replacen("number", "1", 1);
+        // The lookup call with `from`'s path replaced by `to`, found by span, so a comment or
+        // a wrap inside the call never decides a swap.
+        let respell = |text: &str, from: &str, to: &str| -> String {
+            let path = &from[..from.find('(').expect("a call")];
+            let at = Scan::body(label, text)
+                .nodes()
+                .kind(Kind::Call)
+                .filter(|c| c.path() == path)
+                .expect_one()
+                .at();
+            format!("{}{to}{}", &text[..at.start], &text[at.end..])
+        };
+        let commented = [gl, bb, gh].iter().fold(body.clone(), |text, call| {
+            respell(&text, call, &call.replacen("number", "/* n */ number", 1))
+        });
+        assert_eq!(
+            ok(&Scan::body(label, &commented)),
+            Ok(()),
+            "{label}: commented lookups"
+        );
         let swaps = [
             (gl.to_string(), bb.to_string(), on_gl),
             (bb.to_string(), gl.to_string(), on_bb),
@@ -1991,22 +2045,56 @@ mod tests {
             (bb.to_string(), literal(bb), on_bb),
             (gh.to_string(), literal(gh), on_gh),
         ];
-        for (from, to, clause) in swaps {
-            let mutant = body.replacen(&from, &to, 1);
-            flips(&ok, &scan, &mutant, &format!("{from} -> {to}"), clause);
+        for base in [&body, &commented] {
+            for (from, to, clause) in &swaps {
+                let mutant = respell(base, from, to);
+                flips(&ok, &scan, &mutant, &format!("{from} -> {to}"), clause);
+            }
         }
-        let crossed = body
-            .replacen(gl, "@@", 1)
-            .replacen(bb, gl, 1)
-            .replacen("@@", bb, 1);
-        let renamed = body.replacen("gitlab::mr_checkout_source(", "gitlab::other(", 1);
+        // The other lookup mutants are built from the calls' spans too.
+        let call = |from: &str| {
+            let path = &from[..from.find('(').expect("a call")];
+            scan.nodes()
+                .kind(Kind::Call)
+                .filter(|c| c.path() == path)
+                .expect_one()
+        };
+        let (gl_at, bb_at) = (call(gl).at(), call(bb).at());
+        assert!(
+            gl_at.end <= bb_at.start,
+            "{label}: the GitLab lookup comes first"
+        );
+        let crossed = format!(
+            "{}{}{}{}{}",
+            &body[..gl_at.start],
+            &body[bb_at.clone()],
+            &body[gl_at.end..bb_at.start],
+            &body[gl_at.clone()],
+            &body[bb_at.end..]
+        );
+        let renamed = respell(
+            &body,
+            gl,
+            &gl.replacen("gitlab::mr_checkout_source(", "gitlab::other(", 1),
+        );
+        let under_q = {
+            let c = call(gl);
+            let awaited = c.chain()[0].at();
+            assert_eq!(&body[awaited.end - "await".len()..awaited.end], "await");
+            format!("{}{gl}?{}", &body[..gl_at.start], &body[awaited.end..])
+        };
         let gl_arm = scan
             .nodes()
             .kind(Kind::Arm)
-            .filter(|a| a.text().starts_with("\"GitLab\" =>"))
+            .filter(|a| a.pat() == Some(tokens("\"GitLab\"")))
             .first()
             .unwrap_or_else(|| panic!("{label}: no GitLab arm"))
             .at();
+        let guarded_ahead = format!(
+            "{}f if f == \"GitLab\" => {bb}.await,\n        {}",
+            &body[..gl_arm.start],
+            &body[gl_arm.start..]
+        );
         let block = format!(
             "{}\"GitLab\" => {{\n    let _ = {gl}.await;\n    {bb}.await\n}}{}",
             &body[..gl_arm.start],
@@ -2016,32 +2104,37 @@ mod tests {
             (
                 "a guarded GitLab arm",
                 body.replacen("\"GitLab\" =>", "\"GitLab\" if true =>", 1),
-                "one \"GitLab\" arm",
+                "a guarded arm in the `match forge`",
             ),
             (
                 "a guarded Bitbucket arm",
                 body.replacen("\"Bitbucket\" =>", "\"Bitbucket\" if true =>", 1),
-                "one \"Bitbucket\" arm",
+                "a guarded arm in the `match forge`",
             ),
             (
                 "a guarded fallback arm",
                 body.replacen("_ =>", "_ if true =>", 1),
-                "one _ arm",
+                "a guarded arm in the `match forge`",
+            ),
+            (
+                "a guarded catch-all naming GitLab ahead of the plain arm",
+                guarded_ahead,
+                "the `match forge` arms are not \"GitLab\", \"Bitbucket\", _",
             ),
             ("an awaited lookup ahead of another value", block, on_gl),
             (
                 "a lookup under `?`",
-                body.replacen(&format!("{gl}.await"), &format!("{gl}?"), 1),
+                under_q,
                 on_gl,
             ),
             (
                 "another crate path",
-                body.replacen(gl, &gl.replacen("forge::", "other::", 1), 1),
+                respell(&body, gl, &gl.replacen("forge::", "other::", 1)),
                 on_gl,
             ),
             (
                 "a path ending in the lookup's whole path",
-                body.replacen(gl, &format!("x::{gl}"), 1),
+                respell(&body, gl, &format!("x::{gl}")),
                 on_gl,
             ),
             ("the GitLab and Bitbucket calls crossed", crossed, on_gl),

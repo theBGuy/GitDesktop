@@ -4798,11 +4798,24 @@ mod attach_tests {
     /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first,
     /// so the result parses either way.
     fn appended(label: &str, body: &str, stmt: &str) -> String {
-        let tail = Scan::body(label, body)
+        match Scan::body(label, body).stmts().last() {
+            Some(last) if !last.has_semi() => {
+                let end = last.at().end;
+                format!("{};{}\n{stmt};", &body[..end], &body[end..])
+            }
+            _ => format!("{body}\n{stmt};"),
+        }
+    }
+
+    /// A tail followed by a line comment takes its `;` at the tail's own end.
+    #[test]
+    fn appended_closes_a_commented_tail() {
+        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
+        let last = Scan::body("t", &out)
             .stmts()
             .last()
-            .is_some_and(|last| !last.has_semi());
-        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+            .map(|l| l.src().to_string());
+        assert_eq!(last.as_deref(), Some("b();"), "{out}");
     }
 
     /// The first call of `names[0]`, then each later name at its earliest name position over
@@ -6169,13 +6182,24 @@ mod attach_tests {
             ),
             "create_issue_in: a swapped noun must flip"
         );
-        // rustfmt's one-argument-per-line form of the same call, built from the real body.
-        let call = scan.calls("created_ref").expect_first();
-        let args: Vec<_> = call.args().iter().collect();
-        let lines: String = args.iter().map(|a| format!("\n    {},", a.src())).collect();
-        let (first, last) = (args[0].at().start, args[args.len() - 1].at().end);
-        let respelled = format!("{}{lines}\n{}", &mr[..first], &mr[last..]);
+        // rustfmt's one-argument-per-line form of the same call, built from the real body and
+        // closed at the call's own `)`, so a body already in that form respells to itself.
+        let respell = |text: &str| -> String {
+            let s = Scan::body(name, text);
+            let call = s.calls("created_ref").expect_first();
+            let args: Vec<_> = call.args().iter().collect();
+            let lines: String = args.iter().map(|a| format!("\n    {},", a.src())).collect();
+            let start = call.at().start;
+            let open = start + text[start..].find('(').expect("the call opens") + 1;
+            format!("{}{lines}\n{}", &text[..open], &text[call.at().end - 1..])
+        };
+        let respelled = respell(&mr);
         assert_ne!(respelled, mr);
+        assert_eq!(
+            respell(&respelled),
+            respelled,
+            "create_mr: a one-argument-per-line reader must respell to itself"
+        );
         for body in [&mr, &respelled] {
             assert!(
                 named(&Scan::body(name, body), mr_landed, "merge request", "true"),
@@ -6204,7 +6228,9 @@ mod attach_tests {
         }
         // The first reader in reach is the one read: an earlier method-form or longer-named one
         // ahead of the reader's statement flips it, right arguments and all.
-        let reader_at = call
+        let reader_at = scan
+            .calls("created_ref")
+            .expect_first()
             .stmt()
             .unwrap_or_else(|| panic!("{name}: the reader has no statement"))
             .at()
@@ -6489,7 +6515,7 @@ mod attach_tests {
                         && c.arg(2).is_some_and(|a| a.is("true"))
                 }),
             ];
-            // The upload's own `?` is an arm's whole body.
+            // The upload's own `?` is the whole body of the unguarded `Some(s)` arm.
             fn arm_of(n: Node<'_>) -> Option<Node<'_>> {
                 n.parent()
                     .filter(|a| a.kind() == Kind::Arm && a.body() == Some(n))
@@ -6498,7 +6524,10 @@ mod attach_tests {
                 .calls("upload_and_rewrite")
                 .first()
                 .and_then(|c| c.chain().last().copied())
-                .is_some_and(|t| arm_of(t).is_some());
+                .is_some_and(|t| {
+                    arm_of(t)
+                        .is_some_and(|a| a.pat() == Some(tokens("Some(s)")) && a.guard().is_none())
+                });
             // The POST's and the reader's own Try is its Local's whole initializer.
             let ends_local = |c: Option<Node>| {
                 c.and_then(|c| c.chain().last().copied()).is_some_and(|t| {
@@ -6540,25 +6569,34 @@ mod attach_tests {
             flips(&wrapped),
             "a `?` closing a block around the push must flip"
         );
-        for (what, from, to) in [
+        let wrapped_in_match: [(&str, &[(&str, &str)]); 2] = [
             (
                 "a POST wrapped in a match",
-                ".map_err(mr_post_error)?;\n    let created",
-                ".map_err(mr_post_error)? {\n        out if out.stdout_lossy().is_empty() => {\n            \
-                 return Err(AppError::Glab(\"empty reply\".into()))\n        }\n        out => out,\n    };\n    \
-                 let created",
+                &[
+                    (
+                        ".map_err(mr_post_error)?;\n    let created",
+                        ".map_err(mr_post_error)? {\n        out if out.stdout_lossy().is_empty() => {\n            \
+                         return Err(AppError::Glab(\"empty reply\".into()))\n        }\n        out => out,\n    };\n    \
+                         let created",
+                    ),
+                    ("let out = glab_write_fields(", "let out = match glab_write_fields("),
+                ],
             ),
             (
                 "a reader wrapped in a match",
-                "let created = created_ref(&out.stdout_lossy(), \"merge request\", true)?;",
-                "let created = match created_ref(&out.stdout_lossy(), \"merge request\", true)? { c => c };",
+                &[(
+                    "let created = created_ref(&out.stdout_lossy(), \"merge request\", true)?;",
+                    "let created = match created_ref(&out.stdout_lossy(), \"merge request\", true)? { c => c };",
+                )],
             ),
-        ] {
-            let mut mutant = mr.replacen(from, to, 1);
-            if what.starts_with("a POST") {
-                mutant = mutant.replacen("let out = glab_write_fields(", "let out = match glab_write_fields(", 1);
+        ];
+        for (what, edits) in wrapped_in_match {
+            let mut mutant = mr.clone();
+            for (from, to) in edits {
+                let next = mutant.replacen(from, to, 1);
+                assert_ne!(next, mutant, "{what}: {from}");
+                mutant = next;
             }
-            assert_ne!(mutant, mr, "{what}");
             assert!(flips(&mutant), "{what} must flip");
         }
         let push_text = mr[push_at.clone()].trim_end_matches(';').to_string();
@@ -6596,6 +6634,46 @@ mod attach_tests {
             flips(&tail_value),
             "an upload in its arm block's tail must flip"
         );
+        // The upload arm's pattern, from the arm's start to the end of the head before its `=>`.
+        let arm = scan
+            .nodes()
+            .kind(Kind::Arm)
+            .filter(|a| {
+                a.pat() == Some(tokens("Some(s)"))
+                    && !scan.reach("upload_and_rewrite").within(a).is_empty()
+            })
+            .expect_one()
+            .at();
+        let pat_end = arm.start
+            + mr[arm.start..][..mr[arm.start..].find("=>").unwrap()]
+                .trim_end()
+                .len();
+        // Each mutant's arm as spliced: the upload pattern guarded, or the other pattern bare.
+        let guarded_arm: fn(&Node) -> bool =
+            |a| a.pat() == Some(tokens("Some(s)")) && a.guard().is_some_and(|g| g.is("!draft"));
+        let other_arm: fn(&Node) -> bool =
+            |a| a.pat() == Some(tokens("Some(_)")) && a.guard().is_none();
+        for (what, mutant, landed) in [
+            (
+                "a guarded upload arm",
+                format!("{} if !draft{}", &mr[..pat_end], &mr[pat_end..]),
+                guarded_arm,
+            ),
+            (
+                "another upload pattern",
+                format!("{}Some(_){}", &mr[..arm.start], &mr[pat_end..]),
+                other_arm,
+            ),
+        ] {
+            assert_ne!(mutant, mr, "{what}");
+            let spliced = Scan::body(scan.label(), &mutant);
+            let arms = spliced.nodes().kind(Kind::Arm);
+            assert!(
+                arms.iter().any(|a| landed(&a)),
+                "{what}: the arm as spliced"
+            );
+            assert!(flips(&mutant), "{what} must flip");
+        }
         let push = scan
             .reach(PUSH)
             .expect_first()
@@ -7884,6 +7962,20 @@ mod attach_tests {
         callers
     }
 
+    /// `text` (one fn, as `Scan::body` reads it) with its first `timed_out_write` callee's
+    /// name respelled `to`, found by node so a quoted or commented spelling never takes it.
+    fn respell_first_map(text: &str, to: &str) -> String {
+        let name = "timed_out_write";
+        let at = Scan::body("map", text)
+            .paths(name)
+            .filter(|p| p.is_callee())
+            .iter()
+            .map(|p| p.at().end - name.len())
+            .min()
+            .expect("a `timed_out_write` call");
+        format!("{}{to}{}", &text[..at], &text[at + name.len()..])
+    }
+
     /// A timed-out GitLab write says it may have landed: the helper maps its one run
     /// once, and each of its callers passes exactly its own write kind.
     #[test]
@@ -7901,7 +7993,7 @@ mod attach_tests {
             "{}: its run is not mapped once\n{helper}",
             helper_scan.label()
         );
-        let deleted = helper.replacen("timed_out_write(", "mapped(", 1);
+        let deleted = respell_first_map(&helper, "mapped");
         assert!(
             !mapped(&Scan::body("glab_write_fields", &deleted)),
             "the delete control must flip"
@@ -8417,7 +8509,7 @@ mod attach_tests {
             "{}: its run is not mapped once\n{helper}",
             helper_scan.label()
         );
-        let unmapped = helper.replacen("timed_out_write(", "mapped(", 1);
+        let unmapped = respell_first_map(&helper, "mapped");
         assert!(
             !mapped(&Scan::body("glab_write", &unmapped)),
             "a deleted helper map must flip"
@@ -8620,8 +8712,8 @@ mod attach_tests {
             }) else {
                 return false;
             };
-            // The restore is a statement of the guarding `if`'s THEN block, and the guard is
-            // that `if`'s whole condition or a part of it.
+            // The restore is a statement of the guarding `if`'s THEN block, whose condition is
+            // exactly `added_viewer && <guard>`.
             unseen_before
                 && g.at().start < r.at().start
                 && r.parent()
@@ -8630,7 +8722,7 @@ mod attach_tests {
                         owner.kind() == Kind::If
                             && owner.body() == Some(block)
                             && owner.cond().is_some_and(|c| {
-                                c == g || s.nodes().within(&c).iter().any(|n| n == g)
+                                c.is(&format!("added_viewer && {guard}")) && c.rhs() == Some(g)
                             })
                     })
         };
@@ -8674,14 +8766,47 @@ mod attach_tests {
             !guarded(&Scan::body("request_changes_mr", &moved)),
             "a guard on the earlier restore must flip"
         );
+        // The guarding condition respelled by its span and its operands' spans.
+        let cond = scan
+            .nodes()
+            .kind(Kind::If)
+            .filter(|i| {
+                i.cond()
+                    .is_some_and(|c| c.is(&format!("added_viewer && {guard}")))
+            })
+            .expect_one()
+            .cond()
+            .unwrap();
+        assert_eq!(
+            cond.kind(),
+            Kind::Binary,
+            "the guarding condition is an `&&`"
+        );
+        let (lhs, rhs) = (cond.lhs().unwrap(), cond.rhs().unwrap());
         let opened = format!("if added_viewer && {guard} {{");
-        let only_guard = body.replacen(&opened, &format!("if {guard} {{"), 1);
-        assert_ne!(only_guard, body);
-        let only_guard_scan = Scan::body("request_changes_mr", &only_guard);
+        // Each splice lands as an If's whole condition.
+        let cond_is = |text: &str, want: &str| {
+            Scan::body("request_changes_mr", text)
+                .nodes()
+                .kind(Kind::If)
+                .iter()
+                .any(|i| i.cond().is_some_and(|c| c.is(want)))
+        };
+        let only_guard = spliced(&body, cond.at(), rhs.src());
         assert!(
-            guarded(&only_guard_scan),
-            "{}: the guard as the whole condition must hold",
-            only_guard_scan.label()
+            cond_is(&only_guard, rhs.src()),
+            "the guard alone is a condition"
+        );
+        assert!(
+            !guarded(&Scan::body("request_changes_mr", &only_guard)),
+            "the guard as the whole condition must flip"
+        );
+        let joined = format!("{} || {}", lhs.src(), rhs.src());
+        let either = spliced(&body, cond.at(), &joined);
+        assert!(cond_is(&either, &joined), "the `||` join is a condition");
+        assert!(
+            !guarded(&Scan::body("request_changes_mr", &either)),
+            "the guard joined with `||` must flip"
         );
         let in_else = body.replacen(&opened, &format!("{} }} else {{", opened), 1);
         assert_ne!(in_else, body);
@@ -16967,11 +17092,24 @@ mod tests {
 
     /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
     fn appended(label: &str, body: &str, stmt: &str) -> String {
-        let tail = Scan::body(label, body)
+        match Scan::body(label, body).stmts().last() {
+            Some(last) if !last.has_semi() => {
+                let end = last.at().end;
+                format!("{};{}\n{stmt};", &body[..end], &body[end..])
+            }
+            _ => format!("{body}\n{stmt};"),
+        }
+    }
+
+    /// A tail followed by a line comment takes its `;` at the tail's own end.
+    #[test]
+    fn appended_closes_a_commented_tail() {
+        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
+        let last = Scan::body("t", &out)
             .stmts()
             .last()
-            .is_some_and(|last| !last.has_semi());
-        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+            .map(|l| l.src().to_string());
+        assert_eq!(last.as_deref(), Some("b();"), "{out}");
     }
 
     /// `body` with the bytes at `at` replaced by `with`: a mutation builder.
@@ -17103,9 +17241,10 @@ mod tests {
                 .filter(|a| {
                     a.is("[\"api\", \"--method\", \"PUT\", &endpoint, \"-f\", &state_arg]")
                         && a.parent().is_some_and(|r| {
-                            // A shared borrow: the array directly follows its `&`, no `mut`.
+                            // A shared borrow of the array itself, compared by tokens: no
+                            // `mut`, and a comment inside it changes nothing.
                             r.kind() == Kind::Reference
-                                && a.at().start == r.at().start + 1
+                                && r.is("&[\"api\", \"--method\", \"PUT\", &endpoint, \"-f\", &state_arg]")
                                 && r.parent().is_some_and(|c| {
                                     matches!(c.kind(), Kind::Call | Kind::MethodCall)
                                         && c.args().iter().any(|x| x == r)
@@ -17143,6 +17282,33 @@ mod tests {
             ],
             pinned,
         );
+        // The argv's borrow respelled by span: the write's fn scan sits at `fn_at` in `src`.
+        let fn_scan = Scan::of_fn("forge/gitlab.rs", &src, "set_issue_state");
+        let fn_at = src.find("async fn set_issue_state(").unwrap() + "async ".len();
+        assert!(src[fn_at..].starts_with(fn_scan.text()));
+        let argv = fn_scan
+            .nodes()
+            .kind(Kind::Array)
+            .filter(|a| a.is("[\"api\", \"--method\", \"PUT\", &endpoint, \"-f\", &state_arg]"))
+            .expect_one();
+        let r = argv.parent().unwrap();
+        assert_eq!(r.kind(), Kind::Reference, "the argv's parent is its borrow");
+        let r = r.at();
+        let borrow = |to: &str| format!("{}{to}{}", &src[..fn_at + r.start], &src[fn_at + r.end..]);
+        let commented = borrow(&format!("& /* shared */ {}", argv.src()));
+        assert_ne!(commented, src);
+        assert!(
+            pinned(&commented),
+            "a comment inside the shared borrow must hold"
+        );
+        // The argv handed to the write unborrowed, or borrowed mutably.
+        for (what, mutant) in [
+            ("unborrowed", borrow(argv.src())),
+            ("mutably borrowed", borrow(&format!("&mut {}", argv.src()))),
+        ] {
+            assert_ne!(mutant, src, "{what}");
+            assert!(!pinned(&mutant), "mutant passed: {what}");
+        }
         assert_mutants_fail(
             &src,
             "async fn set_issue_state(",
@@ -17162,9 +17328,6 @@ mod tests {
                     "Ok(gl_issue_is_closed(&out.stdout_lossy()).ok()).map(|_| None)\n}",
                 ),
                 ("state_event={event}", "state_event=close"),
-                // The argv handed to the write unborrowed, or borrowed mutably.
-                ("&[\"api\", \"--method\"", "[\"api\", \"--method\""),
-                ("&[\"api\", \"--method\"", "&mut [\"api\", \"--method\""),
                 // The argv as the last argument of a wrapper call, not followed by the outcome.
                 (
                     "&[\"api\", \"--method\", \"PUT\", &endpoint, \"-f\", &state_arg],",

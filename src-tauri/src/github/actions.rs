@@ -1707,11 +1707,24 @@ mod tests {
     /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
     /// `label` names the fn, so a body that does not parse panics naming it.
     fn appended(label: &str, body: &str, stmt: &str) -> String {
-        let tail = Scan::body(label, body)
+        match Scan::body(label, body).stmts().last() {
+            Some(last) if !last.has_semi() => {
+                let end = last.at().end;
+                format!("{};{}\n{stmt};", &body[..end], &body[end..])
+            }
+            _ => format!("{body}\n{stmt};"),
+        }
+    }
+
+    /// A tail followed by a line comment takes its `;` at the tail's own end.
+    #[test]
+    fn appended_closes_a_commented_tail() {
+        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
+        let last = Scan::body("t", &out)
             .stmts()
             .last()
-            .is_some_and(|last| !last.has_semi());
-        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+            .map(|l| l.src().to_string());
+        assert_eq!(last.as_deref(), Some("b();"), "{out}");
     }
 
     /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
@@ -1827,13 +1840,42 @@ mod tests {
         }
         let label = scan.label();
         let body = open_text(&scan);
-        let annotated = body.replacen("let run = if", "let run: _ = if", 1);
-        assert_ne!(annotated, body);
-        assert_eq!(
-            wired(&Scan::body(label, &annotated)),
-            Err("no-inputs arm".to_string()),
-            "{label}: an annotated `let run` must flip"
-        );
+        // The `let run` bound to the If, by its node: its `=` and the pattern's end before it.
+        let run_eq = |text: &str| {
+            let s = Scan::body(label, text);
+            let l = s
+                .nodes()
+                .kind(Kind::Local)
+                .filter(|l| {
+                    l.expr().is_some_and(|i| {
+                        i.kind() == Kind::If && i.cond().is_some_and(|c| c.is("inputs.is_empty()"))
+                    })
+                })
+                .expect_one();
+            let eq = l.at().start + l.src().find('=').expect("a `let` with an initializer");
+            (
+                l.at().start + l.src()[..eq - l.at().start].trim_end().len(),
+                eq,
+            )
+        };
+        let annotate = |text: &str| {
+            let (pat_end, _) = run_eq(text);
+            format!("{}: _{}", &text[..pat_end], &text[pat_end..])
+        };
+        // The initializer on the line after the `=` holds, and its annotation still flips.
+        let (_, eq) = run_eq(&body);
+        let reflowed = format!("{}=\n        {}", &body[..eq], body[eq + 1..].trim_start());
+        assert_ne!(reflowed, body);
+        assert_eq!(wired(&Scan::body(label, &reflowed)), Ok(()), "{label}");
+        for base in [&body, &reflowed] {
+            let annotated = annotate(base);
+            assert_ne!(&annotated, base);
+            assert_eq!(
+                wired(&Scan::body(label, &annotated)),
+                Err("no-inputs arm".to_string()),
+                "{label}: an annotated `let run` must flip"
+            );
+        }
         const PLAIN_RUN: &str = "run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)";
         const JSON: &str = "let json = workflow_inputs_json(&inputs);";
         const STDIN_RUN: &str =

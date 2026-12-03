@@ -3081,11 +3081,24 @@ mod tests {
     /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
     /// `label` names the fn, so a body that does not parse panics naming it.
     fn appended(label: &str, body: &str, stmt: &str) -> String {
-        let tail = Scan::body(label, body)
+        match Scan::body(label, body).stmts().last() {
+            Some(last) if !last.has_semi() => {
+                let end = last.at().end;
+                format!("{};{}\n{stmt};", &body[..end], &body[end..])
+            }
+            _ => format!("{body}\n{stmt};"),
+        }
+    }
+
+    /// A tail followed by a line comment takes its `;` at the tail's own end.
+    #[test]
+    fn appended_closes_a_commented_tail() {
+        let out = appended("t", "fn f() -> u8 {\n    a();\n    g() // tail", "b()");
+        let last = Scan::body("t", &out)
             .stmts()
             .last()
-            .is_some_and(|last| !last.has_semi());
-        format!("{body}{}\n{stmt};", if tail { ";" } else { "" })
+            .map(|l| l.src().to_string());
+        assert_eq!(last.as_deref(), Some("b();"), "{out}");
     }
 
     /// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
@@ -3205,6 +3218,18 @@ mod tests {
             if !clear {
                 return Err("no exit before the send".into());
             }
+            // Each construction is the one argument of `on_event.send(..)`.
+            let sent = built.iter().all(|b| {
+                b.parent().is_some_and(|m| {
+                    m.kind() == Kind::MethodCall
+                        && m.is_named("send")
+                        && m.receiver().is_some_and(|r| r.is("on_event"))
+                        && m.args().len() == 1
+                })
+            });
+            if !sent {
+                return Err("a construction not sent through `on_event.send`".into());
+            }
             Ok(())
         };
         if let Err(clause) = enclosed(&scan) {
@@ -3287,7 +3312,37 @@ mod tests {
             moved.src(),
             &body[m.end..]
         );
+        let first_built = built
+            .iter()
+            .min_by_key(|n| n.at().start)
+            .unwrap_or_else(|| panic!("{label}: no construction"));
+        let send_at = first_built
+            .parent()
+            .unwrap_or_else(|| panic!("{label}: the construction has a parent"))
+            .at();
+        let unsent = format!(
+            "{}{}{}",
+            &body[..send_at.start],
+            first_built.src(),
+            &body[send_at.end..]
+        );
+        let wrapped_send = format!(
+            "{}std::convert::identity({}){}",
+            &body[..send_at.start],
+            first_built.src(),
+            &body[send_at.end..]
+        );
         for (what, mutant, clause) in [
+            (
+                "a construction built and dropped",
+                unsent,
+                "a construction not sent through `on_event.send`",
+            ),
+            (
+                "a construction handed to another call",
+                wrapped_send,
+                "a construction not sent through `on_event.send`",
+            ),
             (
                 "a return ahead of the success send",
                 returned,

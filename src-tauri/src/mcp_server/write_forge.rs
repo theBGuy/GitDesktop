@@ -2021,7 +2021,7 @@ impl GitDesktopMcp {
 mod tests {
     use super::super::CiId;
     use super::*;
-    use crate::source_scan::{Kind, Scan};
+    use crate::source_scan::{tokens, Kind, Scan};
     use rmcp::handler::server::wrapper::Parameters;
 
     #[test]
@@ -2870,7 +2870,9 @@ mod tests {
     fn created_warnings_are_wired_into_every_create_tool() {
         let source = include_str!("write_forge.rs");
         // A `return None` ahead of the first provider detection of any callee suffix (a method's
-        // name follows its receiver), and a plain mcp_pr_noun call; else the first unmet clause.
+        // name follows its receiver), the gate `if number != 0 { return None; }` as a body
+        // statement starting before that detection, and a plain mcp_pr_noun call; else the
+        // first unmet clause.
         // A detection (call or method) read by token shape panics on its receiver read (none
         // today), failing closed; a return read by token shape is an unstructured Return whose
         // `expr()` read panics, failing closed too.
@@ -2885,8 +2887,31 @@ mod tests {
                 .kind(Kind::Return)
                 .filter(|r| r.expr().is_some_and(|e| e.is("None")))
                 .first();
-            if known.zip(detect).is_none_or(|(r, d)| r.at().start >= d) {
+            let Some(detect) = known
+                .zip(detect)
+                .filter(|(r, d)| r.at().start < *d)
+                .map(|(_, d)| d)
+            else {
                 return Err("known number returns first".into());
+            };
+            let gate = s.stmts().filter(|st| {
+                st.expr().is_some_and(|i| {
+                    i.kind() == Kind::If
+                        && i.cond().is_some_and(|c| c.is("number != 0"))
+                        && i.else_body().is_none()
+                        && i.stmts().len() == 1
+                        && i.stmts().iter().all(|r| {
+                            r.expr().is_some_and(|e| {
+                                e.kind() == Kind::Return && e.expr().is_some_and(|v| v.is("None"))
+                            })
+                        })
+                })
+            });
+            let Some(gate) = gate.iter().map(|st| st.at().start).min() else {
+                return Err("no `if number != 0 { return None; }` body statement".into());
+            };
+            if gate >= detect {
+                return Err("the known-number gate follows a detection".into());
             }
             if s.calls("mcp_pr_noun").is_empty() {
                 return Err("noun from provider".into());
@@ -2899,7 +2924,36 @@ mod tests {
         }
         let body = open_text(&scan);
         let first = "known number returns first";
+        let gate_at = scan
+            .nodes()
+            .kind(Kind::If)
+            .filter(|i| i.cond().is_some_and(|c| c.is("number != 0")))
+            .expect_one()
+            .stmt()
+            .unwrap()
+            .at();
+        let detection_end = scan
+            .reach("detect_non_github")
+            .expect_one()
+            .stmt()
+            .unwrap()
+            .at()
+            .end;
         for (what, mutant, clause) in [
+            (
+                "the gate after the detection behind a guarded return",
+                ahead(
+                    &format!(
+                        "{}{}\n    {}{}",
+                        &body[..gate_at.start],
+                        &body[gate_at.end..detection_end],
+                        &body[gate_at.clone()],
+                        &body[detection_end..],
+                    ),
+                    "if repo.is_empty() { return None; }",
+                ),
+                "the known-number gate follows a detection",
+            ),
             (
                 "a detection ahead of the known number",
                 ahead(
@@ -2922,6 +2976,21 @@ mod tests {
                 "a return of something else",
                 body.replacen("return None;", "return Some(String::new());", 1),
                 first,
+            ),
+            (
+                "an inverted known-number test",
+                {
+                    let c = scan
+                        .nodes()
+                        .kind(Kind::If)
+                        .filter(|i| i.cond().is_some_and(|c| c.is("number != 0")))
+                        .expect_one()
+                        .cond()
+                        .unwrap()
+                        .at();
+                    format!("{}number == 0{}", &body[..c.start], &body[c.end..])
+                },
+                "no `if number != 0 { return None; }` body statement",
             ),
             (
                 "a binding instead of the return",
@@ -2974,8 +3043,12 @@ mod tests {
         holds(
             &early,
             &scan,
-            &ahead(&body, "(return None).detect_non_github(a);"),
-            "a return inside a detection's receiver",
+            &format!(
+                "{}\n    (return None).detect_non_github(a);{}",
+                &body[..gate_at.end],
+                &body[gate_at.end..],
+            ),
+            "a return inside a detection's receiver after the gate",
         );
         holds(
             &early,
@@ -3057,6 +3130,47 @@ mod tests {
                         return Err(format!("calls {c}"));
                     }
                 }
+                // With four callees, the match on `(target, on_github(repo).await)` holds exactly
+                // the four unguarded arms in order, each reaching its own callee and no other.
+                if let [pr_read, issue_read, pr_view, issue_view] = calls.as_slice() {
+                    let Some(m) = s
+                        .nodes()
+                        .kind(Kind::Match)
+                        .filter(|m| {
+                            m.expr()
+                                .is_some_and(|e| e.is("(target, on_github(repo).await)"))
+                        })
+                        .first()
+                    else {
+                        return Err("no match on `(target, on_github(repo).await)`".into());
+                    };
+                    let mut arms: Vec<_> = s.nodes().kind(Kind::Arm).within(&m).iter().collect();
+                    arms.sort_by_key(|a| a.at().start);
+                    let want = [
+                        ("(\"mr\", true)", pr_read),
+                        ("(\"mr\", false)", pr_view),
+                        ("(_, true)", issue_read),
+                        ("(_, false)", issue_view),
+                    ];
+                    if arms.len() != want.len() {
+                        return Err(format!("expected 4 match arms, found {}", arms.len()));
+                    }
+                    for (arm, (pat, own)) in arms.iter().zip(want) {
+                        if arm.pat() != Some(tokens(pat)) || arm.guard().is_some() {
+                            return Err(format!("no unguarded `{pat}` arm in its place"));
+                        }
+                        let Some(value) = arm.body() else {
+                            return Err(format!("the `{pat}` arm has no body"));
+                        };
+                        for c in &calls {
+                            if s.reach(c).within(&value).is_empty() == (c == own) {
+                                return Err(format!(
+                                    "the `{pat}` arm does not reach `{own}` alone"
+                                ));
+                            }
+                        }
+                    }
+                }
                 if let [read, fallback] = calls.as_slice() {
                     let branch = s
                         .nodes()
@@ -3133,6 +3247,54 @@ mod tests {
                     ),
                     format!("calls {c}"),
                 ));
+            }
+            if calls.len() == 4 {
+                let at = |c: &str| scan.calls(c).expect_one().at();
+                let (pr, issue) = (at("gh_pr_node_id"), at("gh_issue_node_id"));
+                assert!(
+                    pr.end <= issue.start,
+                    "{}: the PR read comes first",
+                    scan.label()
+                );
+                let first_arm = scan
+                    .nodes()
+                    .kind(Kind::Arm)
+                    .filter(|a| a.pat() == Some(tokens("(\"mr\", true)")))
+                    .expect_one()
+                    .at();
+                controls.extend([
+                    (
+                        "the two lean reads swapped".to_string(),
+                        format!(
+                            "{}{}{}{}{}",
+                            &body[..pr.start],
+                            &body[issue.clone()],
+                            &body[pr.end..issue.start],
+                            &body[pr.clone()],
+                            &body[issue.end..]
+                        ),
+                        "the `(\"mr\", true)` arm does not reach `gh_pr_node_id` alone".to_string(),
+                    ),
+                    (
+                        "a guarded first arm".to_string(),
+                        format!(
+                            "{}(\"mr\", true) if number > 0 => todo!(),\n        {}",
+                            &body[..first_arm.start],
+                            &body[first_arm.start..]
+                        ),
+                        "expected 4 match arms, found 5".to_string(),
+                    ),
+                    (
+                        "a guard on the first arm".to_string(),
+                        {
+                            let head = &body[first_arm.start..];
+                            let pat_end =
+                                first_arm.start + head[..head.find("=>").unwrap()].trim_end().len();
+                            format!("{} if number > 0{}", &body[..pat_end], &body[pat_end..])
+                        },
+                        "no unguarded `(\"mr\", true)` arm in its place".to_string(),
+                    ),
+                ]);
             }
             if let [read, fallback] = calls.as_slice() {
                 let (in_then, in_else) = (

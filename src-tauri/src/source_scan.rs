@@ -262,10 +262,11 @@ impl<'ast> Visit<'ast> for FnItems {
 /// The text of the first fn item named `name` (the one whose `fn` comes first), comment
 /// text removed: a line left with only white space is dropped, and one that kept code loses
 /// its trailing white space. A line that starts inside a literal and is led by `//` is
-/// dropped too. It runs from the `fn` keyword to just before the body's `}` (before that
-/// close's line when only white space leads it). Panics, led by `file`, with `index`'s
-/// refusals, when no fn item has that name, and when code follows the close on its line
-/// (a second fn there).
+/// dropped too when the literal goes on past it; when the literal closes on it, the bytes
+/// before its closing quote turn to spaces, so the text still parses. It runs from the
+/// `fn` keyword to just before the body's `}` (before that close's line when only white
+/// space leads it). Panics, led by `file`, with `index`'s refusals, when no fn item has
+/// that name, and when code follows the close on its line (a second fn there).
 pub(crate) fn fn_text(file: &str, source: &str, name: &str) -> String {
     carve(file, source, name).unwrap_or_else(|e| panic!("{e}"))
 }
@@ -288,10 +289,25 @@ fn carve(file: &str, source: &str, name: &str) -> Result<String, String> {
     for line in text[start..end].lines() {
         let range = at..at + line.len();
         at += line.len() + 1;
-        // Marker searches read this text, so a quoted `//`-led line must not supply one.
-        if lexed.class(range.start) == Lex::Literal && line.trim_start().starts_with("//") {
-            continue;
-        }
+        // Marker searches read this text, so a quoted `//`-led line must not supply one: a
+        // line inside a literal that goes on is dropped, and one where the literal closes
+        // keeps its closing quote and what follows, its quoted bytes blanked.
+        let blanked;
+        let line = if lexed.class(range.start) == Lex::Literal
+            && line.trim_start().starts_with("//")
+        {
+            let Some(code) = (range.start..=range.end).find(|&k| lexed.class(k) != Lex::Literal)
+            else {
+                continue;
+            };
+            let Some(quote) = text[range.start..code.min(range.end)].rfind('"') else {
+                continue;
+            };
+            blanked = " ".repeat(quote) + &line[quote..];
+            blanked.as_str()
+        } else {
+            line
+        };
         if range.clone().all(|k| lexed.class(k) != Lex::Comment) {
             lines.push(line.to_string());
             continue;
@@ -1136,11 +1152,15 @@ fn group_close(text: &str, toks: &[Tok], open: usize) -> usize {
     toks.len()
 }
 
-/// Past the `<..>` whose `<` is token `open`; the `>` of a `->` closes nothing.
+/// Past the `<..>` whose `<` is token `open`; the `>` of a `->` closes nothing, and a
+/// delimited group inside (a const argument's `{ 1 << 2 }`) is skipped whole.
 fn past_angles(text: &str, toks: &[Tok], open: usize) -> usize {
     let mut depth = 0usize;
-    for (k, token) in toks.iter().enumerate().skip(open) {
+    let mut k = open;
+    while k < toks.len() {
+        let token = &toks[k];
         match &text[token.at.clone()] {
+            "(" | "[" | "{" if token.shape == Shape::Delim => k = group_close(text, toks, k),
             "<" => depth += 1,
             ">" if !(toks[k - 1].shape == Shape::Joint && &text[toks[k - 1].at.clone()] == "-") => {
                 depth -= 1;
@@ -1150,6 +1170,7 @@ fn past_angles(text: &str, toks: &[Tok], open: usize) -> usize {
             }
             _ => {}
         }
+        k += 1;
     }
     toks.len()
 }
@@ -1295,11 +1316,13 @@ fn past_turbofish(trees: &[TokenTree], at: usize) -> usize {
     {
         return at;
     }
-    past_tree_angles(trees, at + 2)
+    // An unclosed `::<` runs to the end, where `turbofish_parts`' parse refuses it.
+    past_tree_angles(trees, at + 2).unwrap_or(trees.len())
 }
 
-/// Past the `<..>` whose `<` is at `at`; a `>` of `->` closes nothing.
-fn past_tree_angles(trees: &[TokenTree], at: usize) -> usize {
+/// Past the `<..>` whose `<` is at `at`, or None when it never closes; a `>` of `->`
+/// closes nothing.
+fn past_tree_angles(trees: &[TokenTree], at: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (k, tree) in trees.iter().enumerate().skip(at) {
         match tree {
@@ -1309,13 +1332,13 @@ fn past_tree_angles(trees: &[TokenTree], at: usize) -> usize {
             {
                 depth -= 1;
                 if depth == 0 {
-                    return k + 1;
+                    return Some(k + 1);
                 }
             }
             _ => {}
         }
     }
-    trees.len()
+    None
 }
 
 /// Macro input that parses as comma-separated expressions, none of them `_` or syn's
@@ -2295,8 +2318,14 @@ impl Walk<'_> {
                     }
                 }
             }
-            // A tuple index; `x.0.1` lexes its members as the one float literal `0.1`.
-            Some(TokenTree::Literal(index)) => {
+            // A tuple index; `x.0.1` lexes its members as the one float literal `0.1`. Any
+            // other literal after the dot is left to the walk, which reads it as a literal.
+            Some(TokenTree::Literal(index))
+                if matches!(
+                    syn::Lit::new(index.clone()),
+                    syn::Lit::Int(_) | syn::Lit::Float(_)
+                ) =>
+            {
                 let (text, at) = (self.text, index.span().byte_range());
                 let mut end = at.start;
                 for member in text[at].split('.') {
@@ -2463,7 +2492,7 @@ impl Walk<'_> {
     /// follows an operator or leads another closure's body splits nothing;
     /// a comma while another `<` of the slot is unclosed refuses the scan, since that `<`
     /// may be a comparison or a type's generics (`x as M<A, B>`) and a wrong guess would
-    /// shift every later position.
+    /// shift every later position. A slot-leading `<` that never closes refuses it too.
     fn arg_slots<'t>(
         &self,
         trees: &'t [TokenTree],
@@ -2501,7 +2530,9 @@ impl Walk<'_> {
                     k + 1
                 }
                 TokenTree::Punct(p) if p.as_char() == '<' && k == start => {
-                    past_tree_angles(trees, k)
+                    past_tree_angles(trees, k).unwrap_or_else(|| {
+                        self.refuse_args(args, call, "holds a `<` that never closes")
+                    })
                 }
                 TokenTree::Punct(p) if p.as_char() == '<' && !is_punct(trees.get(k + 1), '=') => {
                     open += 1;
@@ -4431,12 +4462,20 @@ fn planted() {}
         );
         let msg = panic_text(|| Scan::file("x.rs", "fn f() {\n    g(\n}\n"));
         assert_eq!(msg, "x.rs: unmatched `}` on line 3");
-        // a raw fn scan keeps the quoted `//`-led line that `fn_text` drops; a carve that
-        // lost the line holding the closing quote is refused
+        // `fn_text` keeps the close of a quoted `//`-led line, its quoted bytes blanked, so
+        // the carve still parses; a `//`-led line inside a literal that goes on is dropped
         let source = "fn f() {\n    let s = \"a\n// b\";\n    g(s);\n}\n";
         assert_eq!(Scan::of_fn("x.rs", source, "f").calls("g").len(), 1);
-        let msg = panic_text(|| Scan::body("x.rs: f", &fn_text("x.rs", source, "f")));
-        assert_eq!(msg, "x.rs: f: unterminated string opened on line 2");
+        let carved = fn_text("x.rs", source, "f");
+        assert_eq!(carved, "fn f() {\n    let s = \"a\n    \";\n    g(s);");
+        assert_eq!(Scan::body("x.rs: f", &carved).calls("g").len(), 1);
+        let raw = "fn f() {\n    let s = r#\"a\n// b\n  // c\"# ; // d\n    g(s);\n}\n";
+        let carved = fn_text("x.rs", raw, "f");
+        assert_eq!(
+            carved,
+            "fn f() {\n    let s = r#\"a\n      \"# ;\n    g(s);"
+        );
+        assert_eq!(Scan::body("x.rs: f", &carved).calls("g").len(), 1);
         let msg = panic_text(|| Scan::body("b", "struct S;\nfn f() {"));
         assert_eq!(msg, "b: line 1: not one fn but 2 items");
     }
@@ -4535,6 +4574,19 @@ fn planted() {}
         assert_eq!(found("X::"), ["w::X::", "X::", "X::A"]);
         assert_eq!(found("X::A"), ["X::A"]);
         assert!(found("f::").is_empty());
+        // a const argument's group is skipped whole: its `<` and `>` open and close nothing
+        let consts = "fn t() {\n    Factory::<{ 1 << 2 }>::open();\n    Foo::<{ N > 1 }>::open();\n    Vec::<Vec<u8>>::new();\n}\n";
+        let scan = Scan::file("t", consts);
+        let found = |needle: &str| -> Vec<&str> {
+            scan.idents(needle)
+                .iter()
+                .map(|at| &consts[at.clone()])
+                .collect()
+        };
+        assert_eq!(found("Factory::open"), ["Factory::<{ 1 << 2 }>::open"]);
+        assert_eq!(found("Foo::open"), ["Foo::<{ N > 1 }>::open"]);
+        assert_eq!(found("Vec::new"), ["Vec::<Vec<u8>>::new"]);
+        assert_eq!(found("N"), ["N"]);
     }
 
     /// A token-shape path or method call reads its turbofish's generic arguments for their
@@ -4584,6 +4636,7 @@ fn planted() {}
         for (code, path) in [
             ("m!(@ f::<a b>());", "f"),
             ("m!(@ a::f::<a b>!());", "a::f"),
+            ("m!(@ f::<a, b);", "f"),
         ] {
             let refused = std::panic::catch_unwind(|| {
                 Scan::file("t", &format!("fn t() {{\n    {code}\n}}\n"));
@@ -5500,6 +5553,38 @@ fn planted() {}
                 "{call}"
             );
         }
+        for call in ["f(<T, @v)", "f(@v, <T)"] {
+            let text = format!("fn t() {{\n    m!(@ {call});\n}}\n");
+            assert_eq!(
+                panic_text(|| Scan::file("t", &text)),
+                "t: line 2: the call `f(..)` in `m!` input holds a `<` that never closes",
+                "{call}"
+            );
+        }
+    }
+
+    /// A token-shape literal after a dot other than a tuple index is a literal, never a
+    /// field, so `lits()` reads it; a tuple index still splits into its members.
+    #[test]
+    fn token_shape_literals_after_a_dot_are_literals() {
+        for (code, value) in [
+            ("m!(@ key . \"push\");", "push"),
+            ("m!(@ key . b\"push\");", "push"),
+        ] {
+            let scan = Scan::file("t", &format!("fn t() {{\n    {code}\n}}\n"));
+            let lits: Vec<_> = scan.lits().iter().map(|l| l.value()).collect();
+            assert_eq!(lits, [Some(value)], "{code}");
+            assert!(scan.nodes().kind(Kind::Field).is_empty(), "{code}");
+        }
+        let scan = Scan::file("t", "fn t() {\n    m! { @ d.1.2 }\n}\n");
+        let mut fields: Vec<_> = scan
+            .nodes()
+            .kind(Kind::Field)
+            .iter()
+            .map(|f| f.path().to_string())
+            .collect();
+        fields.sort();
+        assert_eq!(fields, ["1", "2"]);
     }
 
     /// A format field that does not parse by the std::fmt grammar, or a lone `}`, refuses the

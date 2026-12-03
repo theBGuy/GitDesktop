@@ -1482,6 +1482,15 @@ pub(crate) mod tests {
         if returns.is_empty() {
             return Err("no `return Ok(..)` between the arm and the override read".into());
         }
+        let own = arm.stmts();
+        if !returns.iter().any(|r| {
+            r.stmt()
+                .is_some_and(|st| own.iter().any(|s| s.at() == st.at()))
+        }) {
+            return Err(
+                "the `cfg!(test)` arm does not return `Ok(..)` as its own statement".into(),
+            );
+        }
         Ok(())
     }
 
@@ -1498,6 +1507,20 @@ pub(crate) mod tests {
         let (Some(arm), env) = arm_and_env(&scan) else {
             unreachable!("the pin found the arm");
         };
+        let ret = scan
+            .nodes()
+            .kind(Kind::Return)
+            .within(&arm)
+            .expect_first()
+            .stmt()
+            .unwrap_or_else(|| panic!("{}: the return is a statement", scan.label()))
+            .at();
+        let nested_return = format!(
+            "{}if false {{ {} }}{}",
+            &body[..ret.start],
+            &body[ret.clone()],
+            &body[ret.end..]
+        );
         let arm = arm
             .stmt()
             .unwrap_or_else(|| panic!("{}: the arm is a statement", scan.label()))
@@ -1516,6 +1539,10 @@ pub(crate) mod tests {
         let before_arm =
             |text: &str| format!("{}{text}\n{}", &body[..arm.start], &body[arm.start..]);
         let mutants = [
+            (
+                nested_return,
+                "the `cfg!(test)` arm does not return `Ok(..)` as its own statement".to_string(),
+            ),
             (
                 hoisted,
                 "the override is read before the `cfg!(test)` arm".to_string(),
