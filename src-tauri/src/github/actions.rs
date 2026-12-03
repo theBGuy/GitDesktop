@@ -1667,7 +1667,9 @@ pub async fn gh_workflow_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{appended, lex_rust, open_text, Kind, Node, Scan};
+    use crate::source_scan::{
+        appended, flips, holds, lex_rust, open_text, spliced, Kind, Node, Scan,
+    };
     use serde_json::json;
 
     /// A dispatch WITH inputs adds `--json` as the last element and nothing else;
@@ -1836,16 +1838,15 @@ mod tests {
         };
         let annotate = |text: &str| {
             let (pat_end, _) = run_eq(text);
-            format!("{}: _{}", &text[..pat_end], &text[pat_end..])
+            spliced(text, pat_end..pat_end, ": _")
         };
         // The initializer on the line after the `=` holds, and its annotation still flips.
         let (_, eq) = run_eq(&body);
         let reflowed = format!("{}=\n        {}", &body[..eq], body[eq + 1..].trim_start());
-        assert_ne!(reflowed, body);
-        assert_eq!(wired(&Scan::body(label, &reflowed)), Ok(()), "{label}");
+        holds(&wired, &scan, &reflowed, "a reflowed `let run`");
         // A comment holding `=` between the binding and its `=` never takes the annotation.
         let commented = body.replacen("let run = if", "let run /* a=b */ = if", 1);
-        assert_ne!(commented, body);
+        holds(&wired, &scan, &commented, "a commented `=`");
         for (what, base) in [
             ("an annotated `let run`", &body),
             ("an annotated reflowed `let run`", &reflowed),
@@ -2010,10 +2011,7 @@ mod tests {
                 "no k=v",
             ),
         ] {
-            assert_ne!(mutant, body, "{label}: {what}");
-            let got = wired(&Scan::body(label, &mutant))
-                .expect_err(&format!("{label}: {what} must flip"));
-            assert_eq!(got, clause, "{label}: {what}");
+            flips(&wired, &scan, &mutant, what, clause);
         }
         // A guard held in a method builder's receiver is still spelled before its name.
         let renamed = body.replacen("\"invalid input key: {k}\"", "\"bad key: {k}\"", 1);
@@ -2031,12 +2029,7 @@ mod tests {
         );
         // Another `run` binding ahead is not the branch.
         let other_run = body.replacen("    let args = ", "    let run = 0;\n    let args = ", 1);
-        assert_ne!(other_run, body, "{label}: another run binding");
-        assert_eq!(
-            wired(&Scan::body(label, &other_run)),
-            Ok(()),
-            "{label}: another run binding"
-        );
+        holds(&wired, &scan, &other_run, "another run binding");
         // A spelling in a string literal is no call.
         let decoy = appended(
             label,

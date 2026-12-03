@@ -1020,7 +1020,7 @@ pub async fn gh_discussion_delete(repo_path: String, discussion_id: String) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{appended, open_text, tokens, Kind, Node, Scan};
+    use crate::source_scan::{appended, flips, open_text, tokens, Kind, Node, Scan};
 
     const LABEL: &str = "github/discussion.rs";
 
@@ -1415,19 +1415,6 @@ mod tests {
             }
             Ok(())
         };
-        // A control must change the text and fail exactly its named clause, so it cannot
-        // flip for an unrelated reason.
-        let flips = |check: &dyn Fn(&Scan) -> Result<(), String>,
-                     scan: &Scan,
-                     mutant: &str,
-                     what: &str,
-                     clause: &str| {
-            let label = scan.label();
-            assert_ne!(mutant, open_text(scan), "{label}: {what}");
-            let got =
-                check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
-            assert_eq!(got, clause, "{label}: {what}");
-        };
         for (name, _) in RE_LEADS {
             let scan = Scan::of_fn(LABEL, src, name);
             if let Err(clause) = sends_json(&scan) {
@@ -1617,17 +1604,6 @@ mod tests {
                 panic!("{}: {clause}", scan.label());
             }
             scan
-        };
-        let flips = |f: &dyn Fn(&Scan) -> Result<(), String>,
-                     scan: &Scan,
-                     mutant: &str,
-                     what: &str,
-                     clause: &str| {
-            let label = scan.label();
-            assert_ne!(mutant, open_text(scan), "{label}: {what}");
-            let got =
-                f(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
-            assert_eq!(got, clause, "{label}: {what}");
         };
         let tolerant = |s: &Scan| -> Result<(), String> {
             if s.calls("created_discussion_ref").is_empty() {

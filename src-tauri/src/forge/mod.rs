@@ -6158,7 +6158,7 @@ pub(crate) async fn forge_pr_create_with_attachments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{appended, flips, holds, open_text, Kind, Node, Scan};
+    use crate::source_scan::{appended, flips, holds, open_text, spliced, Kind, Node, Scan};
 
     /// The Issues panel reads `rows` and `capped` off this page, exactly as the PR
     /// panel reads [`PrListPage`].
@@ -9666,7 +9666,7 @@ mod tests {
                 .stmt()
                 .unwrap_or_else(|| panic!("{label}: the validation is a statement"))
                 .at();
-            format!("{}{to}{}", &text[..st.start], &text[st.end..])
+            spliced(text, st.start..st.end, to)
         };
         // The body with the body statement holding the validation wrapped in `pre` and `post`,
         // found by span like `swap`.
@@ -10428,7 +10428,7 @@ mod tests {
             let at = node
                 .unwrap_or_else(|| panic!("{label}: no argument to splice"))
                 .at();
-            format!("{}{to}{}", &body[..at.start], &body[at.end..])
+            spliced(&body, at.start..at.end, to)
         };
         let last = run.last_arg();
         let sha = run.args().len().checked_sub(2).and_then(|i| run.arg(i));

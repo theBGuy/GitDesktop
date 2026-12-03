@@ -3189,9 +3189,12 @@ impl<'s> Node<'s> {
 // one reaches every pin that builds its controls with it.
 
 /// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
-/// `label` names the fn, so a body that does not parse panics naming it.
+/// `label` names the fn, so a body that does not parse panics naming it. The result is
+/// built from the text the scan read, so a CRLF body yields its LF form's edit.
 pub(crate) fn appended(label: &str, body: &str, stmt: &str) -> String {
-    match Scan::body(label, body).stmts().last() {
+    let scan = Scan::body(label, body);
+    let body = open_text(&scan);
+    match scan.stmts().last() {
         Some(last) if !last.has_semi() => {
             let end = last.at().end;
             format!("{};{}\n{stmt};", &body[..end], &body[end..])
@@ -3200,30 +3203,85 @@ pub(crate) fn appended(label: &str, body: &str, stmt: &str) -> String {
     }
 }
 
+/// `body` with `stmt` as its first statement: written verbatim (the caller writes its
+/// terminator) before the body's first statement, found by node, or just inside the body's
+/// `{` when it has none. `label` names the fn in a parse refusal; the result is built from
+/// the text the scan read, so a CRLF body yields its LF form's edit.
+pub(crate) fn prepended(label: &str, body: &str, stmt: &str) -> String {
+    let scan = Scan::body(label, body);
+    let body = open_text(&scan);
+    let Some(first) = scan.stmts().first() else {
+        let open = scan.node(scan.body.expect("a one-fn scan")).at().start + 1;
+        return spliced(&body, open..open, stmt);
+    };
+    let at = first.at().start;
+    let line = body[..at].rfind('\n').map_or(0, |k| k + 1);
+    // A statement that opens its own line keeps that line's indent after `stmt`.
+    let indent = &body[line..at];
+    let after = if indent.trim().is_empty() {
+        format!("\n{indent}")
+    } else {
+        " ".to_string()
+    };
+    spliced(&body, at..at, &format!("{stmt}{after}"))
+}
+
 /// `body` with the bytes at `at` replaced by `with`: a mutation builder.
 pub(crate) fn spliced(body: &str, at: std::ops::Range<usize>, with: &str) -> String {
     format!("{}{with}{}", &body[..at.start], &body[at.end..])
 }
 
-/// `text` (one fn, as `Scan::body` reads it) with its first `name` callee respelled `to`,
-/// found by node so a quoted or commented spelling never takes it; `label` names the fn in
-/// a parse refusal.
+/// `text` (one fn, as `Scan::body` reads it) with the final segment identifier of its first
+/// `name` callee respelled `to`, found by node so a quoted or commented spelling never takes
+/// it, and a qualifier or turbofish stays as written; `label` names the fn in a parse refusal.
+/// The result is built from the text the scan read, so a CRLF text yields its LF form's edit.
 pub(crate) fn respell_first_callee(label: &str, text: &str, name: &str, to: &str) -> String {
-    let at = Scan::body(label, text)
+    let scan = Scan::body(label, text);
+    let callee = scan
         .paths(name)
         .filter(|p| p.is_callee())
-        .iter()
-        .map(|p| p.at().end - name.len())
-        .min()
+        .first()
         .unwrap_or_else(|| panic!("{label}: no `{name}` call"));
-    format!("{}{to}{}", &text[..at], &text[at + name.len()..])
+    let span = callee.at();
+    // The last identifier outside generic arguments; a `->` inside them closes no `<`.
+    let mut depth = 0usize;
+    let mut arrow = false;
+    let mut last = None;
+    for token in scan
+        .tokens
+        .iter()
+        .filter(|t| span.start <= t.at.start && t.at.end <= span.end)
+    {
+        match &scan.text[token.at.clone()] {
+            "<" => depth += 1,
+            ">" if !arrow => depth = depth.saturating_sub(1),
+            _ if depth == 0 && token.shape == Shape::Ident => last = Some(token.at.clone()),
+            _ => {}
+        }
+        arrow = &scan.text[token.at.clone()] == "-" && token.shape == Shape::Joint;
+    }
+    let segment = name.rsplit("::").next().unwrap_or(name);
+    let ident = last
+        .filter(|at| {
+            let spelled = &scan.text[at.clone()];
+            spelled.strip_prefix("r#").unwrap_or(spelled) == segment
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{label}: no `{segment}` identifier ends the path `{}`",
+                callee.src()
+            )
+        });
+    spliced(&open_text(&scan), ident, to)
 }
 
-/// The open text of a one-fn scan: its raw slice without the closing `}` that `Scan::body`
-/// appends again.
+/// The open text of a one-fn scan: for `Scan::body`, its text without the `\n}` it appended;
+/// for a text that does not end so (a one-line fn, an indented method's close read by
+/// `Scan::of_fn` or `of_item`), without its final `}` and the whitespace before it.
 pub(crate) fn open_text(scan: &Scan) -> String {
-    scan.text()
-        .strip_suffix("\n}")
+    let text = scan.text();
+    text.strip_suffix("\n}")
+        .or_else(|| text.strip_suffix('}').map(str::trim_end))
         .unwrap_or_else(|| panic!("{}: no closing brace", scan.label()))
         .to_string()
 }
@@ -3280,6 +3338,86 @@ mod tests {
             .expect_err("no call must panic");
         let why = missing.downcast_ref::<String>().map(String::as_str);
         assert_eq!(why, Some("f: no `m` call"));
+    }
+
+    /// A CRLF body yields the same edit as its LF form: offsets and text both come from the
+    /// scan's reading.
+    #[test]
+    fn appended_and_respell_read_crlf_as_lf() {
+        let lf = "fn f() -> u8 {\n    // m(\n    let _ = 1;\n    x::m(2)";
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(appended("t", &crlf, "b()"), appended("t", lf, "b()"));
+        assert_eq!(
+            appended("t", lf, "b()"),
+            "fn f() -> u8 {\n    // m(\n    let _ = 1;\n    x::m(2);\nb();"
+        );
+        assert_eq!(
+            respell_first_callee("t", &crlf, "m", "n"),
+            respell_first_callee("t", lf, "m", "n")
+        );
+        assert_eq!(
+            respell_first_callee("t", lf, "m", "n"),
+            lf.replacen("x::m(2)", "x::n(2)", 1)
+        );
+    }
+
+    /// The callee's final identifier is respelled, its qualifier and turbofish kept, a `->`
+    /// inside the generic arguments included.
+    #[test]
+    fn respell_first_callee_keeps_qualifier_and_generics() {
+        for (call, want) in [
+            ("m(1)", "n(1)"),
+            ("a::b::m(1)", "a::b::n(1)"),
+            ("x::m::<u8>()", "x::n::<u8>()"),
+            ("m::<fn() -> u8>(g)", "n::<fn() -> u8>(g)"),
+            ("<T as Tr>::m(1)", "<T as Tr>::n(1)"),
+        ] {
+            let text = format!("fn f() {{\n    {call};");
+            let out = respell_first_callee("f", &text, "m", "n");
+            assert_eq!(out, text.replacen(call, want, 1), "{call}");
+        }
+    }
+
+    /// A text without the `\n}` that `Scan::body` appends loses its final `}` and the
+    /// whitespace before it; a `Scan::body` text round-trips exactly.
+    #[test]
+    fn open_text_drops_any_final_close() {
+        let one_line = Scan::of_fn("t", "fn f() -> u8 { g() }\n", "f");
+        assert_eq!(open_text(&one_line), "fn f() -> u8 { g()");
+        let method = "impl S {\n    fn m(&self) {\n        g();\n    }\n}\n";
+        let indented = Scan::of_fn("t", method, "m");
+        assert_eq!(open_text(&indented), "fn m(&self) {\n        g();");
+        for text in ["fn f() {\n    a();\n", "fn f() {\n    a();", "fn f() {"] {
+            assert_eq!(open_text(&Scan::body("t", text)), text);
+        }
+    }
+
+    /// The statement lands first by node: before a first statement on the `{` line, after a
+    /// signature that spans lines, just inside an empty body, and a CRLF body as its LF form.
+    #[test]
+    fn prepended_takes_the_first_statement_place() {
+        let cases = [
+            ("fn f() { g();\n    h();", "fn f() { s(); g();\n    h();"),
+            (
+                "fn f(\n    a: u8,\n) -> u8 {\n    g();\n    a",
+                "fn f(\n    a: u8,\n) -> u8 {\n    s();\n    g();\n    a",
+            ),
+            (
+                "fn f() {\n    // {\n    g();",
+                "fn f() {\n    // {\n    s();\n    g();",
+            ),
+            ("fn f() {\n", "fn f() {s();\n"),
+        ];
+        for (body, want) in cases {
+            assert_eq!(prepended("t", body, "s();"), want, "{body:?}");
+            let crlf = body.replace('\n', "\r\n");
+            assert_eq!(prepended("t", &crlf, "s();"), want, "{crlf:?}");
+            let first = Scan::body("t", want)
+                .stmts()
+                .first()
+                .map(|n| n.src().to_string());
+            assert_eq!(first.as_deref(), Some("s();"), "{want:?}");
+        }
     }
 
     fn letter(lex: Lex) -> char {

@@ -1441,7 +1441,7 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
-    use crate::source_scan::{Kind, Node, Scan};
+    use crate::source_scan::{spliced, Kind, Node, Scan};
 
     /// The first `if cfg!(test)` and the calls whose path ends with `std::env::var` (a
     /// `xstd::env::var` included).
@@ -1536,8 +1536,7 @@ pub(crate) mod tests {
             &body[arm.start..env.start],
             &body[env.end..]
         );
-        let before_arm =
-            |text: &str| format!("{}{text}\n{}", &body[..arm.start], &body[arm.start..]);
+        let before_arm = |text: &str| spliced(&body, arm.start..arm.start, &format!("{text}\n"));
         let mutants = [
             (
                 nested_return,

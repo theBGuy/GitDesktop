@@ -8912,6 +8912,7 @@ mod child_env_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_scan::spliced;
 
     /// Whether a parser's returned event ends the run: the parsers return
     /// `Done`/`Error` on exactly the lines that are terminal.
@@ -15241,9 +15242,9 @@ opencode/x-preview-f-free
         let end = "else{tree.kill();}";
         let from = body.find("letforced=").expect("the decision's start");
         let to = body.find(end).expect("the decision's end") + end.len();
-        let lifted = format!("{}{}", &body[..from], &body[to..]);
+        let lifted = spliced(&body, from..to, "");
         let join = lifted.find("letstderr_text=").expect("the stderr join");
-        let moved = format!("{}{}{}", &lifted[..join], &body[from..to], &lifted[join..]);
+        let moved = spliced(&lifted, join..join, &body[from..to]);
         breaks(&moved, "5");
         breaks(
             &mutate("lettree=", "tokio::task::yield_now().await;lettree="),
@@ -15478,7 +15479,7 @@ opencode/x-preview-f-free
                 {
                     let at = body.find("turn_one_prompt(").expect(head);
                     let end = at + body[at..].find(')').expect(head) + 1;
-                    format!("{}user_prompt{}", &body[..at], &body[end..])
+                    spliced(&body, at..end, "user_prompt")
                 },
                 body.replacen(
                     "turn_one_prompt(",
@@ -15706,7 +15707,7 @@ opencode/x-preview-f-free
             } else {
                 "true"
             };
-            let text = format!("{}{flipped}{}", &text[..span.start], &text[span.end..]);
+            let text = spliced(&text, span.start..span.end, flipped);
             let bad = run_kind_violations(&text);
             assert_eq!(bad.len(), 1, "flipping call {n} in {caller}: {bad:?}");
         }
@@ -15978,6 +15979,7 @@ mod login_shell_tests {
         LOGIN_SHELL_CACHE_CAP,
     };
     use crate::proc_tree::test_support::HANG_GUARD;
+    use crate::source_scan::spliced;
 
     /// Breaches of the probe's guard shape in `src` (this file's text). Each body is
     /// found by its header at a line start, so the indented test text never stands in
@@ -16048,7 +16050,7 @@ mod login_shell_tests {
                 + src[start..end]
                     .find(from)
                     .unwrap_or_else(|| panic!("{from:?} in {header:?}"));
-            format!("{}{to}{}", &src[..at], &src[at + from.len()..])
+            spliced(&src, at..at + from.len(), to)
         };
         let core = "\nasync fn run_probe_shell(";
         let helper = "\nfn configure_probe_shell(";

@@ -714,7 +714,7 @@ pub async fn gh_release_download_asset(
 mod tests {
     use super::*;
     use crate::source_scan::{
-        appended, flips, open_text, respell_first_callee, tokens, Kind, Node, Scan,
+        appended, flips, open_text, respell_first_callee, spliced, tokens, Kind, Node, Scan,
     };
 
     /// Every optional flag appends only when its value is non-empty/true; a fully
@@ -991,7 +991,7 @@ mod tests {
             .at();
         let hoisted = appended(
             create.label(),
-            &format!("{}std::convert::identity{}", &body[..mapper.start], &body[mapper.end..]),
+            &spliced(&body, mapper.start..mapper.end, "std::convert::identity"),
             "let _x = |e: AppError| crate::forge::timed_out_write(e, \"GitHub\", crate::forge::LandedWrite::Created(\"release\"))",
         );
         flips(
@@ -1097,10 +1097,10 @@ mod tests {
             .unwrap_or_else(|| panic!("edit: the notes match's statement"))
             .at()
             .end;
-        let trailing = format!(
-            "{}\n    Ok::<(), AppError>(()).map_err(saved)?;{}",
-            &body[..after_match],
-            &body[after_match..]
+        let trailing = spliced(
+            &body,
+            after_match..after_match,
+            "\n    Ok::<(), AppError>(()).map_err(saved)?;",
         );
         let guarded_send = trailing.replacen(
             "NotesWrite::Send(text) => {",
@@ -1550,26 +1550,26 @@ mod tests {
             ),
             (
                 "a dropped clear arm",
-                format!("{}{}", &body[..clear_arm.start], &body[clear_arm.end..]),
+                spliced(&body, clear_arm.start..clear_arm.end, ""),
                 "clear arm",
             ),
             (
                 "a draft-only flag pair",
-                format!(
-                    "{}let clear = if draft {{ arg_refs.clone() }} else {{ \
-                     [arg_refs.as_slice(), &[\"--notes-file\", \"-\"]].concat() }};{}",
-                    &body[..clear_let.start],
-                    &body[clear_let.end..]
+                spliced(
+                    &body,
+                    clear_let.start..clear_let.end,
+                    "let clear = if draft { arg_refs.clone() } else { \
+                     [arg_refs.as_slice(), &[\"--notes-file\", \"-\"]].concat() };",
                 ),
                 "clear arm",
             ),
             (
                 "a guarded flagless Clear arm ahead",
-                format!(
-                    "{}NotesWrite::Clear if draft => {{ run_gh_input(Some(&repo_path), \
-                     &arg_refs, \"\", GH_NETWORK_TIMEOUT).await.map_err(saved)?; }}\n        {}",
-                    &body[..clear_arm.start],
-                    &body[clear_arm.start..]
+                spliced(
+                    &body,
+                    clear_arm.start..clear_arm.start,
+                    "NotesWrite::Clear if draft => { run_gh_input(Some(&repo_path), \
+                     &arg_refs, \"\", GH_NETWORK_TIMEOUT).await.map_err(saved)?; }\n        ",
                 ),
                 "clear arm",
             ),
@@ -1585,10 +1585,10 @@ mod tests {
             ),
             (
                 "a draft return ahead of the pair",
-                format!(
-                    "{}if draft {{ return Ok(()); }}\n            {}",
-                    &body[..clear_let.start],
-                    &body[clear_let.start..]
+                spliced(
+                    &body,
+                    clear_let.start..clear_let.start,
+                    "if draft { return Ok(()); }\n            ",
                 ),
                 "clear arm",
             ),

@@ -1598,7 +1598,7 @@ async fn release_settled_edit(staged: &StagedRefs, run: &GhEditRun) {
 #[cfg(test)]
 mod attach_tests {
     use super::*;
-    use crate::source_scan::{respell_first_callee, tokens, Kind, Node, Scan};
+    use crate::source_scan::{respell_first_callee, spliced, tokens, Kind, Node, Scan};
 
     fn names() -> Vec<String> {
         (1..=3).map(|i| format!("image-{i}.png")).collect()
@@ -2083,9 +2083,6 @@ mod attach_tests {
                 .unwrap_or_else(|| panic!("{name}: the run on `{dir}`"))
                 .at()
         };
-        let spliced = |at: std::ops::Range<usize>, to: &str| {
-            format!("{}{to}{}", &body[..at.start], &body[at.end..])
-        };
         let bound = scan
             .calls("attach_timeout")
             .expect_one()
@@ -2103,25 +2100,25 @@ mod attach_tests {
         for (what, mutant, clause) in [
             (
                 "the staged arm on the network bound",
-                spliced(timeout_of("&s.dir"), "GH_NETWORK_TIMEOUT"),
+                spliced(&body, timeout_of("&s.dir"), "GH_NETWORK_TIMEOUT"),
                 "an arm whose timeout is not its own",
             ),
             (
                 "the unstaged arm on the attach bound",
-                spliced(timeout_of("cwd"), "timeout"),
+                spliced(&body, timeout_of("cwd"), "timeout"),
                 "an arm whose timeout is not its own",
             ),
             (
                 "an attach bound of one name",
-                spliced(bound, "1"),
+                spliced(&body, bound, "1"),
                 LAST_BINDING,
             ),
             (
                 "a network bound shadowing the attach bound",
-                format!(
-                    "{}\n        let timeout = GH_NETWORK_TIMEOUT;{}",
-                    &body[..attach_let.end],
-                    &body[attach_let.end..]
+                spliced(
+                    &body,
+                    attach_let.end..attach_let.end,
+                    "\n        let timeout = GH_NETWORK_TIMEOUT;",
                 ),
                 LAST_BINDING,
             ),
@@ -2142,7 +2139,7 @@ mod attach_tests {
         }
         let plain = "return run_gh(Some(repo_path), args, GH_NETWORK_TIMEOUT).await;";
         let at = body.find("let Some(s) = staged else {").unwrap();
-        let reverted = format!("{}{plain}{}", &body[..at], &body[at..]);
+        let reverted = spliced(&body, at..at, plain);
         assert_ne!(reverted, body);
         let why = choke_point_pipes_both_arms(&Scan::body(name, &reverted))
             .expect_err(&format!("{name}: a run_gh arm must flip"));
@@ -2955,7 +2952,7 @@ mod attach_tests {
             .unwrap_or_else(|| panic!("{name}: the returned outcome's `failed_attachments`"))
             .at()
             .end;
-        let converted = format!("{}?{}", &body[..failed], &body[failed..]);
+        let converted = spliced(&body, failed..failed, "?");
         let why = post_push_returns_only_the_create(&Scan::body(name, &converted)).expect_err(
             &format!("{name}: a `?` inside the returned outcome must flip"),
         );
@@ -2976,11 +2973,7 @@ mod attach_tests {
         assert_eq!(why, "section 1 holds 0 `?`, want 1", "{name}");
         for nth in [0, 1] {
             let at = push_calls(&scan)[nth].stmt().unwrap().at().end;
-            let read = format!(
-                "{}\n    repo_base(repo_path).await?;{}",
-                &body[..at],
-                &body[at..]
-            );
+            let read = spliced(&body, at..at, "\n    repo_base(repo_path).await?;");
             assert_ne!(read, body);
             let why = post_push_returns_only_the_create(&Scan::body(name, &read))
                 .expect_err(&format!("{name}: a read after push {nth} must flip"));
@@ -3018,7 +3011,7 @@ mod attach_tests {
             for (what, mutant, clause) in [
                 (
                     "an unchecked push",
-                    format!("{}.ok(){}", &body[..q], &body[q + 1..]),
+                    spliced(&body, q..q + 1, ".ok()"),
                     "is not `.await?`",
                 ),
                 (
@@ -3033,7 +3026,7 @@ mod attach_tests {
                 ),
                 (
                     "a bound push",
-                    format!("{}let _ = {}", &body[..st.start], &body[st.start..]),
+                    spliced(&body, st.start..st.start, "let _ = "),
                     "is not a whole `.await?` statement",
                 ),
                 (
@@ -3095,10 +3088,10 @@ mod attach_tests {
         assert_eq!(why, "3 `\"push\"` literals, want 2", "{name}");
         // A `?` directly ahead of the upstream return is still inside section 1.
         let ret = body.find("return Ok(PrCreateOutcome {").unwrap();
-        let late = format!(
-            "{}repo_base(repo_path).await?;\n            {}",
-            &body[..ret],
-            &body[ret..]
+        let late = spliced(
+            &body,
+            ret..ret,
+            "repo_base(repo_path).await?;\n            ",
         );
         assert_ne!(late, body);
         let why = post_push_returns_only_the_create(&Scan::body(name, &late))
@@ -3231,14 +3224,14 @@ mod attach_tests {
                 .unwrap_or_else(|| panic!("{name}: the eviction statement"))
                 .at()
                 .start;
-            format!("{}timed_out_write(); {}", &text[..at], &text[at..])
+            spliced(text, at..at, "timed_out_write(); ")
         };
         let moved = ahead_of_eviction(&deleted);
         let first = Scan::body(name, &deleted).stmts().expect_first().at().start;
-        let commented = ahead_of_eviction(&format!(
-            "{}// invalidate_ names the eviction\n    {}",
-            &deleted[..first],
-            &deleted[first..]
+        let commented = ahead_of_eviction(&spliced(
+            &deleted,
+            first..first,
+            "// invalidate_ names the eviction\n    ",
         ));
         let noun = body.replacen("\"pull request\"", "\"issue\"", 1);
         let map = "crate::forge::timed_out_write(";
@@ -3362,11 +3355,7 @@ mod attach_tests {
             .find("&edit_args")
             .map(|n| at + n)
             .unwrap_or_else(|| panic!("{name}: the follow-up's `&edit_args`"));
-        let held_arg = format!(
-            "{}{{ let args = &edit_args; if args.is_empty() {{ return Err(AppError::InvalidArgument(\"empty edit\".into())); }} args }}{}",
-            &body[..arg],
-            &body[arg + "&edit_args".len()..]
-        );
+        let held_arg = spliced(&body, arg..arg + "&edit_args".len(), "{ let args = &edit_args; if args.is_empty() { return Err(AppError::InvalidArgument(\"empty edit\".into())); } args }");
         let bind = "let mut followup = Ok(());";
         let annotated = body.replacen(bind, "let mut followup: _ = Ok(());", 1);
         let let_else = body.replacen(
@@ -13142,7 +13131,7 @@ mod tests {
     use crate::github::test_support::{
         gh_output, ANSWERED_STDERR, HELD_REST_STDERR, NOT_FOUND_STDERR,
     };
-    use crate::source_scan::{tokens, Kind, Node, Scan};
+    use crate::source_scan::{spliced, tokens, Kind, Node, Scan};
 
     #[test]
     fn forge_user_list_github_reviewers_drop_the_excluded_login() {
@@ -14134,12 +14123,10 @@ mod tests {
             .and_then(|i| i.cond())
             .unwrap_or_else(|| panic!("{name}: the name check's condition"));
         let (lhs, rhs) = (cond.lhs().unwrap(), cond.rhs().unwrap());
-        let both = format!(
-            "{}{} && {}{}",
-            &body[..cond.at().start],
-            lhs.src(),
-            rhs.src(),
-            &body[cond.at().end..]
+        let both = spliced(
+            &body,
+            cond.at().start..cond.at().end,
+            &format!("{} && {}", lhs.src(), rhs.src()),
         );
         assert_eq!(
             guards_precede(&Scan::body(name, &both)),
@@ -16459,8 +16446,7 @@ mod tests {
                 .reach("run_gh_input")
                 .expect_one()
                 .at();
-            let renamed =
-                |lead: &str| format!("{}{lead}{}", &body[..run_at.start], &body[run_at.start..]);
+            let renamed = |lead: &str| spliced(&body, run_at.start..run_at.start, lead);
             for (what, mutant, clause) in [
                 (
                     "a longer-named run",
@@ -21102,7 +21088,7 @@ pub(crate) mod hostile_input {
 mod merge_message_tests {
     use super::*;
     use crate::forge::{MergeMessage, MergeMessages, NoMergeMessageReason};
-    use crate::source_scan::{tokens, Kind, Node, Nodes, Scan};
+    use crate::source_scan::{spliced, tokens, Kind, Node, Nodes, Scan};
 
     /// The Tuple nodes that are `code` and the calls, methods and `(..)` macros whose argument
     /// list is `args`, in source order: a `[..]` or `{..}` macro input spells no `(..)` group.
@@ -21562,7 +21548,7 @@ mod merge_message_tests {
                 .last()
                 .and_then(|c| c.arg(1))
                 .unwrap();
-            let unpinned = format!("{}None{}", &body[..host.at().start], &body[host.at().end..]);
+            let unpinned = spliced(&body, host.at().start..host.at().end, "None");
             assert_ne!(unpinned, body, "{name}");
             let why = pinned(&Scan::body(name, &unpinned))
                 .expect_err(&format!("{name}: an unpinned host must flip"));
@@ -21663,7 +21649,7 @@ mod merge_message_tests {
             let at = if call == "run_gh_gated" { 1 } else { 2 };
             let host = scan.calls(call).first().and_then(|c| c.arg(at)).unwrap();
             assert!(host.is("host"), "{name}");
-            let unpinned = format!("{}None{}", &body[..host.at().start], &body[host.at().end..]);
+            let unpinned = spliced(&body, host.at().start..host.at().end, "None");
             assert_ne!(unpinned, body, "{name}");
             let why = runs_on(&Scan::body(name, &unpinned))
                 .expect_err(&format!("{name}: an unpinned host must flip"));
@@ -22561,22 +22547,22 @@ mod merge_message_tests {
             [
                 (
                     "leaked",
-                    format!("{}\"--body\", {}", &text[..first], &text[first..]),
+                    spliced(text, first..first, "\"--body\", "),
                     "a \"--body\" literal",
                 ),
                 (
                     "stdin",
-                    format!("{}\"\"{}", &text[..stdin.start], &text[stdin.end..]),
+                    spliced(text, stdin.start..stdin.end, "\"\""),
                     "the run is not",
                 ),
                 (
                     "a method-form run",
-                    format!("{}x.{}", &text[..start], &text[start..]),
+                    spliced(text, start..start, "x."),
                     "the run is not",
                 ),
                 (
                     "a longer-named run",
-                    format!("{}x{}", &text[..start], &text[start..]),
+                    spliced(text, start..start, "x"),
                     "the run is not",
                 ),
             ]
@@ -22649,10 +22635,10 @@ mod merge_message_tests {
                 "a request mapped by method before its `?`",
                 {
                     let c = scan.calls("gh_merge_request").expect_first().at();
-                    format!(
-                        "{}.map(|(argv, _)| (argv, String::new())){}",
-                        &body[..c.end],
-                        &body[c.end..]
+                    spliced(
+                        &body,
+                        c.end..c.end,
+                        ".map(|(argv, _)| (argv, String::new()))",
                     )
                 },
                 "the request is not `gh_merge_request(..)?`",
@@ -22838,7 +22824,7 @@ mod merge_message_tests {
         let moved = {
             let run = removed.find("run_gh_input_raw_on_host(").unwrap();
             let at = run + removed[run..].find(";\n").unwrap() + 2;
-            format!("{}{read}{}", &removed[..at], &removed[at..])
+            spliced(&removed, at..at, &read)
         };
         let fail_open = body.replacen(
             PRECHECK,
@@ -22874,11 +22860,7 @@ mod merge_message_tests {
                 .unwrap_or_else(|| panic!("{name}: no `let outcome` async block"))
                 .at();
             let inner = &body[block.clone()];
-            format!(
-                "{}Box::pin({inner}){}",
-                &body[..block.start],
-                &body[block.end..]
-            )
+            spliced(&body, block.start..block.end, &format!("Box::pin({inner})"))
         };
         assert_ne!(boxed, body);
         let why = state_read_first(&Scan::body(name, &boxed))
@@ -22897,11 +22879,7 @@ mod merge_message_tests {
             .at();
         assert!(body[local.clone()].ends_with(';'), "{name}");
         let annotated = body.replacen("let outcome = async {", "let outcome: _ = async {", 1);
-        let let_else = format!(
-            "{} else {{ unreachable!() }};{}",
-            &body[..local.end - 1],
-            &body[local.end..]
-        );
+        let let_else = spliced(&body, local.end - 1..local.end, " else { unreachable!() };");
         let moved_block = body.replacen("let outcome = async {", "let outcome = async move {", 1);
         for (what, mutant) in [
             ("an annotated attempt", annotated),
@@ -22996,7 +22974,7 @@ mod merge_message_tests {
         assert!(hands_the_sha(&scan), "{name}");
         let arm = scan.calls("crate::github::pr::gh_pr_merge").first();
         let sha = arm.and_then(|c| c.arg(4)).unwrap();
-        let dropped = format!("{}None{}", &body[..sha.at().start], &body[sha.at().end..]);
+        let dropped = spliced(&body, sha.at().start..sha.at().end, "None");
         assert_ne!(dropped, body);
         assert!(!hands_the_sha(&Scan::body(name, &dropped)), "{name}");
     }
@@ -23084,10 +23062,10 @@ mod merge_message_tests {
             .filter(|a| a.pat() == Some(tokens("\"squash\"")))
             .expect_one()
             .at();
-        let guarded_ahead = format!(
-            "{}\"squash\" if true => (MergeCommitKind::Merge, \"MERGE\"),\n        {}",
-            &body[..squash_arm.start],
-            &body[squash_arm.start..]
+        let guarded_ahead = spliced(
+            &body,
+            squash_arm.start..squash_arm.start,
+            "\"squash\" if true => (MergeCommitKind::Merge, \"MERGE\"),\n        ",
         );
         assert_eq!(
             arms_map_strategies(&Scan::body(name, &guarded_ahead)),
@@ -23104,20 +23082,20 @@ mod merge_message_tests {
             .at()
             .start
             + 1;
-        let nested = format!(
-            "{} match strategy.is_empty() {{ true => {{}} false => {{}} }}{}",
-            &body[..fallback],
-            &body[fallback..]
+        let nested = spliced(
+            &body,
+            fallback..fallback,
+            " match strategy.is_empty() { true => {} false => {} }",
         );
         assert_eq!(
             arms_map_strategies(&Scan::body(name, &nested)),
             Ok(()),
             "{name}: a match nested in the `_` arm must hold"
         );
-        let decoy = format!(
-            "{} match other {{ \"squash\" => (MergeCommitKind::Squash, \"SQUASH\"), _ => {{}} }}{}",
-            &body[..fallback],
-            &body[fallback..]
+        let decoy = spliced(
+            &body,
+            fallback..fallback,
+            " match other { \"squash\" => (MergeCommitKind::Squash, \"SQUASH\"), _ => {} }",
         )
         .replacen(
             "\"squash\" => (MergeCommitKind::Squash, \"SQUASH\"),",

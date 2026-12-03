@@ -850,7 +850,7 @@ async fn child_branch(child: &ChildRepo) -> AppResult<Option<String>> {
 mod tests {
     use super::*;
     use crate::git::runner::TEST_GIT_HANG_GUARD;
-    use crate::source_scan::{is_ident, lex_rust, Lex, Lexed};
+    use crate::source_scan::{is_ident, lex_rust, spliced, Lex, Lexed};
 
     /// git refuses `file` transport for submodule clones by default
     /// (`fatal: transport 'file' not allowed`), and the block lives in the CHILD
@@ -1824,11 +1824,7 @@ mod tests {
         }
         let (header, close) =
             child_repo_span(&lexed).map_err(|error| format!("{label}: {error}"))?;
-        Ok(format!(
-            "{}{}",
-            &prod[..header.saturating_sub(1)],
-            &prod[close + 1..]
-        ))
+        Ok(spliced(prod, header.saturating_sub(1)..close + 1, ""))
     }
 
     /// Whether `masked`, a masked view, pulls in other source: an `include` identifier
@@ -2054,7 +2050,7 @@ mod tests {
             "fn spliced() {\n    'r#fn: loop {\n        break 'r#fn\n        run_git_raw(Some(dir), &[], DEFAULT_TIMEOUT)\n    }\n}",
         ];
         for (splice, want) in splices.into_iter().zip(raised) {
-            let spliced = format!("{}\n{splice}{}", &mod_rs[..at], &mod_rs[at..]);
+            let spliced = spliced(mod_rs, at..at, &format!("\n{splice}"));
             assert_eq!(
                 child_side_spawns(&scanned_text("mod.rs", &spliced).unwrap()).1,
                 want,
@@ -2303,7 +2299,7 @@ mod tests {
         // scans closed.
         let (_, close) = child_repo_span(&lex_rust(&lf).unwrap()).unwrap();
         let reclosed =
-            |closing: &str| format!("{}{closing}\n{PLANT}{}", &lf[..close], &lf[close + 1..]);
+            |closing: &str| spliced(&lf, close..close + 1, &format!("{closing}\n{PLANT}"));
         let commented = reclosed("} // child_repo");
         let mut planted = SPAWN_ROSTER;
         planted[row("mod.rs")].1 = commented.as_str();

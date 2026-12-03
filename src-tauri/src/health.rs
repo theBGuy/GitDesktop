@@ -281,6 +281,7 @@ pub async fn system_health(fresh: Option<bool>) -> AppResult<SystemHealth> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_scan::spliced;
 
     /// Guards the fix in `system_health`: the command future is constructed on
     /// the WebView2 UI-thread stack (see the comment there), so it must stay
@@ -337,7 +338,7 @@ mod tests {
             .find("\npub async fn system_health(")
             .expect("the fn");
         let at = fn_at + removed[fn_at..].find(collect).expect("the collect") + collect.len();
-        let moved = format!("{}{arm}{}", &removed[..at], &removed[at..]);
+        let moved = spliced(&removed, at..at, arm);
         for (text, mark) in [
             (&removed, "no clear on fresh"),
             (&moved, "after the first spawn"),

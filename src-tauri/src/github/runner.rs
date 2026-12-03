@@ -1692,7 +1692,9 @@ mod tests {
     use crate::proc_tree::test_support::{
         remove_when_free, started_within, wait_until, Holder, Keeps, HANG_GUARD,
     };
-    use crate::source_scan::{appended, open_text, tokens, Kind, Node, Scan};
+    use crate::source_scan::{
+        appended, flips, holds, open_text, spliced, tokens, Kind, Node, Scan,
+    };
 
     const RATE_NOW: i64 = 1_800_000_000;
 
@@ -3566,19 +3568,17 @@ mod tests {
         }
         let label = scan.label();
         let body = open_text(&scan);
-        let flips = |mutant: &str, what: &str, clause: &str| {
-            assert_ne!(mutant, body, "{label}: {what}");
-            let got =
-                holds(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
-            assert_eq!(got, clause, "{label}: {what}");
-        };
         const RETURN: &str = "return run_gh_raw_resolved(&gh, repo_path, host, args, timeout)";
         flips(
+            &holds,
+            &scan,
             &appended(label, &body, "if bypassed {}"),
             "a second bypass branch",
             "bypass branch",
         );
         flips(
+            &holds,
+            &scan,
             &body.replacen(
                 RETURN,
                 "return run_gh_raw_resolved(&gh, repo_path, None, args, timeout)",
@@ -3588,6 +3588,8 @@ mod tests {
             "delegates",
         );
         flips(
+            &holds,
+            &scan,
             &body.replacen(
                 "        return run_gh_raw_resolved(&gh, repo_path, host, args, timeout).await;\n    }",
                 "    }\n    return run_gh_raw_resolved(&gh, repo_path, host, args, timeout).await;",
@@ -3597,11 +3599,15 @@ mod tests {
             "delegates",
         );
         flips(
+            &holds,
+            &scan,
             &body.replacen(&format!("{RETURN}.await;"), &format!("{RETURN}?;"), 1),
             "an unawaited return",
             "delegates",
         );
         flips(
+            &holds,
+            &scan,
             &body.replacen(
                 "return run_gh_raw_resolved(",
                 "return runner::run_gh_raw_resolved(",
@@ -3611,6 +3617,8 @@ mod tests {
             "delegates",
         );
         flips(
+            &holds,
+            &scan,
             &body.replacen(
                 "    if bypassed {",
                 "    let key = 0;\n    if bypassed {",
@@ -3620,6 +3628,8 @@ mod tests {
             "before the key",
         );
         flips(
+            &holds,
+            &scan,
             &body.replacen(
                 "    if bypassed {",
                 "    if let key = 0 {}\n    if bypassed {",
@@ -3629,26 +3639,36 @@ mod tests {
             "before the key",
         );
         flips(
+            &holds,
+            &scan,
             &body.replacen("let key = (", "let key2 = (", 1),
             "no key binding",
             "before the key",
         );
         flips(
+            &holds,
+            &scan,
             &body.replacen("let key = (", "let key: (String, RateBucket) = (", 1),
             "an annotated key binding",
             "the first key binding is no `let key =`",
         );
         flips(
+            &holds,
+            &scan,
             &body.replacen("    if bypassed {", "    if !bypassed {", 1),
             "an inverted bypass branch",
             "bypass branch",
         );
         flips(
+            &holds,
+            &scan,
             &body.replacen(&format!("{RETURN}.await;"), &format!("{RETURN}.await"), 1),
             "a return with no `;`",
             "delegates",
         );
         flips(
+            &holds,
+            &scan,
             &body.replacen(
                 "return run_gh_raw_resolved(",
                 "return x.run_gh_raw_resolved(",
@@ -3663,12 +3683,7 @@ mod tests {
             "    let _ = \"let key = 0;\";\n    if bypassed {",
             1,
         );
-        assert_ne!(early, body, "{label}: a literal key ahead of the branch");
-        assert_eq!(
-            holds(&Scan::body(label, &early)),
-            Ok(()),
-            "{label}: a literal key ahead of the branch"
-        );
+        crate::source_scan::holds(&holds, &scan, &early, "a literal key ahead of the branch");
         // A delegate spelled in a string literal is no delegate.
         let decoy = appended(
             label,
@@ -3676,6 +3691,8 @@ mod tests {
             &format!("let _ = \"{RETURN}.await; let key =\""),
         );
         flips(
+            &holds,
+            &scan,
             &decoy,
             "a renamed delegate beside its spelling",
             "delegates",
@@ -4262,7 +4279,7 @@ mod tests {
             .and_then(|c| c.arg(n))
             .unwrap_or_else(|| panic!("{}: no argument {n} of a `{callee}` call", scan.label()))
             .at();
-        format!("{}{to}{}", &body[..at.start], &body[at.end..])
+        spliced(&body, at.start..at.end, to)
     }
 
     /// The host-pinned runners hand the caller's `host`, and every other argument, to the
@@ -4362,17 +4379,6 @@ mod tests {
                 return Err("no own resolve".into());
             }
             Ok(())
-        };
-        let flips = |check: &dyn Fn(&Scan) -> Result<(), String>,
-                     scan: &Scan,
-                     mutant: &str,
-                     what: &str,
-                     clause: &str| {
-            let label = scan.label();
-            assert_ne!(mutant, open_text(scan), "{label}: {what}");
-            let got =
-                check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
-            assert_eq!(got, clause, "{label}: {what}");
         };
 
         if let Err(clause) = input_routed(&input) {
@@ -4792,32 +4798,20 @@ mod tests {
                 "no inline write",
             ),
         ] {
-            assert_ne!(mutant, body, "{label}: {what}");
-            let got = routed(&Scan::body(label, &mutant))
-                .expect_err(&format!("{label}: {what} must flip"));
-            assert_eq!(got, clause, "{label}: {what}");
+            flips(&routed, &scan, &mutant, what, clause);
         }
         let renamed = body.replacen(
             "let host = gh_host.as_deref();",
             "let host2 = gh_host.as_deref();",
             1,
         );
-        assert_ne!(renamed, body, "{label}: a renamed host");
-        assert_eq!(
-            routed(&Scan::body(label, &renamed)),
-            Err("host read".to_string()),
-            "{label}: a renamed host must flip"
-        );
+        flips(&routed, &scan, &renamed, "a renamed host", "host read");
         let decoy = appended(
             label,
             &body,
             "let _ = \"stdin.write_all(input.as_bytes())\"",
         );
-        assert_eq!(
-            routed(&Scan::body(label, &decoy)),
-            Ok(()),
-            "{label}: a literal decoy"
-        );
+        holds(&routed, &scan, &decoy, "a literal decoy");
     }
 
     #[tokio::test]
@@ -4978,34 +4972,34 @@ mod tests {
         }
         fn swap(src: &str, name: &str, needle: &str, with: &str) -> String {
             let line = line_in(src, name, needle);
-            format!("{}{with}{}", &src[..line.start], &src[line.end..])
+            spliced(src, line.start..line.end, with)
         }
         fn rename(src: &str, name: &str, from: &str, to: &str) -> String {
             let line = line_in(src, name, from);
             let text = src[line.clone()].replacen(from, to, 1);
-            format!("{}{text}{}", &src[..line.start], &src[line.end..])
+            spliced(src, line.start..line.end, &text)
         }
         // Moves fn `name`'s `moved` line above its `anchor` line.
         fn hoist(src: &str, name: &str, moved: &str, anchor: &str) -> String {
             let line = src[line_in(src, name, moved)].to_string();
             let without = swap(src, name, moved, "");
             let at = line_in(&without, name, anchor).start;
-            format!("{}{line}{}", &without[..at], &without[at..])
+            spliced(&without, at..at, &line)
         }
         fn above(src: &str, item: &str, text: &str) -> String {
             let at = src.find(item).expect(item);
             let at = src[..at].rfind('\n').map_or(0, |n| n + 1);
-            format!("{}{text}{}", &src[..at], &src[at..])
+            spliced(src, at..at, text)
         }
         // Inserts `text` below fn `name`'s first line that contains `needle`.
         fn below(src: &str, name: &str, needle: &str, text: &str) -> String {
             let line = line_in(src, name, needle);
-            format!("{}{text}{}", &src[..line.end], &src[line.end..])
+            spliced(src, line.end..line.end, text)
         }
         // Inserts `text` above fn `name`'s first line that contains `needle`.
         fn above_line(src: &str, name: &str, needle: &str, text: &str) -> String {
             let line = line_in(src, name, needle);
-            format!("{}{text}{}", &src[..line.start], &src[line.start..])
+            spliced(src, line.start..line.start, text)
         }
 
         let src = include_str!("runner.rs").replace("\r\n", "\n");

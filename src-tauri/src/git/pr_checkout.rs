@@ -729,7 +729,9 @@ mod tests {
     use super::*;
     use crate::git::runner::TEST_GIT_HANG_GUARD;
     use crate::git::worktree::diverged_message;
-    use crate::source_scan::{appended, flips, holds, open_text, tokens, Kind, Scan};
+    use crate::source_scan::{
+        appended, flips, holds, open_text, prepended, spliced, tokens, Kind, Scan,
+    };
 
     async fn run(repo: &str, args: &[&str]) -> String {
         run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
@@ -1985,16 +1987,12 @@ mod tests {
                 .filter(|c| c.path() == path)
                 .expect_one()
                 .at();
-            format!("{}{to}{}", &text[..at.start], &text[at.end..])
+            spliced(text, at.start..at.end, to)
         };
         let commented = [gl, bb, gh].iter().fold(body.clone(), |text, call| {
             respell(&text, call, &call.replacen("number", "/* n */ number", 1))
         });
-        assert_eq!(
-            ok(&Scan::body(label, &commented)),
-            Ok(()),
-            "{label}: commented lookups"
-        );
+        holds(&ok, &scan, &commented, "commented lookups");
         let swaps = [
             (gl.to_string(), bb.to_string(), on_gl),
             (bb.to_string(), gl.to_string(), on_bb),
@@ -2039,7 +2037,7 @@ mod tests {
             let c = call(gl);
             let awaited = c.chain()[0].at();
             assert_eq!(&body[awaited.end - "await".len()..awaited.end], "await");
-            format!("{}{gl}?{}", &body[..gl_at.start], &body[awaited.end..])
+            spliced(&body, gl_at.start..awaited.end, &format!("{gl}?"))
         };
         let gl_arm = scan
             .nodes()
@@ -2048,15 +2046,15 @@ mod tests {
             .first()
             .unwrap_or_else(|| panic!("{label}: no GitLab arm"))
             .at();
-        let guarded_ahead = format!(
-            "{}f if f == \"GitLab\" => {bb}.await,\n        {}",
-            &body[..gl_arm.start],
-            &body[gl_arm.start..]
+        let guarded_ahead = spliced(
+            &body,
+            gl_arm.start..gl_arm.start,
+            &format!("f if f == \"GitLab\" => {bb}.await,\n        "),
         );
-        let block = format!(
-            "{}\"GitLab\" => {{\n    let _ = {gl}.await;\n    {bb}.await\n}}{}",
-            &body[..gl_arm.start],
-            &body[gl_arm.end..]
+        let block = spliced(
+            &body,
+            gl_arm.start..gl_arm.end,
+            &format!("\"GitLab\" => {{\n    let _ = {gl}.await;\n    {bb}.await\n}}"),
         );
         for (what, mutant, clause) in [
             (
@@ -2200,10 +2198,6 @@ mod tests {
     /// The command gates its path before any lookup; the tests above call the core.
     #[test]
     fn worktree_command_gates_the_path_before_dispatch() {
-        /// `body` with `stmt` as its first statement.
-        fn ahead(body: &str, stmt: &str) -> String {
-            body.replacen("{\n", &format!("{{\n    {stmt}\n"), 1)
-        }
         // Each gate's first plain call starts ahead of the first lookup of any callee suffix (a
         // method's name follows its receiver); else the first unmet clause.
         // A lookup or refusal read by token shape panics on its receiver or chain read (none
@@ -2247,7 +2241,8 @@ mod tests {
         for (what, mutant, clause) in [
             (
                 "an early lookup",
-                ahead(
+                prepended(
+                    scan.label(),
                     &body,
                     "let early = checkout_source(&repo_path, number, \"x\", None).await;",
                 ),
@@ -2280,7 +2275,8 @@ mod tests {
             ),
             (
                 "a literal path gate",
-                ahead(
+                prepended(
+                    scan.label(),
                     &body.replacen("worktree_path_arg(", "other(", 1),
                     "let _ = \"worktree_path_arg(&path)\";",
                 ),
@@ -2288,7 +2284,8 @@ mod tests {
             ),
             (
                 "a literal refusal",
-                ahead(
+                prepended(
+                    scan.label(),
                     &body.replacen(refusal, "    other(", 1),
                     "let _ = \"refuse_ambiguous_worktree_path(path, cfg!(windows))?\";",
                 ),
@@ -2296,7 +2293,8 @@ mod tests {
             ),
             (
                 "a literal force gate",
-                ahead(
+                prepended(
+                    scan.label(),
                     &body.replacen("force_mode(", "other(", 1),
                     "let _ = \"force_mode(force, expected_head.as_deref())?\";",
                 ),
@@ -2324,17 +2322,18 @@ mod tests {
             ),
             (
                 "an early suffixed lookup",
-                ahead(&body, "xcheckout_source(a);"),
+                prepended(scan.label(), &body, "xcheckout_source(a);"),
                 "path arg",
             ),
             (
                 "an early method lookup",
-                ahead(&body, "x.checkout_source(a);"),
+                prepended(scan.label(), &body, "x.checkout_source(a);"),
                 "path arg",
             ),
             (
                 "an early lookup inside a method lookup's receiver",
-                ahead(
+                prepended(
+                    scan.label(),
                     &body,
                     "(checkout_source(a), worktree_path_arg(&p)).checkout_source(b);",
                 ),
@@ -2346,7 +2345,8 @@ mod tests {
         holds(
             &gated,
             &scan,
-            &ahead(
+            &prepended(
+                scan.label(),
                 &body,
                 "(worktree_path_arg(&p), refuse_ambiguous_worktree_path(path, cfg!(windows))?, \
                  force_mode(f, None)).checkout_source(a);",
@@ -2356,13 +2356,17 @@ mod tests {
         holds(
             &gated,
             &scan,
-            &ahead(&body, "let _ = \"checkout_source(a)\";"),
+            &prepended(scan.label(), &body, "let _ = \"checkout_source(a)\";"),
             "a literal lookup ahead",
         );
         holds(
             &gated,
             &scan,
-            &ahead(&body, "refuse_ambiguous_worktree_path(other, false);"),
+            &prepended(
+                scan.label(),
+                &body,
+                "refuse_ambiguous_worktree_path(other, false);",
+            ),
             "another refusal ahead",
         );
     }

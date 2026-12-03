@@ -922,7 +922,7 @@ pub async fn attachment_discard(session: String, names: Option<Vec<String>>) -> 
 pub(crate) mod tests {
     use super::*;
     use crate::image_sniff::{gif_fixture, jpeg_fixture, png_fixture, webp_lossy_fixture};
-    use crate::source_scan::Scan;
+    use crate::source_scan::{open_text, prepended, Scan};
     use base64::Engine;
 
     fn b64(bytes: &[u8]) -> String {
@@ -1692,12 +1692,7 @@ pub(crate) mod tests {
             exact_entry_filter_precedes_removal(&scan),
             "{label}: no has_exact_entry call ahead of every remove_file"
         );
-        let body = scan
-            .text()
-            .strip_suffix("\n}")
-            .unwrap_or_else(|| panic!("{label}: no closing brace"));
-        let at_top = |text: &str, stmt: &str| text.replacen("{\n", &format!("{{\n    {stmt}\n"), 1);
-        let ahead = |stmt: &str| at_top(body, stmt);
+        let body = open_text(&scan);
         // Every callee spelling of the filter replaced by `to`, found by span, so the spelling
         // between the name and its `(` never decides a control.
         let respell = |text: &str, to: &str| -> String {
@@ -1715,42 +1710,46 @@ pub(crate) mod tests {
             }
             out
         };
-        let dropped = respell(body, "kept");
+        let dropped = respell(&body, "kept");
         for (what, mutant, holds) in [
             ("a dropped filter", dropped.clone(), false),
             (
                 "a literal filter",
-                at_top(&dropped, "let _ = \"has_exact_entry(&listed, n)\";"),
+                prepended(label, &dropped, "let _ = \"has_exact_entry(&listed, n)\";"),
                 false,
             ),
             (
                 "a longer-named filter",
-                respell(body, "xhas_exact_entry"),
+                respell(&body, "xhas_exact_entry"),
                 false,
             ),
             (
                 "an earlier suffixed removal",
-                ahead("xremove_file(a);"),
+                prepended(label, &body, "xremove_file(a);"),
                 false,
             ),
             (
                 "an earlier method removal",
-                ahead("x.remove_file(a);"),
+                prepended(label, &body, "x.remove_file(a);"),
                 false,
             ),
             (
                 "an earlier removal inside a method removal's receiver",
-                ahead("(remove_file(a), has_exact_entry(&l, b)).remove_file(c);"),
+                prepended(
+                    label,
+                    &body,
+                    "(remove_file(a), has_exact_entry(&l, b)).remove_file(c);",
+                ),
                 false,
             ),
             (
                 "a filter inside a removal's receiver",
-                ahead("has_exact_entry(&l, a).remove_file(b);"),
+                prepended(label, &body, "has_exact_entry(&l, a).remove_file(b);"),
                 true,
             ),
             (
                 "a literal removal ahead",
-                ahead("let _ = \"remove_file(a)\";"),
+                prepended(label, &body, "let _ = \"remove_file(a)\";"),
                 true,
             ),
         ] {
@@ -1761,7 +1760,7 @@ pub(crate) mod tests {
                 "{label}: {what}"
             );
         }
-        let commented = respell(body, "has_exact_entry /* filter */");
+        let commented = respell(&body, "has_exact_entry /* filter */");
         assert!(
             exact_entry_filter_precedes_removal(&Scan::body(label, &commented)),
             "{label}: a comment after the filter's name must hold"

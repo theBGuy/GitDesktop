@@ -2060,7 +2060,7 @@ pub(crate) mod tests {
     use crate::error::AppError;
     use crate::forge::CloseReason;
     use crate::github::test_support::{gh_output, HELD_REST_STDERR};
-    use crate::source_scan::{respell_first_callee, tokens, Kind, Node, Nodes, Scan};
+    use crate::source_scan::{respell_first_callee, spliced, tokens, Kind, Node, Nodes, Scan};
 
     #[test]
     fn issue_close_args_spell_not_planned_the_way_gh_accepts() {
@@ -3385,18 +3385,18 @@ pub(crate) mod tests {
             .at();
         let mutants = [
             (
-                format!("{}?{}", &body[..awaited.end], &body[awaited.end..]),
+                spliced(&body, awaited.end..awaited.end, "?"),
                 "no `let followup = issue_create_followup(..).await;`",
             ),
             (
-                format!("{}Ok(()){}", &body[..last.start], &body[last.end..]),
+                spliced(&body, last.start..last.end, "Ok(())"),
                 "the one `created_outcome(..)` call's last argument is not `followup`",
             ),
             (
-                format!(
-                    "{}\n    let followup = Ok(());{}",
-                    &body[..bound_at.end],
-                    &body[bound_at.end..]
+                spliced(
+                    &body,
+                    bound_at.end..bound_at.end,
+                    "\n    let followup = Ok(());",
                 ),
                 "2 `let` bindings of `followup`, want 1",
             ),

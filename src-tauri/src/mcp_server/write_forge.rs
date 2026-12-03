@@ -2021,7 +2021,9 @@ impl GitDesktopMcp {
 mod tests {
     use super::super::CiId;
     use super::*;
-    use crate::source_scan::{flips, holds, lex_rust, open_text, tokens, Kind, Scan};
+    use crate::source_scan::{
+        flips, holds, lex_rust, open_text, prepended, spliced, tokens, Kind, Scan,
+    };
     use rmcp::handler::server::wrapper::Parameters;
 
     #[test]
@@ -2443,18 +2445,14 @@ mod tests {
                 .find("Requires --allow-remote-write.")
                 .unwrap();
         let moved_text = &source[start..end];
-        let without = format!("{}{}", &source[..start], &source[end..]);
+        let without = spliced(&source, start..end, "");
         let prev_attr = without[..attr_at].rfind("#[tool(").unwrap();
         let prev_req = prev_attr + without[prev_attr..].find("Requires ").unwrap();
         assert!(
             prev_req < attr_at,
             "the insertion must land on the previous tool"
         );
-        let moved = format!(
-            "{}{moved_text}{}",
-            &without[..prev_req],
-            &without[prev_req..]
-        );
+        let moved = spliced(&without, prev_req..prev_req, moved_text);
         assert_ne!(moved, source);
         assert!(moved.contains(MERGE_STATE_SENTENCE.split(' ').next().unwrap()));
         assert!(!described(&moved), "{}", merge_tool_description(&moved));
@@ -2828,11 +2826,6 @@ mod tests {
         &source[start..start + end]
     }
 
-    /// `body` with `stmt` as its first statement.
-    fn ahead(body: &str, stmt: &str) -> String {
-        body.replacen("{\n", &format!("{{\n    {stmt}\n"), 1)
-    }
-
     /// A known number returns before any provider detection; the noun comes from the
     /// provider; every create tool attaches the warning.
     #[test]
@@ -2911,7 +2904,8 @@ mod tests {
         for (what, mutant, clause) in [
             (
                 "the gate after the detection behind a guarded return",
-                ahead(
+                prepended(
+                    scan.label(),
                     &format!(
                         "{}{}\n    {}{}",
                         &body[..gate_at.start],
@@ -2925,7 +2919,8 @@ mod tests {
             ),
             (
                 "a detection ahead of the known number",
-                ahead(
+                prepended(
+                    scan.label(),
                     &body,
                     "let early = crate::forge::detect_non_github(repo).await;",
                 ),
@@ -2957,7 +2952,7 @@ mod tests {
                         .cond()
                         .unwrap()
                         .at();
-                    format!("{}number == 0{}", &body[..c.start], &body[c.end..])
+                    spliced(&body, c.start..c.end, "number == 0")
                 },
                 "no `if number != 0 { return None; }` body statement",
             ),
@@ -2968,17 +2963,18 @@ mod tests {
             ),
             (
                 "an early suffixed detection",
-                ahead(&body, "xdetect_non_github(a);"),
+                prepended(scan.label(), &body, "xdetect_non_github(a);"),
                 first,
             ),
             (
                 "an early method detection",
-                ahead(&body, "x.detect_non_github(a);"),
+                prepended(scan.label(), &body, "x.detect_non_github(a);"),
                 first,
             ),
             (
                 "an early detection inside a method detection's receiver",
-                ahead(
+                prepended(
+                    scan.label(),
                     &body,
                     "(detect_non_github(a), { return None }).detect_non_github(b);",
                 ),
@@ -2986,7 +2982,8 @@ mod tests {
             ),
             (
                 "a literal noun call",
-                ahead(
+                prepended(
+                    scan.label(),
                     &body.replacen("mcp_pr_noun(provider)", "other(provider)", 1),
                     "let _ = \"mcp_pr_noun(provider)\";",
                 ),
@@ -2994,7 +2991,8 @@ mod tests {
             ),
             (
                 "a literal known-number return",
-                ahead(
+                prepended(
+                    scan.label(),
                     &body.replacen("return None;", "let _x = None;", 1),
                     "let _ = \"return None\";",
                 ),
@@ -3006,23 +3004,27 @@ mod tests {
         holds(
             &early,
             &scan,
-            &ahead(&body, "if false { return Some(String::new()); }"),
+            &prepended(
+                scan.label(),
+                &body,
+                "if false { return Some(String::new()); }",
+            ),
             "another return ahead",
         );
         holds(
             &early,
             &scan,
-            &format!(
-                "{}\n    (return None).detect_non_github(a);{}",
-                &body[..gate_at.end],
-                &body[gate_at.end..],
+            &spliced(
+                &body,
+                gate_at.end..gate_at.end,
+                "\n    (return None).detect_non_github(a);",
             ),
             "a return inside a detection's receiver after the gate",
         );
         holds(
             &early,
             &scan,
-            &ahead(&body, "let _ = \"detect_non_github(repo)\";"),
+            &prepended(scan.label(), &body, "let _ = \"detect_non_github(repo)\";"),
             "a literal detection ahead",
         );
         let tools = [
@@ -3199,7 +3201,8 @@ mod tests {
                 ),
                 (
                     "a literal on_github".to_string(),
-                    ahead(
+                    prepended(
+                        scan.label(),
                         &body.replacen("on_github(", "other(", 1),
                         "let _ = \"on_github(repo)\";",
                     ),
@@ -3216,7 +3219,8 @@ mod tests {
                 }
                 controls.push((
                     format!("a literal {c}"),
-                    ahead(
+                    prepended(
+                        scan.label(),
                         &body.replacen(&format!("{c}("), "other(", 1),
                         &format!("let _ = \"{c}(repo)\";"),
                     ),
@@ -3250,7 +3254,7 @@ mod tests {
                     let lexed = lex_rust(s.text()).unwrap_or_else(|e| panic!("{}: {e}", s.label()));
                     let arrow = arm.start + lexed.masked_view()[arm.start..].find("=>").unwrap();
                     let pat_end = arm.start + lexed.code_view()[arm.start..arrow].trim_end().len();
-                    format!("{} if number > 0{}", &text[..pat_end], &text[pat_end..])
+                    spliced(text, pat_end..pat_end, " if number > 0")
                 };
                 // A match nested in the first arm's body adds no arm to the target match.
                 let value = scan
@@ -3272,6 +3276,21 @@ mod tests {
                     ),
                     "a match nested in the first arm's body",
                 );
+                // A commented arrow holds alone, and the guard lands on the first arm itself.
+                let commented =
+                    body.replacen("(\"mr\", true) =>", "(\"mr\", true) /* => x */ =>", 1);
+                holds(&lean, &scan, &commented, "a commented arrow");
+                let commented_guard = guard_first(&commented);
+                assert!(
+                    Scan::body(scan.label(), &commented_guard)
+                        .nodes()
+                        .kind(Kind::Arm)
+                        .iter()
+                        .any(|a| a.pat() == Some(tokens("(\"mr\", true)"))
+                            && a.guard().is_some_and(|g| g.is("number > 0"))),
+                    "{}: a guard behind a commented arrow: the arm as spliced",
+                    scan.label()
+                );
                 controls.extend([
                     (
                         "the two lean reads swapped".to_string(),
@@ -3287,10 +3306,10 @@ mod tests {
                     ),
                     (
                         "a guarded first arm".to_string(),
-                        format!(
-                            "{}(\"mr\", true) if number > 0 => todo!(),\n        {}",
-                            &body[..first_arm.start],
-                            &body[first_arm.start..]
+                        spliced(
+                            &body,
+                            first_arm.start..first_arm.start,
+                            "(\"mr\", true) if number > 0 => todo!(),\n        ",
                         ),
                         "expected 4 match arms, found 5".to_string(),
                     ),
@@ -3301,11 +3320,7 @@ mod tests {
                     ),
                     (
                         "a guard on the first arm behind a commented arrow".to_string(),
-                        guard_first(&body.replacen(
-                            "(\"mr\", true) =>",
-                            "(\"mr\", true) /* => x */ =>",
-                            1,
-                        )),
+                        commented_guard,
                         "no unguarded `(\"mr\", true)` arm in its place".to_string(),
                     ),
                 ]);
@@ -3320,12 +3335,7 @@ mod tests {
                     .first()
                     .and_then(|c| c.stmt())
                     .unwrap_or_else(|| panic!("{}: no lean read statement", scan.label()));
-                let moved = format!(
-                    "{}todo!(){}",
-                    &body[..stmt.at().start],
-                    &body[stmt.at().end..]
-                )
-                .replacen(
+                let moved = spliced(&body, stmt.at().start..stmt.at().end, "todo!()").replacen(
                     "} else {",
                     &format!("}} else {{\n        let lean = {};", stmt.src()),
                     1,
@@ -3366,22 +3376,22 @@ mod tests {
                     ),
                     (
                         "a lean read ahead of the branch".to_string(),
-                        ahead(&body, &format!("{read}(a);")),
+                        prepended(scan.label(), &body, &format!("{read}(a);")),
                         in_then,
                     ),
                     (
                         "a fallback ahead of the branch".to_string(),
-                        ahead(&body, &format!("{fallback}(a);")),
+                        prepended(scan.label(), &body, &format!("{fallback}(a);")),
                         in_else.clone(),
                     ),
                     (
                         "a suffixed fallback ahead".to_string(),
-                        ahead(&body, &format!("x{fallback}(a);")),
+                        prepended(scan.label(), &body, &format!("x{fallback}(a);")),
                         in_else.clone(),
                     ),
                     (
                         "a method fallback ahead".to_string(),
-                        ahead(&body, &format!("x.{fallback}(a);")),
+                        prepended(scan.label(), &body, &format!("x.{fallback}(a);")),
                         in_else,
                     ),
                 ]);
@@ -3395,13 +3405,13 @@ mod tests {
                 holds(
                     &lean,
                     &scan,
-                    &ahead(&body, &format!("let _ = \"{fallback}(a)\";")),
+                    &prepended(scan.label(), &body, &format!("let _ = \"{fallback}(a)\";")),
                     "a literal fallback ahead",
                 );
                 holds(
                     &lean,
                     &scan,
-                    &ahead(&body, "if other(repo).await {}"),
+                    &prepended(scan.label(), &body, "if other(repo).await {}"),
                     "another if ahead",
                 );
             }

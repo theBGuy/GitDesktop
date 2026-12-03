@@ -2591,7 +2591,7 @@ fn today_civil_days() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{appended, flips, open_text, Kind, Node, Scan, Seen};
+    use crate::source_scan::{appended, flips, open_text, spliced, Kind, Node, Scan, Seen};
 
     fn probe_signature(result: &AppResult<GhJsonProbe>) -> String {
         match result {
@@ -3230,9 +3230,9 @@ mod tests {
             .and_then(|s| s.arg(2))
             .and_then(|f| f.body())
             .unwrap_or_else(|| panic!("{label}: no first closure"));
-        let without = format!("{}{}", &body[..moved.at().start], &body[moved.at().end..]);
+        let without = spliced(&body, moved.at().start..moved.at().end, "");
         let open = into.at().start + 1;
-        let doubled = format!("{}\n{}{}", &without[..open], moved.src(), &without[open..]);
+        let doubled = spliced(&without, open..open, &format!("\n{}", moved.src()));
         let nested = sends
             .first()
             .and_then(|a| a.arg(2))
@@ -3240,20 +3240,14 @@ mod tests {
             .zip(sends.iter().nth(1).and_then(|b| b.stmt()))
             .map(|(into, moved)| {
                 let at = moved.at();
-                let without = format!("{}{}", &body[..at.start], &body[at.end..]);
+                let without = spliced(&body, at.start..at.end, "");
                 let open = into.at().start + 1;
-                format!("{}\n{}{}", &without[..open], moved.src(), &without[open..])
+                spliced(&without, open..open, &format!("\n{}", moved.src()))
             })
             .unwrap_or_else(|| panic!("{label}: no second send to nest"));
         // The success closure's send behind an exit, or inside a branch of its closure.
         let m = moved.at();
-        let ahead = |lead: &str| {
-            format!(
-                "{}{lead}\n            {}",
-                &body[..m.start],
-                &body[m.start..]
-            )
-        };
+        let ahead = |lead: &str| spliced(&body, m.start..m.start, &format!("{lead}\n            "));
         let returned = ahead(
             "let login = login.filter(|name| { !name.trim().is_empty() });\n            \
              if login.is_none() { return; }",
@@ -3273,17 +3267,11 @@ mod tests {
             .parent()
             .unwrap_or_else(|| panic!("{label}: the construction has a parent"))
             .at();
-        let unsent = format!(
-            "{}{}{}",
-            &body[..send_at.start],
-            first_built.src(),
-            &body[send_at.end..]
-        );
-        let wrapped_send = format!(
-            "{}std::convert::identity({}){}",
-            &body[..send_at.start],
-            first_built.src(),
-            &body[send_at.end..]
+        let unsent = spliced(&body, send_at.start..send_at.end, first_built.src());
+        let wrapped_send = spliced(
+            &body,
+            send_at.start..send_at.end,
+            &format!("std::convert::identity({})", first_built.src()),
         );
         for (what, mutant, clause) in [
             (

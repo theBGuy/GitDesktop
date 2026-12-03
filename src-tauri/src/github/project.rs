@@ -626,7 +626,9 @@ pub async fn gh_delete_project(repo_path: String, project_id: String) -> AppResu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{appended, open_text, respell_first_callee, Kind, Scan};
+    use crate::source_scan::{
+        appended, flips, open_text, respell_first_callee, spliced, Kind, Scan,
+    };
 
     #[test]
     fn item_projects_truncation_follows_the_selected_entity_page_info() {
@@ -1275,19 +1277,6 @@ mod tests {
         ];
         let src = |file: &str| sources.iter().find(|(f, _)| *f == file).unwrap().1;
         let scan = |file: &str, name: &str| Scan::of_fn(&format!("github/{file}"), src(file), name);
-        // A control must change the text and fail exactly its named clause, so it cannot
-        // flip for an unrelated reason.
-        let flips = |f: &dyn Fn(&Scan) -> Result<(), String>,
-                     scan: &Scan,
-                     mutant: &str,
-                     what: &str,
-                     clause: &str| {
-            let label = scan.label();
-            assert_ne!(mutant, open_text(scan), "{label}: {what}");
-            let got =
-                f(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
-            assert_eq!(got, clause, "{label}: {what}");
-        };
         let holds = |f: &dyn Fn(&Scan) -> Result<(), String>, s: &Scan| {
             if let Err(clause) = f(s) {
                 panic!("{}: {clause}", s.label());
@@ -1763,11 +1752,7 @@ mod tests {
                 .and_then(|c| c.arg(1))
                 .map(|a| a.at())
                 .unwrap_or_else(|| panic!("{}: no reply noun", scan.label()));
-            let other = format!(
-                "{}\"other\"{}",
-                &body[..noun_at.start],
-                &body[noun_at.end..]
-            );
+            let other = spliced(&body, noun_at.start..noun_at.end, "\"other\"");
             flips(&reads, &scan, &other, "another noun", "reads the reply");
             let unread = body.replacen("created_from_reply(&reply", "created_from_reply(&other", 1);
             flips(&reads, &scan, &unread, "another reply", "reads the reply");

@@ -243,7 +243,7 @@ pub(crate) fn transfer_destination(value: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::source_scan::{lex_rust, tokens, Kind, Node, Scan, Seen};
+    use crate::source_scan::{lex_rust, spliced, tokens, Kind, Node, Scan, Seen};
 
     /// The text of the first fn item named `name` in `source` (`source_scan::fn_text`): from
     /// its `fn` keyword to just before its body's `}`, comment text and quoted `//`-led lines
@@ -712,13 +712,13 @@ pub(crate) mod tests {
             assert_eq!(stack_eviction_fault(name, &scan), None);
             let evict = stack_eviction(&scan).unwrap();
             let stmt = evict.stmt().unwrap().at();
-            let removed = format!("{}{}", &body[..stmt.start], &body[stmt.end..]);
+            let removed = spliced(&body, stmt.start..stmt.end, "");
             assert_ne!(removed, body);
             assert_eq!(
                 fault(name, &removed).as_deref(),
                 Some(format!("{name}: missing stack eviction after the attempt").as_str())
             );
-            let bound = format!("{}let _ = {}", &body[..stmt.start], &body[stmt.start..]);
+            let bound = spliced(&body, stmt.start..stmt.start, "let _ = ");
             assert_ne!(bound, body);
             assert_eq!(
                 fault(name, &bound).as_deref(),
@@ -728,7 +728,7 @@ pub(crate) mod tests {
             // name clause.
             for (what, lead) in [("method", "x."), ("longer", "x")] {
                 let at = evict.at().start;
-                let mutant = format!("{}{lead}{}", &body[..at], &body[at..]);
+                let mutant = spliced(&body, at..at, lead);
                 assert_ne!(mutant, body, "{name}: {what}");
                 let why = fault(name, &mutant)
                     .unwrap_or_else(|| panic!("{name}: a {what} stack eviction must flip"));
@@ -740,11 +740,7 @@ pub(crate) mod tests {
                     "{what}"
                 );
             }
-            let parted = format!(
-                "{}drop(());\n    {}",
-                &body[..stmt.start],
-                &body[stmt.start..]
-            );
+            let parted = spliced(&body, stmt.start..stmt.start, "drop(());\n    ");
             assert_ne!(parted, body);
             assert_eq!(
                 fault(name, &parted).as_deref(),
@@ -859,7 +855,7 @@ pub(crate) mod tests {
             "match x { Some(t) if base.is_some() => {} _ => {} }",
             "match x { Some(t) if base_ref.is_empty() => {} _ => {} }",
         ] {
-            let mutant = format!("{}{branch}\n    {}", &edit[..first], &edit[first..]);
+            let mutant = spliced(&edit, first..first, &format!("{branch}\n    "));
             assert_ne!(mutant, edit);
             assert_eq!(
                 fault("gh_pr_edit", &mutant).as_deref(),
@@ -873,7 +869,7 @@ pub(crate) mod tests {
             .last()
             .unwrap()
             .at();
-        let wrapped = format!("{}Ok(outcome?){}", &merge[..tail.start], &merge[tail.end..]);
+        let wrapped = spliced(&merge, tail.start..tail.end, "Ok(outcome?)");
         assert_ne!(wrapped, merge);
         assert_eq!(
             fault("gh_pr_merge", &wrapped).as_deref(),
@@ -1412,10 +1408,10 @@ pub(crate) mod tests {
         );
         mutants.push((above, format!("{label}: seed after fetch")));
         // A fetch method whose receiver holds the seed is placed past that seed.
-        let held = format!(
-            "{}let _ = (seed_repo_meta(a), 0).run_gh_on_host(b);\n    {}",
-            &body[..fetch.start],
-            &body[fetch.start..]
+        let held = spliced(
+            &body,
+            fetch.start..fetch.start,
+            "let _ = (seed_repo_meta(a), 0).run_gh_on_host(b);\n    ",
         );
         mutants.push((held, format!("{label}: seed after fetch")));
         for (mutant, fault) in mutants {
@@ -2458,18 +2454,14 @@ pub(crate) mod tests {
             };
             let respell = |text: &str, at: usize, to: &str| {
                 let end = at + "timed_out_write".len();
-                format!("{}{to}{}", &text[..at], &text[end..])
+                spliced(text, at..end, to)
             };
             let firsts = map_names(&body);
             let deleted = respell(&body, firsts[0], "mapped");
             flips(&deleted, &short, "a deleted map");
             // The same deletion behind a quoted spelling still deletes the map.
             let at = scan.stmts().expect_first().at().start;
-            let quoted = format!(
-                "{}let _ = \"timed_out_write(\"; {}",
-                &body[..at],
-                &body[at..]
-            );
+            let quoted = spliced(&body, at..at, "let _ = \"timed_out_write(\"; ");
             assert!(holds(&quoted), "{name}: a quoted spelling ahead of the map");
             let quoted_deleted = respell(&quoted, map_names(&quoted)[0], "mapped");
             assert_eq!(
@@ -2502,7 +2494,7 @@ pub(crate) mod tests {
                 // The argv or argument list cut right after the anchor (its operands dropped).
                 let lit = anchor_first(&scan, anchor, 0).unwrap();
                 let list = lit.parent().unwrap().at();
-                let cut = format!("{}{}", &body[..lit.at().end], &body[list.end - 1..]);
+                let cut = spliced(&body, lit.at().end..list.end - 1, "");
                 flips(
                     &cut,
                     "map 1: the write's anchor does not start before the map",
@@ -2517,7 +2509,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .at()
                 .start;
-            let ahead = format!("{}{fake_stmt}{}", &deleted[..lead], &deleted[lead..]);
+            let ahead = spliced(&deleted, lead..lead, &fake_stmt);
             assert_ne!(ahead, deleted);
             flips(
                 &ahead,
@@ -2564,17 +2556,13 @@ pub(crate) mod tests {
                         "map {}: no `let result = result.map_err(..);` rebind",
                         i + 1
                     );
-                    let typed = format!(
-                        "{}let result: AppResult<_>{}",
-                        &body[..r.start],
-                        &body[r.start + "let result".len()..]
+                    let typed = spliced(
+                        &body,
+                        r.start..r.start + "let result".len(),
+                        "let result: AppResult<_>",
                     );
                     flips(&typed, &rebind, "an annotated rebind");
-                    let let_else = format!(
-                        "{} else {{ return Err(x) }};{}",
-                        &body[..r.end - 1],
-                        &body[r.end..]
-                    );
+                    let let_else = spliced(&body, r.end - 1..r.end, " else { return Err(x) };");
                     flips(&let_else, &rebind, "a let-else rebind");
                     // The map behind a statement of its own inside the rebind.
                     let nested = format!(
@@ -2652,38 +2640,67 @@ pub(crate) mod tests {
                     "Changed"
                 };
                 // The last map's own landed-write argument, read by node and replaced whole,
-                // and the start of its noun literal when it takes one.
-                let last_map_of = |s: &Scan| -> (std::ops::Range<usize>, Option<usize>) {
-                    let last_map = s
-                        .reach("timed_out_write")
-                        .filter(|m| m.kind() == Kind::Call && m.name() == "timed_out_write")
-                        .iter()
-                        .max_by_key(|m| m.at().start)
-                        .and_then(|m| m.arg(2))
-                        .unwrap_or_else(|| panic!("{name}: the last map's landed write"));
-                    assert!(last_map.is_named(&noun), "{name}: {}", last_map.src());
-                    (last_map.at(), last_map.arg(0).map(|lit| lit.at().start))
-                };
+                // and its noun literal's range when it takes one.
+                let last_map_of =
+                    |s: &Scan| -> (std::ops::Range<usize>, Option<std::ops::Range<usize>>) {
+                        let last_map = s
+                            .reach("timed_out_write")
+                            .filter(|m| m.kind() == Kind::Call && m.name() == "timed_out_write")
+                            .iter()
+                            .max_by_key(|m| m.at().start)
+                            .and_then(|m| m.arg(2))
+                            .unwrap_or_else(|| panic!("{name}: the last map's landed write"));
+                        assert!(last_map.is_named(&noun), "{name}: {}", last_map.src());
+                        (last_map.at(), last_map.arg(0).map(|lit| lit.at()))
+                    };
                 let renamed = |text: &str| {
                     let (at, _) = last_map_of(&Scan::body(name, text));
-                    format!(
-                        "{}LandedWrite::{other}{}",
-                        &text[..at.start],
-                        &text[at.end..]
-                    )
+                    spliced(text, at.start..at.end, &format!("LandedWrite::{other}"))
                 };
                 let other_noun =
                     format!("map {count}: the map's landed-write argument is not `{noun}`");
                 flips(&renamed(&body), &other_noun, "a later map's other noun");
-                if let (_, Some(lit)) = last_map_of(&scan) {
-                    // The noun spelled as a raw string reads alike and flips alike.
-                    let raw = format!("{}r{}", &body[..lit], &body[lit..]);
-                    assert!(holds(&raw), "{name}: a raw-string noun must hold");
-                    flips(
-                        &renamed(&raw),
-                        &other_noun,
-                        "a raw-string later map's other noun",
-                    );
+                // The noun literal replaced whole by a raw spelling of its value: `r"..."`, or
+                // one more `#` than it has when it is raw already, so each spelling is new.
+                let rawed = |text: &str| {
+                    let s = Scan::body(name, text);
+                    let lit = last_map_of(&s)
+                        .1
+                        .unwrap_or_else(|| panic!("{name}: the last map's noun literal"));
+                    let value = s
+                        .lits()
+                        .iter()
+                        .find(|l| l.at() == lit)
+                        .and_then(|l| l.value())
+                        .unwrap_or_else(|| panic!("{name}: the noun literal's value"));
+                    let hashes = match text[lit.clone()].strip_prefix('r') {
+                        Some(rest) => {
+                            "#".repeat(rest.len() - rest.trim_start_matches('#').len() + 1)
+                        }
+                        None => String::new(),
+                    };
+                    spliced(text, lit, &format!("r{hashes}\"{value}\"{hashes}"))
+                };
+                if last_map_of(&scan).1.is_some() {
+                    // The noun spelled as a raw string reads alike and flips alike, and so does
+                    // a copy whose noun is raw or hashed already.
+                    let raw = rawed(&body);
+                    let rawer = rawed(&raw);
+                    assert_ne!(rawer, raw, "{name}: a noun raw already");
+                    let rawest = rawed(&rawer);
+                    assert_ne!(rawest, rawer, "{name}: a noun hashed already");
+                    for (text, what) in [
+                        (&raw, "a raw-string"),
+                        (&rawer, "a hashed raw-string"),
+                        (&rawest, "a twice-hashed raw-string"),
+                    ] {
+                        assert!(holds(text), "{name}: {what} noun must hold");
+                        flips(
+                            &renamed(text),
+                            &other_noun,
+                            &format!("{what} later map's other noun"),
+                        );
+                    }
                 }
             }
             if evicts {
@@ -2695,7 +2712,7 @@ pub(crate) mod tests {
                     .unwrap();
                 let eviction = last_result_eviction(&scan, 0, propagate.at().start).unwrap();
                 let at = eviction.stmt().unwrap().at().start;
-                let early = format!("{}{fake_stmt}{}", &deleted[..at], &deleted[at..]);
+                let early = spliced(&deleted, at..at, &fake_stmt);
                 assert_ne!(early, deleted);
                 flips(
                     &early,
@@ -2754,7 +2771,7 @@ pub(crate) mod tests {
                         "map 1: no `let result = result.map_err(..);` rebind",
                     ),
                 ] {
-                    let mutant = format!("{}{lead}\n    {}", &body[..first], &body[first..]);
+                    let mutant = spliced(&body, first..first, &format!("{lead}\n    "));
                     flips(&mutant, want, lead);
                 }
             }
@@ -2794,7 +2811,7 @@ pub(crate) mod tests {
                     .any(|clause| fault == format!("map {k}: {clause}")),
                     "{name}: a rebind lifted a line: {fault}"
                 );
-                let parted = format!("{}    drop(());\n{}", &body[..end], &body[end..]);
+                let parted = spliced(&body, end..end, "    drop(());\n");
                 flips(
                     &parted,
                     &format!(
@@ -2802,22 +2819,14 @@ pub(crate) mod tests {
                     ),
                     "a parted rebind",
                 );
-                let late = format!(
-                    "{}    invalidate_x(&result);\n{}",
-                    &body[..end],
-                    &body[end..]
-                );
+                let late = spliced(&body, end..end, "    invalidate_x(&result);\n");
                 flips(
                     &late,
                     &format!("map {k}: the rebind does not follow the last eviction"),
                     "an eviction after the rebind",
                 );
                 // A non-awaited `let result` directly before the rebind hides the attempt from it.
-                let shadowed = format!(
-                    "{}let result = result;\n    {}",
-                    &body[..rebind],
-                    &body[rebind..]
-                );
+                let shadowed = spliced(&body, rebind..rebind, "let result = result;\n    ");
                 flips(
                     &shadowed,
                     &format!(
@@ -2868,7 +2877,7 @@ pub(crate) mod tests {
                             .find('.')
                             .unwrap_or_else(|| panic!("{name}: the `.map_err` dot"));
                     let end = map_err.at().end;
-                    let cut = format!("{}{}", &text[..start], &text[end..]);
+                    let cut = spliced(text, start..end, "");
                     let cut_scan = Scan::body(name, &cut);
                     let to = cut_scan
                         .nodes()
@@ -2881,7 +2890,7 @@ pub(crate) mod tests {
                         .map(|t| t.at().end - 1)
                         .min()
                         .unwrap_or_else(|| panic!("{name}: a statement-ending `.await?`"));
-                    let moved = format!("{}{}{}", &cut[..to], &text[start..end], &cut[to..]);
+                    let moved = spliced(&cut, to..to, &text[start..end]);
                     assert_ne!(moved, cut);
                     (receiver, moved)
                 };

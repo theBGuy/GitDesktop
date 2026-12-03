@@ -4832,10 +4832,10 @@ mod attach_tests {
             .unwrap_or_else(|| panic!("{}: no statement holds `{mid}`", scan.label()))
             .at()
             .start;
-        format!(
-            "{}let _ = ({later}(x), 0).1.{mid}(y);\n    {}",
-            &body[..at],
-            &body[at..]
+        spliced(
+            body,
+            at..at,
+            &format!("let _ = ({later}(x), 0).1.{mid}(y);\n    "),
         )
     }
 
@@ -5501,7 +5501,7 @@ mod attach_tests {
                 // The POST's own `?`, the last byte of the Try that ends its chain.
                 let q = scan.calls(RUN).expect_first().chain()[2].at().end - 1;
                 assert_eq!(&body[q..=q], "?");
-                let unchecked = format!("{}{}", &body[..q], &body[q + 1..]);
+                let unchecked = spliced(&body, q..q + 1, "");
                 assert_ne!(unchecked, body);
                 assert!(
                     !after_run(&Scan::body(name, &unchecked)),
@@ -5670,7 +5670,7 @@ mod attach_tests {
             .expect("created_outcome sits in a statement")
             .at()
             .start;
-        let lookup = format!("{}lookup().await?; {}", &create[..at], &create[at..]);
+        let lookup = spliced(&create, at..at, "lookup().await?; ");
         assert!(
             !settled(&Scan::body(name, &lookup)),
             "forge_issue_create: the control must flip"
@@ -5721,7 +5721,7 @@ mod attach_tests {
         for (what, mutant) in [
             (
                 "an unchecked write",
-                format!("{}.ok(){}", &create[..tried.end - 1], &create[tried.end..]),
+                spliced(&create, tried.end - 1..tried.end, ".ok()"),
             ),
             (
                 "a let-else write",
@@ -5964,12 +5964,12 @@ mod attach_tests {
         let owner = guard(&scan).expect("the guarded return");
         let (head, cond) = (owner.at().start, owner.cond().expect("a condition").at());
         let block = owner.body().expect("a then block").at().start;
-        let unguarded = format!("{}{}", &body[..head], &body[block..]);
+        let unguarded = spliced(&body, head..block, "");
         assert!(
             !guarded(&Scan::body(name, &unguarded)),
             "an unguarded call must flip"
         );
-        let widened = format!("{}!is_reset{}", &body[..cond.start], &body[cond.end..]);
+        let widened = spliced(&body, cond.start..cond.end, "!is_reset");
         assert_ne!(widened, body);
         assert!(
             !guarded(&Scan::body(name, &widened)),
@@ -6126,7 +6126,7 @@ mod attach_tests {
             let scan = Scan::body(name, body);
             let call = scan.calls("created_ref").expect_first();
             let at = call.arg(n).expect("a reader argument").at();
-            format!("{}{to}{}", &body[..at.start], &body[at.end..])
+            spliced(body, at.start..at.end, to)
         };
         let (name, mr_landed) = ("create_mr", ("CreatedAfterPush", Some("merge request")));
         let mr = wiring_body(gitlab, name);
@@ -6169,7 +6169,7 @@ mod attach_tests {
             let lines: String = args.iter().map(|a| format!("\n    {},", a.src())).collect();
             let start = call.at().start;
             let open = start + masked[start..].find('(').expect("the call opens") + 1;
-            format!("{}{lines}\n{}", &text[..open], &text[call.at().end - 1..])
+            spliced(text, open..call.at().end - 1, &format!("{lines}\n"))
         };
         let respelled = respell(&mr);
         assert_ne!(respelled, mr);
@@ -6228,7 +6228,7 @@ mod attach_tests {
             "x.created_ref(a, \"merge request\", true); ",
             "xcreated_ref(a, \"merge request\", true); ",
         ] {
-            let mutant = format!("{}{early}{}", &mr[..reader_at], &mr[reader_at..]);
+            let mutant = spliced(&mr, reader_at..reader_at, early);
             assert!(
                 !named(
                     &Scan::body(name, &mutant),
@@ -6269,7 +6269,7 @@ mod attach_tests {
         assert!(!routed(&Scan::body(name, &plain)), "the control must flip");
         // A suffix-named call of the later name ahead of the upload breaks the order.
         let at = scan.stmts().expect_first().at().start;
-        let early = format!("{}retry_upload_failure(x); {}", &body[..at], &body[at..]);
+        let early = spliced(&body, at..at, "retry_upload_failure(x); ");
         assert!(
             !routed(&Scan::body(name, &early)),
             "an earlier `retry_upload_failure` must flip"
@@ -6654,11 +6654,7 @@ mod attach_tests {
         );
         assert_ne!(commented, mr);
         let (_, commented_end) = pat_of(&Scan::body(name, &commented));
-        let guarded = format!(
-            "{} if !draft{}",
-            &commented[..commented_end],
-            &commented[commented_end..]
-        );
+        let guarded = spliced(&commented, commented_end..commented_end, " if !draft");
         assert!(
             Scan::body(name, &guarded)
                 .nodes()
@@ -6670,12 +6666,12 @@ mod attach_tests {
         for (what, mutant, landed) in [
             (
                 "a guarded upload arm",
-                format!("{} if !draft{}", &mr[..pat_end], &mr[pat_end..]),
+                spliced(&mr, pat_end..pat_end, " if !draft"),
                 guarded_arm,
             ),
             (
                 "another upload pattern",
-                format!("{}Some(_){}", &mr[..arm.start], &mr[pat_end..]),
+                spliced(&mr, arm.start..pat_end, "Some(_)"),
                 other_arm,
             ),
         ] {
@@ -6704,10 +6700,7 @@ mod attach_tests {
                 .at(),
         );
         for (what, mutant) in [
-            (
-                "an unchecked push",
-                format!("{}.ok(){}", &mr[..q], &mr[q + 1..]),
-            ),
+            ("an unchecked push", spliced(&mr, q..q + 1, ".ok()")),
             (
                 "a bound unchecked push",
                 format!(
@@ -6717,10 +6710,7 @@ mod attach_tests {
                     &mr[q + 1..]
                 ),
             ),
-            (
-                "a bound push",
-                format!("{}let _ = {}", &mr[..st.start], &mr[st.start..]),
-            ),
+            ("a bound push", spliced(&mr, st.start..st.start, "let _ = ")),
             (
                 "a fallible step beside the push",
                 format!(
@@ -6753,12 +6743,12 @@ mod attach_tests {
             assert!(flips(&mutant), "{what} must flip");
         }
         let at = push.at().end;
-        let read = format!("{} repo_base(repo_path).await?;{}", &mr[..at], &mr[at..]);
+        let read = spliced(&mr, at..at, " repo_base(repo_path).await?;");
         assert!(flips(&read), "a read after the push must flip");
         // `c`'s own `.map_err(..)` removed: from its `.await`'s end to the map's end.
         let unmapped = |c: &str| {
             let chain = scan.calls(c).expect_first().chain();
-            format!("{}{}", &mr[..chain[0].at().end], &mr[chain[1].at().end..])
+            spliced(&mr, chain[0].at().end..chain[1].at().end, "")
         };
         let bare = unmapped("glab_write_fields");
         assert!(flips(&bare), "an unmapped POST must flip");
@@ -6768,7 +6758,7 @@ mod attach_tests {
         let check = scan.calls("refuse_moved_origin").expect_first().chain()[0]
             .at()
             .end;
-        let early = format!("{}.map_err(mr_post_error){}", &mr[..check], &mr[check..]);
+        let early = spliced(&mr, check..check, ".map_err(mr_post_error)");
         assert!(flips(&early), "a lead before the push must flip");
         let named = appended(name, &mr, "drop(xmr_post_error_y)");
         assert!(flips(&named), "a longer name spelling the lead must flip");
@@ -17269,7 +17259,7 @@ mod tests {
         let r = argv.parent().unwrap();
         assert_eq!(r.kind(), Kind::Reference, "the argv's parent is its borrow");
         let r = r.at();
-        let borrow = |to: &str| format!("{}{to}{}", &src[..fn_at + r.start], &src[fn_at + r.end..]);
+        let borrow = |to: &str| spliced(&src, fn_at + r.start..fn_at + r.end, to);
         let commented = borrow(&format!("& /* shared */ {}", argv.src()));
         assert_ne!(commented, src);
         assert!(

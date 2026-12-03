@@ -7441,7 +7441,7 @@ mod my_work_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{tokens, Kind, Node, Scan};
+    use crate::source_scan::{spliced, tokens, Kind, Node, Scan};
 
     #[test]
     fn an_unanswered_sign_in_probe_rejects_instead_of_reading_signed_out() {
@@ -9738,7 +9738,7 @@ mod tests {
         let moved = {
             let from = removed.find("bb_send_request_split(").unwrap();
             let at = from + removed[from..].find(';').unwrap() + 1;
-            format!("{}\n    {BB_GUARD}{}", &removed[..at], &removed[at..])
+            spliced(&removed, at..at, &format!("\n    {BB_GUARD}"))
         };
         let unpropagated = "the guard's result is not propagated with `?`";
         let guard_at = scan
@@ -11276,11 +11276,7 @@ definitions:
             ),
             (
                 "an inline origin read",
-                format!(
-                    "{}let _ = [\"get-url\"];\n    {}",
-                    &body[..first],
-                    &body[first..]
-                ),
+                spliced(&body, first..first, "let _ = [\"get-url\"];\n    "),
                 "an inline `get-url` origin read",
             ),
             (
@@ -11669,24 +11665,26 @@ definitions:
             .find(detail)
             .unwrap_or_else(|| panic!("pr_post_error: no `{detail}`"))
             + detail.len();
-        let decoy = format!(
-            "{}\n            let _lead = {wrap:?};{}",
-            &generic[..at],
-            &generic[at..]
+        let decoy = spliced(
+            &generic,
+            at..at,
+            &format!("\n            let _lead = {wrap:?};"),
         );
-        let discarded = format!(
-            "{}\n            let _ = AppError::Bitbucket(format!({lead:?}));{}",
-            &generic[..at],
-            &generic[at..]
+        let discarded = spliced(
+            &generic,
+            at..at,
+            &format!("\n            let _ = AppError::Bitbucket(format!({lead:?}));"),
         );
         let led = mapper_scan(&mapper)
             .calls("AppError::Bitbucket")
             .expect_one()
             .at();
-        let tail_block = format!(
-            "{}\n            let _discarded = {{ AppError::Bitbucket(format!({lead:?})) }};{}",
-            &generic[..at],
-            &generic[at..]
+        let tail_block = spliced(
+            &generic,
+            at..at,
+            &format!(
+                "\n            let _discarded = {{ AppError::Bitbucket(format!({lead:?})) }};"
+            ),
         );
         assert_eq!(
             split(&scan, &mapper_scan(&tail_block)),
@@ -12010,10 +12008,10 @@ definitions:
             .filter(|a| a.pat() == Some(tokens("\"squash\"")))
             .expect_one()
             .at();
-        let guarded_ahead = format!(
-            "{}\"squash\" if true => MergeCommitKind::Merge,\n        {}",
-            &body[..squash_arm.start],
-            &body[squash_arm.start..]
+        let guarded_ahead = spliced(
+            &body,
+            squash_arm.start..squash_arm.start,
+            "\"squash\" if true => MergeCommitKind::Merge,\n        ",
         );
         let block = scan
             .nodes()
@@ -12026,11 +12024,7 @@ definitions:
             .at()
             .start
             + 1;
-        let nested = format!(
-            "{} match 0 {{ _ => {{}} }}{}",
-            &body[..block],
-            &body[block..]
-        );
+        let nested = spliced(&body, block..block, " match 0 { _ => {} }");
         assert_eq!(
             kinds(&Scan::body(scan.label(), &nested)),
             Ok(()),
@@ -12045,10 +12039,10 @@ definitions:
             1,
         );
         assert_ne!(respelled, body, "{}", scan.label());
-        let decoy = format!(
-            "{} match x {{ \"squash\" => MergeCommitKind::Squash, _ => MergeCommitKind::Merge }};{}",
-            &respelled[..block],
-            &respelled[block..]
+        let decoy = spliced(
+            &respelled,
+            block..block,
+            " match x { \"squash\" => MergeCommitKind::Squash, _ => MergeCommitKind::Merge };",
         );
         assert_eq!(
             kinds(&Scan::body(scan.label(), &decoy)),
@@ -12304,7 +12298,7 @@ definitions:
                 &["first", "rest"]
             };
             for arg in named {
-                let overridden = format!("{}, {arg} = \"\"{}", &body[..lit_end], &body[lit_end..]);
+                let overridden = spliced(&body, lit_end..lit_end, &format!(", {arg} = \"\""));
                 let why = embeds(&Scan::body(scan.label(), &overridden), wrap)
                     .expect_err(&format!("{}: an explicit `{arg}` must flip", scan.label()));
                 assert!(why.contains("does not capture"), "{}: {why}", scan.label());
@@ -12320,7 +12314,7 @@ definitions:
                 );
             };
             let open = scan.stmts().expect_first().at().start;
-            let insert = |at: usize, code: &str| format!("{}{code}{}", &body[..at], &body[at..]);
+            let insert = |at: usize, code: &str| spliced(&body, at..at, code);
             flips(
                 "an early return",
                 &insert(open, "return Err(e);\n    "),
@@ -12950,10 +12944,10 @@ definitions:
             .arg(1)
             .unwrap()
             .at();
-        let in_arg = format!(
-            "{}{{ repo_base(repo_path).await?; repo_path }}{}",
-            &pr[..slot.start],
-            &pr[slot.end..]
+        let in_arg = spliced(
+            &pr,
+            slot.start..slot.end,
+            "{ repo_base(repo_path).await?; repo_path }",
         );
         assert_ne!(in_arg, pr);
         assert_eq!(
@@ -12996,11 +12990,7 @@ definitions:
         }
         let push = pr.find("run_git_mutating_with_creds_for_branch(").unwrap();
         let at = pr[push..].find(".await?;").unwrap() + push + ".await?;".len();
-        let read = format!(
-            "{}\n    repo_base(repo_path).await?;{}",
-            &pr[..at],
-            &pr[at..]
-        );
+        let read = spliced(&pr, at..at, "\n    repo_base(repo_path).await?;");
         let opens = scan
             .reach("run_git_mutating_with_creds_for_branch")
             .expect_first()
@@ -13051,12 +13041,12 @@ definitions:
             ),
             (
                 "a bound push",
-                format!("{}let _ = {}", &pr[..opens], &pr[opens..]),
+                spliced(&pr, opens..opens, "let _ = "),
                 unpushed,
             ),
             (
                 "a discarded push",
-                format!("{}.await.ok();{}", &pr[..awaited], &pr[at..]),
+                spliced(&pr, awaited..at, ".await.ok();"),
                 unpushed,
             ),
             (
