@@ -81,10 +81,10 @@ describe("My work filter matches the ref each row prints", () => {
 
   it("!12 finds the GitLab MR alone", () => {
     expect(filterMyWork(all, "all", "!12")).toEqual([mr]);
+    expect(filterMyWork([glIssue], "all", "!12")).toEqual([]);
   });
 
   it("#12 still finds every item, the GitLab issue and GitHub PR included", () => {
     expect(filterMyWork(all, "all", "#12")).toEqual(all);
-    expect(filterMyWork([glIssue], "all", "!12")).toEqual([]);
   });
 });

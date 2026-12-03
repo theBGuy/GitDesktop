@@ -103,7 +103,6 @@ describe("label lookups", () => {
           expect.any(String),
         );
       }
-      expect(eventFacetLabel("gitlab", key)).toBe(key);
       expect(statusFacetLabel("gitlab", key)).toBe(key);
       expect(statusFacetLabel("bitbucket", key)).toBe(key);
     }

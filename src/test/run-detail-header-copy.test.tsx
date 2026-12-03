@@ -86,7 +86,7 @@ function metaLine(
   render(
     <RunHeader
       run={run}
-      provider={provider}
+      shown={provider}
       noun="pipeline"
       actions={null}
       viewOn={{ remoteLabel: null, disabled: true, reason: "No host" }}

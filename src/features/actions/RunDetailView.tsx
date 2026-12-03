@@ -483,7 +483,7 @@ function readCachedRunRow(
  */
 export function RunHeader({
   run,
-  provider,
+  shown,
   noun,
   actions,
   viewOn,
@@ -492,7 +492,7 @@ export function RunHeader({
   run: RunRowSeed | undefined;
   /** The shown provider. A pipeline forge's meta line leaves out the event:
    *  its workflow name already is the trigger. Other hosts keep the raw event. */
-  provider: ForgeProvider | null | undefined;
+  shown: ForgeProvider | null | undefined;
   /** The provider's CI noun, for the header's own copy. */
   noun: CiRunNoun;
   /** The leading Cancel or re-run offers. */
@@ -549,7 +549,7 @@ export function RunHeader({
           ) : (
             <p className="mt-0.5 text-xs text-muted-foreground">
               {run.workflowName} · #{run.number} · {run.headBranch} ·{" "}
-              {!isPipelineProvider(provider) &&
+              {!isPipelineProvider(shown) &&
                 run.event !== "" &&
                 `${run.event} · `}
               {statusLabel(run.status, run.conclusion)}
@@ -1171,7 +1171,7 @@ export function RunDetailView({
         <DegradedListNotice noun={`this ${runNoun}`} degraded={false} />
         <RunHeader
           run={row}
-          provider={shown}
+          shown={shown}
           noun={runNoun}
           actions={
             row &&
@@ -1221,7 +1221,7 @@ export function RunDetailView({
       />
       <RunHeader
         run={run}
-        provider={shown}
+        shown={shown}
         noun={runNoun}
         actions={
           showCancel
