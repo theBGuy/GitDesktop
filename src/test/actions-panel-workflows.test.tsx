@@ -25,6 +25,7 @@ import { forgeRepoWriteAccess, forgeStatus, gitStatus } from "@/lib/git/api";
 import type { ForgeStatus, RepoStatus } from "@/lib/git/types";
 import type { RunFilters, Workflow, WorkflowRun } from "@/lib/github/actions";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
+import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
 import { unmockedCommands } from "./setup";
 
 type FakeRead =
@@ -53,6 +54,11 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeStatus: vi.fn(),
   gitStatus: vi.fn(),
   forgeRepoWriteAccess: vi.fn(),
+}));
+
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  loadSettings: vi.fn(),
 }));
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
@@ -179,6 +185,9 @@ const rowNames = () =>
     .map((b) => b.textContent);
 
 beforeEach(() => {
+  vi.mocked(loadSettings).mockImplementation(async () =>
+    structuredClone(DEFAULT_SETTINGS),
+  );
   fake.calls.length = 0;
   fake.workflows = SEVEN;
   fake.read = () => ({ runs: [run({})], totalCount: 1 });

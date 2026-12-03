@@ -481,14 +481,18 @@ function readCachedRunRow(
  * land). Without `run` (no cached row) the status, title and meta are
  * skeletons of a typical width.
  */
-function RunHeader({
+export function RunHeader({
   run,
+  provider,
   noun,
   actions,
   viewOn,
   viewOnRef,
 }: {
   run: RunRowSeed | undefined;
+  /** The shown provider. A pipeline forge's meta line leaves out the event:
+   *  its workflow name already is the trigger. Other hosts keep the raw event. */
+  provider: ForgeProvider | null | undefined;
   /** The provider's CI noun, for the header's own copy. */
   noun: CiRunNoun;
   /** The leading Cancel or re-run offers. */
@@ -545,7 +549,10 @@ function RunHeader({
           ) : (
             <p className="mt-0.5 text-xs text-muted-foreground">
               {run.workflowName} · #{run.number} · {run.headBranch} ·{" "}
-              {run.event} · {statusLabel(run.status, run.conclusion)}
+              {!isPipelineProvider(provider) &&
+                run.event !== "" &&
+                `${run.event} · `}
+              {statusLabel(run.status, run.conclusion)}
               {parseableDate(run.createdAt) && (
                 <>
                   {" · "}
@@ -628,12 +635,16 @@ function RunApprovalStrip({
  *  through the land. */
 function frameRunActions({
   provider,
+  shown,
   row,
   canCancel,
   canRerun,
   reason,
 }: {
+  /** The raw probe, for which offers render. */
   provider: ForgeProvider | null | undefined;
+  /** The shown provider, for Cancel's noun. */
+  shown: ForgeProvider | null | undefined;
   row: RunRowSeed;
   canCancel: boolean;
   canRerun: boolean;
@@ -649,7 +660,7 @@ function frameRunActions({
           reason={reason}
         >
           <ProhibitIcon data-icon="inline-start" />
-          {cancelLabel(provider)}
+          {cancelLabel(shown)}
         </DisabledReasonButton>
       )
     );
@@ -737,12 +748,11 @@ export function RunDetailView({
   const provider = forge.data?.provider;
   // Copy names the saved provider until the probe answers; gates keep the raw probe.
   const settings = useSettings();
-  const hostName = shownProviderLabel(
-    shownProvider(
-      forge.data,
-      savedProvider(settings.data?.recentRepos, repoPath),
-    ),
+  const shown = shownProvider(
+    forge.data,
+    savedProvider(settings.data?.recentRepos, repoPath),
   );
+  const hostName = shownProviderLabel(shown);
   const canWrite = !isPipelineProvider(provider);
   const canRerun = canWrite || forgeFeatureReady(forge.data, "ciRerun");
   const canCancel = canWrite || forgeFeatureReady(forge.data, "ciCancel");
@@ -769,7 +779,7 @@ export function RunDetailView({
   const remoteLabel = hostName ?? UNKNOWN_HOST;
   // GitLab pipelines and Bitbucket steps carry no per-job step list; only GitHub
   // jobs do — so the steps placeholder is suppressed for both.
-  const stepsExpected = !isPipelineProvider(provider);
+  const stepsExpected = !isPipelineProvider(shown);
   const [debugJob, setDebugJob] = useState<RunJob | null>(null);
   // Dialog visibility is tracked separately from the debug session so closing
   // the dialog just hides it (the run keeps streaming) and reopening resumes.
@@ -948,7 +958,7 @@ export function RunDetailView({
   async function doCancel() {
     try {
       await cancel.mutateAsync(runId);
-      toast.success(cancelStartedMessage(provider));
+      toast.success(cancelStartedMessage(shown));
     } catch (e) {
       toastError(e);
     }
@@ -1054,7 +1064,7 @@ export function RunDetailView({
     paused: detail.isPaused,
     fetching: detail.isFetching,
   });
-  const runNoun = ciRunNoun(provider);
+  const runNoun = ciRunNoun(shown);
   // A pressed Retry resets the never-loaded read to pending, swapping the error
   // for the skeleton. Every arm's root is the same host div, so React keeps that
   // node through the swap and on into the loaded run, and focus lands there.
@@ -1161,11 +1171,13 @@ export function RunDetailView({
         <DegradedListNotice noun={`this ${runNoun}`} degraded={false} />
         <RunHeader
           run={row}
+          provider={shown}
           noun={runNoun}
           actions={
             row &&
             frameRunActions({
               provider,
+              shown,
               row,
               canCancel,
               canRerun,
@@ -1209,6 +1221,7 @@ export function RunDetailView({
       />
       <RunHeader
         run={run}
+        provider={shown}
         noun={runNoun}
         actions={
           showCancel
@@ -1233,7 +1246,7 @@ export function RunDetailView({
                   ) : (
                     <ProhibitIcon data-icon="inline-start" />
                   )}
-                  {cancelLabel(provider)}
+                  {cancelLabel(shown)}
                 </DisabledReasonButton>
               )
             : canRerun &&

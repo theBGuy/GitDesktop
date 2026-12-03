@@ -20,6 +20,7 @@ import {
 } from "@/lib/git/api";
 import type { ForgeStatus, RepoStatus } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
+import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
 import { unmockedCommands } from "./setup";
 
 const empty = vi.hoisted(() => ({
@@ -59,6 +60,11 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeRepoUrl: vi.fn(),
 }));
 
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  loadSettings: vi.fn(),
+}));
+
 // The opener plugin calls Tauri directly, past the test transport.
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 
@@ -96,6 +102,9 @@ async function openManage(label: string) {
 }
 
 beforeEach(() => {
+  vi.mocked(loadSettings).mockImplementation(async () =>
+    structuredClone(DEFAULT_SETTINGS),
+  );
   vi.mocked(forgeStatus).mockResolvedValue(forge("github"));
   vi.mocked(gitStatus).mockResolvedValue({
     branch: { name: "main" },

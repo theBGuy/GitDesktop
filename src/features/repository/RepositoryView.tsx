@@ -40,6 +40,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ActionsPanel } from "@/features/actions/ActionsPanel";
 import { RunDetailView } from "@/features/actions/RunDetailView";
 import { RunSlots } from "@/features/actions/run-slots";
+import { ciRunNoun, RUN_PANE_EMPTY } from "@/features/actions/status";
 import { useRunNotifications } from "@/features/actions/useRunNotifications";
 import { CodeTodoDetailView } from "@/features/code-todos/CodeTodoDetailView";
 import { CodeTodosPanel } from "@/features/code-todos/CodeTodosPanel";
@@ -479,7 +480,8 @@ export function RepositoryView() {
   const saveSettings = useSaveSettings();
   const queryClient = useQueryClient();
   const sidebarCollapsed = settings.data?.sidebarCollapsed ?? false;
-  // The empty PR pane's noun names the saved provider until the probe answers.
+  // The empty PR and run panes' nouns name the saved provider until the probe
+  // answers.
   const shown = shownProvider(
     gh.data,
     savedProvider(settings.data?.recentRepos, repoPath ?? ""),
@@ -1125,7 +1127,7 @@ export function RepositoryView() {
             ) : (
               <DiffPlaceholder
                 icon={PlayIcon}
-                message="Select a workflow run"
+                message={RUN_PANE_EMPTY[ciRunNoun(shown)]}
               />
             )}
           </TabPanel>
