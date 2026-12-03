@@ -384,6 +384,54 @@ describe("PullRequestsPanel (real panel)", () => {
     expect([...new Set(states())]).toEqual(["open", "merged", "unmerged"]);
   });
 
+  it("keeps focus on Load more through a background refresh", async () => {
+    vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+    vi.mocked(forgeStatus).mockResolvedValue(READY_GITHUB);
+    vi.mocked(listLocalPrs).mockResolvedValue([]);
+    const page = Array.from(
+      { length: 100 },
+      (_, i) =>
+        ({
+          number: i + 1,
+          url: `https://example.test/${i + 1}`,
+          title: `PR ${i + 1}`,
+          baseRefName: "main",
+          headRefName: `feat-${i + 1}`,
+          isDraft: false,
+          state: "OPEN",
+          author: null,
+          labels: [],
+          createdAt: "",
+          headSha: "",
+          stack: null,
+          stackUnknown: false,
+          crossRepository: false,
+        }) as PrListPage["rows"][number],
+    );
+    vi.mocked(forgePrListPage).mockResolvedValue({ rows: page, capped: false });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <PullRequestsPanel repoPath="C:/repo" />
+      </QueryClientProvider>,
+    );
+    const button = await screen.findByRole("button", { name: /Load 100 more/ });
+    button.focus();
+    vi.mocked(forgePrListPage).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    await act(async () => {
+      void client.invalidateQueries();
+    });
+    await waitFor(() =>
+      expect(button).toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(button).not.toHaveAttribute("disabled");
+    expect(document.activeElement).toBe(button);
+  });
+
   it.each([
     ["gitlab", "!12"],
     ["github", "#12"],

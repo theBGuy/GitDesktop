@@ -59,6 +59,7 @@ function Host() {
 }
 
 beforeEach(() => {
+  Element.prototype.scrollIntoView = vi.fn();
   stored = structuredClone(DEFAULT_SETTINGS);
   vi.mocked(loadSettings).mockImplementation(async () =>
     structuredClone(stored),

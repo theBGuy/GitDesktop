@@ -2,6 +2,7 @@ import { CaretDownIcon, PlusIcon } from "@phosphor-icons/react";
 import {
   type ReactElement,
   type ReactNode,
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -335,6 +336,20 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
   const rescue = useRetryFocusRescue(
     probeArm === "not-ready" || probeArm === "error" || listState === "error",
   );
+  // The Load more row leaves under focus when a page ends the list; mirrors
+  // the row's mount condition below exactly.
+  const loadMoreRescue = useRetryFocusRescue(
+    listEnabled && !list.isPending && hasMore,
+  );
+  const { hostRef: rescueHostRef } = rescue;
+  const { hostRef: loadMoreHostRef } = loadMoreRescue;
+  const setListHost = useCallback(
+    (node: HTMLDivElement | null) => {
+      rescueHostRef(node);
+      loadMoreHostRef(node);
+    },
+    [rescueHostRef, loadMoreHostRef],
+  );
   const errorState = (copy: string) => (
     <div className="space-y-2 px-3 py-6 text-center text-xs text-muted-foreground">
       <p>{copy}</p>
@@ -515,7 +530,7 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
         <div
           // The host every arm below swaps inside, so a Retry's focus lands
           // here, where the arrow keys still reach the list's nav.
-          ref={rescue.hostRef}
+          ref={setListHost}
           tabIndex={-1}
           className="outline-none"
           onKeyDown={onListKeyDown}
@@ -531,6 +546,7 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
           {listContent}
           {listEnabled && !list.isPending && hasMore && (
             <LoadMoreRow
+              rescueRef={loadMoreRescue.retryRef}
               count={discussions.length}
               loading={list.isFetching || loadMore.growing}
               onLoadMore={() => setLimit((n) => n + PAGE_SIZE)}

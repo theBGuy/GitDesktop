@@ -417,6 +417,8 @@ export function RepositoryFilesDialog({
   // which drives the list.
   const rescue = useRetryFocusRescue(loadFailed);
   const noticeRescue = useRetryFocusRescue(notice !== null);
+  // "Show all" unmounts on its own press, so its focus takes the same landing.
+  const showAllRescue = useRetryFocusRescue(activeRule !== null);
   const busy =
     untrack.isPending ||
     forceAdd.isPending ||
@@ -476,7 +478,8 @@ export function RepositoryFilesDialog({
   function onFilterKeyDown(e: KeyboardEvent) {
     if (e.key === "Enter" && activePath && filtered.includes(activePath)) {
       e.preventDefault();
-      toggle(activePath);
+      // A held Enter that pressed "Show all" keeps repeating here once focus lands.
+      if (!e.repeat) toggle(activePath);
       return;
     }
     navKeyDown(e);
@@ -811,6 +814,7 @@ export function RepositoryFilesDialog({
             filterRef.current = node;
             rescue.hostRef(node);
             noticeRescue.hostRef(node);
+            showAllRescue.hostRef(node);
           }}
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
@@ -886,6 +890,7 @@ export function RepositoryFilesDialog({
             )}
             {activeRule !== null && (
               <button
+                ref={showAllRescue.retryRef}
                 type="button"
                 className="ml-auto cursor-pointer underline underline-offset-2 hover:text-foreground"
                 onClick={() => setRuleFilter(null)}

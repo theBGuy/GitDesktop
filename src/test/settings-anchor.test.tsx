@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   afterAll,
@@ -14,6 +20,7 @@ import { SettingsScreen } from "@/features/settings/SettingsScreen";
 import { type AppSettings, loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
+import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
@@ -189,5 +196,49 @@ describe("Settings in-panel anchor", () => {
     expect(st().settingsAnchor).toBeNull();
     expect(screen.queryByRole("group", { name: "Isolation" })).toBeNull();
     expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+});
+
+describe("Settings rail scrolling", () => {
+  const rail = () =>
+    screen.getByRole("navigation", { name: "Settings sections" });
+
+  it("the rail is its own scroll container", async () => {
+    mount();
+    act(() => st().openSettings());
+    await screen.findByText("Create pull requests as drafts");
+    expect(rail()).toHaveClass("overflow-y-auto");
+  });
+
+  it("an arrowed-to entry is scrolled into the rail's view", async () => {
+    const user = userEvent.setup();
+    mount();
+    act(() => st().openSettings());
+    await screen.findByText("Create pull requests as drafts");
+    screen.getByRole("button", { name: "General" }).focus();
+    await user.keyboard("{ArrowDown}");
+    const appearance = screen.getByRole("button", { name: "Appearance" });
+    expect(document.activeElement).toBe(appearance);
+    expect(appearance).toHaveAttribute("aria-current", "page");
+    expect(scrollsOf(appearance)).toBe(1);
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+  });
+
+  it("a confirmed Discard focuses the active entry and reveals it", async () => {
+    const user = userEvent.setup();
+    mount();
+    act(() => st().openSettings());
+    await user.click(await screen.findByText("Create pull requests as drafts"));
+    await screen.findByText("You have unsaved changes");
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() =>
+      expect(screen.queryByText("You have unsaved changes")).toBeNull(),
+    );
+    const general = screen.getByRole("button", { name: "General" });
+    expect(document.activeElement).toBe(general);
+    expect(scrollsOf(general)).toBe(1);
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
   });
 });

@@ -1,8 +1,17 @@
 import { ArrowCounterClockwiseIcon } from "@phosphor-icons/react";
 import { useSelector } from "@tanstack/react-store";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { focusIsLost } from "@/lib/focus-lost";
 import { withForm } from "@/lib/form";
 import {
   bindingKey,
@@ -264,8 +273,45 @@ export const KeyboardSection = withForm({
 
     const overrideCount = Object.keys(overrides).length;
 
+    const sectionRef = useRef<HTMLElement>(null);
+    const pendingResetLanding = useRef<string | null>(null);
+
+    function resetRow(action: ActionDef) {
+      const next = { ...overrides };
+      delete next[action.id];
+      form.setFieldValue("hotkeys", next);
+      const text = yieldedNote(action, next);
+      if (text) setNote({ text, sig: JSON.stringify(next) });
+      // Any recording, on any row: left running, the capture listener would
+      // keep binding that row while focus lands on this one.
+      setRecordingId(null);
+      pendingResetLanding.current = action.id;
+    }
+
+    // A layout effect, so it claims focus before SettingsScreen's footer-hide
+    // layout effect (a parent's runs after a child's) sends lost focus to the
+    // rail when the reset returns the draft to clean.
+    useLayoutEffect(() => {
+      const id = pendingResetLanding.current;
+      if (id === null) return;
+      pendingResetLanding.current = null;
+      const section = sectionRef.current;
+      if (section === null) return;
+      // The reset arrow can still be the active element here: the browser
+      // blurs a control turned invisible only at a later rendering step.
+      const ownReset = section.querySelector(
+        `[data-shortcut-reset="${CSS.escape(id)}"]`,
+      );
+      if (!focusIsLost() && document.activeElement !== ownReset) return;
+      const landing =
+        section.querySelector<HTMLElement>(
+          `[data-shortcut-binding="${CSS.escape(id)}"]`,
+        ) ?? filterRef.current;
+      landing?.focus();
+    });
+
     return (
-      <section className="space-y-4">
+      <section ref={sectionRef} className="space-y-4">
         <div>
           <h2 className="text-sm font-medium">Keyboard</h2>
           <p className="text-xs text-muted-foreground">
@@ -312,14 +358,18 @@ export const KeyboardSection = withForm({
           >
             View all shortcuts
           </Button>
-          <Button
+          <DisabledReasonButton
             variant="outline"
             size="sm"
             disabled={overrideCount === 0}
-            onClick={() => form.setFieldValue("hotkeys", {})}
+            reason="Every shortcut is at its default"
+            onClick={() => {
+              setRecordingId(null);
+              form.setFieldValue("hotkeys", {});
+            }}
           >
             Reset all to defaults
-          </Button>
+          </DisabledReasonButton>
         </div>
         {groups.length === 0 ? (
           <p className="text-xs text-muted-foreground">
@@ -344,6 +394,7 @@ export const KeyboardSection = withForm({
                     </span>
                     <button
                       type="button"
+                      data-shortcut-binding={action.id}
                       aria-label={
                         recording
                           ? `Recording shortcut for ${action.label}. Press the new combination, or Escape to cancel.`
@@ -354,6 +405,7 @@ export const KeyboardSection = withForm({
                       onClick={() =>
                         setRecordingId(recording ? null : action.id)
                       }
+                      onKeyDown={ignoreHeldEnter}
                       className={cn(
                         "shrink-0 border px-2 py-0.5 font-mono text-[11px]",
                         recording
@@ -373,15 +425,15 @@ export const KeyboardSection = withForm({
                     <Button
                       variant="ghost"
                       size="icon-xs"
+                      data-shortcut-reset={action.id}
                       aria-label={`Reset ${action.label} to default`}
-                      className={cn("shrink-0", !overridden && "invisible")}
-                      onClick={() => {
-                        const next = { ...overrides };
-                        delete next[action.id];
-                        form.setFieldValue("hotkeys", next);
-                        const text = yieldedNote(action, next);
-                        if (text) setNote({ text, sig: JSON.stringify(next) });
-                      }}
+                      // Not the vendored transition-all: it would delay the
+                      // inherited `invisible`, keeping a reset arrow tabbable.
+                      className={cn(
+                        "shrink-0 transition-colors",
+                        !overridden && "invisible",
+                      )}
+                      onClick={() => resetRow(action)}
                     >
                       <ArrowCounterClockwiseIcon />
                     </Button>

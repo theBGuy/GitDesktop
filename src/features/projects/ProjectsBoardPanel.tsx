@@ -23,6 +23,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { InfoNote } from "@/components/info-note";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
@@ -5592,15 +5593,6 @@ export function ProjectsBoardPanel({
           (!forgeReady(gh.data) ||
             (!scopeGap && !boardParked && fatalError !== null)),
   );
-  // The root is both the body's focus landing and that rescue's host.
-  const forgeHostRef = forgeRescue.hostRef;
-  const rootHostRef = useCallback(
-    (node: HTMLDivElement | null) => {
-      rootRef.current = node;
-      forgeHostRef(node);
-    },
-    [forgeHostRef],
-  );
 
   // Each arm declares whether it is a loading arm: the chrome above the body
   // draws the toolbar shell and the held selection hint only for those.
@@ -5976,6 +5968,23 @@ export function ProjectsBoardPanel({
   })();
 
   const showBoardChrome = isGitHub && !scopeGap && projectId !== null;
+  // Load more unmounts when the page that ends the list lands; flag mirrors its
+  // mount condition below.
+  const loadMoreRescue = useRetryFocusRescue(
+    showBoardChrome &&
+      (items.hasNextPage || Boolean(pageError) || heldNextPage),
+  );
+  // The root is the body's focus landing and both rescues' host.
+  const forgeHostRef = forgeRescue.hostRef;
+  const loadMoreHostRef = loadMoreRescue.hostRef;
+  const rootHostRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      rootRef.current = node;
+      forgeHostRef(node);
+      loadMoreHostRef(node);
+    },
+    [forgeHostRef, loadMoreHostRef],
+  );
   // While the body is in a loading arm, the chrome draws its loading shapes in
   // the real rows' own slots, so each row has ONE render location and the
   // columns start at their final offset. The toolbar shell assumes GitHub while
@@ -6693,10 +6702,12 @@ export function ProjectsBoardPanel({
             )}
             {(items.hasNextPage || pageError || heldNextPage) && (
               <DisabledReasonButton
+                ref={loadMoreRescue.retryRef}
                 variant="outline"
                 size="xs"
                 disabled={loadMoreHeld !== undefined}
                 reason={loadMoreHeld}
+                onKeyDown={ignoreHeldEnter}
                 onClick={() => {
                   // Belt-and-braces with the `disabled` above: the held state is
                   // derived at render, and a click racing the render that sets it

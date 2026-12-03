@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   renderHook,
   screen,
@@ -187,6 +188,96 @@ describe("Issues panel at the GitLab horizon", () => {
     expect(screen.getByText("Issue 1")).toBeInTheDocument();
     expect(screen.queryByText(/Use Filters to reach older/)).toBeNull();
     expect(screen.queryByText("Showing the newest 100")).toBeNull();
+  });
+});
+
+describe("Issues panel Load more keeps keyboard focus", () => {
+  /** The first page answers full; the grown read waits for the test. */
+  function growable() {
+    let answer!: (page: IssueListPage) => void;
+    let fail!: (e: unknown) => void;
+    const grown = new Promise<IssueListPage>((resolve, reject) => {
+      answer = resolve;
+      fail = reject;
+    });
+    vi.mocked(loadSettings).mockResolvedValue(savedAs("gitlab"));
+    vi.mocked(forgeStatus).mockResolvedValue(READY);
+    vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
+    vi.mocked(forgeIssueListPage).mockImplementation(async (_r, _s, limit) =>
+      limit === 200 ? grown : { rows: rows(100), capped: false },
+    );
+    return { answer, fail };
+  }
+
+  /** Presses Load more from the keyboard and checks the busy hold. */
+  async function pressLoadMore() {
+    const user = userEvent.setup();
+    renderPanel();
+    const button = await screen.findByRole("button", { name: /Load 100 more/ });
+    const host = button.closest('[tabindex="-1"]');
+    button.focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(button).toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(button).not.toHaveAttribute("disabled");
+    expect(document.activeElement).toBe(button);
+    return { button, host, user };
+  }
+
+  const grownLimits = () =>
+    vi.mocked(forgeIssueListPage).mock.calls.filter((c) => c[2] === 200);
+
+  it("lands on the list when the grown page reaches the horizon", async () => {
+    const grown = growable();
+    const { host } = await pressLoadMore();
+    await act(async () => grown.answer({ rows: rows(200), capped: true }));
+    expect(await screen.findByText("Showing the newest 200")).toBeVisible();
+    expect(host).not.toBeNull();
+    expect(document.activeElement).toBe(host);
+  });
+
+  it("lands on the list when the grown page ends it", async () => {
+    const grown = growable();
+    const { host } = await pressLoadMore();
+    await act(async () => grown.answer({ rows: rows(150), capped: false }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /Load|Loading/ })).toBeNull(),
+    );
+    expect(document.activeElement).toBe(host);
+  });
+
+  it("keeps focus on the row when the grown page fails", async () => {
+    const grown = growable();
+    const { button } = await pressLoadMore();
+    // A failure kind the read never retries, so it settles at once.
+    await act(async () =>
+      grown.fail({ kind: "invalidArgument", message: "boom" }),
+    );
+    expect(button.isConnected).toBe(true);
+    expect(document.activeElement).toBe(button);
+    expect(button).not.toHaveAttribute("disabled");
+    await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled"));
+  });
+
+  it("loads one page for a held Enter", async () => {
+    const grown = growable();
+    const { button, user } = await pressLoadMore();
+    expect(fireEvent.keyDown(button, { key: "Enter", repeat: true })).toBe(
+      false,
+    );
+    await act(async () => grown.answer({ rows: rows(200), capped: false }));
+    await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled"));
+    expect(fireEvent.keyDown(button, { key: "Enter", repeat: true })).toBe(
+      false,
+    );
+    expect(grownLimits()).toHaveLength(1);
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(
+        vi.mocked(forgeIssueListPage).mock.calls.some((c) => c[2] === 300),
+      ).toBe(true),
+    );
   });
 });
 

@@ -441,7 +441,7 @@ export function ConversationListPanel<
   /** "Load more" for the REMOTE section: true when the remote list filled its
    *  requested limit (more may exist server-side). Renders a focusable row at the
    *  very bottom of the list; `onLoadMore` bumps the caller's limit, `loadingMore`
-   *  disables + shows the busy state while the grown page fetches. Omit `hasMore`
+   *  holds it busy (still focusable) while the grown page fetches. Omit `hasMore`
    *  (the default) to render no row. */
   hasMore?: boolean;
   onLoadMore?: () => void;
@@ -639,12 +639,19 @@ export function ConversationListPanel<
   // effects replay then), so the list takes lost focus at that landing.
   const listHost = useRef<HTMLDivElement | null>(null);
   const { hostRef: rescueHostRef } = remoteRescue;
+  // The Load more row leaves under focus when a page ends the list or lands
+  // capped; mirrors the row's mount condition below exactly.
+  const loadMoreRescue = useRetryFocusRescue(
+    !remoteCapped && !!hasMore && !!onLoadMore,
+  );
+  const { hostRef: loadMoreHostRef } = loadMoreRescue;
   const setListHost = useCallback(
     (node: HTMLDivElement | null) => {
       listHost.current = node;
       rescueHostRef(node);
+      loadMoreHostRef(node);
     },
-    [rescueHostRef],
+    [rescueHostRef, loadMoreHostRef],
   );
   const lastDetailKey = useRef(detailKey);
   useLayoutEffect(() => {
@@ -1023,6 +1030,7 @@ export function ConversationListPanel<
             hasMore &&
             onLoadMore && (
               <LoadMoreRow
+                rescueRef={loadMoreRescue.retryRef}
                 count={remoteCount ?? 0}
                 loading={loadingMore ?? false}
                 onLoadMore={onLoadMore}
