@@ -26,6 +26,7 @@ import {
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { WindowDragSpace, WindowTitleBar } from "@/components/WindowTitleBar";
 import { AutomationsSection } from "@/features/automations/AutomationsSection";
 import { repoOpenWatermark } from "@/features/repository/useOpenRepoByPath";
 import { presentError } from "@/lib/error-summary";
@@ -755,7 +756,7 @@ export function SettingsScreen() {
 
   return (
     <div ref={rootRef} className="flex min-h-0 flex-1 flex-col">
-      <header className="flex items-center gap-2 border-b px-3 py-2">
+      <WindowTitleBar className="gap-2 px-3 py-2">
         <Button
           variant="ghost"
           size="icon-sm"
@@ -765,7 +766,8 @@ export function SettingsScreen() {
           <ArrowLeftIcon />
         </Button>
         <span className="text-sm font-medium">Settings</span>
-      </header>
+        <WindowDragSpace />
+      </WindowTitleBar>
 
       {settings.isPending ? (
         <div className="mx-auto w-full max-w-2xl space-y-3 p-6">

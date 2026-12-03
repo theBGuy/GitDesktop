@@ -4,6 +4,7 @@ import { Markdown } from "@/components/markdown/markdown";
 import { NavRail } from "@/components/NavRail";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { WindowDragSpace, WindowTitleBar } from "@/components/WindowTitleBar";
 import { useEffectiveBindings } from "@/lib/hotkeys/hotkeys";
 import { useAiEnabled } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
@@ -45,7 +46,7 @@ export function HelpScreen() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header className="flex items-center gap-2 border-b px-3 py-2">
+      <WindowTitleBar className="gap-2 px-3 py-2">
         <Button
           variant="ghost"
           size="icon-sm"
@@ -55,7 +56,8 @@ export function HelpScreen() {
           <ArrowLeftIcon />
         </Button>
         <span className="text-sm font-medium">User guide</span>
-      </header>
+        <WindowDragSpace />
+      </WindowTitleBar>
 
       <div className="flex min-h-0 flex-1">
         <NavRail

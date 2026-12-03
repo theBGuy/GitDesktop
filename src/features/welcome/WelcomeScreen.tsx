@@ -12,6 +12,7 @@ import type { CSSProperties } from "react";
 import { BrandMark } from "@/components/BrandMark";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { WindowDragSpace, WindowTitleBar } from "@/components/WindowTitleBar";
 import { useUpdateCheck } from "@/features/updates/useUpdateCheck";
 import { formatBinding } from "@/lib/hotkeys/binding";
 import { dispatchAction, useEffectiveBindings } from "@/lib/hotkeys/hotkeys";
@@ -102,11 +103,12 @@ export function WelcomeScreen() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header className="flex items-center justify-between border-b px-4 py-3">
+      <WindowTitleBar className="gap-2 px-4 py-3">
         <div className="flex items-center gap-2">
           <BrandMark className="size-5" />
           <span className="text-sm font-medium">GitDesktop</span>
         </div>
+        <WindowDragSpace />
         <div className="flex items-center gap-1">
           <Button
             variant="ghost"
@@ -136,7 +138,7 @@ export function WelcomeScreen() {
             )}
           </Button>
         </div>
-      </header>
+      </WindowTitleBar>
 
       {/* overflow-hidden contains the content's natural height (vendored Root is
           `relative`-only), so a tall welcome pane can't leak a window scrollbar. */}

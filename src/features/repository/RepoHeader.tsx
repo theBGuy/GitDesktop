@@ -1,6 +1,7 @@
 import { ArrowLeftIcon, GearIcon, QuestionIcon } from "@phosphor-icons/react";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
+import { WindowDragSpace, WindowTitleBar } from "@/components/WindowTitleBar";
 import { BranchCiBadge } from "@/features/actions/BranchCiBadge";
 import { BranchJiraBadge } from "@/features/actions/BranchJiraBadge";
 import { ActivityDock } from "@/features/activity/ActivityDock";
@@ -20,7 +21,7 @@ export function RepoHeader({ repoPath }: { repoPath: string }) {
   return (
     // The named container drives the compact layout of the branch, badges and
     // repo switcher below 56rem of header content.
-    <header className="@container/repo-header flex items-center gap-2 border-b px-3 py-2">
+    <WindowTitleBar className="@container/repo-header gap-1 px-3 py-2 lg:gap-2">
       <Button
         variant="ghost"
         size="icon-sm"
@@ -36,7 +37,7 @@ export function RepoHeader({ repoPath }: { repoPath: string }) {
       <BranchSwitcher repoPath={repoPath} />
       <BranchCiBadge repoPath={repoPath} />
       <BranchJiraBadge repoPath={repoPath} />
-      <div className="flex-1" />
+      <WindowDragSpace />
       <SyncControls repoPath={repoPath} />
       <ActivityDock />
       <Button
@@ -66,6 +67,6 @@ export function RepoHeader({ repoPath }: { repoPath: string }) {
           />
         )}
       </Button>
-    </header>
+    </WindowTitleBar>
   );
 }

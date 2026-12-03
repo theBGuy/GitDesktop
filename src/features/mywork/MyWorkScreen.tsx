@@ -33,6 +33,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { WindowDragSpace, WindowTitleBar } from "@/components/WindowTitleBar";
 import {
   OFFLINE_ROWS_NOTICE,
   offlinePendingMessage,
@@ -671,7 +672,7 @@ export function MyWorkScreen() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header className="flex items-center gap-2 border-b px-3 py-2">
+      <WindowTitleBar className="gap-2 px-3 py-2">
         <Button
           variant="ghost"
           size="icon-sm"
@@ -686,10 +687,10 @@ export function MyWorkScreen() {
             {items.length}
           </span>
         )}
+        <WindowDragSpace />
         <Button
           variant="ghost"
           size="icon-sm"
-          className="ml-auto"
           aria-label="Refresh"
           title="Refresh"
           disabled={refreshing}
@@ -697,7 +698,7 @@ export function MyWorkScreen() {
         >
           {refreshing ? <Spinner /> : <ArrowsClockwiseIcon />}
         </Button>
-      </header>
+      </WindowTitleBar>
 
       <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
         <Tabs value={tab} onValueChange={(v) => setTab(v as MyWorkTab)}>

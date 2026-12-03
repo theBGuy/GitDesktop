@@ -706,6 +706,10 @@ export const capabilities: Capability[] = [
   },
   {
     group: "Repository & workspace",
+    label: "Theme-matched title bar with window controls on Windows and macOS",
+  },
+  {
+    group: "Repository & workspace",
     label:
       "Narrow windows & split-screen layouts — down to 640px at 100% zoom, with a collapsible sidebar and diff file list",
   },

@@ -1,0 +1,14 @@
+{
+  "app": {
+    "windows": [
+      {
+        "title": "GitDesktop",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 640,
+        "minHeight": 600,
+        "decorations": false
+      }
+    ]
+  }
+}

@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { AppAnnouncer } from "@/components/app-announcer";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { Spinner } from "@/components/ui/spinner";
+import { StartupTitleBar } from "@/components/WindowTitleBar";
 import { ReconnectDialog } from "@/features/accounts/ReconnectDialog";
 import { ActivityStrip } from "@/features/activity/ActivityDock";
 import { useMacAppMenu } from "@/features/app-menu/useMacAppMenu";
@@ -319,15 +320,19 @@ function App() {
     };
   }, [queryClient]);
 
-  if (gitInstalled.isPending) {
+  if (gitInstalled.isPending || gitInstalled.isError) {
     return (
-      <div className="flex h-screen items-center justify-center">
-        <Spinner className="size-6" />
+      <div className="flex h-screen flex-col overflow-clip">
+        <StartupTitleBar />
+        {gitInstalled.isPending ? (
+          <div className="flex flex-1 items-center justify-center">
+            <Spinner className="size-6" />
+          </div>
+        ) : (
+          <GitMissingScreen onRetry={() => gitInstalled.refetch()} />
+        )}
       </div>
     );
-  }
-  if (gitInstalled.isError) {
-    return <GitMissingScreen onRetry={() => gitInstalled.refetch()} />;
   }
 
   return (

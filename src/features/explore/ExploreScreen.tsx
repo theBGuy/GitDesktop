@@ -24,6 +24,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { WindowDragSpace, WindowTitleBar } from "@/components/WindowTitleBar";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { presentError } from "@/lib/error-summary";
 import {
@@ -146,7 +147,7 @@ export function ExploreScreen() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header className="flex items-center gap-2 border-b px-3 py-2">
+      <WindowTitleBar className="gap-2 px-3 py-2">
         <Button
           variant="ghost"
           size="icon-sm"
@@ -156,7 +157,8 @@ export function ExploreScreen() {
           <ArrowLeftIcon />
         </Button>
         <span className="text-sm font-medium">Explore repositories</span>
-      </header>
+        <WindowDragSpace />
+      </WindowTitleBar>
 
       <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
         <Tabs

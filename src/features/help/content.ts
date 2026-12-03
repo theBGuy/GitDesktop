@@ -228,7 +228,11 @@ The app remembers each window's **position and size** across launches, including
 monitor it was on. Your layout is saved as you arrange the window, so an unexpected
 shutdown doesn't lose it. The window goes down to a narrow, split-screen width (the
 floor grows with your interface zoom), so GitDesktop can sit beside your editor on
-half a screen. See **Settings → About** for the current coordinates.`,
+half a screen. See **Settings → About** for the current coordinates.
+
+On Windows and macOS, the window buttons share the top bar with navigation. Drag an
+empty area of the bar to move the window. On macOS, the red, yellow, and green buttons
+stay on the left.`,
   },
   {
     id: "explore",
