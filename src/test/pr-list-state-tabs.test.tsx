@@ -560,6 +560,47 @@ describe("PullRequestsPanel on GitLab says merge request", () => {
     expect(refresh).toHaveAttribute("title", "Refresh merge requests");
   });
 
+  it("finds a merge request by the !N its row prints", async () => {
+    vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+    vi.mocked(forgeStatus).mockResolvedValue(READY_GITLAB);
+    vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
+    vi.mocked(listLocalPrs).mockResolvedValue([]);
+    vi.mocked(forgePrListPage).mockResolvedValue({
+      rows: [
+        {
+          number: 7,
+          url: "https://gitlab.example/o/r/-/merge_requests/7",
+          title: "Tidy the parser",
+          baseRefName: "main",
+          headRefName: "feat-7",
+          isDraft: false,
+          state: "OPEN",
+          author: null,
+          labels: [],
+          createdAt: "",
+          headSha: "",
+          stack: null,
+          stackUnknown: false,
+          crossRepository: false,
+        } as PrListPage["rows"][number],
+      ],
+      capped: false,
+    });
+    const user = userEvent.setup();
+    renderPanel();
+    await screen.findByText("Tidy the parser");
+    const search = screen.getByPlaceholderText(
+      "Search by title, #, author, or label",
+    );
+    await user.type(search, "!7");
+    expect(screen.getByText("Tidy the parser")).toBeInTheDocument();
+    await user.clear(search);
+    await user.type(search, "!8");
+    await waitFor(() =>
+      expect(screen.queryByText("Tidy the parser")).not.toBeInTheDocument(),
+    );
+  });
+
   it("titles the All scope for merge requests while the probe is pending", async () => {
     vi.mocked(loadSettings).mockResolvedValue(savedAs("gitlab"));
     vi.mocked(gitRemotes).mockResolvedValue(["origin"]);

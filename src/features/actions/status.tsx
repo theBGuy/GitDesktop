@@ -34,6 +34,12 @@ export function ciRunNoun(
   return isPipelineProvider(provider) ? "pipeline" : "run";
 }
 
+/** The Actions tab's empty detail pane, in the shown provider's CI noun. */
+export const RUN_PANE_EMPTY: Record<CiRunNoun, string> = {
+  run: "Select a workflow run",
+  pipeline: "Select a pipeline",
+};
+
 /** One re-run the provider offers for a run: the label users read, plus the
  *  kind the caller dispatches. */
 export type RerunOffer = {

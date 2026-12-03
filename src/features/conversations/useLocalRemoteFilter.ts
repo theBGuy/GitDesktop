@@ -64,6 +64,8 @@ export function useLocalRemoteFilter<
    *  the option lists and counts whole while a filter is active. Omit to derive
    *  them from the visible rows alone. */
   optionSourcePrefix?: readonly unknown[];
+  /** The ref each remote row prints (GitLab's `!12`), matched beside `#N`. */
+  remoteRef?: (r: R) => string;
 }) {
   const {
     locals,
@@ -75,6 +77,7 @@ export function useLocalRemoteFilter<
     mineActive,
     labelsServerSide,
     optionSourcePrefix,
+    remoteRef,
   } = opts;
   const [filterText, setFilterText] = useState("");
   const [showArchived, setShowArchived] = useState(false);
@@ -170,14 +173,7 @@ export function useLocalRemoteFilter<
     ) {
       return false;
     }
-    if (!query) return true;
-    const author = r.author?.login ?? "";
-    return (
-      r.title.toLowerCase().includes(query) ||
-      `#${r.number}`.includes(query) ||
-      author.toLowerCase().includes(query) ||
-      r.labels.some((l) => l.name.toLowerCase().includes(query))
-    );
+    return remoteMatchesQuery(r, query, remoteRef);
   });
 
   const authorCount = (a: string) =>
@@ -201,6 +197,24 @@ export function useLocalRemoteFilter<
     authorCount,
     labelCount,
   };
+}
+
+/** Whether a remote row matches the filter's lowercased query. `#N` always
+ *  matches, so a forge whose rows print another ref (`remoteRef`) takes both. */
+export function remoteMatchesQuery<R extends RemoteLike>(
+  r: R,
+  query: string,
+  remoteRef?: (r: R) => string,
+): boolean {
+  if (!query) return true;
+  const author = r.author?.login ?? "";
+  return (
+    r.title.toLowerCase().includes(query) ||
+    `#${r.number}`.includes(query) ||
+    (remoteRef?.(r).toLowerCase().includes(query) ?? false) ||
+    author.toLowerCase().includes(query) ||
+    r.labels.some((l) => l.name.toLowerCase().includes(query))
+  );
 }
 
 /** Visible rows first, then whatever the unfiltered page adds — deduped by number

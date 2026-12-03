@@ -804,13 +804,14 @@ export function useApproveWorkflowRun(repo: string) {
   });
 }
 
-/** GitLab pipeline statuses that count as "in flight" — the auto-merge affordance
- *  is only offered while a pipeline hasn't settled, and the merge-state poll runs
- *  fast while one is running. Both the view and this query classify against it. */
+/** GitLab's `Ci::HasStatus::ACTIVE_STATUSES` plus `created`: pipelines still moving
+ *  on their own, gating the auto-merge offer and the fast merge-state poll. Out:
+ *  `canceling` (ending) and GitLab's blocked `manual` / `scheduled` (a person or timer). */
 export const PIPELINE_IN_FLIGHT = [
   "created",
   "waiting_for_resource",
   "preparing",
+  "waiting_for_callback",
   "pending",
   "running",
 ] as const;

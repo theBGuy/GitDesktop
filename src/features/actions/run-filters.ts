@@ -300,18 +300,19 @@ export const EVENT_FACETS: Record<ForgeProvider, readonly string[]> = {
     "dynamic",
   ],
   // CI_PIPELINE_SOURCE values, sent as `source=`.
+  // Ordered by use, the sources with no readable label last.
   gitlab: [
     "push",
+    "merge_request_event",
     "web",
-    "trigger",
     "schedule",
+    "trigger",
     "api",
-    "external",
     "pipeline",
+    "external",
+    "external_pull_request_event",
     "chat",
     "webide",
-    "merge_request_event",
-    "external_pull_request_event",
     "parent_pipeline",
     "ondemand_dast_scan",
     "ondemand_dast_validation",

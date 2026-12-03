@@ -20,6 +20,15 @@ const GITHUB_STATUS_KINDS = new Set([
   "completed",
 ]);
 
+/** A table's own label for a value: the tables are plain objects, and a value
+ *  such as "constructor" must not read an inherited member. */
+function ownLabel(
+  table: Record<string, string>,
+  value: string,
+): string | undefined {
+  return Object.hasOwn(table, value) ? table[value] : undefined;
+}
+
 /** statusLabel folds both into "Queued"; as filter values they differ. */
 const GITHUB_STATUS_OVERRIDES: Record<string, string> = {
   requested: "Requested",
@@ -64,17 +73,17 @@ const BITBUCKET_STATUS_LABELS: Record<string, string> = {
 const STATUS_LABELERS: Record<ForgeProvider, (value: string) => string> = {
   // Through statusLabel, so a chip and the run rows name a status alike.
   github: (v) =>
-    GITHUB_STATUS_OVERRIDES[v] ??
+    ownLabel(GITHUB_STATUS_OVERRIDES, v) ??
     (GITHUB_STATUS_KINDS.has(v)
       ? statusLabel(v, "")
       : statusLabel("completed", v)),
   gitlab: (v) => {
-    const conclusion = GITLAB_FINISHED_CONCLUSIONS[v];
+    const conclusion = ownLabel(GITLAB_FINISHED_CONCLUSIONS, v);
     return conclusion
       ? statusLabel("completed", conclusion)
-      : (GITLAB_STATUS_LABELS[v] ?? v);
+      : (ownLabel(GITLAB_STATUS_LABELS, v) ?? v);
   },
-  bitbucket: (v) => BITBUCKET_STATUS_LABELS[v] ?? v,
+  bitbucket: (v) => ownLabel(BITBUCKET_STATUS_LABELS, v) ?? v,
 };
 
 /** A status filter value's label; an unrecognized host routes through gh. */
@@ -85,17 +94,66 @@ export function statusFacetLabel(
   return STATUS_LABELERS[provider ?? "github"](value);
 }
 
-/** A chip's facet word and its shown value (statuses labelled). */
+/** Bitbucket's `trigger_type` values as the run rows name them (`friendly_trigger`
+ *  in forge/bitbucket.rs). Every `EVENT_FACETS.bitbucket` value needs an entry. */
+const BITBUCKET_EVENT_LABELS: Record<string, string> = {
+  PUSH: "Push",
+  MANUAL: "Manual",
+  SCHEDULED: "Scheduled",
+  PARENT_STEP: "Parent step",
+};
+
+/** GitLab's pipeline sources as the run rows name them (`friendly_source` in
+ *  forge/gitlab.rs), except the two external sources: the rows fold both into
+ *  "External", which would leave two options reading alike. */
+const GITLAB_EVENT_LABELS: Record<string, string> = {
+  push: "Push",
+  web: "Manual",
+  schedule: "Schedule",
+  merge_request_event: "Merge request",
+  trigger: "Trigger",
+  pipeline: "Multi-project",
+  api: "API",
+  external: "External",
+  external_pull_request_event: "External pull request",
+};
+
+const EVENT_LABELERS: Record<ForgeProvider, (value: string) => string> = {
+  // GitHub run rows name the workflow, so its options keep gh's raw event
+  // names; GitLab and Bitbucket mirror the trigger names their rows print.
+  github: (v) => v,
+  gitlab: (v) => ownLabel(GITLAB_EVENT_LABELS, v) ?? v,
+  bitbucket: (v) => ownLabel(BITBUCKET_EVENT_LABELS, v) ?? v,
+};
+
+/** An event filter value's label; an unrecognized host routes through gh. */
+export function eventFacetLabel(
+  provider: ForgeProvider | null | undefined,
+  value: string,
+): string {
+  return EVENT_LABELERS[provider ?? "github"](value);
+}
+
+/** Per-facet labelers for a chip's shown value; the rest show it as set. */
+const CHIP_VALUE_LABELERS: Partial<
+  Record<
+    FacetKind,
+    (provider: ForgeProvider | null | undefined, value: string) => string
+  >
+> = {
+  status: statusFacetLabel,
+  event: eventFacetLabel,
+};
+
+/** A chip's facet word and its shown value (statuses and events labelled). */
 export function shownChip(
   kind: FacetKind,
   facets: Facets,
   provider: ForgeProvider | null | undefined,
 ): { facet: string; value: string } {
   const { facet, value } = chipLabel(kind, facets);
-  return {
-    facet,
-    value: kind === "status" ? statusFacetLabel(provider, value) : value,
-  };
+  const label = CHIP_VALUE_LABELERS[kind];
+  return { facet, value: label ? label(provider, value) : value };
 }
 
 /** The set facets as removable chips. Each chip's text isn't a stop of its

@@ -437,6 +437,8 @@ export function PullRequestsPanel({
     // state feeds the author/label options and counts, whatever limit or filter
     // produced it, so they don't collapse to the active filter.
     optionSourcePrefix: [...repoKeys.prList(repoPath), lens, stateFilter],
+    // The ref each row prints below, so typing it finds the row.
+    remoteRef: (r) => prRef(shown, r.number),
   });
 
   // Creating a remote PR/MR follows its per-action write flag — ready GitHub AND

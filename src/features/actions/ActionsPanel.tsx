@@ -54,6 +54,7 @@ import {
   useRepoWriteAccess,
   writeAccessReason,
 } from "@/lib/git/queries";
+import { savedProvider, shownProvider } from "@/lib/git/types";
 import type { CiRunPage, WorkflowRun } from "@/lib/github/actions";
 import {
   useCancelRun,
@@ -64,6 +65,7 @@ import {
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { pendingItemReason } from "@/lib/offline-writes";
+import { useSettings } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
@@ -183,8 +185,18 @@ export function ActionsPanel({
   // than dispatching a workflow — the dialog adapts).
   const ghReady = forgeFeatureReady(forge.data, "ci");
   const provider = forge.data?.provider;
+  // Copy and chip labels name the saved provider while the forge-status read has
+  // no data (e.g. its first probe is in flight or failed, or its cache entry was
+  // collected), so kept facets and the CI noun read right; gates and writes keep
+  // the raw probe.
+  const settings = useSettings();
+  const shown = shownProvider(
+    forge.data,
+    savedProvider(settings.data?.recentRepos, repoPath),
+  );
   const isGitLab = provider === "gitlab";
   const isPipelines = isPipelineProvider(provider);
+  const pipelineCopy = isPipelineProvider(shown);
   const canWrite = !isPipelines;
   const canDispatch = canWrite || forgeFeatureReady(forge.data, "ciDispatch");
   // Re-run and cancel are shared writes too — same `canWrite || …` shape, read
@@ -202,8 +214,8 @@ export function ActionsPanel({
   );
   const writeReason = writeAccessReason(writeAccess.data);
   const writeBlocked = writeAccess.data?.canPush === false;
-  const runNoun = isPipelines ? "pipeline" : "workflow";
-  const ciFeature = isPipelines ? "pipelines" : "workflow runs";
+  const runNoun = pipelineCopy ? "pipeline" : "workflow";
+  const ciFeature = pipelineCopy ? "pipelines" : "workflow runs";
   // `canWrite` keeps the Run button up while the status is unknown, so the
   // probe arm says so in words that fit either provider ("workflow" is only
   // the unknown provider's default noun).
@@ -482,7 +494,7 @@ export function ActionsPanel({
   }, [repoPath, filtersKey, branchPending]);
   const settled = runs.isSuccess && !runs.isPlaceholderData;
   const settleFailed = refreshFailed(runs);
-  const countNoun = ciRunNoun(provider);
+  const countNoun = ciRunNoun(shown);
   const runsNoun = RUNS_PLURAL[countNoun];
   const settledText = (() => {
     switch (true) {
@@ -844,7 +856,7 @@ export function ActionsPanel({
       <div className="space-y-1.5 border-b p-2">
         <RunFilterChips
           facets={facets}
-          provider={provider}
+          provider={shown}
           onRemove={removeFacet}
           onClearAll={clearFacets}
           rowRef={(node) => {
@@ -858,7 +870,7 @@ export function ActionsPanel({
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
             placeholder={
-              SEARCH_PLACEHOLDER[isPipelines ? "pipelines" : "workflows"]
+              SEARCH_PLACEHOLDER[pipelineCopy ? "pipelines" : "workflows"]
             }
             className="h-7 min-w-0 flex-1"
             autoComplete="off"

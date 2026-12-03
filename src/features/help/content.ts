@@ -334,9 +334,9 @@ filter that finds nothing is when a missing item matters most.
 ## Narrowing and opening
 
 Three tabs pick the slice: **All**, **Pull requests**, and **Issues**. The **filter
-box** beside them matches on **title**, **repository**, or **number** (\`#123\`, or
-just the digits) as you type, filtering what's already loaded rather than searching
-again.
+box** beside them matches on **title**, **repository**, or **number** (\`#123\`,
+\`!123\` for a GitLab merge request, or just the digits) as you type, filtering
+what's already loaded rather than searching again.
 
 The keyboard flow lives in that box: **↑ / ↓** move the highlight through the visible
 rows and **Enter** opens the highlighted one, so you can type, arrow, and open without

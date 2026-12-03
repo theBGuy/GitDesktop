@@ -28,6 +28,7 @@ import type { ForgeStatus, RepoStatus } from "@/lib/git/types";
 import type { RunFilters, WorkflowRun } from "@/lib/github/actions";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { ACTIONS } from "@/lib/hotkeys/registry";
+import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
 import { unmockedCommands } from "./setup";
 
 /** What the fake run read answers for one call: undefined = pending. */
@@ -69,6 +70,11 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeStatus: vi.fn(),
   gitStatus: vi.fn(),
   forgeRepoWriteAccess: vi.fn(),
+}));
+
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  loadSettings: vi.fn(),
 }));
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
@@ -268,6 +274,9 @@ beforeEach(() => {
   vi.mocked(forgeRepoWriteAccess).mockResolvedValue({
     canPush: true,
   } as never);
+  vi.mocked(loadSettings).mockImplementation(async () =>
+    structuredClone(DEFAULT_SETTINGS),
+  );
 });
 
 afterEach(() => cleanup());
@@ -597,7 +606,7 @@ describe("providers", () => {
       within(events)
         .getAllByRole("option")
         .map((o) => o.textContent),
-    ).toEqual(["PUSH", "MANUAL", "SCHEDULED", "PARENT_STEP"]);
+    ).toEqual(["Push", "Manual", "Scheduled", "Parent step"]);
     await user.type(filterInput(), "zed");
     expect(
       screen.queryByRole("option", { name: 'Filter by actor "zed"' }),
@@ -609,6 +618,82 @@ describe("providers", () => {
     expect(
       screen.getByRole("button", { name: "Remove filter Actor: Ada Lovelace" }),
     ).toBeInTheDocument();
+  });
+
+  it("Bitbucket: an event row reads as the run rows do and sends the trigger type", async () => {
+    vi.mocked(forgeStatus).mockResolvedValue(forge("bitbucket"));
+    // Rows carry lowercased trigger names; the facet values are uppercase.
+    fake.read = () => ({ runs: rows(2, { event: "push" }), totalCount: 2 });
+    const user = userEvent.setup();
+    renderPanel();
+    await waitFor(() =>
+      expect(funnel()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await openFilters(user);
+    await user.type(filterInput(), "parent");
+    const events = await screen.findByRole("group", { name: "Event" });
+    await user.click(
+      within(events).getByRole("option", { name: "Parent step" }),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(lastFilters()).toEqual({ event: "PARENT_STEP" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Remove filter Event: Parent step" }),
+    ).toBeInTheDocument();
+  });
+
+  it("GitLab: an event row reads as the pipeline rows do and sends the source", async () => {
+    vi.mocked(forgeStatus).mockResolvedValue(forge("gitlab"));
+    fake.read = () => ({ runs: rows(2, { actor: null }), totalCount: null });
+    const user = userEvent.setup();
+    renderPanel();
+    await waitFor(() =>
+      expect(funnel()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await pickOption(user, "Merge request");
+    await waitFor(() =>
+      expect(lastFilters()).toEqual({ event: "merge_request_event" }),
+    );
+    expect(
+      screen.getByRole("button", {
+        name: "Remove filter Event: Merge request",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("GitLab: event rows run by use, the unlabelled sources last", async () => {
+    vi.mocked(forgeStatus).mockResolvedValue(forge("gitlab"));
+    fake.read = () => ({ runs: rows(2, { actor: null }), totalCount: null });
+    const user = userEvent.setup();
+    renderPanel();
+    await waitFor(() =>
+      expect(funnel()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await openFilters(user);
+    const events = screen.getByRole("group", { name: "Event" });
+    expect(
+      within(events)
+        .getAllByRole("option")
+        .map((o) => o.textContent),
+    ).toEqual([
+      "Push",
+      "Merge request",
+      "Manual",
+      "Schedule",
+      "Trigger",
+      "API",
+      "Multi-project",
+      "External",
+      "External pull request",
+      "chat",
+      "webide",
+      "parent_pipeline",
+      "ondemand_dast_scan",
+      "ondemand_dast_validation",
+      "security_orchestration_policy",
+    ]);
   });
 
   it("GitHub: all five groups", async () => {
@@ -892,6 +977,150 @@ describe("the facet announcement", () => {
       }),
     ).toBeInTheDocument();
     expect(lastFilters(REPO)).toEqual({ status: "failure" });
+  });
+});
+
+const savedBitbucket = async () => ({
+  ...structuredClone(DEFAULT_SETTINGS),
+  recentRepos: [
+    {
+      path: REPO,
+      name: "a",
+      lastOpenedAt: "2026-11-01T00:00:00Z",
+      provider: "bitbucket",
+    },
+  ],
+});
+
+describe("a pending host probe with a saved provider", () => {
+  it("a kept Bitbucket event chip reads by the saved provider", async () => {
+    vi.mocked(loadSettings).mockImplementation(savedBitbucket);
+    vi.mocked(forgeStatus).mockResolvedValue(forge("bitbucket"));
+    fake.read = () => ({ runs: rows(2), totalCount: 2 });
+    const user = userEvent.setup();
+    const view = renderPanel();
+    await waitFor(() =>
+      expect(funnel()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await pickOption(user, "Parent step");
+    await screen.findByRole("button", {
+      name: "Remove filter Event: Parent step",
+    });
+    view.switchTo(OTHER);
+    // The cached status was collected; the probe now never answers.
+    client.removeQueries({ queryKey: ["repo", REPO, "forge-status"] });
+    vi.mocked(forgeStatus).mockReturnValue(new Promise(() => undefined));
+    view.switchTo(REPO);
+    await waitFor(() =>
+      expect(funnel()).toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(
+      await screen.findByRole("button", {
+        name: "Remove filter Event: Parent step",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("names the saved provider's noun in the panel's copy", async () => {
+    vi.mocked(loadSettings).mockImplementation(savedBitbucket);
+    vi.mocked(forgeStatus).mockReturnValue(new Promise(() => undefined));
+    renderPanel();
+    expect(
+      await screen.findByPlaceholderText("Filter loaded pipelines"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Run pipeline…" }),
+    ).toBeInTheDocument();
+    // The probe arm's skeleton names the list.
+    expect(screen.getByText("Loading pipelines…")).toBeInTheDocument();
+    // Gates keep the raw probe: the funnel stays held.
+    expect(funnel()).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("announces a chip removal's count in the saved provider's noun", async () => {
+    vi.mocked(loadSettings).mockImplementation(savedBitbucket);
+    vi.mocked(forgeStatus).mockResolvedValue(forge("bitbucket"));
+    fake.read = () => ({ runs: rows(2), totalCount: 2 });
+    const user = userEvent.setup();
+    const view = renderPanel();
+    await waitFor(() =>
+      expect(funnel()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await pickOption(user, "Parent step");
+    view.switchTo(OTHER);
+    // The cached status was collected; the probe now never answers. The
+    // facet-free read still holds its cached rows (the fake's disabled arm).
+    client.removeQueries({ queryKey: ["repo", REPO, "forge-status"] });
+    vi.mocked(forgeStatus).mockReturnValue(new Promise(() => undefined));
+    view.switchTo(REPO);
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Remove filter Event: Parent step",
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("run-facet-announcement")).toHaveTextContent(
+        "3 pipelines",
+      ),
+    );
+  });
+});
+
+describe("popover search matches a row's label or its value", () => {
+  async function openOn(
+    provider: "gitlab" | "bitbucket",
+    user: ReturnType<typeof userEvent.setup>,
+  ) {
+    vi.mocked(forgeStatus).mockResolvedValue(forge(provider));
+    fake.read = () => ({
+      runs: rows(2, {
+        actor: { name: "Ada Lovelace", id: "{uuid-1}" },
+        event: "push",
+      }),
+      totalCount: 2,
+    });
+    renderPanel();
+    await waitFor(() =>
+      expect(funnel()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await openFilters(user);
+  }
+
+  /** The options shown after typing `query` into the popover's input. */
+  async function optionsFor(
+    user: ReturnType<typeof userEvent.setup>,
+    query: string,
+  ) {
+    await user.clear(filterInput());
+    await user.type(filterInput(), query);
+    return screen.queryAllByRole("option").map((o) => o.textContent);
+  }
+
+  // Base UI's collator ignores case and punctuation, so a code that differs
+  // from its label only there (PARENT_STEP, waiting_for_callback) matches the
+  // label alone; these queries each match through one arm only.
+  it("GitLab: an event or status code finds its row through its value", async () => {
+    const user = userEvent.setup();
+    await openOn("gitlab", user);
+    expect(await optionsFor(user, "web")).toContain("Manual");
+    expect(await optionsFor(user, "pipeline")).toContain("Multi-project");
+    expect(await optionsFor(user, "success")).toContain("Succeeded");
+    expect(await optionsFor(user, "canceled")).toContain("Cancelled");
+  });
+
+  it("GitLab: an event's label still finds its row", async () => {
+    const user = userEvent.setup();
+    await openOn("gitlab", user);
+    expect(await optionsFor(user, "Multi-project")).toContain("Multi-project");
+  });
+
+  it("Bitbucket: a trigger code or its label finds the row; an actor's id never does", async () => {
+    const user = userEvent.setup();
+    await openOn("bitbucket", user);
+    expect(await optionsFor(user, "PARENT_STEP")).toContain("Parent step");
+    expect(await optionsFor(user, "Parent st")).toContain("Parent step");
+    expect(await optionsFor(user, "uuid-1")).not.toContain("Ada Lovelace");
+    expect(await optionsFor(user, "Ada")).toContain("Ada Lovelace");
   });
 });
 

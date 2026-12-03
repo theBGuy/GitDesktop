@@ -16,7 +16,7 @@ import type { ForgeProvider } from "@/lib/git/types";
 import type { Workflow, WorkflowRun } from "@/lib/github/actions";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { cn } from "@/lib/utils";
-import { statusFacetLabel } from "./RunFilterChips";
+import { eventFacetLabel, statusFacetLabel } from "./RunFilterChips";
 import {
   activeFacetCount,
   branchOptions,
@@ -37,8 +37,8 @@ import {
 import { isPipelineProvider } from "./status";
 
 /** One popover row, carried as an object so the contains-filter reads its
- *  label only. `value` is what the facet sends; `free` rows name a typed value
- *  the loaded rows never offered. */
+ *  label (and, for `VALUE_SEARCHED` kinds, its value). `value` is what the
+ *  facet sends; `free` rows name a typed value the loaded rows never offered. */
 export type FacetItem = {
   kind: FacetKind;
   value: string;
@@ -87,6 +87,13 @@ const INPUT_PLACEHOLDER: Record<"pipelines" | "workflows", string> = {
   workflows: "Filter by workflow, status, branch…",
   pipelines: "Filter by event, status, branch…",
 };
+
+/** Kinds whose rows also match their raw value (a trigger or status code), so
+ *  a label reading differently from the forge's own name still turns up. Never
+ *  actors: their value is an opaque id. */
+const VALUE_SEARCHED: ReadonlySet<FacetKind> = new Set(["event", "status"]);
+
+const itemValue = (item: FacetItem) => item.value;
 
 /** Branch names are case-sensitive refs; logins and usernames are not. */
 const FREE_TAKEN: Partial<
@@ -169,6 +176,9 @@ export function RunFilterPopover({
   const pipelines = isPipelineProvider(provider);
   const query = inputValue.trim();
   const count = activeFacetCount(facets);
+  // Base UI's own multiple-mode matcher, so the value arm matches as the
+  // default label filter does (collator, case and punctuation ignored).
+  const matcher = ComboboxPrimitive.useFilter({ multiple: true });
 
   const rowsFor = (k: FacetKind): FacetItem[] => {
     switch (k) {
@@ -183,7 +193,7 @@ export function RunFilterPopover({
         return eventOptions(forge, seen.events).map((e) => ({
           kind: k,
           value: e,
-          label: e,
+          label: eventFacetLabel(provider, e),
         }));
       case "status":
         return STATUS_FACETS[forge].map((s) => ({
@@ -276,6 +286,10 @@ export function RunFilterPopover({
         setInputValue(next);
       }}
       itemToStringLabel={(item) => item.label}
+      filter={(item, q, itemToString) =>
+        matcher.contains(item, q, itemToString) ||
+        (VALUE_SEARCHED.has(item.kind) && matcher.contains(item, q, itemValue))
+      }
       isItemEqualToValue={(a, b) => a.kind === b.kind && a.value === b.value}
       onValueChange={(next) => {
         // An addition sets its facet, replacing that facet's value. Base UI

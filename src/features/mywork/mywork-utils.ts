@@ -1,4 +1,5 @@
 import type { MyWorkItem, MyWorkPage } from "@/lib/git/types";
+import { prRef } from "@/lib/pulls/pr-state";
 
 /** Which slice of the inbox the tab strip is showing. */
 export type MyWorkTab = "all" | "prs" | "issues";
@@ -72,7 +73,16 @@ export function filterMyWork(
     return (
       item.title.toLowerCase().includes(q) ||
       item.repoFullName.toLowerCase().includes(q) ||
-      `#${item.number}`.includes(q)
+      `#${item.number}`.includes(q) ||
+      myWorkRef(item).toLowerCase().includes(q)
     );
   });
+}
+
+/** The ref a row prints: a request's per-forge sigil (`!12` on GitLab), and
+ *  `#N` for an issue on every forge. The filter matches it too. */
+export function myWorkRef(item: MyWorkItem): string {
+  return item.isPullRequest
+    ? prRef(item.provider, item.number)
+    : `#${item.number}`;
 }
