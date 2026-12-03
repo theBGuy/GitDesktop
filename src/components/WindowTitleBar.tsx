@@ -1,4 +1,9 @@
-import { BrowsersIcon, MinusIcon, SquareIcon, XIcon } from "@phosphor-icons/react";
+import {
+  BrowsersIcon,
+  MinusIcon,
+  SquareIcon,
+  XIcon,
+} from "@phosphor-icons/react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { type ReactNode, useEffect, useState } from "react";
@@ -114,7 +119,9 @@ function WindowControls() {
         className={CAPTION_BUTTON_CLASS}
         aria-label={maximizeLabel}
         title={maximizeLabel}
-        onClick={() => void getCurrentWindow().toggleMaximize().catch(toastError)}
+        onClick={() =>
+          void getCurrentWindow().toggleMaximize().catch(toastError)
+        }
       >
         {maximized ? <BrowsersIcon aria-hidden /> : <SquareIcon aria-hidden />}
       </button>
