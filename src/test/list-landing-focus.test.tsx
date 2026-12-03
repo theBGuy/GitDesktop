@@ -285,7 +285,11 @@ describe("the Load more row", () => {
   it("moves nothing when the panel unmounts", () => {
     const { unmount } = render(<ConversationListPanel {...moreProps()} />);
     loadMoreButton().focus();
+    // The host leaves with the panel, so focus ends on body either way; the
+    // spy is what pins that the unmount never focuses it.
+    const hostFocus = vi.spyOn(listHost() as HTMLElement, "focus");
     unmount();
+    expect(hostFocus).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(document.body);
   });
 });

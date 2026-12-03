@@ -44,6 +44,7 @@ import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { useOnline } from "@/lib/use-online";
+import { watchHeldEnter } from "./held-enter";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
@@ -995,6 +996,41 @@ describe("the commit list", () => {
     );
     expect(row(P)).not.toBeNull();
     expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("an Enter held while a page lands asks for that page only", async () => {
+    const rowsFrom = (from: number) =>
+      Array.from({ length: 50 }, (_, i) =>
+        commit((from + i + 1).toString(16).padStart(40, "a"), `Commit ${i}`),
+      );
+    const next = held<SubmoduleCommitPage>();
+    vi.mocked(gitSubmoduleCommits).mockImplementation(
+      async (_r, _p, _rev, skip) =>
+        skip === 0 ? page(rowsFrom(0), { hasMore: true }) : next.promise,
+    );
+    const nextPages = () =>
+      vi.mocked(gitSubmoduleCommits).mock.calls.filter((c) => c[3] !== 0)
+        .length;
+    renderHarness("list");
+    await openPicker();
+    const button = await screen.findByRole("button", { name: "Load more" });
+    button.focus();
+    const hold = watchHeldEnter(button, () =>
+      next.resolve(page(rowsFrom(50), { hasMore: true })),
+    );
+    try {
+      await userEvent.setup({ delay: 50 }).keyboard("{Enter>6}");
+    } finally {
+      hold.stop();
+    }
+    // The busy hold rendered under the key, then a repeat reached the re-enabled
+    // button.
+    expect(hold.states[0]).toBe("true");
+    expect(hold.liveAfterBusy()).toBe(true);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(nextPages()).toBe(1);
   });
 
   it("T33 a focused commit row that leaves the list hands focus to the search box", async () => {

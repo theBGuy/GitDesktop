@@ -53,8 +53,7 @@ beforeEach(() => {
 });
 
 afterAll(() => {
-  if (unmockedCommands.length > 0)
-    console.warn(`unmocked commands: ${unmockedCommands.join(", ")}`);
+  expect(unmockedCommands).toEqual([]);
 });
 
 /** Opens Settings → Keyboard and clears Go back, leaving the draft dirty. */

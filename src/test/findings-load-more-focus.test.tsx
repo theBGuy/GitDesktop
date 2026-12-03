@@ -30,6 +30,7 @@ import type {
   ForgeImplemented,
   ForgeProvider,
   ForgeStatus,
+  SessionHealth,
 } from "@/lib/git/types";
 import type {
   DependabotAlertOut,
@@ -258,10 +259,14 @@ function serve(
 ) {
   const cap = deferred<unknown>();
   vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    // Recorded before the args are read, so an argless stray call is caught.
+    const page = pages[cmd];
+    if (!page) {
+      unmockedCommands.push(cmd);
+      throw new Error(`unmocked command: ${cmd}`);
+    }
     const limit = (args as { limit: number }).limit;
     if (cmd === capCommand && limit === 500) return cap.promise;
-    const page = pages[cmd];
-    if (!page) throw new Error(`unmocked command: ${cmd}`);
     return page(limit);
   });
   return cap;
@@ -339,10 +344,8 @@ async function pressBusy(button: HTMLElement) {
   expect(document.activeElement).toBe(button);
 }
 
-afterAll(() => {
-  if (unmockedCommands.length > 0)
-    console.warn(`unmocked commands: ${unmockedCommands.join(", ")}`);
-});
+// Recorded as well as thrown: React Query swallows a read's rejection.
+afterAll(() => expect(unmockedCommands).toEqual([]));
 
 describe("Security findings Load more keeps keyboard focus", () => {
   it("stays a busy row at the last step below the cap, then lands on the list", async () => {
@@ -380,7 +383,10 @@ describe("Security findings Load more keeps keyboard focus", () => {
         return reads === 1 ? alertsPage(5, true) : reread.promise;
       }
       const page = GH_OFF[cmd as keyof typeof GH_OFF];
-      if (!page) throw new Error(`unmocked command: ${cmd}`);
+      if (!page) {
+        unmockedCommands.push(cmd);
+        throw new Error(`unmocked command: ${cmd}`);
+      }
       return page();
     });
     const client = newClient();
@@ -471,6 +477,165 @@ describe("Security findings Load more keeps keyboard focus", () => {
     expect(document.activeElement).toBe(host);
   });
 
+  it("lands on the list when the grown page drops the focused row's report", async () => {
+    vi.mocked(forgeStatus).mockResolvedValue(status("bitbucket"));
+    const cap = serve(
+      { forge_bb_commit_findings: () => bbPage(3, true) },
+      "forge_bb_commit_findings",
+    );
+    renderPanel();
+    const buttons = await loadMore();
+    expect(buttons).toHaveLength(2);
+    // Reports sort newest first, so the second row is report r2's.
+    const host = listHostOf(buttons[1]);
+    await pressBusy(buttons[1]);
+    await act(async () =>
+      cap.resolve({ ...bbPage(4, true), reports: [bbReport("r1", 4, true)] }),
+    );
+    await screen.findByText(/^Showing the first 4 /);
+    expect(screen.queryByText("Report r2")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Load|Loading/ })).toBeNull();
+    expect(host.isConnected).toBe(true);
+    expect(document.activeElement).toBe(host);
+  });
+
+  it("lands on the list when the focused row's GitLab category turns unavailable", async () => {
+    vi.mocked(forgeStatus).mockResolvedValue(status("gitlab"));
+    const cap = serve(
+      { forge_gl_pipeline_findings: () => glPage(3, true) },
+      "forge_gl_pipeline_findings",
+    );
+    renderPanel();
+    const buttons = await loadMore();
+    expect(buttons).toHaveLength(3);
+    // SAST is the first section.
+    const host = listHostOf(buttons[0]);
+    await pressBusy(buttons[0]);
+    await act(async () =>
+      cap.resolve({
+        ...glPage(4, true),
+        sast: {
+          availability: "notConfigured",
+          detail: null,
+          truncated: false,
+          findings: [],
+        },
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getAllByText(/^Showing the first 4 /)).toHaveLength(2),
+    );
+    expect(screen.queryByText(/sast finding/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Load|Loading/ })).toBeNull();
+    expect(host.isConnected).toBe(true);
+    expect(document.activeElement).toBe(host);
+  });
+
+  it("forgets a row that held focus at a hide once the tab shows again", async () => {
+    vi.mocked(forgeStatus).mockResolvedValue(status("github"));
+    let truncated = true;
+    serve(
+      { ...GH_OFF, gh_dependabot_alerts: () => alertsPage(4, truncated) },
+      "gh_dependabot_alerts",
+    );
+    const client = newClient();
+    const view = (shown: boolean) => (
+      <QueryClientProvider client={client}>
+        <TabPanel active={shown}>
+          <FindingsPanel repoPath={REPO} active />
+        </TabPanel>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view(true));
+    const [button] = await loadMore();
+    act(() => button.focus());
+    expect(document.activeElement).toBe(button);
+    rerender(view(false));
+    // jsdom keeps focus on a hidden element and ignores its blur(), so focus
+    // leaves through a visible control outside the panel.
+    const away = document.createElement("button");
+    document.body.append(away);
+    act(() => away.focus());
+    act(() => away.blur());
+    away.remove();
+    expect(document.activeElement).toBe(document.body);
+    rerender(view(true));
+    expect(button.isConnected).toBe(true);
+    truncated = false;
+    act(() =>
+      client.setQueryData(
+        repoKeys.findingsPage(REPO, "alerts", 400),
+        alertsPage(4, false),
+      ),
+    );
+    await waitFor(() => expect(button.isConnected).toBe(false));
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  /** The panel's scroll region, which outlives every arm inside it. */
+  function regionOf(el: Element): HTMLElement {
+    const region = listHostOf(el).closest<HTMLElement>(
+      '[data-slot="scroll-area"]',
+    );
+    if (!region) throw new Error("no scroll region");
+    return region;
+  }
+
+  it("lands on the panel's region when the forge signs out under the row", async () => {
+    vi.mocked(forgeStatus).mockResolvedValue(status("github"));
+    const health: SessionHealth = {
+      provider: "github",
+      host: "example.com",
+      state: "notConnected",
+      login: null,
+      active: null,
+      detail: null,
+      method: null,
+      expiresAt: null,
+      daysLeft: null,
+      resetAt: null,
+    };
+    serve(
+      {
+        ...GH_OFF,
+        gh_dependabot_alerts: () => alertsPage(4, true),
+        // The signed-out card's own reads.
+        path_is_dir: () => true,
+        git_remotes: () => ["origin"],
+        forge_session_health: () => health,
+      },
+      "gh_dependabot_alerts",
+    );
+    const client = newClient();
+    renderPanel(client);
+    const [button] = await loadMore();
+    const region = regionOf(button);
+    act(() => button.focus());
+    const signedOut = { ...status("github"), authenticated: false };
+    vi.mocked(forgeStatus).mockResolvedValue(signedOut);
+    act(() => client.setQueryData(["repo", REPO, "forge-status"], signedOut));
+    await waitFor(() => expect(button.isConnected).toBe(false));
+    expect(screen.queryByText("Dependency alerts")).toBeNull();
+    expect(region.isConnected).toBe(true);
+    expect(document.activeElement).toBe(region);
+  });
+
+  it("lands on the panel's region when the forge status re-reads to skeletons", async () => {
+    githubAt400();
+    const client = newClient();
+    renderPanel(client);
+    const [button] = await loadMore();
+    const region = regionOf(button);
+    act(() => button.focus());
+    vi.mocked(forgeStatus).mockReturnValue(deferred<ForgeStatus>().promise);
+    act(() => {
+      void client.resetQueries({ queryKey: ["repo", REPO, "forge-status"] });
+    });
+    await waitFor(() => expect(button.isConnected).toBe(false));
+    expect(screen.queryByText("Dependency alerts")).toBeNull();
+    expect(document.activeElement).toBe(region);
+  });
+
   describe.each([
     {
       provider: "gitlab" as const,
@@ -529,6 +694,28 @@ describe("Security findings Load more keeps keyboard focus", () => {
           ),
         );
         expect(document.activeElement).toBe(row);
+      });
+
+      it("claims nothing when no row held focus as the tails leave", async () => {
+        const cap = at400();
+        renderPanel();
+        const buttons = await loadMore();
+        await pressBusy(buttons[0]);
+        act(() => buttons[0].blur());
+        expect(document.activeElement).toBe(document.body);
+        for (const b of buttons) {
+          expect(b).toHaveAttribute("aria-disabled", "true");
+        }
+        await act(async () => cap.resolve(page(4, true)));
+        await waitFor(() =>
+          expect(screen.getAllByText(/^Showing the first 4 /)).toHaveLength(
+            tails,
+          ),
+        );
+        expect(
+          screen.queryByRole("button", { name: /Load|Loading/ }),
+        ).toBeNull();
+        expect(document.activeElement).toBe(document.body);
       });
     },
   );

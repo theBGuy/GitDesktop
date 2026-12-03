@@ -22,6 +22,7 @@ import {
   forgeStatus,
   ghDiscussionCategories,
   ghDiscussionList,
+  ghTokenScopes,
 } from "@/lib/git/api";
 import type {
   DiscussionInfo,
@@ -43,6 +44,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeStatus: vi.fn(),
   ghDiscussionCategories: vi.fn(),
   ghDiscussionList: vi.fn(),
+  ghTokenScopes: vi.fn(),
 }));
 
 const REPO = "C:/repo";
@@ -109,6 +111,10 @@ beforeEach(() => {
     hasDiscussionsEnabled: true,
     categories: [],
   });
+  vi.mocked(ghTokenScopes).mockResolvedValue({
+    scopes: ["repo"],
+    classic: true,
+  });
   useUiStore.setState({
     repoPath: REPO,
     repoTab: "discussions",
@@ -133,8 +139,7 @@ function renderPanel() {
 }
 
 afterAll(() => {
-  if (unmockedCommands.length > 0)
-    console.warn(`unmocked commands: ${unmockedCommands.join(", ")}`);
+  expect(unmockedCommands).toEqual([]);
 });
 
 describe("Discussions Load more keeps keyboard focus", () => {

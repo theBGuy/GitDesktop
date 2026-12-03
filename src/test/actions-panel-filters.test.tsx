@@ -39,6 +39,8 @@ type FakeRead =
       hasMore?: boolean;
       placeholder?: boolean;
       paused?: boolean;
+      /** The read's fetchNextPage; a fresh spy when absent. */
+      more?: () => void;
     }
   | { error: true }
   | undefined;
@@ -125,7 +127,7 @@ function result(r: FakeRead) {
     isPlaceholderData: !!r.placeholder,
     hasNextPage: !!r.hasMore,
     refetch: vi.fn(),
-    fetchNextPage: vi.fn(),
+    fetchNextPage: r.more ?? vi.fn(),
   };
 }
 
@@ -804,6 +806,25 @@ describe("count line and paging", () => {
     expect(more).toHaveAttribute("aria-disabled", "true");
     expect(more.closest('[aria-busy="true"]')).not.toBeNull();
     expect(screen.queryByText(/Showing/)).not.toBeInTheDocument();
+  });
+
+  it("a held Enter on Load more loads one page; a fresh press loads the next", async () => {
+    const more = vi.fn();
+    await withStatusFacet(() => ({
+      runs: rows(40),
+      totalCount: 312,
+      hasMore: true,
+      more,
+    }));
+    const button = await screen.findByRole("button", { name: /^Load more/ });
+    button.focus();
+    // The fake read never goes busy, so each repeat reaches an enabled button,
+    // as one does once a page lands under a held key.
+    const user = userEvent.setup();
+    await user.keyboard("{Enter>3}");
+    expect(more).toHaveBeenCalledTimes(1);
+    await user.keyboard("{Enter}");
+    expect(more).toHaveBeenCalledTimes(2);
   });
 
   it("a placeholder holding no rows shows skeletons under the busy region", async () => {

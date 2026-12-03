@@ -301,6 +301,100 @@ describe("Settings → Keyboard keeps focus through a reset", () => {
   });
 });
 
+const ENTER_REFUSAL = /^Enter activates the focused control/;
+
+describe("Settings → Keyboard recording ignores a held key", () => {
+  /** Starts recording on Go back by click, as the first Enter of a held press would. */
+  async function recordGoBack() {
+    const user = userEvent.setup();
+    render(<Host hotkeys={{}} />);
+    await user.click(shortcut("Go back"));
+    const row = recordingRow();
+    expect(row).not.toBeNull();
+    return row as HTMLElement;
+  }
+  const held = (target: HTMLElement, init: KeyboardEventInit) =>
+    fireEvent.keyDown(target, { ...init, repeat: true });
+
+  it("an Enter still held after starting the recording posts no refusal", async () => {
+    const row = await recordGoBack();
+    for (let i = 0; i < 3; i++) expect(held(row, { key: "Enter" })).toBe(false);
+    expect(recordingRow()).toBe(row);
+    expect(screen.queryByText(ENTER_REFUSAL)).toBeNull();
+    expect(hotkeys()).toEqual({});
+    // A fresh Enter is still refused, and recording carries on.
+    expect(fireEvent.keyDown(row, { key: "Enter" })).toBe(false);
+    expect(screen.getAllByText(ENTER_REFUSAL).length).toBeGreaterThan(0);
+    expect(recordingRow()).toBe(row);
+    expect(hotkeys()).toEqual({});
+  });
+
+  it("an Enter held on the shortcut leaves it recording and refuses nothing", async () => {
+    const user = userEvent.setup();
+    render(<Host hotkeys={{}} />);
+    shortcut("Go back").focus();
+    await user.keyboard("{Enter>3}");
+    expect(recordingRow()).not.toBeNull();
+    expect(screen.queryByText(ENTER_REFUSAL)).toBeNull();
+    await user.keyboard("{/Enter}");
+    expect(recordingRow()).not.toBeNull();
+    expect(hotkeys()).toEqual({});
+  });
+
+  it("a held modifier's repeats wait, and a fresh K then binds", async () => {
+    const row = await recordGoBack();
+    const user = userEvent.setup();
+    // user-event marks every press after the first `repeat`.
+    await user.keyboard("{Control>3}");
+    expect(recordingRow()).toBe(row);
+    expect(hotkeys()).toEqual({});
+    await user.keyboard("k{/Control}");
+    expect(recordingRow()).toBeNull();
+    expect(hotkeys()["go-back"]).toBe("mod+k");
+  });
+
+  it("held letters, Escape and Backspace neither bind, cancel nor unbind", async () => {
+    const row = await recordGoBack();
+    for (const init of [
+      { key: "k", code: "KeyK" },
+      { key: "k", code: "KeyK", altKey: true },
+      { key: "Escape" },
+      { key: "Backspace" },
+      { key: "Delete" },
+    ]) {
+      expect(held(row, init)).toBe(false);
+      expect(recordingRow()).toBe(row);
+    }
+    expect(hotkeys()).toEqual({});
+    expect(screen.queryByText(/stays quiet|so this shortcut needs/)).toBeNull();
+  });
+
+  it("a fresh Escape cancels and a fresh Backspace unbinds", async () => {
+    const row = await recordGoBack();
+    expect(fireEvent.keyDown(row, { key: "Escape" })).toBe(false);
+    expect(recordingRow()).toBeNull();
+    expect(hotkeys()).toEqual({});
+    fireEvent.click(shortcut("Go back"));
+    expect(
+      fireEvent.keyDown(recordingRow() as HTMLElement, { key: "Backspace" }),
+    ).toBe(false);
+    expect(recordingRow()).toBeNull();
+    expect(hotkeys()).toEqual({ "go-back": null });
+  });
+
+  it("Tab cancels without being prevented, held or fresh", async () => {
+    const row = await recordGoBack();
+    expect(held(row, { key: "Tab" })).toBe(true);
+    expect(recordingRow()).toBeNull();
+    fireEvent.click(shortcut("Go back"));
+    expect(
+      fireEvent.keyDown(recordingRow() as HTMLElement, { key: "Tab" }),
+    ).toBe(true);
+    expect(recordingRow()).toBeNull();
+    expect(hotkeys()).toEqual({});
+  });
+});
+
 describe("the user guide's Go back token", () => {
   it("reads as unbound while Go back yields its default to another action", () => {
     expect(

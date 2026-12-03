@@ -2,7 +2,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   cleanup,
-  fireEvent,
   render,
   renderHook,
   screen,
@@ -28,6 +27,7 @@ import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 import { invoke } from "@/lib/tauri/invoke";
+import { watchHeldEnter } from "./held-enter";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -225,9 +225,6 @@ describe("Issues panel Load more keeps keyboard focus", () => {
     return { button, host, user };
   }
 
-  const grownLimits = () =>
-    vi.mocked(forgeIssueListPage).mock.calls.filter((c) => c[2] === 200);
-
   it("lands on the list when the grown page reaches the horizon", async () => {
     const grown = growable();
     const { host } = await pressLoadMore();
@@ -260,24 +257,33 @@ describe("Issues panel Load more keeps keyboard focus", () => {
     await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled"));
   });
 
-  it("loads one page for a held Enter", async () => {
+  it("an Enter held while the grown page lands asks for that page only", async () => {
     const grown = growable();
-    const { button, user } = await pressLoadMore();
-    expect(fireEvent.keyDown(button, { key: "Enter", repeat: true })).toBe(
-      false,
+    const grownRequests = () =>
+      vi
+        .mocked(forgeIssueListPage)
+        .mock.calls.map((c) => c[2])
+        .filter((limit): limit is number => limit !== undefined && limit > 100);
+    const user = userEvent.setup({ delay: 50 });
+    renderPanel();
+    const button = await screen.findByRole("button", { name: /Load 100 more/ });
+    button.focus();
+    const hold = watchHeldEnter(button, () =>
+      grown.answer({ rows: rows(200), capped: false }),
     );
-    await act(async () => grown.answer({ rows: rows(200), capped: false }));
-    await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled"));
-    expect(fireEvent.keyDown(button, { key: "Enter", repeat: true })).toBe(
-      false,
-    );
-    expect(grownLimits()).toHaveLength(1);
+    try {
+      await user.keyboard("{Enter>6}");
+    } finally {
+      hold.stop();
+    }
+    // The busy hold rendered under the key, then a repeat reached the re-enabled
+    // button.
+    expect(hold.states[0]).toBe("true");
+    expect(hold.liveAfterBusy()).toBe(true);
+    expect(grownRequests()).toEqual([200]);
+    expect(document.activeElement).toBe(button);
     await user.keyboard("{Enter}");
-    await waitFor(() =>
-      expect(
-        vi.mocked(forgeIssueListPage).mock.calls.some((c) => c[2] === 300),
-      ).toBe(true),
-    );
+    await waitFor(() => expect(grownRequests()).toEqual([200, 300]));
   });
 });
 

@@ -19,6 +19,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { CommitAuthorAvatar } from "@/components/commit-author-avatar";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { ListRowSkeletons } from "@/components/list-row-skeleton";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { RelativeTime } from "@/components/relative-time";
@@ -2341,6 +2342,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
                   focusableWhenDisabled
                   render={heldButtonRender(search.isFetchingNextPage)}
                   onClick={() => search.fetchNextPage()}
+                  onKeyDown={ignoreHeldEnter}
                 >
                   {search.isFetchingNextPage && (
                     <Spinner data-icon="inline-start" />
@@ -2388,6 +2390,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
                     focusableWhenDisabled
                     render={heldButtonRender(log.isFetchingNextPage)}
                     onClick={() => log.fetchNextPage()}
+                    onKeyDown={ignoreHeldEnter}
                   >
                     {log.isFetchingNextPage && (
                       <Spinner data-icon="inline-start" />

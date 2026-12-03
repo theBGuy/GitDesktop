@@ -5968,8 +5968,9 @@ export function ProjectsBoardPanel({
   })();
 
   const showBoardChrome = isGitHub && !scopeGap && projectId !== null;
-  // Load more unmounts when the page that ends the list lands; flag mirrors its
-  // mount condition below.
+  // Mirrors Load more's mount condition below, so the button leaving under
+  // focus for any reason (the page that ends the list landing, say) hands
+  // focus to the board.
   const loadMoreRescue = useRetryFocusRescue(
     showBoardChrome &&
       (items.hasNextPage || Boolean(pageError) || heldNextPage),

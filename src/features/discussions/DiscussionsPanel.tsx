@@ -336,8 +336,9 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
   const rescue = useRetryFocusRescue(
     probeArm === "not-ready" || probeArm === "error" || listState === "error",
   );
-  // The Load more row leaves under focus when a page ends the list; mirrors
-  // the row's mount condition below exactly.
+  // Mirrors the Load more row's mount condition below exactly, so the row
+  // leaving under focus for any reason (a page ending the list, say) hands
+  // focus to the list.
   const loadMoreRescue = useRetryFocusRescue(
     listEnabled && !list.isPending && hasMore,
   );

@@ -18,6 +18,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   type ReactNode,
   type Ref,
+  useCallback,
   useLayoutEffect,
   useRef,
   useState,
@@ -1242,6 +1243,44 @@ function GlQualityRows({
   );
 }
 
+/** Lands focus on the arm's list div (`hostRef`), or on the panel's scroll
+ *  region (`fallbackRef`) when the arm left too, as a Load more row (`rowRef`)
+ *  leaves under it. A row records itself only if it held focus (several detach
+ *  per commit); landing needs a disconnect (an <Activity> hide detaches refs
+ *  under a focused row). Only FindingsPanel's own commits clear the record, the
+ *  show's replay included, so a row may leave only in one of them: no section,
+ *  gate or tail may hold state that unmounts a tail. */
+function useLoadMoreFocusHandoff() {
+  const host = useRef<HTMLElement | null>(null);
+  const fallback = useRef<HTMLElement | null>(null);
+  const leftRow = useRef<HTMLElement | null>(null);
+  const hostRef = useCallback((node: HTMLElement | null) => {
+    host.current = node;
+  }, []);
+  const fallbackRef = useCallback((node: HTMLElement | null) => {
+    fallback.current = node;
+  }, []);
+  const rowRef = useCallback(
+    (node: HTMLElement | null) => () => {
+      if (node?.contains(document.activeElement)) leftRow.current = node;
+    },
+    [],
+  );
+  useLayoutEffect(() => {
+    const row = leftRow.current;
+    leftRow.current = null;
+    const target = host.current ?? fallback.current;
+    if (
+      row &&
+      !row.isConnected &&
+      document.activeElement === document.body &&
+      target
+    )
+      target.focus({ preventScroll: true });
+  });
+  return { hostRef, fallbackRef, rowRef };
+}
+
 /** The tail below a section's rows: at the row cap it states what is shown, and
  *  below the cap it offers the next page. Callers render it outside their empty
  *  branch, gated on `truncated` alone — filtering to zero matches must not strip
@@ -1251,7 +1290,7 @@ function GlQualityRows({
 function FindingsTruncationTail({
   truncated,
   capped,
-  listHost,
+  rowRef,
   loaded,
   noun,
   limits,
@@ -1260,11 +1299,12 @@ function FindingsTruncationTail({
   loading,
 }: {
   truncated: boolean;
-  /** The owning read is at the cap and no press to it is still loading: a
-   *  press keeps the busy row until the cap page lands. */
+  /** The owning read is at the cap and its guard isn't growing to it: a press
+   *  whose cap page isn't cached keeps the busy row until that page lands,
+   *  while a cached cap page shows the sentence at once, also as it refetches. */
   capped: boolean;
-  /** The provider arm's list div, where focus lands when the row leaves. */
-  listHost: HTMLElement | null;
+  /** `useLoadMoreFocusHandoff`'s `rowRef`, on the Load more row. */
+  rowRef: (node: HTMLElement | null) => () => void;
   /** Rows loaded so far — what the sentence counts, never the server total. */
   loaded: number;
   noun: string;
@@ -1276,14 +1316,6 @@ function FindingsTruncationTail({
   /** The owning query's `isFetching`, so only its own button spins. */
   loading: boolean;
 }) {
-  // One rescue per tail, since Bitbucket renders a tail per report. The host
-  // arrives after this tail's first layout pass when both mount together.
-  const { hostRef, retryRef: rowRescueRef } = useRetryFocusRescue(
-    truncated && !capped,
-  );
-  useLayoutEffect(() => {
-    hostRef(listHost);
-  }, [hostRef, listHost]);
   if (!truncated) return null;
   if (capped) {
     return (
@@ -1294,7 +1326,7 @@ function FindingsTruncationTail({
   }
   return (
     <LoadMoreRow
-      rescueRef={rowRescueRef}
+      rescueRef={rowRef}
       count={loaded}
       loading={loading}
       onLoadMore={() =>
@@ -1328,7 +1360,7 @@ function GlFindingsSection({
   loaded,
   truncated,
   capped,
-  listHost,
+  rowRef,
   limits,
   setLimits,
   loading,
@@ -1351,7 +1383,7 @@ function GlFindingsSection({
   loaded: number;
   truncated: boolean;
   capped: boolean;
-  listHost: HTMLElement | null;
+  rowRef: (node: HTMLElement | null) => () => void;
   limits: FindingsLimits;
   setLimits: (limits: FindingsLimits) => void;
   loading: boolean;
@@ -1393,7 +1425,7 @@ function GlFindingsSection({
           <FindingsTruncationTail
             truncated={truncated}
             capped={capped}
-            listHost={listHost}
+            rowRef={rowRef}
             loaded={loaded}
             noun={noun}
             limits={limits}
@@ -1805,7 +1837,7 @@ function BbAnnotationRows({
 function BbReportSectionView({
   section,
   capped,
-  listHost,
+  rowRef,
   limits,
   setLimits,
   loading,
@@ -1814,7 +1846,7 @@ function BbReportSectionView({
 }: {
   section: BbReportSection;
   capped: boolean;
-  listHost: HTMLElement | null;
+  rowRef: (node: HTMLElement | null) => () => void;
   limits: FindingsLimits;
   setLimits: (limits: FindingsLimits) => void;
   loading: boolean;
@@ -1919,7 +1951,7 @@ function BbReportSectionView({
       <FindingsTruncationTail
         truncated={report.annotationsTruncated}
         capped={capped}
-        listHost={listHost}
+        rowRef={rowRef}
         loaded={loaded}
         noun="annotations"
         limits={limits}
@@ -2011,9 +2043,15 @@ export function FindingsPanel({
     active,
     bbGuard.limit,
   );
-  // The mounted provider arm's list div: a Load more row that leaves under
-  // focus lands there, where the arrow keys still reach the list's nav.
-  const [listHost, setListHost] = useState<HTMLDivElement | null>(null);
+  const { hostRef, fallbackRef, rowRef } = useLoadMoreFocusHandoff();
+  const forgeHostRef = forgeRescue.hostRef;
+  const regionRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      forgeHostRef(node);
+      fallbackRef(node);
+    },
+    [forgeHostRef, fallbackRef],
+  );
 
   const alertsPane = findingsPane(alerts);
   const codeScanningPane = findingsPane(codeScanning);
@@ -2027,9 +2065,10 @@ export function FindingsPanel({
   const advisoriesMore = advisoriesGuard.observe(advisories);
   const glMore = glGuard.observe(gl);
   const bbMore = bbGuard.observe(bb);
-  // A tail states the cap unless a press to the cap is still loading: only the
-  // guard's own grow keeps the busy row. Any other placeholder at the cap (the
-  // cap page re-read after gc or an account reset) keeps the sentence.
+  // A tail at the cap states it unless its guard is growing to it: only a press
+  // whose cap page isn't cached keeps the busy row until that page lands. A
+  // cached cap page, or any other placeholder at the cap (a re-read after gc or
+  // an account reset), shows the sentence at once.
   const alertsCapped =
     alertsGuard.limit >= FINDINGS_LIMIT_CAP && !alertsMore.growing;
   const codeScanningCapped =
@@ -2300,8 +2339,9 @@ export function FindingsPanel({
       {/* overflow-hidden: the vendored ScrollArea Root is `relative`-only, so
           without containment a long list leaks a window scrollbar. */}
       <ScrollArea
-        // The host every arm below swaps inside, so a Retry's focus lands here.
-        ref={forgeRescue.hostRef}
+        // Mounted in every state of the panel, around every arm below: a Retry's
+        // focus lands here, and a Load more row's when its arm left with it.
+        ref={regionRef}
         tabIndex={-1}
         className="min-h-0 flex-1 overflow-hidden outline-none"
       >
@@ -2319,7 +2359,7 @@ export function FindingsPanel({
           </p>
         ) : provider === "bitbucket" ? (
           <div
-            ref={setListHost}
+            ref={hostRef}
             tabIndex={-1}
             className="outline-none"
             onKeyDown={onListKeyDown}
@@ -2365,7 +2405,7 @@ export function FindingsPanel({
                         key={section.report.uuid}
                         section={section}
                         capped={bbCapped}
-                        listHost={listHost}
+                        rowRef={rowRef}
                         limits={limits}
                         setLimits={setFindingsLimits}
                         loading={bb.isFetching || bbMore.growing}
@@ -2389,7 +2429,7 @@ export function FindingsPanel({
           </div>
         ) : provider === "gitlab" ? (
           <div
-            ref={setListHost}
+            ref={hostRef}
             tabIndex={-1}
             className="outline-none"
             onKeyDown={onListKeyDown}
@@ -2449,7 +2489,7 @@ export function FindingsPanel({
                           loaded={allGlSast.length}
                           truncated={glOut.sast.truncated}
                           capped={glCapped}
-                          listHost={listHost}
+                          rowRef={rowRef}
                           limits={limits}
                           setLimits={setFindingsLimits}
                           loading={gl.isFetching || glMore.growing}
@@ -2478,7 +2518,7 @@ export function FindingsPanel({
                           loaded={allGlSecrets.length}
                           truncated={glOut.secretDetection.truncated}
                           capped={glCapped}
-                          listHost={listHost}
+                          rowRef={rowRef}
                           limits={limits}
                           setLimits={setFindingsLimits}
                           loading={gl.isFetching || glMore.growing}
@@ -2507,7 +2547,7 @@ export function FindingsPanel({
                           loaded={allGlQuality.length}
                           truncated={glOut.codeQuality.truncated}
                           capped={glCapped}
-                          listHost={listHost}
+                          rowRef={rowRef}
                           limits={limits}
                           setLimits={setFindingsLimits}
                           loading={gl.isFetching || glMore.growing}
@@ -2530,7 +2570,7 @@ export function FindingsPanel({
           </div>
         ) : (
           <div
-            ref={setListHost}
+            ref={hostRef}
             tabIndex={-1}
             className="outline-none"
             onKeyDown={onListKeyDown}
@@ -2648,7 +2688,7 @@ export function FindingsPanel({
                       limits={limits}
                       limitKey="alerts"
                       capped={alertsCapped}
-                      listHost={listHost}
+                      rowRef={rowRef}
                       setLimits={setFindingsLimits}
                       loading={alerts.isFetching || alertsMore.growing}
                     />
@@ -2784,7 +2824,7 @@ export function FindingsPanel({
                       limits={limits}
                       limitKey="codeScanning"
                       capped={codeScanningCapped}
-                      listHost={listHost}
+                      rowRef={rowRef}
                       setLimits={setFindingsLimits}
                       loading={
                         codeScanning.isFetching || codeScanningMore.growing
@@ -2927,7 +2967,7 @@ export function FindingsPanel({
                       limits={limits}
                       limitKey="secretScanning"
                       capped={secretsCapped}
-                      listHost={listHost}
+                      rowRef={rowRef}
                       setLimits={setFindingsLimits}
                       loading={secrets.isFetching || secretsMore.growing}
                     />
@@ -3043,7 +3083,7 @@ export function FindingsPanel({
                       limits={limits}
                       limitKey="advisories"
                       capped={advisoriesCapped}
-                      listHost={listHost}
+                      rowRef={rowRef}
                       setLimits={setFindingsLimits}
                       loading={advisories.isFetching || advisoriesMore.growing}
                     />

@@ -196,6 +196,9 @@ export const KeyboardSection = withForm({
       }
       e.preventDefault();
       e.stopPropagation();
+      // Past Tab, a held key's repeats are swallowed: only a fresh press binds,
+      // refuses, unbinds or cancels.
+      if (e.repeat) return;
       if (e.key === "Escape") {
         setRecordingId(null);
         return;
@@ -427,8 +430,8 @@ export const KeyboardSection = withForm({
                       size="icon-xs"
                       data-shortcut-reset={action.id}
                       aria-label={`Reset ${action.label} to default`}
-                      // Not the vendored transition-all: it would delay the
-                      // inherited `invisible`, keeping a reset arrow tabbable.
+                      // Not the vendored transition-all: it would delay
+                      // `invisible`, keeping a reset arrow tabbable.
                       className={cn(
                         "shrink-0 transition-colors",
                         !overridden && "invisible",

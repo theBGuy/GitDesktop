@@ -1,12 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   afterAll,
@@ -22,9 +15,12 @@ import {
   forgeStatus,
   ghProjectFields,
   ghProjectItems,
+  ghProjectStatusUpdates,
   ghProjectsAvailable,
   ghProjectViews,
   ghTokenScopes,
+  gitRemotes,
+  gitRemoteUrl,
 } from "@/lib/git/api";
 import type {
   BoardItem,
@@ -36,6 +32,7 @@ import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 
+import { watchHeldEnter } from "./held-enter";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
@@ -50,6 +47,14 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ghProjectFields: vi.fn(),
   ghProjectViews: vi.fn(),
   ghProjectItems: vi.fn(),
+  ghProjectStatusUpdates: vi.fn(),
+  gitRemotes: vi.fn(),
+  gitRemoteUrl: vi.fn(),
+}));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentity: async (p: string) => p,
+  repoIdentityStrict: async (p: string) => p,
 }));
 
 const REPO = "C:/repo";
@@ -135,6 +140,15 @@ beforeEach(() => {
     truncated: false,
   });
   vi.mocked(ghProjectViews).mockResolvedValue({ views: [], truncated: false });
+  vi.mocked(ghProjectStatusUpdates).mockResolvedValue({
+    updates: [],
+    totalCount: 0,
+    truncated: false,
+  });
+  vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
+  vi.mocked(gitRemoteUrl).mockResolvedValue(
+    "https://github.com/owner/repo.git",
+  );
   useUiStore.setState({ repoPath: REPO, repoTab: "projects" });
 });
 
@@ -167,8 +181,7 @@ function renderPanel() {
 }
 
 afterAll(() => {
-  if (unmockedCommands.length > 0)
-    console.warn(`unmocked commands: ${unmockedCommands.join(", ")}`);
+  expect(unmockedCommands).toEqual([]);
 });
 
 describe("Projects board Load more keeps keyboard focus", () => {
@@ -193,17 +206,40 @@ describe("Projects board Load more keeps keyboard focus", () => {
     expect(document.activeElement).toBe(board);
   });
 
-  it("ignores a repeated Enter on Load more", async () => {
-    lastPagePending();
+  it("an Enter held while the next page lands asks for that page only", async () => {
+    let land!: () => void;
+    const second = new Promise<BoardItems>((resolve) => {
+      land = () =>
+        resolve({ ...page(4, 3, true), endCursor: "c2", totalCount: 9 });
+    });
+    vi.mocked(ghProjectItems).mockImplementation(async (_r, _p, after) => {
+      if (after === "c1") return second;
+      if (after === "c2") return page(7, 3, false);
+      return { ...page(1, 3, true), totalCount: 9 };
+    });
+    const cursors = () =>
+      vi
+        .mocked(ghProjectItems)
+        .mock.calls.map((c) => c[2])
+        .filter((after) => after != null);
+    const user = userEvent.setup({ delay: 50 });
     renderPanel();
     const button = await screen.findByRole("button", { name: "Load more" });
     button.focus();
-    expect(fireEvent.keyDown(button, { key: "Enter", repeat: true })).toBe(
-      false,
-    );
-    expect(
-      vi.mocked(ghProjectItems).mock.calls.some((c) => c[2] === "c1"),
-    ).toBe(false);
+    const hold = watchHeldEnter(button, () => land());
+    try {
+      await user.keyboard("{Enter>6}");
+    } finally {
+      hold.stop();
+    }
+    // The busy hold rendered under the key, then a repeat reached the re-enabled
+    // button.
+    expect(hold.states[0]).toBe("true");
+    expect(hold.liveAfterBusy()).toBe(true);
+    expect(cursors()).toEqual(["c1"]);
+    expect(document.activeElement).toBe(button);
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(cursors()).toEqual(["c1", "c2"]));
   });
 });
 
