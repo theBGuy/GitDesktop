@@ -19,6 +19,7 @@ import { InsightsPanel } from "@/features/repository/insights/InsightsPanel";
 import { PunchCard } from "@/features/repository/insights/PunchCard";
 import { InsightCard } from "@/features/repository/insights/primitives";
 import { TrafficCard } from "@/features/repository/insights/TrafficCard";
+import { mockChartSize } from "./chart-size";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/git/queries", async (importOriginal) => {
@@ -66,17 +67,11 @@ vi.mock("@/lib/git/queries", async (importOriginal) => {
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
-// jsdom lays nothing out, and Recharts draws no surface at a zero size.
-const SIZE = { x: 0, y: 0, top: 0, left: 0, width: 320, height: 160 };
+let restoreChartSize: () => void;
 beforeEach(() => {
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-    ...SIZE,
-    right: SIZE.width,
-    bottom: SIZE.height,
-    toJSON: () => SIZE,
-  });
+  restoreChartSize = mockChartSize();
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => restoreChartSize());
 
 const WEEKS = [
   { week: "2026-40", commits: 3 },
