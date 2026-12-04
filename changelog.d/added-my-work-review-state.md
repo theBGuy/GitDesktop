@@ -7,4 +7,4 @@
   request belongs under the filter you picked, the request is left out of
   it, with a line saying how many. On GitHub the inbox now also lists open
   pull requests you've reviewed. Both picks are in the command palette too.
-  Thanks to [@doanthaibao](https://github.com/doanthaibao) for the idea.
+  Thanks to [doanthaibao](https://github.com/doanthaibao) for the idea.

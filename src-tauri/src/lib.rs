@@ -426,6 +426,7 @@ pub fn run() {
             forge::forge_list_repos,
             forge::forge_owned_namespaces,
             forge::forge_my_work,
+            forge::forge_my_work_reviews,
             forge::forge_my_teams,
             forge::forge_my_work_sources,
             forge::forge_pr_head_ref,

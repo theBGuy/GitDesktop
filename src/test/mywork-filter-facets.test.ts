@@ -490,3 +490,37 @@ describe("myWorkFacets", () => {
     });
   });
 });
+
+describe("a pending review state", () => {
+  const waiting = pr("github", "github.com", "pending");
+  const requested = pr("github", "github.com", "requested");
+  const GH = myWorkSourceKey(waiting);
+
+  it("is kept as pending, never read as unknown", () => {
+    expect(reviewStateOf(waiting)).toBe("pending");
+  });
+
+  it("matches neither review pick", () => {
+    expect(myWorkMatchesReview(waiting, "requested")).toBe(false);
+    expect(myWorkMatchesReview(waiting, "reviewed")).toBe(false);
+    expect(
+      filterMyWork([waiting, requested], "all", "", { review: "reviewed" }),
+    ).toEqual([]);
+    expect(
+      filterMyWork([waiting, requested], "all", "", { review: "requested" }),
+    ).toEqual([requested]);
+  });
+
+  it("counts under neither pick and never in the unreported tally", () => {
+    for (const review of ["requested", "reviewed"] as const) {
+      const facets = myWorkFacets([waiting, requested], {
+        tab: "all",
+        sources: [],
+        review,
+      });
+      expect(facets.review).toEqual({ requested: 1, reviewed: 0 });
+      expect(facets.unreported).toEqual({});
+      expect(facets.sources[GH]).toBe(review === "requested" ? 1 : 0);
+    }
+  });
+});

@@ -1,5 +1,5 @@
 //! The cross-repo "My work" inbox, GitHub arm: every open pull request and issue
-//! involving the signed-in GitHub user, in one call.
+//! involving the signed-in GitHub user, across the page and its optional review read.
 //!
 //! Shells `gh search issues` and `gh search prs`, so it rides the user's gh CLI
 //! auth and never handles a token. Account-scoped — no repo path — because the
@@ -9,7 +9,7 @@
 //! requests), and reviews on other authors' PRs. Involved issues have their
 //! own query because `gh search issues` rejects the PR field `isDraft`.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -18,8 +18,8 @@ use serde_json::Value;
 use crate::error::AppResult;
 use crate::forge::model::Provider;
 use crate::forge::my_work::{
-    merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MyWorkPage, MyWorkReviewState,
-    MY_WORK_LIMIT,
+    merge_legs, normalize_updated_at, GithubMyWorkReviews, MyWorkItem, MyWorkLeg, MyWorkPage,
+    MyWorkReviewState, MY_WORK_LIMIT,
 };
 use crate::github::gh_unreadable;
 use crate::github::runner::{run_gh, GH_NETWORK_TIMEOUT, GH_TIMEOUT};
@@ -179,7 +179,7 @@ fn item_from_intake(raw: GhSearchItem, default_is_pull_request: bool) -> Option<
         title,
         is_pull_request,
         review_state: if is_pull_request {
-            MyWorkReviewState::Unknown
+            MyWorkReviewState::Pending
         } else {
             MyWorkReviewState::None
         },
@@ -223,13 +223,13 @@ fn parse_my_work(stdout: &str, default_is_pull_request: bool) -> AppResult<MyWor
 }
 
 struct ReviewMembership {
-    urls: HashSet<String>,
+    urls: BTreeSet<String>,
     incomplete: bool,
 }
 
 fn parse_review_leg(stdout: &str) -> AppResult<(MyWorkLeg, ReviewMembership)> {
     let hits = search_hits(stdout)?;
-    let mut urls = HashSet::new();
+    let mut urls = BTreeSet::new();
     let mut incomplete = hits.len() >= MY_WORK_LIMIT;
     // A hit can identify a PR even when its title or other display fields are unreadable.
     for hit in &hits {
@@ -245,6 +245,7 @@ fn parse_review_leg(stdout: &str) -> AppResult<(MyWorkLeg, ReviewMembership)> {
     ))
 }
 
+#[cfg(test)]
 fn review_page(
     involves_prs: MyWorkLeg,
     involves_issues: MyWorkLeg,
@@ -278,18 +279,73 @@ fn review_page(
     page
 }
 
+fn required_page(
+    prs: MyWorkLeg,
+    issues: MyWorkLeg,
+    (rows, requested): (MyWorkLeg, ReviewMembership),
+) -> MyWorkPage {
+    let legs = vec![prs, issues, rows];
+    let mut cut_urls: BTreeSet<_> = legs
+        .iter()
+        .flat_map(|leg| leg.items.iter().map(|item| item.url.clone()))
+        .collect();
+    let mut page = merge_legs(legs, MY_WORK_LIMIT);
+    let mut hidden_urls = requested.urls;
+    for item in &mut page.items {
+        let requested_here = hidden_urls.remove(&item.url);
+        cut_urls.remove(&item.url);
+        item.review_state = if !item.is_pull_request {
+            MyWorkReviewState::None
+        } else if requested_here {
+            MyWorkReviewState::Requested
+        } else if requested.incomplete {
+            MyWorkReviewState::Unknown
+        } else {
+            MyWorkReviewState::Pending
+        };
+    }
+    page.truncated |= requested.incomplete;
+    let requested_hidden_urls: Vec<_> = hidden_urls.into_iter().collect();
+    page.review_seed.requested_hidden_only_cause =
+        !page.truncated && !requested_hidden_urls.is_empty();
+    page.truncated |= !requested_hidden_urls.is_empty();
+    page.review_seed.requested_incomplete = requested.incomplete;
+    page.review_seed.requested_hidden_urls = requested_hidden_urls;
+    page.review_seed.cut_urls = cut_urls.into_iter().collect();
+    page
+}
+
 /// Run reviewed-by last because its rate limit can hold every search. If it fails,
 /// the page is truncated and omits PRs unique to that search. PRs absent from a
 /// complete review-requested search then read `NotRequested`. The optional search
-/// gets the shorter [`GH_TIMEOUT`], so a stall holds the required rows for at most
-/// that long.
+/// gets the shorter [`GH_TIMEOUT`] in a separate read so a stall cannot hold the required rows.
 pub async fn my_work() -> AppResult<MyWorkPage> {
-    my_work_with(|args, timeout| async move {
-        run_gh(None, args, timeout)
-            .await
-            .map(|out| out.stdout_lossy())
+    my_work_with(search_my_work).await
+}
+
+async fn search_my_work(args: &'static [&'static str], timeout: Duration) -> AppResult<String> {
+    run_gh(None, args, timeout)
+        .await
+        .map(|out| out.stdout_lossy())
+}
+
+pub async fn my_work_reviews() -> AppResult<GithubMyWorkReviews> {
+    reviews_with(search_my_work).await
+}
+
+async fn reviews_with<F>(
+    search: impl FnOnce(&'static [&'static str], Duration) -> F,
+) -> AppResult<GithubMyWorkReviews>
+where
+    F: std::future::Future<Output = AppResult<String>>,
+{
+    let (rows, membership) = parse_review_leg(&search(REVIEWED_BY_ARGS, GH_TIMEOUT).await?)?;
+    Ok(GithubMyWorkReviews {
+        urls: membership.urls.into_iter().collect(),
+        incomplete: membership.incomplete,
+        rows: merge_legs(vec![rows], MY_WORK_LIMIT).items,
+        limit: MY_WORK_LIMIT,
     })
-    .await
 }
 
 async fn my_work_with<F>(
@@ -305,15 +361,10 @@ where
     )?;
     let review_requested =
         parse_review_leg(&search(REVIEW_REQUESTED_ARGS, GH_NETWORK_TIMEOUT).await?)?;
-    let reviewed_by = search(REVIEWED_BY_ARGS, GH_TIMEOUT)
-        .await
-        .and_then(|out| parse_review_leg(&out))
-        .ok();
-    Ok(review_page(
+    Ok(required_page(
         involves_prs,
         involves_issues,
         review_requested,
-        reviewed_by,
     ))
 }
 
@@ -438,7 +489,6 @@ mod tests {
             INVOLVES_PRS_ARGS,
             INVOLVES_ISSUES_ARGS,
             REVIEW_REQUESTED_ARGS,
-            REVIEWED_BY_ARGS,
         ];
         for (index, failed) in order.iter().enumerate() {
             let calls = &std::cell::RefCell::new(Vec::new());
@@ -459,16 +509,7 @@ mod tests {
             })
             .await;
             assert_eq!(*calls.borrow(), order[..=index], "search order");
-            if *failed == REVIEWED_BY_ARGS {
-                let page = page.unwrap();
-                assert!(page.truncated);
-                assert_eq!(page.items.len(), 3);
-                assert_eq!(row(&page, 1).review_state, MyWorkReviewState::NotRequested);
-                assert_eq!(row(&page, 2).review_state, MyWorkReviewState::None);
-                assert_eq!(row(&page, 3).review_state, MyWorkReviewState::Requested);
-            } else {
-                assert!(page.is_err());
-            }
+            assert!(page.is_err());
         }
     }
 
@@ -494,9 +535,9 @@ mod tests {
         }
     }
 
-    /// A stalled optional search may hold the required rows only for the short budget.
+    /// A stalled optional search takes only the short budget and cannot hold the required rows.
     #[tokio::test]
-    async fn only_the_reviewed_by_search_takes_the_short_timeout() {
+    async fn page_searches_run_in_order_with_the_network_timeout() {
         let calls = &std::cell::RefCell::new(Vec::new());
         super::my_work_with(|args, timeout| async move {
             calls.borrow_mut().push((args, timeout));
@@ -510,8 +551,27 @@ mod tests {
                 (INVOLVES_PRS_ARGS, GH_NETWORK_TIMEOUT),
                 (INVOLVES_ISSUES_ARGS, GH_NETWORK_TIMEOUT),
                 (REVIEW_REQUESTED_ARGS, GH_NETWORK_TIMEOUT),
-                (REVIEWED_BY_ARGS, GH_TIMEOUT),
-            ]
+            ],
+            "required search order"
+        );
+    }
+
+    #[tokio::test]
+    async fn reviews_search_uses_only_the_short_budget_and_propagates_failures() {
+        let read = |body| {
+            super::reviews_with(move |args, timeout| {
+                assert_eq!((args, timeout), (REVIEWED_BY_ARGS, GH_TIMEOUT));
+                std::future::ready(body)
+            })
+        };
+        let facts = read(Ok(search_json(&[1], true, false))).await.unwrap();
+        assert_eq!(facts.urls, [facts.rows[0].url.clone()]);
+        assert_eq!(facts.rows[0].review_state, MyWorkReviewState::Pending);
+        assert!(read(Ok("not json".into())).await.is_err());
+        assert!(
+            read(Err(super::gh_unreadable("search", "rate limit".into())))
+                .await
+                .is_err()
         );
     }
 
@@ -647,6 +707,429 @@ mod tests {
         assert_eq!(row(&page, 1).review_state, MyWorkReviewState::None);
     }
 
+    fn pull_hits(numbers: &[u64]) -> String {
+        search_json(numbers, true, false)
+    }
+
+    fn url_only(number: u64) -> Value {
+        json!({"url":format!("https://github.com/org/repo/pull/{number}")})
+    }
+
+    fn read_required(raw: &[String; 3]) -> (MyWorkLeg, MyWorkLeg, (MyWorkLeg, ReviewMembership)) {
+        (
+            parse_my_work(&raw[0], true).unwrap(),
+            parse_my_work(&raw[1], false).unwrap(),
+            parse_review_leg(&raw[2]).unwrap(),
+        )
+    }
+
+    async fn phase_case(
+        name: &str,
+        raw: [String; 3],
+        reviewed: Option<String>,
+        d7_reference_truncated: Option<bool>,
+        expected: [&str; 3],
+    ) {
+        use crate::forge::my_work::projections;
+        let (prs, issues, requested) = read_required(&raw);
+        let page = super::required_page(prs, issues, requested);
+        projections::check(name, "page", projections::page(&page), expected[0]);
+        let facts = super::reviews_with(|_, _| {
+            std::future::ready(
+                reviewed
+                    .clone()
+                    .ok_or_else(|| super::gh_unreadable("search", "rate limit".into())),
+            )
+        })
+        .await;
+        let wire = match facts {
+            Ok(facts) => {
+                json!({"urls":facts.urls,"incomplete":facts.incomplete,"limit":facts.limit,"rows":projections::rows(&facts.rows)})
+            }
+            Err(_) => json!({"failed":true}),
+        };
+        projections::check(name, "facts", wire, expected[1]);
+        let (prs, issues, requested) = read_required(&raw);
+        let reference = review_page(
+            prs,
+            issues,
+            requested,
+            reviewed.and_then(|s| parse_review_leg(&s).ok()),
+        );
+        let final_page = projections::final_page(&reference);
+        if let Some(old_flag) = d7_reference_truncated {
+            let expected: Value = serde_json::from_str(expected[2]).unwrap();
+            assert_eq!(final_page["rows"], expected["rows"], "{name}:final");
+            assert_eq!(
+                reference.truncated, old_flag,
+                "{name}:single-pass truncated"
+            );
+        } else {
+            projections::check(name, "final", final_page, expected[2]);
+        }
+    }
+
+    #[tokio::test]
+    async fn two_phase_github_equivalence() {
+        let empty = || pull_hits(&[]);
+        let issue_hits = || search_json(&[2], false, false);
+        let hidden = || json!([url_only(1)]).to_string();
+        let unidentified = || json!([url_only(1), {}]).to_string();
+        let changed_hit = |field: &str, value: Value| {
+            let mut hits: Value = serde_json::from_str(&pull_hits(&[1])).unwrap();
+            hits[0][field] = value;
+            hits.to_string()
+        };
+        phase_case(
+            "gh:reviewed-fails",
+            [pull_hits(&[1]), issue_hits(), pull_hits(&[3])],
+            None,
+            None,
+            [
+                r#"{"rows":[["https://github.com/org/repo/pull/1",true,"","pending"],["https://github.com/org/repo/issues/2",false,"","none"],["https://github.com/org/repo/pull/3",true,"","requested"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:reviewed-fails:page
+                r#"{"failed":true}"#, // tp:gh:reviewed-fails:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/1","notRequested"],["https://github.com/org/repo/issues/2","none"],["https://github.com/org/repo/pull/3","requested"]],"truncated":true}"#, // tp:gh:reviewed-fails:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:request-wins",
+            [pull_hits(&[1]), empty(), pull_hits(&[1])],
+            Some(pull_hits(&[1])),
+            None,
+            [
+                r#"{"rows":[["https://github.com/org/repo/pull/1",true,"","requested"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:request-wins:page
+                r#"{"urls":["https://github.com/org/repo/pull/1"],"incomplete":false,"limit":200,"rows":[["https://github.com/org/repo/pull/1",true,"","pending"]]}"#, // tp:gh:request-wins:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/1","requested"]],"truncated":false}"#, // tp:gh:request-wins:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:dropped-display-fields",
+            [pull_hits(&[1, 2, 3]), empty(), hidden()],
+            Some(json!([{"url":url_only(2)["url"],"number":"bad"}]).to_string()),
+            None,
+            [
+                r#"{"rows":[["https://github.com/org/repo/pull/1",true,"","requested"],["https://github.com/org/repo/pull/2",true,"","pending"],["https://github.com/org/repo/pull/3",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:dropped-display-fields:page
+                r#"{"urls":["https://github.com/org/repo/pull/2"],"incomplete":false,"limit":200,"rows":[]}"#, // tp:gh:dropped-display-fields:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/1","requested"],["https://github.com/org/repo/pull/2","reviewed"],["https://github.com/org/repo/pull/3","none"]],"truncated":false}"#, // tp:gh:dropped-display-fields:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:unidentified-requested-hit",
+            [pull_hits(&[1, 2]), empty(), unidentified()],
+            Some(pull_hits(&[2])),
+            None,
+            [
+                r#"{"rows":[["https://github.com/org/repo/pull/1",true,"","requested"],["https://github.com/org/repo/pull/2",true,"","unknown"]],"truncated":true,"seed":{"requestedIncomplete":true,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:unidentified-requested-hit:page
+                r#"{"urls":["https://github.com/org/repo/pull/2"],"incomplete":false,"limit":200,"rows":[["https://github.com/org/repo/pull/2",true,"","pending"]]}"#, // tp:gh:unidentified-requested-hit:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/1","requested"],["https://github.com/org/repo/pull/2","unknown"]],"truncated":true}"#, // tp:gh:unidentified-requested-hit:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:unidentified-reviewed-hit",
+            [pull_hits(&[1, 2]), empty(), empty()],
+            Some(unidentified()),
+            None,
+            [
+                r#"{"rows":[["https://github.com/org/repo/pull/1",true,"","pending"],["https://github.com/org/repo/pull/2",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:unidentified-reviewed-hit:page
+                r#"{"urls":["https://github.com/org/repo/pull/1"],"incomplete":true,"limit":200,"rows":[]}"#, // tp:gh:unidentified-reviewed-hit:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/1","reviewed"],["https://github.com/org/repo/pull/2","notRequested"]],"truncated":true}"#, // tp:gh:unidentified-reviewed-hit:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:reviewed-only",
+            [empty(), empty(), empty()],
+            Some(pull_hits(&[1])),
+            None,
+            [
+                r#"{"rows":[],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:reviewed-only:page
+                r#"{"urls":["https://github.com/org/repo/pull/1"],"incomplete":false,"limit":200,"rows":[["https://github.com/org/repo/pull/1",true,"","pending"]]}"#, // tp:gh:reviewed-only:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/1","reviewed"]],"truncated":false}"#, // tp:gh:reviewed-only:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:absent-from-both",
+            [pull_hits(&[1]), empty(), empty()],
+            Some(empty()),
+            None,
+            [
+                r#"{"rows":[["https://github.com/org/repo/pull/1",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:absent-from-both:page
+                r#"{"urls":[],"incomplete":false,"limit":200,"rows":[]}"#, // tp:gh:absent-from-both:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/1","none"]],"truncated":false}"#, // tp:gh:absent-from-both:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:unreadable-reviewed",
+            [pull_hits(&[1]), issue_hits(), pull_hits(&[3])],
+            Some("not json".into()),
+            None,
+            [
+                r#"{"rows":[["https://github.com/org/repo/pull/1",true,"","pending"],["https://github.com/org/repo/issues/2",false,"","none"],["https://github.com/org/repo/pull/3",true,"","requested"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:unreadable-reviewed:page
+                r#"{"failed":true}"#, // tp:gh:unreadable-reviewed:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/1","notRequested"],["https://github.com/org/repo/issues/2","none"],["https://github.com/org/repo/pull/3","requested"]],"truncated":true}"#, // tp:gh:unreadable-reviewed:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:capped-reviewed",
+            [pull_hits(&[1]), empty(), empty()],
+            Some(search_json(&[2], true, true)),
+            None,
+            [
+                r#"{"rows":[["https://github.com/org/repo/pull/1",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:capped-reviewed:page
+                r#"{"urls":["https://github.com/org/repo/pull/2"],"incomplete":true,"limit":200,"rows":[["https://github.com/org/repo/pull/2",true,"","pending"]]}"#, // tp:gh:capped-reviewed:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/1","notRequested"],["https://github.com/org/repo/pull/2","reviewed"]],"truncated":true}"#, // tp:gh:capped-reviewed:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:capped-requested",
+            [pull_hits(&[2]), empty(), search_json(&[1], true, true)],
+            Some(pull_hits(&[2])),
+            None,
+            [
+                r#"{"rows":[["https://github.com/org/repo/pull/2",true,"","unknown"],["https://github.com/org/repo/pull/1",true,"","requested"]],"truncated":true,"seed":{"requestedIncomplete":true,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:capped-requested:page
+                r#"{"urls":["https://github.com/org/repo/pull/2"],"incomplete":false,"limit":200,"rows":[["https://github.com/org/repo/pull/2",true,"","pending"]]}"#, // tp:gh:capped-requested:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/2","unknown"],["https://github.com/org/repo/pull/1","requested"]],"truncated":true}"#, // tp:gh:capped-requested:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:capped-requested:failed",
+            [pull_hits(&[2]), empty(), search_json(&[1], true, true)],
+            None,
+            None,
+            [
+                r#"{"rows":[["https://github.com/org/repo/pull/2",true,"","unknown"],["https://github.com/org/repo/pull/1",true,"","requested"]],"truncated":true,"seed":{"requestedIncomplete":true,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:capped-requested:failed:page
+                r#"{"failed":true}"#, // tp:gh:capped-requested:failed:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/2","unknown"],["https://github.com/org/repo/pull/1","requested"]],"truncated":true}"#, // tp:gh:capped-requested:failed:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:issue-in-review-search",
+            [empty(), issue_hits(), issue_hits()],
+            None,
+            None,
+            [
+                r#"{"rows":[["https://github.com/org/repo/issues/2",false,"","none"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:issue-in-review-search:page
+                r#"{"failed":true}"#, // tp:gh:issue-in-review-search:facts
+                r#"{"rows":[["https://github.com/org/repo/issues/2","none"]],"truncated":true}"#, // tp:gh:issue-in-review-search:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:hidden-requested",
+            [empty(), empty(), hidden()],
+            Some(empty()),
+            Some(false),
+            [
+                r#"{"rows":[],"truncated":true,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":["https://github.com/org/repo/pull/1"],"requestedHiddenOnlyCause":true,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:hidden-requested:page
+                r#"{"urls":[],"incomplete":false,"limit":200,"rows":[]}"#, // tp:gh:hidden-requested:facts
+                r#"{"rows":[],"truncated":true}"#, // tp:gh:hidden-requested:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:hidden-requested:failed",
+            [empty(), empty(), hidden()],
+            None,
+            Some(true),
+            [
+                r#"{"rows":[],"truncated":true,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":["https://github.com/org/repo/pull/1"],"requestedHiddenOnlyCause":true,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:hidden-requested:failed:page
+                r#"{"failed":true}"#, // tp:gh:hidden-requested:failed:facts
+                r#"{"rows":[],"truncated":true}"#, // tp:gh:hidden-requested:failed:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:hidden-requested-late-row",
+            [empty(), empty(), hidden()],
+            Some(pull_hits(&[1])),
+            Some(false),
+            [
+                r#"{"rows":[],"truncated":true,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":["https://github.com/org/repo/pull/1"],"requestedHiddenOnlyCause":true,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:hidden-requested-late-row:page
+                r#"{"urls":["https://github.com/org/repo/pull/1"],"incomplete":false,"limit":200,"rows":[["https://github.com/org/repo/pull/1",true,"","pending"]]}"#, // tp:gh:hidden-requested-late-row:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/1","requested"]],"truncated":false}"#, // tp:gh:hidden-requested-late-row:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:hidden-requested-late-row:failed",
+            [empty(), empty(), hidden()],
+            None,
+            Some(true),
+            [
+                r#"{"rows":[],"truncated":true,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":["https://github.com/org/repo/pull/1"],"requestedHiddenOnlyCause":true,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:hidden-requested-late-row:failed:page
+                r#"{"failed":true}"#, // tp:gh:hidden-requested-late-row:failed:facts
+                r#"{"rows":[],"truncated":true}"#, // tp:gh:hidden-requested-late-row:failed:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:hidden-requested-plus-cap",
+            [search_json(&[2], true, true), empty(), hidden()],
+            Some(pull_hits(&[1])),
+            Some(true),
+            [
+                r#"{"rows":[["https://github.com/org/repo/pull/2",true,"","pending"]],"truncated":true,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":["https://github.com/org/repo/pull/1"],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:hidden-requested-plus-cap:page
+                r#"{"urls":["https://github.com/org/repo/pull/1"],"incomplete":false,"limit":200,"rows":[["https://github.com/org/repo/pull/1",true,"","pending"]]}"#, // tp:gh:hidden-requested-plus-cap:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/2","none"],["https://github.com/org/repo/pull/1","requested"]],"truncated":true}"#, // tp:gh:hidden-requested-plus-cap:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:hidden-reviewed",
+            [empty(), empty(), empty()],
+            Some(hidden()),
+            Some(false),
+            [
+                r#"{"rows":[],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:hidden-reviewed:page
+                r#"{"urls":["https://github.com/org/repo/pull/1"],"incomplete":false,"limit":200,"rows":[]}"#, // tp:gh:hidden-reviewed:facts
+                r#"{"rows":[],"truncated":true}"#, // tp:gh:hidden-reviewed:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:late-issue-typed",
+            [empty(), empty(), empty()],
+            Some(changed_hit("isPullRequest", json!(false))),
+            Some(false),
+            [
+                r#"{"rows":[],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:late-issue-typed:page
+                r#"{"urls":["https://github.com/org/repo/pull/1"],"incomplete":false,"limit":200,"rows":[["https://github.com/org/repo/pull/1",false,"","none"]]}"#, // tp:gh:late-issue-typed:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/1","none"]],"truncated":false}"#, // tp:gh:late-issue-typed:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:blank-url-reviewed-row",
+            [empty(), empty(), empty()],
+            Some(changed_hit("url", json!(" "))),
+            Some(true),
+            [
+                r#"{"rows":[],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:blank-url-reviewed-row:page
+                r#"{"urls":[],"incomplete":true,"limit":200,"rows":[[" ",true,"","pending"]]}"#, // tp:gh:blank-url-reviewed-row:facts
+                r#"{"rows":[[" ","notRequested"]],"truncated":true}"#, // tp:gh:blank-url-reviewed-row:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:urlless-plus-hidden-requested",
+            [pull_hits(&[2]), empty(), unidentified()],
+            Some(pull_hits(&[1, 2])),
+            None,
+            [
+                r#"{"rows":[["https://github.com/org/repo/pull/2",true,"","unknown"]],"truncated":true,"seed":{"requestedIncomplete":true,"requestedHiddenUrls":["https://github.com/org/repo/pull/1"],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:urlless-plus-hidden-requested:page
+                r#"{"urls":["https://github.com/org/repo/pull/1","https://github.com/org/repo/pull/2"],"incomplete":false,"limit":200,"rows":[["https://github.com/org/repo/pull/1",true,"","pending"],["https://github.com/org/repo/pull/2",true,"","pending"]]}"#, // tp:gh:urlless-plus-hidden-requested:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/2","unknown"],["https://github.com/org/repo/pull/1","requested"]],"truncated":true}"#, // tp:gh:urlless-plus-hidden-requested:final
+            ],
+        )
+        .await;
+        phase_case(
+            "gh:urlless-plus-hidden-requested:failed",
+            [pull_hits(&[2]), empty(), unidentified()],
+            None,
+            None,
+            [
+                r#"{"rows":[["https://github.com/org/repo/pull/2",true,"","unknown"]],"truncated":true,"seed":{"requestedIncomplete":true,"requestedHiddenUrls":["https://github.com/org/repo/pull/1"],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:urlless-plus-hidden-requested:failed:page
+                r#"{"failed":true}"#, // tp:gh:urlless-plus-hidden-requested:failed:facts
+                r#"{"rows":[["https://github.com/org/repo/pull/2","unknown"]],"truncated":true}"#, // tp:gh:urlless-plus-hidden-requested:failed:final
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reviewed_rows_at_the_page_cut_match_the_single_pass_reference() {
+        let numbers: Vec<_> = (1..=MY_WORK_LIMIT as u64).collect();
+        let required = pull_hits(&numbers);
+        let extra_number = MY_WORK_LIMIT as u64 + 1;
+        let extra_url = url_only(extra_number)["url"].as_str().unwrap().to_owned();
+        let mut extra: Value = serde_json::from_str(&pull_hits(&[extra_number])).unwrap();
+        for (timestamp, wins) in [
+            ("2026-01-01T00:00:00Z", true),
+            ("", false),
+            ("yesterday", false),
+        ] {
+            extra[0]["updatedAt"] = json!(timestamp);
+            let facts = super::reviews_with(|_, _| std::future::ready(Ok(extra.to_string())))
+                .await
+                .unwrap();
+            assert_eq!(facts.urls, std::slice::from_ref(&extra_url));
+            assert_eq!(facts.limit, MY_WORK_LIMIT);
+            assert_eq!(facts.rows.len(), 1);
+            assert_eq!(
+                facts.rows[0].updated_at,
+                super::normalize_updated_at(timestamp)
+            );
+            assert_eq!(facts.rows[0].review_state, MyWorkReviewState::Pending);
+            let raw = [required.clone(), pull_hits(&[]), pull_hits(&[])];
+            let (prs, issues, requested) = read_required(&raw);
+            let page = super::required_page(prs, issues, requested);
+            assert_eq!(page.items.len(), MY_WORK_LIMIT);
+            assert!(page.review_seed.cut_urls.is_empty());
+            let (prs, issues, requested) = read_required(&raw);
+            let reference = review_page(
+                prs,
+                issues,
+                requested,
+                Some(parse_review_leg(&extra.to_string()).unwrap()),
+            );
+            let mut expected = numbers.clone();
+            if wins {
+                expected.pop();
+                expected.insert(0, extra_number);
+            }
+            assert_eq!(
+                reference.items.iter().map(|i| i.number).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(reference.truncated);
+        }
+
+        let raw = [required, pull_hits(&[]), pull_hits(&[extra_number])];
+        let (prs, issues, requested) = read_required(&raw);
+        let page = super::required_page(prs, issues, requested);
+        assert!(page.truncated);
+        assert_eq!(
+            page.review_seed.requested_hidden_urls,
+            page.review_seed.cut_urls
+        );
+        assert_eq!(page.review_seed.cut_urls, [extra_url]);
+        assert!(!page.review_seed.requested_hidden_only_cause);
+        assert!(page
+            .items
+            .iter()
+            .all(|row| row.review_state == MyWorkReviewState::Pending));
+        assert_eq!(
+            page.items.iter().map(|i| i.number).collect::<Vec<_>>(),
+            numbers
+        );
+        for (reviewed, state) in [
+            (
+                Some(reviews(&[extra_number], false)),
+                MyWorkReviewState::None,
+            ),
+            (None, MyWorkReviewState::NotRequested),
+        ] {
+            let (prs, issues, requested) = read_required(&raw);
+            let reference = review_page(prs, issues, requested, reviewed);
+            assert!(reference.truncated);
+            assert!(reference.items.iter().all(|row| row.review_state == state));
+            assert_eq!(
+                reference.items.iter().map(|i| i.number).collect::<Vec<_>>(),
+                numbers
+            );
+        }
+    }
+
     #[test]
     fn not_requested_is_camel_case_on_the_item() {
         let page = review_page(prs(&[1]), prs(&[]), reviews(&[], false), None);
@@ -712,11 +1195,12 @@ mod tests {
             .all(|item| !item.is_pull_request && !item.is_draft));
         assert_eq!(items[1].author_login.as_deref(), Some("dependabot[bot]"));
 
-        // The items ride inside the page envelope, whose own two keys the
+        // The items ride inside the page envelope, whose own three keys the
         // frontend reads by name.
         let page = serde_json::to_value(MyWorkPage {
             items,
             truncated: true,
+            review_seed: Default::default(),
         })
         .unwrap();
         let mut page_keys: Vec<&str> = page
@@ -726,7 +1210,7 @@ mod tests {
             .map(String::as_str)
             .collect();
         page_keys.sort_unstable();
-        assert_eq!(page_keys, ["items", "truncated"]);
+        assert_eq!(page_keys, ["items", "reviewSeed", "truncated"]);
         assert_eq!(page.get("truncated").and_then(Value::as_bool), Some(true));
         assert_eq!(page.pointer("/items/0"), Some(&wire));
     }

@@ -104,8 +104,12 @@ import {
   type MyWorkTab,
   mergeMyWorkPages,
   myWorkFacets,
+  myWorkMatchesKind,
+  myWorkMatchesSource,
+  myWorkMatchesText,
   myWorkOptionId,
   myWorkRef,
+  myWorkSourceKey,
   myWorkSources,
   reviewStateOf,
 } from "./mywork-utils";
@@ -246,6 +250,15 @@ const REVIEW_BADGE: Record<
   reviewed: { label: "Reviewed", variant: "outline", check: true },
   notRequested: null,
   unknown: null,
+  pending: null,
+};
+
+/** Which providers' review reads can add rows (GitHub's reviewed-by-only pull
+ *  requests), so an empty or filtered inbox may still fill while one runs. */
+const REVIEWS_ADD_ROWS: Record<ForgeProvider, boolean> = {
+  github: true,
+  gitlab: false,
+  bitbucket: false,
 };
 
 const NO_NOTES: string[] = [];
@@ -265,6 +278,55 @@ function unreportedLine(source: MyWorkSource, n: number): string {
   const shown = n === 1 ? "it isn't" : "they aren't";
   return `${sourceLabel(source)} couldn't report your review state for ${n} ${noun}, so ${shown} shown under this filter.`;
 }
+
+/** The note for a source whose review read is still running, or parked
+ *  offline. */
+const REVIEW_CHECK_LINE: Record<
+  "checking" | "offline",
+  (label: string) => string
+> = {
+  checking: (label) => `Checking your review state on ${label}…`,
+  offline: (label) => offlinePendingMessage(`your review state on ${label}`),
+};
+
+/** The labels a leg's running or parked review read speaks for: each source
+ *  with a row still waiting on it, and, while the read can add rows and no
+ *  previous answer is held, every source of that provider (the forge alone
+ *  when it has no rows yet). */
+function reviewCheckLabels(
+  leg: MyWorkLeg,
+  items: readonly MyWorkItem[],
+  sourceList: readonly MyWorkSource[],
+): string[] {
+  const own = sourceList.filter((s) => s.provider === leg.provider);
+  const waiting = new Set(
+    items
+      .filter(
+        (i) => i.provider === leg.provider && reviewStateOf(i) === "pending",
+      )
+      .map(myWorkSourceKey),
+  );
+  const labels = own.filter((s) => waiting.has(s.key)).map(sourceLabel);
+  if (REVIEWS_ADD_ROWS[leg.provider] && leg.query.reviewsHeld !== true) {
+    labels.push(
+      ...(own.length > 0
+        ? own.map(sourceLabel)
+        : [providerLabel(leg.provider)]),
+    );
+  }
+  return labels;
+}
+
+/** A configured leg whose review read may still add rows to its current page:
+ *  it has a page of its own, no outcome of its own for it, and no previous
+ *  answer held. An absent phase (a faked leg) never holds. */
+const rowsMayJoin = (leg: MyWorkLeg) =>
+  REVIEWS_ADD_ROWS[leg.provider] &&
+  leg.query.reviewsPhase !== undefined &&
+  leg.query.reviewsPhase !== "landed" &&
+  leg.query.reviewsPhase !== "failed" &&
+  leg.query.reviewsHeld !== true &&
+  hasOwnData(leg);
 
 /** Marks a control as holding focus, for useFocusOnControlsSwap's leaving
  *  edge. A blur to nowhere keeps the mark: a focused control removed from the
@@ -504,6 +566,9 @@ export function MyWorkScreen() {
 
   const anySettled = enabledLegs.some(settled);
   const allSettled = enabledLegs.every(settled);
+  // A review read that can still add rows keeps an empty inbox from claiming
+  // it is empty, and its count from reading 0.
+  const rowsJoining = enabledLegs.some(rowsMayJoin);
   const sourcesPending = sources.isPending;
   // Everything configured has answered — or the probe came back with nothing to
   // configure — so there is no window left to wait out. Read during render, not
@@ -545,7 +610,9 @@ export function MyWorkScreen() {
   // per-provider pending notice is the disclosure — hiding numbers above
   // rendered rows would desync the header from the list it describes.
   const showCounts =
-    !loading && (items.length > 0 || (allSettled && answeredLegs.length > 0));
+    !loading &&
+    (items.length > 0 ||
+      (allSettled && answeredLegs.length > 0 && !rowsJoining));
   const counts = showCounts
     ? facets.tabs
     : { all: null, prs: null, issues: null };
@@ -563,9 +630,32 @@ export function MyWorkScreen() {
     effectiveSources.length > 0 || reviewInEffect || query !== "";
   const showSourceChips = !loading && sourceList.length >= 2;
   const showReviewSwitch = !loading && hasPullRequest;
+  // Under a review pick, a row still waiting on a running review read could
+  // yet match it, so an empty result is no answer: the body holds a skeleton
+  // instead of the filtered-empty line. A read parked offline doesn't hold.
+  const checkingProviders = new Set(
+    enabledLegs
+      .filter((l) => l.query.reviewsPhase === "checking")
+      .map((l) => l.provider),
+  );
+  const reviewPickHeld =
+    reviewInEffect &&
+    visible.length === 0 &&
+    items.some(
+      (i) =>
+        reviewStateOf(i) === "pending" &&
+        checkingProviders.has(i.provider) &&
+        myWorkMatchesKind(i, tab) &&
+        myWorkMatchesSource(i, effectiveSources) &&
+        myWorkMatchesText(i, filter),
+    );
   // The body's filtered-empty branch, which is where Clear filters renders.
   const clearShown =
-    !loading && items.length > 0 && visible.length === 0 && filtering;
+    !loading &&
+    items.length > 0 &&
+    visible.length === 0 &&
+    filtering &&
+    !reviewPickHeld;
   const filterParts = [
     ...sourceList
       .filter((s) => effectiveSources.includes(s.key))
@@ -582,6 +672,13 @@ export function MyWorkScreen() {
         const n = facets.unreported[s.key] ?? 0;
         return n > 0 ? [unreportedLine(s, n)] : [];
       });
+  const reviewChecks = enabledLegs.flatMap((leg) => {
+    const phase = leg.query.reviewsPhase;
+    if (phase !== "checking" && phase !== "offline") return [];
+    return reviewCheckLabels(leg, items, sourceList).map(
+      REVIEW_CHECK_LINE[phase],
+    );
+  });
   // Only a total failure earns the error screen — one failed leg among several
   // is a quiet notice under the rows the rest supplied.
   const errors = failedLegs(
@@ -1065,9 +1162,10 @@ export function MyWorkScreen() {
         capped={page.truncated}
         noSources={sources.isSuccess && enabledLegs.length === 0}
         answered={answeredLegs.map((l) => l.provider)}
-        allSettled={enabledLegs.every(settledNow)}
+        allSettled={enabledLegs.every(settledNow) && !rowsJoining}
         items={items}
         visible={visible}
+        reviewPickHeld={reviewPickHeld}
         activeIndex={activeIndex}
         recents={recents}
         pendingOpenUrl={pendingOpen?.url ?? null}
@@ -1087,6 +1185,8 @@ export function MyWorkScreen() {
         legs={fatal ? NO_LEGS : enabledLegs}
         bodyOffline={offline}
         sourcesFailed={!fatal && sources.isError}
+        // A review read can still run, and add rows, under the error screen.
+        reviewChecks={reviewChecks}
         reviewNotes={reviewNotes}
       />
       {/* A slow open's spoken wait, mounted empty for the same reason. Nothing
@@ -1114,6 +1214,7 @@ function MyWorkBody({
   allSettled,
   items,
   visible,
+  reviewPickHeld,
   activeIndex,
   recents,
   pendingOpenUrl,
@@ -1138,6 +1239,9 @@ function MyWorkBody({
   allSettled: boolean;
   items: MyWorkItem[];
   visible: MyWorkItem[];
+  /** A review pick matched nothing yet while a running review read could
+   *  still supply a match, so no filtered-empty claim may render. */
+  reviewPickHeld: boolean;
   activeIndex: number;
   recents: readonly RecentRepo[];
   pendingOpenUrl: string | null;
@@ -1197,6 +1301,9 @@ function MyWorkBody({
     ) : (
       <QuietLine>{`${nothing} ${scopeSentence(answered)}`}</QuietLine>
     );
+  }
+  if (visible.length === 0 && reviewPickHeld) {
+    return <ListRowSkeletons rows={8} lines={1} name="your work" />;
   }
   if (visible.length === 0) {
     return (
@@ -1432,12 +1539,15 @@ function MyWorkNotices({
   legs,
   bodyOffline,
   sourcesFailed,
+  reviewChecks,
   reviewNotes,
 }: {
   legs: MyWorkLeg[];
   /** The body already says the inbox waits offline; parked legs add nothing. */
   bodyOffline: boolean;
   sourcesFailed: boolean;
+  /** One line per source whose review state is still being checked. */
+  reviewChecks: string[];
   /** One line per source whose unreported pull requests a review pick hides. */
   reviewNotes: string[];
 }) {
@@ -1454,7 +1564,7 @@ function MyWorkNotices({
     return settledNow(leg) ? [] : [FETCH_NOTICE[leg.provider]];
   });
   if (sourcesFailed) lines.push(SOURCES_NOTICE);
-  lines.push(...reviewNotes);
+  lines.push(...reviewChecks, ...reviewNotes);
   return (
     <div aria-live="polite" className="px-3 text-[11px] text-muted-foreground">
       {/* Deduped: several parked legs share the one offline line. */}

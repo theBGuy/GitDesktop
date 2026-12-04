@@ -135,9 +135,11 @@ export function useInvalidateAfterReconnect() {
     // A `login` here is a real source change for the work inbox — its probe gates
     // each forge's leg on a 5-minute window, so without this a session signed in
     // from the dialog reads as "not connected" until the window lapses. The pages
-    // follow: what a leg returns depends on the session that fetched it.
+    // follow: what a leg returns depends on the session that fetched it. They
+    // reset rather than refetch, so no review state the previous session showed
+    // is held over the new session's first page.
     queryClient.invalidateQueries({ queryKey: MY_WORK_SOURCES_KEY });
-    queryClient.invalidateQueries({ queryKey: MY_WORK_PAGES_KEY });
+    queryClient.resetQueries({ queryKey: MY_WORK_PAGES_KEY });
   }, [queryClient]);
 }
 

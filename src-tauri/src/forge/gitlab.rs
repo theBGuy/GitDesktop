@@ -272,7 +272,7 @@ pub async fn owned_namespaces() -> AppResult<Vec<String>> {
 //
 // Account-scoped, across every host glab is signed in to. GitLab has no single
 // "involves me" qualifier, so the inbox is five REST scopes per host — three over
-// merge requests, two over issues. One GraphQL read supplies the viewer's review states.
+// merge requests, two over issues. A separate GraphQL read supplies the viewer's review states.
 
 /// Per-leg page size for the My work scopes. GitLab's REST `per_page` maxes at
 /// 100, so a leg returning exactly this many is the leg's own truncation signal.
@@ -280,7 +280,10 @@ const GITLAB_MY_WORK_PER_PAGE: usize = 100;
 
 const MY_WORK_REVIEW_QUERY: &str = "query { currentUser { reviewRequestedMergeRequests(state: opened, first: 100, sort: UPDATED_DESC) { nodes { webUrl reviewers { nodes { username mergeRequestInteraction { reviewState } } } } } } }";
 
-type MyWorkReviews = HashMap<String, MyWorkReviewState>;
+use super::my_work::{GitlabHostReviews, GitlabMyWorkReviews, MyWorkPendingHost};
+use std::collections::BTreeMap;
+
+type MyWorkReviews = BTreeMap<String, MyWorkReviewState>;
 
 fn is_my_work_viewer(user: &serde_json::Value, viewer: &str) -> Option<bool> {
     user["username"]
@@ -320,35 +323,44 @@ fn parse_my_work_reviews(stdout: &str, viewer: &str) -> Option<MyWorkReviews> {
     Some(states.collect())
 }
 
-async fn my_work_reviews(hostname: &str, viewer: &str) -> Option<MyWorkReviews> {
+async fn fetch_my_work_reviews(hostname: &str) -> AppResult<String> {
     let query = format!("query={MY_WORK_REVIEW_QUERY}");
-    let out = run_glab_api_for_host_raw(hostname, &["graphql", "-f", &query], GLAB_TIMEOUT)
-        .await
-        .ok()?;
-    parse_my_work_reviews(&out.stdout_lossy(), viewer)
+    let out = run_glab_api_for_host_raw(hostname, &["graphql", "-f", &query], GLAB_TIMEOUT).await?;
+    Ok(out.stdout_lossy())
 }
 
-fn my_work_review_state(
-    raw: &serde_json::Value,
-    is_pull_request: bool,
-    viewer: &str,
-    reviews: Option<&MyWorkReviews>,
-) -> MyWorkReviewState {
-    if !is_pull_request || is_my_work_viewer(&raw["author"], viewer) == Some(true) {
-        return MyWorkReviewState::None;
+fn host_reviews(
+    hostname: &str,
+    identity: AppResult<GlabOutput>,
+    reviews: AppResult<String>,
+) -> GitlabHostReviews {
+    let states = identity
+        .ok()
+        .and_then(|out| serde_json::from_str::<GlabUser>(&out.stdout_lossy()).ok())
+        .filter(|user| !user.username.trim().is_empty())
+        .and_then(|user| parse_my_work_reviews(&reviews.ok()?, &user.username));
+    GitlabHostReviews {
+        host: hostname.to_owned(),
+        states,
     }
-    if let Some(state) = raw["web_url"].as_str().and_then(|url| reviews?.get(url)) {
-        return *state;
-    }
-    match raw["reviewers"].as_array() {
-        Some(reviewers)
-            if reviewers
-                .iter()
-                .all(|entry| is_my_work_viewer(entry, viewer) == Some(false)) =>
-        {
-            MyWorkReviewState::None
-        }
-        _ => MyWorkReviewState::Unknown,
+}
+
+async fn reviews_for_host(hostname: &str) -> GitlabHostReviews {
+    let (user, reviews) = tokio::join!(
+        Box::pin(run_glab_api_for_host(hostname, &["user"], GLAB_TIMEOUT)),
+        Box::pin(fetch_my_work_reviews(hostname)),
+    );
+    host_reviews(hostname, user, reviews)
+}
+
+pub async fn gitlab_my_work_reviews() -> GitlabMyWorkReviews {
+    let hosts = crate::forge::glab::account_hosts().await;
+    let addressable: Vec<_> = hosts
+        .iter()
+        .filter_map(|host| my_work_hostname(host))
+        .collect();
+    GitlabMyWorkReviews {
+        hosts: crate::forge::futures_join_all(addressable.into_iter().map(reviews_for_host)).await,
     }
 }
 
@@ -410,7 +422,6 @@ fn my_work_item_from_value(
     raw: &serde_json::Value,
     is_pull_request: bool,
     viewer: &str,
-    reviews: Option<&MyWorkReviews>,
 ) -> Option<MyWorkItem> {
     let number = raw.get("iid").and_then(serde_json::Value::as_u64)?;
     let title = raw
@@ -429,7 +440,12 @@ fn my_work_item_from_value(
         number,
         title,
         is_pull_request,
-        review_state: my_work_review_state(raw, is_pull_request, viewer, reviews),
+        review_state: if is_pull_request && is_my_work_viewer(&raw["author"], viewer) != Some(true)
+        {
+            MyWorkReviewState::Pending
+        } else {
+            MyWorkReviewState::None
+        },
         is_draft: is_pull_request
             && raw
                 .get("draft")
@@ -474,7 +490,7 @@ fn reviewer_filter(username: &str) -> AppResult<String> {
     Ok(encode_query_value(username))
 }
 
-/// Keep the raw reviewer lists until the concurrent review-state read finishes.
+/// Keep the raw reviewer lists until each pending row's fallback has been recorded.
 /// A top-level parse failure is an error so unreadable output stays distinct from an empty inbox.
 async fn my_work_leg(endpoint: &str, hostname: &str) -> AppResult<Vec<serde_json::Value>> {
     let out = run_glab_api_for_host(hostname, &[endpoint], GLAB_NETWORK_TIMEOUT).await?;
@@ -486,6 +502,34 @@ async fn my_work_leg(endpoint: &str, hostname: &str) -> AppResult<Vec<serde_json
     })
 }
 
+struct MyWorkHostRows {
+    host: String,
+    legs: Vec<MyWorkLeg>,
+    pending: BTreeMap<String, bool>,
+}
+
+impl MyWorkHostRows {
+    fn push_scope(&mut self, raw: Vec<serde_json::Value>, is_pull_request: bool, viewer: &str) {
+        let capped = raw.len() >= GITLAB_MY_WORK_PER_PAGE;
+        let items = raw
+            .iter()
+            .filter_map(|row| {
+                let item = my_work_item_from_value(row, is_pull_request, viewer)?;
+                if item.review_state == MyWorkReviewState::Pending {
+                    self.pending.entry(item.url.clone()).or_insert_with(|| {
+                        row["reviewers"].as_array().is_some_and(|list| {
+                            list.iter()
+                                .all(|entry| is_my_work_viewer(entry, viewer) == Some(false))
+                        })
+                    });
+                }
+                Some(item)
+            })
+            .collect();
+        self.legs.push(MyWorkLeg { items, capped });
+    }
+}
+
 /// Every open merge request and issue on ONE host: five scopes, since GitLab has
 /// no `involves:` equivalent — MRs authored / assigned / awaiting the user's
 /// review, and issues authored / assigned. The review scope needs the username
@@ -494,7 +538,7 @@ async fn my_work_leg(endpoint: &str, hostname: &str) -> AppResult<Vec<serde_json
 ///
 /// Each REST scope contributes rows, so losing one fails the host. The GraphQL
 /// read contributes only review states and may fail independently.
-async fn my_work_for_host(hostname: &str) -> AppResult<Vec<MyWorkLeg>> {
+async fn my_work_for_host(hostname: &str) -> AppResult<MyWorkHostRows> {
     // Same network round trip as the legs below and fail-CLOSED (`?`), so it takes
     // their timeout — not the short probe timeout `viewer_username` uses, which
     // can afford to fail open.
@@ -525,35 +569,21 @@ async fn my_work_for_host(hostname: &str) -> AppResult<Vec<MyWorkLeg>> {
     ];
     // Independent reads of one host — run them concurrently (no spawn, so they may
     // borrow) and take the FIRST error in leg order.
-    let (fetched, reviews) = tokio::join!(
-        crate::forge::futures_join_all(
-            scopes
-                .iter()
-                .map(|(endpoint, _)| my_work_leg(endpoint, hostname))
-        ),
-        my_work_reviews(hostname, &user.username),
-    );
-    fetched
-        .into_iter()
-        .zip(scopes)
-        .map(|(result, (_, is_pull_request))| {
-            let raw = result?;
-            Ok(MyWorkLeg {
-                capped: raw.len() >= GITLAB_MY_WORK_PER_PAGE,
-                items: raw
-                    .iter()
-                    .filter_map(|row| {
-                        my_work_item_from_value(
-                            row,
-                            is_pull_request,
-                            &user.username,
-                            reviews.as_ref(),
-                        )
-                    })
-                    .collect(),
-            })
-        })
-        .collect()
+    let fetched = crate::forge::futures_join_all(
+        scopes
+            .iter()
+            .map(|(endpoint, _)| my_work_leg(endpoint, hostname)),
+    )
+    .await;
+    let mut rows = MyWorkHostRows {
+        host: hostname.to_owned(),
+        legs: Vec::new(),
+        pending: BTreeMap::new(),
+    };
+    for (result, (_, is_pull_request)) in fetched.into_iter().zip(scopes) {
+        rows.push_scope(result?, is_pull_request, &user.username);
+    }
+    Ok(rows)
 }
 
 /// Every open merge request and issue involving the signed-in GitLab user, across
@@ -593,26 +623,48 @@ pub async fn gitlab_my_work() -> AppResult<MyWorkPage> {
 /// any host answering yields a page (marked `truncated` when another was lost),
 /// every ATTEMPTED host failing surfaces the last error, and no host attempted at
 /// all is the same benign empty page as no GitLab configured.
-fn my_work_column(outcomes: Vec<AppResult<Vec<MyWorkLeg>>>) -> AppResult<MyWorkPage> {
+fn my_work_column(outcomes: Vec<AppResult<MyWorkHostRows>>) -> AppResult<MyWorkPage> {
     let mut legs: Vec<MyWorkLeg> = Vec::new();
-    let mut any_ok = false;
+    let mut host_membership = Vec::new();
     let mut last_err: Option<AppError> = None;
     for outcome in outcomes {
         match outcome {
-            Ok(host_legs) => {
-                any_ok = true;
-                legs.extend(host_legs);
+            Ok(rows) => {
+                host_membership.push((rows.host, rows.pending));
+                legs.extend(rows.legs);
             }
             Err(e) => last_err = Some(e),
         }
     }
-    if !any_ok {
+    if host_membership.is_empty() {
         return match last_err {
             Some(e) => Err(e),
             None => Ok(MyWorkPage::empty()),
         };
     }
     let mut page = merge_legs(legs, MY_WORK_LIMIT);
+    let mut visible: std::collections::HashSet<_> = page
+        .items
+        .iter()
+        .filter(|item| item.review_state == MyWorkReviewState::Pending)
+        .map(|item| item.url.as_str())
+        .collect();
+    for (host, membership) in host_membership {
+        let mut urls = Vec::new();
+        for (url, clear) in membership {
+            // The first host owns a shared URL, just as its row wins the merge.
+            if visible.remove(url.as_str()) {
+                if clear {
+                    page.review_seed.reviewer_clear_urls.push(url.clone());
+                }
+                urls.push(url);
+            }
+        }
+        page.review_seed
+            .pending_hosts
+            .push(MyWorkPendingHost { host, urls });
+    }
+    page.review_seed.reviewer_clear_urls.sort();
     // A lost host's items are missing from a page that would otherwise claim to be
     // the whole inbox — the same thing `truncated` already means for a capped leg.
     page.truncated |= last_err.is_some();
@@ -18035,35 +18087,63 @@ pub async fn fork_activity(repo_path: &str) -> AppResult<ForgeForkActivity> {
 #[cfg(test)]
 mod my_work_tests {
     use super::{
-        my_work_column, my_work_hostname, my_work_item_from_value, my_work_project_from_web_url,
-        my_work_review_state, parse_my_work_reviews, reviewer_filter, MyWorkReviewState,
-        MY_WORK_REVIEW_QUERY,
+        is_my_work_viewer, my_work_column, my_work_hostname, my_work_item_from_value,
+        my_work_project_from_web_url, parse_my_work_reviews, reviewer_filter, MyWorkReviewState,
+        MyWorkReviews, MY_WORK_REVIEW_QUERY,
     };
     use crate::error::AppError;
     use crate::forge::model::Provider;
     use crate::forge::my_work::{MyWorkItem, MyWorkLeg};
     use serde_json::json;
 
+    fn my_work_review_state(
+        raw: &serde_json::Value,
+        is_pull_request: bool,
+        viewer: &str,
+        reviews: Option<&MyWorkReviews>,
+    ) -> MyWorkReviewState {
+        if !is_pull_request || is_my_work_viewer(&raw["author"], viewer) == Some(true) {
+            return MyWorkReviewState::None;
+        }
+        if let Some(state) = raw["web_url"].as_str().and_then(|url| reviews?.get(url)) {
+            return *state;
+        }
+        match raw["reviewers"].as_array() {
+            Some(reviewers)
+                if reviewers
+                    .iter()
+                    .all(|entry| is_my_work_viewer(entry, viewer) == Some(false)) =>
+            {
+                MyWorkReviewState::None
+            }
+            _ => MyWorkReviewState::Unknown,
+        }
+    }
+
     /// One host's legs, carrying a single item so the merge has something to fold.
-    fn host_legs(url: &str) -> Vec<MyWorkLeg> {
-        vec![MyWorkLeg {
-            items: vec![MyWorkItem {
-                provider: Provider::GitLab,
-                number: 1,
-                title: "t".into(),
-                is_pull_request: true,
-                review_state: MyWorkReviewState::None,
-                is_draft: false,
-                repo_full_name: "g/p".into(),
-                repo_owner: "g".into(),
-                repo_name: "p".into(),
-                host: "gitlab.com".into(),
-                url: url.into(),
-                updated_at: "2026-09-05T00:00:00.000Z".into(),
-                author_login: None,
+    fn host_legs(url: &str) -> super::MyWorkHostRows {
+        super::MyWorkHostRows {
+            host: crate::forge::remote_host(url).unwrap(),
+            pending: Default::default(),
+            legs: vec![MyWorkLeg {
+                items: vec![MyWorkItem {
+                    provider: Provider::GitLab,
+                    number: 1,
+                    title: "t".into(),
+                    is_pull_request: true,
+                    review_state: MyWorkReviewState::None,
+                    is_draft: false,
+                    repo_full_name: "g/p".into(),
+                    repo_owner: "g".into(),
+                    repo_name: "p".into(),
+                    host: "gitlab.com".into(),
+                    url: url.into(),
+                    updated_at: "2026-09-05T00:00:00.000Z".into(),
+                    author_login: None,
+                }],
+                capped: false,
             }],
-            capped: false,
-        }]
+        }
     }
 
     #[test]
@@ -18110,8 +18190,11 @@ mod my_work_tests {
         }
         for (index, (state, expected)) in cases.into_iter().enumerate() {
             let raw = json!({"iid":index + 1, "title":"t", "web_url":url(index), "reviewers":[{"username":"Viewer"}]});
-            let item = my_work_item_from_value(&raw, true, "viewer", Some(&reviews)).unwrap();
-            assert_eq!(item.review_state, expected, "{state}");
+            assert_eq!(
+                my_work_review_state(&raw, true, "viewer", Some(&reviews)),
+                expected,
+                "{state}"
+            );
         }
     }
 
@@ -18142,10 +18225,10 @@ mod my_work_tests {
                 stdout: stdout.as_bytes().to_vec(),
                 stderr: "glab api failed".into(),
             };
-            crate::forge::glab::TEST_GLAB_OUTPUT.scope(
-                std::cell::Cell::new(Some(out)),
-                super::my_work_reviews("gitlab.example", "viewer"),
-            )
+            crate::forge::glab::TEST_GLAB_OUTPUT.scope(std::cell::Cell::new(Some(out)), async {
+                let body = super::fetch_my_work_reviews("gitlab.example").await.ok()?;
+                parse_my_work_reviews(&body, "viewer")
+            })
         };
         assert_eq!(
             read(&partial.to_string())
@@ -18155,6 +18238,35 @@ mod my_work_tests {
         );
         assert!(read(r#"{"message":"401 Unauthorized"}"#).await.is_none());
         assert!(read("").await.is_none());
+    }
+
+    fn glab_output(body: &str) -> super::GlabOutput {
+        super::GlabOutput {
+            code: 0,
+            stdout: body.as_bytes().to_vec(),
+            stderr: String::new(),
+        }
+    }
+
+    #[test]
+    fn host_reviews_needs_both_a_readable_identity_and_review_response() {
+        let body = || Ok(review_body(json!([])).to_string());
+        for identity in ["{}", "not json", r#"{"username":" "}"#] {
+            assert!(super::host_reviews("gl", Ok(glab_output(identity)), body())
+                .states
+                .is_none());
+        }
+        let failed = || AppError::Glab("unavailable".into());
+        assert!(super::host_reviews("gl", Err(failed()), body())
+            .states
+            .is_none());
+        assert!(super::host_reviews(
+            "gl",
+            Ok(glab_output(r#"{"username":"viewer"}"#)),
+            Err(failed())
+        )
+        .states
+        .is_none());
     }
 
     #[test]
@@ -18271,6 +18383,367 @@ mod my_work_tests {
                 MyWorkReviewState::None
             );
         }
+    }
+
+    struct HostFixture {
+        host: &'static str,
+        rows: Vec<(serde_json::Value, bool)>,
+        review_body: Option<serde_json::Value>,
+    }
+
+    fn gl_url(id: usize) -> String {
+        format!("https://gl/g/p/-/merge_requests/{id}")
+    }
+
+    fn gl_row(id: usize, extra: serde_json::Value) -> (serde_json::Value, bool) {
+        let mut raw = json!({"iid":id,"title":"t","web_url":gl_url(id)});
+        raw.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        (raw, true)
+    }
+
+    fn interaction(id: usize, state: &str) -> serde_json::Value {
+        json!({"webUrl":gl_url(id),"reviewers":{"nodes":[
+            {"username":"VIEWER","mergeRequestInteraction":{"reviewState":state}}
+        ]}})
+    }
+
+    fn gl_case(name: &str, hosts: Vec<HostFixture>, expected: [&str; 3]) {
+        use crate::forge::my_work::projections;
+        let mut outcomes = Vec::new();
+        let mut facts = Vec::new();
+        let mut reference = Vec::new();
+        for h in hosts {
+            let mut page = super::MyWorkHostRows {
+                host: h.host.into(),
+                legs: Vec::new(),
+                pending: Default::default(),
+            };
+            let body = h.review_body.map(|v| v.to_string());
+            let states = body
+                .as_deref()
+                .and_then(|s| parse_my_work_reviews(s, "viewer"));
+            for (raw, is_pr) in h.rows {
+                let mut item = my_work_item_from_value(&raw, is_pr, "viewer").unwrap();
+                item.review_state = my_work_review_state(&raw, is_pr, "viewer", states.as_ref());
+                reference.push(MyWorkLeg {
+                    items: vec![item],
+                    capped: false,
+                });
+                page.push_scope(vec![raw], is_pr, "viewer");
+            }
+            outcomes.push(Ok(page));
+            facts.push(super::host_reviews(
+                h.host,
+                Ok(glab_output(r#"{"username":"viewer"}"#)),
+                body.ok_or_else(|| AppError::Glab("unavailable".into())),
+            ));
+        }
+        projections::check(
+            name,
+            "page",
+            projections::page(&my_work_column(outcomes).unwrap()),
+            expected[0],
+        );
+        projections::check(
+            name,
+            "facts",
+            serde_json::to_value(super::GitlabMyWorkReviews { hosts: facts }).unwrap(),
+            expected[1],
+        );
+        projections::check(
+            name,
+            "final",
+            projections::final_page(&super::merge_legs(reference, super::MY_WORK_LIMIT)),
+            expected[2],
+        );
+    }
+
+    #[test]
+    fn two_phase_gitlab_equivalence() {
+        let viewer = || json!({"reviewers":[{"username":"Viewer"}]});
+        let other = || json!({"reviewers":[{"username":"other"}]});
+        let host = |rows, body| HostFixture {
+            host: "gl",
+            rows,
+            review_body: body,
+        };
+        let opened = |nodes| Some(review_body(nodes));
+        let stale_rows = || {
+            (0..9)
+                .map(|index| {
+                    gl_row(
+                        index + 1,
+                        match index % 3 {
+                            0 => json!({}),
+                            1 => json!({"reviewers":[]}),
+                            _ => other(),
+                        },
+                    )
+                })
+                .collect()
+        };
+        let stale_nodes = (0..9)
+            .map(|i| interaction(i + 1, ["APPROVED", "UNREVIEWED", "FUTURE_STATE"][i / 3]))
+            .collect::<Vec<_>>();
+        gl_case(
+            "gl:stale-rest-list",
+            vec![host(stale_rows(), opened(json!(stale_nodes)))],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"],["https://gl/g/p/-/merge_requests/2",true,"","pending"],["https://gl/g/p/-/merge_requests/3",true,"","pending"],["https://gl/g/p/-/merge_requests/4",true,"","pending"],["https://gl/g/p/-/merge_requests/5",true,"","pending"],["https://gl/g/p/-/merge_requests/6",true,"","pending"],["https://gl/g/p/-/merge_requests/7",true,"","pending"],["https://gl/g/p/-/merge_requests/8",true,"","pending"],["https://gl/g/p/-/merge_requests/9",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":["https://gl/g/p/-/merge_requests/2","https://gl/g/p/-/merge_requests/3","https://gl/g/p/-/merge_requests/5","https://gl/g/p/-/merge_requests/6","https://gl/g/p/-/merge_requests/8","https://gl/g/p/-/merge_requests/9"],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1","https://gl/g/p/-/merge_requests/2","https://gl/g/p/-/merge_requests/3","https://gl/g/p/-/merge_requests/4","https://gl/g/p/-/merge_requests/5","https://gl/g/p/-/merge_requests/6","https://gl/g/p/-/merge_requests/7","https://gl/g/p/-/merge_requests/8","https://gl/g/p/-/merge_requests/9"]}]}}"#, // tp:gl:stale-rest-list:page
+                r#"{"hosts":[{"host":"gl","states":{"https://gl/g/p/-/merge_requests/1":"reviewed","https://gl/g/p/-/merge_requests/2":"reviewed","https://gl/g/p/-/merge_requests/3":"reviewed","https://gl/g/p/-/merge_requests/4":"requested","https://gl/g/p/-/merge_requests/5":"requested","https://gl/g/p/-/merge_requests/6":"requested","https://gl/g/p/-/merge_requests/7":"unknown","https://gl/g/p/-/merge_requests/8":"unknown","https://gl/g/p/-/merge_requests/9":"unknown"}}]}"#, // tp:gl:stale-rest-list:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","reviewed"],["https://gl/g/p/-/merge_requests/2","reviewed"],["https://gl/g/p/-/merge_requests/3","reviewed"],["https://gl/g/p/-/merge_requests/4","requested"],["https://gl/g/p/-/merge_requests/5","requested"],["https://gl/g/p/-/merge_requests/6","requested"],["https://gl/g/p/-/merge_requests/7","unknown"],["https://gl/g/p/-/merge_requests/8","unknown"],["https://gl/g/p/-/merge_requests/9","unknown"]],"truncated":false}"#, // tp:gl:stale-rest-list:final
+            ],
+        );
+        gl_case(
+            "gl:stale-rest-list:failed",
+            vec![host(stale_rows(), None)],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"],["https://gl/g/p/-/merge_requests/2",true,"","pending"],["https://gl/g/p/-/merge_requests/3",true,"","pending"],["https://gl/g/p/-/merge_requests/4",true,"","pending"],["https://gl/g/p/-/merge_requests/5",true,"","pending"],["https://gl/g/p/-/merge_requests/6",true,"","pending"],["https://gl/g/p/-/merge_requests/7",true,"","pending"],["https://gl/g/p/-/merge_requests/8",true,"","pending"],["https://gl/g/p/-/merge_requests/9",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":["https://gl/g/p/-/merge_requests/2","https://gl/g/p/-/merge_requests/3","https://gl/g/p/-/merge_requests/5","https://gl/g/p/-/merge_requests/6","https://gl/g/p/-/merge_requests/8","https://gl/g/p/-/merge_requests/9"],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1","https://gl/g/p/-/merge_requests/2","https://gl/g/p/-/merge_requests/3","https://gl/g/p/-/merge_requests/4","https://gl/g/p/-/merge_requests/5","https://gl/g/p/-/merge_requests/6","https://gl/g/p/-/merge_requests/7","https://gl/g/p/-/merge_requests/8","https://gl/g/p/-/merge_requests/9"]}]}}"#, // tp:gl:stale-rest-list:failed:page
+                r#"{"hosts":[{"host":"gl","states":null}]}"#, // tp:gl:stale-rest-list:failed:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","unknown"],["https://gl/g/p/-/merge_requests/2","none"],["https://gl/g/p/-/merge_requests/3","none"],["https://gl/g/p/-/merge_requests/4","unknown"],["https://gl/g/p/-/merge_requests/5","none"],["https://gl/g/p/-/merge_requests/6","none"],["https://gl/g/p/-/merge_requests/7","unknown"],["https://gl/g/p/-/merge_requests/8","none"],["https://gl/g/p/-/merge_requests/9","none"]],"truncated":false}"#, // tp:gl:stale-rest-list:failed:final
+            ],
+        );
+        let state_names = [
+            "UNREVIEWED",
+            "REVIEW_STARTED",
+            "UNAPPROVED",
+            "REVIEWED",
+            "APPROVED",
+            "REQUESTED_CHANGES",
+            "FUTURE_STATE",
+        ];
+        let state_nodes: Vec<_> = state_names
+            .iter()
+            .enumerate()
+            .map(|(i, s)| interaction(i + 1, s))
+            .collect();
+        gl_case(
+            "gl:interaction-states",
+            vec![host(
+                (1..=7).map(|id| gl_row(id, viewer())).collect(),
+                opened(json!(state_nodes)),
+            )],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"],["https://gl/g/p/-/merge_requests/2",true,"","pending"],["https://gl/g/p/-/merge_requests/3",true,"","pending"],["https://gl/g/p/-/merge_requests/4",true,"","pending"],["https://gl/g/p/-/merge_requests/5",true,"","pending"],["https://gl/g/p/-/merge_requests/6",true,"","pending"],["https://gl/g/p/-/merge_requests/7",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1","https://gl/g/p/-/merge_requests/2","https://gl/g/p/-/merge_requests/3","https://gl/g/p/-/merge_requests/4","https://gl/g/p/-/merge_requests/5","https://gl/g/p/-/merge_requests/6","https://gl/g/p/-/merge_requests/7"]}]}}"#, // tp:gl:interaction-states:page
+                r#"{"hosts":[{"host":"gl","states":{"https://gl/g/p/-/merge_requests/1":"requested","https://gl/g/p/-/merge_requests/2":"requested","https://gl/g/p/-/merge_requests/3":"requested","https://gl/g/p/-/merge_requests/4":"reviewed","https://gl/g/p/-/merge_requests/5":"reviewed","https://gl/g/p/-/merge_requests/6":"reviewed","https://gl/g/p/-/merge_requests/7":"unknown"}}]}"#, // tp:gl:interaction-states:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","requested"],["https://gl/g/p/-/merge_requests/2","requested"],["https://gl/g/p/-/merge_requests/3","requested"],["https://gl/g/p/-/merge_requests/4","reviewed"],["https://gl/g/p/-/merge_requests/5","reviewed"],["https://gl/g/p/-/merge_requests/6","reviewed"],["https://gl/g/p/-/merge_requests/7","unknown"]],"truncated":false}"#, // tp:gl:interaction-states:final
+            ],
+        );
+        gl_case(
+            "gl:interaction-states:failed",
+            vec![host((1..=7).map(|id| gl_row(id, viewer())).collect(), None)],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"],["https://gl/g/p/-/merge_requests/2",true,"","pending"],["https://gl/g/p/-/merge_requests/3",true,"","pending"],["https://gl/g/p/-/merge_requests/4",true,"","pending"],["https://gl/g/p/-/merge_requests/5",true,"","pending"],["https://gl/g/p/-/merge_requests/6",true,"","pending"],["https://gl/g/p/-/merge_requests/7",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1","https://gl/g/p/-/merge_requests/2","https://gl/g/p/-/merge_requests/3","https://gl/g/p/-/merge_requests/4","https://gl/g/p/-/merge_requests/5","https://gl/g/p/-/merge_requests/6","https://gl/g/p/-/merge_requests/7"]}]}}"#, // tp:gl:interaction-states:failed:page
+                r#"{"hosts":[{"host":"gl","states":null}]}"#, // tp:gl:interaction-states:failed:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","unknown"],["https://gl/g/p/-/merge_requests/2","unknown"],["https://gl/g/p/-/merge_requests/3","unknown"],["https://gl/g/p/-/merge_requests/4","unknown"],["https://gl/g/p/-/merge_requests/5","unknown"],["https://gl/g/p/-/merge_requests/6","unknown"],["https://gl/g/p/-/merge_requests/7","unknown"]],"truncated":false}"#, // tp:gl:interaction-states:failed:final
+            ],
+        );
+        let mut errored = interaction(2, "APPROVED");
+        errored["reviewers"]["nodes"][0]["mergeRequestInteraction"] = serde_json::Value::Null;
+        let mut partial = review_body(json!([interaction(1, "APPROVED"), errored]));
+        partial["errors"] = json!([{"message":"interaction unavailable","path":["currentUser","reviewRequestedMergeRequests","nodes",1,"reviewers","nodes",0,"mergeRequestInteraction"]}]);
+        gl_case(
+            "gl:field-errors",
+            vec![host(
+                vec![gl_row(1, viewer()), gl_row(2, viewer())],
+                Some(partial),
+            )],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"],["https://gl/g/p/-/merge_requests/2",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1","https://gl/g/p/-/merge_requests/2"]}]}}"#, // tp:gl:field-errors:page
+                r#"{"hosts":[{"host":"gl","states":{"https://gl/g/p/-/merge_requests/1":"reviewed","https://gl/g/p/-/merge_requests/2":"unknown"}}]}"#, // tp:gl:field-errors:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","reviewed"],["https://gl/g/p/-/merge_requests/2","unknown"]],"truncated":false}"#, // tp:gl:field-errors:final
+            ],
+        );
+        gl_case(
+            "gl:field-errors:failed",
+            vec![host(vec![gl_row(1, viewer()), gl_row(2, viewer())], None)],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"],["https://gl/g/p/-/merge_requests/2",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1","https://gl/g/p/-/merge_requests/2"]}]}}"#, // tp:gl:field-errors:failed:page
+                r#"{"hosts":[{"host":"gl","states":null}]}"#, // tp:gl:field-errors:failed:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","unknown"],["https://gl/g/p/-/merge_requests/2","unknown"]],"truncated":false}"#, // tp:gl:field-errors:failed:final
+            ],
+        );
+        gl_case(
+            "gl:reviewer-missing-from-page",
+            vec![host(vec![gl_row(1, viewer())], opened(json!([])))],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1"]}]}}"#, // tp:gl:reviewer-missing-from-page:page
+                r#"{"hosts":[{"host":"gl","states":{}}]}"#, // tp:gl:reviewer-missing-from-page:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","unknown"]],"truncated":false}"#, // tp:gl:reviewer-missing-from-page:final
+            ],
+        );
+        gl_case(
+            "gl:reviewer-missing-from-page:failed",
+            vec![host(vec![gl_row(1, viewer())], None)],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1"]}]}}"#, // tp:gl:reviewer-missing-from-page:failed:page
+                r#"{"hosts":[{"host":"gl","states":null}]}"#, // tp:gl:reviewer-missing-from-page:failed:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","unknown"]],"truncated":false}"#, // tp:gl:reviewer-missing-from-page:failed:final
+            ],
+        );
+        let authors = || {
+            ["ViEwEr", "other"]
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    gl_row(
+                        i + 1,
+                        json!({"author":{"username":a},"reviewers":[{"username":"viewer"}]}),
+                    )
+                })
+                .collect()
+        };
+        gl_case(
+            "gl:authorship-first",
+            vec![host(
+                authors(),
+                opened(json!([
+                    interaction(1, "UNREVIEWED"),
+                    interaction(2, "UNREVIEWED")
+                ])),
+            )],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","none"],["https://gl/g/p/-/merge_requests/2",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/2"]}]}}"#, // tp:gl:authorship-first:page
+                r#"{"hosts":[{"host":"gl","states":{"https://gl/g/p/-/merge_requests/1":"requested","https://gl/g/p/-/merge_requests/2":"requested"}}]}"#, // tp:gl:authorship-first:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","none"],["https://gl/g/p/-/merge_requests/2","requested"]],"truncated":false}"#, // tp:gl:authorship-first:final
+            ],
+        );
+        gl_case(
+            "gl:authorship-first:failed",
+            vec![host(authors(), None)],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","none"],["https://gl/g/p/-/merge_requests/2",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/2"]}]}}"#, // tp:gl:authorship-first:failed:page
+                r#"{"hosts":[{"host":"gl","states":null}]}"#, // tp:gl:authorship-first:failed:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","none"],["https://gl/g/p/-/merge_requests/2","unknown"]],"truncated":false}"#, // tp:gl:authorship-first:failed:final
+            ],
+        );
+        let rest_shapes = || {
+            let mut rows: Vec<_> = [
+                other(),
+                json!({"author":{"username":"viewer"},"reviewers":[]}),
+                json!({}),
+                json!({"reviewers":null}),
+                json!({"reviewers":{}}),
+                json!({"reviewers":[{"username":"other"},{}]}),
+                json!({"reviewers":[{"username":null}]}),
+                json!({"reviewers":[{"username":42}]}),
+                json!({"reviewers":[{"username":" "}]}),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, raw)| gl_row(i + 1, raw))
+            .collect();
+            rows.push((gl_row(10, json!({})).0, false));
+            rows
+        };
+        gl_case(
+            "gl:unreadable-review-page",
+            vec![host(
+                rest_shapes(),
+                Some(json!({"data":{"currentUser":null}})),
+            )],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"],["https://gl/g/p/-/merge_requests/2",true,"","none"],["https://gl/g/p/-/merge_requests/3",true,"","pending"],["https://gl/g/p/-/merge_requests/4",true,"","pending"],["https://gl/g/p/-/merge_requests/5",true,"","pending"],["https://gl/g/p/-/merge_requests/6",true,"","pending"],["https://gl/g/p/-/merge_requests/7",true,"","pending"],["https://gl/g/p/-/merge_requests/8",true,"","pending"],["https://gl/g/p/-/merge_requests/9",true,"","pending"],["https://gl/g/p/-/merge_requests/10",false,"","none"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":["https://gl/g/p/-/merge_requests/1"],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1","https://gl/g/p/-/merge_requests/3","https://gl/g/p/-/merge_requests/4","https://gl/g/p/-/merge_requests/5","https://gl/g/p/-/merge_requests/6","https://gl/g/p/-/merge_requests/7","https://gl/g/p/-/merge_requests/8","https://gl/g/p/-/merge_requests/9"]}]}}"#, // tp:gl:unreadable-review-page:page
+                r#"{"hosts":[{"host":"gl","states":null}]}"#, // tp:gl:unreadable-review-page:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","none"],["https://gl/g/p/-/merge_requests/2","none"],["https://gl/g/p/-/merge_requests/3","unknown"],["https://gl/g/p/-/merge_requests/4","unknown"],["https://gl/g/p/-/merge_requests/5","unknown"],["https://gl/g/p/-/merge_requests/6","unknown"],["https://gl/g/p/-/merge_requests/7","unknown"],["https://gl/g/p/-/merge_requests/8","unknown"],["https://gl/g/p/-/merge_requests/9","unknown"],["https://gl/g/p/-/merge_requests/10","none"]],"truncated":false}"#, // tp:gl:unreadable-review-page:final
+            ],
+        );
+        gl_case(
+            "gl:unreadable-review-page:failed",
+            vec![host(rest_shapes(), None)],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"],["https://gl/g/p/-/merge_requests/2",true,"","none"],["https://gl/g/p/-/merge_requests/3",true,"","pending"],["https://gl/g/p/-/merge_requests/4",true,"","pending"],["https://gl/g/p/-/merge_requests/5",true,"","pending"],["https://gl/g/p/-/merge_requests/6",true,"","pending"],["https://gl/g/p/-/merge_requests/7",true,"","pending"],["https://gl/g/p/-/merge_requests/8",true,"","pending"],["https://gl/g/p/-/merge_requests/9",true,"","pending"],["https://gl/g/p/-/merge_requests/10",false,"","none"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":["https://gl/g/p/-/merge_requests/1"],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1","https://gl/g/p/-/merge_requests/3","https://gl/g/p/-/merge_requests/4","https://gl/g/p/-/merge_requests/5","https://gl/g/p/-/merge_requests/6","https://gl/g/p/-/merge_requests/7","https://gl/g/p/-/merge_requests/8","https://gl/g/p/-/merge_requests/9"]}]}}"#, // tp:gl:unreadable-review-page:failed:page
+                r#"{"hosts":[{"host":"gl","states":null}]}"#, // tp:gl:unreadable-review-page:failed:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","none"],["https://gl/g/p/-/merge_requests/2","none"],["https://gl/g/p/-/merge_requests/3","unknown"],["https://gl/g/p/-/merge_requests/4","unknown"],["https://gl/g/p/-/merge_requests/5","unknown"],["https://gl/g/p/-/merge_requests/6","unknown"],["https://gl/g/p/-/merge_requests/7","unknown"],["https://gl/g/p/-/merge_requests/8","unknown"],["https://gl/g/p/-/merge_requests/9","unknown"],["https://gl/g/p/-/merge_requests/10","none"]],"truncated":false}"#, // tp:gl:unreadable-review-page:failed:final
+            ],
+        );
+        let unreadable_authors = || {
+            let mut rows = Vec::new();
+            for author in [
+                None,
+                Some(json!({})),
+                Some(json!({"username":null})),
+                Some(json!({"username":" "})),
+            ] {
+                for mut extra in [viewer(), other()] {
+                    if let Some(a) = &author {
+                        extra["author"] = a.clone();
+                    }
+                    rows.push(gl_row(rows.len() + 1, extra));
+                }
+            }
+            rows
+        };
+        gl_case(
+            "gl:unreadable-author",
+            vec![host(
+                unreadable_authors(),
+                opened(json!([interaction(1, "REVIEWED")])),
+            )],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"],["https://gl/g/p/-/merge_requests/2",true,"","pending"],["https://gl/g/p/-/merge_requests/3",true,"","pending"],["https://gl/g/p/-/merge_requests/4",true,"","pending"],["https://gl/g/p/-/merge_requests/5",true,"","pending"],["https://gl/g/p/-/merge_requests/6",true,"","pending"],["https://gl/g/p/-/merge_requests/7",true,"","pending"],["https://gl/g/p/-/merge_requests/8",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":["https://gl/g/p/-/merge_requests/2","https://gl/g/p/-/merge_requests/4","https://gl/g/p/-/merge_requests/6","https://gl/g/p/-/merge_requests/8"],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1","https://gl/g/p/-/merge_requests/2","https://gl/g/p/-/merge_requests/3","https://gl/g/p/-/merge_requests/4","https://gl/g/p/-/merge_requests/5","https://gl/g/p/-/merge_requests/6","https://gl/g/p/-/merge_requests/7","https://gl/g/p/-/merge_requests/8"]}]}}"#, // tp:gl:unreadable-author:page
+                r#"{"hosts":[{"host":"gl","states":{"https://gl/g/p/-/merge_requests/1":"reviewed"}}]}"#, // tp:gl:unreadable-author:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","reviewed"],["https://gl/g/p/-/merge_requests/2","none"],["https://gl/g/p/-/merge_requests/3","unknown"],["https://gl/g/p/-/merge_requests/4","none"],["https://gl/g/p/-/merge_requests/5","unknown"],["https://gl/g/p/-/merge_requests/6","none"],["https://gl/g/p/-/merge_requests/7","unknown"],["https://gl/g/p/-/merge_requests/8","none"]],"truncated":false}"#, // tp:gl:unreadable-author:final
+            ],
+        );
+        gl_case(
+            "gl:unreadable-author:failed",
+            vec![host(unreadable_authors(), None)],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"],["https://gl/g/p/-/merge_requests/2",true,"","pending"],["https://gl/g/p/-/merge_requests/3",true,"","pending"],["https://gl/g/p/-/merge_requests/4",true,"","pending"],["https://gl/g/p/-/merge_requests/5",true,"","pending"],["https://gl/g/p/-/merge_requests/6",true,"","pending"],["https://gl/g/p/-/merge_requests/7",true,"","pending"],["https://gl/g/p/-/merge_requests/8",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":["https://gl/g/p/-/merge_requests/2","https://gl/g/p/-/merge_requests/4","https://gl/g/p/-/merge_requests/6","https://gl/g/p/-/merge_requests/8"],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1","https://gl/g/p/-/merge_requests/2","https://gl/g/p/-/merge_requests/3","https://gl/g/p/-/merge_requests/4","https://gl/g/p/-/merge_requests/5","https://gl/g/p/-/merge_requests/6","https://gl/g/p/-/merge_requests/7","https://gl/g/p/-/merge_requests/8"]}]}}"#, // tp:gl:unreadable-author:failed:page
+                r#"{"hosts":[{"host":"gl","states":null}]}"#, // tp:gl:unreadable-author:failed:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","unknown"],["https://gl/g/p/-/merge_requests/2","none"],["https://gl/g/p/-/merge_requests/3","unknown"],["https://gl/g/p/-/merge_requests/4","none"],["https://gl/g/p/-/merge_requests/5","unknown"],["https://gl/g/p/-/merge_requests/6","none"],["https://gl/g/p/-/merge_requests/7","unknown"],["https://gl/g/p/-/merge_requests/8","none"]],"truncated":false}"#, // tp:gl:unreadable-author:failed:final
+            ],
+        );
+        let second_host = |id: usize, body| HostFixture {
+            host: "alias",
+            rows: vec![gl_row(id, other())],
+            review_body: body,
+        };
+        gl_case(
+            "gl:one-host-failed",
+            vec![
+                host(vec![gl_row(1, viewer())], None),
+                second_host(2, opened(json!([interaction(2, "REVIEWED")]))),
+            ],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"],["https://gl/g/p/-/merge_requests/2",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":["https://gl/g/p/-/merge_requests/2"],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1"]},{"host":"alias","urls":["https://gl/g/p/-/merge_requests/2"]}]}}"#, // tp:gl:one-host-failed:page
+                r#"{"hosts":[{"host":"gl","states":null},{"host":"alias","states":{"https://gl/g/p/-/merge_requests/2":"reviewed"}}]}"#, // tp:gl:one-host-failed:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","unknown"],["https://gl/g/p/-/merge_requests/2","reviewed"]],"truncated":false}"#, // tp:gl:one-host-failed:final
+            ],
+        );
+        gl_case(
+            "gl:one-host-failed:failed",
+            vec![host(vec![gl_row(1, viewer())], None), second_host(2, None)],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"],["https://gl/g/p/-/merge_requests/2",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":["https://gl/g/p/-/merge_requests/2"],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1"]},{"host":"alias","urls":["https://gl/g/p/-/merge_requests/2"]}]}}"#, // tp:gl:one-host-failed:failed:page
+                r#"{"hosts":[{"host":"gl","states":null},{"host":"alias","states":null}]}"#, // tp:gl:one-host-failed:failed:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","unknown"],["https://gl/g/p/-/merge_requests/2","none"]],"truncated":false}"#, // tp:gl:one-host-failed:failed:final
+            ],
+        );
+        gl_case(
+            "gl:alias-hosts-own-failed",
+            vec![
+                host(vec![gl_row(1, viewer())], None),
+                second_host(1, opened(json!([interaction(1, "REVIEWED")]))),
+            ],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1"]},{"host":"alias","urls":[]}]}}"#, // tp:gl:alias-hosts-own-failed:page
+                r#"{"hosts":[{"host":"gl","states":null},{"host":"alias","states":{"https://gl/g/p/-/merge_requests/1":"reviewed"}}]}"#, // tp:gl:alias-hosts-own-failed:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","unknown"]],"truncated":false}"#, // tp:gl:alias-hosts-own-failed:final
+            ],
+        );
+        gl_case(
+            "gl:alias-hosts-own-failed:failed",
+            vec![host(vec![gl_row(1, viewer())], None), second_host(1, None)],
+            [
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1",true,"","pending"]],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[{"host":"gl","urls":["https://gl/g/p/-/merge_requests/1"]},{"host":"alias","urls":[]}]}}"#, // tp:gl:alias-hosts-own-failed:failed:page
+                r#"{"hosts":[{"host":"gl","states":null},{"host":"alias","states":null}]}"#, // tp:gl:alias-hosts-own-failed:failed:facts
+                r#"{"rows":[["https://gl/g/p/-/merge_requests/1","unknown"]],"truncated":false}"#, // tp:gl:alias-hosts-own-failed:failed:final
+            ],
+        );
     }
 
     /// Hosts are isolated: a self-managed instance being down (or unaddressable
@@ -18487,7 +18960,7 @@ mod my_work_tests {
             "source_branch": "feat/x",
             "references": {"full": "group/sub/proj!42"}
         });
-        let item = my_work_item_from_value(&raw, true, "viewer", None).expect("maps");
+        let item = my_work_item_from_value(&raw, true, "viewer").expect("maps");
         assert_eq!(item.provider, Provider::GitLab);
         assert_eq!(item.number, 42);
         assert!(item.is_pull_request);
@@ -18509,7 +18982,7 @@ mod my_work_tests {
             "updated_at": "2026-09-05T23:21:02Z",
             "draft": true
         });
-        let item = my_work_item_from_value(&self_managed, false, "viewer", None).expect("maps");
+        let item = my_work_item_from_value(&self_managed, false, "viewer").expect("maps");
         assert_eq!(item.host, "gitlab.acme.dev");
         assert!(!item.is_pull_request);
         assert!(!item.is_draft);
@@ -18526,7 +18999,7 @@ mod my_work_tests {
             "updated_at": "2026-09-05T00:00:00Z"
         });
         assert!(
-            !my_work_item_from_value(&good, true, "viewer", None)
+            !my_work_item_from_value(&good, true, "viewer")
                 .expect("maps")
                 .is_draft
         );
@@ -18544,7 +19017,7 @@ mod my_work_tests {
             json!({"iid": "seven", "title": "t", "web_url": "https://gitlab.com/g/p/-/issues/1"}),
         ] {
             assert!(
-                my_work_item_from_value(&bad, true, "viewer", None).is_none(),
+                my_work_item_from_value(&bad, true, "viewer").is_none(),
                 "should have skipped {bad}"
             );
         }

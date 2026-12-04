@@ -310,11 +310,20 @@ you authored or are assigned to, from every host you're signed in to, and
 **Bitbucket** the pull requests from the Bitbucket repositories in your recents
 (Bitbucket has no account-wide search, so the inbox asks the checkouts it knows).
 
-Only a forge you're signed in to is asked, and each one answers on its own: the list
-paints once with everything your forges returned, waiting a moment for a slower one
-rather than reshuffling, and a forge you haven't connected is simply absent. One that
-still lags, or couldn't be reached, gets a muted line under the rows — what's already
-there stays put while it catches up.
+Only a forge you're signed in to is asked, and each one answers on its own: the first
+paint waits a moment for a slower forge, and a forge you haven't connected is simply
+absent. One that still lags, or couldn't be reached, gets a muted line under the
+rows — what's already there stays put while it catches up.
+
+Your review state follows the rows. GitHub's **To review** badges come with them; its
+**Reviewed** badges, the pull requests you've only reviewed, and GitLab's review
+states arrive a moment later, so a few rows can join the list then. While rows still
+wait on that check, a line under the rows says *Checking your review state on GitHub…*
+(or names the forge being checked). A refresh keeps the last check's badges and rows
+on screen until its own check lands, so it can finish without that line when the last
+check already covered every row. With **To review** or **Reviewed** picked, when a pull
+request still waiting on that check passes your other filters, the list waits for the
+check before it says nothing matches.
 
 ## Reading the list
 
@@ -325,7 +334,7 @@ A draft pull or merge request carries a Draft badge after its title. A pull or
 merge request that is waiting on your review carries a **To review** badge, and one
 you've already reviewed a **Reviewed** badge with a check mark. A request you have
 no review role on carries neither, and neither does one whose forge couldn't report
-the state. The
+the state, or whose state hasn't arrived yet. The
 number beside the title in the header is how many items came back, and each tab
 carries its own count.
 

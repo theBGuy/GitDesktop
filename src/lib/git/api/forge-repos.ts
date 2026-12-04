@@ -7,6 +7,7 @@ import type {
   ForgeSearchList,
   GhRepoList,
   MyWorkPage,
+  MyWorkReviews,
   MyWorkSources,
 } from "../types";
 
@@ -30,6 +31,11 @@ export const forgeMyWork = (provider: ForgeProvider, repoPaths?: string[]) =>
     provider,
     repoPaths: repoPaths ?? null,
   });
+
+/** The work inbox's optional review read for one provider, run after its page
+ *  read. Null for a provider that has none (Bitbucket). */
+export const forgeMyWorkReviews = (provider: ForgeProvider) =>
+  invoke<MyWorkReviews | null>("forge_my_work_reviews", { provider });
 
 /** Which providers have a usable sign-in for the work inbox — its gate for which
  *  legs to fetch at all. */

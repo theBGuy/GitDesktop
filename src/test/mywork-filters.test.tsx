@@ -647,7 +647,7 @@ describe("keyboard, focus and palette", () => {
   });
 });
 
-describe("fix round", () => {
+describe("picks and chips that stop applying, and Clear filters", () => {
   const offered = () =>
     [...getAvailableSnapshot()].filter((id) => id.startsWith("my-work-"));
 
@@ -732,7 +732,7 @@ describe("fix round", () => {
   });
 });
 
-describe("focus rescues the fix round left uncovered", () => {
+describe("focus lands on the input when a filter control unmounts", () => {
   it("F3: the group hiding with its still-listed chip focused lands on the input", () => {
     const gh = [row("github")];
     data.items = [...gh, row("gitlab")];
