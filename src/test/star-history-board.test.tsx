@@ -68,6 +68,7 @@ import { focusRefetchPredicate } from "@/lib/git/queries/board-writes";
 import { peekRepoIdentity } from "@/lib/git/repo-identity";
 import type { ForgeStatus } from "@/lib/git/types";
 import { queryClient as appQueryClient } from "@/lib/query-client";
+import { mockChartSize } from "./chart-size";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/git/api", async (importOriginal) => {
@@ -752,19 +753,11 @@ const yTicks = () =>
   ].map((t) => Number(t.textContent?.replace(/,/g, "")));
 
 describe("Star history: an unknown count", () => {
-  // jsdom lays nothing out, and Recharts draws no surface at a zero size.
+  let restoreChartSize: () => void = () => undefined;
   beforeEach(() => {
-    const size = { x: 0, y: 0, top: 0, left: 0, width: 320, height: 160 };
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-      ...size,
-      right: 320,
-      bottom: 160,
-      toJSON: () => size,
-    });
+    restoreChartSize = mockChartSize();
   });
-  afterEach(() =>
-    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockRestore(),
-  );
+  afterEach(() => restoreChartSize());
 
   it("draws weekly gains while pages are owed, then the running total", async () => {
     // 13 pages; GitHub sent no count on page 1.
@@ -904,16 +897,7 @@ describe("Star history: copy and gates", () => {
   });
 
   it("a 0-star repo draws a flat line with no header, said once", async () => {
-    // jsdom lays nothing out, and Recharts draws no surface at a zero size.
-    const size = { x: 0, y: 0, top: 0, left: 0, width: 320, height: 160 };
-    const rect = vi
-      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
-      .mockReturnValue({
-        ...size,
-        right: 320,
-        bottom: 160,
-        toJSON: () => size,
-      });
+    const restoreChartSize = mockChartSize();
     try {
       fixtures[REPO] = pagesOf(fill(21, 0), 0);
       renderBoard();
@@ -935,7 +919,7 @@ describe("Star history: copy and gates", () => {
       expect(ys.length).toBeGreaterThan(1);
       expect(new Set(ys).size).toBe(1);
     } finally {
-      rect.mockRestore();
+      restoreChartSize();
     }
   });
 
@@ -959,14 +943,7 @@ describe("Star history: copy and gates", () => {
   });
 
   it("names the chart surface by the card title", async () => {
-    // jsdom lays nothing out, and Recharts draws no surface at a zero size.
-    const size = { x: 0, y: 0, top: 0, left: 0, width: 320, height: 160 };
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-      ...size,
-      right: 320,
-      bottom: 160,
-      toJSON: () => size,
-    });
+    const restoreChartSize = mockChartSize();
     try {
       renderBoard();
       await waitFor(() => expect(caption()).not.toBeNull());
@@ -976,7 +953,7 @@ describe("Star history: copy and gates", () => {
         }),
       ).toBeTruthy();
     } finally {
-      vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockRestore();
+      restoreChartSize();
     }
   });
 

@@ -253,9 +253,12 @@ jobs:
 
       - name: Install nextest
         if: matrix.shard
-        uses: taiki-e/install-action@v2.90.3
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest@0.9.151
+          # No cargo-binstall fallback: it would install without the manifest's sha256, and it
+          # passes github.token into the action on every run.
+          fallback: none
 
       # nextest runs no doctests; the Linux legs' `cargo test` covers them.
       - name: Run tests (nextest shard)
