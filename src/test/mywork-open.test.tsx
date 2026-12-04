@@ -852,7 +852,7 @@ describe("My work: a fork clone of the item's repository", () => {
     },
   );
 
-  it("while settings are unread, a pull request row shows no clone mark and its open takes the resolver", async () => {
+  it("while settings are unread, a pull request row shows no clone mark and opens the browser with no claim", async () => {
     data.items = [item("widgets", 12, true, "2026-01-02T00:00:00Z")];
     data.settingsUnread = true;
     const input = renderScreen();
@@ -862,11 +862,14 @@ describe("My work: a fork clone of the item's repository", () => {
       document.querySelector('[role="img"][aria-label^="Not a local"]'),
     ).toBeNull();
     expect(hint()).toBeNull();
+    const claimed = claims.count;
     openNext(input);
     await advance(0);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(opened).toHaveBeenCalledWith(data.items[0].url);
     expect(openPr).not.toHaveBeenCalled();
+    // A pending open made elsewhere survives a click that only opens a page.
+    expect(claims.count).toBe(claimed);
   });
 
   it("a pull request row that can't land offers no main-workspace entry", async () => {

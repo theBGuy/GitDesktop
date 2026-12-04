@@ -287,6 +287,34 @@ describe("freshOpenKind: two fork clones", () => {
     });
   });
 
+  it("a failed read decides nothing: a later answer that lands still names its fork", async () => {
+    origin.mockImplementation((p) =>
+      p === "C:/fork-a"
+        ? new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("no remote")), 20),
+          )
+        : after(100, { ...FORK_ORIGIN, path: "acme/widgets" }),
+    );
+    const state = kindOf();
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(state).toEqual({ kind: "local", landed: "C:/fork-b", at: 100 });
+  });
+
+  it("reads that all fail settle once the last one has, on the aggregate kind", async () => {
+    origin.mockImplementation(
+      (p) =>
+        new Promise((_, reject) =>
+          setTimeout(
+            () => reject(new Error("no remote")),
+            p === "C:/fork-a" ? 20 : 100,
+          ),
+        ),
+    );
+    const state = kindOf();
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(state).toEqual({ kind: "local", landed: null, at: 100 });
+  });
+
   it("L1: a re-check that lands the second fork lands there, though the first stalls", async () => {
     stalledFirst();
     const state: { result?: LocalLanding } = {};

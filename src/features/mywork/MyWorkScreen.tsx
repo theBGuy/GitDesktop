@@ -742,10 +742,11 @@ export function MyWorkScreen() {
       }
       return;
     }
-    // Every other kind takes the resolver: an unread "clone" answers the
-    // browser on no candidate, and a cannot-land verdict is re-read first.
-    // A fork-unsupported verdict rests on the provider, which no re-read moves.
-    if (kind === "browser" || kind === "fork-unsupported") {
+    // These open the browser before the claim below: a "clone" read before
+    // recents loaded has no candidate to prove and no clone to offer yet, and a
+    // fork-unsupported verdict rests on the provider, which no re-read moves.
+    // Every other kind takes the resolver, a cannot-land verdict re-read first.
+    if (kind === "browser" || kind === "fork-unsupported" || kind === "clone") {
       openUrl(item.url).catch(toastError);
       return;
     }

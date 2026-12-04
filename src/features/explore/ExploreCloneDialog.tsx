@@ -1,8 +1,10 @@
 import { useSelector } from "@tanstack/react-store";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { type ComponentProps, useEffectEvent, useState } from "react";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -53,6 +55,11 @@ export interface CloneReviewContext {
 
 const DEFAULTS = { destination: "", recurseSubmodules: false };
 
+/** Why the review dialog's controls are held from the clone's start until the
+ *  clone and its landing settle. */
+const CLONE_RUNNING_REASON =
+  "Cloning and opening the pull request. Close this dialog and the clone carries on; if it succeeds, a notice offers to open it.";
+
 /**
  * A clone dialog pinned to a repo chosen in Explore — same submit path as the
  * Welcome CloneRepoDialog (forgeClone → validateRepo → record recent → openRepo)
@@ -75,6 +82,7 @@ export function ExploreCloneDialog({
 }) {
   const openRecorded = useOpenRecordedRepo();
   const settings = useSettings();
+  const isReview = review !== undefined;
   const cloning = review?.cloning === true;
 
   const form = useAppForm({
@@ -142,9 +150,15 @@ export function ExploreCloneDialog({
   const canClone = values.destination.trim().length > 0;
   const { blockedReason, reasonId, wrapperTitle, describedBy } =
     useDisabledReason({
-      disabled: !canClone,
-      reason: "Choose a local path to clone into",
+      disabled: !canClone || cloning,
+      reason: cloning
+        ? CLONE_RUNNING_REASON
+        : "Choose a local path to clone into",
     });
+  const submodulesHold = useDisabledReason({
+    disabled: cloning,
+    reason: CLONE_RUNNING_REASON,
+  });
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -199,14 +213,28 @@ export function ExploreCloneDialog({
                   )}
                 </form.AppField>
               </div>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={pickDestination}
-                disabled={cloning}
-              >
-                Choose…
-              </Button>
+              {/* Keyed on the review mode, never on `cloning`: a swap mid-clone
+                  would remount the button. */}
+              {isReview ? (
+                <DisabledReasonButton
+                  type="button"
+                  variant="outline"
+                  onClick={pickDestination}
+                  disabled={cloning}
+                  reason={CLONE_RUNNING_REASON}
+                >
+                  Choose…
+                </DisabledReasonButton>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={pickDestination}
+                  disabled={cloning}
+                >
+                  Choose…
+                </Button>
+              )}
             </div>
             {values.destination.trim() && display && (
               // gap-1, not a trailing label space — flex line boxes trim those.
@@ -224,12 +252,36 @@ export function ExploreCloneDialog({
 
           <div className="space-y-1">
             <form.AppField name="recurseSubmodules">
+              {/* Held readOnly while a review clone runs, not disabled, so focus
+                  and the reason stay on it. */}
               {(field) => (
-                <field.CheckboxField
-                  label="Clone submodules"
-                  className="flex cursor-pointer items-center gap-2 text-xs"
-                  disabled={cloning}
-                />
+                <label
+                  className={cn(
+                    "flex items-center gap-2 text-xs",
+                    submodulesHold.blockedReason !== null
+                      ? "cursor-not-allowed"
+                      : "cursor-pointer",
+                  )}
+                  title={submodulesHold.wrapperTitle}
+                >
+                  {submodulesHold.blockedReason !== null && (
+                    <span id={submodulesHold.reasonId} hidden>
+                      {submodulesHold.blockedReason}
+                    </span>
+                  )}
+                  <Checkbox
+                    checked={field.state.value}
+                    readOnly={cloning}
+                    aria-disabled={cloning || undefined}
+                    aria-describedby={submodulesHold.describedBy}
+                    className={ARIA_DISABLED_CLASS}
+                    onCheckedChange={(checked) =>
+                      field.handleChange(checked === true)
+                    }
+                    onBlur={field.handleBlur}
+                  />
+                  Clone submodules
+                </label>
               )}
             </form.AppField>
             <p className="text-[11px] text-muted-foreground">
@@ -275,9 +327,11 @@ export function ExploreCloneDialog({
                 title={wrapperTitle}
               >
                 {/* Held, not natively disabled, while cloning: the press left
-                    focus here, and a disabled button would drop it to the body. */}
+                    focus here, and a disabled button would drop it to the body.
+                    In review mode that covers the form's own submitting flag
+                    too, which holds the button before `cloning` turns true. */}
                 <form.SubmitButton
-                  focusableWhenDisabled={!!blockedReason || cloning}
+                  focusableWhenDisabled={isReview || !!blockedReason}
                   disabled={!canClone || cloning}
                   pending={cloning}
                   aria-describedby={describedBy}

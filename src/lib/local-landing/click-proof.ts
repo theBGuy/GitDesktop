@@ -35,8 +35,9 @@ export interface FreshKind {
  *  deadline is no answer, which `openKind` leaves to the open's proof. The first
  *  answer that lands its own fork clone decides "local" at once and names that
  *  clone, which the open then proves first, so one stalled read ahead of it in
- *  recents order can't spend a landable open's budget; a cannot-land kind waits
- *  on every answer. Async so that every throw is a rejection. */
+ *  recents order can't spend a landable open's budget; any other kind, one
+ *  resting on a read with no answer included, waits on every read. Async so
+ *  that every throw is a rejection. */
 export async function freshOpenKind(
   queryClient: QueryClient,
   target: LocalLandingTarget,
@@ -65,11 +66,11 @@ export async function freshOpenKind(
         .then((answer) => {
           fresh.set(path, answer);
           left -= 1;
-          if (openKind(target, [fork], () => answer) === "local") {
-            resolve({
-              kind: "local",
-              landed: answer === undefined ? null : fork,
-            });
+          if (
+            answer !== undefined &&
+            openKind(target, [fork], () => answer) === "local"
+          ) {
+            resolve({ kind: "local", landed: fork });
           } else if (left === 0) {
             resolve(whole());
           }

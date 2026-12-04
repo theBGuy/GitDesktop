@@ -8,6 +8,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import {
   afterAll,
@@ -647,7 +648,7 @@ describe("Clone to review", () => {
       expect(validate).toHaveBeenCalledWith(ROOT);
     });
 
-    it("the owners write lands before the key is released, though the visibility read failed first", async () => {
+    it("the key holds until the owners write lands; a visibility probe failing after it still releases", async () => {
       const write = deferred<void>();
       persistOwners.mockImplementation(async () => {
         await write.promise;
@@ -668,12 +669,14 @@ describe("Clone to review", () => {
       await waitFor(() => expect(persistOwners).toHaveBeenCalled());
       fireEvent.click(footerClose());
       await settle();
-      // Still held: the probe's rejection released nothing.
+      // Still held, and the probe waits on the write.
       expect(row()).toHaveAttribute("aria-busy", "true");
+      expect(probe).not.toHaveBeenCalled();
       expect(invalidated).toEqual([]);
       expect(success).not.toHaveBeenCalled();
       write.resolve();
       await settle();
+      expect(probe).toHaveBeenCalledWith(ROOT);
       expect(invalidated.length).toBeGreaterThan(0);
       expect(row()).toHaveAttribute("aria-busy", "false");
       expect(success).toHaveBeenCalledTimes(1);
@@ -996,6 +999,97 @@ describe("Clone to review: the dialog's edges", () => {
     expect(footerClose()).toHaveTextContent(/^Close$/);
   });
 
+  it("while cloning, the submit, Choose… and Clone submodules each say why they're held", async () => {
+    const reason =
+      "Cloning and opening the pull request. Close this dialog and the clone carries on; if it succeeds, a notice offers to open it.";
+    clone.mockReturnValue(deferred<string>().promise);
+    const { input } = renderScreen();
+    press(input);
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    const held = () => [
+      screen.getByRole("button", { name: /Clone and open/ }),
+      button("Choose…"),
+      screen.getByRole("checkbox", { name: "Clone submodules" }),
+    ];
+    for (const control of held()) {
+      expect(control).not.toHaveAccessibleDescription(reason);
+      expect(control).not.toHaveAttribute("aria-disabled", "true");
+    }
+    fireEvent.click(button("Clone and open"));
+    await settle();
+    for (const control of held()) {
+      expect(control).toHaveAccessibleDescription(reason);
+      expect(control).toHaveAttribute("aria-disabled", "true");
+    }
+    // Close stays a working control.
+    expect(footerClose()).not.toHaveAttribute("aria-disabled");
+    expect(footerClose()).toBeEnabled();
+  });
+
+  it("while cloning, Clone submodules keeps the value the clone was started with", async () => {
+    const user = userEvent.setup();
+    clone.mockReturnValue(deferred<string>().promise);
+    const { input } = renderScreen();
+    press(input);
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    const box = () =>
+      screen.getByRole("checkbox", { name: "Clone submodules" });
+    fireEvent.click(box());
+    expect(box()).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(button("Clone and open"));
+    await settle();
+    expect(clone).toHaveBeenCalledWith(
+      "github",
+      URL_,
+      "C:/src",
+      "widgets",
+      true,
+    );
+    fireEvent.click(box().closest("label") as HTMLElement);
+    await settle();
+    expect(box()).toHaveAttribute("aria-checked", "true");
+    // Reached as a keyboard user would: a natively disabled box leaves the tab
+    // order, so `.focus()` would prove nothing about the hold.
+    button("Choose…").focus();
+    await user.tab();
+    expect(box()).toHaveFocus();
+    await user.keyboard(" ");
+    await settle();
+    expect(box()).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("a review submit pressed from the keyboard is never natively disabled", async () => {
+    const user = userEvent.setup();
+    const run = deferred<string>();
+    clone.mockReturnValue(run.promise);
+    const { input } = renderScreen();
+    press(input);
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    const submit = screen.getByRole("button", { name: /Clone and open/ });
+    // jsdom never blurs a disabled element, so focus alone can't show the drop:
+    // every change to the button's own `disabled` attribute is recorded, so one
+    // added and removed again between two reads still counts.
+    const records: MutationRecord[] = [];
+    const observer = new MutationObserver((batch) => records.push(...batch));
+    observer.observe(submit, {
+      attributes: true,
+      attributeFilter: ["disabled"],
+      attributeOldValue: true,
+    });
+    submit.focus();
+    await user.keyboard("{Enter}");
+    await settle();
+    expect(clone).toHaveBeenCalledTimes(1);
+    // The same node throughout, so the observer saw every change of it.
+    expect(submit.isConnected).toBe(true);
+    expect(submit).toHaveAttribute("aria-disabled", "true");
+    run.resolve(ROOT);
+    await settle();
+    records.push(...observer.takeRecords());
+    observer.disconnect();
+    expect(records.map((r) => r.attributeName)).toEqual([]);
+  });
+
   it("a landing clone's dialog keeps its held form through the exit", async () => {
     const { input } = renderScreen();
     press(input);
@@ -1114,6 +1208,19 @@ describe("Explore's clone dialog without a review", () => {
     await settle();
     expect(toastError).toHaveBeenCalledWith(failure);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("its Choose… sits directly in the destination row", async () => {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ExploreCloneDialog
+          target={{ provider: "github", cloneUrl: URL_, name: "widgets" }}
+          onOpenChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(button("Choose…").parentElement).toHaveClass("flex", "items-end");
   });
 
   it("its exit keeps the repository's name and the destination line", async () => {

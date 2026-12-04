@@ -819,14 +819,15 @@ rather than thinning the board silently. Open an issue or pull request
 straight from its card, or press **Space** for a **details peek**: its title,
 what it is, and when it was opened, joined this board, and last changed,
 without leaving the columns. A card from another repository opens in the app
-too when a clone of that repository is among your repositories: GitDesktop
-switches to it (a pull request lands in the worktree that has its branch,
-when there is one), and a card from the other side of a fork switches sides.
-The card menu names where each open is meant to land (**Open in** the repository,
-**Open in Upstream** or **Open in Fork**) and always offers **Open on GitHub**
-as well. **Go back** (`Alt`+`←`, `⌘`+`[` on macOS, or the mouse's back
-button) returns you to the board on the same project, view and card, even
-when the item opened in another repository.
+too when a clone of that repository is among your repositories (a clone of
+your fork counts when its `upstream` remote points at that repository):
+GitDesktop switches to it (a pull request lands in the worktree that has its
+branch, when there is one), and a card from the other side of a fork switches
+sides. The card menu names where each open is meant to land (**Open in** the
+repository, **Open in Upstream** or **Open in Fork**) and always offers
+**Open on GitHub** as well. **Go back** (`Alt`+`←`, `⌘`+`[` on macOS, or the
+mouse's back button) returns you to the board on the same project, view and
+card, even when the item opened in another repository.
 Page through a large board with **Load more**, and move around the whole
 thing from the keyboard. **Add item** puts work on the board without a trip to
 the browser: search this repository's issues and pull requests and add several

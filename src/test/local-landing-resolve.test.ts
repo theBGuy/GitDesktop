@@ -158,6 +158,20 @@ describe("resolveLocalLanding", () => {
     expect(worktrees).not.toHaveBeenCalled();
   });
 
+  it("R2: a budget the caller already spent checks no folder", async () => {
+    const state: { result?: LocalLanding } = {};
+    void resolveLocalLanding(PR, asMatches([recent("C:/a")]), {
+      preferWorktree: true,
+      superseded: () => false,
+      deadline: Date.now(),
+    }).then((r) => {
+      state.result = r;
+    });
+    await vi.advanceTimersByTimeAsync(LOCAL_LANDING_BUDGET_MS);
+    expect(validate).not.toHaveBeenCalled();
+    expect(state.result).toEqual({ kind: "browser", reason: "unproven" });
+  });
+
   it("R2: a first-check timeout never tries the next candidate", async () => {
     validate.mockImplementation(() => never());
     expect(await settle(PR, [recent("C:/a"), recent("C:/b")])).toEqual({

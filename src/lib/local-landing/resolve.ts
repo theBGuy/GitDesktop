@@ -331,6 +331,9 @@ async function resolveLanding(
   const { superseded } = opts;
   if (candidates.length === 0)
     return { kind: "browser", reason: "no-candidate" };
+  // A budget the caller's earlier reads already spent leaves no time to use a
+  // folder check's answer: start no new filesystem work.
+  if (Date.now() >= deadline) return { kind: "browser", reason: "unproven" };
   // Recents outlive deleted and moved clones, so the first candidate's folder
   // is checked before anything is read from it. A timeout is no evidence of a
   // stale path, and it has spent the budget every later leg needs.

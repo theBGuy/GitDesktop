@@ -1190,7 +1190,7 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (`match.ts`). A My work pull request with no match on any side is a clone
   offer: its clones in flight live in `review-clones.ts`, keyed by repository
   and read in render through `useReviewClonesInFlight`, and a finished clone
-  writes its recents row's owners and re-reads settings, holds that key until
+  writes its recents row's owners, re-reads settings, and holds that key until
   its landing is decided. While nothing superseded the open (its dialog not
   dismissed, no newer open) and its origin proves to be the item's
   (`originProven`), it lands through ONE `openPr` whose `beforeSelect` writes
