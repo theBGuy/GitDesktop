@@ -753,7 +753,7 @@ const yTicks = () =>
   ].map((t) => Number(t.textContent?.replace(/,/g, "")));
 
 describe("Star history: an unknown count", () => {
-  let restoreChartSize: () => void;
+  let restoreChartSize: () => void = () => undefined;
   beforeEach(() => {
     restoreChartSize = mockChartSize();
   });

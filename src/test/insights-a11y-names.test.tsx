@@ -67,7 +67,7 @@ vi.mock("@/lib/git/queries", async (importOriginal) => {
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
-let restoreChartSize: () => void;
+let restoreChartSize: () => void = () => undefined;
 beforeEach(() => {
   restoreChartSize = mockChartSize();
 });
