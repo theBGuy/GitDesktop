@@ -5343,6 +5343,18 @@ mod tests {
             "a second stdout, which would win",
             "null stdout",
         );
+        flips_on(
+            true,
+            &login_text.replacen(
+                "let Some(status) = probe_exit(",
+                "macro_rules! reset {\n        ($c:expr) => {\n            \
+                 $c.stdout(std::io::stdout());\n        };\n    }\n    \
+                 reset!(cmd);\n    let Some(status) = probe_exit(",
+                1,
+            ),
+            "a second stdout in a local macro",
+            "null stdout",
+        );
         for (clause, stmt) in [
             ("Stdio::piped", "let _ = Stdio::piped()"),
             ("Stdio::inherit", "let _ = Stdio::inherit()"),

@@ -1161,6 +1161,19 @@ mod tests {
             1,
         );
         flips_full(&doubled, "a second map", "four hedges");
+        let spawn =
+            "    mutation_result(run_gh(Some(repo_path), args, GH_NETWORK_TIMEOUT).await)\n}";
+        let in_macro = full.replacen(
+            spawn,
+            &format!(
+                "    macro_rules! hedged {{\n        ($r:expr) => {{\n            \
+                 $r.map_err(|e| timed_out_write(e, \"GitHub\", LandedWrite::Changed))\n        \
+                 }};\n    }}\n    hedged!({})\n}}",
+                spawn.trim_start().trim_end_matches("\n}")
+            ),
+            1,
+        );
+        flips_full(&in_macro, "a hedge in a local macro", "four hedges");
         let reused = full.replacen(
             "fn discussion_scope_error(",
             "fn x() { let _ = discussion_write_error; }\nfn discussion_scope_error(",

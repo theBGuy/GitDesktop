@@ -8033,6 +8033,11 @@ mod attach_tests {
         let rebinding = "no `e` rebinding before the wrap";
         for (first, clause) in [
             ("return Err(e);", "no `return` before the wrap"),
+            (
+                "macro_rules! bail { ($err:expr) => { return Err($err) }; } \
+                 if !landed.is_empty() { bail!(e); }",
+                "no `return` before the wrap",
+            ),
             ("let e = AppError::Glab(e.to_string());", rebinding),
             ("let mut e = e;", rebinding),
         ] {

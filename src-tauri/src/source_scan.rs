@@ -260,8 +260,9 @@ impl<'ast> Visit<'ast> for FnItems {
 }
 
 /// The text of the first fn item named `name` (the one whose `fn` comes first), comment
-/// text removed: a line left with only white space is dropped, and one that kept code loses
-/// its trailing white space. A line that starts inside a literal and is led by `//` is
+/// text removed: a line left with only white space is dropped, one that kept code loses
+/// its trailing white space, and a comment both of whose neighbours are code becomes one
+/// space. A line that starts inside a literal and is led by `//` is
 /// dropped too when the literal goes on past it; when the literal closes on it, the bytes
 /// before its closing quote turn to spaces, so the text still parses. It runs from the
 /// `fn` keyword to just before the body's `}` (before that close's line when only white
@@ -312,11 +313,24 @@ fn carve(file: &str, source: &str, name: &str) -> Result<String, String> {
             lines.push(line.to_string());
             continue;
         }
-        let kept: String = line
-            .char_indices()
-            .filter(|&(k, _)| lexed.class(range.start + k) != Lex::Comment)
-            .map(|(_, c)| c)
-            .collect();
+        // A dropped comment between two tokens that touch it leaves one space, so
+        // `return/* c */Err(e)` never reads as `returnErr(e)`; a spaced comment adds none.
+        let mut kept = String::with_capacity(line.len());
+        let mut dropped = false;
+        for (k, c) in line.char_indices() {
+            if lexed.class(range.start + k) == Lex::Comment {
+                dropped = true;
+                continue;
+            }
+            if dropped
+                && !c.is_whitespace()
+                && kept.chars().next_back().is_some_and(|p| !p.is_whitespace())
+            {
+                kept.push(' ');
+            }
+            dropped = false;
+            kept.push(c);
+        }
         if !kept.trim().is_empty() {
             lines.push(kept.trim_end().to_string());
         }
@@ -1853,7 +1867,7 @@ impl Walk<'_> {
             syn::Stmt::Macro(stmt) => {
                 let id = self.add(Kind::Stmt, span_of(stmt), Some(block));
                 self.nodes[id].semi = stmt.semi_token.is_some();
-                self.nodes[id].expr = self.mac(&stmt.mac, Some(id));
+                self.nodes[id].expr = Some(self.mac(&stmt.mac, Some(id)));
                 id
             }
             syn::Stmt::Item(item) => {
@@ -2074,19 +2088,19 @@ impl Walk<'_> {
         }));
     }
 
-    /// A Macro node; `macro_rules!` definitions yield none.
-    fn mac(&mut self, mac: &syn::Macro, parent: Option<usize>) -> Option<usize> {
-        if mac.path.is_ident("macro_rules") {
-            return None;
-        }
+    /// A Macro node, a `macro_rules!` definition's included.
+    fn mac(&mut self, mac: &syn::Macro, parent: Option<usize>) -> usize {
         let id = self.add(Kind::Macro, span_of(mac), parent);
         self.mac_input(id, path_text(&mac.path), mac.tokens.clone());
-        Some(id)
+        id
     }
 
     /// Reads a macro's input by its tier, `stringify!`'s never. A format-family macro read
     /// as expressions yields the inline captures of its format string: the argument at its
     /// format position, when that is a string literal (never a 2015-style `panic!(x)`).
+    /// A `macro_rules!` definition's rules are always read by token shape, so the calls,
+    /// method calls, fields, jumps and `?`s its transcribers spell are nodes under it, as a
+    /// text search over the definition would find them; metavariables read as paths.
     fn mac_input(&mut self, id: usize, path: String, input: TokenStream) {
         let name: Rc<str> = path.rsplit("::").next().unwrap_or_default().into();
         self.nodes[id].path = path;
@@ -2098,8 +2112,9 @@ impl Walk<'_> {
             .iter()
             .find(|(format, _)| *format == &*name)
             .map(|&(_, at)| at);
+        let rules = &*name == "macro_rules";
         let outer = (self.seen, self.structured, self.in_macro.replace(name));
-        match macro_exprs(input.clone()) {
+        match macro_exprs(input.clone()).filter(|_| !rules) {
             Some(exprs) => {
                 (self.seen, self.structured) = (Seen::MacroExprs, true);
                 self.nodes[id].input = Some(Input::Exprs);
@@ -2351,9 +2366,9 @@ impl Walk<'_> {
         }
     }
 
-    /// A path starting at `trees[k]`: a Macro when `!` and a group follow, the callee of a
-    /// Call when `(..)` does, else a Path. Returns the index past it and whether it is a
-    /// plain Path.
+    /// A path starting at `trees[k]`: a Macro when `!` and a group follow (`macro_rules!`
+    /// names its definition between them), the callee of a Call when `(..)` does, else a
+    /// Path. Returns the index past it and whether it is a plain Path.
     fn shape_path(&mut self, trees: &[TokenTree], k: usize, parent: usize) -> (usize, bool) {
         let TokenTree::Ident(first) = &trees[k] else {
             unreachable!("a path starts at an identifier")
@@ -2383,17 +2398,15 @@ impl Walk<'_> {
             end = trees[next - 1].span().byte_range().end;
         }
         if is_punct(trees.get(next), '!') {
-            if path == "macro_rules" {
-                return ((next + 3).min(trees.len()), false);
-            }
-            if let Some(TokenTree::Group(input)) = trees.get(next + 1) {
+            let group = next + 1 + usize::from(path == "macro_rules");
+            if let Some(TokenTree::Group(input)) = trees.get(group) {
                 let at = start..input.span().byte_range().end;
                 let id = self.add(Kind::Macro, at, Some(parent));
                 // A refusal in the generics names this path, which mac_input would set only after.
                 self.nodes[id].path = path.clone();
                 self.turbofish_parts(trees, &fish, id);
                 self.mac_input(id, path, input.stream());
-                return (next + 2, false);
+                return (group + 1, false);
             }
         }
         if let Some(TokenTree::Group(args)) = trees.get(next) {
@@ -4940,6 +4953,36 @@ fn planted() {}
         assert_eq!(msg, "b: line 1: not one fn but 2 items");
     }
 
+    /// A block comment flush against code on both sides carves to one space, so the
+    /// tokens around it stay apart; a spaced comment and a quoted `/*` carve as before.
+    #[test]
+    fn carves_keep_tokens_apart_across_a_dropped_comment() {
+        let source = "fn f() -> Result<(), i32> {\n    return/* c */Err(1);\n}\n";
+        let carved = fn_text("x.rs", source, "f");
+        assert_eq!(carved, "fn f() -> Result<(), i32> {\n    return Err(1);");
+        let scan = Scan::body("x.rs: f", &carved);
+        assert_eq!(scan.nodes().kind(Kind::Return).len(), 1);
+        assert_eq!(scan.calls("Err").len(), 1);
+
+        let source =
+            "fn f(flag: bool) -> i32 {\n    match/* note */flag { true => 1, false => 0 }\n}\n";
+        let carved = fn_text("x.rs", source, "f");
+        assert!(carved.contains("match flag {"), "{carved}");
+        let scan = Scan::body("x.rs: f", &carved);
+        assert_eq!(scan.nodes().kind(Kind::Match).len(), 1);
+
+        let carved = fn_text("x.rs", "fn f() {\n    m!(a/**/b);\n}\n", "f");
+        assert_eq!(carved, "fn f() {\n    m!(a b);");
+
+        let carved = fn_text("x.rs", "fn f() {\n    g( /* c */ 1);\n}\n", "f");
+        assert_eq!(carved, "fn f() {\n    g(  1);");
+        let carved = fn_text("x.rs", "fn f() {\n    /* lead */g(1); // tail\n}\n", "f");
+        assert_eq!(carved, "fn f() {\n    g(1);");
+
+        let carved = fn_text("x.rs", "fn f() {\n    g(\"a/*b*/c\");\n}\n", "f");
+        assert_eq!(carved, "fn f() {\n    g(\"a/*b*/c\");");
+    }
+
     /// `of_fn` scans the fn's raw text from the index, comments kept, so every literal's
     /// value is exact; its refusals keep `fn_text`'s wording.
     #[test]
@@ -6156,8 +6199,49 @@ fn planted() {}
         assert_eq!(scan.calls("h").expect_one().seen(), Seen::MacroTokens);
     }
 
+    /// A `macro_rules!` definition, at module level or in a fn, is a Macro node whose rules
+    /// are read by token shape: a call, a method call, a `return` and a `?` in a transcriber
+    /// are each a node under it, and a transcriber that parses as a block is walked as one.
+    #[test]
+    fn macro_rules_bodies_are_read_by_token_shape() {
+        let text = "macro_rules! top {\n    ($x:expr) => { top_call($x) };\n}\n\
+                    fn f() {\n    macro_rules! local {\n        ($c:expr) => {\n            \
+                    $c.reset(io());\n            return Err($c.fail()?);\n        };\n        \
+                    () => { g()? };\n    }\n    local!(cmd);\n}\n";
+        let scan = Scan::file("rules", text);
+        let f = scan.nodes().kind(Kind::Fn).expect_one();
+        let rules = scan.macros("macro_rules");
+        assert_eq!(rules.len(), 2);
+        let local = rules.within(&f).expect_one();
+        let top = scan.calls("top_call").expect_one();
+        assert_eq!(
+            (top.seen(), top.in_macro()),
+            (Seen::MacroTokens, Some("macro_rules"))
+        );
+        assert!(top.at().end < f.at().start);
+        for node in [
+            scan.calls("io").expect_one(),
+            scan.methods("reset").expect_one(),
+            scan.methods("fail").expect_one(),
+            scan.nodes().kind(Kind::Return).expect_one(),
+        ] {
+            assert_eq!(node.seen(), Seen::MacroTokens, "{}", node.src());
+            assert!(local.at().start <= node.at().start && node.at().end <= local.at().end);
+        }
+        let tries = scan.nodes().kind(Kind::Try).within(&local);
+        assert_eq!(tries.len(), 2);
+        let block = scan.calls("g").expect_one();
+        assert_eq!(block.seen(), Seen::MacroTokens);
+        assert!(block.is("g()"), "{}", block.src());
+        // The block's `?` is structured: its operand reads (a token-shape one's would panic).
+        let tried = tries.filter(|t| t.is("g()?")).expect_one();
+        assert_eq!(tried.expr(), Some(block));
+        assert!(scan.macros("local").expect_one().data().input == Some(Input::Exprs));
+    }
+
     /// Every macro invocation in the crate's sources by name and tier (D10's bound); no file
-    /// refuses, and the crate's own `gl_only!` / `bb_only!` read their input as expressions.
+    /// refuses, the crate's own `gl_only!` / `bb_only!` read their input as expressions, and
+    /// every `macro_rules!` definition its rules by token shape.
     #[test]
     fn macro_census_reads_every_file() {
         let mut sources = Vec::new();
@@ -6223,6 +6307,13 @@ fn planted() {}
         for name in ["gl_only", "bb_only"] {
             assert_eq!(gated(&tally, name), Ok(()), "{name}");
         }
+        // The four production definitions at least (forge/mod.rs, md_to_adf.rs, tracking.rs).
+        let rules: Vec<(&str, usize)> = tally
+            .iter()
+            .filter(|((n, _), _)| n == "macro_rules")
+            .map(|((_, tier), count)| (*tier, *count))
+            .collect();
+        assert!(matches!(rules[..], [("tier 2", n)] if n >= 4), "{rules:?}");
         // Each clause fails first on the macros' own file, edited.
         let forge = include_str!("forge/mod.rs");
         let one = |text: String| tally_of(&[("forge/mod.rs".to_string(), text)]);

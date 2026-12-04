@@ -2641,6 +2641,13 @@ pub(crate) mod tests {
                      Ok(IssueCloseOutcome::Closed(Some(reason)))\n}",
                     "issue.rs: gh_issue_close: expected two `return`s, found 3",
                 ),
+                (
+                    "    Ok(IssueCloseOutcome::Closed(Some(reason)))\n}",
+                    "    macro_rules! done {\n        () => {\n            \
+                     return Ok(IssueCloseOutcome::AlreadyClosed)\n        };\n    }\n    \
+                     done!();\n    Ok(IssueCloseOutcome::Closed(Some(reason)))\n}",
+                    "issue.rs: gh_issue_close: expected two `return`s, found 3",
+                ),
             ],
             pinned,
         );
@@ -2876,6 +2883,13 @@ pub(crate) mod tests {
                     "    Ok(IssueReopenOutcome::Reopened)\n}",
                     "    if false { return Ok(IssueReopenOutcome::AlreadyOpen); }\n    \
                      Ok(IssueReopenOutcome::Reopened)\n}",
+                    "issue.rs: gh_issue_reopen: expected two `return`s, found 3",
+                ),
+                (
+                    "    Ok(IssueReopenOutcome::Reopened)\n}",
+                    "    macro_rules! done {\n        () => {\n            \
+                     return Ok(IssueReopenOutcome::AlreadyOpen)\n        };\n    }\n    \
+                     done!();\n    Ok(IssueReopenOutcome::Reopened)\n}",
                     "issue.rs: gh_issue_reopen: expected two `return`s, found 3",
                 ),
             ],

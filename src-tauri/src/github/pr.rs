@@ -3069,6 +3069,18 @@ mod attach_tests {
             &format!("{name}: an added `?` in the upstream arm must flip"),
         );
         assert_eq!(why, "section 1 holds 2 `?`, want 1", "{name}");
+        let origin = body.rfind(PUSH).expect("the origin push");
+        let pushed = origin + body[origin..].find(".await?;").expect("its `.await?;`") + 8;
+        let in_macro = spliced(
+            &body,
+            pushed..pushed,
+            "\n    macro_rules! read {\n        ($e:expr) => {\n            $e.await?\n        };\n    }\n    \
+             let _pr = read!(gh_pr_view(&head));",
+        );
+        let why = post_push_returns_only_the_create(&Scan::body(name, &in_macro)).expect_err(
+            &format!("{name}: a `?` in a local macro after the origin push must flip"),
+        );
+        assert_eq!(why, "section 2 holds 2 `?`, want 1", "{name}");
         // A fallible conversion inside the returned outcome, spliced at its field's value.
         let failed = scan
             .nodes()

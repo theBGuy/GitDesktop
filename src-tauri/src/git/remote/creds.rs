@@ -1172,6 +1172,9 @@ mod tests {
         let g2b = g2a.replace("let s = \"\n}\n\";", "/*\n}\n*/");
         assert_ne!(g2b, g2a, "g2b changed nothing");
         assert_eq!(unrechecked_pushes("g2b", &g2b), ["x"], "g2b");
+        // g3: a plain-runner call in a local `macro_rules!` body counts.
+        let g3 = "async fn x() {\n    macro_rules! go {\n        ($argv:expr) => {\n            run_git_mutating_with_creds(s, r, &[], $argv, T).await\n        };\n    }\n    go!(&[\"push\", \"o\", \"b\"])\n}\n";
+        assert_eq!(unrechecked_pushes("g3", g3), ["x"], "g3");
         for prefix in [
             "/*\nfn phantom() {}\n*/\n",
             "#[doc = \"\nfn phantom() {}\n\"]\nconst D: () = ();\n",

@@ -12716,6 +12716,15 @@ definitions:
                 "a `?` in the verdict arm",
             ),
             (
+                VERDICT,
+                format!(
+                    "{VERDICT}\n        macro_rules! bail {{\n            ($err:expr) => {{\n                \
+                     return Err($err)\n            }};\n        }}\n        \
+                     if has_summary {{\n            bail!(e);\n        }}"
+                ),
+                "expected one `return` in the verdict arm, found 2",
+            ),
+            (
                 VERDICT_RETURN,
                 VERDICT_RETURN.replace("&landed", "\"\""),
                 "the verdict arm does not return its error through `verdict_step_error`",
@@ -13115,6 +13124,18 @@ definitions:
                 "{what} must flip"
             );
         }
+        let in_macro = pr.replacen(
+            "    created_pr_ref(&reply)",
+            "    macro_rules! read {\n        ($e:expr) => {\n            $e.await?\n        };\n    }\n    \
+             read!(repo_base(repo_path));\n    created_pr_ref(&reply)",
+            1,
+        );
+        assert_ne!(in_macro, pr, "a `?` in a local macro");
+        assert_eq!(
+            led(&Scan::body("bitbucket.rs: create_pr", &in_macro)),
+            Err("a `?` after the wrap".to_string()),
+            "a `?` in a local macro after the wrap must flip"
+        );
         let push = pr.find("run_git_mutating_with_creds_for_branch(").unwrap();
         let at = pr[push..].find(".await?;").unwrap() + push + ".await?;".len();
         let read = spliced(&pr, at..at, "\n    repo_base(repo_path).await?;");
