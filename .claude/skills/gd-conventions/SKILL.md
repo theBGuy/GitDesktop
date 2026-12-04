@@ -1160,13 +1160,34 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **Forge item in a local clone** — opening a forge issue or pull request in
   a local clone of its repository goes through `src/lib/local-landing`: the
   synchronous candidate check (`hasOpenableMatch` / `openableMatches` in
-  `match.ts`, what a menu label may promise) and `resolveLocalLanding`
-  (`resolve.ts`, one `LOCAL_LANDING_BUDGET_MS` budget, the first folder check
-  included, and a non-pruning worktree read), never a copy of the matcher.
+  `match.ts`), whose matches carry a side (`origin`, or `upstream` for a
+  recents row the probe recorded as a fork of the item's repository), and
+  `resolveLocalLanding` (`resolve.ts`, one `LOCAL_LANDING_BUDGET_MS` budget,
+  the first folder check included, a folder check for any later candidate it
+  proves, and a non-pruning worktree read), never a copy of the matcher. Both
+  callers resolve through `resolveAtClick` (`click-proof.ts`), which owns that
+  budget for the whole click: it re-reads a cached cannot-land verdict a fresh
+  `upstream` read can overturn, and lands an upstream-side match only where
+  the view's lens gate holds (forge status cached at any age else fetched,
+  remotes re-read, both started beside the resolver), else in the proven
+  checkout when its gate holds, else the browser. What
+  a row, card or menu label may promise is `openKind` (`open-kind.ts`), over
+  the matches and the fork clones' `upstream` identities
+  (`remote-identity.ts`; a cannot-land line renders only from a read that
+  answered so, its words from `CANNOT_LAND_REASON`). A fork clone the probe
+  recorded is never a clone offer (an unprobed fork recent can still be
+  offered one), and lands only on GitHub, under `landing.side`, which the
+  landing applies as the lens in `beforeSelect`.
   Each caller keeps its own generation, claim, `superseded()` and wait, and
   re-checks `superseded()` after the await before acting on any result, a
   browser one included (My work's `openItem` and the board's `useCardOpen`
   are the instances). The wait's spoken line is `openingStatus` (`match.ts`).
+  A My work pull request with no match on any side is a clone offer: its
+  clones in flight live in `review-clones.ts`, keyed by repository and read
+  in render through `useReviewClonesInFlight`, and a finished clone writes
+  its recents row's owners and re-reads settings, holds that key until its
+  landing is decided, then lands through ONE `openPr` whose `beforeSelect` writes the origin
+  lens (never `openRepo` and then a select).
 - **Same repository on the board** — whether a Projects card's
   `owner/name` is the open repository (or its other fork side) is
   `sameRepoSlug` (`src/features/projects/card-destination.ts`), the folder's

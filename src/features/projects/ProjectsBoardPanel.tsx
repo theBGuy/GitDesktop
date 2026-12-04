@@ -160,6 +160,10 @@ import {
 } from "@/lib/hotkeys/binding";
 import { useEffectiveBindings, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import {
+  forkClonePaths,
+  useRemoteIdentities,
+} from "@/lib/local-landing/remote-identity";
+import {
   OFFLINE_ITEM_REASON,
   pendingItemReason,
   pendingWriteReason,
@@ -1165,6 +1169,22 @@ export function ProjectsBoardPanel({
   const settings = useSettings();
   const saveSettings = useSaveSettings();
   const recents = settings.data?.recentRepos ?? NO_RECENTS;
+  // Fork clones' `upstream` remotes say whether a card on a parent can land in
+  // one; this checkout's origin authority gives a port-less forge host its port.
+  const forkPaths = useMemo(() => forkClonePaths(recents), [recents]);
+  const upstreamOf = useRemoteIdentities(forkPaths, "upstream", active);
+  const ownPath = useMemo(() => [repoPath], [repoPath]);
+  // With no recents no card can land in a clone, so the port is moot.
+  const originOf = useRemoteIdentities(
+    ownPath,
+    "origin",
+    active && recents.length > 0,
+  );
+  const forgeAuthority = originOf(repoPath)?.authority || null;
+  const forkReads = useMemo(
+    () => ({ upstreamOf, forgeAuthority }),
+    [upstreamOf, forgeAuthority],
+  );
   // One object for the menu's labels and the open itself, so the row can't promise
   // a destination the click won't use. Identity-stable: it reaches memoized cards
   // through `openItem`.
@@ -1173,9 +1193,10 @@ export function ProjectsBoardPanel({
       repoSlug,
       otherSide: lensGate ? { lens: otherLens, slug: otherSlug } : null,
       forgeHost: host,
+      ...forkReads,
       recents,
     }),
-    [repoSlug, lensGate, otherLens, otherSlug, host, recents],
+    [repoSlug, lensGate, otherLens, otherSlug, host, recents, forkReads],
   );
 
   const projects = useAvailableProjects(repoPath, canRead, lens);

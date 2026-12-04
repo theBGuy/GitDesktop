@@ -3,12 +3,24 @@
  * rows say. Pure: no React, no store, no IPC, so the labels and the open read
  * one classification and cannot promise a destination the open won't use.
  */
-import type { BoardItem, BoardItemContent, RemoteLens } from "@/lib/git/types";
+import type {
+  BoardItem,
+  BoardItemContent,
+  RemoteLens,
+  RepoOrigin,
+} from "@/lib/git/types";
 import {
   type LocalLandingTarget,
+  type LocalMatch,
   openableMatches,
   urlAuthority,
 } from "@/lib/local-landing/match";
+import {
+  CANNOT_LAND_REASON,
+  type CannotLand,
+  isCannotLand,
+  openKind,
+} from "@/lib/local-landing/open-kind";
 import type { RecentRepo } from "@/lib/settings/api";
 
 /** A card the app can open: an issue or a pull request. */
@@ -26,13 +38,17 @@ export interface CardOpenContext {
   /** The open repository's forge host (`forge_status.host`). */
   forgeHost: string;
   recents: readonly RecentRepo[];
+  /** A fork clone's `upstream` identity by path; undefined until its read answers. */
+  upstreamOf: (path: string) => RepoOrigin | undefined;
+  /** The open repository's origin web authority (host[:port]); null until its read answers. */
+  forgeAuthority: string | null;
 }
 
 type CardDestination =
   | { kind: "here" }
   | { kind: "lens"; lens: RemoteLens }
-  | { kind: "clone"; target: LocalLandingTarget; candidates: RecentRepo[] }
-  | { kind: "browser" };
+  | { kind: "clone"; target: LocalLandingTarget; candidates: LocalMatch[] }
+  | { kind: "browser"; reason?: CannotLand };
 
 /** The one spelling of each fork side, shared by the menu row and the spoken
  *  arrival so the two cannot drift; the switcher's own words. */
@@ -57,22 +73,34 @@ export function sameRepoSlug(a: string, b: string): boolean {
  * The resolver's target for a card, or null when it can't be proven: a slug
  * that isn't exactly `owner/name`, or a forge host that won't parse. `host`
  * drops any port (the spelling the origin read and recents store) while
- * `authority` keeps it, so a port-less forge host over a ported origin fails
- * the proof and the card takes the browser.
+ * `authority` keeps it. A port-less forge host takes the open repository's
+ * origin web authority (`forgeAuthority`) when that names the same host, since
+ * the forge host can omit the port the instance's web UI lives on; a forge host
+ * that spells its own port keeps it.
  */
 export function cardLandingTarget(
   content: OpenableContent,
   forgeHost: string,
+  forgeAuthority: string | null = null,
 ): LocalLandingTarget | null {
   const parts = content.repoNameWithOwner.split("/");
   if (parts.length !== 2 || parts[0] === "" || parts[1] === "") return null;
   const url = `https://${forgeHost}`;
-  const authority = urlAuthority(url);
-  if (authority === null) return null;
+  const forgeOwn = urlAuthority(url);
+  if (forgeOwn === null) return null;
+  const host = new URL(url).hostname.toLowerCase();
+  const ported =
+    forgeAuthority && forgeOwn === host
+      ? urlAuthority(`https://${forgeAuthority}`)
+      : null;
+  const authority =
+    ported !== null && new URL(`https://${ported}`).hostname === host
+      ? ported
+      : forgeOwn;
   return {
     // The board reads projects only on GitHub.
     provider: "github",
-    host: new URL(url).hostname.toLowerCase(),
+    host,
     authority,
     repoOwner: parts[0],
     repoName: parts[1],
@@ -102,11 +130,14 @@ export function cardDestination(
     sameRepoSlug(content.repoNameWithOwner, other.slug)
   )
     return { kind: "lens", lens: other.lens };
-  const target = cardLandingTarget(content, ctx.forgeHost);
+  const target = cardLandingTarget(content, ctx.forgeHost, ctx.forgeAuthority);
   if (target === null) return { kind: "browser" };
   const candidates = openableMatches(target, ctx.recents);
-  if (candidates.length === 0) return { kind: "browser" };
-  return { kind: "clone", target, candidates };
+  // The board offers no clone: a card with no match takes the browser.
+  const kind = openKind(target, candidates, ctx.upstreamOf);
+  if (kind === "local") return { kind: "clone", target, candidates };
+  if (isCannotLand(kind)) return { kind: "browser", reason: kind };
+  return { kind: "browser" };
 }
 
 /** `https://${forgeHost}/${repoNameWithOwner}/${"issues" | "pull"}/${number}` */
@@ -128,13 +159,16 @@ function primaryLabel(destination: CardDestination): string {
     case "clone":
       return `Open in ${destination.target.repoName}`;
     case "browser":
-      return OPEN_ON_WEB;
+      // A reason rides the label: the house form for a menu row.
+      return destination.reason === undefined
+        ? OPEN_ON_WEB
+        : `${OPEN_ON_WEB} (${CANNOT_LAND_REASON[destination.reason]})`;
   }
 }
 
 /** The card menu's Open rows, or null where the menu carries none: a draft
  *  opens its notes from the card itself, and a redacted item has no
- *  destination. `secondary` is null when `primary` is "Open on GitHub". */
+ *  destination. `secondary` is null when `primary` already opens the web. */
 export function openRowLabels(
   item: BoardItem | undefined,
   ctx: CardOpenContext,
@@ -145,8 +179,11 @@ export function openRowLabels(
     (content.kind !== "issue" && content.kind !== "pullRequest")
   )
     return null;
-  const primary = primaryLabel(cardDestination(content, ctx));
-  return { primary, secondary: primary === OPEN_ON_WEB ? null : OPEN_ON_WEB };
+  const destination = cardDestination(content, ctx);
+  return {
+    primary: primaryLabel(destination),
+    secondary: destination.kind === "browser" ? null : OPEN_ON_WEB,
+  };
 }
 
 /** "Opened in <repoName>" */

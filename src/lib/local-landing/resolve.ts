@@ -15,17 +15,18 @@ import type {
   RepoOrigin,
 } from "@/lib/git/types";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
-import type { RecentRepo } from "@/lib/settings/api";
-import { asForgeProvider, type LocalLandingTarget } from "./match";
+import { LOCAL_LANDING_BUDGET_MS, withDeadline } from "./deadline";
+import {
+  asForgeProvider,
+  type LocalLandingTarget,
+  type LocalMatch,
+  type LocalMatchSide,
+} from "./match";
 
-/** One budget for the whole resolve, the first folder check included. Opening
- *  must stay a keypress-fast action and any leg can block for seconds (a stalled
- *  network mount, a slow forge), so legs that spend the budget leave nothing for
- *  later ones, which fall back to the safe landing. */
-export const LOCAL_LANDING_BUDGET_MS = 1500;
+export { LOCAL_LANDING_BUDGET_MS } from "./deadline";
 
 export type LocalLanding =
-  | { kind: "local"; path: string; name: string }
+  | { kind: "local"; path: string; name: string; side: LocalMatchSide }
   | { kind: "browser"; reason: "no-candidate" | "unproven" }
   | { kind: "browser"; reason: "stale"; path: string; error: unknown }
   | { kind: "superseded" };
@@ -36,25 +37,15 @@ export interface LocalLandingOptions {
   preferWorktree: boolean;
   /** The caller's own supersession test, read after every await. */
   superseded: () => boolean;
-}
-
-/** Resolves `work` against what's left of `deadline`, answering `fallback` on
- *  both rejection and expiry: the caller treats slow and broken alike. */
-function withDeadline<T>(
-  work: Promise<T>,
-  deadline: number,
-  fallback: T,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    work.catch(() => fallback),
-    new Promise<T>((resolve) => {
-      timer = setTimeout(
-        () => resolve(fallback),
-        Math.max(0, deadline - Date.now()),
-      );
-    }),
-  ]).finally(() => clearTimeout(timer));
+  /** The open's deadline when the caller's click-time reads already spend from
+   *  it; a fresh budget otherwise. */
+  deadline?: number;
+  /** Told the candidate the proof settled on, before any worktree leg runs. */
+  onProven?: (match: LocalMatch) => void;
+  /** Told each checkout the open may move to (the main workspace, a worktree
+   *  holding the PR's head) once it validated, in the spelling a landing there
+   *  carries, so the caller can start that checkout's reads ahead of the answer. */
+  onLandingPath?: (path: string) => void;
 }
 
 type Raced =
@@ -140,25 +131,108 @@ async function originMatches(
   );
 }
 
+/** {@link originMatches} under a fresh budget, for a checkout the open made
+ *  itself (a review clone): its origin is the item's repository, or the open
+ *  takes the browser. */
+export function originProven(
+  target: LocalLandingTarget,
+  repoPath: string,
+): Promise<boolean> {
+  return originMatches(
+    target,
+    repoPath,
+    Date.now() + LOCAL_LANDING_BUDGET_MS,
+  ).catch(() => false);
+}
+
+/** Whether a fork clone at `repoPath` reaches the target as its parent: its
+ *  `upstream` remote names the target's repository on the target's instance,
+ *  and its origin sits on that same instance too, since upstream-lens reads
+ *  ride origin's gh host. GitHub only: the Upstream view is a GitHub lens.
+ *  Both reads share the deadline, and every unknown answers null. A proof
+ *  answers the origin's path (the fork; empty when unread), the repository a
+ *  PR head must live in for a local branch of this clone to be it. */
+async function upstreamMatches(
+  target: LocalLandingTarget,
+  repoPath: string,
+  deadline: number,
+): Promise<string | null> {
+  const authority = target.authority;
+  if (target.provider !== "github" || authority === null) return null;
+  const [origin, upstream] = await Promise.all([
+    withDeadline<RepoOrigin | null>(repoOriginPath(repoPath), deadline, null),
+    withDeadline<RepoOrigin | null>(
+      repoOriginPath(repoPath, "upstream"),
+      deadline,
+      null,
+    ),
+  ]);
+  if (
+    origin === null ||
+    upstream === null ||
+    origin.host === "" ||
+    origin.authority === "" ||
+    upstream.host === "" ||
+    upstream.authority === "" ||
+    upstream.path === ""
+  ) {
+    return null;
+  }
+  const host = target.host.toLowerCase();
+  const proved =
+    origin.provider === "github" &&
+    origin.host.toLowerCase() === host &&
+    origin.authority.toLowerCase() === authority &&
+    upstream.path.toLowerCase() === target.repoFullName.toLowerCase() &&
+    upstream.host.toLowerCase() === host &&
+    upstream.authority.toLowerCase() === authority;
+  return proved ? origin.path : null;
+}
+
+/** A proven candidate and the repository its PR heads must live in for a local
+ *  branch to be the PR's: the target on the origin side, the fork on the
+ *  upstream side. */
+interface ProvenMatch {
+  match: LocalMatch;
+  headRepo: string;
+}
+
 /**
- * The first candidate whose origin really is the target's repository, else
- * null. Both clones of an ambiguous key can be in recents, so one failed proof
- * says nothing about the rest. Sequential and bounded: an expiry mid-loop stops
- * proving, which the caller treats like any other unproven match, and so does a
- * retired open, which starts no further origin read.
+ * The first candidate whose matched remote really is the target's repository,
+ * else null. Both clones of an ambiguous key can be in recents, so one failed
+ * proof says nothing about the rest. Sequential and bounded: an expiry mid-loop
+ * stops proving, which the caller treats like any other unproven match, and so
+ * does a retired open, which starts no further read. A proven candidate other
+ * than `checked` (the one whose folder the caller already validated) must also
+ * validate in time: a proof can come from the backend's remote-URL cache
+ * without touching the folder. A failed check skips it; an expiry ends the loop.
  */
 async function provenCandidate(
   target: LocalLandingTarget,
-  candidates: readonly RecentRepo[],
+  candidates: readonly LocalMatch[],
+  checked: LocalMatch | null,
   deadline: number,
   superseded: () => boolean,
-): Promise<RecentRepo | null> {
+): Promise<ProvenMatch | null> {
   for (const candidate of candidates) {
     if (superseded()) return null;
     // A spent budget would race git against a zero-length timeout and discard
     // the result — stop rather than spawn one per remaining candidate.
     if (Date.now() >= deadline) return null;
-    if (await originMatches(target, candidate.path, deadline)) return candidate;
+    const path = candidate.recent.path;
+    let headRepo: string | null = null;
+    if (candidate.side === "upstream") {
+      headRepo = await upstreamMatches(target, path, deadline);
+    } else if (await originMatches(target, path, deadline)) {
+      headRepo = target.repoFullName;
+    }
+    if (headRepo === null) continue;
+    const proven = { match: candidate, headRepo };
+    if (candidate === checked) return proven;
+    if (superseded()) return null;
+    const folder = await raceDeadline(validateRepo(path), deadline);
+    if (folder.kind === "timeout") return null;
+    if (folder.kind === "value") return proven;
   }
   return null;
 }
@@ -191,25 +265,29 @@ async function branchWorktreeOf(
   worktrees: UserWorktree[],
   repoPath: string,
   provider: ForgeProvider,
+  proven: ProvenMatch,
   deadline: number,
 ): Promise<string | null> {
   const candidates = worktrees.filter((w) => w.branch !== "");
-  if (candidates.length === 0) return null;
+  if (candidates.length === 0 || proven.headRepo === "") return null;
   // A spent budget would race the forge CLI against a zero-length timeout and
   // discard the result — don't spawn the process at all.
   if (Date.now() >= deadline) return null;
+  // A fork clone's origin numbers its own PRs: the parent's number is read
+  // through the upstream lens.
   const head = await withDeadline<PrHeadRef | null>(
-    forgePrHeadRef(provider, repoPath, target.number),
+    proven.match.side === "upstream"
+      ? forgePrHeadRef(provider, repoPath, target.number, "upstream")
+      : forgePrHeadRef(provider, repoPath, target.number),
     deadline,
     null,
   );
-  // A fork PR's head branch lives in another repository, where the same branch
-  // name routinely exists locally too: only a head slug matching the target's
-  // repo proves a local branch IS the PR's.
+  // Branch names repeat across forks: only a head living in the clone's own
+  // origin repository proves a local branch IS the PR's.
   if (
     !head ||
     head.headRefName === "" ||
-    head.headRepoFullName.toLowerCase() !== target.repoFullName.toLowerCase()
+    head.headRepoFullName.toLowerCase() !== proven.headRepo.toLowerCase()
   ) {
     return null;
   }
@@ -221,7 +299,7 @@ async function branchWorktreeOf(
  *  in recents order. */
 export async function resolveLocalLanding(
   target: LocalLandingTarget,
-  candidates: readonly RecentRepo[],
+  candidates: readonly LocalMatch[],
   opts: LocalLandingOptions,
 ): Promise<LocalLanding> {
   // Callers `void` the open, so a throw (an IPC answer of an unexpected shape)
@@ -242,19 +320,22 @@ export async function resolveLocalLanding(
 
 async function resolveLanding(
   target: LocalLandingTarget,
-  candidates: readonly RecentRepo[],
+  candidates: readonly LocalMatch[],
   opts: LocalLandingOptions,
 ): Promise<LocalLanding> {
   // Taken before the first IPC, so the folder check below spends the same
   // budget as every later leg.
-  const deadline = Date.now() + LOCAL_LANDING_BUDGET_MS;
+  const deadline = opts.deadline ?? Date.now() + LOCAL_LANDING_BUDGET_MS;
   const { superseded } = opts;
   if (candidates.length === 0)
     return { kind: "browser", reason: "no-candidate" };
   // Recents outlive deleted and moved clones, so the first candidate's folder
   // is checked before anything is read from it. A timeout is no evidence of a
   // stale path, and it has spent the budget every later leg needs.
-  const first = await raceDeadline(validateRepo(candidates[0].path), deadline);
+  const first = await raceDeadline(
+    validateRepo(candidates[0].recent.path),
+    deadline,
+  );
   if (superseded()) return { kind: "superseded" };
   if (first.kind === "timeout") return { kind: "browser", reason: "unproven" };
   // A first candidate whose folder check errored ends a single-candidate open
@@ -265,20 +346,24 @@ async function resolveLanding(
     return {
       kind: "browser",
       reason: "stale",
-      path: candidates[0].path,
+      path: candidates[0].recent.path,
       error: first.error,
     };
   }
   // Which candidate really is the target's is settled first in the budget,
   // ahead of the optional worktree legs, which may spend the rest of it.
-  const proven = await provenCandidate(
+  const found = await provenCandidate(
     target,
     first.kind === "error" ? candidates.slice(1) : candidates,
+    first.kind === "error" ? null : candidates[0],
     deadline,
     superseded,
   );
   if (superseded()) return { kind: "superseded" };
-  if (!proven) return { kind: "browser", reason: "unproven" };
+  if (!found) return { kind: "browser", reason: "unproven" };
+  opts.onProven?.(found.match);
+  const proven = found.match.recent;
+  const side = found.match.side;
   // Listed once and shared by both preferences. Never pruned: an open must not
   // mutate another repository's worktree records.
   const worktrees = await withDeadline(
@@ -300,6 +385,7 @@ async function resolveLanding(
   if (mainPath) {
     landing = await resolveTarget(mainPath, deadline);
     if (superseded()) return { kind: "superseded" };
+    if (landing) opts.onLandingPath?.(landing.path);
   }
   if (lookupCanMove && target.isPullRequest && opts.preferWorktree) {
     // `providerAgrees` already dropped candidates whose stored provider
@@ -309,6 +395,7 @@ async function resolveLanding(
       worktrees,
       proven.path,
       asForgeProvider(proven.provider) ?? target.provider,
+      found,
       deadline,
     );
     if (superseded()) return { kind: "superseded" };
@@ -320,10 +407,24 @@ async function resolveLanding(
       const branchTarget = await resolveTarget(branch, deadline);
       if (superseded()) return { kind: "superseded" };
       // A branch that won't validate keeps whatever landing is already held.
-      if (branchTarget) landing = branchTarget;
+      if (branchTarget) {
+        landing = branchTarget;
+        opts.onLandingPath?.(branchTarget.path);
+      }
     }
   }
+  // A move off the proven checkout (its main workspace, a worktree) lands only
+  // where the same side's proof holds too: a linked worktree can carry its own
+  // remotes config. A failed or late proof keeps the proven checkout.
+  if (landing && normPath(landing.path) !== normPath(proven.path)) {
+    const holds =
+      side === "upstream"
+        ? (await upstreamMatches(target, landing.path, deadline)) !== null
+        : await originMatches(target, landing.path, deadline);
+    if (superseded()) return { kind: "superseded" };
+    if (!holds) landing = null;
+  }
   return landing
-    ? { kind: "local", path: landing.path, name: landing.name }
-    : { kind: "local", path: proven.path, name: proven.name };
+    ? { kind: "local", path: landing.path, name: landing.name, side }
+    : { kind: "local", path: proven.path, name: proven.name, side };
 }

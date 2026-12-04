@@ -375,24 +375,26 @@ describe("My work rows", () => {
 
   describe("D: one multi-click gesture opens a row once", () => {
     const remote = item("widgets", 12, true, "2026-01-02T00:00:00Z");
+    // The browser-only rows are issues: a pull request with no clone offers one.
+    const issue = item("widgets", 12, false, "2026-01-02T00:00:00Z");
 
     it("a double click on a browser-only row opens one page", async () => {
-      data.items = [remote];
+      data.items = [issue];
       data.recents = [];
       renderScreen();
-      fireEvent.click(rowOf(remote), { detail: 1 });
-      fireEvent.click(rowOf(remote), { detail: 2 });
+      fireEvent.click(rowOf(issue), { detail: 1 });
+      fireEvent.click(rowOf(issue), { detail: 2 });
       await advance(0);
       expect(opened).toHaveBeenCalledTimes(1);
-      expect(opened).toHaveBeenCalledWith(remote.url);
+      expect(opened).toHaveBeenCalledWith(issue.url);
     });
 
     it("a triple click on a browser-only row opens one page", async () => {
-      data.items = [remote];
+      data.items = [issue];
       data.recents = [];
       renderScreen();
       for (const detail of [1, 2, 3]) {
-        fireEvent.click(rowOf(remote), { detail });
+        fireEvent.click(rowOf(issue), { detail });
       }
       await advance(0);
       expect(opened).toHaveBeenCalledTimes(1);
@@ -413,13 +415,13 @@ describe("My work rows", () => {
       ["a single click", 1],
       ["a keyboard-synthesized click", 0],
     ] as const)("%s opens once", async (_label, detail) => {
-      data.items = [remote];
+      data.items = [issue];
       data.recents = [];
       renderScreen();
-      fireEvent.click(rowOf(remote), { detail });
+      fireEvent.click(rowOf(issue), { detail });
       await advance(0);
       expect(opened).toHaveBeenCalledTimes(1);
-      expect(opened).toHaveBeenCalledWith(remote.url);
+      expect(opened).toHaveBeenCalledWith(issue.url);
     });
 
     it("a shift-click still opens the main workspace", async () => {
@@ -462,14 +464,56 @@ describe("My work rows", () => {
     });
 
     it("Enter on the filter box still opens", async () => {
-      data.items = [remote];
+      data.items = [issue];
       data.recents = [];
       const input = renderScreen();
       fireEvent.keyDown(input, { key: "ArrowDown" });
       fireEvent.keyDown(input, { key: "Enter" });
       await advance(0);
       expect(opened).toHaveBeenCalledTimes(1);
-      expect(opened).toHaveBeenCalledWith(remote.url);
+      expect(opened).toHaveBeenCalledWith(issue.url);
     });
+
+    // A pull request with no clone offers one: every press opens ONE dialog
+    // and no browser page.
+    it.each([
+      [
+        "Enter",
+        (input: HTMLElement) => {
+          fireEvent.keyDown(input, { key: "ArrowDown" });
+          fireEvent.keyDown(input, { key: "Enter" });
+        },
+      ],
+      [
+        "a held Enter",
+        (input: HTMLElement) => {
+          fireEvent.keyDown(input, { key: "ArrowDown" });
+          fireEvent.keyDown(input, { key: "Enter" });
+          fireEvent.keyDown(input, { key: "Enter", repeat: true });
+          fireEvent.keyDown(input, { key: "Enter", repeat: true });
+        },
+      ],
+      ["a click", () => fireEvent.click(rowOf(remote), { detail: 1 })],
+      [
+        "a double click",
+        () => {
+          fireEvent.click(rowOf(remote), { detail: 1 });
+          fireEvent.click(rowOf(remote), { detail: 2 });
+        },
+      ],
+    ] as const)(
+      "%s on a pull request with no clone opens one dialog",
+      async (_label, pressRow) => {
+        data.items = [remote];
+        data.recents = [];
+        const input = renderScreen();
+        pressRow(input);
+        await advance(0);
+        expect(screen.getAllByRole("dialog")).toHaveLength(1);
+        expect(screen.getByText("Clone to review")).toBeInTheDocument();
+        expect(opened).not.toHaveBeenCalled();
+        expect(validate).not.toHaveBeenCalled();
+      },
+    );
   });
 });

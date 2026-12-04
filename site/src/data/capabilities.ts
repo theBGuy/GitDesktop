@@ -597,6 +597,12 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
+      "Clone to review — open a pull request from My work with no local clone: clone its repository and land on the request",
+    ai: false,
+  },
+  {
+    group: "Repository & workspace",
+    label:
       "Update a fork from its upstream — fetch, then fast-forward or merge",
   },
   {

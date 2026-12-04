@@ -4,6 +4,7 @@ import type { PrHeadRef, RepoInfo, RepoOrigin } from "@/lib/git/types";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
 import {
   type LocalLandingTarget,
+  type LocalMatch,
   openableMatches,
 } from "@/lib/local-landing/match";
 import {
@@ -79,6 +80,11 @@ const canonical = (path: string): RepoInfo => ({
 
 const never = <T>() => new Promise<T>(() => undefined);
 
+/** A bare recent is an origin-side match, the shape every pre-fork case used. */
+type Candidate = RecentRepo | LocalMatch;
+const asMatches = (candidates: readonly Candidate[]): LocalMatch[] =>
+  candidates.map((c) => ("recent" in c ? c : { recent: c, side: "origin" }));
+
 /** Every IPC answers at once: each path validates, every origin proves, no
  *  linked worktrees, no head. Cases override what they exercise. */
 beforeEach(() => {
@@ -97,11 +103,11 @@ afterEach(() => {
  *  and read whether it has answered yet. */
 function start(
   target: LocalLandingTarget,
-  candidates: RecentRepo[],
+  candidates: readonly Candidate[],
   opts: { preferWorktree?: boolean; superseded?: () => boolean } = {},
 ) {
   const state: { result?: LocalLanding; rejected?: unknown } = {};
-  resolveLocalLanding(target, candidates, {
+  resolveLocalLanding(target, asMatches(candidates), {
     preferWorktree: opts.preferWorktree ?? true,
     superseded: opts.superseded ?? (() => false),
   }).then(
@@ -117,7 +123,7 @@ function start(
 
 async function settle(
   target: LocalLandingTarget,
-  candidates: RecentRepo[],
+  candidates: readonly Candidate[],
   opts: { preferWorktree?: boolean; superseded?: () => boolean } = {},
 ) {
   const state = start(target, candidates, opts);
@@ -181,6 +187,7 @@ describe("resolveLocalLanding", () => {
     );
     expect(await settle(PR, [recent("C:/a"), recent("C:/b")])).toEqual({
       kind: "local",
+      side: "origin",
       path: "C:/b",
       name: "b",
     });
@@ -193,6 +200,7 @@ describe("resolveLocalLanding", () => {
     validate.mockRejectedValueOnce({ kind: "notARepo", message: "gone" });
     expect(await settle(PR, [recent("C:/a"), recent("C:/b")])).toEqual({
       kind: "local",
+      side: "origin",
       path: "C:/b",
       name: "b",
     });
@@ -206,7 +214,7 @@ describe("resolveLocalLanding", () => {
     );
     expect(
       await settle(PR, [recent("C:/a"), recent("C:/b"), recent("C:/c")]),
-    ).toEqual({ kind: "local", path: "C:/c", name: "c" });
+    ).toEqual({ kind: "local", side: "origin", path: "C:/c", name: "c" });
     expect(origin.mock.calls.map((c) => c[0])).toEqual(["C:/b", "C:/c"]);
   });
 
@@ -230,6 +238,7 @@ describe("resolveLocalLanding", () => {
   it("R4: two clones that both prove land on the first, with no second origin read", async () => {
     expect(await settle(ISSUE, [recent("C:/a"), recent("C:/b")])).toEqual({
       kind: "local",
+      side: "origin",
       path: "C:/a",
       name: "a",
     });
@@ -257,9 +266,10 @@ describe("resolveLocalLanding", () => {
       recent("C:/a", glRecent),
       recent("C:/b", glRecent),
     ]);
-    expect(candidates.map((r) => r.path)).toEqual(["C:/a", "C:/b"]);
+    expect(candidates.map((m) => m.recent.path)).toEqual(["C:/a", "C:/b"]);
     expect(await settle(gl, candidates)).toEqual({
       kind: "local",
+      side: "origin",
       path: "C:/b",
       name: "b",
     });
@@ -307,6 +317,7 @@ describe("resolveLocalLanding", () => {
     for (const target of [ISSUE, PR]) {
       expect(await settle(target, [recent("C:/wt")])).toEqual({
         kind: "local",
+        side: "origin",
         path: "C:\\main",
         name: "main-validated",
       });
@@ -325,6 +336,7 @@ describe("resolveLocalLanding", () => {
     });
     expect(await settle(PR, [recent("C:/main")])).toEqual({
       kind: "local",
+      side: "origin",
       path: "C:\\feat",
       name: "feat-validated",
     });
@@ -333,15 +345,56 @@ describe("resolveLocalLanding", () => {
     headRef.mockClear();
     expect(
       await settle(PR, [recent("C:/main")], { preferWorktree: false }),
-    ).toEqual({ kind: "local", path: "C:/main", name: "main" });
+    ).toEqual({ kind: "local", side: "origin", path: "C:/main", name: "main" });
     expect(headRef).not.toHaveBeenCalled();
 
     expect(await settle(ISSUE, [recent("C:/main")])).toEqual({
       kind: "local",
+      side: "origin",
       path: "C:/main",
       name: "main",
     });
     expect(headRef).not.toHaveBeenCalled();
+  });
+
+  it("F2: a head's worktree whose remotes prove nothing keeps the proven checkout", async () => {
+    worktrees.mockResolvedValue([
+      tree("C:/main", "master", true),
+      tree("C:/feat", "feat"),
+    ]);
+    headRef.mockResolvedValue({
+      headRefName: "feat",
+      headRepoFullName: "ACME/widgets",
+    });
+    origin.mockImplementation(async (p) =>
+      p === "C:\\feat"
+        ? { ...PROVEN_ORIGIN, path: "someone/else" }
+        : PROVEN_ORIGIN,
+    );
+    expect(await settle(PR, [recent("C:/main")])).toEqual({
+      kind: "local",
+      side: "origin",
+      path: "C:/main",
+      name: "main",
+    });
+    expect(origin).toHaveBeenCalledWith("C:\\feat");
+  });
+
+  it("F2: a main workspace whose origin read fails keeps the matched worktree", async () => {
+    worktrees.mockResolvedValue([
+      tree("C:/main", "master", true),
+      tree("C:/wt", "feat"),
+    ]);
+    origin.mockImplementation(async (p) => {
+      if (p === "C:\\main") throw new Error("git");
+      return PROVEN_ORIGIN;
+    });
+    expect(await settle(ISSUE, [recent("C:/wt")])).toEqual({
+      kind: "local",
+      side: "origin",
+      path: "C:/wt",
+      name: "wt",
+    });
   });
 
   it("R9: a head checked out in the matched checkout stays there", async () => {
@@ -355,6 +408,7 @@ describe("resolveLocalLanding", () => {
     });
     expect(await settle(PR, [recent("C:/wt")])).toEqual({
       kind: "local",
+      side: "origin",
       path: "C:/wt",
       name: "wt",
     });
@@ -371,6 +425,7 @@ describe("resolveLocalLanding", () => {
     });
     expect(await settle(PR, [recent("C:/wt")])).toEqual({
       kind: "local",
+      side: "origin",
       path: "C:\\main",
       name: "main-validated",
     });
@@ -380,6 +435,7 @@ describe("resolveLocalLanding", () => {
     worktrees.mockImplementation(() => never());
     expect(await settle(PR, [recent("C:/wt")])).toEqual({
       kind: "local",
+      side: "origin",
       path: "C:/wt",
       name: "wt",
     });
@@ -565,5 +621,263 @@ describe("resolveLocalLanding", () => {
     expect(
       await settle(PR, [recent("C:/a")], { superseded: () => gone }),
     ).toEqual({ kind: "superseded" });
+  });
+});
+
+describe("resolveLocalLanding: a fork clone (upstream side)", () => {
+  const FORK = recent("C:/fork", {
+    owner: "me",
+    isFork: true,
+    forkParent: "acme/widgets",
+  });
+  const FORK_MATCH: LocalMatch = { recent: FORK, side: "upstream" };
+  const FORK_ORIGIN: RepoOrigin = { ...PROVEN_ORIGIN, path: "me/widgets" };
+  type Answer = Partial<RepoOrigin> | "reject" | "never";
+  /** Origin is the fork and upstream the target, unless a case overrides. */
+  function identities(over: { origin?: Answer; upstream?: Answer } = {}) {
+    origin.mockImplementation(async (_path, remote) => {
+      const base = remote === "upstream" ? PROVEN_ORIGIN : FORK_ORIGIN;
+      const answer = remote === "upstream" ? over.upstream : over.origin;
+      if (answer === "reject") throw { kind: "git", message: "boom" };
+      if (answer === "never") return never<RepoOrigin>();
+      return { ...base, ...answer };
+    });
+  }
+
+  it("upstream naming the target proves, and the landing carries the side", async () => {
+    identities();
+    expect(await settle(PR, [FORK_MATCH])).toEqual({
+      kind: "local",
+      path: "C:/fork",
+      name: "fork",
+      side: "upstream",
+    });
+    expect(origin).toHaveBeenCalledWith("C:/fork", "upstream");
+  });
+
+  it.each<[string, { origin?: Answer; upstream?: Answer }]>([
+    ["upstream path mismatch", { upstream: { path: "other/widgets" } }],
+    [
+      "upstream on another host",
+      { upstream: { host: "ghe.example.com", authority: "ghe.example.com" } },
+    ],
+    ["upstream all-empty", { upstream: { host: "", authority: "", path: "" } }],
+    [
+      "origin on another instance",
+      { origin: { host: "ghe.example.com", authority: "ghe.example.com" } },
+    ],
+    ["origin host drifted from its authority", { origin: { host: "ghe.io" } }],
+    ["origin on another port", { origin: { authority: "github.com:8443" } }],
+    [
+      "upstream host drifted from its authority",
+      { upstream: { host: "ghe.io" } },
+    ],
+    [
+      "upstream on another port",
+      { upstream: { authority: "github.com:8443" } },
+    ],
+    ["origin classified GitLab", { origin: { provider: "gitlab" } }],
+    ["an upstream read rejecting", { upstream: "reject" }],
+    ["an upstream read never settling", { upstream: "never" }],
+  ])("%s is unproven", async (_label, over) => {
+    identities(over);
+    expect(await settle(PR, [FORK_MATCH])).toEqual({
+      kind: "browser",
+      reason: "unproven",
+    });
+  });
+
+  it("a GitLab fork never lands and reads no remote", async () => {
+    identities();
+    const gl: LocalLandingTarget = {
+      ...PR,
+      provider: "gitlab",
+      host: "gitlab.com",
+      authority: "gitlab.com",
+    };
+    const glFork: LocalMatch = {
+      recent: { ...FORK, host: "gitlab.com", provider: "gitlab" },
+      side: "upstream",
+    };
+    expect(await settle(gl, [glFork])).toEqual({
+      kind: "browser",
+      reason: "unproven",
+    });
+    expect(origin).not.toHaveBeenCalled();
+  });
+
+  it("an origin match listed first lands on the origin side", async () => {
+    identities();
+    origin.mockImplementation(async (path, remote) =>
+      path === "C:/a"
+        ? PROVEN_ORIGIN
+        : { ...FORK_ORIGIN, ...(remote === "upstream" ? PROVEN_ORIGIN : {}) },
+    );
+    expect(await settle(PR, [recent("C:/a"), FORK_MATCH])).toMatchObject({
+      kind: "local",
+      path: "C:/a",
+      side: "origin",
+    });
+  });
+
+  it("a fork clone opened as a linked worktree lands on its main workspace, still upstream", async () => {
+    identities();
+    worktrees.mockResolvedValue([
+      tree("C:/fork-main", "main", true),
+      tree("C:/fork", "feat/x"),
+    ]);
+    expect(await settle(PR, [FORK_MATCH])).toEqual({
+      kind: "local",
+      path: "C:\\fork-main",
+      name: "fork-main-validated",
+      side: "upstream",
+    });
+  });
+
+  describe("the worktree leg", () => {
+    beforeEach(() => {
+      identities();
+      worktrees.mockResolvedValue([
+        tree("C:/fork", "main", true),
+        tree("C:/fork-wt", "feat/x"),
+      ]);
+    });
+
+    it("a head living in the fork lands in the worktree holding its branch, asked through the upstream lens", async () => {
+      headRef.mockResolvedValue({
+        headRefName: "feat/x",
+        headRepoFullName: "ME/Widgets",
+      });
+      expect(await settle(PR, [FORK_MATCH])).toEqual({
+        kind: "local",
+        path: "C:\\fork-wt",
+        name: "fork-wt-validated",
+        side: "upstream",
+      });
+      expect(headRef).toHaveBeenCalledTimes(1);
+      expect(headRef).toHaveBeenCalledWith("github", "C:/fork", 12, "upstream");
+    });
+
+    it("asking for the main workspace reads no head and stays there", async () => {
+      headRef.mockResolvedValue({
+        headRefName: "feat/x",
+        headRepoFullName: "me/widgets",
+      });
+      expect(await settle(PR, [FORK_MATCH], { preferWorktree: false })).toEqual(
+        {
+          kind: "local",
+          path: "C:/fork",
+          name: "fork",
+          side: "upstream",
+        },
+      );
+      expect(headRef).not.toHaveBeenCalled();
+    });
+
+    it("a same-named local branch whose PR head lives in the parent stays on the main workspace", async () => {
+      headRef.mockResolvedValue({
+        headRefName: "feat/x",
+        headRepoFullName: "acme/widgets",
+      });
+      expect(await settle(PR, [FORK_MATCH])).toEqual({
+        kind: "local",
+        path: "C:/fork",
+        name: "fork",
+        side: "upstream",
+      });
+      expect(headRef).toHaveBeenCalledWith("github", "C:/fork", 12, "upstream");
+    });
+
+    it.each<[string, PrHeadRef | null]>([
+      ["an empty head", { headRefName: "", headRepoFullName: "me/widgets" }],
+      ["an unread head", null],
+      [
+        "a head in another fork",
+        { headRefName: "feat/x", headRepoFullName: "you/widgets" },
+      ],
+    ])("%s stays on the main workspace", async (_label, head) => {
+      headRef.mockResolvedValue(head as PrHeadRef);
+      expect(await settle(PR, [FORK_MATCH])).toEqual({
+        kind: "local",
+        path: "C:/fork",
+        name: "fork",
+        side: "upstream",
+      });
+    });
+
+    it("an origin that answers no path proves no head", async () => {
+      identities({ origin: { path: "" } });
+      headRef.mockResolvedValue({
+        headRefName: "feat/x",
+        headRepoFullName: "",
+      });
+      expect(await settle(PR, [FORK_MATCH])).toEqual({
+        kind: "local",
+        path: "C:/fork",
+        name: "fork",
+        side: "upstream",
+      });
+      expect(headRef).not.toHaveBeenCalled();
+    });
+
+    it("a head checked out in the matched checkout itself keeps it", async () => {
+      worktrees.mockResolvedValue([
+        tree("C:/fork-main", "main", true),
+        tree("C:/fork", "feat/x"),
+      ]);
+      headRef.mockResolvedValue({
+        headRefName: "feat/x",
+        headRepoFullName: "me/widgets",
+      });
+      expect(await settle(PR, [FORK_MATCH])).toEqual({
+        kind: "local",
+        path: "C:/fork",
+        name: "fork",
+        side: "upstream",
+      });
+    });
+
+    it("an issue reads no head", async () => {
+      expect(await settle(ISSUE, [FORK_MATCH])).toMatchObject({
+        kind: "local",
+        path: "C:/fork",
+        side: "upstream",
+      });
+      expect(headRef).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe("resolveLocalLanding: a later candidate's folder", () => {
+  /** C:/a validates but names another repository; C:/b and C:/c prove. */
+  const proveAfterFirst = () =>
+    origin.mockImplementation(async (p) =>
+      p === "C:/a" ? { ...PROVEN_ORIGIN, path: "acme/other" } : PROVEN_ORIGIN,
+    );
+
+  it("A1.8: a proven later candidate whose folder check fails is skipped for the next", async () => {
+    proveAfterFirst();
+    validate.mockImplementation(async (p) => {
+      if (p === "C:/b") throw { kind: "notARepo", message: "gone" };
+      return canonical(p);
+    });
+    expect(
+      await settle(PR, [recent("C:/a"), recent("C:/b"), recent("C:/c")]),
+    ).toEqual({ kind: "local", path: "C:/c", name: "c", side: "origin" });
+    expect(validate.mock.calls.map(([p]) => p)).toEqual([
+      "C:/a",
+      "C:/b",
+      "C:/c",
+    ]);
+  });
+
+  it("A1.8: a later candidate's folder check outliving the budget ends unproven", async () => {
+    proveAfterFirst();
+    validate.mockImplementation((p) =>
+      p === "C:/b" ? never<RepoInfo>() : Promise.resolve(canonical(p)),
+    );
+    expect(
+      await settle(PR, [recent("C:/a"), recent("C:/b"), recent("C:/c")]),
+    ).toEqual({ kind: "browser", reason: "unproven" });
   });
 });

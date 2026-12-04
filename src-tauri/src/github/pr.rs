@@ -8532,14 +8532,19 @@ fn pr_head_ref_from_value(value: &serde_json::Value) -> PrHeadRef {
 
 /// The head branch of ONE pull request, plus the repo that branch lives in.
 ///
-/// Pins the origin slug like [`gh_pr_poll`]: an unpinned `gh repo view` on a fork
-/// with an `upstream` remote auto-resolves to the PARENT, which would answer for
-/// the upstream's PR of the same number.
+/// Pins the slug of the `lens` remote (origin by default) like [`gh_pr_poll`]: an
+/// unpinned `gh repo view` on a fork with an `upstream` remote auto-resolves to the
+/// PARENT, which would answer for the upstream's PR of the same number. A lens other
+/// than `origin`/`upstream` refuses before any spawn.
 ///
 /// Not a command: the frontend reaches this through `forge_pr_head_ref`, which
 /// dispatches on the item's provider — a My work row can name any repo.
-pub async fn gh_pr_head_ref(repo_path: String, number: u64) -> AppResult<PrHeadRef> {
-    let slug = crate::github::gh_origin_slug(&repo_path).await?;
+pub async fn gh_pr_head_ref(
+    repo_path: String,
+    number: u64,
+    lens: Option<&str>,
+) -> AppResult<PrHeadRef> {
+    let slug = crate::github::gh_lens_slug(&repo_path, lens).await?;
     let Some((owner, name)) = slug.split_once('/') else {
         return Err(AppError::Gh(
             "could not determine the repository owner".into(),
@@ -17923,6 +17928,69 @@ mod tests {
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
         assert_eq!(keys, ["headRefName", "headRepoFullName"]);
+    }
+
+    /// A lens outside `origin`/`upstream` refuses before any spawn: on a folder that
+    /// does not exist, a spawned git would fail with a git error kind instead.
+    #[tokio::test]
+    async fn head_ref_refuses_an_unknown_lens_before_any_spawn() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-head-ref-lens-")
+            .tempdir()
+            .expect("create temp dir");
+        let missing = dir.path().join("missing").to_string_lossy().into_owned();
+        for junk in ["junk", "Upstream", "--upload-pack=x"] {
+            let refused = super::gh_pr_head_ref(missing.clone(), 1, Some(junk)).await;
+            assert!(
+                matches!(refused, Err(crate::error::AppError::InvalidArgument(_))),
+                "lens {junk:?}: {refused:?}",
+            );
+        }
+    }
+
+    /// The slug comes from the lens's own remote, origin by default. Both remotes
+    /// here are nested paths no GitHub slug accepts, so each read fails before gh
+    /// runs, naming the remote it resolved.
+    #[tokio::test]
+    async fn head_ref_resolves_its_slug_through_the_lens_remote() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-head-ref-slug-")
+            .tempdir()
+            .expect("create temp dir");
+        let repo = dir.path().to_string_lossy().into_owned();
+        let guard = crate::git::runner::TEST_GIT_HANG_GUARD;
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/fork/nested/x.git",
+            ],
+            vec![
+                "remote",
+                "add",
+                "upstream",
+                "https://github.com/parent/nested/y.git",
+            ],
+        ] {
+            crate::git::runner::run_git(Some(&repo), &args, guard)
+                .await
+                .expect("set up the scratch repository");
+        }
+        for (lens, remote) in [
+            (None, "origin"),
+            (Some("origin"), "origin"),
+            (Some("upstream"), "upstream"),
+        ] {
+            match super::gh_pr_head_ref(repo.clone(), 1, lens).await {
+                Err(crate::error::AppError::Gh(message)) => assert!(
+                    message.contains(&format!("the {remote} remote")),
+                    "lens {lens:?}: {message}",
+                ),
+                other => panic!("lens {lens:?}: {other:?}"),
+            }
+        }
     }
 
     /// The poll payload is read field-by-field in TypeScript, where a renamed or

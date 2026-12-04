@@ -10,20 +10,22 @@ import { useEffect, useRef, useState } from "react";
 import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import type { BoardItem, RemoteLens } from "@/lib/git/types";
 import { sameOpenCheckout } from "@/lib/git/worktree-default-path";
+import { resolveAtClick } from "@/lib/local-landing/click-proof";
 import {
   type LocalLandingTarget,
+  type LocalMatch,
+  openableMatches,
   openingStatus,
   PENDING_AFFORDANCE_MS,
 } from "@/lib/local-landing/match";
-import { resolveLocalLanding } from "@/lib/local-landing/resolve";
 import { applyRepoLens } from "@/lib/repo-lens/queries";
-import type { RecentRepo } from "@/lib/settings/api";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import {
   type CardOpenContext,
   cardDestination,
+  cardLandingTarget,
   cardWebUrl,
   type OpenableContent,
   openedInSideStatus,
@@ -66,7 +68,7 @@ export interface CardOpenInput {
 
 export function useCardOpen(input: CardOpenInput): {
   openItem: (item: BoardItem) => void;
-  /** The second menu row: the browser, whatever the primary row says. */
+  /** The menu's web row: the browser, whatever the card's own open says. */
   openOnWeb: (item: BoardItem) => void;
   /** The item whose open has been resolving past PENDING_AFFORDANCE_MS, while the epoch its
    *  claim was taken under still stands; else null. */
@@ -109,10 +111,12 @@ export function useCardOpen(input: CardOpenInput): {
   async function openInClone(
     item: OpenableItem,
     target: LocalLandingTarget,
-    candidates: RecentRepo[],
+    candidates: LocalMatch[],
     gen: number,
-    /** The active lens at the click was Upstream (`ctx.otherSide?.lens === "origin"`). */
-    activeIsUpstream: boolean,
+    /** The lens active at the click: Upstream when the other side is the Fork. */
+    activeLens: RemoteLens,
+    /** The card took the browser on a cached cannot-land verdict. */
+    recheck = false,
   ) {
     const claimed = claimRepoOpen();
     const superseded = () =>
@@ -132,9 +136,11 @@ export function useCardOpen(input: CardOpenInput): {
     waitGenRef.current = gen;
     // `.finally` rather than a try statement, which the React Compiler can't
     // lower: a bail-out would give `openItem` a new identity every render.
-    const landing = await resolveLocalLanding(target, candidates, {
+    const landing = await resolveAtClick(queryClient, target, candidates, {
       preferWorktree: true,
       superseded,
+      recheck,
+      navPath: (path) => (sameOpenCheckout(path, repoPath) ? repoPath : path),
     }).finally(() => {
       disarm();
       if (disarmRef.current === disarm) disarmRef.current = null;
@@ -155,18 +161,21 @@ export function useCardOpen(input: CardOpenInput): {
     const here = sameOpenCheckout(landing.path, repoPath);
     const targetPath = here ? repoPath : landing.path;
     const targetName = here ? repoName : landing.name;
-    const switchesToFork = here && activeIsUpstream;
+    // Under the side the clone matched on: a fork clone reaches the card's
+    // repository through its `upstream` remote.
+    const side = landing.side;
+    const switchesSide = here && side !== activeLens;
     // The opener goes after the lens write, which can write the store: the anchor
     // read inside the landing set spends the opener, so nothing that writes the
     // ui store may run between the two (the arrival announcer writes none).
     const beforeSelect = () => {
-      applyRepoLens(queryClient, targetPath, "origin", {
+      applyRepoLens(queryClient, targetPath, side, {
         clearSelections: true,
         persist: false,
       });
       noteOpener(item.itemId);
-      if (!here) announceArrival?.(openedInStatus(target.repoName));
-      else if (switchesToFork) announceArrival?.(openedInSideStatus("origin"));
+      if (!here) announceArrival?.(openedInStatus(landing.name));
+      else if (switchesSide) announceArrival?.(openedInSideStatus(side));
     };
     // Never `claimed()`: the navigator claims again, which would retire this.
     const stillValid = (epochAtRequest: number) =>
@@ -281,12 +290,30 @@ export function useCardOpen(input: CardOpenInput): {
           dest.target,
           dest.candidates,
           gen,
-          ctx.otherSide?.lens === "origin",
+          ctx.otherSide?.lens === "origin" ? "upstream" : "origin",
         );
         return;
-      case "browser":
+      case "browser": {
+        // A cached cannot-land verdict is re-read at the click: the remote it
+        // reports missing may have been added since.
+        const target =
+          dest.reason === undefined
+            ? null
+            : cardLandingTarget(content, ctx.forgeHost, ctx.forgeAuthority);
+        if (target !== null) {
+          void openInClone(
+            { ...item, content },
+            target,
+            openableMatches(target, ctx.recents),
+            gen,
+            ctx.otherSide?.lens === "origin" ? "upstream" : "origin",
+            true,
+          );
+          return;
+        }
         void openUrl(cardWebUrl(content, ctx.forgeHost)).catch(toastError);
         return;
+      }
     }
   }
 

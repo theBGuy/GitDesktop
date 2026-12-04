@@ -1,6 +1,6 @@
 import { useSelector } from "@tanstack/react-store";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { useEffectEvent } from "react";
+import { type ComponentProps, useEffectEvent } from "react";
 import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
 import {
@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/dialog";
 import { useOpenRecordedRepo } from "@/features/repository/useOpenRepoByPath";
 import { parentDir } from "@/features/welcome/clone-utils";
+import { clipTitleFromText } from "@/lib/clip-title";
 import { useAppForm } from "@/lib/form";
 import { forgeClone, validateRepo } from "@/lib/git/api";
 import type { ForgeProvider } from "@/lib/git/types";
@@ -32,28 +33,65 @@ export interface ExploreCloneTarget {
   name: string;
 }
 
+/** My work's clone-to-review mode. The caller owns the clone: `start` returns at
+ *  once and the run outlives the dialog, so dismissing it never cancels it. */
+export interface CloneReviewContext {
+  repoFullName: string;
+  /** The item's display ref ("#12", "!12"). */
+  ref: string;
+  /** Forge-supplied pull request title. */
+  title: string;
+  openOnHostLabel: string;
+  /** Opens the item in the browser; the caller closes the dialog. */
+  onOpenOnHost: () => void;
+  start: (opts: { destination: string; recurseSubmodules: boolean }) => void;
+  /** This repository's clone is in flight. */
+  cloning: boolean;
+  /** The failed run's summary, while the dialog is open on it. */
+  error: string | null;
+}
+
 const DEFAULTS = { destination: "", recurseSubmodules: false };
 
 /**
  * A clone dialog pinned to a repo chosen in Explore — same submit path as the
  * Welcome CloneRepoDialog (forgeClone → validateRepo → record recent → openRepo)
  * but with the URL fixed to the selected repo, so it only asks for the local path.
+ * With `review` it is My work's "Clone to review": the submit hands the folder to
+ * the caller's clone, which reads the address itself (`target.cloneUrl` unused).
  */
 export function ExploreCloneDialog({
   target,
   onOpenChange,
+  review,
+  finalFocus,
 }: {
   target: ExploreCloneTarget | null;
   onOpenChange: (open: boolean) => void;
+  review?: CloneReviewContext;
+  /** Where focus lands on close (Base UI's `finalFocus`); unset, it returns to
+   *  the element that had it at the open. */
+  finalFocus?: ComponentProps<typeof DialogContent>["finalFocus"];
 }) {
   const openRecorded = useOpenRecordedRepo();
   const settings = useSettings();
+  const cloning = review?.cloning === true;
 
   const form = useAppForm({
     defaultValues: DEFAULTS,
     onSubmit: async ({ value }) => {
       const dest = value.destination.trim();
       if (!target || !dest) return;
+      if (review) {
+        // An Enter in the path field still submits while the button is held.
+        if (!review.cloning) {
+          review.start({
+            destination: dest,
+            recurseSubmodules: value.recurseSubmodules,
+          });
+        }
+        return;
+      }
       try {
         const clonedPath = await forgeClone(
           target.provider,
@@ -104,16 +142,35 @@ export function ExploreCloneDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="sm:max-w-lg" finalFocus={finalFocus}>
         <form
-          className="space-y-4"
+          className="min-w-0 space-y-4"
           onSubmit={(e) => {
             e.preventDefault();
             form.handleSubmit();
           }}
         >
           <DialogHeader>
-            <DialogTitle className="pr-8">Clone {target?.name}</DialogTitle>
+            <DialogTitle className="pr-8">
+              {review ? "Clone to review" : `Clone ${target?.name ?? ""}`}
+            </DialogTitle>
+            {review && (
+              <p className="flex min-w-0 gap-1 text-xs">
+                <span
+                  className="min-w-0 truncate"
+                  onMouseEnter={clipTitleFromText}
+                >
+                  {`${review.repoFullName} ${review.ref}`}
+                </span>
+                <span className="shrink-0 text-muted-foreground">·</span>
+                <span
+                  className="min-w-0 truncate"
+                  onMouseEnter={clipTitleFromText}
+                >
+                  {review.title}
+                </span>
+              </p>
+            )}
             <DialogDescription>
               Choose a folder to clone into. Clones over HTTPS or SSH using your
               system git credentials.
@@ -128,11 +185,17 @@ export function ExploreCloneDialog({
                     <field.TextField
                       label="Local path"
                       placeholder="Choose a folder to clone into…"
+                      readOnly={cloning}
                     />
                   )}
                 </form.AppField>
               </div>
-              <Button type="button" variant="outline" onClick={pickDestination}>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={pickDestination}
+                disabled={cloning}
+              >
                 Choose…
               </Button>
             </div>
@@ -156,6 +219,7 @@ export function ExploreCloneDialog({
                 <field.CheckboxField
                   label="Clone submodules"
                   className="flex cursor-pointer items-center gap-2 text-xs"
+                  disabled={cloning}
                 />
               )}
             </form.AppField>
@@ -164,14 +228,34 @@ export function ExploreCloneDialog({
             </p>
           </div>
 
+          {review?.error && (
+            <p role="alert" className="text-xs text-destructive">
+              {review.error}
+            </p>
+          )}
+
           <DialogFooter>
+            {review && (
+              <Button
+                type="button"
+                variant="ghost"
+                className="sm:mr-auto"
+                onClick={review.onOpenOnHost}
+              >
+                {review.openOnHostLabel}
+              </Button>
+            )}
+            {/* While a review clone runs this only dismisses: the clone carries
+                on and reports through a toast. */}
             <Button
               type="button"
               variant="outline"
               onClick={() => onOpenChange(false)}
-              disabled={isSubmitting}
+              disabled={!review && isSubmitting}
+              // Apart from the dialog's X, which is also named "Close".
+              aria-label={cloning ? "Close, the clone continues" : undefined}
             >
-              Cancel
+              {cloning ? "Close" : "Cancel"}
             </Button>
             <form.AppForm>
               <span
@@ -181,13 +265,16 @@ export function ExploreCloneDialog({
                 )}
                 title={wrapperTitle}
               >
+                {/* Held, not natively disabled, while cloning: the press left
+                    focus here, and a disabled button would drop it to the body. */}
                 <form.SubmitButton
-                  focusableWhenDisabled={!!blockedReason}
-                  disabled={!canClone}
+                  focusableWhenDisabled={!!blockedReason || cloning}
+                  disabled={!canClone || cloning}
+                  pending={cloning}
                   aria-describedby={describedBy}
                   className={ARIA_DISABLED_CLASS}
                 >
-                  Clone
+                  {review ? "Clone and open" : "Clone"}
                 </form.SubmitButton>
                 {blockedReason ? (
                   <span id={reasonId} className="sr-only">

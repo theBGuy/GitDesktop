@@ -278,7 +278,13 @@ const NO_FORGE_STATUS: ForgeStatus = {
  * succeeds.
  */
 export function useForgeStatus(repo: string) {
-  return useQuery({
+  return useQuery(forgeStatusOptions(repo));
+}
+
+/** {@link useForgeStatus}'s query, shared with click-time `fetchQuery` reads so
+ *  both run under the same offline and retry rules. */
+export function forgeStatusOptions(repo: string) {
+  return queryOptions({
     queryKey: ["repo", repo, "forge-status"] as const,
     queryFn: COLD_START_NO_GH
       ? (): Promise<ForgeStatus> => Promise.resolve(NO_FORGE_STATUS)

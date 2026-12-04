@@ -10,7 +10,7 @@ import {
   openRowLabels,
   sameRepoSlug,
 } from "@/features/projects/card-destination";
-import type { BoardItem, BoardItemContent } from "@/lib/git/types";
+import type { BoardItem, BoardItemContent, RepoOrigin } from "@/lib/git/types";
 import type { RecentRepo } from "@/lib/settings/api";
 
 function issue(repoNameWithOwner: string, number = 12): OpenableContent {
@@ -78,6 +78,8 @@ function ctx(over: Partial<CardOpenContext> = {}): CardOpenContext {
     otherSide: { lens: "upstream", slug: "upstream-org/harbor" },
     forgeHost: "github.com",
     recents: [WIDGETS_CLONE],
+    upstreamOf: () => undefined,
+    forgeAuthority: null,
     ...over,
   };
 }
@@ -130,7 +132,7 @@ describe("cardDestination: an unread active slug, this repository, the other for
     expect(cardDestination(content, ctx())).toEqual({
       kind: "clone",
       target,
-      candidates: [WIDGETS_CLONE],
+      candidates: [{ recent: WIDGETS_CLONE, side: "origin" }],
     });
   });
 
@@ -171,7 +173,10 @@ describe("cardDestination: an unread active slug, this repository, the other for
     ]) {
       expect(
         cardDestination(issue("acme/widgets"), ctx({ recents })),
-      ).toMatchObject({ kind: "clone", candidates: recents });
+      ).toMatchObject({
+        kind: "clone",
+        candidates: recents.map((recent) => ({ recent, side: "origin" })),
+      });
     }
   });
 
@@ -208,7 +213,7 @@ describe("cardDestination: an unread active slug, this repository, the other for
         cardDestination(content, ctx({ otherSide, recents })),
       ).toMatchObject({
         kind: "clone",
-        candidates: [UPSTREAM_CLONE],
+        candidates: [{ recent: UPSTREAM_CLONE, side: "origin" }],
       });
       expect(cardDestination(content, ctx({ otherSide, recents: [] }))).toEqual(
         { kind: "browser" },
@@ -362,5 +367,105 @@ describe("arrival statuses", () => {
       const word = row.split(" ").at(-1);
       expect(openedInSideStatus(lens).endsWith(` ${word}`)).toBe(true);
     }
+  });
+});
+
+describe("cardDestination: a fork clone of the card's repository", () => {
+  const FORK: RecentRepo = {
+    ...WIDGETS_CLONE,
+    path: "C:/src/widgets-fork",
+    name: "widgets-fork",
+    owner: "me",
+    isFork: true,
+    forkParent: "acme/widgets",
+  };
+  const UP: RepoOrigin = {
+    host: "github.com",
+    authority: "github.com",
+    path: "acme/widgets",
+    provider: "github",
+  };
+  const withUpstream = (upstream: RepoOrigin | undefined) =>
+    ctx({ recents: [FORK], upstreamOf: () => upstream });
+
+  it.each([
+    [
+      "missing-upstream",
+      { ...UP, host: "", authority: "", path: "" },
+      "Open on GitHub (add an upstream remote to open it here)",
+    ],
+    [
+      "upstream-elsewhere",
+      { ...UP, path: "other/widgets" },
+      "Open on GitHub (your fork clone's upstream remote points at another repository)",
+    ],
+  ] as const)(
+    "%s: the browser, its reason riding the one row",
+    (reason, upstream, label) => {
+      const c = withUpstream(upstream);
+      expect(cardDestination(issue("acme/widgets"), c)).toEqual({
+        kind: "browser",
+        reason,
+      });
+      expect(openRowLabels(item(issue("acme/widgets")), c)).toEqual({
+        primary: label,
+        secondary: null,
+      });
+    },
+  );
+
+  it.each([
+    ["names the card's repository", UP],
+    ["hasn't answered", undefined],
+  ])(
+    "an upstream that %s opens in the fork clone, on the upstream side",
+    (_l, upstream) => {
+      const c = withUpstream(upstream);
+      expect(cardDestination(pr("acme/widgets"), c)).toMatchObject({
+        kind: "clone",
+        candidates: [{ recent: FORK, side: "upstream" }],
+      });
+      expect(openRowLabels(item(pr("acme/widgets")), c)).toEqual({
+        primary: "Open in widgets",
+        secondary: "Open on GitHub",
+      });
+    },
+  );
+});
+
+describe("cardLandingTarget: the open repository's origin authority", () => {
+  it.each([
+    ["ghe.example.com", "ghe.example.com:8443", "ghe.example.com:8443"],
+    ["ghe.example.com", "GHE.example.com:8443", "ghe.example.com:8443"],
+    ["ghe.example.com", "ghe.example.com", "ghe.example.com"],
+    ["ghe.example.com:8443", "ghe.example.com:8443", "ghe.example.com:8443"],
+    ["ghe.example.com:8443", "ghe.example.com", "ghe.example.com:8443"],
+    ["ghe.example.com", null, "ghe.example.com"],
+    ["ghe.example.com", "", "ghe.example.com"],
+    ["ghe.example.com", "other.example.com:8443", "ghe.example.com"],
+  ])(
+    "forge host %s with origin authority %j: authority %s",
+    (forgeHost, forgeAuthority, authority) => {
+      expect(
+        cardLandingTarget(issue("acme/widgets"), forgeHost, forgeAuthority),
+      ).toMatchObject({ host: "ghe.example.com", authority });
+    },
+  );
+
+  it("the ported authority reaches the destination's target", () => {
+    const ghe = { ...WIDGETS_CLONE, host: "ghe.example.com" };
+    expect(
+      cardDestination(
+        issue("acme/widgets"),
+        ctx({
+          forgeHost: "ghe.example.com",
+          forgeAuthority: "ghe.example.com:8443",
+          recents: [ghe],
+        }),
+      ),
+    ).toMatchObject({
+      kind: "clone",
+      target: { authority: "ghe.example.com:8443" },
+    });
   });
 });

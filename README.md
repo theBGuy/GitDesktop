@@ -1075,10 +1075,15 @@ carries the mark of the forge it came from, each forge loads on its own,
 and a forge you haven't connected simply doesn't appear. Narrow it with
 the **All / Pull requests / Issues** tabs and a filter box that takes
 arrow keys and Enter, then press Enter on a row: an item from a
-repository you've added to GitDesktop usually opens right in the app, and
+repository you've added to GitDesktop usually opens right in the app, a
+clone of your fork included when its `upstream` remote points at the
+item's repository (GitHub only; on other forges the row says why it opens
+in your browser), and
 the ↗ marks the rows GitDesktop already knows will open on their host in
 your browser — a row without it can still land there when its checkout
-can't be confirmed as you open it. A pull request usually lands in the
+can't be confirmed as you open it. A pull request from a repository you
+haven't cloned offers **Clone to review** instead, and lands on the pull
+request once the clone finishes. A pull request usually lands in the
 **worktree** its head branch is checked out in (when GitDesktop can
 resolve that in time), so you arrive in the checkout the work lives in;
 **Shift+Enter** (or *Open in main workspace* on the row's right-click

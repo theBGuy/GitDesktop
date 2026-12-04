@@ -7014,6 +7014,50 @@ pub async fn search_repos(query: &str, _sort: &str, _page: u32) -> AppResult<For
     })
 }
 
+/// The https clone address Bitbucket reports for `full_name` (`workspace/slug`),
+/// mapped through Explore's row mapper so it is the value Explore's rows carry. Both
+/// segments are validated, as fork-by-name validates them, before any request.
+pub async fn repo_clone_url(full_name: &str) -> AppResult<String> {
+    let (workspace, slug) = clone_url_slug(full_name)?;
+    let creds = http::load_credentials().await?;
+    let path = format!(
+        "repositories/{}/{}",
+        encode_query_value(workspace),
+        encode_query_value(slug),
+    );
+    let repo: serde_json::Value =
+        http::bb_get_json(&creds, &path, "repository", BbOpKind::Read).await?;
+    clone_url_from_repo_value(&repo, full_name)
+}
+
+/// `workspace/slug` split and validated with fork-by-name's owner and name grammar.
+/// Pure.
+fn clone_url_slug(full_name: &str) -> AppResult<(&str, &str)> {
+    let Some((workspace, slug)) = full_name.split_once('/') else {
+        return Err(AppError::InvalidArgument(format!(
+            "invalid repository: {full_name}"
+        )));
+    };
+    validate_owner(workspace)?;
+    validate_repo_name(slug)?;
+    Ok((workspace, slug))
+}
+
+/// A repository object's https clone address, only once it names `full_name`
+/// (`crate::forge::verified_clone_url`; the fixed API base is the authority), or an
+/// `Err`: the caller clones exactly what the forge reported for the repository it
+/// asked for. Pure.
+fn clone_url_from_repo_value(value: &serde_json::Value, full_name: &str) -> AppResult<String> {
+    let repo = bb_search_repo_from_value(value).ok_or_else(|| {
+        http::bb_unreadable(
+            "the repository's clone address",
+            "the repository answer carried no full_name".into(),
+        )
+    })?;
+    crate::forge::verified_clone_url(repo, None, full_name)
+        .map_err(|why| http::bb_unreadable("the repository's clone address", why))
+}
+
 /// Fork a Bitbucket repo by `owner/name` — `POST repositories/{owner}/{name}/forks`
 /// with an empty body, which leaves the destination workspace to Bitbucket. The
 /// response is the new repo object (its `full_name` names where the fork actually
@@ -7442,6 +7486,108 @@ mod my_work_tests {
 mod tests {
     use super::*;
     use crate::source_scan::{first_failing, flips, spliced, tokens, Kind, Node, Scan};
+
+    /// The clone address is the Explore row's own `clone_url` (the `https` entry of
+    /// `links.clone`); an object without one is an error, never an address built from
+    /// the name.
+    #[test]
+    fn repo_clone_url_maps_the_repository_object_through_the_explore_mapper() {
+        let repo = serde_json::json!({
+            "full_name": "acme/app",
+            "slug": "app",
+            "links": { "clone": [
+                { "name": "ssh", "href": "git@bitbucket.org:acme/app.git" },
+                { "name": "https", "href": "https://someone@bitbucket.org/acme/app.git" },
+            ] },
+        });
+        assert_eq!(
+            clone_url_from_repo_value(&repo, "acme/app").unwrap(),
+            "https://someone@bitbucket.org/acme/app.git",
+        );
+        assert_eq!(
+            bb_search_repo_from_value(&repo).unwrap().clone_url,
+            "https://someone@bitbucket.org/acme/app.git",
+            "the Explore row carries the same value",
+        );
+        for missing in [
+            serde_json::json!({ "full_name": "acme/app" }),
+            serde_json::json!({ "full_name": "acme/app", "links": { "clone": [] } }),
+            serde_json::json!({
+                "full_name": "acme/app",
+                "links": { "clone": [{ "name": "ssh", "href": "git@bitbucket.org:acme/app.git" }] },
+            }),
+            serde_json::json!({
+                "full_name": "acme/app",
+                "links": { "clone": [{ "name": "https", "href": "" }] },
+            }),
+            serde_json::json!({
+                "links": { "clone": [{ "name": "https", "href": "https://bitbucket.org/a/b.git" }] },
+            }),
+            serde_json::json!([]),
+        ] {
+            assert!(
+                matches!(
+                    clone_url_from_repo_value(&missing, "acme/app"),
+                    Err(AppError::Bitbucket(_))
+                ),
+                "{missing}",
+            );
+        }
+    }
+
+    /// The answered repository must be the one asked for (case-insensitively) and its
+    /// clone address an https URL; anything else refuses under Bitbucket's kind.
+    #[test]
+    fn repo_clone_url_refuses_another_repository_or_a_non_https_address() {
+        let repo = |full_name: &str, href: &str| {
+            serde_json::json!({
+                "full_name": full_name,
+                "links": { "clone": [{ "name": "https", "href": href }] },
+            })
+        };
+        assert!(clone_url_from_repo_value(
+            &repo("Acme/App", "https://bitbucket.org/Acme/App.git"),
+            "acme/app",
+        )
+        .is_ok());
+        for value in [
+            repo("acme/other", "https://bitbucket.org/acme/other.git"),
+            repo("acme/app", "file:///srv/acme/app"),
+            repo("acme/app", "ssh://git@bitbucket.org/acme/app.git"),
+            repo("acme/app", "../acme/app"),
+        ] {
+            assert!(
+                matches!(
+                    clone_url_from_repo_value(&value, "acme/app"),
+                    Err(AppError::Bitbucket(_))
+                ),
+                "{value}",
+            );
+        }
+    }
+
+    /// A name that isn't `workspace/slug` in fork-by-name's grammar refuses before any
+    /// credential read or request.
+    #[tokio::test]
+    async fn repo_clone_url_refuses_a_malformed_name_before_any_request() {
+        for bad in [
+            "",
+            "acme",
+            "acme/",
+            "/app",
+            "acme/app/x",
+            "-acme/app",
+            "acme/-app",
+            "acme/..",
+            "acme/a?b",
+        ] {
+            let refused = repo_clone_url(bad).await;
+            assert!(
+                matches!(refused, Err(AppError::InvalidArgument(_))),
+                "{bad:?}: {refused:?}",
+            );
+        }
+    }
 
     #[test]
     fn an_unanswered_sign_in_probe_rejects_instead_of_reading_signed_out() {

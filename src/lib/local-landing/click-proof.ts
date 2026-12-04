@@ -1,0 +1,173 @@
+/**
+ * The click-time half of an open: evidence the cached reads behind a row or
+ * card may no longer match, re-read inside the open's one deadline. A cached
+ * cannot-land verdict is re-read before it sends the open to the browser, and
+ * an upstream-side landing must find the lens its view will read the number
+ * under. Every unknown answers the browser.
+ */
+import type { QueryClient } from "@tanstack/react-query";
+import { normPath } from "@/lib/git/path";
+import { forgeStatusOptions, remotesOptions } from "@/lib/git/queries";
+import type { ForgeStatus, RepoOrigin } from "@/lib/git/types";
+import { lensFromReads } from "@/lib/repo-lens/queries";
+import { LOCAL_LANDING_BUDGET_MS, withDeadline } from "./deadline";
+import type { LocalLandingTarget, LocalMatch } from "./match";
+import { type OpenKind, openKind } from "./open-kind";
+import { remoteIdentityOptions } from "./remote-identity";
+import {
+  type LocalLanding,
+  type LocalLandingOptions,
+  resolveLocalLanding,
+} from "./resolve";
+
+/** The kind over fresh `upstream` reads of every fork-clone match: uncached, so
+ *  a remote added since the row's read counts. A read that fails or misses the
+ *  deadline is no answer, which `openKind` leaves to the open's proof. */
+export async function freshOpenKind(
+  queryClient: QueryClient,
+  target: LocalLandingTarget,
+  matches: readonly LocalMatch[],
+  deadline: number,
+): Promise<OpenKind> {
+  const paths = matches
+    .filter((m) => m.side === "upstream")
+    .map((m) => m.recent.path);
+  const answers = await Promise.all(
+    paths.map((path) =>
+      withDeadline<RepoOrigin | undefined>(
+        queryClient.fetchQuery({
+          ...remoteIdentityOptions(path, "upstream"),
+          staleTime: 0,
+        }),
+        deadline,
+        undefined,
+      ),
+    ),
+  );
+  const fresh = new Map(paths.map((path, i) => [path, answers[i]] as const));
+  return openKind(target, matches, (path) => fresh.get(path));
+}
+
+/** A checkout's lens inputs, started once and read at any later point of the
+ *  open; neither rejects (a failure is no answer). */
+interface LensReads {
+  forge: Promise<ForgeStatus | undefined>;
+  remotes: Promise<string[] | undefined>;
+}
+
+/** Starts `path`'s lens inputs. Forge status is the cached answer at any age,
+ *  else a fetch: the view paints from that same cache, so it reads the same
+ *  lens. Remotes are re-read, since a remote removed since the cached read
+ *  shuts the gate. Nothing spawns once the deadline has passed. */
+function startLensReads(
+  queryClient: QueryClient,
+  path: string,
+  deadline: number,
+): LensReads {
+  const forgeOptions = forgeStatusOptions(path);
+  const cached = queryClient.getQueryData(forgeOptions.queryKey);
+  const late = Date.now() >= deadline;
+  const forge =
+    cached !== undefined
+      ? Promise.resolve(cached)
+      : late
+        ? Promise.resolve(undefined)
+        : queryClient.fetchQuery(forgeOptions).catch(() => undefined);
+  const remotes = late
+    ? Promise.resolve(undefined)
+    : queryClient
+        .fetchQuery({ ...remotesOptions(path), staleTime: 0 })
+        .catch(() => undefined);
+  return { forge, remotes };
+}
+
+/** Whether the checkout behind `reads` will open under the upstream lens: the
+ *  gate its view applies (`lensFromReads`). Inputs that answered before the
+ *  deadline count even once it has passed; a cold, failed or late one gates the
+ *  lens shut, and the view would then read the number on the fork. */
+async function lensHolds(reads: LensReads, deadline: number): Promise<boolean> {
+  const [forge, remotes] = await Promise.all([
+    withDeadline(reads.forge, deadline, undefined),
+    withDeadline(reads.remotes, deadline, undefined),
+  ]);
+  return lensFromReads(forge, remotes, "upstream").lens === "upstream";
+}
+
+export interface ClickOpenOptions
+  extends Omit<LocalLandingOptions, "deadline" | "onProven" | "onLandingPath"> {
+  /** The open's kind came from a cached cannot-land verdict: re-read it first. */
+  recheck: boolean;
+  /** The path the caller will navigate to for a landing at `path`: the lens is
+   *  keyed on the store's own spelling of the open checkout. */
+  navPath: (path: string) => string;
+}
+
+/**
+ * `resolveLocalLanding` behind the click-time re-reads, all under one deadline.
+ * An upstream-side landing's lens inputs run beside the resolver: each
+ * fork clone's from the click, a checkout the open may move to from the moment
+ * it validated. A move whose lens isn't shown in time lands in the proven
+ * checkout when that one's lens holds; nothing navigates on an unproven lens.
+ * Never rejects.
+ */
+export async function resolveAtClick(
+  queryClient: QueryClient,
+  target: LocalLandingTarget,
+  candidates: readonly LocalMatch[],
+  opts: ClickOpenOptions,
+): Promise<LocalLanding> {
+  const deadline = Date.now() + LOCAL_LANDING_BUDGET_MS;
+  const { superseded } = opts;
+  const started = new Map<string, LensReads>();
+  const readLens = (path: string): LensReads => {
+    const nav = opts.navPath(path);
+    let reads = started.get(nav);
+    if (reads === undefined) {
+      reads = startLensReads(queryClient, nav, deadline);
+      started.set(nav, reads);
+    }
+    return reads;
+  };
+  // Only a GitHub target lands on the upstream side (the resolver's proof).
+  if (target.provider === "github") {
+    for (const m of candidates)
+      if (m.side === "upstream") readLens(m.recent.path);
+  }
+  if (opts.recheck) {
+    const kind = await freshOpenKind(queryClient, target, candidates, deadline);
+    if (superseded()) return { kind: "superseded" };
+    if (kind !== "local") return { kind: "browser", reason: "unproven" };
+  }
+  // Set by the resolver before any worktree leg runs.
+  const proof: { match: LocalMatch | null } = { match: null };
+  const landing = await resolveLocalLanding(target, candidates, {
+    preferWorktree: opts.preferWorktree,
+    superseded,
+    deadline,
+    onProven: (match) => {
+      proof.match = match;
+    },
+    onLandingPath: (path) => {
+      if (proof.match?.side === "upstream") readLens(path);
+    },
+  });
+  if (landing.kind !== "local" || landing.side !== "upstream") return landing;
+  const holds = await lensHolds(readLens(landing.path), deadline);
+  if (superseded()) return { kind: "superseded" };
+  if (holds) return landing;
+  // The resolver hands back the proven checkout itself unless it moved.
+  const from = proof.match;
+  if (from === null || normPath(from.recent.path) === normPath(landing.path)) {
+    return { kind: "browser", reason: "unproven" };
+  }
+  const fallback = await lensHolds(readLens(from.recent.path), deadline);
+  if (superseded()) return { kind: "superseded" };
+  return fallback
+    ? {
+        kind: "local",
+        path: from.recent.path,
+        name: from.recent.name,
+        side: "upstream",
+      }
+    : { kind: "browser", reason: "unproven" };
+}

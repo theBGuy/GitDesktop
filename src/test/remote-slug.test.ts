@@ -53,3 +53,20 @@ describe("slugFromRemoteUrl", () => {
     },
   );
 });
+
+describe("slugFromRemoteUrl: scp forms git reads", () => {
+  it.each([
+    "github.com:o/r.git",
+    "git@[2001:db8::1]:o/r.git",
+    "[2001:db8::1]:o/r.git",
+  ])("reads o/r from %s, as Rust remote_path does", (url) => {
+    expect(slugFromRemoteUrl(url)).toBe("o/r");
+  });
+
+  it.each(["C:\\src\\o\\r", "C:/src/o/r", "c:/src/o/r.git"])(
+    "answers null for the drive path %s",
+    (url) => {
+      expect(slugFromRemoteUrl(url)).toBeNull();
+    },
+  );
+});

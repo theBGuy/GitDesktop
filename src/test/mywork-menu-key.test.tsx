@@ -245,6 +245,12 @@ describe("with rendered rows", () => {
   });
 
   it("MK10: arrow keys move the active row and Enter opens it", async () => {
+    // An issue: a pull request with no clone offers one instead.
+    data.items[0] = {
+      ...data.items[0],
+      isPullRequest: false,
+      url: "https://github.com/acme/alpha/issues/3",
+    };
     const { input } = renderScreen();
     const rows = screen.getAllByRole("option");
     fireEvent.keyDown(input, { key: "ArrowDown" });
@@ -255,6 +261,14 @@ describe("with rendered rows", () => {
     expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false);
     await waitFor(() => expect(opened).toHaveBeenCalledWith(data.items[0].url));
     expect(followUp()).toBe(true);
+  });
+
+  it("MK13: the Menu key on a row that offers a clone opens its menu, not the dialog", async () => {
+    const { input } = renderScreen();
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(fireEvent.keyDown(input, { key: "ContextMenu" })).toBe(false);
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("MK12: a browser open the OS refuses from the row menu takes the generic toast once", async () => {

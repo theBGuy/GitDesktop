@@ -315,8 +315,9 @@ export function useRemoteSlug(
   return url ? slugFromRemoteUrl(url) : null;
 }
 
-/** "owner/repo" from a git remote URL, or null. Handles the SSH (`git@host:o/r`)
- *  and HTTP(S) (`https://host/o/r`) forms, with or without a trailing `.git`. */
+/** "owner/repo" from a git remote URL, or null. Handles the scp-like
+ *  (`git@host:o/r`, `host:o/r`, `git@[v6]:o/r`) and scheme (`https://host/o/r`)
+ *  forms, with or without a trailing `.git`. */
 export function slugFromRemoteUrl(url: string): string | null {
   // A scheme URL naming only a host has no repository; the scheme strip below
   // wouldn't match it and its parts would read as "<scheme>/<host>".
@@ -325,9 +326,14 @@ export function slugFromRemoteUrl(url: string): string | null {
   // Case-sensitive to agree with Rust `remote_path`, whose slug the detail
   // requests use: a `.GIT` remote keeps its suffix on both sides.
   const trimmed = unslashed.replace(/\.git$/, "");
-  // SSH: git@host:owner/repo
-  const ssh = trimmed.match(/^[^@]+@[^:]+:(.+)$/);
-  const path = ssh ? ssh[1] : trimmed.replace(/^[a-z]+:\/\/[^/]+\//i, "");
+  // A drive letter is a local path, which Rust `remote_path` also refuses.
+  if (/^[a-z]:[\\/]/i.test(trimmed)) return null;
+  // scp-like `[user@]host:owner/repo`, the user optional and a bracketed IPv6
+  // host keeping its own colons; a scheme URL never reads that way.
+  const scp = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+    ? null
+    : trimmed.match(/^(?:[^@/]+@)?(?:\[[^\]/]*\]|[^:/[\]]+):(.+)$/);
+  const path = scp ? scp[1] : trimmed.replace(/^[a-z]+:\/\/[^/]+\//i, "");
   const parts = path.split("/").filter(Boolean);
   if (parts.length < 2) return null;
   // owner/repo are the last two path segments (GitLab subgroups collapse to the

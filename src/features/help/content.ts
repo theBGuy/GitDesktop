@@ -344,22 +344,38 @@ leaving it. Clicking a row does the same thing.
 
 Where a row opens depends on whether GitDesktop recognizes its repository as one of
 yours. An item from a repository you've added usually opens **in the app**: GitDesktop
-switches to that repository and lands on the pull request or issue. Everything else
-opens **on its own host in your browser**. The match reads each repo's resolved owner,
+switches to that repository and lands on the pull request or issue. A pull request from
+a repository you haven't added offers to **clone** it: the row opens **Clone to review**,
+where you pick a folder, and once the clone finishes GitDesktop opens the repository on
+that pull request. You can close the dialog while it clones; a notice offers to open the
+pull request when it's done. A fresh clone that turns out not to be the pull request's
+repository opens the pull request in your browser instead. An issue from such a
+repository opens **on its own host in your browser**. The match reads each repo's resolved owner,
 host, and the name its remote spells, so a clone sitting in a folder you renamed still
 counts as yours once GitDesktop has looked at it; one you added moments ago, before any
-of that is resolved, can still go to the browser. The **↗** on a row marks the ones
-GitDesktop already knows open in the browser; a row without it can still land there
+of that is resolved, can still go to the browser, or, for a pull request, offer a clone
+instead. A clone of your **fork** counts for
+items on the repository it was forked from, as long as the clone has an \`upstream\`
+remote pointing there: the item opens under the **Upstream** view. A fork clone that
+can't open the item (no \`upstream\` remote, one pointing somewhere else, or a forge
+other than GitHub) opens it in your browser, and the row's ↗ says which. GitDesktop
+re-checks a fork clone's \`upstream\` remote as you open the item.
+The **↗** on a row marks the ones
+GitDesktop already knows open in the browser, and a row that offers a clone carries a
+download mark instead; a row without it can still land there
 when its checkout can't be confirmed at open time, or not within a moment (a folder on a
-drive that doesn't answer, say). The inbox itself changes nothing: it finds the item
-and hands you to the place where you can act on it.
+drive that doesn't answer, say). Browsing the inbox changes nothing: it finds the item
+and hands you to the place where you can act on it. **Clone to review** is the one
+exception, since it writes the clone into the folder you pick and adds it to your recent
+repositories.
 
 A pull request usually lands where its branch already is. When one of the repository's
 worktrees has that pull request's head branch checked out, GitDesktop opens it there
 rather than in the main workspace, so you arrive in the checkout the work lives in.
 Confirming the branch really belongs to that pull request takes a quick background
 check, and whatever it can't confirm opens the main workspace instead: a pull
-request from a fork, a branch that isn't checked out anywhere, a slow network. A row
+request whose branch lives in a repository other than the clone you open it in, a
+branch that isn't checked out anywhere, a slow network. A row
 shows a small spinner while GitDesktop works out where to open it, and a screen reader
 hears that it's opening. Issues skip the branch check and open in the main workspace.
 
@@ -3351,7 +3367,8 @@ board.
 
 Open an issue or pull request from its card and it lands on its own tab. A card from the
 other side of a fork's **Fork | Upstream** lens switches sides and opens there. One from
-another repository opens in the app too when a clone of it is among your repositories:
+another repository opens in the app too when a clone of it is among your repositories
+(a clone of your fork counts when its \`upstream\` remote points at that repository):
 GitDesktop switches to it and opens the item, a pull request in the worktree that has its
 branch checked out when there is one, an issue in the main workspace. A card with no
 clone among your repositories opens on GitHub in your browser, and so does one whose

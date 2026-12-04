@@ -271,7 +271,13 @@ export function BoardCardMenuItems({
     <>
       {openRows !== null && (
         <>
-          <ContextMenuItem onClick={actions.open}>
+          {/* A lone row is the web row (`openRowLabels`), so it opens the page
+              its label names; the card's own open may still land locally. */}
+          <ContextMenuItem
+            onClick={
+              openRows.secondary === null ? actions.openOnWeb : actions.open
+            }
+          >
             {openRows.primary}
           </ContextMenuItem>
           {openRows.secondary !== null && (
