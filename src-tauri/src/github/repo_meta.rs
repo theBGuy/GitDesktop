@@ -2038,6 +2038,22 @@ pub(crate) mod tests {
             ),
             (
                 issue,
+                "issue_create_followup",
+                Lits(&["--method", "PATCH"]),
+                "Changed",
+                2,
+                false,
+            ),
+            (
+                pr,
+                "gh_delete_remote_head_branch",
+                Lits(&["--method", "DELETE"]),
+                "Changed",
+                1,
+                false,
+            ),
+            (
+                issue,
                 "gh_issue_pin",
                 Lits(&["issue", "pin"]),
                 "Changed",
@@ -2425,6 +2441,7 @@ pub(crate) mod tests {
             let later: &[(Anchor, bool)] = match name {
                 "gh_repo_settings_update" => &[(LitEnds("/topics"), true)],
                 "apply_feature" => &[(LitHas("code-scanning/default-setup"), false)],
+                "issue_create_followup" => &[(Call("issue_set_type_args"), false)],
                 _ => &[],
             };
             assert_eq!(later.len() + 1, count, "{name}: one anchor per map");

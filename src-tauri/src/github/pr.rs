@@ -5227,14 +5227,17 @@ async fn gh_delete_remote_head_branch(repo_path: &str, merged: &MergedPull) -> A
     // exactly where the branch to delete lives. Substituting the origin slug here
     // would delete refs on the wrong repo for a cross-repository PR.
     let endpoint = format!("repos/{owner}/{repo}/git/refs/heads/{branch_path}");
-    match run_gh_on_host(
+    // Only a timeout is rewritten (to may-have-landed), so the text check below still
+    // reads gh's own error.
+    let deleted = run_gh_on_host(
         Some(repo_path),
         host,
         &["api", "--method", "DELETE", &endpoint],
         GH_NETWORK_TIMEOUT,
     )
     .await
-    {
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed));
+    match deleted {
         Ok(_) => {
             prune_local_tracking().await;
             Ok(())
