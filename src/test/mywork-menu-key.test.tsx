@@ -275,7 +275,7 @@ describe("with rendered rows", () => {
     expect(followUp()).toBe(true);
   });
 
-  it("MK13: the Menu key on a row that offers a clone opens its menu, not the dialog", async () => {
+  it("MK14: the Menu key on a row that offers a clone opens its menu, not the dialog", async () => {
     const { input } = renderScreen();
     fireEvent.keyDown(input, { key: "ArrowDown" });
     expect(fireEvent.keyDown(input, { key: "ContextMenu" })).toBe(false);

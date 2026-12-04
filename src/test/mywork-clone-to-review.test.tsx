@@ -169,6 +169,7 @@ const pr = (over: Partial<MyWorkItem> = {}): MyWorkItem => ({
   url: "https://github.com/acme/widgets/pull/12",
   updatedAt: "2026-01-02T00:00:00Z",
   provider: "github",
+  reviewState: "none",
   ...over,
 });
 
