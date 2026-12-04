@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ListRowSkeletons } from "@/components/list-row-skeleton";
 import { PathText } from "@/components/path-text";
@@ -1697,6 +1698,7 @@ export function ChooseSubmoduleCommit({
                                   : LOADING_REASON
                               }
                               onClick={() => void commits.fetchNextPage()}
+                              onKeyDown={ignoreHeldEnter}
                             >
                               {commits.isFetchingNextPage && (
                                 <Spinner data-icon="inline-start" />

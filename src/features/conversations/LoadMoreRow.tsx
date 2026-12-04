@@ -1,4 +1,8 @@
 import { CircleNotchIcon } from "@phosphor-icons/react";
+import type { Ref } from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
+import { ARIA_DISABLED_CLASS } from "@/lib/use-disabled-reason";
+import { cn } from "@/lib/utils";
 
 /** The number of items a list loads per page; "Load more" bumps a panel's limit
  *  by this. A deliberate bump from the old silent gh-CLI defaults (30 PRs/issues,
@@ -8,22 +12,30 @@ export const PAGE_SIZE = 100;
 /** A focusable, full-width row rendered at the very bottom of a list when it may
  *  have more items server-side (the returned count filled the requested limit).
  *  A real `<button>` so it's Tab-reachable; the arrow-key row nav covers list
- *  rows only and intentionally skips this. While the grown query refetches, the
- *  button disables and shows a spinner so the click has visible feedback. */
+ *  rows only and intentionally skips this. A busy row keeps focus, so it holds
+ *  by hand (`aria-disabled` and a withheld click), not through
+ *  `useDisabledReason`: without a reason that keeps a native disable, and a
+ *  reason would add an sr-only copy beside the visible "Loading…". `rescueRef`
+ *  goes on the wrapper, so a focus rescue can see the button leave. */
 export function LoadMoreRow(props: {
   /** How many items are currently loaded (formatted plainly). */
   count: number;
   loading: boolean;
   onLoadMore: () => void;
+  rescueRef?: Ref<HTMLDivElement>;
 }) {
-  const { count, loading, onLoadMore } = props;
+  const { count, loading, onLoadMore, rescueRef } = props;
   return (
-    <div className="border-t p-2">
+    <div ref={rescueRef} className="border-t p-2">
       <button
         type="button"
-        onClick={onLoadMore}
-        disabled={loading}
-        className="flex w-full cursor-pointer flex-col items-center gap-0.5 rounded px-3 py-2 text-xs hover:bg-muted/60 disabled:cursor-default disabled:opacity-70"
+        aria-disabled={loading || undefined}
+        onClick={loading ? undefined : onLoadMore}
+        onKeyDown={ignoreHeldEnter}
+        className={cn(
+          "flex w-full cursor-pointer flex-col items-center gap-0.5 rounded px-3 py-2 text-xs hover:bg-muted/60",
+          ARIA_DISABLED_CLASS,
+        )}
       >
         <span className="flex items-center gap-1.5 font-medium">
           {/* Raw <button>, not the vendored Button — so the `data-icon` marker

@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ListRowSkeletons } from "@/components/list-row-skeleton";
 import { RelativeTime } from "@/components/relative-time";
@@ -969,6 +970,7 @@ export function ActionsPanel({
               focusableWhenDisabled
               render={heldButtonRender(moreHeld)}
               onClick={() => runs.fetchNextPage()}
+              onKeyDown={ignoreHeldEnter}
             >
               {moreHeld
                 ? "Loading…"

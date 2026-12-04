@@ -27,6 +27,7 @@ import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 import { invoke } from "@/lib/tauri/invoke";
+import { watchHeldEnter } from "./held-enter";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -187,6 +188,102 @@ describe("Issues panel at the GitLab horizon", () => {
     expect(screen.getByText("Issue 1")).toBeInTheDocument();
     expect(screen.queryByText(/Use Filters to reach older/)).toBeNull();
     expect(screen.queryByText("Showing the newest 100")).toBeNull();
+  });
+});
+
+describe("Issues panel Load more keeps keyboard focus", () => {
+  /** The first page answers full; the grown read waits for the test. */
+  function growable() {
+    let answer!: (page: IssueListPage) => void;
+    let fail!: (e: unknown) => void;
+    const grown = new Promise<IssueListPage>((resolve, reject) => {
+      answer = resolve;
+      fail = reject;
+    });
+    vi.mocked(loadSettings).mockResolvedValue(savedAs("gitlab"));
+    vi.mocked(forgeStatus).mockResolvedValue(READY);
+    vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
+    vi.mocked(forgeIssueListPage).mockImplementation(async (_r, _s, limit) =>
+      limit === 200 ? grown : { rows: rows(100), capped: false },
+    );
+    return { answer, fail };
+  }
+
+  /** Presses Load more from the keyboard and checks the busy hold. */
+  async function pressLoadMore() {
+    const user = userEvent.setup();
+    renderPanel();
+    const button = await screen.findByRole("button", { name: /Load 100 more/ });
+    const host = button.closest('[tabindex="-1"]');
+    button.focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(button).toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(button).not.toHaveAttribute("disabled");
+    expect(document.activeElement).toBe(button);
+    return { button, host, user };
+  }
+
+  it("lands on the list when the grown page reaches the horizon", async () => {
+    const grown = growable();
+    const { host } = await pressLoadMore();
+    await act(async () => grown.answer({ rows: rows(200), capped: true }));
+    expect(await screen.findByText("Showing the newest 200")).toBeVisible();
+    expect(host).not.toBeNull();
+    expect(document.activeElement).toBe(host);
+  });
+
+  it("lands on the list when the grown page ends it", async () => {
+    const grown = growable();
+    const { host } = await pressLoadMore();
+    await act(async () => grown.answer({ rows: rows(150), capped: false }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /Load|Loading/ })).toBeNull(),
+    );
+    expect(document.activeElement).toBe(host);
+  });
+
+  it("keeps focus on the row when the grown page fails", async () => {
+    const grown = growable();
+    const { button } = await pressLoadMore();
+    // A failure kind the read never retries, so it settles at once.
+    await act(async () =>
+      grown.fail({ kind: "invalidArgument", message: "boom" }),
+    );
+    expect(button.isConnected).toBe(true);
+    expect(document.activeElement).toBe(button);
+    expect(button).not.toHaveAttribute("disabled");
+    await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled"));
+  });
+
+  it("an Enter held while the grown page lands asks for that page only", async () => {
+    const grown = growable();
+    const grownRequests = () =>
+      vi
+        .mocked(forgeIssueListPage)
+        .mock.calls.map((c) => c[2])
+        .filter((limit): limit is number => limit !== undefined && limit > 100);
+    const user = userEvent.setup({ delay: 50 });
+    renderPanel();
+    const button = await screen.findByRole("button", { name: /Load 100 more/ });
+    button.focus();
+    const hold = watchHeldEnter(button, () =>
+      grown.answer({ rows: rows(200), capped: false }),
+    );
+    try {
+      await user.keyboard("{Enter>6}");
+    } finally {
+      hold.stop();
+    }
+    // The busy hold rendered under the key, then a repeat reached the re-enabled
+    // button.
+    expect(hold.states[0]).toBe("true");
+    expect(hold.liveAfterBusy()).toBe(true);
+    expect(grownRequests()).toEqual([200]);
+    expect(document.activeElement).toBe(button);
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(grownRequests()).toEqual([200, 300]));
   });
 });
 

@@ -1,7 +1,17 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { type ComponentProps, useDeferredValue } from "react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ConversationListPanel } from "@/features/conversations/ConversationListPanel";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  ConversationListPanel,
+  LANDING_RING_CLASS,
+} from "@/features/conversations/ConversationListPanel";
 import { detailKeyOf } from "@/features/conversations/detail-key";
 import { useUiStore } from "@/lib/stores/ui";
 
@@ -153,5 +163,151 @@ describe("the list takes focus when the detail closes", () => {
     expect(document.activeElement).toBe(document.body);
     rerender(<ConversationListPanel {...baseProps()} detailKey={null} />);
     expect(document.activeElement).toBe(listHost());
+  });
+});
+
+const remoteRows: Item[] = [
+  { id: "1", title: "Issue 1" },
+  { id: "2", title: "Issue 2" },
+];
+
+/** A remote list one page deep, with the Load more row mounted. */
+function moreProps(over: Partial<PanelProps> = {}): PanelProps {
+  return {
+    ...baseProps(),
+    stateRemote: remoteRows,
+    visibleRemote: remoteRows,
+    hasMore: true,
+    remoteCount: 100,
+    onLoadMore: vi.fn(),
+    loadingMore: false,
+    ...over,
+  };
+}
+
+const loadMoreButton = () =>
+  screen.getByRole("button", { name: /Load 100 more|Loading…/ });
+
+describe("the landing ring", () => {
+  it("marks the list host alone and rings its scroll frame", () => {
+    render(<ConversationListPanel {...moreProps()} />);
+    const host = listHost();
+    expect(host).toHaveAttribute("data-landing-host");
+    expect(host?.closest('[data-slot="scroll-area"]')).toHaveClass(
+      ...LANDING_RING_CLASS.split(" "),
+    );
+    // A focused row is the host's descendant, never a host of its own.
+    const row = screen.getByRole("button", { name: "Issue 2" });
+    expect(row.closest("[data-landing-host]")).toBe(host);
+    expect(document.querySelectorAll("[data-landing-host]")).toHaveLength(1);
+  });
+});
+
+describe("the Load more row", () => {
+  it("holds busy without a native disable, keeping focus and its click", async () => {
+    const onLoadMore = vi.fn();
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ConversationListPanel
+        {...moreProps({ onLoadMore, loadingMore: true })}
+      />,
+    );
+    const button = loadMoreButton();
+    // jsdom computes no layout, so the two block spans join without a space.
+    expect(button).toHaveAccessibleName(/^Loading… ?Showing first 100$/);
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).not.toHaveAttribute("disabled");
+    expect(button.className).toContain("aria-disabled:pointer-events-none");
+    expect(button.className).toContain("aria-disabled:opacity-50");
+    expect(button.className).toContain(
+      "aria-disabled:focus-visible:opacity-100",
+    );
+    expect(button.className).not.toContain("disabled:opacity-70");
+    expect(button.className).not.toContain("disabled:cursor-default");
+    button.focus();
+    await user.keyboard("{Enter}");
+    await user.keyboard(" ");
+    fireEvent.click(button);
+    expect(onLoadMore).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(button);
+    rerender(<ConversationListPanel {...moreProps({ onLoadMore })} />);
+    expect(button).not.toHaveAttribute("aria-disabled");
+    expect(document.activeElement).toBe(button);
+    await user.keyboard("{Enter}");
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
+  });
+
+  it("prevents a repeated Enter, busy or not", () => {
+    const { rerender } = render(
+      <ConversationListPanel {...moreProps({ loadingMore: true })} />,
+    );
+    expect(
+      fireEvent.keyDown(loadMoreButton(), { key: "Enter", repeat: true }),
+    ).toBe(false);
+    rerender(<ConversationListPanel {...moreProps()} />);
+    expect(
+      fireEvent.keyDown(loadMoreButton(), { key: "Enter", repeat: true }),
+    ).toBe(false);
+  });
+
+  it("hands focus to the list host when a cached capped page replaces it", () => {
+    const { rerender } = render(<ConversationListPanel {...moreProps()} />);
+    loadMoreButton().focus();
+    rerender(<ConversationListPanel {...moreProps({ remoteCapped: true })} />);
+    expect(screen.getByText("Showing the newest 100")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Load 100 more/ })).toBeNull();
+    expect(document.activeElement).toBe(listHost());
+  });
+
+  it("hands focus to the list host when the list ends", () => {
+    const { rerender } = render(<ConversationListPanel {...moreProps()} />);
+    loadMoreButton().focus();
+    rerender(<ConversationListPanel {...moreProps({ hasMore: false })} />);
+    expect(screen.queryByRole("button", { name: /Load 100 more/ })).toBeNull();
+    expect(document.activeElement).toBe(listHost());
+  });
+
+  it("leaves focus on a list row when the row leaves", () => {
+    const { rerender } = render(<ConversationListPanel {...moreProps()} />);
+    const row = screen.getByRole("button", { name: "Issue 2" });
+    row.focus();
+    rerender(<ConversationListPanel {...moreProps({ remoteCapped: true })} />);
+    expect(document.activeElement).toBe(row);
+  });
+
+  it("leaves focus on the search input when the row leaves", () => {
+    const { rerender } = render(<ConversationListPanel {...moreProps()} />);
+    const search = screen.getByRole("textbox");
+    search.focus();
+    rerender(<ConversationListPanel {...moreProps({ hasMore: false })} />);
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("leaves a failed Load more's Retry to the notice's own landing", () => {
+    const retryProps = {
+      loadMoreFailed: true,
+      onRetryLoadMore: vi.fn(),
+    } as Partial<PanelProps>;
+    const { rerender } = render(
+      <ConversationListPanel {...moreProps(retryProps)} />,
+    );
+    const retry = screen.getByRole("button", { name: /Retry/ });
+    const noticeHost = retry.closest('[tabindex="-1"]');
+    expect(noticeHost).not.toBe(listHost());
+    retry.focus();
+    rerender(<ConversationListPanel {...moreProps({ remoteCapped: true })} />);
+    expect(retry.isConnected).toBe(false);
+    expect(document.activeElement).toBe(noticeHost);
+  });
+
+  it("moves nothing when the panel unmounts", () => {
+    const { unmount } = render(<ConversationListPanel {...moreProps()} />);
+    loadMoreButton().focus();
+    // The host leaves with the panel, so focus ends on body either way; the
+    // spy is what pins that the unmount never focuses it.
+    const hostFocus = vi.spyOn(listHost() as HTMLElement, "focus");
+    unmount();
+    expect(hostFocus).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(document.body);
   });
 });

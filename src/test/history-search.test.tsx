@@ -36,6 +36,7 @@ import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
+import { watchHeldEnter } from "./held-enter";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -1076,5 +1077,86 @@ describe("partial failure", () => {
     expect(screen.getByText(SHA_FAILED)).toBeInTheDocument();
     expect(retry.isConnected).toBe(false);
     expect(document.activeElement).not.toBe(document.body);
+  });
+});
+
+describe("Load more and a held Enter", () => {
+  /** A full page, so the read offers another after it. */
+  const fullPage = (lead: string) =>
+    Array.from({ length: HISTORY_PAGE_SIZE }, (_, i) =>
+      summary(hash(lead + i.toString(16).padStart(4, "0"))),
+    );
+  const pageCalls = (grep: boolean) =>
+    vi.mocked(gitLog).mock.calls.filter((c) => !!c[3] === grep && !!c[2])
+      .length;
+
+  it("the log's Load more asks once for a page that lands while Enter is held", async () => {
+    loaded = [summary(HASH_HEAD), ...fullPage("e").slice(1)];
+    let land!: () => void;
+    const older = new Promise<CommitSummary[]>((resolve) => {
+      land = () => resolve(fullPage("f"));
+    });
+    vi.mocked(gitLog).mockImplementation(async (_r, _limit, skip, q) =>
+      q ? grepAnswer(q) : skip ? older : loaded,
+    );
+    // Not renderPanel: its first-row wait reads a row a full page can virtualize
+    // out of the painted window.
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    client.setQueryData(
+      settingsKeys.settings,
+      structuredClone(DEFAULT_SETTINGS),
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <HistoryPanel repoPath={REPO} />
+      </QueryClientProvider>,
+    );
+    const button = await screen.findByRole("button", {
+      name: `Load more (${HISTORY_PAGE_SIZE} loaded)`,
+    });
+    button.focus();
+    const hold = watchHeldEnter(button, () => land());
+    try {
+      await userEvent.setup({ delay: 50 }).keyboard("{Enter>6}");
+    } finally {
+      hold.stop();
+    }
+    // The busy hold rendered under the key, then a repeat reached the re-enabled
+    // button.
+    expect(hold.states[0]).toBe("true");
+    expect(hold.liveAfterBusy()).toBe(true);
+    await settle();
+    expect(pageCalls(false)).toBe(1);
+  });
+
+  it("Load more results asks once for a page that lands while Enter is held", async () => {
+    const matches = fullPage("c");
+    let land!: () => void;
+    const olderMatches = new Promise<CommitSummary[]>((resolve) => {
+      land = () => resolve(fullPage("d"));
+    });
+    vi.mocked(gitLog).mockImplementation(async (_r, _limit, skip, q) =>
+      q ? (skip ? olderMatches : matches) : loaded,
+    );
+    await renderPanel();
+    await searchAll("fix");
+    const button = await screen.findByRole("button", {
+      name: "Load more results",
+    });
+    button.focus();
+    const hold = watchHeldEnter(button, () => land());
+    try {
+      await userEvent.setup({ delay: 50 }).keyboard("{Enter>6}");
+    } finally {
+      hold.stop();
+    }
+    // The busy hold rendered under the key, then a repeat reached the re-enabled
+    // button.
+    expect(hold.states[0]).toBe("true");
+    expect(hold.liveAfterBusy()).toBe(true);
+    await settle();
+    expect(pageCalls(true)).toBe(1);
   });
 });

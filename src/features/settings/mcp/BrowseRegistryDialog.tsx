@@ -11,6 +11,7 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { useRelativeNow } from "@/components/relative-time";
 import { Button } from "@/components/ui/button";
@@ -659,6 +660,7 @@ export function BrowseRegistryDialog({
                     size="sm"
                     className={ARIA_DISABLED_CLASS}
                     onClick={() => fetchNextPage()}
+                    onKeyDown={ignoreHeldEnter}
                     // Focusable while busy, so a press never drops focus to
                     // <body>.
                     disabled={isFetchingNextPage}

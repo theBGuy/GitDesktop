@@ -2,6 +2,7 @@ import { CaretDownIcon, PlusIcon } from "@phosphor-icons/react";
 import {
   type ReactElement,
   type ReactNode,
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -22,6 +23,7 @@ import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   DegradedListNotice,
+  LANDING_RING_CLASS,
   useRetryFocusRescue,
 } from "@/features/conversations/ConversationListPanel";
 import { LoadMoreRow, PAGE_SIZE } from "@/features/conversations/LoadMoreRow";
@@ -335,6 +337,21 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
   const rescue = useRetryFocusRescue(
     probeArm === "not-ready" || probeArm === "error" || listState === "error",
   );
+  // Mirrors the Load more row's mount condition below exactly, so the row
+  // leaving under focus for any reason (a page ending the list, say) hands
+  // focus to the list.
+  const loadMoreRescue = useRetryFocusRescue(
+    listEnabled && !list.isPending && hasMore,
+  );
+  const { hostRef: rescueHostRef } = rescue;
+  const { hostRef: loadMoreHostRef } = loadMoreRescue;
+  const setListHost = useCallback(
+    (node: HTMLDivElement | null) => {
+      rescueHostRef(node);
+      loadMoreHostRef(node);
+    },
+    [rescueHostRef, loadMoreHostRef],
+  );
   const errorState = (copy: string) => (
     <div className="space-y-2 px-3 py-6 text-center text-xs text-muted-foreground">
       <p>{copy}</p>
@@ -511,12 +528,15 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
           (`relative` only), so without containment the list's natural height
           leaks into the document once it exceeds the viewport (a window
           scrollbar over a black void). The Viewport still scrolls internally. */}
-      <ScrollArea className="min-h-0 flex-1 overflow-hidden">
+      <ScrollArea
+        className={cn("min-h-0 flex-1 overflow-hidden", LANDING_RING_CLASS)}
+      >
         <div
           // The host every arm below swaps inside, so a Retry's focus lands
           // here, where the arrow keys still reach the list's nav.
-          ref={rescue.hostRef}
+          ref={setListHost}
           tabIndex={-1}
+          data-landing-host
           className="outline-none"
           onKeyDown={onListKeyDown}
         >
@@ -531,6 +551,7 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
           {listContent}
           {listEnabled && !list.isPending && hasMore && (
             <LoadMoreRow
+              rescueRef={loadMoreRescue.retryRef}
               count={discussions.length}
               loading={list.isFetching || loadMore.growing}
               onLoadMore={() => setLimit((n) => n + PAGE_SIZE)}

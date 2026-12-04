@@ -144,6 +144,13 @@ export function useRetryFocusRescue(retryShown: boolean) {
   return { hostRef, retryRef };
 }
 
+// A landing host's own ring would paint under its rows and scroll off-screen, so
+// the visible frame draws an inset overlay ring, matched on its own focus-visible
+// or a `data-landing-host` descendant's, never on a focused row inside the host.
+// Forced colors drop box-shadow, so there the overlay draws an outline instead.
+export const LANDING_RING_CLASS =
+  "after:pointer-events-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset has-[[data-landing-host]:focus-visible]:after:ring-2 has-[[data-landing-host]:focus-visible]:after:ring-ring has-[[data-landing-host]:focus-visible]:after:ring-inset forced-colors:focus-visible:after:outline-2 forced-colors:focus-visible:after:-outline-offset-2 forced-colors:has-[[data-landing-host]:focus-visible]:after:outline-2 forced-colors:has-[[data-landing-host]:focus-visible]:after:-outline-offset-2";
+
 /** The in-flow line a list section or detail pane shows while it draws cached
  *  content its last read couldn't replace: a failed refresh, a read parked
  *  offline, a failed Load more. The words carry the state, never color alone.
@@ -441,8 +448,8 @@ export function ConversationListPanel<
   /** "Load more" for the REMOTE section: true when the remote list filled its
    *  requested limit (more may exist server-side). Renders a focusable row at the
    *  very bottom of the list; `onLoadMore` bumps the caller's limit, `loadingMore`
-   *  disables + shows the busy state while the grown page fetches. Omit `hasMore`
-   *  (the default) to render no row. */
+   *  holds it busy (still focusable) while the remote list fetches, a grown
+   *  page or a refresh. Omit `hasMore` (the default) to render no row. */
   hasMore?: boolean;
   onLoadMore?: () => void;
   loadingMore?: boolean;
@@ -639,12 +646,20 @@ export function ConversationListPanel<
   // effects replay then), so the list takes lost focus at that landing.
   const listHost = useRef<HTMLDivElement | null>(null);
   const { hostRef: rescueHostRef } = remoteRescue;
+  // Mirrors the Load more row's mount condition below exactly, so the row
+  // leaving under focus for any reason (a page ending the list or landing
+  // capped, say) hands focus to the list.
+  const loadMoreRescue = useRetryFocusRescue(
+    !remoteCapped && !!hasMore && !!onLoadMore,
+  );
+  const { hostRef: loadMoreHostRef } = loadMoreRescue;
   const setListHost = useCallback(
     (node: HTMLDivElement | null) => {
       listHost.current = node;
       rescueHostRef(node);
+      loadMoreHostRef(node);
     },
-    [rescueHostRef],
+    [rescueHostRef, loadMoreHostRef],
   );
   const lastDetailKey = useRef(detailKey);
   useLayoutEffect(() => {
@@ -896,12 +911,15 @@ export function ConversationListPanel<
           (`relative` only), so without containment the list's natural height
           leaks into the document once it exceeds the viewport (a window
           scrollbar over a black void). The Viewport still scrolls internally. */}
-      <ScrollArea className="min-h-0 flex-1 overflow-hidden">
+      <ScrollArea
+        className={cn("min-h-0 flex-1 overflow-hidden", LANDING_RING_CLASS)}
+      >
         <div
           // The host every remote arm swaps inside, so a Retry's focus lands
           // here, where the arrow keys still reach the list's nav.
           ref={setListHost}
           tabIndex={-1}
+          data-landing-host
           className="outline-none"
           onKeyDown={onListKeyDown}
         >
@@ -1023,6 +1041,7 @@ export function ConversationListPanel<
             hasMore &&
             onLoadMore && (
               <LoadMoreRow
+                rescueRef={loadMoreRescue.retryRef}
                 count={remoteCount ?? 0}
                 loading={loadingMore ?? false}
                 onLoadMore={onLoadMore}

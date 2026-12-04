@@ -135,11 +135,14 @@ type DeferredLeave = {
   noNewerOpen: () => boolean;
 };
 
-/** Focuses `panel`'s entry in the Settings rail under `root`, if both exist. */
+/** Focuses `panel`'s entry in the Settings rail under `root` and scrolls it
+ *  into the rail's view, if both exist. */
 function focusRailItem(root: HTMLElement | null, panel: string) {
-  root
-    ?.querySelector<HTMLElement>(`[data-rail-item="${CSS.escape(panel)}"]`)
-    ?.focus({ preventScroll: true });
+  const el = root?.querySelector<HTMLElement>(
+    `[data-rail-item="${CSS.escape(panel)}"]`,
+  );
+  el?.focus({ preventScroll: true });
+  el?.scrollIntoView({ block: "nearest" });
 }
 
 export function SettingsScreen() {
@@ -779,7 +782,7 @@ export function SettingsScreen() {
             groups={railGroups}
             activeId={activePanel}
             onSelect={(id) => setPanel(id as PanelId)}
-            className="w-44 border-r p-2"
+            className="w-44 overflow-y-auto border-r p-2"
           />
           {/* overflow-hidden contains the panel's natural height (vendored Root is
               `relative`-only) so a tall settings panel can't leak a window scrollbar. */}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { CommitAuthorAvatar } from "@/components/commit-author-avatar";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { PathText } from "@/components/path-text";
 import { RelativeTime } from "@/components/relative-time";
 import { Button } from "@/components/ui/button";
@@ -222,6 +223,7 @@ export function FileHistoryDialog({
                       focusableWhenDisabled
                       render={heldButtonRender(fileLog.isFetchingNextPage)}
                       onClick={() => fileLog.fetchNextPage()}
+                      onKeyDown={ignoreHeldEnter}
                     >
                       {fileLog.isFetchingNextPage && (
                         <Spinner data-icon="inline-start" />

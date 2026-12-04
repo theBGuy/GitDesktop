@@ -23,6 +23,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { InfoNote } from "@/components/info-note";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
@@ -54,7 +55,10 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
-import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
+import {
+  LANDING_RING_CLASS,
+  useRetryFocusRescue,
+} from "@/features/conversations/ConversationListPanel";
 import { OptionValue } from "@/features/conversations/ProjectFieldValues";
 // The read-only sentence arrives ALIASED: this panel says it about the BOARD, and
 // its own `READ_ONLY_SCOPE_REASON` below says a different thing about a card's
@@ -5592,15 +5596,6 @@ export function ProjectsBoardPanel({
           (!forgeReady(gh.data) ||
             (!scopeGap && !boardParked && fatalError !== null)),
   );
-  // The root is both the body's focus landing and that rescue's host.
-  const forgeHostRef = forgeRescue.hostRef;
-  const rootHostRef = useCallback(
-    (node: HTMLDivElement | null) => {
-      rootRef.current = node;
-      forgeHostRef(node);
-    },
-    [forgeHostRef],
-  );
 
   // Each arm declares whether it is a loading arm: the chrome above the body
   // draws the toolbar shell and the held selection hint only for those.
@@ -5976,6 +5971,24 @@ export function ProjectsBoardPanel({
   })();
 
   const showBoardChrome = isGitHub && !scopeGap && projectId !== null;
+  // Mirrors Load more's mount condition below, so the button leaving under
+  // focus for any reason (the page that ends the list landing, say) hands
+  // focus to the board.
+  const loadMoreRescue = useRetryFocusRescue(
+    showBoardChrome &&
+      (items.hasNextPage || Boolean(pageError) || heldNextPage),
+  );
+  // The root is the body's focus landing and both rescues' host.
+  const forgeHostRef = forgeRescue.hostRef;
+  const loadMoreHostRef = loadMoreRescue.hostRef;
+  const rootHostRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      rootRef.current = node;
+      forgeHostRef(node);
+      loadMoreHostRef(node);
+    },
+    [forgeHostRef, loadMoreHostRef],
+  );
   // While the body is in a loading arm, the chrome draws its loading shapes in
   // the real rows' own slots, so each row has ONE render location and the
   // columns start at their final offset. The toolbar shell assumes GitHub while
@@ -6124,7 +6137,7 @@ export function ProjectsBoardPanel({
       role="region"
       aria-label="Project board"
       tabIndex={-1}
-      className="flex h-full flex-col p-2 outline-none"
+      className={`relative flex h-full flex-col p-2 outline-none ${LANDING_RING_CLASS}`}
     >
       {project !== null && (
         <h2 className="sr-only">{project.title} project board</h2>
@@ -6693,10 +6706,12 @@ export function ProjectsBoardPanel({
             )}
             {(items.hasNextPage || pageError || heldNextPage) && (
               <DisabledReasonButton
+                ref={loadMoreRescue.retryRef}
                 variant="outline"
                 size="xs"
                 disabled={loadMoreHeld !== undefined}
                 reason={loadMoreHeld}
+                onKeyDown={ignoreHeldEnter}
                 onClick={() => {
                   // Belt-and-braces with the `disabled` above: the held state is
                   // derived at render, and a click racing the render that sets it

@@ -7,7 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { StrictMode } from "react";
+import { StrictMode, useSyncExternalStore } from "react";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { ExploreScreen } from "@/features/explore/ExploreScreen";
 import { exploreOptionId } from "@/features/explore/explore-utils";
@@ -17,6 +17,7 @@ import type { ForgeRepo } from "@/lib/git/types";
 // fresh object per render would re-derive them forever. The search read never
 // answers, so Popular shows its skeletons.
 const reads = vi.hoisted(() => ({
+  listeners: new Set<() => void>(),
   features: { data: undefined },
   search: { data: undefined, isPending: true },
   own: {
@@ -60,7 +61,15 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/queries")>()),
   useForgeProviderFeatures: () => reads.features,
   useForgeRepos: () => reads.own,
-  useForgeSearchRepos: () => reads.search,
+  // Subscribed, so a test can answer a page after the first render.
+  useForgeSearchRepos: () =>
+    useSyncExternalStore(
+      (l) => {
+        reads.listeners.add(l);
+        return () => reads.listeners.delete(l);
+      },
+      () => reads.search,
+    ),
 }));
 
 // jsdom lays nothing out, so the virtualized list (@tanstack/virtual-core sizes
@@ -90,6 +99,16 @@ function renderScreen({ strict = false } = {}) {
   );
   render(strict ? <StrictMode>{screenTree}</StrictMode> : screenTree);
 }
+
+/** An answered search read, one stable object per call. */
+const answered = (hasNextPage: boolean, fetchNextPage: () => void) => ({
+  data: { pages: [{ repos: reads.own.data.repos, total: 500 }] },
+  isPending: false,
+  isError: false,
+  hasNextPage,
+  isFetchingNextPage: false,
+  fetchNextPage,
+});
 
 const list = () => screen.getByRole("listbox", { name: "Search results" });
 const searchBox = () =>
@@ -171,4 +190,57 @@ it("arrows under StrictMode, on mount and after a visit to Popular", async () =>
   expect(searchBox()).toHaveAttribute("aria-activedescendant", FIRST);
   fireEvent.keyDown(searchBox(), { key: "ArrowDown" });
   expect(searchBox()).toHaveAttribute("aria-activedescendant", SECOND);
+});
+
+it("a held Enter on Load more loads one page; a fresh press loads the next", async () => {
+  const more = vi.fn();
+  const pending = reads.search;
+  reads.search = answered(true, more) as never;
+  try {
+    const user = userEvent.setup();
+    renderScreen();
+    await user.click(screen.getByRole("tab", { name: "Popular" }));
+    const button = await screen.findByRole("button", { name: "Load more" });
+    button.focus();
+    // The fake read never goes busy, so each repeat reaches an enabled button,
+    // as one does once a page lands under a held key.
+    await user.keyboard("{Enter>3}");
+    expect(more).toHaveBeenCalledTimes(1);
+    await user.keyboard("{Enter}");
+    expect(more).toHaveBeenCalledTimes(2);
+  } finally {
+    reads.search = pending;
+  }
+});
+
+it("an Enter held through the last Load more stays in the search box until a fresh press", async () => {
+  const pending = reads.search;
+  // The press answers the last page: Load more unmounts and its rescue lands
+  // focus on the search box while Enter is still held.
+  const more = vi.fn(() => {
+    reads.search = answered(false, vi.fn()) as never;
+    for (const l of reads.listeners) l();
+  });
+  reads.search = answered(true, more) as never;
+  try {
+    const user = userEvent.setup();
+    renderScreen();
+    await user.click(screen.getByRole("tab", { name: "Popular" }));
+    fireEvent.keyDown(searchBox(), { key: "ArrowDown" });
+    expect(searchBox()).toHaveAttribute("aria-activedescendant");
+    screen.getByRole("button", { name: "Load more" }).focus();
+    await user.keyboard("{Enter>4}");
+    expect(more).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+    // Without the repeat check the repeats focus Clone, then press it.
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(searchBox());
+    await user.keyboard("{Enter}");
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Clone" }),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+  } finally {
+    reads.search = pending;
+  }
 });

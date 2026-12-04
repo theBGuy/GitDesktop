@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -133,7 +134,9 @@ export function ExploreScreen() {
   });
   function onInputKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
     if (e.key === "Enter") {
-      if (!selected) return;
+      // A repeat can be an Enter still held from a press elsewhere (a last Load
+      // more lands focus here), so only a fresh press moves on to Clone.
+      if (!selected || e.repeat) return;
       e.preventDefault();
       // Focus the first enabled action button in the detail pane (Clone).
       detailRef.current
@@ -426,6 +429,7 @@ function SearchResults({
               focusableWhenDisabled
               render={heldButtonRender(search.isFetchingNextPage)}
               onClick={() => search.fetchNextPage()}
+              onKeyDown={ignoreHeldEnter}
             >
               {search.isFetchingNextPage ? (
                 <>
