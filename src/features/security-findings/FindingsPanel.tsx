@@ -39,6 +39,7 @@ import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   DegradedListNotice,
+  LANDING_RING_CLASS,
   useRetryFocusRescue,
 } from "@/features/conversations/ConversationListPanel";
 import { LoadMoreRow, PAGE_SIZE } from "@/features/conversations/LoadMoreRow";
@@ -1243,13 +1244,12 @@ function GlQualityRows({
   );
 }
 
-/** Lands focus on the arm's list div (`hostRef`), or on the panel's scroll
- *  region (`fallbackRef`) when the arm left too, as a Load more row (`rowRef`)
- *  leaves under it. A row records itself only if it held focus (several detach
- *  per commit); landing needs a disconnect (an <Activity> hide detaches refs
- *  under a focused row). Only FindingsPanel's own commits clear the record, the
- *  show's replay included, so a row may leave only in one of them: no section,
- *  gate or tail may hold state that unmounts a tail. */
+/** Lands focus on the arm's list div (`hostRef`), else the panel's region
+ *  (`fallbackRef`), when a Load more row (`rowRef`) that held focus leaves: only
+ *  on a real disconnect with focus on `<body>`, since an <Activity> hide detaches
+ *  refs under a focused row. Only FindingsPanel's commits clear the record, so a
+ *  row may leave only in one: no section, gate or tail may hold state of its own
+ *  that unmounts a tail. */
 function useLoadMoreFocusHandoff() {
   const host = useRef<HTMLElement | null>(null);
   const fallback = useRef<HTMLElement | null>(null);
@@ -1281,6 +1281,16 @@ function useLoadMoreFocusHandoff() {
   return { hostRef, fallbackRef, rowRef };
 }
 
+type LoadMoreRowRef = ReturnType<typeof useLoadMoreFocusHandoff>["rowRef"];
+
+/** The tail's `capped`: at the cap, and the guard isn't `growing` to it. */
+function cappedOf(
+  guard: { limit: number },
+  more: { growing: boolean },
+): boolean {
+  return guard.limit >= FINDINGS_LIMIT_CAP && !more.growing;
+}
+
 /** The tail below a section's rows: at the row cap it states what is shown, and
  *  below the cap it offers the next page. Callers render it outside their empty
  *  branch, gated on `truncated` alone — filtering to zero matches must not strip
@@ -1299,12 +1309,13 @@ function FindingsTruncationTail({
   loading,
 }: {
   truncated: boolean;
-  /** The owning read is at the cap and its guard isn't growing to it: a press
-   *  whose cap page isn't cached keeps the busy row until that page lands,
-   *  while a cached cap page shows the sentence at once, also as it refetches. */
+  /** The owning read is at the cap and its guard isn't growing to it: only a
+   *  press whose cap page isn't cached keeps the busy row until that page lands;
+   *  a cached cap page, or any other placeholder at the cap (a re-read after gc
+   *  or an account reset), shows the sentence at once, also as it refetches. */
   capped: boolean;
   /** `useLoadMoreFocusHandoff`'s `rowRef`, on the Load more row. */
-  rowRef: (node: HTMLElement | null) => () => void;
+  rowRef: LoadMoreRowRef;
   /** Rows loaded so far — what the sentence counts, never the server total. */
   loaded: number;
   noun: string;
@@ -1383,7 +1394,7 @@ function GlFindingsSection({
   loaded: number;
   truncated: boolean;
   capped: boolean;
-  rowRef: (node: HTMLElement | null) => () => void;
+  rowRef: LoadMoreRowRef;
   limits: FindingsLimits;
   setLimits: (limits: FindingsLimits) => void;
   loading: boolean;
@@ -1846,7 +1857,7 @@ function BbReportSectionView({
 }: {
   section: BbReportSection;
   capped: boolean;
-  rowRef: (node: HTMLElement | null) => () => void;
+  rowRef: LoadMoreRowRef;
   limits: FindingsLimits;
   setLimits: (limits: FindingsLimits) => void;
   loading: boolean;
@@ -2065,20 +2076,13 @@ export function FindingsPanel({
   const advisoriesMore = advisoriesGuard.observe(advisories);
   const glMore = glGuard.observe(gl);
   const bbMore = bbGuard.observe(bb);
-  // A tail at the cap states it unless its guard is growing to it: only a press
-  // whose cap page isn't cached keeps the busy row until that page lands. A
-  // cached cap page, or any other placeholder at the cap (a re-read after gc or
-  // an account reset), shows the sentence at once.
-  const alertsCapped =
-    alertsGuard.limit >= FINDINGS_LIMIT_CAP && !alertsMore.growing;
-  const codeScanningCapped =
-    codeScanningGuard.limit >= FINDINGS_LIMIT_CAP && !codeScanningMore.growing;
-  const secretsCapped =
-    secretsGuard.limit >= FINDINGS_LIMIT_CAP && !secretsMore.growing;
-  const advisoriesCapped =
-    advisoriesGuard.limit >= FINDINGS_LIMIT_CAP && !advisoriesMore.growing;
-  const glCapped = glGuard.limit >= FINDINGS_LIMIT_CAP && !glMore.growing;
-  const bbCapped = bbGuard.limit >= FINDINGS_LIMIT_CAP && !bbMore.growing;
+  // At the cap, a guard still `growing` to it keeps the busy row (see `capped`).
+  const alertsCapped = cappedOf(alertsGuard, alertsMore);
+  const codeScanningCapped = cappedOf(codeScanningGuard, codeScanningMore);
+  const secretsCapped = cappedOf(secretsGuard, secretsMore);
+  const advisoriesCapped = cappedOf(advisoriesGuard, advisoriesMore);
+  const glCapped = cappedOf(glGuard, glMore);
+  const bbCapped = cappedOf(bbGuard, bbMore);
 
   const [filterText, setFilterText] = useState("");
   const filterRef = useRef<HTMLInputElement>(null);
@@ -2343,7 +2347,10 @@ export function FindingsPanel({
         // focus lands here, and a Load more row's when its arm left with it.
         ref={regionRef}
         tabIndex={-1}
-        className="min-h-0 flex-1 overflow-hidden outline-none"
+        className={cn(
+          "min-h-0 flex-1 overflow-hidden outline-none",
+          LANDING_RING_CLASS,
+        )}
       >
         {forge.isPending ? (
           <RowSkeletons name="security findings" />
@@ -2361,6 +2368,7 @@ export function FindingsPanel({
           <div
             ref={hostRef}
             tabIndex={-1}
+            data-landing-host
             className="outline-none"
             onKeyDown={onListKeyDown}
           >
@@ -2431,6 +2439,7 @@ export function FindingsPanel({
           <div
             ref={hostRef}
             tabIndex={-1}
+            data-landing-host
             className="outline-none"
             onKeyDown={onListKeyDown}
           >
@@ -2572,6 +2581,7 @@ export function FindingsPanel({
           <div
             ref={hostRef}
             tabIndex={-1}
+            data-landing-host
             className="outline-none"
             onKeyDown={onListKeyDown}
           >

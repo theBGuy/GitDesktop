@@ -55,7 +55,10 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
-import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
+import {
+  LANDING_RING_CLASS,
+  useRetryFocusRescue,
+} from "@/features/conversations/ConversationListPanel";
 import { OptionValue } from "@/features/conversations/ProjectFieldValues";
 // The read-only sentence arrives ALIASED: this panel says it about the BOARD, and
 // its own `READ_ONLY_SCOPE_REASON` below says a different thing about a card's
@@ -6134,7 +6137,7 @@ export function ProjectsBoardPanel({
       role="region"
       aria-label="Project board"
       tabIndex={-1}
-      className="flex h-full flex-col p-2 outline-none"
+      className={`relative flex h-full flex-col p-2 outline-none ${LANDING_RING_CLASS}`}
     >
       {project !== null && (
         <h2 className="sr-only">{project.title} project board</h2>

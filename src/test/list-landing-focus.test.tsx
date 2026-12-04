@@ -8,7 +8,10 @@ import {
 import userEvent from "@testing-library/user-event";
 import { type ComponentProps, useDeferredValue } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ConversationListPanel } from "@/features/conversations/ConversationListPanel";
+import {
+  ConversationListPanel,
+  LANDING_RING_CLASS,
+} from "@/features/conversations/ConversationListPanel";
 import { detailKeyOf } from "@/features/conversations/detail-key";
 import { useUiStore } from "@/lib/stores/ui";
 
@@ -184,6 +187,21 @@ function moreProps(over: Partial<PanelProps> = {}): PanelProps {
 
 const loadMoreButton = () =>
   screen.getByRole("button", { name: /Load 100 more|Loading…/ });
+
+describe("the landing ring", () => {
+  it("marks the list host alone and rings its scroll frame", () => {
+    render(<ConversationListPanel {...moreProps()} />);
+    const host = listHost();
+    expect(host).toHaveAttribute("data-landing-host");
+    expect(host?.closest('[data-slot="scroll-area"]')).toHaveClass(
+      ...LANDING_RING_CLASS.split(" "),
+    );
+    // A focused row is the host's descendant, never a host of its own.
+    const row = screen.getByRole("button", { name: "Issue 2" });
+    expect(row.closest("[data-landing-host]")).toBe(host);
+    expect(document.querySelectorAll("[data-landing-host]")).toHaveLength(1);
+  });
+});
 
 describe("the Load more row", () => {
   it("holds busy without a native disable, keeping focus and its click", async () => {

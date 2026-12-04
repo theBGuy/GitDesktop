@@ -23,6 +23,7 @@ import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   DegradedListNotice,
+  LANDING_RING_CLASS,
   useRetryFocusRescue,
 } from "@/features/conversations/ConversationListPanel";
 import { LoadMoreRow, PAGE_SIZE } from "@/features/conversations/LoadMoreRow";
@@ -527,12 +528,15 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
           (`relative` only), so without containment the list's natural height
           leaks into the document once it exceeds the viewport (a window
           scrollbar over a black void). The Viewport still scrolls internally. */}
-      <ScrollArea className="min-h-0 flex-1 overflow-hidden">
+      <ScrollArea
+        className={cn("min-h-0 flex-1 overflow-hidden", LANDING_RING_CLASS)}
+      >
         <div
           // The host every arm below swaps inside, so a Retry's focus lands
           // here, where the arrow keys still reach the list's nav.
           ref={setListHost}
           tabIndex={-1}
+          data-landing-host
           className="outline-none"
           onKeyDown={onListKeyDown}
         >

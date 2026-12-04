@@ -17,6 +17,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { LANDING_RING_CLASS } from "@/features/conversations/ConversationListPanel";
 import { TabPanel } from "@/features/repository/TabPanel";
 import { FindingsPanel } from "@/features/security-findings/FindingsPanel";
 import type {
@@ -353,6 +354,7 @@ describe("Security findings Load more keeps keyboard focus", () => {
     renderPanel();
     const [button] = await loadMore();
     const host = listHostOf(button);
+    expect(host).toHaveAttribute("data-landing-host");
     await pressBusy(button);
     expect(useUiStore.getState().findingsLimits.alerts).toBe(500);
     expect(screen.queryByText(/Showing the first/)).toBeNull();
@@ -610,6 +612,9 @@ describe("Security findings Load more keeps keyboard focus", () => {
     renderPanel(client);
     const [button] = await loadMore();
     const region = regionOf(button);
+    // The region is its own frame: it rings on its own focus or an arm host's.
+    expect(region).toHaveClass(...LANDING_RING_CLASS.split(" "));
+    expect(region).not.toHaveAttribute("data-landing-host");
     act(() => button.focus());
     const signedOut = { ...status("github"), authenticated: false };
     vi.mocked(forgeStatus).mockResolvedValue(signedOut);
@@ -663,6 +668,7 @@ describe("Security findings Load more keeps keyboard focus", () => {
         const buttons = await loadMore();
         expect(buttons).toHaveLength(tails);
         const host = listHostOf(buttons[1]);
+        expect(host).toHaveAttribute("data-landing-host");
         await pressBusy(buttons[1]);
         for (const b of buttons) {
           expect(b).toHaveAttribute("aria-disabled", "true");

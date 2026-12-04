@@ -10,6 +10,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { LANDING_RING_CLASS } from "@/features/conversations/ConversationListPanel";
 import { ProjectsBoardPanel } from "@/features/projects/ProjectsBoardPanel";
 import {
   forgeStatus,
@@ -191,6 +192,8 @@ describe("Projects board Load more keeps keyboard focus", () => {
     renderPanel();
     const button = await screen.findByRole("button", { name: "Load more" });
     const board = screen.getByRole("region", { name: "Project board" });
+    // The board root is its own frame, positioned for the ring's overlay.
+    expect(board).toHaveClass("relative", ...LANDING_RING_CLASS.split(" "));
     button.focus();
     await user.keyboard("{Enter}");
     await waitFor(() =>

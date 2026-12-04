@@ -144,6 +144,13 @@ export function useRetryFocusRescue(retryShown: boolean) {
   return { hostRef, retryRef };
 }
 
+// A landing host's own ring would paint under its rows and scroll off-screen, so
+// the visible frame draws an inset overlay ring, matched on its own focus-visible
+// or a `data-landing-host` descendant's, never on a focused row inside the host.
+// Forced colors drop box-shadow, so there the overlay draws an outline instead.
+export const LANDING_RING_CLASS =
+  "after:pointer-events-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset has-[[data-landing-host]:focus-visible]:after:ring-2 has-[[data-landing-host]:focus-visible]:after:ring-ring has-[[data-landing-host]:focus-visible]:after:ring-inset forced-colors:focus-visible:after:outline-2 forced-colors:focus-visible:after:-outline-offset-2 forced-colors:has-[[data-landing-host]:focus-visible]:after:outline-2 forced-colors:has-[[data-landing-host]:focus-visible]:after:-outline-offset-2";
+
 /** The in-flow line a list section or detail pane shows while it draws cached
  *  content its last read couldn't replace: a failed refresh, a read parked
  *  offline, a failed Load more. The words carry the state, never color alone.
@@ -904,12 +911,15 @@ export function ConversationListPanel<
           (`relative` only), so without containment the list's natural height
           leaks into the document once it exceeds the viewport (a window
           scrollbar over a black void). The Viewport still scrolls internally. */}
-      <ScrollArea className="min-h-0 flex-1 overflow-hidden">
+      <ScrollArea
+        className={cn("min-h-0 flex-1 overflow-hidden", LANDING_RING_CLASS)}
+      >
         <div
           // The host every remote arm swaps inside, so a Retry's focus lands
           // here, where the arrow keys still reach the list's nav.
           ref={setListHost}
           tabIndex={-1}
+          data-landing-host
           className="outline-none"
           onKeyDown={onListKeyDown}
         >

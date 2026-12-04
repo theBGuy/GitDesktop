@@ -17,6 +17,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { LANDING_RING_CLASS } from "@/features/conversations/ConversationListPanel";
 import { DiscussionsPanel } from "@/features/discussions/DiscussionsPanel";
 import {
   forgeStatus,
@@ -150,6 +151,10 @@ describe("Discussions Load more keeps keyboard focus", () => {
     const button = await screen.findByRole("button", { name: /Load 100 more/ });
     const host = button.closest('[tabindex="-1"]');
     expect(host).not.toBeNull();
+    expect(host).toHaveAttribute("data-landing-host");
+    expect(host?.closest('[data-slot="scroll-area"]')).toHaveClass(
+      ...LANDING_RING_CLASS.split(" "),
+    );
     button.focus();
     await user.keyboard("{Enter}");
     await waitFor(() =>
