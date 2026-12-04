@@ -6,10 +6,11 @@
 //! whole point is the items that live OUTSIDE the checked-out repo.
 //!
 //! Separate PR searches cover involvement, review requests (including team
-//! requests), and reviews on other authors' PRs. Involved issues use a fourth
-//! query because `gh search issues` rejects the PR field `isDraft`.
+//! requests), and reviews on other authors' PRs. Involved issues have their
+//! own query because `gh search issues` rejects the PR field `isDraft`.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -21,7 +22,7 @@ use crate::forge::my_work::{
     MY_WORK_LIMIT,
 };
 use crate::github::gh_unreadable;
-use crate::github::runner::{run_gh, GH_NETWORK_TIMEOUT};
+use crate::github::runner::{run_gh, GH_NETWORK_TIMEOUT, GH_TIMEOUT};
 
 /// The `repository` object on a search hit. gh emits `name` and `nameWithOwner`
 /// here; only the latter is taken (both wire halves split from it). Optional
@@ -73,9 +74,8 @@ const MY_WORK_ISSUE_FIELDS: &str = "number,title,isPullRequest,repository,update
 const MY_WORK_PR_FIELDS: &str =
     "number,title,isPullRequest,repository,updatedAt,url,author,isDraft";
 
-/// Leg 1. GitHub's `involves:` is author OR assignee OR mentions OR commenter —
-/// it does NOT cover review-requested, which is a separate qualifier
-/// ([`REVIEW_REQUESTED_ARGS`] is the leg that adds it).
+/// GitHub's `involves:` covers authors, assignees, mentions and commenters, but
+/// not review requests, which [`REVIEW_REQUESTED_ARGS`] searches separately.
 ///
 /// `--sort updated --order desc` is required, not cosmetic: gh defaults to
 /// best-match, so a relevance-ranked `--limit 200` would drop recent items for
@@ -95,8 +95,8 @@ const INVOLVES_PRS_ARGS: &[&str] = &[
     MY_WORK_PR_FIELDS,
 ];
 
-/// Leg 2 is issues-only so its JSON fields exclude the rejected `isDraft`.
-/// It must retain newest-first ordering for the same per-leg cap as the PRs.
+/// Issues-only, so its JSON fields exclude the rejected `isDraft`. It keeps
+/// newest-first ordering for the same per-search cap as the PRs.
 const INVOLVES_ISSUES_ARGS: &[&str] = &[
     "search",
     "issues",
@@ -274,31 +274,41 @@ fn review_page(
         };
     }
     let mut page = merge_legs(legs, MY_WORK_LIMIT);
-    page.truncated |= reviewed.is_none();
+    page.truncated |= requested.incomplete || reviewed.is_none_or(|leg| leg.incomplete);
     page
 }
 
-/// The three required searches run in order, and any failure fails the call.
-/// The reviewed-by search runs alongside them because it is the slowest.
-/// Its failure only marks the page truncated.
+/// Run reviewed-by last because its rate limit can hold every search. If it fails,
+/// the page is truncated and omits PRs unique to that search. PRs absent from a
+/// complete review-requested search then read `NotRequested`. The optional search
+/// gets the shorter [`GH_TIMEOUT`], so a stall holds the required rows for at most
+/// that long.
 pub async fn my_work() -> AppResult<MyWorkPage> {
-    let required = async {
-        let involves_prs = run_gh(None, INVOLVES_PRS_ARGS, GH_NETWORK_TIMEOUT).await?;
-        let involves_prs = parse_my_work(&involves_prs.stdout_lossy(), true)?;
-        let involves_issues = run_gh(None, INVOLVES_ISSUES_ARGS, GH_NETWORK_TIMEOUT).await?;
-        let involves_issues = parse_my_work(&involves_issues.stdout_lossy(), false)?;
-        let review_requested = run_gh(None, REVIEW_REQUESTED_ARGS, GH_NETWORK_TIMEOUT).await?;
-        let review_requested = parse_review_leg(&review_requested.stdout_lossy())?;
-        AppResult::Ok((involves_prs, involves_issues, review_requested))
-    };
-    let reviewed_by = async {
-        run_gh(None, REVIEWED_BY_ARGS, GH_NETWORK_TIMEOUT)
+    my_work_with(|args, timeout| async move {
+        run_gh(None, args, timeout)
             .await
-            .and_then(|out| parse_review_leg(&out.stdout_lossy()))
-            .ok()
-    };
-    let (required, reviewed_by) = tokio::join!(required, reviewed_by);
-    let (involves_prs, involves_issues, review_requested) = required?;
+            .map(|out| out.stdout_lossy())
+    })
+    .await
+}
+
+async fn my_work_with<F>(
+    search: impl Fn(&'static [&'static str], Duration) -> F,
+) -> AppResult<MyWorkPage>
+where
+    F: std::future::Future<Output = AppResult<String>>,
+{
+    let involves_prs = parse_my_work(&search(INVOLVES_PRS_ARGS, GH_NETWORK_TIMEOUT).await?, true)?;
+    let involves_issues = parse_my_work(
+        &search(INVOLVES_ISSUES_ARGS, GH_NETWORK_TIMEOUT).await?,
+        false,
+    )?;
+    let review_requested =
+        parse_review_leg(&search(REVIEW_REQUESTED_ARGS, GH_NETWORK_TIMEOUT).await?)?;
+    let reviewed_by = search(REVIEWED_BY_ARGS, GH_TIMEOUT)
+        .await
+        .and_then(|out| parse_review_leg(&out))
+        .ok();
     Ok(review_page(
         involves_prs,
         involves_issues,
@@ -315,6 +325,7 @@ mod tests {
         MY_WORK_ISSUE_FIELDS, MY_WORK_LIMIT, MY_WORK_PR_FIELDS, REVIEWED_BY_ARGS,
         REVIEW_REQUESTED_ARGS,
     };
+    use crate::github::runner::{GH_NETWORK_TIMEOUT, GH_TIMEOUT};
     use serde_json::{json, Value};
 
     /// A two-leg fold over the neutral N-leg merge — what the merge-semantics
@@ -421,6 +432,89 @@ mod tests {
             .expect("row survives the merge")
     }
 
+    #[tokio::test]
+    async fn searches_stop_at_the_first_required_failure() {
+        let order = [
+            INVOLVES_PRS_ARGS,
+            INVOLVES_ISSUES_ARGS,
+            REVIEW_REQUESTED_ARGS,
+            REVIEWED_BY_ARGS,
+        ];
+        for (index, failed) in order.iter().enumerate() {
+            let calls = &std::cell::RefCell::new(Vec::new());
+            let page = super::my_work_with(|args, _| async move {
+                calls.borrow_mut().push(args);
+                tokio::task::yield_now().await;
+                if args == *failed {
+                    return Err(super::gh_unreadable("search", "rate limit".into()));
+                }
+                let body = if args == INVOLVES_PRS_ARGS {
+                    search_json(&[1], true, false)
+                } else if args == INVOLVES_ISSUES_ARGS {
+                    search_json(&[2], false, false)
+                } else {
+                    search_json(&[3], true, false)
+                };
+                Ok(body)
+            })
+            .await;
+            assert_eq!(*calls.borrow(), order[..=index], "search order");
+            if *failed == REVIEWED_BY_ARGS {
+                let page = page.unwrap();
+                assert!(page.truncated);
+                assert_eq!(page.items.len(), 3);
+                assert_eq!(row(&page, 1).review_state, MyWorkReviewState::NotRequested);
+                assert_eq!(row(&page, 2).review_state, MyWorkReviewState::None);
+                assert_eq!(row(&page, 3).review_state, MyWorkReviewState::Requested);
+            } else {
+                assert!(page.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unparsable_required_search_ends_the_load() {
+        let required = [
+            INVOLVES_PRS_ARGS,
+            INVOLVES_ISSUES_ARGS,
+            REVIEW_REQUESTED_ARGS,
+        ];
+        for (index, unreadable) in required.iter().enumerate() {
+            let calls = &std::cell::RefCell::new(Vec::new());
+            let page = super::my_work_with(|args, _| async move {
+                calls.borrow_mut().push(args);
+                if args == *unreadable {
+                    return Ok("not json".to_owned());
+                }
+                Ok(search_json(&[1], args != INVOLVES_ISSUES_ARGS, false))
+            })
+            .await;
+            assert!(page.is_err(), "{unreadable:?} parsed as a page");
+            assert_eq!(*calls.borrow(), required[..=index], "search order");
+        }
+    }
+
+    /// A stalled optional search may hold the required rows only for the short budget.
+    #[tokio::test]
+    async fn only_the_reviewed_by_search_takes_the_short_timeout() {
+        let calls = &std::cell::RefCell::new(Vec::new());
+        super::my_work_with(|args, timeout| async move {
+            calls.borrow_mut().push((args, timeout));
+            Ok(search_json(&[1], args != INVOLVES_ISSUES_ARGS, false))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            [
+                (INVOLVES_PRS_ARGS, GH_NETWORK_TIMEOUT),
+                (INVOLVES_ISSUES_ARGS, GH_NETWORK_TIMEOUT),
+                (REVIEW_REQUESTED_ARGS, GH_NETWORK_TIMEOUT),
+                (REVIEWED_BY_ARGS, GH_TIMEOUT),
+            ]
+        );
+    }
+
     #[test]
     fn a_new_request_wins_over_a_review_on_the_involves_copy() {
         let mut involves = prs(&[1]);
@@ -471,6 +565,7 @@ mod tests {
                 "{hit}"
             );
             assert_eq!(row(&page, 1).review_state, MyWorkReviewState::Requested);
+            assert!(page.truncated, "unidentified requested hit: {hit}");
             let reviewed = parse_review_leg(&hits).unwrap();
             let page = review_page(prs(&[1, 2]), prs(&[]), reviews(&[], false), Some(reviewed));
             assert_eq!(
@@ -479,6 +574,7 @@ mod tests {
                 "{hit}"
             );
             assert_eq!(row(&page, 1).review_state, MyWorkReviewState::Reviewed);
+            assert!(page.truncated, "unidentified reviewed-by hit: {hit}");
         }
     }
 

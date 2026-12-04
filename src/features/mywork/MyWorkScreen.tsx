@@ -621,11 +621,11 @@ export function MyWorkScreen() {
   }, [sourcePickDropped]);
 
   // Clears what the filtered-empty line names; the kind tab is the slice, not a
-  // filter, so it stays, and a pick the Issues tab holds isn't in effect, so it
-  // waits for the other tabs.
+  // filter, so it stays, and a pick that isn't in effect (held on Issues, or
+  // with no pull request listed) waits for the rows it applies to.
   function clearFilters() {
     setSourcePick([]);
-    if (!reviewHeld) setReviewPick("any");
+    if (reviewInEffect) setReviewPick("any");
     setFilter("");
   }
   const reviewOperable = showReviewSwitch && !reviewHeld;
@@ -870,10 +870,11 @@ export function MyWorkScreen() {
     // this one. Targets the active row, which the menu already acts on.
     if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
       const item = interactive[activeIndex];
-      // Swallowed whenever a row is active, even if it scrolled out of the
-      // virtualizer and couldn't be found: the input's own edit menu is the
-      // wrong answer to a row-menu request. With no active row there is no row
-      // menu to ask for, so that menu stays reachable.
+      // Swallowed whenever a row is active, so the input's own edit menu never
+      // answers. The row's menu opens when the active row is mounted (the
+      // virtualizer keeps it mounted and the reveal scrolls it into view); with
+      // no rendered row (an unmeasured or zero-height list) no menu opens. With
+      // no active row the input's menu stays reachable.
       if (item) {
         e.preventDefault();
         revealRowRef.current?.(item.url);

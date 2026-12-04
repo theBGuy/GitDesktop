@@ -378,13 +378,34 @@ describe("review", () => {
     const pr = row("github", { review: "reviewed" });
     const issue = row("github", { issue: true });
     data.items = [pr, issue];
-    const { user, again } = renderScreen();
+    const { user, input, again } = renderScreen();
     await user.click(segment(/^To review/));
     expect(shown()).toEqual([]);
     data.items = [issue];
     again();
     expect(reviewSwitch()).toBeNull();
     expect(shown()).toEqual([issue.url]);
+
+    // A text-only Clear while no pull request is listed leaves the pick, which
+    // isn't in effect, for the pull requests to come.
+    await user.type(input, "zzz");
+    expect(
+      screen.getByText("No items match these filters: “zzz”."),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(input).toHaveValue("");
+    expect(shown()).toEqual([issue.url]);
+
+    data.items = [pr, issue];
+    again();
+    expect(
+      segment(/^To review/),
+      "the pick survived the text-only Clear",
+    ).toHaveAttribute("aria-selected", "true");
+    expect(shown()).toEqual([]);
+    expect(
+      screen.getByText("No items match these filters: To review."),
+    ).toBeVisible();
   });
 
   it("B1-B3: badges for To review and Reviewed only", () => {
@@ -576,6 +597,28 @@ describe("keyboard, focus and palette", () => {
       "my-work-review-requested",
       "my-work-review-reviewed",
     ]);
+
+    // Each pick from a different starting pick, so a handler wired to another
+    // pick's value can't pass by leaving the switch where it was.
+    act(() => {
+      dispatchAction("my-work-review-requested");
+    });
+    expect(segment(/^To review/)).toHaveAttribute("aria-selected", "true");
+    expect(shown()).toEqual([data.items[0].url]);
+    act(() => {
+      dispatchAction("my-work-review-reviewed");
+    });
+    expect(segment(/^Reviewed/)).toHaveAttribute("aria-selected", "true");
+    expect(shown()).toEqual([data.items[1].url]);
+    act(() => {
+      dispatchAction("my-work-review-any");
+    });
+    expect(segment(/^Any/)).toHaveAttribute("aria-selected", "true");
+    expect(sorted(shown())).toEqual(sorted(urls(data.items)));
+    act(() => {
+      dispatchAction("my-work-review-requested");
+    });
+    expect(segment(/^To review/)).toHaveAttribute("aria-selected", "true");
 
     act(() => {
       dispatchAction("my-work-review-reviewed");

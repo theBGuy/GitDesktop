@@ -31,7 +31,10 @@ pub enum MyWorkReviewState {
     /// can carry `NotRequested` if the reviewed-by search failed or capped, or
     /// `Unknown` if the review-requested search capped.
     None,
-    /// The user's review is requested and they have not reviewed since.
+    /// The forge lists the user as a requested reviewer: on GitHub in the
+    /// review-requested search, directly or through a team, a re-request after a
+    /// review included; on GitLab with a review state of unreviewed, review started
+    /// or unapproved; on Bitbucket as a reviewer entry with no verdict.
     Requested,
     /// The user reviewed it and no newer request is waiting on them.
     Reviewed,

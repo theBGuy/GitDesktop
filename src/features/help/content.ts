@@ -331,10 +331,12 @@ carries its own count.
 
 Rows are ordered by **most recently updated**, merged across the forges that answered.
 Each forge fetches a single page of results, so a big inbox won't arrive whole. When
-items may be missing (a page filled up, or part of a fetch didn't arrive), a note
-says so at the bottom: *This list may be missing items. Filter to narrow what's
-loaded.* You'll see it under the rows, and under a filter that matches nothing as
-well, since that is when a missing item matters most.
+items may be missing (a page filled up, or part of a fetch didn't arrive or couldn't
+be read) and rows are listed, a note says so at the bottom: *This list may be missing
+items. Filter to narrow what's loaded.* You'll see it under the rows, and under a
+filter that matches nothing as well, since that is when a missing item matters most.
+When nothing loaded at all, the inbox says instead that not everything came back
+and there may be work it can't show.
 
 ## Narrowing and opening
 
@@ -345,9 +347,9 @@ what's already loaded rather than searching again.
 
 Under the tabs, a second row appears when there is more to narrow by. With rows from
 more than one forge or host it shows a **chip for each**, with its count: press one
-or several to keep only those, and release them all to see everything again. A forge
-with two or more hosts gets one chip per host, labelled with the host. Beside the
-chips, the **Review** switch picks **Any**, **To review**, or **Reviewed** for pull
+or several to keep only those, and release them all to see every forge again. A forge
+with two or more hosts gets one chip per host, labelled with the host. On that
+row, the **Review** switch picks **Any**, **To review**, or **Reviewed** for pull
 and merge requests. **To review** and **Reviewed** follow each forge's own review
 record: on Bitbucket a reviewer who only commented stays under **To review**, and
 GitLab counts a review you started but haven't submitted as **To review**. A review

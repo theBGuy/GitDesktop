@@ -249,6 +249,26 @@ fn configure_child_env(cmd: &mut Command, strip_env: &[&str]) {
     }
 }
 
+// Stands in for the subprocess's output only, so the caller's exit handling still
+// runs; a host-addressed call holding one also skips the token decision, which
+// reads the environment and the user's glab config, so the test stays hermetic.
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static TEST_GLAB_OUTPUT: std::cell::Cell<Option<GlabOutput>>;
+}
+
+#[cfg(test)]
+fn test_glab_output_queued() -> bool {
+    TEST_GLAB_OUTPUT
+        .try_with(|cell| {
+            let out = cell.take();
+            let queued = out.is_some();
+            cell.set(out);
+            queued
+        })
+        .unwrap_or(false)
+}
+
 /// [`run_glab_raw`] with `strip_env` removed through the shared child environment
 /// seam, keeping environment tokens scoped to their own instance.
 async fn run_glab_raw_scoped(
@@ -257,6 +277,10 @@ async fn run_glab_raw_scoped(
     strip_env: &[&str],
     timeout: Duration,
 ) -> AppResult<GlabOutput> {
+    #[cfg(test)]
+    if let Ok(out) = TEST_GLAB_OUTPUT.try_with(std::cell::Cell::take) {
+        return Ok(out.expect("each scoped glab output answers one call"));
+    }
     let glab = glab_bin().await?;
     let mut cmd = Command::new(&glab);
     crate::agent::sanitize_child_env(&mut cmd);
@@ -923,21 +947,38 @@ async fn token_vars_to_strip_for(hostname: &str) -> &'static [&'static str] {
     token_vars_to_strip(hostname, Some(&target), None, Some(&token))
 }
 
-/// Runs a HOST-ADDRESSED `glab api` call — the runner every account-scoped fan-out
+/// Require a successful exit for host-addressed API calls that need a complete response.
+pub async fn run_glab_api_for_host(
+    hostname: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> AppResult<GlabOutput> {
+    require_success(run_glab_api_for_host_raw(hostname, args, timeout).await?)
+}
+
+/// Runs a HOST-ADDRESSED `glab api` call, the runner every account-scoped fan-out
 /// leg goes through. It builds the `--hostname` flag itself so the host the argv
 /// addresses and the host the token decision is made for cannot drift apart, and
 /// drops the environment's token variables for any host that isn't the token's own
-/// target ([`token_vars_to_strip`]). `args` carries the endpoint and any further
-/// flags; there is no repo cwd, so glab routes on `--hostname` alone.
-pub async fn run_glab_api_for_host(
+/// target ([`token_vars_to_strip`]). There is no repo cwd, so glab routes on
+/// `--hostname` alone. A non-zero exit keeps stdout: glab prints a GraphQL body
+/// that carries data beside field errors and then exits non-zero.
+pub(super) async fn run_glab_api_for_host_raw(
     hostname: &str,
     args: &[&str],
     timeout: Duration,
 ) -> AppResult<GlabOutput> {
     let mut argv: Vec<&str> = vec!["api", "--hostname", hostname];
     argv.extend_from_slice(args);
+    #[cfg(test)]
+    let strip: &[&str] = if test_glab_output_queued() {
+        &[]
+    } else {
+        token_vars_to_strip_for(hostname).await
+    };
+    #[cfg(not(test))]
     let strip = token_vars_to_strip_for(hostname).await;
-    require_success(run_glab_raw_scoped(None, &argv, strip, timeout).await?)
+    run_glab_raw_scoped(None, &argv, strip, timeout).await
 }
 
 /// Pin a repository API read to its resolved host while applying repository

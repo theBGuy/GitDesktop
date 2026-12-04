@@ -17,8 +17,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::error::{AppError, AppResult};
 use crate::forge::glab::{
     account_hostname, run_glab, run_glab_api_for_account, run_glab_api_for_host,
-    run_glab_api_for_repo_host, run_glab_ex, run_glab_raw, GlabOutput, GLAB_NETWORK_TIMEOUT,
-    GLAB_TIMEOUT,
+    run_glab_api_for_host_raw, run_glab_api_for_repo_host, run_glab_ex, run_glab_raw, GlabOutput,
+    GLAB_NETWORK_TIMEOUT, GLAB_TIMEOUT,
 };
 use crate::forge::model::{
     namespace_set, Capabilities, CompletedReviewerOut, ForgeForkActivity, ForgeForkEntry,
@@ -282,8 +282,8 @@ const MY_WORK_REVIEW_QUERY: &str = "query { currentUser { reviewRequestedMergeRe
 
 type MyWorkReviews = HashMap<String, MyWorkReviewState>;
 
-fn is_my_work_reviewer(reviewer: &serde_json::Value, viewer: &str) -> Option<bool> {
-    reviewer["username"]
+fn is_my_work_viewer(user: &serde_json::Value, viewer: &str) -> Option<bool> {
+    user["username"]
         .as_str()
         .filter(|name| !name.trim().is_empty())
         .map(|name| name.eq_ignore_ascii_case(viewer))
@@ -306,7 +306,7 @@ fn parse_my_work_reviews(stdout: &str, viewer: &str) -> Option<MyWorkReviews> {
             .pointer("/reviewers/nodes")?
             .as_array()?
             .iter()
-            .find(|entry| is_my_work_reviewer(entry, viewer) == Some(true))?;
+            .find(|entry| is_my_work_viewer(entry, viewer) == Some(true))?;
         let state = match reviewer
             .pointer("/mergeRequestInteraction/reviewState")
             .and_then(serde_json::Value::as_str)
@@ -322,7 +322,7 @@ fn parse_my_work_reviews(stdout: &str, viewer: &str) -> Option<MyWorkReviews> {
 
 async fn my_work_reviews(hostname: &str, viewer: &str) -> Option<MyWorkReviews> {
     let query = format!("query={MY_WORK_REVIEW_QUERY}");
-    let out = run_glab_api_for_host(hostname, &["graphql", "-f", &query], GLAB_TIMEOUT)
+    let out = run_glab_api_for_host_raw(hostname, &["graphql", "-f", &query], GLAB_TIMEOUT)
         .await
         .ok()?;
     parse_my_work_reviews(&out.stdout_lossy(), viewer)
@@ -334,7 +334,7 @@ fn my_work_review_state(
     viewer: &str,
     reviews: Option<&MyWorkReviews>,
 ) -> MyWorkReviewState {
-    if !is_pull_request {
+    if !is_pull_request || is_my_work_viewer(&raw["author"], viewer) == Some(true) {
         return MyWorkReviewState::None;
     }
     if let Some(state) = raw["web_url"].as_str().and_then(|url| reviews?.get(url)) {
@@ -344,7 +344,7 @@ fn my_work_review_state(
         Some(reviewers)
             if reviewers
                 .iter()
-                .all(|entry| is_my_work_reviewer(entry, viewer) == Some(false)) =>
+                .all(|entry| is_my_work_viewer(entry, viewer) == Some(false)) =>
         {
             MyWorkReviewState::None
         }
@@ -9418,6 +9418,7 @@ mod attach_tests {
             "run_glab_raw_for_repo(",
             "run_glab_api_for_account(",
             "run_glab_api_for_host(",
+            "run_glab_api_for_host_raw(",
             "run_glab_api_for_repo_host(",
             "glab_write_fields(",
             "glab_write(",
@@ -18129,6 +18130,33 @@ mod my_work_tests {
         assert_eq!(reviews.unwrap()["errored"], MyWorkReviewState::Unknown);
     }
 
+    #[tokio::test]
+    async fn nonzero_review_output_keeps_partial_data_and_falls_back_without_it() {
+        let mut partial = review_body(json!([
+            {"webUrl":"mr", "reviewers":{"nodes":[{"username":"viewer","mergeRequestInteraction":{"reviewState":"APPROVED"}}]}}
+        ]));
+        partial["errors"] = json!([{"message":"another field failed"}]);
+        let read = |stdout: &str| {
+            let out = super::GlabOutput {
+                code: 1,
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: "glab api failed".into(),
+            };
+            crate::forge::glab::TEST_GLAB_OUTPUT.scope(
+                std::cell::Cell::new(Some(out)),
+                super::my_work_reviews("gitlab.example", "viewer"),
+            )
+        };
+        assert_eq!(
+            read(&partial.to_string())
+                .await
+                .and_then(|reviews| reviews.get("mr").copied()),
+            Some(MyWorkReviewState::Reviewed)
+        );
+        assert!(read(r#"{"message":"401 Unauthorized"}"#).await.is_none());
+        assert!(read("").await.is_none());
+    }
+
     #[test]
     fn unreadable_review_envelopes_lack_a_current_user() {
         for body in [
@@ -18191,6 +18219,25 @@ mod my_work_tests {
                 my_work_review_state(&raw, true, "viewer", read),
                 MyWorkReviewState::Unknown
             );
+        }
+    }
+
+    #[test]
+    fn authorship_precedes_graphql_and_rest_reviewer_membership() {
+        let reviews = [("mr".to_string(), MyWorkReviewState::Requested)]
+            .into_iter()
+            .collect();
+        for (author, expected) in [
+            ("ViEwEr", [MyWorkReviewState::None, MyWorkReviewState::None]),
+            (
+                "other",
+                [MyWorkReviewState::Requested, MyWorkReviewState::Unknown],
+            ),
+        ] {
+            let raw = json!({"web_url":"mr", "author":{"username":author}, "reviewers":[{"username":"viewer"}]});
+            let states =
+                [Some(&reviews), None].map(|read| my_work_review_state(&raw, true, "viewer", read));
+            assert_eq!(states, expected, "author={author}");
         }
     }
 
