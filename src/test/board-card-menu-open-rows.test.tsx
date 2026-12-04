@@ -11,6 +11,7 @@ import {
   type BoardMenuActions,
   type BulkMenuState,
 } from "@/features/projects/BoardCardMenu";
+import { openRowLabels } from "@/features/projects/card-destination";
 import type { BoardItem } from "@/lib/git/types";
 
 const ITEM: BoardItem = {
@@ -208,5 +209,47 @@ describe("the card menu's Open rows", () => {
       within(menu).getByRole("menuitem", { name: "Open on GitHub" }),
     );
     expect(actions.openOnWeb).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the card menu for a fork clone that can't open the card", () => {
+  it("draws the one browser row, its reason riding the label", async () => {
+    const rows = openRowLabels(ITEM, {
+      repoSlug: "me/elsewhere",
+      otherSide: null,
+      forgeHost: "github.com",
+      recents: [
+        {
+          path: "C:/src/r-fork",
+          name: "r-fork",
+          lastOpenedAt: "2026-01-01T00:00:00Z",
+          host: "github.com",
+          owner: "me",
+          repoName: "r",
+          provider: "github",
+          isFork: true,
+          forkParent: "o/r",
+        },
+      ],
+      upstreamOf: () => ({
+        host: "",
+        authority: "",
+        path: "",
+        provider: "github",
+      }),
+      forgeAuthority: null,
+    });
+    const { user, menu, actions } = await openMenu(rows);
+    expect(rowsAboveSeparator(menu)).toEqual([
+      "Open on GitHub (add an upstream remote to open it here)",
+    ]);
+    // The row names the web page, so it opens that, with no re-check.
+    await user.click(
+      within(menu).getByRole("menuitem", {
+        name: "Open on GitHub (add an upstream remote to open it here)",
+      }),
+    );
+    expect(actions.openOnWeb).toHaveBeenCalledTimes(1);
+    expect(actions.open).not.toHaveBeenCalled();
   });
 });

@@ -160,6 +160,10 @@ import {
 } from "@/lib/hotkeys/binding";
 import { useEffectiveBindings, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import {
+  forkClonePaths,
+  useRemoteIdentities,
+} from "@/lib/local-landing/remote-identity";
+import {
   OFFLINE_ITEM_REASON,
   pendingItemReason,
   pendingWriteReason,
@@ -1165,17 +1169,33 @@ export function ProjectsBoardPanel({
   const settings = useSettings();
   const saveSettings = useSaveSettings();
   const recents = settings.data?.recentRepos ?? NO_RECENTS;
-  // One object for the menu's labels and the open itself, so the row can't promise
-  // a destination the click won't use. Identity-stable: it reaches memoized cards
-  // through `openItem`.
+  // Fork clones' `upstream` remotes say whether a card on a parent can land in
+  // one; this checkout's origin authority gives a port-less forge host its port.
+  const forkPaths = useMemo(() => forkClonePaths(recents), [recents]);
+  const upstreamOf = useRemoteIdentities(forkPaths, "upstream", active);
+  const ownPath = useMemo(() => [repoPath], [repoPath]);
+  // Read with no recents too: a card's web link takes its port from it.
+  const originOf = useRemoteIdentities(ownPath, "origin", active);
+  const forgeAuthority = originOf(repoPath)?.authority || null;
+  const forkReads = useMemo(
+    () => ({ upstreamOf, forgeAuthority }),
+    [upstreamOf, forgeAuthority],
+  );
+  // One object for the menu's labels and the open itself, so the row and the
+  // click start from one destination. The click can still differ: a row naming a
+  // clone opens on GitHub when that checkout can't be confirmed at the click, and
+  // a row sent to GitHub by a fork clone's `upstream` remote checks it again and
+  // can land in the app. Identity-stable: it reaches memoized cards through
+  // `openItem`.
   const cardOpenCtx = useMemo<CardOpenContext>(
     () => ({
       repoSlug,
       otherSide: lensGate ? { lens: otherLens, slug: otherSlug } : null,
       forgeHost: host,
+      ...forkReads,
       recents,
     }),
-    [repoSlug, lensGate, otherLens, otherSlug, host, recents],
+    [repoSlug, lensGate, otherLens, otherSlug, host, recents, forkReads],
   );
 
   const projects = useAvailableProjects(repoPath, canRead, lens);

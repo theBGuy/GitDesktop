@@ -7,7 +7,7 @@
  * `scripts/local-landing-match.test.mjs` loads it straight from `src/` under
  * Node's type stripping. A runtime import added here fails that test.
  */
-import type { ForgeProvider } from "@/lib/git/types";
+import type { ForgeProvider, RemoteLens } from "@/lib/git/types";
 import type { RecentRepo } from "@/lib/settings/api";
 
 /** What a surface knows about one issue or pull request, enough to find, prove
@@ -32,8 +32,18 @@ export interface LocalLandingTarget {
 /** The part of a target the synchronous candidate check reads. */
 export type LocalMatchKey = Pick<
   LocalLandingTarget,
-  "provider" | "host" | "repoOwner" | "repoName"
+  "provider" | "host" | "repoOwner" | "repoName" | "repoFullName"
 >;
+
+/** Which remote of a matched checkout names the target's repository: its own
+ *  origin, or the `upstream` of a fork clone. A landing applies it as the lens. */
+export type LocalMatchSide = RemoteLens;
+
+/** A recent that may hold the target, with the side it was matched on. */
+export interface LocalMatch {
+  recent: RecentRepo;
+  side: LocalMatchSide;
+}
 
 /** Grace before a resolving open shows its wait. */
 export const PENDING_AFFORDANCE_MS = 300;
@@ -110,27 +120,53 @@ export function providerAgrees(
   return stored === null || stored === key.provider;
 }
 
+/** The fork-clone test: a recent whose probe recorded it as a fork of exactly
+ *  the target's repository, on the target's host. The parent is compared whole
+ *  with `repoFullName`: a GitLab owner is only the last namespace segment, so
+ *  owner/name would match a subgroup project's fork against a top-level one.
+ *  Null for a key with an empty field, like {@link localMatcher}. */
+function forkMatcher(
+  key: Pick<LocalMatchKey, "host" | "repoOwner" | "repoName" | "repoFullName">,
+): ((r: RecentRepo) => boolean) | null {
+  const host = key.host.toLowerCase();
+  const owner = key.repoOwner.toLowerCase();
+  const name = key.repoName.toLowerCase();
+  const parent = key.repoFullName.toLowerCase();
+  if (!host || !owner || !name || !parent) return null;
+  return (r) =>
+    r.isFork === true &&
+    !!r.forkParent &&
+    r.forkParent.toLowerCase() === parent &&
+    !!r.host &&
+    r.host.toLowerCase() === host;
+}
+
 /**
  * The checkouts an open may land on: key-matched AND classified compatibly. The
  * open resolves from this list and the display sites read it, so an affordance
- * never advertises a local landing the open refuses over a provider. The origin
- * proof is not part of it: it costs a git read per candidate, so it stays an
- * open-time check with the browser as its fallback.
+ * never advertises a local landing the open refuses over a provider. Every
+ * origin-side match comes first, then every fork clone of the target's
+ * repository (`side: "upstream"`), each in recents order; a row matching both
+ * is listed once, as origin. The proofs are not part of it: they cost git reads
+ * per candidate, so they stay an open-time check with the browser as fallback.
  */
 export function openableMatches(
   key: LocalMatchKey,
   recents: readonly RecentRepo[],
-): RecentRepo[] {
-  return matchLocalRepos(key, recents).filter((r) => providerAgrees(r, key));
-}
-
-/** `openableMatches` reduced to its yes/no, for display sites that ask once
- *  per row per render. */
-export function hasOpenableMatch(
-  key: LocalMatchKey,
-  recents: readonly RecentRepo[],
-): boolean {
-  return matchLocalRepos(key, recents).some((r) => providerAgrees(r, key));
+): LocalMatch[] {
+  const origin = matchLocalRepos(key, recents).filter((r) =>
+    providerAgrees(r, key),
+  );
+  const fork = forkMatcher(key);
+  const upstream = fork
+    ? recents.filter(
+        (r) => fork(r) && providerAgrees(r, key) && !origin.includes(r),
+      )
+    : [];
+  return [
+    ...origin.map((recent): LocalMatch => ({ recent, side: "origin" })),
+    ...upstream.map((recent): LocalMatch => ({ recent, side: "upstream" })),
+  ];
 }
 
 /** `new URL(url).host.toLowerCase()`, or null when it won't parse. `URL.host`

@@ -430,6 +430,7 @@ pub fn run() {
             forge::forge_my_work_sources,
             forge::forge_pr_head_ref,
             forge::forge_clone,
+            forge::forge_repo_clone_url,
             forge::forge_search_repos,
             forge::forge_fork_repo,
             forge::forge_star_repo,

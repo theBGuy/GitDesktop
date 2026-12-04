@@ -22,6 +22,7 @@ import {
   ghTokenScopes,
   gitRemotes,
   gitRemoteUrl,
+  repoOriginPath,
 } from "@/lib/git/api";
 import type {
   BoardItem,
@@ -51,6 +52,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ghProjectStatusUpdates: vi.fn(),
   gitRemotes: vi.fn(),
   gitRemoteUrl: vi.fn(),
+  repoOriginPath: vi.fn(),
 }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
@@ -150,6 +152,12 @@ beforeEach(() => {
   vi.mocked(gitRemoteUrl).mockResolvedValue(
     "https://github.com/owner/repo.git",
   );
+  vi.mocked(repoOriginPath).mockReset().mockResolvedValue({
+    host: "github.com",
+    authority: "github.com",
+    path: "owner/repo",
+    provider: "github",
+  });
   useUiStore.setState({ repoPath: REPO, repoTab: "projects" });
 });
 
@@ -243,6 +251,17 @@ describe("Projects board Load more keeps keyboard focus", () => {
     expect(document.activeElement).toBe(button);
     await user.keyboard("{Enter}");
     await waitFor(() => expect(cursors()).toEqual(["c1", "c2"]));
+  });
+});
+
+describe("Projects board origin authority", () => {
+  it("reads the checkout's origin with no recents, for the cards' web links", async () => {
+    expect(DEFAULT_SETTINGS.recentRepos).toEqual([]);
+    vi.mocked(ghProjectItems).mockImplementation(async () => page(1, 3, false));
+    renderPanel();
+    await waitFor(() =>
+      expect(repoOriginPath).toHaveBeenCalledWith(REPO, "origin"),
+    );
   });
 });
 

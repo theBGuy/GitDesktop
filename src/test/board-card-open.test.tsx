@@ -9,8 +9,14 @@ import {
   type CardOpenInput,
   useCardOpen,
 } from "@/features/projects/use-card-open";
-import type { BoardItem, BoardItemContent } from "@/lib/git/types";
-import type { LocalLandingTarget } from "@/lib/local-landing/match";
+import { forgeStatus, gitRemotes, repoOriginPath } from "@/lib/git/api";
+import type {
+  BoardItem,
+  BoardItemContent,
+  ForgeStatus,
+  RepoOrigin,
+} from "@/lib/git/types";
+import type { LocalLandingTarget, LocalMatch } from "@/lib/local-landing/match";
 import {
   type LocalLanding,
   type LocalLandingOptions,
@@ -59,6 +65,12 @@ vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
 vi.mock("@/lib/local-landing/resolve", () => ({
   resolveLocalLanding: vi.fn(),
 }));
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  forgeStatus: vi.fn(),
+  gitRemotes: vi.fn(),
+  repoOriginPath: vi.fn(),
+}));
 vi.mock("@/lib/repo-lens/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/repo-lens/queries")>()),
   applyRepoLens: vi.fn(),
@@ -90,7 +102,7 @@ const setRepoTab = vi.fn();
 
 interface Pending {
   target: LocalLandingTarget;
-  candidates: readonly RecentRepo[];
+  candidates: readonly LocalMatch[];
   opts: LocalLandingOptions;
   settle: (landing: LocalLanding) => Promise<void>;
 }
@@ -184,6 +196,8 @@ function forkCtx(over: Partial<CardOpenContext> = {}): CardOpenContext {
     otherSide: { lens: "upstream", slug: "upstream-org/harbor" },
     forgeHost: "github.com",
     recents: [WIDGETS_CLONE],
+    upstreamOf: () => undefined,
+    forgeAuthority: null,
     ...over,
   };
 }
@@ -431,11 +445,14 @@ describe("a card of another repository with a clone in recents", () => {
       number: 12,
       isPullRequest: false,
     });
-    expect(pending[0].candidates).toEqual([WIDGETS_CLONE]);
+    expect(pending[0].candidates).toEqual([
+      { recent: WIDGETS_CLONE, side: "origin" },
+    ]);
     // The landing folder's name differs from the card's repository: the
     // navigator takes the folder's, the arrival speaks the repository's.
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets",
       name: "widgets-main",
     });
@@ -460,7 +477,7 @@ describe("a card of another repository with a clone in recents", () => {
     );
     expect(h.noteOpener).toHaveBeenCalledWith("PVTI_widgets_issue");
     expect(h.announceArrival).toHaveBeenCalledTimes(1);
-    expect(h.announceArrival).toHaveBeenCalledWith("Opened in widgets");
+    expect(h.announceArrival).toHaveBeenCalledWith("Opened in widgets-main");
     expect(order(applyLens)).toBeLessThan(order(h.noteOpener));
     expect(order(h.noteOpener)).toBeLessThan(order(h.announceArrival));
     await advance(1000);
@@ -480,6 +497,7 @@ describe("a card of another repository with a clone in recents", () => {
     expect(h.announce).toHaveBeenCalledWith("Opening widgets issue 12…");
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets",
       name: "widgets",
     });
@@ -497,6 +515,7 @@ describe("a card of another repository with a clone in recents", () => {
     expect(h.announce).toHaveBeenCalledWith("Opening widgets pull request 13…");
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets-feat",
       name: "widgets-feat",
     });
@@ -513,7 +532,7 @@ describe("a card of another repository with a clone in recents", () => {
     });
     arg.beforeSelect?.();
     expect(h.announceArrival).toHaveBeenCalledTimes(1);
-    expect(h.announceArrival).toHaveBeenCalledWith("Opened in widgets");
+    expect(h.announceArrival).toHaveBeenCalledWith("Opened in widgets-feat");
     // The held landing re-checks the click's generation and the navigator's
     // own epoch.
     expect(arg.stillValid?.(epoch())).toBe(true);
@@ -533,6 +552,7 @@ describe("a card of another repository with a clone in recents", () => {
     expect(pending[1].opts.superseded()).toBe(false);
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets",
       name: "widgets",
     });
@@ -547,6 +567,7 @@ describe("a card of another repository with a clone in recents", () => {
     );
     await pending[1].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets",
       name: "widgets",
     });
@@ -561,12 +582,14 @@ describe("a card of another repository with a clone in recents", () => {
     expect(pending).toHaveLength(2);
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets",
       name: "widgets",
     });
     expect(openIssue).not.toHaveBeenCalled();
     await pending[1].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets",
       name: "widgets",
     });
@@ -585,12 +608,13 @@ describe("a card of another repository with a clone in recents", () => {
     });
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets",
       name: "widgets",
     });
     expect(resolve).toHaveBeenCalledWith(
       expect.objectContaining({ repoFullName: "acme/widgets", number: 12 }),
-      [WIDGETS_CLONE],
+      [{ recent: WIDGETS_CLONE, side: "origin" }],
       expect.objectContaining({ preferWorktree: true }),
     );
     expect(onlyArg(openIssue)).toMatchObject({
@@ -652,6 +676,7 @@ describe("a card of another repository with a clone in recents", () => {
     });
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets",
       name: "widgets",
     });
@@ -666,6 +691,7 @@ describe("a card of another repository with a clone in recents", () => {
     expect(pending[0].opts.superseded()).toBe(true);
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets",
       name: "widgets",
     });
@@ -676,7 +702,12 @@ describe("a card of another repository with a clone in recents", () => {
   it.each([
     [
       "a local landing",
-      { kind: "local", path: "C:/src/widgets", name: "widgets" } as const,
+      {
+        kind: "local",
+        side: "origin",
+        path: "C:/src/widgets",
+        name: "widgets",
+      } as const,
     ],
     ["a browser outcome", UNPROVEN],
   ])(
@@ -718,6 +749,7 @@ describe("a card of another repository with a clone in recents", () => {
     expect(h.result.current.openingItemId).toBe("PVTI_widgets_pr");
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets",
       name: "widgets",
     });
@@ -756,6 +788,7 @@ describe("the browser arms", () => {
     expect(pending[0].opts.superseded()).toBe(true);
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets",
       name: "widgets",
     });
@@ -810,10 +843,54 @@ describe("the browser arms", () => {
     expect(pending[0].opts.superseded()).toBe(true);
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets",
       name: "widgets",
     });
     expectNoNavigation();
+  });
+
+  it("the web links keep a ported origin's authority once its read answers", async () => {
+    const ported = (forgeAuthority: string | null) =>
+      forkCtx({ forgeHost: "ghe.example.com", forgeAuthority });
+    const h = renderOpen(ported("ghe.example.com:8443"));
+    open(h, GIZMOS_ISSUE);
+    act(() => h.result.current.openOnWeb(WIDGETS_ISSUE));
+    await advance(0);
+    expect(opened.mock.calls).toEqual([
+      ["https://ghe.example.com:8443/acme/gizmos/issues/3"],
+      [WIDGETS_ISSUE_URL.replace("github.com", "ghe.example.com:8443")],
+    ]);
+    // While the origin read is pending the forge host is all the board has.
+    opened.mockClear();
+    h.rerender({
+      repoPath: REPO,
+      ctx: ported(null),
+      noteOpener: h.noteOpener,
+      announce: h.announce,
+      announceArrival: h.announceArrival,
+    });
+    act(() => h.result.current.openOnWeb(WIDGETS_ISSUE));
+    expect(opened).toHaveBeenCalledWith(
+      WIDGETS_ISSUE_URL.replace("github.com", "ghe.example.com"),
+    );
+  });
+
+  it("a matched ported card whose clone can't be confirmed opens its web page on the port", async () => {
+    const h = renderOpen(
+      forkCtx({
+        forgeHost: "ghe.example.com",
+        forgeAuthority: "ghe.example.com:8443",
+        recents: [{ ...WIDGETS_CLONE, host: "ghe.example.com" }],
+      }),
+    );
+    open(h, WIDGETS_ISSUE);
+    await advance(0);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    await pending[0].settle(UNPROVEN);
+    expect(opened.mock.calls).toEqual([
+      [WIDGETS_ISSUE_URL.replace("github.com", "ghe.example.com:8443")],
+    ]);
   });
 
   it("H14: a draft and a redacted item open nothing, and a pending open stays pending", async () => {
@@ -831,6 +908,7 @@ describe("the browser arms", () => {
     expectNoNavigation();
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src/widgets",
       name: "widgets",
     });
@@ -862,6 +940,7 @@ describe("a clone landing on the open repository", () => {
       open(h, UP_ISSUE);
       await pending[0].settle({
         kind: "local",
+        side: "origin",
         path: "c:\\SRC\\harbor",
         name: "harbor-checkout",
       });
@@ -896,6 +975,7 @@ describe("a clone landing on the open repository", () => {
       open(h, WIDGETS_ISSUE);
       await pending[0].settle({
         kind: "local",
+        side: "origin",
         path: "C:/SRC/Harbor",
         name: "Harbor",
       });
@@ -916,6 +996,7 @@ describe("a clone landing on the open repository", () => {
     open(h, WIDGETS_ISSUE);
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "C:/src\\harbor",
       name: "harbor-clone",
     });
@@ -943,6 +1024,7 @@ describe("a clone landing on the open repository", () => {
     open(h, FORK_ISSUE);
     await pending[0].settle({
       kind: "local",
+      side: "origin",
       path: "c:/SRC/Harbor",
       name: "harbor-checkout",
     });
@@ -956,4 +1038,169 @@ describe("a clone landing on the open repository", () => {
     expect(h.announceArrival).toHaveBeenCalledTimes(1);
     expect(h.announceArrival).toHaveBeenCalledWith("Opened in Fork");
   });
+});
+
+describe("a card whose fork clone's cached upstream says it can't land", () => {
+  const FORK_CLONE: RecentRepo = {
+    ...WIDGETS_CLONE,
+    path: "C:/src/widgets-fork",
+    owner: "me",
+    isFork: true,
+    forkParent: "acme/widgets",
+  };
+  const MISSING: RepoOrigin = {
+    host: "",
+    authority: "",
+    path: "",
+    provider: "github",
+  };
+  const UPSTREAM: RepoOrigin = {
+    host: "github.com",
+    authority: "github.com",
+    path: "acme/widgets",
+    provider: "github",
+  };
+  const ctx = () =>
+    forkCtx({ recents: [FORK_CLONE], upstreamOf: () => MISSING });
+
+  it("re-reads it at the click, and a remote added since goes to the proof", async () => {
+    vi.mocked(repoOriginPath).mockReset().mockResolvedValue(UPSTREAM);
+    const h = renderOpen(ctx());
+    open(h, WIDGETS_ISSUE);
+    await advance(0);
+    expect(repoOriginPath).toHaveBeenCalledWith(
+      "C:/src/widgets-fork",
+      "upstream",
+    );
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(opened).not.toHaveBeenCalled();
+  });
+
+  it("a fresh read that still says missing takes the browser", async () => {
+    vi.mocked(repoOriginPath).mockReset().mockResolvedValue(MISSING);
+    const h = renderOpen(ctx());
+    open(h, WIDGETS_ISSUE);
+    await advance(0);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(opened).toHaveBeenCalledWith(WIDGETS_ISSUE_URL);
+  });
+});
+
+describe("a fork clone landing (upstream side)", () => {
+  const FORK_PATH = "C:/src/widgets-fork";
+  const SIGNED_IN = {
+    provider: "github",
+    authenticated: true,
+  } as ForgeStatus;
+  beforeEach(() => {
+    vi.mocked(forgeStatus).mockReset().mockResolvedValue(SIGNED_IN);
+    vi.mocked(gitRemotes).mockReset().mockResolvedValue(["origin", "upstream"]);
+  });
+
+  // The view reads the number under the lens its own reads gate: without the
+  // upstream lens it would show the fork's item of that number.
+  it.each([
+    [
+      "a forge status that can't be read",
+      () => {
+        vi.mocked(forgeStatus).mockRejectedValue(new Error("offline"));
+      },
+    ],
+    [
+      "a signed-out forge status",
+      () => {
+        vi.mocked(forgeStatus).mockResolvedValue({
+          ...SIGNED_IN,
+          authenticated: false,
+        });
+      },
+    ],
+    [
+      "a remotes list without upstream",
+      () => {
+        vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
+      },
+    ],
+    [
+      "a remotes read that fails",
+      () => {
+        vi.mocked(gitRemotes).mockRejectedValue(new Error("git"));
+      },
+    ],
+  ])("%s takes the browser", async (_l, arrange) => {
+    arrange();
+    const h = renderOpen();
+    open(h, WIDGETS_ISSUE);
+    await pending[0].settle({
+      kind: "local",
+      path: FORK_PATH,
+      name: "widgets-fork",
+      side: "upstream",
+    });
+    await advance(1500);
+    expect(openIssue).not.toHaveBeenCalled();
+    expect(opened).toHaveBeenCalledWith(WIDGETS_ISSUE_URL);
+  });
+
+  it("reads the remotes fresh, never a cached list", async () => {
+    const h = renderOpen();
+    h.client.setQueryData(
+      ["repo", FORK_PATH, "remotes"],
+      ["origin", "upstream"],
+    );
+    vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
+    open(h, WIDGETS_ISSUE);
+    await pending[0].settle({
+      kind: "local",
+      path: FORK_PATH,
+      name: "widgets-fork",
+      side: "upstream",
+    });
+    await advance(1500);
+    expect(gitRemotes).toHaveBeenCalledWith(FORK_PATH);
+    expect(openIssue).not.toHaveBeenCalled();
+  });
+
+  it("lands under the upstream lens and names the fork clone it landed in", async () => {
+    const h = renderOpen();
+    open(h, WIDGETS_ISSUE);
+    await pending[0].settle({
+      kind: "local",
+      path: FORK_PATH,
+      name: "widgets-fork",
+      side: "upstream",
+    });
+    const arg = onlyArg(openIssue);
+    expect(arg).toMatchObject({ repoPath: FORK_PATH });
+    arg.beforeSelect?.();
+    expect(applyLens).toHaveBeenCalledWith(h.client, FORK_PATH, "upstream", {
+      clearSelections: true,
+      persist: false,
+    });
+    expect(h.announceArrival).toHaveBeenCalledWith("Opened in widgets-fork");
+  });
+
+  it.each([
+    ["Fork", forkCtx, ["Opened in Upstream"]],
+    ["Upstream", upstreamCtx, []],
+  ] as const)(
+    "on the open checkout under %s, speaks only a side change",
+    async (_l, make, said) => {
+      platformIs.windows = true;
+      const h = renderOpen(make());
+      open(h, WIDGETS_ISSUE);
+      await pending[0].settle({
+        kind: "local",
+        path: REPO,
+        name: "harbor",
+        side: "upstream",
+      });
+      onlyArg(openIssue).beforeSelect?.();
+      expect(applyLens).toHaveBeenCalledWith(h.client, REPO, "upstream", {
+        clearSelections: true,
+        persist: false,
+      });
+      expect(h.announceArrival.mock.calls.map(([t]) => t)).toEqual(said);
+    },
+  );
 });

@@ -4,9 +4,10 @@ import {
   ArrowsClockwiseIcon,
   CircleDashedIcon,
   CircleNotchIcon,
+  DownloadSimpleIcon,
   GitPullRequestIcon,
 } from "@phosphor-icons/react";
-import { useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -38,25 +39,38 @@ import {
   offlinePendingMessage,
   refreshFailed,
 } from "@/features/conversations/remote-section-state";
+import { ExploreCloneDialog } from "@/features/explore/ExploreCloneDialog";
 import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
+import { probeAndPersistVisibility } from "@/features/repository/useRepoVisibilityProbe";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
 import { suppressContextMenu } from "@/lib/context-menu";
 import { composedErrorPresentation, presentError } from "@/lib/error-summary";
 import { rateLimitSummary } from "@/lib/forge-backoff";
+import {
+  forgeClone,
+  forgeRepoCloneUrl,
+  gitRepoOwners,
+  validateRepo,
+} from "@/lib/git/api";
 import { useForgeMyWork, useMyWorkSources } from "@/lib/git/queries";
 import {
   type ForgeProvider,
   type MyWorkItem,
   providerLabel,
+  type RepoInfo,
 } from "@/lib/git/types";
 import { sameOpenCheckout } from "@/lib/git/worktree-default-path";
 import {
   keepNonRowPressOffList,
   listKeyboardNav,
 } from "@/lib/list-keyboard-nav";
+import { resolveAtClick } from "@/lib/local-landing/click-proof";
 import {
-  hasOpenableMatch,
+  LOCAL_LANDING_BUDGET_MS,
+  withDeadline,
+} from "@/lib/local-landing/deadline";
+import {
   type LocalLandingTarget,
   openableMatches,
   openingStatus,
@@ -64,14 +78,36 @@ import {
   urlAuthority,
 } from "@/lib/local-landing/match";
 import {
-  type LocalLanding,
-  resolveLocalLanding,
-} from "@/lib/local-landing/resolve";
+  CANNOT_LAND_REASON,
+  isCannotLand,
+  type OpenKind,
+  openKind,
+} from "@/lib/local-landing/open-kind";
+import {
+  cachedRemoteIdentity,
+  forkClonePaths,
+  type RemoteIdentityOf,
+  useRemoteIdentities,
+} from "@/lib/local-landing/remote-identity";
+import { type LocalLanding, originProven } from "@/lib/local-landing/resolve";
+import {
+  beginReviewClone,
+  dismissAllReviewClones,
+  dismissReviewClone,
+  endReviewClone,
+  isReviewCloneInFlight,
+  reviewCloneKey,
+  useReviewClonesInFlight,
+} from "@/lib/local-landing/review-clones";
 import { useMenuKeyFollowUpCanceller } from "@/lib/menu-key-follow-up";
 import { PR_NOUN } from "@/lib/pulls/pr-state";
 import { applyRepoLens } from "@/lib/repo-lens/queries";
-import type { RecentRepo } from "@/lib/settings/api";
-import { useSettings } from "@/lib/settings/queries";
+import { persistRepoOwners, type RecentRepo } from "@/lib/settings/api";
+import {
+  settingsKeys,
+  useAddRecentRepo,
+  useSettings,
+} from "@/lib/settings/queries";
 import { useErrorDialog } from "@/lib/stores/error-dialog";
 import { useUiStore } from "@/lib/stores/ui";
 import { isAppError } from "@/lib/tauri/invoke";
@@ -281,6 +317,154 @@ function landingTarget(item: MyWorkItem): LocalLandingTarget {
   };
 }
 
+/** The store's own spelling when `path` is the open checkout, since the store
+ *  tells a same-repository landing by string equality; `path` otherwise. */
+function navPathOf(path: string): string {
+  const openPath = useUiStore.getState().repoPath;
+  return openPath !== null && sameOpenCheckout(path, openPath)
+    ? openPath
+    : path;
+}
+
+/** A review clone whose origin wasn't proven to be the item's repository (a
+ *  mismatch, a failed read or a spent budget alike): the item opens on the web
+ *  instead, and the toast says why once the browser opened: an opener that
+ *  fails shows only its own error. */
+function openClonedInBrowser(item: MyWorkItem, root: string) {
+  openUrl(item.url)
+    .then(() => {
+      toast.error(
+        `GitDesktop couldn't confirm that the clone at ${root} is ${item.repoFullName}, so ${myWorkRef(item)} opened in your browser.`,
+      );
+    })
+    .catch(toastError);
+}
+
+/** Why a row opens in the browser, after "Opens on <host> — ". */
+const BROWSER_REASON: Record<Exclude<OpenKind, "local" | "clone">, string> = {
+  browser: "not a local repository",
+  ...CANNOT_LAND_REASON,
+};
+
+const CLONE_HINT = "Not a local repository — offers to clone it for review";
+
+/** A row's hint beside its glyph, or null for a row that opens locally. */
+function rowHint(item: MyWorkItem, kind: OpenKind): string | null {
+  if (kind === "local") return null;
+  if (kind === "clone") return CLONE_HINT;
+  return `Opens on ${item.host || providerLabel(item.provider)} — ${BROWSER_REASON[kind]}`;
+}
+
+/** The host a clone-address read addresses. GitHub's gh logins are keyed by
+ *  authority, so its item URL's port rides along; glab addresses the spelling
+ *  the My work read used, and Bitbucket has one host. */
+const CLONE_HOST: Record<ForgeProvider, (item: MyWorkItem) => string> = {
+  github: (item) => urlAuthority(item.url) ?? item.host,
+  gitlab: (item) => item.host,
+  bitbucket: (item) => item.host,
+};
+
+/** The pull request landing in a fresh review clone, under its origin lens. The
+ *  store's own spelling when the clone is the open checkout, since the store
+ *  tells a same-repository landing by string equality. */
+function clonedPrTarget(
+  item: MyWorkItem,
+  info: RepoInfo,
+  queryClient: QueryClient,
+) {
+  const { repoPath: openPath, repoName: openName } = useUiStore.getState();
+  const here = openPath !== null && sameOpenCheckout(info.root, openPath);
+  const repoPath = here ? openPath : info.root;
+  return {
+    kind: "remote" as const,
+    repoPath,
+    repoName: (here ? openName : null) ?? info.name,
+    ref: String(item.number),
+    section: null,
+    beforeSelect: () =>
+      applyRepoLens(queryClient, repoPath, "origin", {
+        clearSelections: true,
+        persist: false,
+      }),
+  };
+}
+
+/**
+ * Writes a fresh clone's forge identity onto its recents row and re-reads the
+ * row, so the row matches as local once its clone key is released. The owners
+ * write is awaited on its own: the shared probe starts it beside a network
+ * visibility read and can reject before it lands. The visibility and fork probe
+ * then runs unawaited, since neither the match nor the landing reads it.
+ * Best-effort throughout: the clone landed either way.
+ */
+async function backfillClonedRow(root: string, queryClient: QueryClient) {
+  try {
+    const [owner] = await gitRepoOwners([root]);
+    if (owner) await persistRepoOwners([owner]);
+  } catch {
+    // The open-time probe retries when the repository opens.
+  }
+  void probeAndPersistVisibility(root)
+    .then(() =>
+      queryClient.invalidateQueries({ queryKey: settingsKeys.settings }),
+    )
+    .catch(() => undefined);
+  await queryClient
+    .invalidateQueries({ queryKey: settingsKeys.settings })
+    .catch(() => undefined);
+}
+
+/**
+ * The finished-clone toast's action: lands on the pull request in the PINNED
+ * clone folder, never a recents lookup a later change could retarget. A fresh
+ * request from wherever the user is, so it has no view term.
+ */
+async function openClonedPr(
+  item: MyWorkItem,
+  info: RepoInfo,
+  queryClient: QueryClient,
+) {
+  const gen = bumpOpenGen();
+  const claimed = claimRepoOpen();
+  const superseded = () => gen !== openGen || !claimed();
+  // One budget for the folder check and the origin proof: a stalled check
+  // spends it and the pull request opens in the browser.
+  const deadline = Date.now() + LOCAL_LANDING_BUDGET_MS;
+  const checked = await withDeadline<{ error: unknown } | "valid" | null>(
+    validateRepo(info.root).then(
+      () => "valid" as const,
+      (error: unknown) => ({ error }),
+    ),
+    deadline,
+    null,
+  );
+  if (superseded()) return;
+  if (checked !== null && checked !== "valid") {
+    const e = checked.error;
+    if (isAppError(e) && e.kind === "notARepo") {
+      toast.error(`${info.root} is no longer a git repository.`);
+    } else {
+      toastError(e);
+    }
+    return;
+  }
+  const proved =
+    checked === "valid" &&
+    (await originProven(landingTarget(item), info.root, deadline));
+  if (superseded()) return;
+  if (!proved) {
+    openClonedInBrowser(item, info.root);
+    return;
+  }
+  const stillValid = (epochAtRequest: number) =>
+    gen === openGen &&
+    useUiStore.getState().interactionEpoch === epochAtRequest;
+  useUiStore.getState().openPr({
+    ...clonedPrTarget(item, info, queryClient),
+    stillValid,
+  });
+}
+
 /** Inset from the row's leading edge for a keyboard-opened menu's anchor, so the
  *  popup hangs beside the row rather than off the viewport edge. */
 const MENU_KEY_ANCHOR_INSET_PX = 12;
@@ -314,9 +498,13 @@ function openRowContextMenu(url: string): void {
  * GitHub, GitLab and Bitbucket, newest first, without switching repositories to
  * find them. Each forge loads on its own, so a provider you aren't signed in to
  * (or one that is down) never decides what the others can show.
- * Read-only: Enter (or a click) navigates, to the repo when it's cloned locally
- * and to the browser when it isn't. Palette-reachable and launched from the
- * Welcome screen; Back / Esc return to the previous view.
+ * Changes nothing while browsing: Enter (or a click) opens the item. A matching
+ * recent repository (a fork clone counts through its `upstream` remote) is a
+ * candidate, and the click-time proof decides whether the item opens there or
+ * in the browser. With no match it opens in the browser, except a pull request,
+ * which offers a clone ("Clone to review"), even when a checkout that was never
+ * added sits on disk. Palette-reachable and
+ * launched from the Welcome screen; Back / Esc return to the previous view.
  */
 export function MyWorkScreen() {
   const closeMyWork = useUiStore((s) => s.closeMyWork);
@@ -340,9 +528,21 @@ export function MyWorkScreen() {
   // skeleton. Component state because the screen unmounts on close, so each open
   // gets its own window.
   const [firstPaint, setFirstPaint] = useState(false);
+  // The pull request whose "Clone to review" dialog is open, or null. The last
+  // one offered is kept so the dialog's copy holds through its exit animation.
+  const [cloneOffer, setCloneOffer] = useState<MyWorkItem | null>(null);
+  const [reviewItem, setReviewItem] = useState<MyWorkItem | null>(null);
+  // The offer whose dialog closed while its clone ran: the exit fade keeps the
+  // held "cloning" form after the key is released, never the idle one.
+  const [heldThroughExit, setHeldThroughExit] = useState<MyWorkItem | null>(
+    null,
+  );
+  const [cloneError, setCloneError] = useState<string | null>(null);
 
   const settings = useSettings();
   const recents = settings.data?.recentRepos ?? NO_RECENTS;
+  // Until settings answer, recents is empty, so a "clone" kind is no verdict.
+  const recentsLoaded = settings.data !== undefined;
   // One leg per forge, each gated on the sources probe: a provider with no
   // sign-in behind it is never asked, so it can neither fail nor delay the rows
   // the others already have. Bitbucket has no account-wide search, so its leg
@@ -356,6 +556,12 @@ export function MyWorkScreen() {
     () => recents.map((r) => r.path).sort(),
     [recents],
   );
+  // Fork clones' `upstream` remotes, read ahead so a row on a parent repository
+  // can say why its fork clone won't open it.
+  const forkPaths = useMemo(() => forkClonePaths(recents), [recents]);
+  const upstreamOf = useRemoteIdentities(forkPaths, "upstream", true);
+  const clonesInFlight = useReviewClonesInFlight();
+  const { mutateAsync: addRecent } = useAddRecentRepo();
   const githubOn = sources.data?.github === true;
   const gitlabOn = sources.data?.gitlab === true;
   const bitbucketOn = sources.data?.bitbucket === true;
@@ -381,6 +587,7 @@ export function MyWorkScreen() {
   // Which open generation lit the pending row, so an older open finishing late
   // can't darken an affordance a newer one owns.
   const pendingGenRef = useRef(0);
+  const filterRef = useRef<HTMLInputElement>(null);
 
   const items = page.items;
   const prCount = items.filter((i) => i.isPullRequest).length;
@@ -468,7 +675,11 @@ export function MyWorkScreen() {
 
   // Esc closes the inbox. Guarded so Base UI popups (which mark the event
   // consumed) get first claim; an effect event reads the latest closeMyWork.
-  const onEscape = useEffectEvent(() => closeMyWork());
+  // The clone dialog's own Escape closes only the dialog.
+  const onEscape = useEffectEvent(() => {
+    if (cloneOffer !== null) return;
+    closeMyWork();
+  });
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape" && !e.defaultPrevented) onEscape();
@@ -483,6 +694,8 @@ export function MyWorkScreen() {
   useEffect(() => {
     return () => {
       openGen += 1;
+      // A review clone still running reports through a toast from here on.
+      dismissAllReviewClones();
       if (pendingTimerRef.current !== null) {
         clearTimeout(pendingTimerRef.current);
       }
@@ -509,11 +722,31 @@ export function MyWorkScreen() {
     // A newer open clears an older one's wait at once, browser-only opens
     // included; the older wait is never announced as done.
     setPendingOpen(null);
-    // The same set the row's affordances render from, so a local-looking row is
-    // never one this refuses over a provider. Both open arms below start here,
-    // so PRs and issues are gated alike.
+    // The same set and kind the row's affordances render from, so a local-looking
+    // row is never one this refuses over a provider or a fork clone's upstream.
+    // Both open arms below start here, so PRs and issues are gated alike.
     const candidates = openableMatches(item, recents);
-    if (candidates.length === 0) {
+    const kind = openKind(
+      landingTarget(item),
+      candidates,
+      cachedRemoteIdentity(queryClient, "upstream"),
+    );
+    // A pull request with no clone offers one; while that repository's clone
+    // runs, the row is pending and a press starts and reopens nothing.
+    if (kind === "clone" && recentsLoaded) {
+      if (!isReviewCloneInFlight(reviewCloneKey(item))) {
+        setCloneError(null);
+        setHeldThroughExit(null);
+        setReviewItem(item);
+        setCloneOffer(item);
+      }
+      return;
+    }
+    // These open the browser before the claim below: a "clone" read before
+    // recents loaded has no candidate to prove and no clone to offer yet, and a
+    // fork-unsupported verdict rests on the provider, which no re-read moves.
+    // Every other kind takes the resolver, a cannot-land verdict re-read first.
+    if (kind === "browser" || kind === "fork-unsupported" || kind === "clone") {
       openUrl(item.url).catch(toastError);
       return;
     }
@@ -542,10 +775,17 @@ export function MyWorkScreen() {
     pendingGenRef.current = gen;
     let landing: LocalLanding;
     try {
-      landing = await resolveLocalLanding(landingTarget(item), candidates, {
-        preferWorktree: opts?.preferWorktree ?? true,
-        superseded,
-      });
+      landing = await resolveAtClick(
+        queryClient,
+        landingTarget(item),
+        candidates,
+        {
+          preferWorktree: opts?.preferWorktree ?? true,
+          superseded,
+          recheck: isCannotLand(kind),
+          navPath: navPathOf,
+        },
+      );
     } finally {
       clearTimeout(timer);
       if (pendingTimerRef.current === timer) pendingTimerRef.current = null;
@@ -579,13 +819,14 @@ export function MyWorkScreen() {
     const here = openPath !== null && sameOpenCheckout(landing.path, openPath);
     const targetPath = here ? openPath : landing.path;
     const targetName = (here ? openName : null) ?? landing.name;
-    // Land under the origin lens (the match keyed on the ORIGIN slug): a fork
-    // sitting on "upstream" resolves this number against the parent repo. Keyed on
-    // the path actually navigated to, since a worktree carries its own lens. The
-    // lens write is session-only. Clears are safe: an unchanged lens short-circuits
-    // before them, and a real flip drops old-lens siblings before the landing set.
+    // Land under the lens the clone matched on: the number is valid only in the
+    // repository that remote names (a fork clone's parent is its "upstream").
+    // Keyed on the path actually navigated to, since a worktree carries its own
+    // lens. The lens write is session-only. Clears are safe: an unchanged lens
+    // short-circuits before them, and a real flip drops old-lens siblings before
+    // the landing set.
     const applyLens = () =>
-      applyRepoLens(queryClient, targetPath, "origin", {
+      applyRepoLens(queryClient, targetPath, landing.side, {
         clearSelections: true,
         persist: false,
       });
@@ -628,6 +869,157 @@ export function MyWorkScreen() {
     setPendingOpen(null);
     openUrl(item.url).catch(toastError);
   }
+
+  // Every route out of the clone dialog. A clone still running carries on and
+  // settles through a toast instead.
+  function closeCloneOffer() {
+    if (cloneOffer !== null) {
+      const key = reviewCloneKey(cloneOffer);
+      if (isReviewCloneInFlight(key)) setHeldThroughExit(cloneOffer);
+      dismissReviewClone(key);
+    }
+    setCloneOffer(null);
+    setCloneError(null);
+  }
+
+  // The filter box drives the list, so the dialog hands focus back there
+  // whatever had it at the open (a kind tab a mouse open left focused). Once My
+  // work is gone the landing owns focus.
+  function cloneDialogFinalFocus() {
+    if (useUiStore.getState().view !== "mywork") return false;
+    return filterRef.current ?? true;
+  }
+
+  // The dialog's submit, which returns at once: the clone outlives the dialog
+  // and this screen, so its settle lands only while nothing superseded it and
+  // otherwise offers the landing in a toast. Its recents row is written and
+  // re-read before the repository's key is released, so the row is pending or
+  // local, never a second offer.
+  async function cloneForReview(
+    item: MyWorkItem,
+    opts: { destination: string; recurseSubmodules: boolean },
+  ) {
+    const key = reviewCloneKey(item);
+    const run = beginReviewClone(key);
+    if (run === null) return;
+    const gen = bumpOpenGen();
+    setCloneError(null);
+    const claimed = claimRepoOpen();
+    const superseded = () =>
+      run.dismissed ||
+      gen !== openGen ||
+      !claimed() ||
+      useUiStore.getState().view !== "mywork";
+    let info: RepoInfo;
+    try {
+      // The address the forge reports, never one built from host and name.
+      const cloneUrl = await forgeRepoCloneUrl(
+        item.provider,
+        CLONE_HOST[item.provider](item),
+        item.repoFullName,
+        urlAuthority(item.url) ?? undefined,
+      );
+      const clonedPath = await forgeClone(
+        item.provider,
+        cloneUrl,
+        opts.destination,
+        item.repoName,
+        opts.recurseSubmodules,
+      );
+      info = await validateRepo(clonedPath);
+      // A failed recents write keeps the clone and its landing, which reads the
+      // pinned folder, not a recents row; the toast says why no row matches it.
+      const recentsFailure = await addRecent({
+        path: info.root,
+        name: info.name,
+      }).then(
+        () => null,
+        (error: unknown) => ({ error }),
+      );
+      if (recentsFailure) {
+        toast.warning(
+          `Cloned ${item.repoFullName}, but couldn't add it to recent repositories.`,
+          { description: presentError(recentsFailure.error).summary },
+        );
+      }
+      await backfillClonedRow(info.root, queryClient);
+    } catch (e) {
+      endReviewClone(key);
+      if (run.dismissed) toastError(e);
+      else setCloneError(presentError(e).summary);
+      return;
+    }
+    // A fresh clone lands only once its origin proves to be the item's. The key
+    // holds until the landing is decided, so through the proof the dialog still
+    // shows the running clone and nothing can start a second one into its folder.
+    const proved = superseded()
+      ? false
+      : await originProven(landingTarget(item), info.root);
+    if (superseded()) {
+      endReviewClone(key);
+      // A dialog still open on this clone closes with it: the toast offers the
+      // landing, and an idle form would offer the clone again.
+      if (!run.dismissed) {
+        setHeldThroughExit(item);
+        setCloneOffer((cur) => (cur === item ? null : cur));
+      }
+      const cloned = info;
+      toast.success(`Cloned ${item.repoFullName}.`, {
+        duration: 10_000,
+        action: {
+          label: `Open ${myWorkRef(item)}`,
+          onClick: () => void openClonedPr(item, cloned, queryClient),
+        },
+      });
+    }
+    if (superseded()) return;
+    setCloneOffer(null);
+    setHeldThroughExit(item);
+    endReviewClone(key);
+    if (!proved) {
+      openClonedInBrowser(item, info.root);
+      return;
+    }
+    // As openItem's: generation for a later press here, epoch for any other
+    // action, never the claim the navigator itself re-takes.
+    const stillValid = (epochAtRequest: number) =>
+      gen === openGen &&
+      useUiStore.getState().interactionEpoch === epochAtRequest;
+    openPr({
+      ...clonedPrTarget(item, info, queryClient),
+      stillValid,
+    });
+  }
+
+  const cloneReview = reviewItem && {
+    repoFullName: reviewItem.repoFullName,
+    ref: myWorkRef(reviewItem),
+    title: reviewItem.title,
+    openOnHostLabel: `Open on ${reviewItem.host || providerLabel(reviewItem.provider)}`,
+    onOpenOnHost: () => {
+      openOnWeb(reviewItem);
+      closeCloneOffer();
+    },
+    start: (opts: { destination: string; recurseSubmodules: boolean }) => {
+      // Recents can gain a match while the dialog is open: the row then opens
+      // through the normal path instead of a second clone.
+      const kind = openKind(
+        landingTarget(reviewItem),
+        openableMatches(reviewItem, recents),
+        cachedRemoteIdentity(queryClient, "upstream"),
+      );
+      if (kind !== "clone") {
+        closeCloneOffer();
+        void openItem(reviewItem);
+        return;
+      }
+      void cloneForReview(reviewItem, opts);
+    },
+    cloning:
+      clonesInFlight.has(reviewCloneKey(reviewItem)) ||
+      (cloneOffer === null && heldThroughExit === reviewItem),
+    error: cloneError,
+  };
 
   const armMenuKeyFollowUp = useMenuKeyFollowUpCanceller();
 
@@ -722,6 +1114,7 @@ export function MyWorkScreen() {
           onKeyDown={onInputKeyDown}
           placeholder="Filter by title, repository, or number"
           aria-label="Filter your work"
+          ref={filterRef}
           role="combobox"
           aria-expanded={interactive.length > 0}
           // Same predicate as aria-expanded, and the same set the list renders:
@@ -753,11 +1146,13 @@ export function MyWorkScreen() {
         visible={visible}
         activeIndex={activeIndex}
         recents={recents}
+        recentsLoaded={recentsLoaded}
         pendingOpenUrl={pendingOpen?.url ?? null}
         onRetry={refresh}
         onSelect={setActiveUrl}
         onOpen={(item, opts) => void openItem(item, opts)}
         onOpenOnWeb={openOnWeb}
+        upstreamOf={upstreamOf}
       />
       {/* Outside every body branch and never unmounted: a live region announces
           CHANGES, so one that appears already carrying its first line is silent.
@@ -772,6 +1167,22 @@ export function MyWorkScreen() {
       <div role="status" className="sr-only">
         {pendingOpen?.status}
       </div>
+      {/* Focus returns to the filter box on close, so aria-activedescendant
+          still names the originating row. */}
+      <ExploreCloneDialog
+        target={
+          cloneOffer && {
+            provider: cloneOffer.provider,
+            cloneUrl: "",
+            name: cloneOffer.repoName,
+          }
+        }
+        onOpenChange={(open) => {
+          if (!open) closeCloneOffer();
+        }}
+        review={cloneReview ?? undefined}
+        finalFocus={cloneDialogFinalFocus}
+      />
     </div>
   );
 }
@@ -794,11 +1205,13 @@ function MyWorkBody({
   visible,
   activeIndex,
   recents,
+  recentsLoaded,
   pendingOpenUrl,
   onRetry,
   onSelect,
   onOpen,
   onOpenOnWeb,
+  upstreamOf,
 }: {
   loading: boolean;
   /** Nothing drawn while a leg waits offline: a parked first fetch never ends
@@ -814,11 +1227,14 @@ function MyWorkBody({
   visible: MyWorkItem[];
   activeIndex: number;
   recents: readonly RecentRepo[];
+  recentsLoaded: boolean;
   pendingOpenUrl: string | null;
   onRetry: () => void;
   onSelect: (url: string) => void;
   onOpen: OpenItem;
   onOpenOnWeb: (item: MyWorkItem) => void;
+  /** Fork clones' `upstream` identities, by path. */
+  upstreamOf: RemoteIdentityOf;
 }) {
   if (offline) {
     return <QuietLine>{offlinePendingMessage("your work")}</QuietLine>;
@@ -881,10 +1297,12 @@ function MyWorkBody({
         items={visible}
         activeIndex={activeIndex}
         recents={recents}
+        recentsLoaded={recentsLoaded}
         pendingOpenUrl={pendingOpenUrl}
         onSelect={onSelect}
         onOpen={onOpen}
         onOpenOnWeb={onOpenOnWeb}
+        upstreamOf={upstreamOf}
       />
       {capped && <CapNote />}
     </>
@@ -897,19 +1315,28 @@ function MyWorkList({
   items,
   activeIndex,
   recents,
+  recentsLoaded,
   pendingOpenUrl,
   onSelect,
   onOpen,
   onOpenOnWeb,
+  upstreamOf,
 }: {
   items: MyWorkItem[];
   activeIndex: number;
   recents: readonly RecentRepo[];
+  recentsLoaded: boolean;
   pendingOpenUrl: string | null;
   onSelect: (url: string) => void;
   onOpen: OpenItem;
   onOpenOnWeb: (item: MyWorkItem) => void;
+  upstreamOf: RemoteIdentityOf;
 }) {
+  // The kind the open itself decides by, so no row or menu entry promises a
+  // landing the open refuses.
+  const kindOf = (item: MyWorkItem) =>
+    openKind(landingTarget(item), openableMatches(item, recents), upstreamOf);
+  const clonesInFlight = useReviewClonesInFlight();
   const parentRef = useRef<HTMLDivElement>(null);
   const [menuItem, setMenuItem] = useState<MyWorkItem | null>(null);
   const virtualizer = useVirtualizer({
@@ -993,6 +1420,7 @@ function MyWorkList({
             >
               {virtualizer.getVirtualItems().map((v) => {
                 const item = items[v.index];
+                const kind = kindOf(item);
                 return (
                   <div
                     key={v.key}
@@ -1006,9 +1434,14 @@ function MyWorkList({
                   >
                     <MyWorkRow
                       item={item}
-                      local={hasOpenableMatch(item, recents)}
+                      // An unread recents list promises no clone: no mark.
+                      kind={kind === "clone" && !recentsLoaded ? "local" : kind}
                       active={v.index === activeIndex}
-                      pending={item.url === pendingOpenUrl}
+                      pending={
+                        item.url === pendingOpenUrl ||
+                        (kind === "clone" &&
+                          clonesInFlight.has(reviewCloneKey(item)))
+                      }
                       onSelect={onSelect}
                       onOpen={onOpen}
                     />
@@ -1025,14 +1458,13 @@ function MyWorkList({
                   offered for a PR that resolves to a checkout the open would
                   actually take — same set, so the entry can't promise a landing
                   the provider gate refuses. */}
-              {menuItem.isPullRequest &&
-                hasOpenableMatch(menuItem, recents) && (
-                  <ContextMenuItem
-                    onClick={() => onOpen(menuItem, { preferWorktree: false })}
-                  >
-                    Open in main workspace
-                  </ContextMenuItem>
-                )}
+              {menuItem.isPullRequest && kindOf(menuItem) === "local" && (
+                <ContextMenuItem
+                  onClick={() => onOpen(menuItem, { preferWorktree: false })}
+                >
+                  Open in main workspace
+                </ContextMenuItem>
+              )}
               <ContextMenuItem onClick={() => onOpenOnWeb(menuItem)}>
                 {`Open on ${providerLabel(menuItem.provider)}`}
               </ContextMenuItem>
@@ -1103,14 +1535,14 @@ function CapNote() {
  *  number, title, repository, and when it last moved. */
 function MyWorkRow({
   item,
-  local,
+  kind,
   active,
   pending,
   onSelect,
   onOpen,
 }: {
   item: MyWorkItem;
-  local: boolean;
+  kind: OpenKind;
   active: boolean;
   pending: boolean;
   onSelect: (url: string) => void;
@@ -1118,7 +1550,9 @@ function MyWorkRow({
 }) {
   const Icon = item.isPullRequest ? GitPullRequestIcon : CircleDashedIcon;
   const typeLabel = item.isPullRequest ? requestLabel(item.provider) : "Issue";
-  const browserLabel = `Opens on ${item.host || providerLabel(item.provider)} — not a local repository`;
+  const hint = rowHint(item, kind);
+  // ↗ means "opens in the browser"; a row that offers a clone says so instead.
+  const HintIcon = kind === "clone" ? DownloadSimpleIcon : ArrowSquareOutIcon;
   return (
     <button
       type="button"
@@ -1185,14 +1619,14 @@ function MyWorkRow({
         </span>
         <span className="sr-only">, {providerLabel(item.provider)}</span>
       </span>
-      {!local && (
+      {hint !== null && (
         <span
           role="img"
-          aria-label={browserLabel}
-          title={browserLabel}
+          aria-label={hint}
+          title={hint}
           className="flex shrink-0 items-center text-muted-foreground"
         >
-          <ArrowSquareOutIcon className="size-3" aria-hidden />
+          <HintIcon className="size-3" aria-hidden />
         </span>
       )}
       {pending && (
