@@ -1692,6 +1692,9 @@ mod tests {
     use crate::proc_tree::test_support::{
         remove_when_free, started_within, wait_until, Holder, Keeps, HANG_GUARD,
     };
+    use crate::source_scan::{
+        appended, flips, holds, open_text, spliced, tokens, Kind, Node, Scan,
+    };
 
     const RATE_NOW: i64 = 1_800_000_000;
 
@@ -3508,15 +3511,192 @@ mod tests {
 
     #[test]
     fn conditional_host_bypass_delegates_before_cache_work() {
-        let body = crate::github::repo_meta::tests::wiring_body(
+        let scan = Scan::of_fn(
+            "github/runner.rs",
             include_str!("runner.rs"),
             "run_gh_cached_get_raw_on_host",
         );
-        let fallback = body
-            .find("return run_gh_raw_resolved(&gh, repo_path, host, args, timeout).await;")
-            .expect("bypass must delegate with the caller's resolved host");
-        assert!(body.find("if bypassed {").unwrap() < fallback);
-        assert!(fallback < body.find("let key =").unwrap());
+        // The one bypass branch returns the awaited delegate itself as a `;` statement, and
+        // the fn's first `key` binding (an `if let` / `while let` included) starts past the
+        // branch.
+        let check = |s: &Scan| -> Result<(), String> {
+            let branches = s
+                .nodes()
+                .kind(Kind::If)
+                .filter(|i| i.cond().is_some_and(|c| c.is("bypassed")));
+            let Some(branch) = branches.first().filter(|_| branches.len() == 1) else {
+                return Err("bypass branch".into());
+            };
+            let delegates = branch.body().is_some_and(|b| {
+                s.nodes().kind(Kind::Return).within(&b).iter().any(|r| {
+                    r.stmt().is_some_and(|st| st.has_semi())
+                        && r.expr().is_some_and(|v| {
+                            v.kind() == Kind::Await
+                                && v.expr().is_some_and(|c| {
+                                    c.kind() == Kind::Call
+                                        && c.path() == "run_gh_raw_resolved"
+                                        && c.args_are(&[
+                                            "&gh",
+                                            "repo_path",
+                                            "host",
+                                            "args",
+                                            "timeout",
+                                        ])
+                                })
+                        })
+                })
+            });
+            if !delegates {
+                return Err("delegates".into());
+            }
+            let key = s.nodes().filter(|n| {
+                matches!(n.kind(), Kind::Local | Kind::Let) && n.pat().as_deref() == Some("key")
+            });
+            if key.first().is_none_or(|k| k.at().start < branch.at().end) {
+                return Err("before the key".into());
+            }
+            if key
+                .first()
+                .is_some_and(|k| !k.text().starts_with(&tokens("let key =")))
+            {
+                return Err("the first key binding is no `let key =`".into());
+            }
+            Ok(())
+        };
+        if let Err(clause) = check(&scan) {
+            panic!("{}: {clause}", scan.label());
+        }
+        let label = scan.label();
+        let body = open_text(&scan);
+        const RETURN: &str = "return run_gh_raw_resolved(&gh, repo_path, host, args, timeout)";
+        flips(
+            &check,
+            &scan,
+            &appended(label, &body, "if bypassed {}"),
+            "a second bypass branch",
+            "bypass branch",
+        );
+        flips(
+            &check,
+            &scan,
+            &body.replacen(
+                RETURN,
+                "return run_gh_raw_resolved(&gh, repo_path, None, args, timeout)",
+                1,
+            ),
+            "a dropped host",
+            "delegates",
+        );
+        flips(
+            &check,
+            &scan,
+            &body.replacen(
+                "        return run_gh_raw_resolved(&gh, repo_path, host, args, timeout).await;\n    }",
+                "    }\n    return run_gh_raw_resolved(&gh, repo_path, host, args, timeout).await;",
+                1,
+            ),
+            "a return outside the branch",
+            "delegates",
+        );
+        flips(
+            &check,
+            &scan,
+            &body.replacen(&format!("{RETURN}.await;"), &format!("{RETURN}?;"), 1),
+            "an unawaited return",
+            "delegates",
+        );
+        flips(
+            &check,
+            &scan,
+            &body.replacen(
+                "return run_gh_raw_resolved(",
+                "return runner::run_gh_raw_resolved(",
+                1,
+            ),
+            "another module's delegate",
+            "delegates",
+        );
+        flips(
+            &check,
+            &scan,
+            &body.replacen(
+                "    if bypassed {",
+                "    let key = 0;\n    if bypassed {",
+                1,
+            ),
+            "a key ahead of the branch",
+            "before the key",
+        );
+        flips(
+            &check,
+            &scan,
+            &body.replacen(
+                "    if bypassed {",
+                "    if let key = 0 {}\n    if bypassed {",
+                1,
+            ),
+            "an `if let` key ahead of the branch",
+            "before the key",
+        );
+        flips(
+            &check,
+            &scan,
+            &body.replacen("let key = (", "let key2 = (", 1),
+            "no key binding",
+            "before the key",
+        );
+        flips(
+            &check,
+            &scan,
+            &body.replacen("let key = (", "let key: (String, RateBucket) = (", 1),
+            "an annotated key binding",
+            "the first key binding is no `let key =`",
+        );
+        flips(
+            &check,
+            &scan,
+            &body.replacen("    if bypassed {", "    if !bypassed {", 1),
+            "an inverted bypass branch",
+            "bypass branch",
+        );
+        flips(
+            &check,
+            &scan,
+            &body.replacen(&format!("{RETURN}.await;"), &format!("{RETURN}.await"), 1),
+            "a return with no `;`",
+            "delegates",
+        );
+        flips(
+            &check,
+            &scan,
+            &body.replacen(
+                "return run_gh_raw_resolved(",
+                "return x.run_gh_raw_resolved(",
+                1,
+            ),
+            "a method delegate",
+            "delegates",
+        );
+        // A key binding spelled in a string literal ahead of the branch is no binding.
+        let early = body.replacen(
+            "    if bypassed {",
+            "    let _ = \"let key = 0;\";\n    if bypassed {",
+            1,
+        );
+        holds(&check, &scan, &early, "a literal key ahead of the branch");
+        // A delegate spelled in a string literal is no delegate.
+        let decoy = appended(
+            label,
+            &body.replacen("return run_gh_raw_resolved(", "return other_run(", 1),
+            &format!("let _ = \"{RETURN}.await; let key =\""),
+        );
+        flips(
+            &check,
+            &scan,
+            &decoy,
+            "a renamed delegate beside its spelling",
+            "delegates",
+        );
     }
 
     #[test]
@@ -4090,177 +4270,548 @@ mod tests {
         assert!(out.stderr.contains("refused"), "stderr: {}", out.stderr);
     }
 
-    /// Each argument's trimmed byte span in the first `callee` call (`callee` ends in `(`),
-    /// split at top-level commas so the call's line layout doesn't matter.
-    fn call_arg_spans(body: &str, callee: &str) -> Option<Vec<(usize, usize)>> {
-        let start = body.find(callee)? + callee.len();
-        let (mut depth, mut spans) = (0usize, vec![(start, start)]);
-        for (i, c) in body[start..].char_indices() {
-            let at = start + i;
-            match c {
-                ')' if depth == 0 => {
-                    spans.last_mut()?.1 = at;
-                    let trimmed = spans.into_iter().map(|(a, b)| {
-                        let lead = body[a..b].len() - body[a..b].trim_start().len();
-                        (a + lead, a + lead + body[a..b].trim().len())
-                    });
-                    return Some(trimmed.filter(|(a, b)| a < b).collect());
-                }
-                ',' if depth == 0 => {
-                    spans.last_mut()?.1 = at;
-                    spans.push((at + 1, at + 1));
-                }
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                _ => {}
-            }
-        }
-        None
+    /// The open text of `scan` with argument `n` of its first `callee` call replaced by `to`.
+    fn with_call_arg(scan: &Scan, callee: &str, n: usize, to: &str) -> String {
+        let body = open_text(scan);
+        let at = scan
+            .calls(callee)
+            .first()
+            .and_then(|c| c.arg(n))
+            .unwrap_or_else(|| panic!("{}: no argument {n} of a `{callee}` call", scan.label()))
+            .at();
+        spliced(&body, at.start..at.end, to)
     }
 
     /// The host-pinned runners hand the caller's `host`, and every other argument, to the
     /// gate and the spawn under the auth-epoch guard, and never resolve a host of their own.
     #[test]
     fn the_on_host_runners_forward_the_pinned_host() {
+        const LABEL: &str = "github/runner.rs";
+        const SPAWN: &str = "spawn_gh_resolved";
+        const GATE: &str = "run_gh_gated";
+        const RAW: &str = "run_gh_raw_resolved";
         let source = include_str!("runner.rs");
-        let args = |body: &str, callee: &str| -> Vec<String> {
-            let spans = call_arg_spans(body, callee).unwrap_or_default();
-            spans
-                .iter()
-                .map(|&(a, b)| body[a..b].split_whitespace().collect())
-                .collect()
+        /// The call of exactly `name`, when it is the fn's one call or method of any `name`
+        /// suffix.
+        fn one<'s>(s: &'s Scan, name: &str) -> Option<Node<'s>> {
+            let reach = s.reach(name);
+            reach
+                .first()
+                .filter(|c| reach.len() == 1 && c.kind() == Kind::Call && c.is_named(name))
+        }
+        // The first `_epoch_bump` bound to an `auth_epoch_guard` call is the whole guard
+        // statement: bound to a name, so the bump lives for the whole call.
+        let guarded = |s: &Scan| {
+            s.nodes()
+                .kind(Kind::Local)
+                .filter(|l| {
+                    l.pat().as_deref() == Some("_epoch_bump")
+                        && l.expr().is_some_and(|e| {
+                            e.kind() == Kind::Call && e.path() == "auth_epoch_guard"
+                        })
+                })
+                .first()
+                .is_some_and(|l| l.is("let _epoch_bump = auth_epoch_guard(&GH_AUTH_EPOCH, args);"))
         };
-        let with_arg = |body: &str, callee: &str, n: usize, to: &str| {
-            let (a, b) = call_arg_spans(body, callee).expect(callee)[n];
-            format!("{}{to}{}", &body[..a], &body[b..])
+        let resolves = |s: &Scan| {
+            !s.reach("gh_host_for_repo").is_empty() || !s.reach("gh_host_for_url").is_empty()
         };
-        let resolves =
-            |body: &str| body.contains("gh_host_for_repo(") || body.contains("gh_host_for_url(");
-        const SPAWN: &str = "spawn_gh_resolved(";
-        const GATE: &str = "run_gh_gated(";
-        const RAW: &str = "run_gh_raw_resolved(";
-        const GUARD: &str = "let _epoch_bump = auth_epoch_guard(";
-        // Bound to a name so the bump lives for the whole call, not just its statement.
-        let guarded = |body: &str| args(body, GUARD) == ["&GH_AUTH_EPOCH", "args"];
-        let unguarded = |body: &str| body.replacen(GUARD, "let _epoch_bump = (", 1);
 
-        let input =
-            crate::github::repo_meta::tests::wiring_body(source, "run_gh_input_raw_on_host");
-        let input_routed = |body: &str| {
-            let (spawn, gate) = (args(body, SPAWN), args(body, GATE));
-            spawn
-                == [
+        let input = Scan::of_fn(LABEL, source, "run_gh_input_raw_on_host");
+        let input_routed = |s: &Scan| -> Result<(), String> {
+            // The sixth argument is a zero-parameter, non-`move` closure that spawns.
+            let gate = one(s, GATE).is_some_and(|g| {
+                g.args().len() == 6
+                    && ["&gh", "host", "args", "rate_gate()", "epoch"]
+                        .iter()
+                        .enumerate()
+                        .all(|(i, a)| g.arg(i).is_some_and(|x| x.is(a)))
+                    && g.arg(5).is_some_and(|c| {
+                        c.text().starts_with("|| ") && !s.calls(SPAWN).within(&c).is_empty()
+                    })
+            });
+            if !gate {
+                return Err("gate args".into());
+            }
+            let spawn = one(s, SPAWN).is_some_and(|c| {
+                c.args_are(&[
                     "&gh",
                     "repo_path.map(std::path::Path::new)",
                     "host",
                     "args",
                     "Some(input)",
                     "timeout",
-                ]
-                && gate.len() == 6
-                && gate[..5] == ["&gh", "host", "args", "rate_gate()", "epoch"]
-                && gate[5].starts_with("||")
-                && gate[5].contains(SPAWN)
-                && body.contains("let epoch = gh_auth_epoch();")
-                && guarded(body)
-                && !body.contains("write_all")
-                && !resolves(body)
+                ])
+            });
+            if !spawn {
+                return Err("spawn args".into());
+            }
+            let epoch = s
+                .nodes()
+                .kind(Kind::Local)
+                .iter()
+                .any(|l| l.is("let epoch = gh_auth_epoch();"));
+            if !epoch {
+                return Err("epoch read".into());
+            }
+            if !guarded(s) {
+                return Err("guarded".into());
+            }
+            if !s.idents("write_all").is_empty() {
+                return Err("no inline write".into());
+            }
+            if resolves(s) {
+                return Err("no own resolve".into());
+            }
+            Ok(())
         };
-        assert!(input_routed(&input), "{input}");
-        for (what, mutant) in [
-            ("dropped cwd", with_arg(&input, SPAWN, 1, "None")),
-            ("dropped spawn host", with_arg(&input, SPAWN, 2, "None")),
-            ("dropped input", with_arg(&input, SPAWN, 4, "None")),
-            ("spawn timeout", with_arg(&input, SPAWN, 5, "GH_TIMEOUT")),
-            ("dropped gate host", with_arg(&input, GATE, 1, "None")),
-            ("other gate", with_arg(&input, GATE, 3, "&OTHER_GATE")),
-            ("gate epoch", with_arg(&input, GATE, 4, "0")),
-            ("no guard", unguarded(&input)),
+        let raw = Scan::of_fn(LABEL, source, "run_gh_raw_on_host");
+        let raw_routed = |s: &Scan| -> Result<(), String> {
+            if !one(s, RAW)
+                .is_some_and(|c| c.args_are(&["&gh", "repo_path", "host", "args", "timeout"]))
+            {
+                return Err("raw args".into());
+            }
+            if !guarded(s) {
+                return Err("guarded".into());
+            }
+            if resolves(s) {
+                return Err("no own resolve".into());
+            }
+            Ok(())
+        };
+
+        if let Err(clause) = input_routed(&input) {
+            panic!("{}: {clause}", input.label());
+        }
+        let body = open_text(&input);
+        let spawn = input.calls(SPAWN).expect_one().src();
+        let gate_closure = input
+            .calls(GATE)
+            .expect_one()
+            .arg(5)
+            .unwrap_or_else(|| panic!("{}: a gate closure", input.label()))
+            .src();
+        // `stmt` inserted ahead of the guard statement.
+        let ahead = |stmt: &str| {
+            body.replacen(
+                "    let _epoch_bump = auth_epoch_guard(",
+                &format!("    {stmt}\n    let _epoch_bump = auth_epoch_guard("),
+                1,
+            )
+        };
+        for (what, mutant, clause) in [
+            (
+                "dropped cwd",
+                with_call_arg(&input, SPAWN, 1, "None"),
+                "spawn args",
+            ),
+            (
+                "dropped spawn host",
+                with_call_arg(&input, SPAWN, 2, "None"),
+                "spawn args",
+            ),
+            (
+                "dropped input",
+                with_call_arg(&input, SPAWN, 4, "None"),
+                "spawn args",
+            ),
+            (
+                "spawn timeout",
+                with_call_arg(&input, SPAWN, 5, "GH_TIMEOUT"),
+                "spawn args",
+            ),
+            (
+                "dropped gate host",
+                with_call_arg(&input, GATE, 1, "None"),
+                "gate args",
+            ),
+            (
+                "other gate",
+                with_call_arg(&input, GATE, 3, "&OTHER_GATE"),
+                "gate args",
+            ),
+            (
+                "gate epoch",
+                with_call_arg(&input, GATE, 4, "0"),
+                "gate args",
+            ),
+            (
+                "an eager spawn",
+                with_call_arg(&input, GATE, 5, &format!("Some({spawn})")),
+                "gate args",
+            ),
+            (
+                "a seventh gate argument",
+                with_call_arg(&input, GATE, 5, &format!("{gate_closure}, x")),
+                "gate args",
+            ),
+            (
+                "a spawn outside the gate",
+                appended(
+                    input.label(),
+                    &with_call_arg(&input, GATE, 5, "|| other()"),
+                    &format!("let _ = {spawn}"),
+                ),
+                "gate args",
+            ),
+            (
+                "another epoch counter",
+                body.replacen(
+                    "auth_epoch_guard(&GH_AUTH_EPOCH",
+                    "auth_epoch_guard(&OTHER_EPOCH",
+                    1,
+                ),
+                "guarded",
+            ),
+            (
+                "a second gate",
+                appended(input.label(), &body, "run_gh_gated(a)"),
+                "gate args",
+            ),
+            (
+                "a second spawn",
+                appended(input.label(), &body, "spawn_gh_resolved(a)"),
+                "spawn args",
+            ),
+            (
+                "a fixed epoch",
+                body.replacen("let epoch = gh_auth_epoch();", "let epoch = 0;", 1),
+                "epoch read",
+            ),
+            (
+                "a let-else epoch",
+                body.replacen(
+                    "let epoch = gh_auth_epoch();",
+                    "let epoch = gh_auth_epoch() else { return x };",
+                    1,
+                ),
+                "epoch read",
+            ),
+            (
+                "no guard",
+                body.replacen(
+                    "let _epoch_bump = auth_epoch_guard(",
+                    "let _epoch_bump = (",
+                    1,
+                ),
+                "guarded",
+            ),
+            (
+                "an unbound guard",
+                body.replacen("let _epoch_bump = ", "let _ = ", 1),
+                "guarded",
+            ),
+            (
+                "another module's guard",
+                body.replacen("auth_epoch_guard(", "runner::auth_epoch_guard(", 1),
+                "guarded",
+            ),
+            (
+                "a method gate",
+                body.replacen("    run_gh_gated(&gh", "    x.run_gh_gated(&gh", 1),
+                "gate args",
+            ),
+            (
+                "a move gate closure",
+                body.replacen("epoch, || {", "epoch, move || {", 1),
+                "gate args",
+            ),
+            (
+                "a suffixed second spawn",
+                appended(input.label(), &body, "x.spawn_gh_resolved(a)"),
+                "spawn args",
+            ),
+            (
+                "an annotated epoch",
+                body.replacen(
+                    "let epoch = gh_auth_epoch();",
+                    "let epoch: u64 = gh_auth_epoch();",
+                    1,
+                ),
+                "epoch read",
+            ),
+            (
+                "an earlier guard on another counter",
+                ahead("let _epoch_bump = auth_epoch_guard(&OTHER, args);"),
+                "guarded",
+            ),
+            (
+                "an annotated guard",
+                body.replacen(
+                    "let _epoch_bump = auth_epoch_guard(",
+                    "let _epoch_bump: G = auth_epoch_guard(",
+                    1,
+                ),
+                "guarded",
+            ),
             (
                 "inline write",
-                format!("{input}\nstdin.write_all(input.as_bytes())"),
+                appended(input.label(), &body, "stdin.write_all(input.as_bytes())"),
+                "no inline write",
             ),
-            ("own resolve", format!("{input}\ngh_host_for_url(url)")),
+            (
+                "own resolve",
+                appended(input.label(), &body, "gh_host_for_url(url)"),
+                "no own resolve",
+            ),
         ] {
-            assert_ne!(mutant, input, "{what}");
-            assert!(!input_routed(&mutant), "{what} must flip");
+            flips(&input_routed, &input, &mutant, what, clause);
         }
+        flips(
+            &input_routed,
+            &input,
+            &body.replacen(
+                "let epoch = gh_auth_epoch();",
+                "let epoch2 = gh_auth_epoch();",
+                1,
+            ),
+            "a renamed epoch",
+            "epoch read",
+        );
+        flips(
+            &input_routed,
+            &input,
+            &appended(input.label(), &body, "x.gh_host_for_url(url)"),
+            "a suffixed resolve",
+            "no own resolve",
+        );
+        // Neither another `_epoch_bump` nor another guard binding ahead is the guard.
+        for stmt in [
+            "let other = auth_epoch_guard(&GH_AUTH_EPOCH, args);",
+            "let _epoch_bump = x.auth_epoch_guard(&GH_AUTH_EPOCH, args);",
+            "let _epoch_bump = other(&GH_AUTH_EPOCH, args);",
+        ] {
+            let kept = ahead(stmt);
+            assert_ne!(kept, body, "{}: {stmt}", input.label());
+            assert_eq!(
+                input_routed(&Scan::body(input.label(), &kept)),
+                Ok(()),
+                "{}: {stmt}",
+                input.label()
+            );
+        }
+        // Spellings in a string literal are no calls.
+        let decoy = appended(
+            input.label(),
+            &body,
+            "let _ = \"stdin.write_all(x) gh_host_for_url(x) gh_host_for_repo(x)\"",
+        );
+        assert_eq!(
+            input_routed(&Scan::body(input.label(), &decoy)),
+            Ok(()),
+            "{}: a literal decoy",
+            input.label()
+        );
 
-        let raw = crate::github::repo_meta::tests::wiring_body(source, "run_gh_raw_on_host");
-        let raw_routed = |body: &str| {
-            args(body, RAW) == ["&gh", "repo_path", "host", "args", "timeout"]
-                && guarded(body)
-                && !resolves(body)
-        };
-        assert!(raw_routed(&raw), "{raw}");
-        for (what, mutant) in [
-            ("dropped host", with_arg(&raw, RAW, 2, "None")),
-            ("raw timeout", with_arg(&raw, RAW, 4, "GH_TIMEOUT")),
-            ("no guard", unguarded(&raw)),
-            ("own resolve", format!("{raw}\ngh_host_for_repo(repo)")),
-        ] {
-            assert_ne!(mutant, raw, "{what}");
-            assert!(!raw_routed(&mutant), "{what} must flip");
+        if let Err(clause) = raw_routed(&raw) {
+            panic!("{}: {clause}", raw.label());
         }
+        let body = open_text(&raw);
+        for (what, mutant, clause) in [
+            (
+                "dropped host",
+                with_call_arg(&raw, RAW, 2, "None"),
+                "raw args",
+            ),
+            (
+                "raw timeout",
+                with_call_arg(&raw, RAW, 4, "GH_TIMEOUT"),
+                "raw args",
+            ),
+            (
+                "a second raw run",
+                appended(raw.label(), &body, "run_gh_raw_resolved(a)"),
+                "raw args",
+            ),
+            (
+                "no guard",
+                body.replacen(
+                    "let _epoch_bump = auth_epoch_guard(",
+                    "let _epoch_bump = (",
+                    1,
+                ),
+                "guarded",
+            ),
+            (
+                "an unbound guard",
+                body.replacen("let _epoch_bump = ", "let _ = ", 1),
+                "guarded",
+            ),
+            (
+                "own resolve",
+                appended(raw.label(), &body, "gh_host_for_repo(repo)"),
+                "no own resolve",
+            ),
+            (
+                "a suffixed resolve",
+                appended(raw.label(), &body, "x.gh_host_for_repo(repo)"),
+                "no own resolve",
+            ),
+            (
+                "a method raw run",
+                body.replacen("    run_gh_raw_resolved(", "    x.run_gh_raw_resolved(", 1),
+                "raw args",
+            ),
+            (
+                "a raw run of a longer name",
+                body.replacen("    run_gh_raw_resolved(", "    rerun_gh_raw_resolved(", 1),
+                "raw args",
+            ),
+        ] {
+            flips(&raw_routed, &raw, &mutant, what, clause);
+        }
+        let decoy = appended(
+            raw.label(),
+            &body,
+            "let _ = \"gh_host_for_repo(x) run_gh_raw_resolved(a)\"",
+        );
+        assert_eq!(
+            raw_routed(&Scan::body(raw.label(), &decoy)),
+            Ok(()),
+            "{}: a literal decoy",
+            raw.label()
+        );
     }
 
     /// The stdin runner resolves the real gh, so it is pinned to the seam the stand-in
     /// children above exercise rather than run.
     #[test]
     fn the_stdin_runner_exchanges_through_the_shared_seam() {
-        let arg_spans = |body: &str| call_arg_spans(body, "spawn_gh_resolved(");
-        let args = |body: &str| -> Vec<String> {
-            let spans = arg_spans(body).unwrap_or_default();
-            let text = spans.iter().map(|&(a, b)| &body[a..b]);
-            text.map(|a| a.split_whitespace().collect::<String>())
-                .collect()
-        };
-        // The repository is the working directory and its resolved host is passed on.
-        let routed = |body: &str| {
-            let a = args(body);
-            a.len() == 6
-                && a[1] == "repo_path.map(std::path::Path::new)"
-                && a[2] == "host"
-                && a[4] == "Some(input)"
-                && body.contains("let host = gh_host.as_deref();")
-                && !body.contains("write_all")
-        };
-        let with_arg = |body: &str, n: usize, to: &str| {
-            let (a, b) = arg_spans(body).expect("a spawn_gh_resolved( call")[n];
-            format!("{}{to}{}", &body[..a], &body[b..])
-        };
-        let body = crate::github::repo_meta::tests::wiring_body(
+        let scan = Scan::of_fn(
+            "github/runner.rs",
             include_str!("runner.rs"),
             "run_gh_input_raw",
         );
-        let spans = arg_spans(&body).expect("run_gh_input_raw calls spawn_gh_resolved(");
-        let (first, last) = (spans[0].0, spans[spans.len() - 1].1);
-        let one_line = format!(
-            "{}{}{}",
-            &body[..first],
-            args(&body).join(", "),
-            &body[last..]
-        );
-        assert_ne!(one_line, body);
-        for body in [&body, &one_line] {
-            assert!(routed(body), "{body}");
-            let inline = body.replace("spawn_gh_resolved(", "spawn_inline(");
-            assert!(!routed(&inline), "the control must flip");
-            let written = format!("{body}\nstdin.write_all(input.as_bytes())");
-            assert!(!routed(&written), "the control must flip");
-            assert!(
-                !routed(&with_arg(body, 1, "None")),
-                "a dropped cwd must flip"
-            );
-            assert!(
-                !routed(&with_arg(body, 2, "None")),
-                "a dropped host must flip"
-            );
-            assert!(
-                !routed(&with_arg(body, 4, "None")),
-                "a dropped input must flip"
-            );
+        // The repository is the working directory and its resolved host is passed on.
+        let routed = |s: &Scan| -> Result<(), String> {
+            // The first call or method of any `spawn_gh_resolved` suffix is the exact call.
+            let spawn = s.reach("spawn_gh_resolved").first().is_some_and(|c| {
+                c.kind() == Kind::Call
+                    && c.is_named("spawn_gh_resolved")
+                    && c.args().len() == 6
+                    && c.arg(1)
+                        .is_some_and(|a| a.is("repo_path.map(std::path::Path::new)"))
+                    && c.arg(2).is_some_and(|a| a.is("host"))
+                    && c.arg(4).is_some_and(|a| a.is("Some(input)"))
+            });
+            if !spawn {
+                return Err("spawn args".into());
+            }
+            let host = s
+                .nodes()
+                .kind(Kind::Local)
+                .iter()
+                .any(|l| l.is("let host = gh_host.as_deref();"));
+            if !host {
+                return Err("host read".into());
+            }
+            if !s.idents("write_all").is_empty() {
+                return Err("no inline write".into());
+            }
+            Ok(())
+        };
+        if let Err(clause) = routed(&scan) {
+            panic!("{}: {clause}", scan.label());
         }
+        let label = scan.label();
+        let body = open_text(&scan);
+        let real = scan.calls("spawn_gh_resolved").expect_one();
+        let timeout = real
+            .arg(5)
+            .unwrap_or_else(|| panic!("{label}: a timeout"))
+            .src();
+        let early = |stmt: &str| {
+            body.replacen(
+                "    run_gh_gated(",
+                &format!("    let _ = {stmt};\n    run_gh_gated("),
+                1,
+            )
+        };
+        for (what, mutant, clause) in [
+            (
+                "an inline spawn",
+                body.replace("spawn_gh_resolved(", "spawn_inline("),
+                "spawn args",
+            ),
+            (
+                "a dropped cwd",
+                with_call_arg(&scan, "spawn_gh_resolved", 1, "None"),
+                "spawn args",
+            ),
+            (
+                "a dropped host",
+                with_call_arg(&scan, "spawn_gh_resolved", 2, "None"),
+                "spawn args",
+            ),
+            (
+                "a dropped input",
+                with_call_arg(&scan, "spawn_gh_resolved", 4, "None"),
+                "spawn args",
+            ),
+            (
+                "a seventh spawn argument",
+                with_call_arg(&scan, "spawn_gh_resolved", 5, &format!("{timeout}, x")),
+                "spawn args",
+            ),
+            (
+                "another host",
+                body.replacen("let host = gh_host.as_deref();", "let host = None;", 1),
+                "host read",
+            ),
+            (
+                "an annotated host",
+                body.replacen(
+                    "let host = gh_host.as_deref();",
+                    "let host: Option<&str> = gh_host.as_deref();",
+                    1,
+                ),
+                "host read",
+            ),
+            (
+                "an earlier suffixed spawn",
+                early("x.spawn_gh_resolved(a)"),
+                "spawn args",
+            ),
+            (
+                "an earlier method spawn",
+                early(&format!("x.{}", real.src())),
+                "spawn args",
+            ),
+            (
+                "an earlier spawn of a longer name",
+                early(&format!("re{}", real.src())),
+                "spawn args",
+            ),
+            (
+                "a let-else host",
+                body.replacen(
+                    "let host = gh_host.as_deref();",
+                    "let host = gh_host.as_deref() else { return x };",
+                    1,
+                ),
+                "host read",
+            ),
+            (
+                "an inline write",
+                appended(label, &body, "stdin.write_all(input.as_bytes())"),
+                "no inline write",
+            ),
+        ] {
+            flips(&routed, &scan, &mutant, what, clause);
+        }
+        let renamed = body.replacen(
+            "let host = gh_host.as_deref();",
+            "let host2 = gh_host.as_deref();",
+            1,
+        );
+        flips(&routed, &scan, &renamed, "a renamed host", "host read");
+        let decoy = appended(
+            label,
+            &body,
+            "let _ = \"stdin.write_all(input.as_bytes())\"",
+        );
+        holds(&routed, &scan, &decoy, "a literal decoy");
     }
 
     #[tokio::test]
@@ -4421,34 +4972,34 @@ mod tests {
         }
         fn swap(src: &str, name: &str, needle: &str, with: &str) -> String {
             let line = line_in(src, name, needle);
-            format!("{}{with}{}", &src[..line.start], &src[line.end..])
+            spliced(src, line.start..line.end, with)
         }
         fn rename(src: &str, name: &str, from: &str, to: &str) -> String {
             let line = line_in(src, name, from);
             let text = src[line.clone()].replacen(from, to, 1);
-            format!("{}{text}{}", &src[..line.start], &src[line.end..])
+            spliced(src, line.start..line.end, &text)
         }
         // Moves fn `name`'s `moved` line above its `anchor` line.
         fn hoist(src: &str, name: &str, moved: &str, anchor: &str) -> String {
             let line = src[line_in(src, name, moved)].to_string();
             let without = swap(src, name, moved, "");
             let at = line_in(&without, name, anchor).start;
-            format!("{}{line}{}", &without[..at], &without[at..])
+            spliced(&without, at..at, &line)
         }
         fn above(src: &str, item: &str, text: &str) -> String {
             let at = src.find(item).expect(item);
             let at = src[..at].rfind('\n').map_or(0, |n| n + 1);
-            format!("{}{text}{}", &src[..at], &src[at..])
+            spliced(src, at..at, text)
         }
         // Inserts `text` below fn `name`'s first line that contains `needle`.
         fn below(src: &str, name: &str, needle: &str, text: &str) -> String {
             let line = line_in(src, name, needle);
-            format!("{}{text}{}", &src[..line.end], &src[line.end..])
+            spliced(src, line.end..line.end, text)
         }
         // Inserts `text` above fn `name`'s first line that contains `needle`.
         fn above_line(src: &str, name: &str, needle: &str, text: &str) -> String {
             let line = line_in(src, name, needle);
-            format!("{}{text}{}", &src[..line.start], &src[line.start..])
+            spliced(src, line.start..line.start, text)
         }
 
         let src = include_str!("runner.rs").replace("\r\n", "\n");
@@ -4471,9 +5022,52 @@ mod tests {
             .filter(|l| l.trim_end() != "#[cfg(test)]")
             .collect::<Vec<_>>()
             .join("\n");
+        // Every control pins its whole violation list, in the order the scan reports it.
+        let unprepared = |f: &str| {
+            format!(
+                "fn `{f}` spawns without TreeGuard::prepare( and kill_on_drop(true), then \
+                 .spawn(), then TreeGuard::arm(, then .disarm()"
+            )
+        };
+        let miscount = |f: &str, spawns: u8, arms: u8| {
+            format!("fn `{f}` spawns {spawns} times and arms {arms} times, not once each")
+        };
+        let undisarmed = |f: &str| {
+            format!("fn `{f}`'s disarm is not one `guard.disarm();` right after its reap")
+        };
+        let moved =
+            |f: &str| format!("fn `{f}` moves or rebinds `child` after its one `let mut child =`");
+        let awaited = |f: &str| format!("fn `{f}` awaits between its spawn and its arm");
+        let output = "`.output()` hides the Child from the tree guard".to_string();
+        let outside = "a `.spawn()` outside every column-0 fn body (an impl method, a nested \
+                       module, an initializer)"
+            .to_string();
+        let untested_found = vec![
+            "no test module found, so the file was misread".to_string(),
+            output.clone(),
+            "`.status()` hides the Child from the tree guard".to_string(),
+            "`wait_with_output` hides the Child from the tree guard".to_string(),
+            outside.clone(),
+        ];
+        let rogue_found = vec![
+            unprepared("rogue"),
+            miscount("rogue", 1, 0),
+            undisarmed("rogue"),
+            moved("rogue"),
+        ];
         let mut trips = vec![
-            (above(&src, next, rogue), "`rogue`"),
-            (above(&src, next, one_line), "was not read"),
+            (above(&src, next, rogue), "`rogue`", rogue_found.clone()),
+            (
+                above(&src, next, one_line),
+                "was not read",
+                vec![
+                    "fn `rogue` was not read: its body runs into fn `spawn_gh_resolved` (a \
+                     one-line fn has no closing line of its own)"
+                        .to_string(),
+                    unprepared("rogue"),
+                    miscount("rogue", 2, 1),
+                ],
+            ),
             (
                 swap(
                     &src,
@@ -4482,21 +5076,49 @@ mod tests {
                     &format!("    cmd.output();\n    {kill}\n"),
                 ),
                 "`.output()`",
+                vec![output],
             ),
-            (above(&src, next, in_impl), "outside"),
-            (above(&src, next, &format!("{seam}{rogue}")), "`rogue`"),
-            (untested.clone(), "no test module"),
-            (untested, "outside"),
+            (above(&src, next, in_impl), "outside", vec![outside]),
+            (
+                above(&src, next, &format!("{seam}{rogue}")),
+                "`rogue`",
+                rogue_found,
+            ),
+            (untested.clone(), "no test module", untested_found.clone()),
+            (untested, "outside", untested_found),
+            (
+                format!("{src}\n#[cfg(test)]\nmod extra {{\n    fn x() {{}}\n    }}\n"),
+                "no column-0 close",
+                vec!["test module `extra` has no column-0 close".to_string()],
+            ),
         ];
         for name in ["probe_exit", "spawn_gh_resolved"] {
             let arm = "TreeGuard::arm(";
+            let alone = vec![unprepared(name)];
+            let with = |extra: String| vec![unprepared(name), extra];
             trips.extend([
-                (rename(&src, name, arm, "TreeGuard::arm_tree("), name),
-                (swap(&src, name, "guard.disarm();", ""), name),
-                (swap(&src, name, kill, ""), name),
-                (swap(&src, name, "TreeGuard::prepare(&mut cmd);", ""), name),
-                (hoist(&src, name, "guard.disarm();", arm), name),
-                (hoist(&src, name, arm, ".spawn()"), name),
+                (
+                    rename(&src, name, arm, "TreeGuard::arm_tree("),
+                    name,
+                    with(miscount(name, 1, 0)),
+                ),
+                (
+                    swap(&src, name, "guard.disarm();", ""),
+                    name,
+                    with(undisarmed(name)),
+                ),
+                (swap(&src, name, kill, ""), name, alone.clone()),
+                (
+                    swap(&src, name, "TreeGuard::prepare(&mut cmd);", ""),
+                    name,
+                    alone.clone(),
+                ),
+                (
+                    hoist(&src, name, "guard.disarm();", arm),
+                    name,
+                    with(undisarmed(name)),
+                ),
+                (hoist(&src, name, arm, ".spawn()"), name, alone),
                 // A removed statement kept alive by a comment line still trips.
                 (
                     swap(
@@ -4506,42 +5128,33 @@ mod tests {
                         "        // guard.disarm();\n",
                     ),
                     name,
+                    with(undisarmed(name)),
                 ),
             ]);
         }
-        for (text, mark) in &trips {
+        for (text, mark, want) in &trips {
             assert_ne!(text, &src, "the {mark} control must change the text");
-            let (found, _) = unarmed_spawns(text);
-            assert!(
-                found.iter().any(|v| v.contains(mark)),
-                "a control left no {mark} violation: {found:#?}"
-            );
+            assert_eq!(&unarmed_spawns(text).0, want, "the {mark} control");
         }
-        // One control per body rule, each tripping that rule's own message.
+        // One control per body rule, each tripping that rule's own message alone.
         for name in ["probe_exit", "spawn_gh_resolved"] {
             let arm = "TreeGuard::arm(";
-            let (spawns, disarm, moves, awaits) = (
-                format!("`{name}` spawns"),
-                format!("`{name}`'s disarm"),
-                format!("`{name}` moves or rebinds"),
-                format!("`{name}` awaits between"),
-            );
             let controls = [
                 (
                     above_line(&src, name, arm, "        tokio::task::yield_now().await;\n"),
-                    &awaits,
+                    awaited(name),
                 ),
                 (
                     above_line(&src, name, "guard.disarm();", "        settle().await?;\n"),
-                    &disarm,
+                    undisarmed(name),
                 ),
                 (
                     below(&src, name, arm, "        let _ = cmd.spawn();\n"),
-                    &spawns,
+                    miscount(name, 2, 1),
                 ),
                 (
                     below(&src, name, arm, "        let _ = TreeGuard::arm(&child);\n"),
-                    &spawns,
+                    miscount(name, 1, 2),
                 ),
                 (
                     swap(
@@ -4550,32 +5163,35 @@ mod tests {
                         "guard.disarm();",
                         "        if ok { guard.disarm(); }\n",
                     ),
-                    &disarm,
+                    undisarmed(name),
                 ),
                 (
                     below(&src, name, "guard.disarm();", "        guard.disarm();\n"),
-                    &disarm,
+                    undisarmed(name),
                 ),
                 (
                     below(&src, name, arm, "        let mut child = child;\n"),
-                    &moves,
+                    moved(name),
                 ),
-                (below(&src, name, arm, "        consume(child);\n"), &moves),
+                (
+                    below(&src, name, arm, "        consume(child);\n"),
+                    moved(name),
+                ),
             ];
-            for (text, mark) in &controls {
-                assert_ne!(text, &src, "the {mark} control must change the text");
-                let (found, _) = unarmed_spawns(text);
-                assert!(
-                    found.iter().any(|v| v.contains(mark.as_str())),
-                    "a control left no {mark} violation: {found:#?}"
+            for (text, want) in &controls {
+                assert_ne!(text, &src, "the {want} control must change the text");
+                assert_eq!(
+                    unarmed_spawns(text).0,
+                    [want.as_str()],
+                    "the {want} control"
                 );
             }
         }
 
         let gone = rename(&src, "probe_exit", "probe_exit(", "probe_exit_gone(");
-        assert_ne!(
+        assert_eq!(
             unarmed_spawns(&gone).1,
-            roster,
+            ["probe_exit_gone", "spawn_gh_resolved"],
             "a renamed fn must move the roster"
         );
 
@@ -4609,58 +5225,199 @@ mod tests {
 
     /// The stored-login probe's stdout is the user's token: gh_stored_login sends it to
     /// null in its one `.stdout(` call (a later one would win) and reaches the child only
-    /// through probe_exit, which sets no stdio. Matches these literal spellings only, over
-    /// whitespace-stripped bodies.
+    /// through probe_exit, which sets no stdio. Read as code in both fns, so a capture
+    /// spelled in a string literal or a comment never counts.
     #[test]
     fn the_stored_login_probe_never_captures_stdout() {
-        const CAPTURES: [&str; 9] = [
-            "Stdio::piped",
-            "Stdio::inherit",
-            ".output(",
-            "wait_with_output",
-            "child.stdout",
-            ".stdout.take(",
-            "spawn_gh_resolved(",
-            "exchange_with_stdin(",
-            "run_gh",
-        ];
-        let body = |name: &str| -> String {
-            crate::github::repo_meta::tests::wiring_body(include_str!("runner.rs"), name)
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect()
-        };
-        let holds = |login: &str, probe: &str| {
-            login.contains(".stdout(Stdio::null())")
-                && login.matches(".stdout(").count() == 1
-                && login.contains("probe_exit(")
-                && CAPTURES
+        let of = |name: &str| Scan::of_fn("github/runner.rs", include_str!("runner.rs"), name);
+        // Names the first capture `s` holds.
+        // A `stdout` field read of any base, or a stdout-named field or method on a `child`-named
+        // base, covers `child.stdout` and `.stdout.take(`.
+        // A `.stdout` field read by token shape is a Field node, refused by the field clause
+        // before any base read; any other stdout-named field or method read by token shape
+        // panics on its base read (none today), failing closed.
+        let captures = |s: &Scan| -> Result<(), String> {
+            for path in [
+                "Stdio::piped",
+                "Stdio::inherit",
+                "wait_with_output",
+                "run_gh",
+            ] {
+                if !s.idents(path).is_empty() {
+                    return Err(path.into());
+                }
+            }
+            if !s.methods("output").is_empty() {
+                return Err(".output(".into());
+            }
+            let on_child = || {
+                s.nodes()
+                    .filter(|n| n.name().starts_with("stdout"))
                     .iter()
-                    .all(|c| !login.contains(c) && !probe.contains(c))
-                && [".stdout(", ".stderr(", ".stdin("]
-                    .iter()
-                    .all(|c| !probe.contains(c))
+                    .any(|n| {
+                        let base = match n.kind() {
+                            Kind::Field => n.expr(),
+                            Kind::MethodCall => n.receiver(),
+                            _ => None,
+                        };
+                        base.is_some_and(|b| {
+                            matches!(b.kind(), Kind::Path | Kind::Field)
+                                && b.name().ends_with("child")
+                        })
+                    })
+            };
+            if !s.nodes().kind(Kind::Field).named("stdout").is_empty() || on_child() {
+                return Err("no `.stdout` field read".into());
+            }
+            for name in ["spawn_gh_resolved", "exchange_with_stdin"] {
+                if !s.reach(name).is_empty() {
+                    return Err(format!("{name}("));
+                }
+            }
+            Ok(())
         };
-        let (login, probe) = (body("gh_stored_login"), body("probe_exit"));
-        assert!(holds(&login, &probe), "{login}\n{probe}");
-
-        let piped = login.replace(".stdout(Stdio::null())", ".stdout(Stdio::piped())");
-        let routed = login.replace("probe_exit(", "spawn_gh_resolved(");
-        assert_ne!(piped, login);
-        assert_ne!(routed, login);
-        assert!(!holds(&piped, &probe), "a piped stdout must flip");
-        assert!(!holds(&routed, &probe), "a capturing runner must flip");
-        let set = format!("{probe}cmd.stdout(Stdio::null());");
-        assert!(!holds(&login, &set), "stdio set in probe_exit must flip");
-        let reset = format!("{login}cmd.stdout(sink);");
-        assert!(
-            !holds(&reset, &probe),
-            "a second stdout, which would win, must flip"
-        );
-        for capture in CAPTURES {
-            assert!(!holds(&format!("{login}{capture}"), &probe), "{capture}");
-            assert!(!holds(&login, &format!("{probe}{capture}")), "{capture}");
+        let pins = |login: &Scan, probe: &Scan| -> Result<(), String> {
+            let outs = login.methods("stdout");
+            if outs.len() != 1 || !outs.first().is_some_and(|o| o.args_are(&["Stdio::null()"])) {
+                return Err("null stdout".into());
+            }
+            if login.calls("probe_exit").is_empty() {
+                return Err("via probe_exit".into());
+            }
+            if ["stdout", "stderr", "stdin"]
+                .iter()
+                .any(|m| !probe.methods(m).is_empty())
+            {
+                return Err("probe sets no stdio".into());
+            }
+            captures(login)?;
+            captures(probe)
+        };
+        let (login, probe) = (of("gh_stored_login"), of("probe_exit"));
+        if let Err(clause) = pins(&login, &probe) {
+            panic!("{} / {}: {clause}", login.label(), probe.label());
         }
+        let (login_text, probe_text) = (open_text(&login), open_text(&probe));
+        // `edit` replaces the login's open text, or the probe's when `on_login` is false.
+        let flips_on = |on_login: bool, edit: &str, what: &str, clause: &str| {
+            let (scan, text) = if on_login {
+                (&login, &login_text)
+            } else {
+                (&probe, &probe_text)
+            };
+            let label = scan.label();
+            assert_ne!(edit, text.as_str(), "{label}: {what}");
+            let mutant = Scan::body(label, edit);
+            let got = if on_login {
+                pins(&mutant, &probe)
+            } else {
+                pins(&login, &mutant)
+            };
+            assert_eq!(
+                got.expect_err(&format!("{label}: {what} must flip")),
+                clause,
+                "{label}: {what}"
+            );
+        };
+        flips_on(
+            true,
+            &login_text.replace(".stdout(Stdio::null())", ".stdout(Stdio::piped())"),
+            "a piped stdout",
+            "null stdout",
+        );
+        flips_on(
+            true,
+            &login_text.replace("probe_exit(", "spawn_gh_resolved("),
+            "a capturing runner",
+            "via probe_exit",
+        );
+        flips_on(
+            false,
+            &appended(probe.label(), &probe_text, "cmd.stdout(Stdio::null())"),
+            "stdio set in probe_exit",
+            "probe sets no stdio",
+        );
+        flips_on(
+            true,
+            &appended(login.label(), &login_text, "cmd.stdout(sink)"),
+            "a second stdout, which would win",
+            "null stdout",
+        );
+        flips_on(
+            true,
+            &login_text.replacen(
+                "let Some(status) = probe_exit(",
+                "macro_rules! reset {\n        ($c:expr) => {\n            \
+                 $c.stdout(std::io::stdout());\n        };\n    }\n    \
+                 reset!(cmd);\n    let Some(status) = probe_exit(",
+                1,
+            ),
+            "a second stdout in a local macro",
+            "null stdout",
+        );
+        for (clause, stmt) in [
+            ("Stdio::piped", "let _ = Stdio::piped()"),
+            ("Stdio::inherit", "let _ = Stdio::inherit()"),
+            (".output(", "let _ = cmd.output()"),
+            ("wait_with_output", "let _ = child.wait_with_output()"),
+            ("no `.stdout` field read", "let _ = child.stdout"),
+            ("no `.stdout` field read", "let _ = cmd.stdout.take()"),
+            ("no `.stdout` field read", "let _ = other.stdout"),
+            ("no `.stdout` field read", "let _ = child.stdout_x()"),
+            ("no `.stdout` field read", "let _ = grandchild.stdout_x()"),
+            ("no `.stdout` field read", "let _ = child.stdout_handle"),
+            ("no `.stdout` field read", "let _ = self.child.stdout_x()"),
+            (
+                "no `.stdout` field read",
+                "let _ = matches!(child.stdout.take(), Some(_))",
+            ),
+            ("spawn_gh_resolved(", "spawn_gh_resolved(a)"),
+            ("exchange_with_stdin(", "exchange_with_stdin(a)"),
+            ("run_gh", "run_gh_anything(a)"),
+            ("spawn_gh_resolved(", "x.spawn_gh_resolved(a)"),
+        ] {
+            flips_on(
+                true,
+                &appended(login.label(), &login_text, stmt),
+                stmt,
+                clause,
+            );
+            flips_on(
+                false,
+                &appended(probe.label(), &probe_text, stmt),
+                stmt,
+                clause,
+            );
+        }
+        for stmt in ["cmd.stderr(x)", "cmd.stdin(x)"] {
+            flips_on(
+                false,
+                &appended(probe.label(), &probe_text, stmt),
+                stmt,
+                "probe sets no stdio",
+            );
+        }
+        // Neither a stdout method off a child() call nor one on another base is a capture.
+        for stmt in ["let _ = x.child().stdout_x()", "let _ = other.stdout_x()"] {
+            let kept = appended(login.label(), &login_text, stmt);
+            assert_eq!(
+                pins(&Scan::body(login.label(), &kept), &probe),
+                Ok(()),
+                "{}: {stmt}",
+                login.label()
+            );
+        }
+        let decoy = appended(
+            login.label(),
+            &login_text,
+            "let _ = \"Stdio::piped() cmd.output() child.stdout run_gh(x) exchange_with_stdin(x)\"",
+        );
+        assert_eq!(
+            pins(&Scan::body(login.label(), &decoy), &probe),
+            Ok(()),
+            "{}: a literal decoy",
+            login.label()
+        );
     }
 
     fn tree_dir(prefix: &str) -> tempfile::TempDir {

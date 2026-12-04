@@ -8761,11 +8761,31 @@ mod child_env_tests {
             "    if let Ok(h) = tokio::runtime::Handle::try_current() {\n        h.spawn(prime_shell_path());\n    }\n    let _ = (\n        &SHELL_RETRY_STAMP,",
             1,
         );
-        let bad = reprime_seam_violations(&bare_spawn);
-        assert_eq!(bad.len(), 1, "{bad:?}");
-        assert!(
-            bad[0].starts_with("wrapper body is not the seam call"),
-            "{bad:?}"
+        assert_eq!(
+            reprime_seam_violations(&bare_spawn),
+            [concat!(
+                "wrapper body is not the seam call: ",
+                "ifletOk(h)=tokio::runtime::Handle::try_current(){h.spawn(prime_shell_path());}",
+                "let_=(&SHELL_RETRY_STAMP,shell_capture_in_flight(),",
+                "tokio::runtime::Handle::try_current().ok(),Instant::now(),prime_shell_path,);",
+            )]
+        );
+        // Each header renamed everywhere, so the test's own needles can't stand in for it.
+        let no_wrapper = src.replace("fn reprime_shell_path_if_due() {", "fn reprime_other() {");
+        assert_eq!(
+            reprime_seam_violations(&no_wrapper),
+            ["no reprime_shell_path_if_due"]
+        );
+        let no_seam = src.replace("fn reprime_if_due<", "fn reprime_other<");
+        assert_eq!(reprime_seam_violations(&no_seam), ["no reprime_if_due"]);
+        let twice = src.replacen(
+            guard_then_unlock,
+            &format!("{guard_then_unlock}    drop(stamp);\n"),
+            1,
+        );
+        assert_eq!(
+            reprime_seam_violations(&twice),
+            ["drop(stamp) appears 2 times"]
         );
     }
 
@@ -8912,6 +8932,7 @@ mod child_env_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_scan::{first_failing, spliced};
 
     /// Whether a parser's returned event ends the run: the parsers return
     /// `Done`/`Error` on exactly the lines that are terminal.
@@ -14345,37 +14366,49 @@ opencode/x-preview-f-free
                     if !is_alias_key(key) {
                         continue;
                     }
+                    let owner = key
+                        .strip_suffix(" *")
+                        .map_or_else(|| key.replacen("?*", "*", 1), str::to_string);
                     if let Some(id) = key.strip_suffix(" *") {
                         // A `?` alias in its place admits a custom id, so it must fail.
                         let question = format!("{}?", &id[..id.len() - 1]);
-                        assert!(!alias_overreach(&question, id).is_empty(), "{question}");
+                        let custom = match id {
+                            "read" => "real",
+                            "grep" => "grey",
+                            "glob" => "glow",
+                            _ => "lisp",
+                        };
+                        assert_eq!(alias_overreach(&question, id), [custom], "{question}");
                         let mut swapped = entries.clone();
-                        swapped[i].0 = question;
-                        assert!(
-                            !pin_alias_violations(&rebuild(&swapped)).is_empty(),
-                            "{} in place of {key} must fail: {out}",
-                            swapped[i].0
+                        swapped[i].0 = question.clone();
+                        assert_eq!(
+                            pin_alias_violations(&rebuild(&swapped)),
+                            [format!("{owner}: no {key}"), format!("stray {question}")],
+                            "{question} in place of {key} must fail: {out}"
                         );
                     }
                     let mut dropped = entries.clone();
                     dropped.remove(i);
-                    assert!(
-                        !pin_alias_violations(&rebuild(&dropped)).is_empty(),
+                    assert_eq!(
+                        pin_alias_violations(&rebuild(&dropped)),
+                        [format!("{owner}: no {key}")],
                         "dropping {key} must fail: {out}"
                     );
                     let mut hoisted = entries.clone();
                     let alias = hoisted.remove(i);
                     hoisted.insert(0, alias);
-                    assert!(
-                        !pin_alias_violations(&rebuild(&hoisted)).is_empty(),
+                    assert_eq!(
+                        pin_alias_violations(&rebuild(&hoisted)),
+                        [format!("{key} precedes `*` or {owner}")],
                         "{key} ahead of `*` must fail: {out}"
                     );
                     if key.ends_with("_?*") {
                         let mut sunk = entries.clone();
                         let alias = sunk.remove(i);
                         sunk.push(alias);
-                        assert!(
-                            !pin_alias_violations(&rebuild(&sunk)).is_empty(),
+                        assert_eq!(
+                            pin_alias_violations(&rebuild(&sunk)),
+                            [format!("{key} follows the tail")],
                             "{key} after the tail must fail: {out}"
                         );
                     }
@@ -15153,7 +15186,15 @@ opencode/x-preview-f-free
                     bad.push("5: an await sits between the last reap and the decision".into());
                 }
             }
-            _ => bad.push(format!("5: a step is missing: {at:?}")),
+            _ => {
+                let steps = ["reap", "forced", "decision", "kill", "rm", "stderr join"];
+                let missing: Vec<&str> = steps
+                    .into_iter()
+                    .zip(at)
+                    .filter_map(|(step, found)| found.is_none().then_some(step))
+                    .collect();
+                bad.push(format!("5: a step is missing: {missing:?}"));
+            }
         }
         let after_spawn = body
             .find("cmd.spawn()")
@@ -15215,51 +15256,70 @@ opencode/x-preview-f-free
             );
             body.replacen(needle, with, 1)
         };
-        let breaks = |mutated: &str, rule: &str| {
-            let bad = run_tree_wiring_violations(mutated);
-            assert!(
-                bad.len() == 1 && bad[0].starts_with(rule),
-                "expected one violation of rule {rule}: {bad:?}"
-            );
+        // Each control's whole violation list, one message per broken rule.
+        let breaks = |mutated: &str, want: &str| {
+            assert_eq!(run_tree_wiring_violations(mutated), [want]);
         };
-        breaks(&mutate("||grace_expired;", ";"), "2");
+        breaks(
+            &mutate("||grace_expired;", ";"),
+            "2: forced is not cancelled || timed_out || grace_expired: letforced=cancelled||timed_out;",
+        );
         let grace = sole_statement(&body, "letgrace_expired=").expect("the grace statement");
-        breaks(&mutate(grace, &grace.replace(".is_err()", ".is_ok()")), "1");
+        let is_ok = concat!(
+            "1: grace_expired is not the bounded wait's result: letgrace_expired=",
+            "!group_killed&&tokio::time::timeout(CHILD_EXIT_GRACE,child.wait()).await.is_ok();",
+        );
+        breaks(
+            &mutate(grace, &grace.replace(".is_err()", ".is_ok()")),
+            is_ok,
+        );
         // Dropping the bounded wait altogether also drops one of rule 7's awaits.
-        let unbounded = run_tree_wiring_violations(&mutate(grace, "letgrace_expired=false;"));
-        let rules: Vec<char> = unbounded.iter().filter_map(|v| v.chars().next()).collect();
-        assert_eq!(rules, ['1', '7'], "{unbounded:?}");
+        assert_eq!(
+            run_tree_wiring_violations(&mutate(grace, "letgrace_expired=false;")),
+            [
+                "1: grace_expired is not the bounded wait's result: letgrace_expired=false;",
+                "7: 3 awaits from group_killed to the last reap, expected 4",
+            ]
+        );
         breaks(
             &mutate("letreaped=child.id().is_none();", "letreaped=true;"),
-            "3",
+            "3: reaped is not asked of the child: letreaped=true;",
         );
         breaks(
             &mutate("letforced=", "tokio::task::yield_now().await;letforced="),
-            "5",
+            "5: an await sits between the last reap and the decision",
         );
         // The decision moved to directly after the container removal, before the join.
         let end = "else{tree.kill();}";
         let from = body.find("letforced=").expect("the decision's start");
         let to = body.find(end).expect("the decision's end") + end.len();
-        let lifted = format!("{}{}", &body[..from], &body[to..]);
+        let lifted = spliced(&body, from..to, "");
         let join = lifted.find("letstderr_text=").expect("the stderr join");
-        let moved = format!("{}{}{}", &lifted[..join], &body[from..to], &lifted[join..]);
-        breaks(&moved, "5");
+        let moved = spliced(&lifted, join..join, &body[from..to]);
+        breaks(
+            &moved,
+            "5: the order is not reap, forced, decision, kill, rm, stderr join",
+        );
+        let unarmed = concat!(
+            "6: the spawn is not followed by the arm: tokio::task::yield_now().await;",
+            "lettree=crate::proc_tree::TreeGuard::arm(&child);",
+        );
         breaks(
             &mutate("lettree=", "tokio::task::yield_now().await;lettree="),
-            "6",
+            unarmed,
         );
         let yield_now = "tokio::task::yield_now().await;";
+        let five = "7: 5 awaits from group_killed to the last reap, expected 4";
         breaks(
             &mutate("ifgrace_expired{", &format!("{yield_now}ifgrace_expired{{")),
-            "7",
+            five,
         );
         breaks(
             &mutate(
                 "letgrace_expired=",
                 &format!("{yield_now}letgrace_expired="),
             ),
-            "7",
+            five,
         );
         let kill = "kill_process_tree(&mutchild,&tree);break;}";
         for (arm, flag) in [
@@ -15267,23 +15327,84 @@ opencode/x-preview-f-free
             ("_=cancel.notified()=>{", "cancelled=true;"),
         ] {
             let whole = format!("{arm}{flag}{kill}");
-            breaks(&mutate(&whole, &format!("{arm}{kill}")), "8");
-            breaks(&mutate(&whole, &format!("{arm}{flag}break;}}")), "8");
+            let rule = format!("8: the `{arm}` arm does not set its flag and kill");
+            breaks(&mutate(&whole, &format!("{arm}{kill}")), &rule);
+            breaks(&mutate(&whole, &format!("{arm}{flag}break;}}")), &rule);
         }
         breaks(
             &mutate("iftree_guard_disarms(", "if!tree_guard_disarms("),
-            "4",
+            &format!("4: 1 decision calls, expected one `{DECISION}`"),
         );
         breaks(
             &mutate(
                 "ifgrace_expired{kill_process_tree(&mutchild,&tree);",
                 "ifgrace_expired{",
             ),
-            "9",
+            "9: an expired grace does not kill the tree, then reap",
         );
         breaks(
             &mutate("ifforced{iflet", "ifcancelled||timed_out{iflet"),
-            "10",
+            "10: a forced end does not remove the session container",
+        );
+        let reaped = "letreaped=child.id().is_none();";
+        breaks(
+            &mutate(reaped, &format!("{reaped}{reaped}")),
+            "3: 2 statements start `letreaped=`",
+        );
+        // The statement moved past the body's last `;`.
+        breaks(
+            &format!("{};letreaped=", mutate(reaped, "")),
+            "3: `letreaped=` has no `;`",
+        );
+        // Rules 1 and 2 read their statements through the same `sole_statement`; the grace
+        // statement holds an await, so a copy or a move of it also breaks rule 7's count.
+        let forced = sole_statement(&body, "letforced=").expect("the forced statement");
+        assert_eq!(
+            run_tree_wiring_violations(&mutate(grace, &format!("{grace}{grace}"))),
+            [
+                "1: 2 statements start `letgrace_expired=`",
+                "7: 5 awaits from group_killed to the last reap, expected 4",
+            ],
+        );
+        assert_eq!(
+            run_tree_wiring_violations(&format!("{};letgrace_expired=", mutate(grace, ""))),
+            [
+                "1: `letgrace_expired=` has no `;`",
+                "7: 3 awaits from group_killed to the last reap, expected 4",
+            ],
+        );
+        breaks(
+            &mutate(forced, &format!("{forced}{forced}")),
+            "2: 2 statements start `letforced=`",
+        );
+        assert_eq!(
+            run_tree_wiring_violations(&format!("{};letforced=", mutate(forced, ""))),
+            [
+                "2: `letforced=` has no `;`",
+                "5: the order is not reap, forced, decision, kill, rm, stderr join",
+            ],
+        );
+        breaks(
+            &mutate("&mutstderr_task", "&mutstderr_other"),
+            "5: a step is missing: [\"stderr join\"]",
+        );
+        breaks(
+            &mutate("cmd.spawn()", "cmd.launch()"),
+            "6: no `cmd.spawn()` followed by `?;`",
+        );
+        breaks(
+            &body.replace("letgroup_killed=", "letgroup_kill="),
+            "7: no group_killed before the last reap: None",
+        );
+    }
+
+    /// Asserts that a string pin's first failing clause is exactly `clause`.
+    #[track_caller]
+    fn fails_on(got: Result<(), String>, clause: &str, what: &str) {
+        assert_eq!(
+            got,
+            Err(clause.to_string()),
+            "{what} must fail on its clause"
         );
     }
 
@@ -15296,22 +15417,44 @@ opencode/x-preview-f-free
         let body = stripped_fn_body(include_str!("agent.rs"), "async fn capture_tree(")
             .expect("capture_tree's body");
         let pinned = |b: &str| {
-            b.ends_with(CAPTURE_FORCED_END) && b.matches("tree_guard_disarms(").count() == 1
+            first_failing(&[
+                (
+                    b.ends_with(CAPTURE_FORCED_END),
+                    "the forced end closing the body",
+                ),
+                (
+                    b.matches("tree_guard_disarms(").count() == 1,
+                    "one `tree_guard_disarms` decision",
+                ),
+            ])
         };
-        assert!(pinned(&body), "{body}");
+        assert_eq!(pinned(&body), Ok(()), "{body}");
         let decision =
             "iftree_guard_disarms(cfg!(unix),child.id().is_none(),true,true){tree.disarm();}";
-        for mutant in [
-            body.replacen(decision, "", 1),
-            body.replacen(
-                decision,
-                &format!("tokio::task::yield_now().await;{decision}"),
-                1,
+        for (mutant, clause) in [
+            (
+                body.replacen(decision, "", 1),
+                "the forced end closing the body",
             ),
-            body.replacen("child.id().is_none()", "true", 1),
+            (
+                body.replacen(
+                    decision,
+                    &format!("tokio::task::yield_now().await;{decision}"),
+                    1,
+                ),
+                "the forced end closing the body",
+            ),
+            (
+                body.replacen("child.id().is_none()", "true", 1),
+                "the forced end closing the body",
+            ),
+            (
+                format!("{decision}{body}"),
+                "one `tree_guard_disarms` decision",
+            ),
         ] {
             assert_ne!(mutant, body);
-            assert!(!pinned(&mutant), "{mutant}");
+            fails_on(pinned(&mutant), clause, &mutant);
         }
     }
 
@@ -15327,24 +15470,35 @@ opencode/x-preview-f-free
         let body = stripped_fn_body(include_str!("agent.rs"), "pub async fn agent_session(")
             .expect("agent_session's body");
         let opening = format!("{SESSION_ID_CHECK}{RUN_ID_CHECK}{RUN_ID_REGISTER}");
+        const OPENING: &str = "both id checks, then the run id's registration, opening the body";
+        const ONE: &str = "one `AgentCancelGuard::register` call";
         let pinned = |b: &str| {
-            b.starts_with(&opening) && b.matches("AgentCancelGuard::register(").count() == 1
+            first_failing(&[
+                (b.starts_with(&opening), OPENING),
+                (b.matches("AgentCancelGuard::register(").count() == 1, ONE),
+            ])
         };
-        assert!(pinned(&body), "{body}");
+        assert_eq!(pinned(&body), Ok(()), "{body}");
         let session_register = RUN_ID_REGISTER.replace("&run_id", "&session_id");
-        for mutant in [
-            body.replacen(RUN_ID_REGISTER, &session_register, 1),
-            body.replacen(RUN_ID_CHECK, "", 1),
-            body.replacen(SESSION_ID_CHECK, "", 1),
-            body.replacen(
-                &format!("{RUN_ID_CHECK}{RUN_ID_REGISTER}"),
-                &format!("{RUN_ID_REGISTER}{RUN_ID_CHECK}"),
-                1,
+        for (mutant, clause) in [
+            (
+                body.replacen(RUN_ID_REGISTER, &session_register, 1),
+                OPENING,
             ),
-            format!("{body}{session_register}"),
+            (body.replacen(RUN_ID_CHECK, "", 1), OPENING),
+            (body.replacen(SESSION_ID_CHECK, "", 1), OPENING),
+            (
+                body.replacen(
+                    &format!("{RUN_ID_CHECK}{RUN_ID_REGISTER}"),
+                    &format!("{RUN_ID_REGISTER}{RUN_ID_CHECK}"),
+                    1,
+                ),
+                OPENING,
+            ),
+            (format!("{body}{session_register}"), ONE),
         ] {
             assert_ne!(mutant, body);
-            assert!(!pinned(&mutant), "{mutant}");
+            fails_on(pinned(&mutant), clause, &mutant);
         }
     }
 
@@ -15419,41 +15573,87 @@ opencode/x-preview-f-free
     fn container_turns_wait_for_the_session_container() {
         let body = stripped_fn_body(include_str!("agent.rs"), "pub async fn agent_session(")
             .expect("agent_session's body");
+        const WAIT: &str = "the named container wait";
+        const PARENT: &str = "the `..` refusal";
+        const DISPATCH: &str = "the opencode container dispatch";
+        const ONE_WAIT: &str = "one named container wait";
+        const ONE_CALL: &str = "one `wait_for_session_container` call";
+        const ONE_HOLD: &str = "one `_container_hold` mention";
+        const AFTER_PARENT: &str = "the wait after the `..` refusal";
+        const BEFORE_DISPATCH: &str = "the wait ahead of the opencode dispatch";
         let pinned = |b: &str| {
-            let (Some(at), Some(parent), Some(dispatch)) = (
-                b.find(CONTAINER_WAIT),
-                b.find("std::path::Component::ParentDir"),
-                b.find(OPENCODE_CONTAINER_DISPATCH),
-            ) else {
-                return false;
+            let Some(at) = b.find(CONTAINER_WAIT) else {
+                return Err(WAIT.to_string());
             };
-            b.matches(CONTAINER_WAIT).count() == 1
-                && b.matches("wait_for_session_container(").count() == 1
-                && b.matches("_container_hold").count() == 1
-                && parent < at
-                && at < dispatch
+            let Some(parent) = b.find("std::path::Component::ParentDir") else {
+                return Err(PARENT.to_string());
+            };
+            let Some(dispatch) = b.find(OPENCODE_CONTAINER_DISPATCH) else {
+                return Err(DISPATCH.to_string());
+            };
+            first_failing(&[
+                (b.matches(CONTAINER_WAIT).count() == 1, ONE_WAIT),
+                (
+                    b.matches("wait_for_session_container(").count() == 1,
+                    ONE_CALL,
+                ),
+                (b.matches("_container_hold").count() == 1, ONE_HOLD),
+                (parent < at, AFTER_PARENT),
+                (at < dispatch, BEFORE_DISPATCH),
+            ])
         };
-        assert!(pinned(&body), "{body}");
+        assert_eq!(pinned(&body), Ok(()), "{body}");
         let seed = "lethome=crate::agent_sandbox::seed_session_home(";
         let host = "letbinary=matchopencode_v1_binary";
         assert!(body.contains(seed) && body.contains(host));
-        for mutant in [
-            body.replacen(CONTAINER_WAIT, "", 1).replacen(
-                seed,
-                &format!("{CONTAINER_WAIT}{seed}"),
-                1,
+        let lifted = body.replacen(CONTAINER_WAIT, "", 1);
+        for (mutant, clause) in [
+            (
+                lifted.replacen(seed, &format!("{CONTAINER_WAIT}{seed}"), 1),
+                BEFORE_DISPATCH,
             ),
-            body.replacen("letSome(_container_hold)=", "letSome(_)=", 1),
-            body.replacen(
-                CONTAINER_WAIT,
-                &format!("{CONTAINER_WAIT}drop(_container_hold);"),
-                1,
+            // The hold's name is part of the wait's text, so an unnamed hold is no wait.
+            (
+                body.replacen("letSome(_container_hold)=", "letSome(_)=", 1),
+                WAIT,
             ),
-            body.replacen(CONTAINER_WAIT, "", 1),
-            body.replacen(host, &format!("{CONTAINER_WAIT}{host}"), 1),
+            (
+                body.replacen(
+                    CONTAINER_WAIT,
+                    &format!("{CONTAINER_WAIT}drop(_container_hold);"),
+                    1,
+                ),
+                ONE_HOLD,
+            ),
+            (lifted.clone(), WAIT),
+            (
+                body.replacen(host, &format!("{CONTAINER_WAIT}{host}"), 1),
+                ONE_WAIT,
+            ),
+            (
+                body.replacen(
+                    "std::path::Component::ParentDir",
+                    "std::path::Component::CurDir",
+                    1,
+                ),
+                PARENT,
+            ),
+            (
+                body.replacen(
+                    OPENCODE_CONTAINER_DISPATCH,
+                    "ifkind==AgentKind::Other{returnBox::pin(opencode2_container_session(",
+                    1,
+                ),
+                DISPATCH,
+            ),
+            (
+                format!("{body}wait_for_session_container(&state,&id,&notify).await;"),
+                ONE_CALL,
+            ),
+            (format!("{CONTAINER_WAIT}{lifted}"), AFTER_PARENT),
         ] {
             assert_ne!(mutant, body);
-            assert!(!pinned(&mutant), "{mutant}");
+            fails_on(pinned(&mutant), clause, &mutant);
         }
     }
 
@@ -15464,31 +15664,57 @@ opencode/x-preview-f-free
     fn fresh_session_prompts_join_through_turn_one_prompt() {
         let src = include_str!("agent.rs");
         let join = "format!(\"{system_prompt}\\n\\n";
-        for (head, calls) in [
-            ("pub async fn agent_session(", 3),
-            ("async fn opencode2_host_session(", 1),
-            ("async fn opencode2_container_session(", 1),
+        for (head, calls, want) in [
+            (
+                "pub async fn agent_session(",
+                3,
+                "3 `turn_one_prompt` call(s)",
+            ),
+            (
+                "async fn opencode2_host_session(",
+                1,
+                "1 `turn_one_prompt` call(s)",
+            ),
+            (
+                "async fn opencode2_container_session(",
+                1,
+                "1 `turn_one_prompt` call(s)",
+            ),
         ] {
-            let pinned =
-                |b: &str| b.matches("turn_one_prompt(").count() == calls && !b.contains(join);
+            let count = format!("{calls} `turn_one_prompt` call(s)");
+            let pinned = |b: &str| {
+                if b.matches("turn_one_prompt(").count() != calls {
+                    return Err(count.clone());
+                }
+                first_failing(&[(!b.contains(join), "no `format!` join of the system prompt")])
+            };
             let body = stripped_fn_body(src, head).expect(head);
-            assert!(pinned(&body), "{head}: {body}");
-            for mutant in [
+            assert_eq!(pinned(&body), Ok(()), "{head}: {body}");
+            for (mutant, clause) in [
                 // One call swapped for the bare user prompt.
-                {
-                    let at = body.find("turn_one_prompt(").expect(head);
-                    let end = at + body[at..].find(')').expect(head) + 1;
-                    format!("{}user_prompt{}", &body[..at], &body[end..])
-                },
-                body.replacen(
-                    "turn_one_prompt(",
-                    "format!(\"{system_prompt}\\n\\n{}{}\",",
-                    1,
+                (
+                    {
+                        let at = body.find("turn_one_prompt(").expect(head);
+                        let end = at + body[at..].find(')').expect(head) + 1;
+                        spliced(&body, at..end, "user_prompt")
+                    },
+                    want,
                 ),
-                format!("{body}{join}{{x}}\")"),
+                (
+                    body.replacen(
+                        "turn_one_prompt(",
+                        "format!(\"{system_prompt}\\n\\n{}{}\",",
+                        1,
+                    ),
+                    want,
+                ),
+                (
+                    format!("{body}{join}{{x}}\")"),
+                    "no `format!` join of the system prompt",
+                ),
             ] {
                 assert_ne!(mutant, body);
-                assert!(!pinned(&mutant), "{head}: {mutant}");
+                fails_on(pinned(&mutant), clause, &format!("{head}: {mutant}"));
             }
         }
     }
@@ -15508,51 +15734,90 @@ opencode/x-preview-f-free
         let body = stripped_fn_body(include_str!("agent.rs"), "pub async fn agent_session(")
             .expect("agent_session's body");
         let block = format!("iffresh_start{{{FRESH_CANCEL}{FRESH_NOTE}}}");
+        const INNER: &str = "let(inner,stdin_text)";
+        const ENV: &str = "lethost_extra_env";
         let pinned = |b: &str| {
-            let (
-                Some(rebind),
-                Some(start),
-                Some(again),
-                Some(inner),
-                Some(env),
-                Some(at),
-                Some(spawn),
-            ) = (
-                b.find(RESTART_REBIND_TEXT),
-                b.find(FRESH_START),
-                b.find(FRESH_REBIND),
-                b.find("let(inner,stdin_text)"),
-                b.find("lethost_extra_env"),
-                b.find(&block),
-                b.rfind("stream_agent("),
-            )
-            else {
-                return false;
+            let mut at = Vec::new();
+            for (found, clause) in [
+                (b.find(RESTART_REBIND_TEXT), "the 1.x restart rebinding"),
+                (b.find(FRESH_START), "the fresh-start decision"),
+                (b.find(FRESH_REBIND), "the resume rebinding on it"),
+                (b.find(INNER), "the argv build"),
+                (b.find(ENV), "the host env"),
+                (b.find(&block), "the cancel-checked note"),
+                (b.rfind("stream_agent("), "a spawn"),
+            ] {
+                let Some(found) = found else {
+                    return Err(clause.to_string());
+                };
+                at.push(found);
+            }
+            let [rebind, start, again, inner, env, note, spawn] = at[..] else {
+                unreachable!("seven positions");
             };
-            b.matches(FRESH_START).count() == 1
-                && b.matches(FRESH_REBIND).count() == 1
-                && b.matches(&block).count() == 1
-                && rebind < start
-                && start < again
-                && again < inner
-                && env < at
-                && at < spawn
+            first_failing(&[
+                (
+                    b.matches(FRESH_START).count() == 1,
+                    "one fresh-start decision",
+                ),
+                (b.matches(FRESH_REBIND).count() == 1, "one resume rebinding"),
+                (b.matches(&block).count() == 1, "one cancel-checked note"),
+                (rebind < start, "the decision after the restart rebinding"),
+                (start < again, "the resume rebinding after the decision"),
+                (again < inner, "the resume rebinding ahead of the argv"),
+                (env < note, "the note after the host env"),
+                (note < spawn, "the note ahead of the spawn"),
+            ])
         };
-        assert!(pinned(&body), "{body}");
+        assert_eq!(pinned(&body), Ok(()), "{body}");
         let host = "letbinary=matchopencode_v1_binary";
         assert!(body.contains(host));
-        for mutant in [
-            body.replacen(&block, "", 1)
-                .replacen(host, &format!("{block}{host}"), 1),
-            body.replacen(FRESH_CANCEL, "", 1),
-            body.replacen(FRESH_START, "", 1).replacen(
-                RESTART_REBIND_TEXT,
-                &format!("{FRESH_START}{RESTART_REBIND_TEXT}"),
-                1,
+        let without = |text: &str| body.replacen(text, "", 1);
+        for (mutant, clause) in [
+            (
+                without(&block).replacen(host, &format!("{block}{host}"), 1),
+                "the note after the host env",
+            ),
+            (without(FRESH_CANCEL), "the cancel-checked note"),
+            (
+                without(FRESH_START).replacen(
+                    RESTART_REBIND_TEXT,
+                    &format!("{FRESH_START}{RESTART_REBIND_TEXT}"),
+                    1,
+                ),
+                "the decision after the restart rebinding",
+            ),
+            (without(RESTART_REBIND_TEXT), "the 1.x restart rebinding"),
+            (without(FRESH_START), "the fresh-start decision"),
+            (without(FRESH_REBIND), "the resume rebinding on it"),
+            (
+                body.replacen(INNER, "let(outer,stdin_text)", 1),
+                "the argv build",
+            ),
+            (body.replacen(ENV, "lethost_env", 1), "the host env"),
+            (body.replace("stream_agent(", "other_agent("), "a spawn"),
+            (format!("{body}{FRESH_START}"), "one fresh-start decision"),
+            (format!("{body}{FRESH_REBIND}"), "one resume rebinding"),
+            (format!("{body}{block}"), "one cancel-checked note"),
+            (
+                without(FRESH_REBIND).replacen(
+                    FRESH_START,
+                    &format!("{FRESH_REBIND}{FRESH_START}"),
+                    1,
+                ),
+                "the resume rebinding after the decision",
+            ),
+            (
+                without(FRESH_REBIND).replacen(INNER, &format!("{INNER}{FRESH_REBIND}"), 1),
+                "the resume rebinding ahead of the argv",
+            ),
+            (
+                format!("{}{block}", without(&block)),
+                "the note ahead of the spawn",
             ),
         ] {
             assert_ne!(mutant, body);
-            assert!(!pinned(&mutant), "{mutant}");
+            fails_on(pinned(&mutant), clause, &mutant);
         }
     }
 
@@ -15568,14 +15833,25 @@ opencode/x-preview-f-free
     const KILL_TREE_BODY: &str = "#[cfg(not(windows))]let_=tree;letSome(pid)=child.id()else{let_=child.start_kill();return;};#[cfg(windows)]{iftree.is_armed(){tree.terminate();}else{usestd::os::windows::process::CommandExt;let_=std::process::Command::new(\"taskkill\").args([\"/F\",\"/T\",\"/PID\",&pid.to_string()]).creation_flags(0x0800_0000)//CREATE_NO_WINDOW.spawn();}}#[cfg(unix)]crate::proc_tree::kill_process_group(pid);let_=child.start_kill();";
     const KILL_LEADER: &str = "let_=child.start_kill();";
 
-    /// An equality pin over the whole body, so it needs no mutation controls (there is no
-    /// scanner to evade); the asserts on the const's own text keep an update from dropping
-    /// an effect.
+    /// An equality pin over the whole body, one clause with one control (there is no scanner
+    /// to evade); the asserts on the const's own text keep an update from dropping an effect.
     #[test]
     fn run_tree_kill_wiring_is_pinned() {
         let body = kill_process_tree_body(include_str!("agent.rs")).expect("its body");
+        let pinned = |body: &str| -> Result<(), String> {
+            if body != KILL_TREE_BODY {
+                return Err("kill_process_tree's body as KILL_TREE_BODY spells it".into());
+            }
+            Ok(())
+        };
+        fails_on(
+            pinned(&body.replacen(KILL_LEADER, "", 1)),
+            "kill_process_tree's body as KILL_TREE_BODY spells it",
+            "a dropped leader kill",
+        );
         assert_eq!(
-            body, KILL_TREE_BODY,
+            pinned(&body),
+            Ok(()),
             "kill_process_tree changed: before updating KILL_TREE_BODY, re-check that an armed \
              Windows guard terminates the job and an unarmed one spawns `taskkill /F /T /PID`, \
              that the unix group kill sits under `#[cfg(unix)]`, and that the leader's direct \
@@ -15649,6 +15925,16 @@ opencode/x-preview-f-free
         calls
     }
 
+    /// Each production `stream_agent` call's fn and run kind, in source order.
+    const RUN_KINDS: [&str; 6] = [
+        "agent_review:true",
+        "agent_session:false",
+        "agent_session:false",
+        "opencode2_review:true",
+        "opencode2_host_session:false",
+        "opencode2_container_session:false",
+    ];
+
     /// stream_agent's run-kind argument (its eleventh) at each production call: reviews
     /// kill the tree at every exit, sessions keep it on a clean end. A flip keeps every
     /// process test green, since those call stream_agent directly. The bare name appears
@@ -15662,14 +15948,7 @@ opencode/x-preview-f-free
                 format!("{caller}:{kind}")
             })
             .collect();
-        let expected = [
-            "agent_review:true",
-            "agent_session:false",
-            "agent_session:false",
-            "opencode2_review:true",
-            "opencode2_host_session:false",
-            "opencode2_container_session:false",
-        ];
+        let expected = RUN_KINDS;
         if found != expected {
             bad.push(format!(
                 "the run kinds are {found:?}, expected {expected:?}"
@@ -15706,22 +15985,46 @@ opencode/x-preview-f-free
             } else {
                 "true"
             };
-            let text = format!("{}{flipped}{}", &text[..span.start], &text[span.end..]);
-            let bad = run_kind_violations(&text);
-            assert_eq!(bad.len(), 1, "flipping call {n} in {caller}: {bad:?}");
+            let text = spliced(&text, span.start..span.end, flipped);
+            let mut found = RUN_KINDS.map(String::from).to_vec();
+            found[n] = format!("{caller}:{flipped}");
+            assert_eq!(
+                run_kind_violations(&text),
+                [format!(
+                    "the run kinds are {found:?}, expected {RUN_KINDS:?}"
+                )],
+                "flipping call {n} in {caller}"
+            );
         }
+        let named = |times: usize| {
+            format!("`stream_agent` is named {times} times, not in its definition and 6 calls only")
+        };
         // An added or dropped call also moves the name count.
         let extra = format!("{text}\nfn extra() {{\n    stream_agent(a, b, c, d, e, f, g, h, i, None, false, j, k);\n}}\n");
-        assert_eq!(run_kind_violations(&extra).len(), 2, "an extra call");
+        let mut found = RUN_KINDS.map(String::from).to_vec();
+        found.push("extra:false".into());
+        assert_eq!(
+            run_kind_violations(&extra),
+            [
+                format!("the run kinds are {found:?}, expected {RUN_KINDS:?}"),
+                named(8)
+            ],
+            "an extra call"
+        );
         let missing = text.replacen("return stream_agent(", "return other_agent(", 1);
         assert_ne!(missing, text);
-        assert_eq!(run_kind_violations(&missing).len(), 2, "a missing call");
-        let alias = format!("{text}\nfn extra() {{\n    let run = stream_agent;\n}}\n");
-        let bad = run_kind_violations(&alias);
-        assert!(
-            bad.len() == 1 && bad[0].starts_with("`stream_agent` is named 8 times"),
-            "an alias: {bad:?}"
+        let mut found = RUN_KINDS.map(String::from).to_vec();
+        found.remove(1);
+        assert_eq!(
+            run_kind_violations(&missing),
+            [
+                format!("the run kinds are {found:?}, expected {RUN_KINDS:?}"),
+                named(6)
+            ],
+            "a missing call"
         );
+        let alias = format!("{text}\nfn extra() {{\n    let run = stream_agent;\n}}\n");
+        assert_eq!(run_kind_violations(&alias), [named(8)], "an alias");
     }
 
     #[test]
@@ -15978,6 +16281,7 @@ mod login_shell_tests {
         LOGIN_SHELL_CACHE_CAP,
     };
     use crate::proc_tree::test_support::HANG_GUARD;
+    use crate::source_scan::spliced;
 
     /// Breaches of the probe's guard shape in `src` (this file's text). Each body is
     /// found by its header at a line start, so the indented test text never stands in
@@ -16048,7 +16352,7 @@ mod login_shell_tests {
                 + src[start..end]
                     .find(from)
                     .unwrap_or_else(|| panic!("{from:?} in {header:?}"));
-            format!("{}{to}{}", &src[..at], &src[at + from.len()..])
+            spliced(&src, at..at + from.len(), to)
         };
         let core = "\nasync fn run_probe_shell(";
         let helper = "\nfn configure_probe_shell(";
@@ -16060,7 +16364,7 @@ mod login_shell_tests {
         let group = "    cmd.process_group(0);\n";
         let prepare_mut = "    crate::proc_tree::TreeGuard::prepare(&mut cmd);\n";
         let prepare_ref = "    crate::proc_tree::TreeGuard::prepare(cmd);\n";
-        let not_armed = "does not arm its guard";
+        let not_armed = "run_probe_shell does not arm its guard right after the spawn";
         let controls = [
             (
                 edit(core, &format!("{spawn}{arm}"), &format!("{arm}{spawn}")),
@@ -16077,7 +16381,7 @@ mod login_shell_tests {
             ),
             (
                 edit(core, arm, &format!("{arm}    _tree.disarm();\n")),
-                "disarms its guard",
+                "run_probe_shell disarms its guard",
             ),
             (
                 edit(core, spawn, &format!("{group}{spawn}")),
@@ -16130,10 +16434,10 @@ mod login_shell_tests {
         ];
         for (text, mark) in &controls {
             assert_ne!(text, &src, "the `{mark}` control must change the text");
-            let bad = probe_guard_violations(text);
-            assert!(
-                bad.len() == 1 && bad[0].contains(mark),
-                "the `{mark}` control: {bad:?}"
+            assert_eq!(
+                probe_guard_violations(text),
+                [*mark],
+                "the `{mark}` control"
             );
         }
     }

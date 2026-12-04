@@ -1441,35 +1441,137 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Over a store's `store_path` body: the `cfg!(test)` arm returns before the one
-    /// override read. CI never exports the override, so no other test sees the order.
-    fn test_arm_precedes_env_read(body: &str) -> bool {
-        let (Some(arm), Some(env)) = (body.find("if cfg!(test) {"), body.find("std::env::var("))
-        else {
-            return false;
-        };
-        body.matches("std::env::var(").count() == 1
-            && arm < env
-            && body[arm..env].contains("return Ok(")
+    use crate::source_scan::{spliced, Kind, Node, Scan};
+
+    /// The first `if cfg!(test)` and the calls whose path ends with `std::env::var` (a
+    /// `xstd::env::var` included).
+    fn arm_and_env(scan: &Scan) -> (Option<Node<'_>>, Vec<Node<'_>>) {
+        let arm = scan
+            .nodes()
+            .kind(Kind::If)
+            .filter(|i| i.cond().is_some_and(|c| c.is("cfg!(test)")))
+            .first();
+        let env = scan
+            .nodes()
+            .kind(Kind::Call)
+            .filter(|c| c.path().ends_with("std::env::var"))
+            .iter()
+            .collect();
+        (arm, env)
     }
 
-    /// The pin, and its control: the env read's statement hoisted above the arm fails it.
+    /// Over a store's `store_path` body: the `cfg!(test)` arm returns before the one
+    /// override read. CI never exports the override, so no other test sees the order.
+    fn test_arm_precedes_env_read(scan: &Scan) -> Result<(), String> {
+        let (arm, env) = arm_and_env(scan);
+        let arm = arm.ok_or("no `if cfg!(test)` arm")?;
+        let &[env] = env.as_slice() else {
+            return Err(format!(
+                "expected one `std::env::var` call, found {}",
+                env.len()
+            ));
+        };
+        if arm.at().start >= env.at().start {
+            return Err("the override is read before the `cfg!(test)` arm".into());
+        }
+        let returns = scan.nodes().kind(Kind::Return).filter(|r| {
+            (arm.at().start..env.at().start).contains(&r.at().start)
+                && r.expr()
+                    .is_some_and(|e| e.kind() == Kind::Call && e.path() == "Ok")
+        });
+        if returns.is_empty() {
+            return Err("no `return Ok(..)` between the arm and the override read".into());
+        }
+        let own = arm.stmts();
+        if !returns.iter().any(|r| {
+            r.stmt()
+                .is_some_and(|st| own.iter().any(|s| s.at() == st.at()))
+        }) {
+            return Err(
+                "the `cfg!(test)` arm does not return `Ok(..)` as its own statement".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The pin, and its controls: the env read's statement hoisted above the arm, a second read in
+    /// reach, the read gone, the arm's condition or its `Ok` return changed each fail it.
+    /// An env read read by token shape panics on its `stmt()` read (none today), failing closed.
+    #[track_caller]
     pub(crate) fn assert_store_path_reads_env_last(source: &str) {
         let body = crate::github::repo_meta::tests::wiring_body(source, "store_path");
-        assert!(test_arm_precedes_env_read(&body), "{body}");
-        let arm = body.find("if cfg!(test) {").unwrap();
-        let env = body.find("std::env::var(").unwrap();
-        let start = body[..env].rfind('\n').map_or(0, |i| i + 1);
-        let end = env + body[env..].find(';').unwrap() + 1;
+        let scan = Scan::body("store_path", &body);
+        if let Err(e) = test_arm_precedes_env_read(&scan) {
+            panic!("{}: {e}", scan.label());
+        }
+        let (Some(arm), env) = arm_and_env(&scan) else {
+            unreachable!("the pin found the arm");
+        };
+        let ret = scan
+            .nodes()
+            .kind(Kind::Return)
+            .within(&arm)
+            .expect_first()
+            .stmt()
+            .unwrap_or_else(|| panic!("{}: the return is a statement", scan.label()))
+            .at();
+        let nested_return = format!(
+            "{}if false {{ {} }}{}",
+            &body[..ret.start],
+            &body[ret.clone()],
+            &body[ret.end..]
+        );
+        let arm = arm
+            .stmt()
+            .unwrap_or_else(|| panic!("{}: the arm is a statement", scan.label()))
+            .at();
+        let env = env[0]
+            .stmt()
+            .unwrap_or_else(|| panic!("{}: the read sits in a statement", scan.label()))
+            .at();
         let hoisted = format!(
             "{}{}\n{}{}",
-            &body[..arm],
-            &body[start..end],
-            &body[arm..start],
-            &body[end..]
+            &body[..arm.start],
+            &body[env.clone()],
+            &body[arm.start..env.start],
+            &body[env.end..]
         );
-        assert_ne!(hoisted, body);
-        assert!(!test_arm_precedes_env_read(&hoisted), "{hoisted}");
+        let before_arm = |text: &str| spliced(&body, arm.start..arm.start, &format!("{text}\n"));
+        let mutants = [
+            (
+                nested_return,
+                "the `cfg!(test)` arm does not return `Ok(..)` as its own statement".to_string(),
+            ),
+            (
+                hoisted,
+                "the override is read before the `cfg!(test)` arm".to_string(),
+            ),
+            (
+                before_arm("let _ = xstd::env::var(\"X\");"),
+                "expected one `std::env::var` call, found 2".to_string(),
+            ),
+            (
+                body.replacen("std::env::var(", "std::env::var_os(", 1),
+                "expected one `std::env::var` call, found 0".to_string(),
+            ),
+            (
+                body.replacen("cfg!(test)", "cfg!(debug_assertions)", 1),
+                "no `if cfg!(test)` arm".to_string(),
+            ),
+            (
+                body.replacen("return Ok(", "return Err(", 1),
+                "no `return Ok(..)` between the arm and the override read".to_string(),
+            ),
+            (
+                body.replacen("return Ok(", "return Result::Ok(", 1),
+                "no `return Ok(..)` between the arm and the override read".to_string(),
+            ),
+        ];
+        for (mutant, clause) in mutants {
+            assert_ne!(mutant, body);
+            let got = test_arm_precedes_env_read(&Scan::body(scan.label(), &mutant));
+            assert_eq!(got, Err(clause), "{mutant}");
+        }
     }
 
     #[test]

@@ -869,6 +869,10 @@ mod tests {
     /// re-stat, so the order is pinned here.
     fn restat_violations(src: &str) -> Vec<&'static str> {
         let src = src.replace("\r\n", "\n");
+        // The production text alone: this module's tests spell every needle read below.
+        let src = src
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .map_or(src.as_str(), |(production, _)| production);
         let Some(start) = src.find("async fn worktree_size(") else {
             return vec!["worktree_size not found"];
         };
@@ -898,20 +902,53 @@ mod tests {
         let src = include_str!("blob_sizes.rs");
         assert_eq!(restat_violations(src), Vec::<&str>::new());
         let src = src.replace("\r\n", "\n");
-        for (from, to) in [
+        for (from, to, want) in [
             (
                 "Ok(settled_len(before, after))\n        }",
                 "Ok(before.map(|b| b.0))\n        }",
+                "the answer must come from settled_len over both stamps",
             ),
             (
                 "let after = stamped_entry_blocking(repo, &rel)\n                .await\n                .ok()\n                .and_then(|(_, stamp)| stamp);",
                 "let (_, after) = stamped_entry_blocking(repo, &rel).await?;",
+                "a failed re-stat must read as an unknown size",
             ),
         ] {
             assert_eq!(src.matches(from).count(), 1, "control anchor: {from}");
-            assert_ne!(
+            assert_eq!(
                 restat_violations(&src.replacen(from, to, 1)),
-                Vec::<&str>::new(),
+                [want],
+                "control not caught: {to}"
+            );
+        }
+        // The not-found arms' controls edit the whole file, whose test half spells every needle
+        // again: the check reads the production half alone.
+        let production = src.split_once("\n#[cfg(test)]\nmod tests").unwrap().0;
+        for (from, to, want) in [
+            (
+                "async fn worktree_size(",
+                "async fn worktree_len(",
+                "worktree_size not found",
+            ),
+            (
+                "if !bytes_are_the_blob(repo, &rel, new_id)",
+                "if !bytes_match(repo, &rel, new_id)",
+                "worktree_size's hash check not found",
+            ),
+            (
+                "let after = stamped_entry_blocking(repo, &rel)\n",
+                "let after = stamped_entry(repo, &rel)\n",
+                "no re-stat after the hash",
+            ),
+        ] {
+            assert_eq!(
+                production.matches(from).count(),
+                1,
+                "control anchor: {from}"
+            );
+            assert_eq!(
+                restat_violations(&src.replacen(from, to, 1)),
+                [want],
                 "control not caught: {to}"
             );
         }

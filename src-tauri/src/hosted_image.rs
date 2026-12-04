@@ -717,6 +717,7 @@ pub async fn github_hosted_image_cancel(request_id: String) -> AppResult<()> {
 mod tests {
     use super::*;
     use crate::image_sniff::{gif_fixture, png_fixture};
+    use crate::source_scan::first_failing;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Poll;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2117,67 +2118,128 @@ mod tests {
 
     /// Every test builds its own client, so only this pins that the production one
     /// carries `client_builder()`'s no-redirect policy and no other builder exists.
-    fn client_wiring_holds(production: &str) -> bool {
+    fn client_wiring_holds(production: &str) -> Result<(), String> {
         let masked = mask_comments(production);
-        fn_body(&masked, "fn client() ").is_some_and(|b| b.contains("client_builder()"))
-            && fn_body(&masked, "fn client_builder() ")
-                .is_some_and(|b| b.contains("Client::builder()"))
-            && masked.matches("Client::builder").count() == 1
-            && !masked.contains("Client::new")
-            && !masked.contains("ClientBuilder::new")
+        first_failing(&[
+            (
+                fn_body(&masked, "fn client() ").is_some_and(|b| b.contains("client_builder()")),
+                "the production client built by `client_builder()`",
+            ),
+            (
+                fn_body(&masked, "fn client_builder() ")
+                    .is_some_and(|b| b.contains("Client::builder()")),
+                "`client_builder()` starting from `Client::builder()`",
+            ),
+            (
+                masked.matches("Client::builder").count() == 1,
+                "one `Client::builder` spelling",
+            ),
+            (!masked.contains("Client::new"), "no `Client::new`"),
+            (
+                !masked.contains("ClientBuilder::new"),
+                "no `ClientBuilder::new`",
+            ),
+        ])
     }
 
     /// The command's repo resolution runs under [`RESOLVE_SLOTS`]; the slot test drives
     /// `within_resolve_slot` alone.
-    fn resolve_wiring_holds(production: &str) -> bool {
+    fn resolve_wiring_holds(production: &str) -> Result<(), String> {
         let masked = mask_comments(production);
-        fn_body(&masked, "async fn resolve_repo(")
-            .is_some_and(|b| b.contains("within_resolve_slot(resolve_repo_facts(repo_path))"))
-            && fn_body(&masked, "pub async fn github_hosted_image(").is_some_and(|b| {
-                b.contains("resolve_repo(&repo_path)") && !b.contains("resolve_repo_facts")
-            })
+        let command = fn_body(&masked, "pub async fn github_hosted_image(");
+        first_failing(&[
+            (
+                fn_body(&masked, "async fn resolve_repo(").is_some_and(|b| {
+                    b.contains("within_resolve_slot(resolve_repo_facts(repo_path))")
+                }),
+                "`resolve_repo` resolving inside `within_resolve_slot`",
+            ),
+            (
+                command.is_some_and(|b| b.contains("resolve_repo(&repo_path)")),
+                "the command resolving through `resolve_repo`",
+            ),
+            (
+                command.is_some_and(|b| !b.contains("resolve_repo_facts")),
+                "no `resolve_repo_facts` in the command",
+            ),
+        ])
     }
 
     #[test]
     fn production_client_and_resolution_are_wired_through_their_guards() {
         let source = own_source();
         let production = production_half(&source);
-        assert!(client_wiring_holds(production));
-        assert!(resolve_wiring_holds(production));
+        assert_eq!(client_wiring_holds(production), Ok(()));
+        assert_eq!(resolve_wiring_holds(production), Ok(()));
 
-        // In-memory controls: each rewiring is caught.
+        // In-memory controls: each rewiring is caught, on the clause it breaks.
         let swap = |find: &str, repl: &str| {
             assert_eq!(production.matches(find).count(), 1, "anchor {find}");
             production.replacen(find, repl, 1)
         };
-        assert!(!client_wiring_holds(&swap(
-            ".get_or_init(|| client_builder().build().ok())",
-            ".get_or_init(|| Client::builder().build().ok())"
-        )));
-        assert!(!client_wiring_holds(&format!(
-            "{production}\nfn other() {{ let _ = Client::builder(); }}\n"
-        )));
-        assert!(!client_wiring_holds(&format!(
-            "{production}\nfn other() {{ let _ = Client::new(); }}\n"
-        )));
-        assert!(!resolve_wiring_holds(&swap(
-            "within_resolve_slot(resolve_repo_facts(repo_path)).await",
-            "resolve_repo_facts(repo_path).await"
-        )));
-        assert!(!resolve_wiring_holds(&swap(
-            "resolve_repo(&repo_path).await",
-            "resolve_repo_facts(&repo_path).await"
-        )));
+        let with_fn = |text: &str| format!("{production}\nfn other() {{ {text} }}\n");
+        for (mutant, clause) in [
+            (
+                swap(
+                    ".get_or_init(|| client_builder().build().ok())",
+                    ".get_or_init(|| Client::builder().build().ok())",
+                ),
+                "the production client built by `client_builder()`",
+            ),
+            (
+                swap(
+                    "    Client::builder()\n        .user_agent(",
+                    "    ClientBuilder::new()\n        .user_agent(",
+                ),
+                "`client_builder()` starting from `Client::builder()`",
+            ),
+            (
+                with_fn("let _ = Client::builder();"),
+                "one `Client::builder` spelling",
+            ),
+            (with_fn("let _ = Client::new();"), "no `Client::new`"),
+            (
+                with_fn("let _ = ClientBuilder::new();"),
+                "no `ClientBuilder::new`",
+            ),
+        ] {
+            assert_eq!(client_wiring_holds(&mutant), Err(clause.into()), "{clause}");
+        }
+        for (mutant, clause) in [
+            (
+                swap(
+                    "within_resolve_slot(resolve_repo_facts(repo_path)).await",
+                    "resolve_repo_facts(repo_path).await",
+                ),
+                "`resolve_repo` resolving inside `within_resolve_slot`",
+            ),
+            (
+                swap(
+                    "resolve_repo(&repo_path).await",
+                    "resolve_repo_facts(&repo_path).await",
+                ),
+                "the command resolving through `resolve_repo`",
+            ),
+            (
+                swap(
+                    "resolve_repo(&repo_path).await",
+                    "resolve_repo(&repo_path).await;\n        let _ = resolve_repo_facts(&repo_path).await",
+                ),
+                "no `resolve_repo_facts` in the command",
+            ),
+        ] {
+            assert_eq!(resolve_wiring_holds(&mutant), Err(clause.into()), "{clause}");
+        }
     }
 
     /// The tests drive `race_withdrawable` on local registries and slots, so only this pins
     /// the command: both grammars, then the production registration, then repo resolution
     /// and the shared-slot fetch inside the raced future; the fetch deadline wraps the hops
     /// alone, never the slot wait.
-    fn command_wiring_holds(production: &str) -> bool {
+    fn command_wiring_holds(production: &str) -> Result<(), String> {
         let masked = mask_comments(production);
         let Some(body) = fn_body(&masked, "pub async fn github_hosted_image(") else {
-            return false;
+            return Err("a `github_hosted_image` command".into());
         };
         let order = [
             "is_lowercase_uuid(&request_id)",
@@ -2188,81 +2250,203 @@ mod tests {
             "fetch_planned(",
             "race_withdrawable(guard, work)",
         ]
-        .map(|needle| body.find(needle));
+        .map(|needle| (needle, body.find(needle)));
+        if let Some((needle, _)) = order.iter().find(|(_, at)| at.is_none()) {
+            return Err(format!("a `{needle}` in the command"));
+        }
+        if let Some(pair) = order.windows(2).find(|pair| pair[0].1 >= pair[1].1) {
+            return Err(format!("`{}` ahead of `{}`", pair[0].0, pair[1].0));
+        }
         let untimed =
             |signature: &str| fn_body(&masked, signature).is_some_and(|b| !b.contains("timeout("));
-        order.iter().all(Option::is_some)
-            && order.windows(2).all(|pair| pair[0] < pair[1])
-            && body.matches("fetch_planned(").count() == 1
-            && body.contains("&FETCH_SLOTS,")
-            && body.contains("HOSTED_IMAGE_DEADLINE,")
-            && !body.contains("Semaphore")
-            && !body.contains("ReadRegistry")
-            && untimed("pub async fn github_hosted_image(")
-            && untimed("async fn fetch_planned<")
-            && untimed("async fn fetch_slotted<")
-            && fn_body(&masked, "async fn fetch_slotted<")
-                .is_some_and(|b| b.contains("let Ok(_slot) = slots.acquire().await else"))
-            && fn_body(&masked, "async fn fetch_within(")
-                .is_some_and(|b| b.contains("tokio::time::timeout(deadline, fetch_hops("))
+        first_failing(&[
+            (
+                body.matches("fetch_planned(").count() == 1,
+                "one `fetch_planned(` call",
+            ),
+            (
+                body.contains("&FETCH_SLOTS,"),
+                "the shared `&FETCH_SLOTS` slots",
+            ),
+            (
+                body.contains("HOSTED_IMAGE_DEADLINE,"),
+                "the `HOSTED_IMAGE_DEADLINE` deadline",
+            ),
+            (!body.contains("Semaphore"), "no `Semaphore` in the command"),
+            (
+                !body.contains("ReadRegistry"),
+                "no `ReadRegistry` in the command",
+            ),
+            (
+                untimed("pub async fn github_hosted_image("),
+                "no `timeout(` in the command",
+            ),
+            (
+                untimed("async fn fetch_planned<"),
+                "no `timeout(` in `fetch_planned`",
+            ),
+            (
+                untimed("async fn fetch_slotted<"),
+                "no `timeout(` in `fetch_slotted`",
+            ),
+            (
+                fn_body(&masked, "async fn fetch_slotted<")
+                    .is_some_and(|b| b.contains("let Ok(_slot) = slots.acquire().await else")),
+                "`fetch_slotted` waiting on its slot",
+            ),
+            (
+                fn_body(&masked, "async fn fetch_within(")
+                    .is_some_and(|b| b.contains("tokio::time::timeout(deadline, fetch_hops(")),
+                "`fetch_within` bounding `fetch_hops` by the deadline",
+            ),
+        ])
     }
 
     #[test]
     fn the_command_registers_first_and_races_resolution_and_fetch() {
         let source = own_source();
         let production = production_half(&source);
-        assert!(command_wiring_holds(production));
+        assert_eq!(command_wiring_holds(production), Ok(()));
 
-        // In-memory controls: each rewiring is caught.
+        // In-memory controls: each rewiring is caught, on the clause it breaks.
         let swap = |text: &str, find: &str, repl: &str| {
             assert_eq!(text.matches(find).count(), 1, "anchor {find}");
             text.replacen(find, repl, 1)
         };
+        let fails = |mutant: &str, clause: &str| {
+            assert_eq!(command_wiring_holds(mutant), Err(clause.into()), "{clause}");
+        };
         let register = "    let guard = HOSTED_READS.register(&request_id);\n";
         let resolve = "        let (is_github, pinned) = resolve_repo(&repo_path).await;\n";
         let refusal = "return Ok(HostedImage::unavailable(HostedImageUnavailable::Refused));";
+        let answer = "    Ok(race_withdrawable(guard, work).await)\n";
         // Registration moved after the resolve.
         let moved = swap(production, register, "");
-        assert!(!command_wiring_holds(&swap(
-            &moved,
-            resolve,
-            &format!("{resolve}    {register}")
-        )));
-        // The id grammar checked after registration.
+        fails(
+            &swap(&moved, resolve, &format!("{resolve}    {register}")),
+            "`HOSTED_READS.register(&request_id)` ahead of `Box::pin(async`",
+        );
+        // The id grammar checked after registration; the order is read pair by pair, so this
+        // fails on the grammar pair it breaks.
         let late_id = swap(production, "!is_lowercase_uuid(&request_id) || ", "");
-        assert!(!command_wiring_holds(&swap(
-            &late_id,
-            register,
-            &format!("{register}    if !is_lowercase_uuid(&request_id) {{ {refusal} }}\n")
-        )));
+        fails(
+            &swap(
+                &late_id,
+                register,
+                &format!("{register}    if !is_lowercase_uuid(&request_id) {{ {refusal} }}\n"),
+            ),
+            "`is_lowercase_uuid(&request_id)` ahead of `is_hosted_asset_url(&url)`",
+        );
         // Resolution awaited outside the cancellable future.
         let outside = swap(production, resolve, "");
-        assert!(!command_wiring_holds(&swap(
-            &outside,
-            "    let work = Box::pin(async {\n",
-            &format!("{}    let work = Box::pin(async {{\n", &resolve[4..])
-        )));
-        // A local registry or semaphore in the command.
-        assert!(!command_wiring_holds(&swap(
-            production,
-            "HOSTED_READS.register(&request_id)",
-            "ReadRegistry::new(MAX_TOMBSTONES).register(&request_id)"
-        )));
-        assert!(!command_wiring_holds(&swap(
-            production,
-            "&FETCH_SLOTS,",
-            "&Semaphore::new(MAX_IN_FLIGHT),"
-        )));
+        fails(
+            &swap(
+                &outside,
+                "    let work = Box::pin(async {\n",
+                &format!("{}    let work = Box::pin(async {{\n", &resolve[4..]),
+            ),
+            "`Box::pin(async` ahead of `resolve_repo(&repo_path).await`",
+        );
+        // A local registry or semaphore in place of the shared one fails on the missing
+        // shared one first; one beside the shared one fails on itself.
+        fails(
+            &swap(
+                production,
+                "HOSTED_READS.register(&request_id)",
+                "ReadRegistry::new(MAX_TOMBSTONES).register(&request_id)",
+            ),
+            "a `HOSTED_READS.register(&request_id)` in the command",
+        );
+        fails(
+            &swap(
+                production,
+                "&FETCH_SLOTS,",
+                "&Semaphore::new(MAX_IN_FLIGHT),",
+            ),
+            "the shared `&FETCH_SLOTS` slots",
+        );
+        fails(
+            &swap(
+                production,
+                register,
+                &format!("{register}    let _local = ReadRegistry::new(MAX_TOMBSTONES);\n"),
+            ),
+            "no `ReadRegistry` in the command",
+        );
+        fails(
+            &swap(
+                production,
+                register,
+                &format!("{register}    let _slots = Semaphore::new(MAX_IN_FLIGHT);\n"),
+            ),
+            "no `Semaphore` in the command",
+        );
         // Another deadline, or a timeout around the slot wait.
-        assert!(!command_wiring_holds(&swap(
-            production,
-            "HOSTED_IMAGE_DEADLINE,\n        )\n        .await\n    });",
-            "SLOW_DEADLINE,\n        )\n        .await\n    });"
-        )));
-        assert!(!command_wiring_holds(&swap(
-            production,
-            "let Ok(_slot) = slots.acquire().await else",
-            "let Ok(Ok(_slot)) = tokio::time::timeout(deadline, slots.acquire()).await else"
-        )));
+        fails(
+            &swap(
+                production,
+                "HOSTED_IMAGE_DEADLINE,\n        )\n        .await\n    });",
+                "SLOW_DEADLINE,\n        )\n        .await\n    });",
+            ),
+            "the `HOSTED_IMAGE_DEADLINE` deadline",
+        );
+        fails(
+            &swap(
+                production,
+                "let Ok(_slot) = slots.acquire().await else",
+                "let Ok(Ok(_slot)) = tokio::time::timeout(deadline, slots.acquire()).await else",
+            ),
+            "no `timeout(` in `fetch_slotted`",
+        );
+        // The command renamed, fetching twice or timed; `fetch_planned` timed; the slot not
+        // awaited; the hops under another deadline.
+        fails(
+            &swap(
+                production,
+                "pub async fn github_hosted_image(",
+                "pub async fn hosted_image(",
+            ),
+            "a `github_hosted_image` command",
+        );
+        fails(
+            &swap(
+                production,
+                answer,
+                &format!("    let _ = fetch_planned(&url);\n{answer}"),
+            ),
+            "one `fetch_planned(` call",
+        );
+        fails(
+            &swap(
+                production,
+                answer,
+                "    Ok(timeout(HOSTED_IMAGE_DEADLINE, race_withdrawable(guard, work)).await)\n",
+            ),
+            "no `timeout(` in the command",
+        );
+        fails(
+            &swap(
+                production,
+                "    fetch_slotted(\n        client,\n",
+                "    let _ = timeout(deadline, async {}).await;\n    fetch_slotted(\n        client,\n",
+            ),
+            "no `timeout(` in `fetch_planned`",
+        );
+        fails(
+            &swap(
+                production,
+                "let Ok(_slot) = slots.acquire().await else",
+                "let Ok(_slot) = slots.try_acquire() else",
+            ),
+            "`fetch_slotted` waiting on its slot",
+        );
+        fails(
+            &swap(
+                production,
+                "tokio::time::timeout(deadline, fetch_hops(",
+                "tokio::time::timeout(REQUEST_TIMEOUT, fetch_hops(",
+            ),
+            "`fetch_within` bounding `fetch_hops` by the deadline",
+        );
     }
 }

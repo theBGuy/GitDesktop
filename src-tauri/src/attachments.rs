@@ -922,6 +922,7 @@ pub async fn attachment_discard(session: String, names: Option<Vec<String>>) -> 
 pub(crate) mod tests {
     use super::*;
     use crate::image_sniff::{gif_fixture, jpeg_fixture, png_fixture, webp_lossy_fixture};
+    use crate::source_scan::{first_failing, open_text, prepended, Scan};
     use base64::Engine;
 
     fn b64(bytes: &[u8]) -> String {
@@ -1556,16 +1557,7 @@ pub(crate) mod tests {
         discard_in(root.path(), other, Some(&names(&["image-1.png"]))).unwrap();
         assert!(!root.path().join(other).exists());
 
-        use crate::github::repo_meta::tests::wiring_body;
-        let filtered = |body: &str| {
-            body.find("has_exact_entry(")
-                .zip(body.find("remove_file("))
-                .is_some_and(|(f, r)| f < r)
-        };
-        let body = wiring_body(include_str!("attachments.rs"), "discard_in");
-        assert!(filtered(&body), "{body}");
-        let dropped = body.replace("has_exact_entry(", "kept(");
-        assert!(!filtered(&dropped), "the control must flip");
+        pin_exact_entry_filter("discard_in");
     }
 
     #[test]
@@ -1673,16 +1665,128 @@ pub(crate) mod tests {
         release_in(&dir, &["A.png".to_string()], &[]);
         assert!(!dir.exists());
 
-        use crate::github::repo_meta::tests::wiring_body;
-        let filtered = |body: &str| {
-            body.find("has_exact_entry(")
-                .zip(body.find("remove_file("))
-                .is_some_and(|(f, r)| f < r)
+        pin_exact_entry_filter("release_in");
+    }
+
+    /// Whether the first `has_exact_entry` call starts ahead of every `remove_file` call or method
+    /// of any callee suffix, a method's name sitting after its receiver.
+    /// A call or method read by token shape panics on its receiver read (none today), failing
+    /// closed.
+    fn exact_entry_filter_precedes_removal(scan: &Scan) -> Result<(), String> {
+        let calls = scan.calls("has_exact_entry");
+        let Some(filter) = calls.first() else {
+            return Err("a `has_exact_entry` call".into());
         };
-        let body = wiring_body(include_str!("attachments.rs"), "release_in");
-        assert!(filtered(&body), "{body}");
-        let dropped = body.replace("has_exact_entry(", "kept(");
-        assert!(!filtered(&dropped), "the control must flip");
+        let Some(removal) = scan
+            .reach("remove_file")
+            .iter()
+            .map(|n| n.receiver().map_or(n.at().start, |r| r.at().end))
+            .min()
+        else {
+            return Err("a `remove_file` removal".into());
+        };
+        first_failing(&[(
+            filter.at().start < removal,
+            "the filter ahead of every removal",
+        )])
+    }
+
+    /// The filter pin on the production fn `name`, and the controls it must answer.
+    fn pin_exact_entry_filter(name: &str) {
+        let scan = Scan::of_fn("attachments.rs", include_str!("attachments.rs"), name);
+        let label = scan.label();
+        let check = exact_entry_filter_precedes_removal;
+        assert_eq!(check(&scan), Ok(()), "{label}");
+        let filter = "a `has_exact_entry` call";
+        let ahead = "the filter ahead of every removal";
+        let body = open_text(&scan);
+        // Every callee spelling of the filter replaced by `to`, found by span, so the spelling
+        // between the name and its `(` never decides a control.
+        let respell = |text: &str, to: &str| -> String {
+            let s = Scan::body(label, text);
+            let mut at: Vec<_> = s
+                .paths("has_exact_entry")
+                .iter()
+                .filter(|p| p.is_callee())
+                .map(|p| p.at())
+                .collect();
+            at.sort_by_key(|r| std::cmp::Reverse(r.start));
+            let mut out = text.to_string();
+            for r in at {
+                out.replace_range(r, to);
+            }
+            out
+        };
+        let dropped = respell(&body, "kept");
+        for (what, mutant, want) in [
+            ("a dropped filter", dropped.clone(), Err(filter)),
+            (
+                "a dropped removal",
+                body.replace("remove_file", "kept_file"),
+                Err("a `remove_file` removal"),
+            ),
+            (
+                "a literal filter",
+                prepended(label, &dropped, "let _ = \"has_exact_entry(&listed, n)\";"),
+                Err(filter),
+            ),
+            (
+                "a longer-named filter",
+                respell(&body, "xhas_exact_entry"),
+                Err(filter),
+            ),
+            (
+                "an earlier suffixed removal",
+                prepended(label, &body, "xremove_file(a);"),
+                Err(ahead),
+            ),
+            (
+                "an earlier method removal",
+                prepended(label, &body, "x.remove_file(a);"),
+                Err(ahead),
+            ),
+            (
+                "an earlier removal inside a method removal's receiver",
+                prepended(
+                    label,
+                    &body,
+                    "(remove_file(a), has_exact_entry(&l, b)).remove_file(c);",
+                ),
+                Err(ahead),
+            ),
+            (
+                "a filter inside a removal's receiver",
+                prepended(label, &body, "has_exact_entry(&l, a).remove_file(b);"),
+                Ok(()),
+            ),
+            (
+                "a literal removal ahead",
+                prepended(label, &body, "let _ = \"remove_file(a)\";"),
+                Ok(()),
+            ),
+        ] {
+            assert_ne!(mutant, body, "{label}: {what}");
+            assert_eq!(
+                check(&Scan::body(label, &mutant)),
+                want.map_err(str::to_string),
+                "{label}: {what}"
+            );
+        }
+        let commented = respell(&body, "has_exact_entry /* filter */");
+        assert_eq!(
+            check(&Scan::body(label, &commented)),
+            Ok(()),
+            "{label}: a comment after the filter's name must hold"
+        );
+        for to in ["kept", "xhas_exact_entry"] {
+            let mutant = respell(&commented, to);
+            assert_ne!(mutant, commented, "{label}: {to}");
+            assert_eq!(
+                check(&Scan::body(label, &mutant)),
+                Err(filter.to_string()),
+                "{label}: `{to}` over a commented filter must flip"
+            );
+        }
     }
 
     /// A named discard whose session folder can't be listed for a reason other than its

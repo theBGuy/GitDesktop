@@ -260,7 +260,7 @@ mod tests {
         run, seeded_origin, temp_base,
     };
     use crate::git::runner::{TestGitEnv, TEST_GIT_HANG_GUARD};
-    use crate::source_scan::{fn_body_open, lex_rust, Lex, Lexed};
+    use crate::source_scan::{lex_rust, FnItem, Indexed, Lex, Scan};
 
     // --- The credential runner: auth-class fallback, rechecks, upstream repair, roster. ---
 
@@ -590,10 +590,10 @@ mod tests {
     /// file; the rest of that line stays, and the cut keeps its newlines, so every kept line
     /// keeps its file line number. An out-of-line `mod x;` and every other cfg(test) item
     /// stay. Like a lex failure, it panics on a code line at column 0 between the header and
-    /// the close, and on a close off column 0 or with code after it.
-    fn production_text(source: &str) -> String {
+    /// the close, and on a close off column 0 or with code after it. `file` leads every panic.
+    fn production_text(file: &str, source: &str) -> String {
         let source = source.replace("\r\n", "\n");
-        let lexed = lex_rust(&source).unwrap_or_else(|e| panic!("{e}"));
+        let lexed = lex_rust(&source).unwrap_or_else(|e| panic!("{file}: {e}"));
         let (code, masked) = (lexed.code_view(), lexed.masked_view());
         let starts = lexed.line_starts();
         let line = |i: usize| {
@@ -626,18 +626,21 @@ mod tests {
                     let open = starts[header] + code_line(header).len() - 1;
                     let close = lexed
                         .matching_close(open)
-                        .unwrap_or_else(|| panic!("{}: no matching close", line(header)));
+                        .unwrap_or_else(|| panic!("{file}: {}: no matching close", line(header)));
                     if let Some(&inner) = starts.iter().find(|&&start| {
                         start > starts[header] && start < close && lexed.starts_code(start)
                     }) {
                         let number = number(inner);
-                        panic!("column-0 code on line {number} inside `{}`", line(header));
+                        panic!(
+                            "{file}: column-0 code on line {number} inside `{}`",
+                            line(header)
+                        );
                     }
                     let after = code[close + 1..].split('\n').next().unwrap_or("");
                     if !starts.contains(&close) || !after.trim().is_empty() {
                         let number = number(close);
                         panic!(
-                            "`{}` closes on line {number}, not with a lone column-0 `}}`",
+                            "{file}: `{}` closes on line {number}, not with a lone column-0 `}}`",
                             line(header)
                         );
                     }
@@ -655,144 +658,128 @@ mod tests {
         production
     }
 
-    /// Each column-0 fn in `text` (any visibility, async or not, on a column-0 code line, a
-    /// comment or the close of a literal ahead of it included) with its body: the code view
-    /// (comments blanked, literals kept) from its line through the line holding the in-code
-    /// `}` that matches its body's `{` (`fn_body_open`). `file` labels its panics.
+    /// Each column-0 fn in `text` (a fn of the file at any depth, a trait or impl method
+    /// included, any visibility, async or not, on a column-0 code line, a comment or the close
+    /// of a literal ahead of it included) with its body: the code view (comments blanked,
+    /// literals kept) from its line through the line holding its body's `}`. `file` labels its
+    /// panics.
     fn column0_fns(file: &str, text: &str) -> Vec<(String, String)> {
-        let lexed = lex_rust(text).unwrap_or_else(|e| panic!("{file}: {e}"));
-        let code = lexed.code_view();
-        column0_fn_spans(&lexed, file)
+        let indexed = crate::source_scan::index(file, text);
+        let code = indexed.lexed().code_view();
+        column0_fn_spans(&indexed, file)
             .into_iter()
-            .map(|(name, body)| (name, code[body].to_string()))
+            .map(|(item, body)| (item.name.clone(), code[body].to_string()))
             .collect()
     }
 
-    /// `column0_fns` as byte ranges of `lexed`. A fn with a brace in its signature, a `;`
-    /// before any body (a declaration), no matching close, or code after the close on its
-    /// line panics with `file` and its line: rustfmt ends a fn's line at its close, so the
-    /// line then holds a second fn.
-    fn column0_fn_spans(lexed: &Lexed, file: &str) -> Vec<(String, std::ops::Range<usize>)> {
+    /// `column0_fns` as index entries with byte ranges of the indexed text. A fn with code
+    /// after its close on that line panics with `file` and its line: rustfmt ends a fn's
+    /// line at its close, so the line then holds a second fn.
+    fn column0_fn_spans<'i>(
+        indexed: &'i Indexed,
+        file: &str,
+    ) -> Vec<(&'i FnItem, std::ops::Range<usize>)> {
+        let lexed = indexed.lexed();
         let code = lexed.code_view();
-        let masked = lexed.masked_view();
         let number = |at: usize| code[..at].matches('\n').count() + 1;
         let line_end = |from: usize| code[from..].find('\n').map_or(code.len(), |n| from + n);
         let mut fns = Vec::new();
-        for &start in lexed.line_starts() {
+        for item in indexed.fns().iter() {
+            let start = code[..item.fn_at].rfind('\n').map_or(0, |n| n + 1);
             let literal_led = lexed.class(start) == Lex::Literal
                 && !code[start..].starts_with(char::is_whitespace);
             if !(lexed.starts_code(start) || literal_led) {
                 continue;
             }
-            let line = &code[start..line_end(start)];
-            let Some(at) = line.match_indices("fn ").map(|(at, _)| at).find(|&at| {
-                lexed.class(start + at) == Lex::Code && (at == 0 || line[..at].ends_with(' '))
-            }) else {
-                continue;
-            };
-            let rest = &line[at + 3..];
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if name.is_empty() || !rest[name.len()..].starts_with(['(', '<']) {
-                continue;
+            let end = line_end(item.close);
+            if !code[item.close + 1..end].trim().is_empty() {
+                panic!(
+                    "{file}: `fn {}` on line {}: code follows its close on line {}",
+                    item.name,
+                    number(start),
+                    number(item.close)
+                );
             }
-            let refused =
-                |why: &str| format!("{file}: `fn {name}` on line {}: {why}", number(start));
-            let open = match fn_body_open(&masked, start + at + 3 + name.len()) {
-                Ok(Some(open)) => open,
-                Ok(None) => panic!("{}", refused("a `;` comes before any body")),
-                Err(why) => panic!("{}", refused(why)),
-            };
-            let close = lexed
-                .matching_close(open)
-                .unwrap_or_else(|| panic!("{}", refused("no matching close")));
-            let end = line_end(close);
-            if !code[close + 1..end].trim().is_empty() {
-                let why = format!("code follows its close on line {}", number(close));
-                panic!("{}", refused(&why));
-            }
-            fns.push((name, start..end));
+            fns.push((item, start..end));
         }
         fns
     }
 
-    /// The final argument of each branch-runner call in `body`.
-    fn branch_runner_finals(body: &str) -> Vec<String> {
-        const CALL: &str = "run_git_mutating_with_creds_for_branch(";
-        let mut finals = Vec::new();
-        for (at, _) in body.match_indices(CALL) {
-            let (mut depth, mut quoted, mut args, mut arg) = (0, false, Vec::new(), String::new());
-            for c in body[at + CALL.len()..].chars() {
-                match c {
-                    '"' => quoted = !quoted,
-                    '(' | '[' | '{' if !quoted => depth += 1,
-                    ')' | ']' | '}' if !quoted && depth == 0 => break,
-                    ')' | ']' | '}' if !quoted => depth -= 1,
-                    ',' if !quoted && depth == 0 => {
-                        args.push(std::mem::take(&mut arg));
-                        continue;
-                    }
-                    _ => {}
+    const BRANCH_RUNNER: &str = "run_git_mutating_with_creds_for_branch";
+    const PLAIN_RUNNER: &str = "run_git_mutating_with_creds";
+
+    /// R1 over one fn: exactly `count` calls of the branch runner, each naming `branch` as its
+    /// last argument, and no call of the plain credentialed runner, where a call is any call
+    /// or method call whose name ends with the runner's. Calls are read from code, so a
+    /// runner named inside a literal or a comment counts for neither.
+    fn roster_holds(scan: &Scan, branch: &str, count: usize) -> Result<(), String> {
+        let label = scan.label();
+        let calls = scan.reach(BRANCH_RUNNER);
+        if calls.len() != count {
+            return Err(format!(
+                "{label}: {} call(s) of `{BRANCH_RUNNER}`, expected {count}",
+                calls.len()
+            ));
+        }
+        for call in calls.iter() {
+            match call.last_arg() {
+                Some(last) if last.is(branch) => {}
+                last => {
+                    let named = last.map_or_else(|| "nothing".to_string(), |last| last.text());
+                    return Err(format!(
+                        "{label}: a `{BRANCH_RUNNER}` call names `{named}` last, expected `{branch}`"
+                    ));
                 }
-                arg.push(c);
             }
-            args.push(arg);
-            let last = args
-                .into_iter()
-                .map(|a| a.trim().to_string())
-                .rfind(|a| !a.is_empty());
-            finals.push(last.unwrap_or_default());
         }
-        finals
-    }
-
-    /// R1 over one fn body: `count` branch-runner calls, each naming `branch` last, and
-    /// no plain credentialed runner.
-    fn roster_holds(body: &str, branch: &str, count: usize) -> bool {
-        let finals = branch_runner_finals(body);
-        finals.len() == count
-            && finals.iter().all(|last| last == branch)
-            && !body.contains("run_git_mutating_with_creds(")
-    }
-
-    /// R2's predicate over the fn body at `body`: a literal token (a maximal Literal run)
-    /// whose text between its quotes is exactly `push`, plain or raw with any hashes, and a
-    /// call in code of a runner which never re-reads a branch's refusal. Text inside a
-    /// longer literal counts for neither, and escapes are not decoded: a `push` spelled with
-    /// one (`"pu\x73h"`, `"\u{70}ush"`, a `\`-newline continuation) is not seen.
-    fn pushes_unrechecked(lexed: &Lexed, masked: &str, body: std::ops::Range<usize>) -> bool {
-        let mut pushes = false;
-        let mut at = body.start;
-        while at < body.end && !pushes {
-            let from = at;
-            while at < body.end && lexed.class(at) == Lex::Literal {
-                at += 1;
-            }
-            if at == from {
-                at += 1;
-                continue;
-            }
-            let token = &lexed.text[from..at];
-            let unraw = token
-                .strip_prefix('r')
-                .map_or(token, |raw| raw.trim_matches('#'));
-            pushes = unraw.strip_prefix('"').and_then(|v| v.strip_suffix('"')) == Some("push");
+        if !scan.reach(PLAIN_RUNNER).is_empty() {
+            return Err(format!("{label}: calls the plain runner `{PLAIN_RUNNER}`"));
         }
-        let calls = &masked[body];
-        pushes
-            && (calls.contains("run_git_mutating_with_creds(")
-                || calls.contains("run_git_with_creds_once("))
+        Ok(())
     }
 
+    /// R2's predicate over `item`, whose column-0 lines are `body`: an unsuffixed
+    /// string-literal token, plain or raw, whose decoded value is exactly `push` (escapes and
+    /// continuations resolved; adjacent literals are separate tokens), and a call or method
+    /// call in the fn's code whose name ends with a plain runner's, which never re-reads a
+    /// branch's refusal (a suffix-named wrapper counts; a fn's own header is no call). Out of
+    /// reach: a value built by `concat!`, `stringify!` or a `const`, and an argv built in a
+    /// helper. The fn is scanned only once it holds a `push` literal, from its index entry.
+    fn pushes_unrechecked(
+        file: &str,
+        indexed: &Indexed,
+        item: &FnItem,
+        body: std::ops::Range<usize>,
+    ) -> bool {
+        let lexed = indexed.lexed();
+        let pushes = lexed.str_lits().iter().any(|lit| {
+            body.contains(&lit.at.start) && lit.suffix.is_empty() && lit.value == "push"
+        });
+        pushes && {
+            let scan = Scan::of_item(&format!("{file}: {}", item.name), indexed, item);
+            [PLAIN_RUNNER, "run_git_with_creds_once"]
+                .iter()
+                .any(|name| !scan.reach(name).is_empty())
+        }
+    }
+
+    /// The column-0 fns of `text` that R2 flags. The text is read CRLF-as-LF: the literals,
+    /// the fn spans and each fn's scan all index the one LF text the index holds.
     fn unrechecked_pushes(file: &str, text: &str) -> Vec<String> {
-        let lexed = lex_rust(text).unwrap_or_else(|e| panic!("{file}: {e}"));
-        let masked = lexed.masked_view();
-        column0_fn_spans(&lexed, file)
+        let indexed = crate::source_scan::index(file, text);
+        unrechecked_in(file, &indexed, column0_fn_spans(&indexed, file))
+    }
+
+    /// `unrechecked_pushes` over `spans`, the column-0 fns already read from `indexed`.
+    fn unrechecked_in(
+        file: &str,
+        indexed: &Indexed,
+        spans: Vec<(&FnItem, std::ops::Range<usize>)>,
+    ) -> Vec<String> {
+        spans
             .into_iter()
-            .filter(|(_, body)| pushes_unrechecked(&lexed, &masked, body.clone()))
-            .map(|(name, _)| name)
+            .filter(|(item, body)| pushes_unrechecked(file, indexed, item, body.clone()))
+            .map(|(item, _)| item.name.clone())
             .collect()
     }
 
@@ -801,131 +788,87 @@ mod tests {
     /// of the four `EXEMPT` ref pushes no branch refusal governs, over the production text
     /// of each file that calls one. Out of reach: a push in a file outside this list, an
     /// argv built in a helper the scanned fn calls, a value built by `concat!`,
-    /// `stringify!` or a `const`, and any indented fn (an impl-block method, or one inside
-    /// an inline module).
+    /// `stringify!` or a `const`, any indented fn (an impl-block method, or one inside an
+    /// inline module), and a fn defined in macro input.
     #[test]
     fn branch_pushes_rerun_the_publishing_refusal_at_spawn() {
-        use crate::github::repo_meta::tests::{wiring_body, wiring_body_in};
+        use crate::github::repo_meta::tests::wiring_body;
         const EXEMPT: [&str; 4] = [
             "git_push_tag_core",
             "git_delete_tag_core",
             "git_delete_remote_branch_core",
             "delete_remote_branch_leased",
         ];
-        let ops = production_text(include_str!("../ops.rs"));
-        let pr = production_text(include_str!("../../github/pr.rs"));
-        let gitlab = production_text(include_str!("../../forge/gitlab.rs"));
-        let bitbucket = production_text(include_str!("../../forge/bitbucket.rs"));
+        let ops = production_text("ops.rs", include_str!("../ops.rs"));
+        let pr = production_text("pr.rs", include_str!("../../github/pr.rs"));
+        let gitlab = production_text("gitlab.rs", include_str!("../../forge/gitlab.rs"));
+        let bitbucket = production_text("bitbucket.rs", include_str!("../../forge/bitbucket.rs"));
+        let cut = |file: &'static str, source: &str| (file, production_text(file, source));
         let files = [
             ("ops.rs", ops.clone()),
-            (
+            cut(
                 "branches/config_repair.rs",
-                production_text(include_str!("../branches/config_repair.rs")),
+                include_str!("../branches/config_repair.rs"),
             ),
-            (
+            cut(
                 "branches/create_checkout.rs",
-                production_text(include_str!("../branches/create_checkout.rs")),
+                include_str!("../branches/create_checkout.rs"),
             ),
-            (
+            cut(
                 "branches/default_branch.rs",
-                production_text(include_str!("../branches/default_branch.rs")),
+                include_str!("../branches/default_branch.rs"),
             ),
-            (
-                "branches/delete.rs",
-                production_text(include_str!("../branches/delete.rs")),
-            ),
-            (
+            cut("branches/delete.rs", include_str!("../branches/delete.rs")),
+            cut(
                 "branches/divergence.rs",
-                production_text(include_str!("../branches/divergence.rs")),
+                include_str!("../branches/divergence.rs"),
             ),
-            (
-                "branches/in_use.rs",
-                production_text(include_str!("../branches/in_use.rs")),
-            ),
-            (
+            cut("branches/in_use.rs", include_str!("../branches/in_use.rs")),
+            cut(
                 "branches/listing.rs",
-                production_text(include_str!("../branches/listing.rs")),
+                include_str!("../branches/listing.rs"),
             ),
-            (
-                "branches/marks.rs",
-                production_text(include_str!("../branches/marks.rs")),
-            ),
-            (
-                "branches/mod.rs",
-                production_text(include_str!("../branches/mod.rs")),
-            ),
-            (
-                "branches/names.rs",
-                production_text(include_str!("../branches/names.rs")),
-            ),
-            (
-                "branches/refs.rs",
-                production_text(include_str!("../branches/refs.rs")),
-            ),
-            (
+            cut("branches/marks.rs", include_str!("../branches/marks.rs")),
+            cut("branches/mod.rs", include_str!("../branches/mod.rs")),
+            cut("branches/names.rs", include_str!("../branches/names.rs")),
+            cut("branches/refs.rs", include_str!("../branches/refs.rs")),
+            cut(
                 "branches/remote_branch.rs",
-                production_text(include_str!("../branches/remote_branch.rs")),
+                include_str!("../branches/remote_branch.rs"),
             ),
-            (
-                "branches/rename.rs",
-                production_text(include_str!("../branches/rename.rs")),
-            ),
-            (
+            cut("branches/rename.rs", include_str!("../branches/rename.rs")),
+            cut(
                 "branches/renamed_copy.rs",
-                production_text(include_str!("../branches/renamed_copy.rs")),
+                include_str!("../branches/renamed_copy.rs"),
             ),
-            (
+            cut(
                 "branches/spelling.rs",
-                production_text(include_str!("../branches/spelling.rs")),
+                include_str!("../branches/spelling.rs"),
             ),
-            (
+            cut(
                 "branches/unpushed.rs",
-                production_text(include_str!("../branches/unpushed.rs")),
+                include_str!("../branches/unpushed.rs"),
             ),
-            (
-                "branches/update.rs",
-                production_text(include_str!("../branches/update.rs")),
-            ),
-            (
+            cut("branches/update.rs", include_str!("../branches/update.rs")),
+            cut(
                 "branches/upstream_rewrite.rs",
-                production_text(include_str!("../branches/upstream_rewrite.rs")),
+                include_str!("../branches/upstream_rewrite.rs"),
             ),
-            ("remote/creds.rs", production_text(include_str!("creds.rs"))),
-            (
+            cut("remote/creds.rs", include_str!("creds.rs")),
+            cut(
                 "remote/default_branch.rs",
-                production_text(include_str!("default_branch.rs")),
+                include_str!("default_branch.rs"),
             ),
-            ("remote/fetch.rs", production_text(include_str!("fetch.rs"))),
-            (
-                "remote/publish.rs",
-                production_text(include_str!("publish.rs")),
-            ),
-            ("remote/pull.rs", production_text(include_str!("pull.rs"))),
-            ("remote/push.rs", production_text(include_str!("push.rs"))),
-            (
-                "remote/redact.rs",
-                production_text(include_str!("redact.rs")),
-            ),
-            (
-                "remote/remotes.rs",
-                production_text(include_str!("remotes.rs")),
-            ),
-            (
-                "remote/tracking.rs",
-                production_text(include_str!("tracking.rs")),
-            ),
-            (
-                "autostash.rs",
-                production_text(include_str!("../autostash.rs")),
-            ),
-            (
-                "pr_checkout.rs",
-                production_text(include_str!("../pr_checkout.rs")),
-            ),
-            (
-                "pull_guard.rs",
-                production_text(include_str!("../pull_guard.rs")),
-            ),
+            cut("remote/fetch.rs", include_str!("fetch.rs")),
+            cut("remote/publish.rs", include_str!("publish.rs")),
+            cut("remote/pull.rs", include_str!("pull.rs")),
+            cut("remote/push.rs", include_str!("push.rs")),
+            cut("remote/redact.rs", include_str!("redact.rs")),
+            cut("remote/remotes.rs", include_str!("remotes.rs")),
+            cut("remote/tracking.rs", include_str!("tracking.rs")),
+            cut("autostash.rs", include_str!("../autostash.rs")),
+            cut("pr_checkout.rs", include_str!("../pr_checkout.rs")),
+            cut("pull_guard.rs", include_str!("../pull_guard.rs")),
             ("pr.rs", pr.clone()),
             ("gitlab.rs", gitlab.clone()),
             ("bitbucket.rs", bitbucket.clone()),
@@ -940,8 +883,10 @@ mod tests {
             ("bitbucket.rs", &bitbucket, "publish_repo", "&branch", 1),
         ];
         for (file, text, name, branch, count) in roster {
-            let body = wiring_body_in(file, text, name);
-            assert!(roster_holds(&body, branch, count), "{name}:\n{body}");
+            let scan = Scan::of_fn(file, text, name);
+            if let Err(why) = roster_holds(&scan, branch, count) {
+                panic!("{why}");
+            }
         }
         // The branches/ entries must name every file in that folder, so a new seam cannot
         // escape the scan; this runs before the scan so a missed file is the first failure.
@@ -1005,12 +950,20 @@ mod tests {
             on_disk_remote,
             "the roster's remote/ entries plus EXCLUDED differ from the files in src/git/remote"
         );
-        let excluded_clean =
-            |file: &str, text: &str| column0_fns(file, &production_text(text)).is_empty();
+        let excluded_clean = |file: &str, text: &str| match column0_fns(
+            file,
+            &production_text(file, text),
+        )
+        .first()
+        {
+            Some((name, _)) => Err(format!("a column-0 fn `{name}`")),
+            None => Ok(()),
+        };
         for name in EXCLUDED {
             let text = std::fs::read_to_string(git_dir.join("remote").join(name)).unwrap();
-            assert!(
+            assert_eq!(
                 excluded_clean(name, &text),
+                Ok(()),
                 "src/git/remote/{name} holds a column-0 fn: move {name} from EXCLUDED to the roster"
             );
         }
@@ -1021,7 +974,7 @@ mod tests {
             for (file, text) in files {
                 if file.starts_with("branches/") || file.starts_with("remote/") {
                     let disk = std::fs::read_to_string(git_dir.join(file)).unwrap();
-                    if *text != production_text(&disk) {
+                    if *text != production_text(file, &disk) {
                         wrong.push(file.to_string());
                     }
                 }
@@ -1033,16 +986,37 @@ mod tests {
             wrong.is_empty(),
             "roster texts differ from their labels' files: {wrong:?}"
         );
-        let flag = |files: &[(&str, String)]| {
+        // A text's verdict depends only on its label and text, so each control re-scans, and
+        // re-checks for a fn, only the text it changed.
+        let mut verdicts = std::collections::HashMap::<(String, String), Vec<String>>::new();
+        let mut flag = |files: &[(&str, String)]| {
             let mut flagged = Vec::new();
             for (file, text) in files {
-                assert!(!column0_fns(file, text).is_empty(), "{file}: no fn read");
-                flagged.extend(unrechecked_pushes(file, text));
+                flagged.extend(
+                    verdicts
+                        .entry((file.to_string(), text.clone()))
+                        .or_insert_with(|| {
+                            let indexed = crate::source_scan::index(file, text);
+                            let spans = column0_fn_spans(&indexed, file);
+                            assert!(!spans.is_empty(), "{file}: no fn read");
+                            unrechecked_in(file, &indexed, spans)
+                        })
+                        .iter()
+                        .cloned(),
+                );
             }
             flagged
         };
         let mut flagged = flag(&files);
         flagged.sort();
+        let fnless = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            flag(&[("fnless", "const X: u8 = 0;\n".to_string())])
+        }))
+        .expect_err("a text without a fn must panic");
+        assert_eq!(
+            fnless.downcast_ref::<String>().map(String::as_str),
+            Some("fnless: no fn read")
+        );
         let mut exempt = EXEMPT.map(str::to_string).to_vec();
         exempt.sort();
         assert_eq!(
@@ -1056,23 +1030,41 @@ mod tests {
             "run_git_mutating_with_creds(",
         );
         assert_ne!(m1, ops, "m1 changed nothing");
-        assert!(
-            !roster_holds(&wiring_body(&m1, "push_pr_head"), "head", 1),
+        assert_eq!(
+            roster_holds(&Scan::of_fn("m1", &m1, "push_pr_head"), "head", 1),
+            Err(format!(
+                "m1: push_pr_head: 0 call(s) of `{BRANCH_RUNNER}`, expected 1"
+            )),
             "m1: R1"
         );
-        assert!(
-            unrechecked_pushes("m1", &m1).contains(&"push_pr_head".to_string()),
+        assert_eq!(
+            unrechecked_pushes("m1", &m1),
+            ["push_pr_head", "git_push_tag_core", "git_delete_tag_core"],
             "m1: R2"
         );
-        // m2: a PR create re-checking the base instead of the head.
-        let body = wiring_body(&pr, "gh_pr_create_core");
-        let m2 = body.replacen(
-            "NETWORK_TIMEOUT,\n        &head,",
-            "NETWORK_TIMEOUT,\n        &base,",
-            1,
+        // m2: a PR create re-checking the base instead of the head at its second spawn.
+        let scan = Scan::of_fn("pr.rs", &pr, "gh_pr_create_core");
+        let spawns = scan.reach(BRANCH_RUNNER);
+        assert_eq!(spawns.len(), 2, "m2: gh_pr_create_core's spawns");
+        let last = spawns
+            .iter()
+            .nth(1)
+            .and_then(|call| call.last_arg())
+            .expect("m2: the second spawn's last argument");
+        assert!(
+            last.is("&head"),
+            "m2: the second spawn names {}",
+            last.text()
         );
-        assert_ne!(m2, body, "m2 changed nothing");
-        assert!(!roster_holds(&m2, "&head", 2), "m2: R1");
+        let mut m2 = scan.text().to_string();
+        m2.replace_range(last.at(), "&base");
+        assert_eq!(
+            roster_holds(&Scan::file("m2", &m2), "&head", 2),
+            Err(format!(
+                "m2: a `{BRANCH_RUNNER}` call names `& base` last, expected `&head`"
+            )),
+            "m2: R1"
+        );
         // m3: a new push on the plain runner.
         let m3 =
             "async fn x() { run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await }";
@@ -1093,7 +1085,13 @@ mod tests {
             .filter(|(file, _)| *file != "branches/update.rs")
             .cloned()
             .collect();
-        assert_ne!(listed(&m5), on_disk, "m5");
+        assert_eq!(
+            listed(&m5)
+                .symmetric_difference(&on_disk)
+                .collect::<Vec<_>>(),
+            ["update.rs"],
+            "m5"
+        );
         // m6: a plain-runner push planted in one seam's text is flagged.
         const PLANTED: &str =
             "\nasync fn planted() { run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await }\n";
@@ -1121,7 +1119,13 @@ mod tests {
             .filter(|(file, _)| *file != "remote/fetch.rs")
             .cloned()
             .collect();
-        assert_ne!(covered(&m8), on_disk_remote, "m8");
+        assert_eq!(
+            covered(&m8)
+                .symmetric_difference(&on_disk_remote)
+                .collect::<Vec<_>>(),
+            ["fetch.rs"],
+            "m8"
+        );
         // m9: a plain-runner push planted in remote/push.rs's text is flagged.
         let mut m9 = files.clone();
         for (file, text) in &mut m9 {
@@ -1134,7 +1138,11 @@ mod tests {
         let mod_text = std::fs::read_to_string(git_dir.join("remote/mod.rs")).unwrap();
         let m10 = format!("fn planted() {{}}\n{mod_text}");
         assert_ne!(m10, mod_text, "m10 changed nothing");
-        assert!(!excluded_clean("m10", &m10), "m10");
+        assert_eq!(
+            excluded_clean("m10", &m10),
+            Err("a column-0 fn `planted`".to_string()),
+            "m10"
+        );
         // m11: two remote/ files' texts swapped under their labels are both reported.
         let mut m11 = files.clone();
         let (push, creds) = (at("remote/push.rs"), at("remote/creds.rs"));
@@ -1152,11 +1160,10 @@ mod tests {
             ("g1b", include_str!("../../github/pr.rs")),
             ("g1c", "fn a() {}\n#[cfg(test)]\nmod tests {\n}\n"),
         ] {
-            let text = production_text(&format!("{source}{PLANTED}"));
-            assert!(
-                unrechecked_pushes(label, &text).contains(&"planted".to_string()),
-                "{label}"
-            );
+            let text = production_text(label, &format!("{source}{PLANTED}"));
+            let mut want = unrechecked_pushes(label, &production_text(label, source));
+            want.push("planted".to_string());
+            assert_eq!(unrechecked_pushes(label, &text), want, "{label}");
         }
         // g2: a column-0 `}` inside a string or comment ends no body, and a column-0 fn
         // spelled inside a comment or literal is no fn.
@@ -1165,13 +1172,17 @@ mod tests {
         let g2b = g2a.replace("let s = \"\n}\n\";", "/*\n}\n*/");
         assert_ne!(g2b, g2a, "g2b changed nothing");
         assert_eq!(unrechecked_pushes("g2b", &g2b), ["x"], "g2b");
+        // g3: a plain-runner call in a local `macro_rules!` body counts.
+        let g3 = "async fn x() {\n    macro_rules! go {\n        ($argv:expr) => {\n            run_git_mutating_with_creds(s, r, &[], $argv, T).await\n        };\n    }\n    go!(&[\"push\", \"o\", \"b\"])\n}\n";
+        assert_eq!(unrechecked_pushes("g3", g3), ["x"], "g3");
         for prefix in [
             "/*\nfn phantom() {}\n*/\n",
             "#[doc = \"\nfn phantom() {}\n\"]\nconst D: () = ();\n",
             "const S: &str = \"\nfn phantom() {}\n\";\n",
         ] {
-            assert!(
+            assert_eq!(
                 excluded_clean("g2c", &format!("{prefix}{mod_text}")),
+                Ok(()),
                 "g2c: {prefix}"
             );
         }
@@ -1183,6 +1194,9 @@ mod tests {
         };
         let g2d = "const A: &str = \"a/*\";\nfn found() {}\nconst B: &str = \"*/\";\nfn also_found() {}\n";
         assert_eq!(names(g2d), ["found", "also_found"], "g2d");
+        // g3: a column-0 method of a `#[rustfmt::skip]` impl is a column-0 fn.
+        let g3 = "#[rustfmt::skip]\nimpl X {\nasync fn rogue() { run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await }\n}\n";
+        assert_eq!(unrechecked_pushes("g3", g3), ["rogue"], "g3");
     }
 
     #[test]
@@ -1195,7 +1209,7 @@ mod tests {
         };
         // s1: a cfg(test) item that is no module stays, and the test module after it goes.
         let s1 = "#[cfg(test)]\ntokio::task_local! {\n    static HOOK: u8;\n}\n\nfn kept() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
-        let text = production_text(s1);
+        let text = production_text("fixture", s1);
         assert!(
             text.contains("    static HOOK: u8;\n"),
             "s1 keeps HOOK: {text:?}"
@@ -1209,13 +1223,13 @@ mod tests {
         // c1: an attribute line that also holds an item ends the attribute run.
         let c1 =
             "#[cfg(test)]\n#[allow(dead_code)] const T: () = ();\nmod live {\nfn planted() {}\n}\n";
-        if production_text(c1) != c1 {
-            wrong.push(format!("c1: {:?}", production_text(c1)));
+        if production_text("fixture", c1) != c1 {
+            wrong.push(format!("c1: {:?}", production_text("fixture", c1)));
         }
         // c3: a comment opened after the close line's `}` still hides what it holds.
         let c3 = "#[cfg(test)]\nmod tests {\n    fn t() {}\n} /* note\nfn hidden() {}\n*/\nfn kept() {}\n";
-        if names(&production_text(c3)) != ["kept"] {
-            wrong.push(format!("c3: {:?}", names(&production_text(c3))));
+        if names(&production_text("fixture", c3)) != ["kept"] {
+            wrong.push(format!("c3: {:?}", names(&production_text("fixture", c3))));
         }
         // c4: a column-0 line led by a comment is code when code follows the comment.
         if names("/* c */ pub fn planted() {\n}\n") != ["planted"] {
@@ -1232,11 +1246,11 @@ mod tests {
         let fixtures = format!(
             "#[cfg(test)]\nmod fixtures {{\n    const S: &str = \"\n\"; }} pub fn pushy() {{\n{push}"
         );
-        if std::panic::catch_unwind(|| production_text(&fixtures)).is_ok() {
+        if std::panic::catch_unwind(|| production_text("fixture", &fixtures)).is_ok() {
             wrong.push("c5 cut: no panic".to_string());
         }
         let continued = "#[cfg(test)]\nmod tests {\n    const S: &str = \"\n\";\n}\nfn kept() {}\n";
-        if names(&production_text(continued)) != ["kept"] {
+        if names(&production_text("fixture", continued)) != ["kept"] {
             wrong.push("c5 continued string".to_string());
         }
         // c6: comment-only and blank lines between the attributes and the header are
@@ -1251,7 +1265,7 @@ mod tests {
             let c6 = format!(
                 "#[cfg(test)]\n{between}mod tests {{\n    fn t() {{}}\n}}\nfn kept() {{}}\n"
             );
-            let text = production_text(&c6);
+            let text = production_text("fixture", &c6);
             let blank = "\n".repeat(c6.matches('\n').count() - 1);
             if text != format!("{blank}fn kept() {{}}\n") {
                 wrong.push(format!("c6 {between:?}: {text:?}"));
@@ -1278,7 +1292,7 @@ mod tests {
                 "mod outer {\n#[cfg(test)]\nmod tests {\n    fn t() {}\n    }\n    fn later() {}\n}\n",
             ),
         ] {
-            if let Ok(text) = std::panic::catch_unwind(|| production_text(c7)) {
+            if let Ok(text) = std::panic::catch_unwind(|| production_text("fixture", c7)) {
                 wrong.push(format!("c7 {label}: {text:?}"));
             }
         }
@@ -1292,10 +1306,10 @@ mod tests {
             ("#[cfg(test)] // note", "mod tests {"),
         ] {
             let c8 = format!("{attribute}\n{header}\n    fn t() {{}}\n}}\nfn kept() {{}}\n");
-            if production_text(&c8) != "\n\n\n\nfn kept() {}\n" {
+            if production_text("fixture", &c8) != "\n\n\n\nfn kept() {}\n" {
                 wrong.push(format!(
                     "c8 {attribute:?} {header:?}: {:?}",
-                    production_text(&c8)
+                    production_text("fixture", &c8)
                 ));
             }
         }
@@ -1303,8 +1317,8 @@ mod tests {
             "#[cfg(test)]\nmod tests;\nfn kept() {}\n",
             "#[cfg(test)] // note\nmod tests; // c\nfn kept() {}\n",
         ] {
-            if production_text(c8) != c8 {
-                wrong.push(format!("c8 {c8:?}: {:?}", production_text(c8)));
+            if production_text("fixture", c8) != c8 {
+                wrong.push(format!("c8 {c8:?}: {:?}", production_text("fixture", c8)));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
@@ -1343,80 +1357,71 @@ mod tests {
         {
             wrong.push(format!("bodies: {bodies:?}"));
         }
-        // A brace in the signature (in its brackets, parentheses or angles, or after a type
-        // macro's `!`, spaced, commented or not), a `;` before any body and a second fn on
-        // the close's line each fail closed instead of reading another body or missing the
-        // push.
-        let sig = "a brace in its signature";
-        let decl = "a `;` comes before any body";
-        for (label, header, want) in [
-            ("array length", "async fn pushy(_: [u8; { 1 + 1 }]) {", sig),
-            (
-                "const generic return",
-                "async fn pushy() -> Foo<{ 1 }> {",
-                sig,
-            ),
-            (
-                "where clause",
-                "async fn pushy<T>(t: T) where T: Tr<{ 1 }> {",
-                sig,
-            ),
-            (
-                "block at eol",
-                "async fn pushy(_: [u8; {\n    1\n}\n]) {",
-                sig,
-            ),
-            (
-                "block, then a comment",
-                "async fn pushy(_: [u8; { 1 } /*\n*/ ]) {",
-                sig,
-            ),
-            (
-                "block, then a line comment",
-                "async fn pushy(\n    _: [u8; {\n        1\n    } // c\n    ],\n) {",
-                sig,
-            ),
-            ("type macro", "async fn pushy() -> ty! {\n    u8\n}\n{", sig),
-            ("glued type macro", "fn pushy() -> m!{u8} {", sig),
-            (
-                "where, multi-line",
-                "async fn pushy<T>()\nwhere\n    T: Tr<{\n        1\n    }\n    >,\n{",
-                sig,
-            ),
-            ("bodyless, then a fn", "fn a(); fn pushy() {", decl),
-            (
-                "extern decl",
-                "extern \"C\" {\nfn ext();\n}\nasync fn pushy() {",
-                decl,
-            ),
-            ("trait decl", "trait T {\nfn d();\nfn pushy() {", decl),
-            (
-                "two fns on a line",
-                "fn a() {} async fn pushy() {",
-                "code follows",
-            ),
-        ] {
-            let text = format!("{header}\n{push}");
-            let got = std::panic::catch_unwind(|| unrechecked_pushes("fixture", &text));
-            match got.map_err(|e| e.downcast_ref::<String>().cloned()) {
-                Err(Some(message))
-                    if message.starts_with("fixture: `fn ") && message.contains(want) => {}
-                other => wrong.push(format!("{label}: {other:?}")),
-            }
+        // A second fn on the close's line fails closed instead of reading another body or
+        // missing the push.
+        let text = format!("fn a() {{}} async fn pushy() {{\n{push}");
+        let got = std::panic::catch_unwind(|| unrechecked_pushes("fixture", &text));
+        match got.map_err(|e| e.downcast_ref::<String>().cloned()) {
+            Err(Some(message))
+                if message.starts_with("fixture: `fn ") && message.contains("code follows") => {}
+            other => wrong.push(format!("two fns on a line: {other:?}")),
         }
-        let second = "fn a() {\n}\nfn pushy(_: [u8; {\n1\n}\n]) {";
-        let got = std::panic::catch_unwind(|| {
-            unrechecked_pushes("fixture", &format!("{second}\n{push}"))
-        });
+        // A column-0 fn inside a trait or impl block (a default body or a method) is read like
+        // an item of the file.
+        let names: Vec<String> =
+            column0_fns("fixture", "trait T {\nfn d() {}\n}\nfn pushy() {\n}\n")
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+        if names != ["d", "pushy"] {
+            wrong.push(format!("trait default body: {names:?}"));
+        }
+        // A trait never closed is text that does not lex.
+        let trait_decl = format!("trait T {{\nfn d();\nfn pushy() {{\n{push}");
+        let got = std::panic::catch_unwind(|| unrechecked_pushes("fixture", &trait_decl));
         if got
             .map_err(|e| e.downcast_ref::<String>().cloned())
             .err()
             .flatten()
-            != Some(format!("fixture: `fn pushy` on line 3: {sig}"))
+            != Some("fixture: unclosed `{` opened on line 1".to_string())
         {
-            wrong.push("second fn's signature brace".to_string());
+            wrong.push("trait decl".to_string());
         }
+        // Every header syn reads is scanned: a brace in the signature (in its brackets,
+        // parentheses or angles, or a type macro's), a declaration ahead of the fn, a never
+        // type, nested generics.
         for (label, header) in [
+            ("array length", "async fn pushy(_: [u8; { 1 + 1 }]) {"),
+            ("const generic return", "async fn pushy() -> Foo<{ 1 }> {"),
+            (
+                "where clause",
+                "async fn pushy<T>(t: T) where T: Tr<{ 1 }> {",
+            ),
+            ("block at eol", "async fn pushy(_: [u8; {\n    1\n}\n]) {"),
+            (
+                "block, then a comment",
+                "async fn pushy(_: [u8; { 1 } /*\n*/ ]) {",
+            ),
+            (
+                "block, then a line comment",
+                "async fn pushy(\n    _: [u8; {\n        1\n    } // c\n    ],\n) {",
+            ),
+            ("type macro", "async fn pushy() -> ty! {\n    u8\n}\n{"),
+            ("glued type macro", "fn pushy() -> m!{u8} {"),
+            (
+                "where, multi-line",
+                "async fn pushy<T>()\nwhere\n    T: Tr<{\n        1\n    }\n    >,\n{",
+            ),
+            ("bodyless, then a fn", "fn a(); fn pushy() {"),
+            ("closed trait decl", "trait T {\nfn d();\n}\nfn pushy() {"),
+            (
+                "extern decl",
+                "extern \"C\" {\nfn ext();\n}\nasync fn pushy() {",
+            ),
+            (
+                "second fn's signature brace",
+                "fn a() {\n}\nfn pushy(_: [u8; {\n1\n}\n]) {",
+            ),
             ("never type", "fn pushy() -> ! {"),
             (
                 "nested generics and a where clause",
@@ -1444,11 +1449,11 @@ mod tests {
     fn column0_refusals_name_the_file_and_its_line() {
         let source =
             "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\nfn b() {} fn c() {\n}\n";
-        column0_fns("x.rs", &production_text(source));
+        column0_fns("x.rs", &production_text("x.rs", source));
     }
 
-    /// Runner names and `"push"` count only in code and as a whole string token, so text
-    /// inside a longer literal neither flags a fn nor hides a real push.
+    /// Runner calls count only in code and `"push"` only as a whole string token's decoded
+    /// value, so text inside a longer literal neither flags a fn nor hides a real push.
     #[test]
     fn unrechecked_pushes_read_only_code_calls_and_whole_push_tokens() {
         let call = "run_git_mutating_with_creds(s, r, &[], &[\"push\"], T)";
@@ -1492,10 +1497,10 @@ mod tests {
                 wrong.push(format!("{label}: {got:?}"));
             }
         }
-        // A token's value counts once its raw prefix with its hashes and then its quotes are
-        // stripped: a raw `push` flags; a prefix, suffix, escaped quote or second quote keeps
-        // the token out; and the run is the whole literal, wherever it sits. Escapes are not
-        // decoded, so a `push` spelled with one is not seen (see `pushes_unrechecked`).
+        // A string token's decoded value counts: a raw `push` or one spelled with an escape or a
+        // continuation flags, and so does a `push` beside another literal; a byte or C string,
+        // a suffix, an escaped or second quote, a comment or a doc comment keeps it out. A call
+        // counts in code only, spaced, as a method or under a suffixed name.
         let argv = |argv: &str| {
             format!(
                 "fn p() {{\n    run_git_mutating_with_creds(s, r, &[], &[{argv}], T).await\n}}\n"
@@ -1522,30 +1527,136 @@ mod tests {
             ("escaped quotes around", beside("let _ = \"\\\"push\\\"\";"), &[]),
             ("raw, quoted inside", beside("let _ = r#\"\"push\"\"#;"), &[]),
             ("comment", beside("// \"push\""), &[]),
+            ("escaped x73", argv("\"pu\\x73h\""), &["p"]),
+            ("escaped u70", argv("\"\\u{70}ush\""), &["p"]),
+            ("continuation", argv("\"pu\\\n        sh\""), &["p"]),
+            ("adjacent literals", beside("m!(\"x\"\"push\");"), &["p"]),
+            ("C string", argv("c\"push\""), &[]),
+            ("doc comment", beside("///push\n    let _ = ();"), &[]),
+            (
+                "spaced call",
+                "fn p() {\n    run_git_mutating_with_creds (s, r, &[], &[\"push\"], T).await\n}\n"
+                    .to_string(),
+                &["p"],
+            ),
+            (
+                "method call",
+                "fn p() {\n    x.run_git_mutating_with_creds(s, r, &[], &[\"push\"], T).await\n}\n"
+                    .to_string(),
+                &["p"],
+            ),
+            (
+                "suffix-named runner",
+                "fn p() {\n    retry_run_git_mutating_with_creds(s, r, &[], &[\"push\"], T).await\n}\n"
+                    .to_string(),
+                &["p"],
+            ),
         ] {
             let got = unrechecked_pushes(label, &text);
             if got != want {
                 wrong.push(format!("{label}: {got:?}"));
             }
         }
+        // CRLF text reads as its LF twin: the literals, the fn spans and the scan share one
+        // text, so every line ending ahead of a fn moves none of its offsets apart.
+        let lf = format!(
+            "fn a() {{\n    let _ = \"push\";\n}}\n{}fn b() {{\n    let _ = 1;\n}}\n{}",
+            argv("\"pu\\x73h\""),
+            beside("let _ = r#\"push\"#;")
+        );
+        let crlf = lf.replace('\n', "\r\n");
+        let (got_lf, got_crlf) = (
+            unrechecked_pushes("lf", &lf),
+            unrechecked_pushes("crlf", &crlf),
+        );
+        if got_lf != ["p", "p"] || got_crlf != got_lf {
+            wrong.push(format!("crlf: {got_crlf:?}, lf: {got_lf:?}"));
+        }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// R1 reads runner calls from code: a runner named in a literal neither fails nor passes
+    /// a fn, and a call counts spaced, as a method or under a suffixed name.
+    #[test]
+    fn roster_reads_runner_calls_not_literals() {
+        let mut wrong = Vec::new();
+        for (label, src, want) in [
+            (
+                "plain runner in a literal",
+                "async fn f() {\n    let _ = \"run_git_mutating_with_creds(s, r, &[], &[], T)\";\n    run_git_mutating_with_creds_for_branch(s, r, &[], &[], T, head).await\n}\n",
+                Ok(()),
+            ),
+            (
+                "branch runner only in a literal",
+                "async fn f() {\n    let _ = \"run_git_mutating_with_creds_for_branch(s, r, &[], &[], T, head)\";\n}\n",
+                Err("fixture: f: 0 call(s) of `run_git_mutating_with_creds_for_branch`, expected 1"),
+            ),
+            (
+                "quotes and brackets in the argv",
+                "async fn f() {\n    run_git_mutating_with_creds_for_branch(s, r, &[], &[\"\\\")\", \"[\"], '\"', head).await\n}\n",
+                Ok(()),
+            ),
+            (
+                "spaced call",
+                "async fn f() {\n    run_git_mutating_with_creds_for_branch (s, r, &[], &[], T, head).await\n}\n",
+                Ok(()),
+            ),
+            (
+                "plain runner as a method",
+                "async fn f() {\n    run_git_mutating_with_creds_for_branch(s, r, &[], &[], T, head).await;\n    x.run_git_mutating_with_creds(s, r, &[], &[], T).await\n}\n",
+                Err("fixture: f: calls the plain runner `run_git_mutating_with_creds`"),
+            ),
+            (
+                "base named last",
+                "async fn f() {\n    run_git_mutating_with_creds_for_branch(s, r, &[], &[], T, base).await\n}\n",
+                Err("fixture: f: a `run_git_mutating_with_creds_for_branch` call names `base` last, expected `head`"),
+            ),
+            (
+                "suffix-named plain runner",
+                "async fn f() {\n    run_git_mutating_with_creds_for_branch(s, r, &[], &[], T, head).await;\n    retry_run_git_mutating_with_creds(s, r, &[], &[], T).await\n}\n",
+                Err("fixture: f: calls the plain runner `run_git_mutating_with_creds`"),
+            ),
+        ] {
+            let got = roster_holds(&Scan::of_fn("fixture", src, "f"), "head", 1);
+            if got != want.map_err(str::to_string) {
+                wrong.push(format!("{label}: {got:?}"));
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     /// c2: a test module whose matching close sits off column 0 fails the cut closed, so the
     /// column-0 fn after it is never read as part of the module.
     #[test]
-    #[should_panic(expected = "`mod tests {` closes on line 4, not with a lone column-0 `}`")]
+    #[should_panic(expected = "x.rs: `mod tests {` closes on line 4, not with a lone column-0 `}`")]
     fn production_text_refuses_a_test_module_closing_off_column_0() {
-        production_text("#[cfg(test)]\nmod tests {\n    fn t() {}\n    }\npub fn pushy() {\n    run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await\n}\n");
+        production_text("x.rs", "#[cfg(test)]\nmod tests {\n    fn t() {}\n    }\npub fn pushy() {\n    run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await\n}\n");
     }
 
     /// A column-0 close of something nested inside a test module fails the cut closed at
     /// that line, before the module's own close is read.
     #[test]
-    #[should_panic(expected = "column-0 code on line 4 inside `mod tests {`")]
+    #[should_panic(expected = "x.rs: column-0 code on line 4 inside `mod tests {`")]
     fn production_text_refuses_column0_code_inside_a_test_module() {
         production_text(
+            "x.rs",
             "#[cfg(test)]\nmod tests {\n    mod inner {\n}\n    fn leaked() {}\n}\nfn kept() {}\n",
+        );
+    }
+
+    /// A lex refusal names the file and the opener's line.
+    #[test]
+    fn production_text_refusals_name_the_file() {
+        let got =
+            std::panic::catch_unwind(|| production_text("x.rs", "#[cfg(test)]\nmod tests {\n"));
+        let message = got
+            .map_err(|e| e.downcast_ref::<String>().cloned())
+            .err()
+            .flatten()
+            .expect("an unclosed module panics with a String");
+        assert!(
+            message.starts_with("x.rs: ") && message.contains("line 2"),
+            "{message}"
         );
     }
 

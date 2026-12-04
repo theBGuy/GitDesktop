@@ -102,6 +102,11 @@ tauri-plugin-clipboard-manager = "2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Test-only: the source-scan tests (src/source_scan.rs) parse this crate's sources.
+[dev-dependencies]
+proc-macro2 = { version = "1.0.106", default-features = false, features = ["span-locations"] }
+syn = { version = "3.0.3", default-features = false, features = ["clone-impls", "full", "parsing", "printing", "visit"] }
+
 # Vendored portable-pty carrying a 1-line Windows ConPTY fix: pass NULL (not
 # INVALID_HANDLE_VALUE) std handles when spawning the pty child, so it attaches to
 # the pseudoconsole instead of allocating its own console window (which left the

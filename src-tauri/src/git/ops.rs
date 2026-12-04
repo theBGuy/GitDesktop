@@ -19165,23 +19165,25 @@ mod tests {
 
     #[test]
     fn conflict_cores_read_baselines_under_one_hold() {
-        fn holds_conflict_baseline(body: &str) -> bool {
+        use crate::source_scan::first_failing;
+        fn holds_conflict_baseline(body: &str) -> Result<(), String> {
             let code = body
                 .lines()
                 .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
                 .collect::<Vec<_>>()
                 .join("\n");
+            const LOCK: &str = "an `acquire_repo_lock(` call";
             let Some((before_lock, _)) = code.split_once("acquire_repo_lock(") else {
-                return false;
+                return Err(LOCK.into());
             };
             let Some((_, assignment)) = before_lock.rsplit_once("let ") else {
-                return false;
+                return Err("a `let` ahead of the lock".into());
             };
             let Some((binding, prefix)) = assignment.split_once('=') else {
-                return false;
+                return Err("an `=` in the lock's `let`".into());
             };
             if prefix.contains(';') {
-                return false;
+                return Err("the lock in its `let`'s own statement".into());
             }
             let binding = binding.trim();
             let binding = binding.strip_prefix("mut ").unwrap_or(binding).trim();
@@ -19191,37 +19193,82 @@ mod tests {
                     .chars()
                     .all(|ch| ch == '_' || ch.is_ascii_alphanumeric());
             let code: String = code.chars().filter(|ch| !ch.is_whitespace()).collect();
-            let (Some(lock), Some(read), Some(op)) = (
-                code.find("acquire_repo_lock("),
-                code.find("unmerged_paths("),
-                code.find("run_git_raw_index_retry("),
-            ) else {
-                return false;
+            // The split above already found it: whitespace never sits inside the name.
+            let Some(lock) = code.find("acquire_repo_lock(") else {
+                return Err(LOCK.into());
             };
-            named
-                && lock < read
-                && read < op
-                && !code.contains("run_git_mutating")
-                && !code[..op].contains(&format!("drop({binding})"))
+            let Some(read) = code.find("unmerged_paths(") else {
+                return Err("an `unmerged_paths(` read".into());
+            };
+            let Some(op) = code.find("run_git_raw_index_retry(") else {
+                return Err("a `run_git_raw_index_retry(` run".into());
+            };
+            let dropped = format!("no `drop({binding})` ahead of the op");
+            first_failing(&[
+                (named, "a named lock binding"),
+                (lock < read, "the lock ahead of the read"),
+                (read < op, "the read ahead of the op"),
+                (
+                    !code.contains("run_git_mutating"),
+                    "no `run_git_mutating` run",
+                ),
+                (!code[..op].contains(&format!("drop({binding})")), &dropped),
+            ])
         }
-        assert!(!holds_conflict_baseline(
-            "unmerged_paths(repo).await; let _guard = acquire_repo_lock(domain).await; run_git_raw_index_retry();"
-        ));
-        assert!(!holds_conflict_baseline(
-            "let _guard = acquire_repo_lock(domain).await; unmerged_paths(repo).await; run_git_mutating_raw(); run_git_raw_index_retry();"
-        ));
-        assert!(!holds_conflict_baseline(
-            "let _ = acquire_repo_lock(domain).await; unmerged_paths(repo).await; run_git_raw_index_retry();"
-        ));
-        assert!(!holds_conflict_baseline(
-            "let other = (); acquire_repo_lock(domain).await; unmerged_paths(repo).await; run_git_raw_index_retry();"
-        ));
-        assert!(!holds_conflict_baseline(
-            "let held = acquire_repo_lock(domain).await; unmerged_paths(repo).await; drop(held); run_git_raw_index_retry();"
-        ));
-        assert!(holds_conflict_baseline(
-            "let held = acquire_repo_lock(domain).await; unmerged_paths(repo).await; run_git_raw_index_retry(); drop(held);"
-        ));
+        for (body, clause) in [
+            (
+                "unmerged_paths(repo).await; let _guard = acquire_repo_lock(domain).await; run_git_raw_index_retry();",
+                "the lock ahead of the read",
+            ),
+            (
+                "let _guard = acquire_repo_lock(domain).await; unmerged_paths(repo).await; run_git_mutating_raw(); run_git_raw_index_retry();",
+                "no `run_git_mutating` run",
+            ),
+            (
+                "let _ = acquire_repo_lock(domain).await; unmerged_paths(repo).await; run_git_raw_index_retry();",
+                "a named lock binding",
+            ),
+            (
+                "let other = (); acquire_repo_lock(domain).await; unmerged_paths(repo).await; run_git_raw_index_retry();",
+                "the lock in its `let`'s own statement",
+            ),
+            (
+                "let held = acquire_repo_lock(domain).await; unmerged_paths(repo).await; drop(held); run_git_raw_index_retry();",
+                "no `drop(held)` ahead of the op",
+            ),
+            (
+                "unmerged_paths(repo).await; run_git_raw_index_retry();",
+                "an `acquire_repo_lock(` call",
+            ),
+            (
+                "acquire_repo_lock(domain).await; unmerged_paths(repo).await; run_git_raw_index_retry();",
+                "a `let` ahead of the lock",
+            ),
+            (
+                "let held: Guard; acquire_repo_lock(domain).await; unmerged_paths(repo).await; run_git_raw_index_retry();",
+                "an `=` in the lock's `let`",
+            ),
+            (
+                "let held = acquire_repo_lock(domain).await; run_git_raw_index_retry();",
+                "an `unmerged_paths(` read",
+            ),
+            (
+                "let held = acquire_repo_lock(domain).await; unmerged_paths(repo).await; run_git_raw();",
+                "a `run_git_raw_index_retry(` run",
+            ),
+            (
+                "let held = acquire_repo_lock(domain).await; run_git_raw_index_retry(); unmerged_paths(repo).await;",
+                "the read ahead of the op",
+            ),
+        ] {
+            assert_eq!(holds_conflict_baseline(body), Err(clause.into()), "{body}");
+        }
+        assert_eq!(
+            holds_conflict_baseline(
+                "let held = acquire_repo_lock(domain).await; unmerged_paths(repo).await; run_git_raw_index_retry(); drop(held);"
+            ),
+            Ok(())
+        );
         let source = include_str!("ops.rs").replace("\r\n", "\n");
         let production = source.split_once("\nmod tests {").unwrap().0;
         for name in [
@@ -19233,13 +19280,13 @@ mod tests {
         ] {
             let tail = production.split_once(&format!("fn {name}(")).unwrap().1;
             let body = tail.split_once("\n}").unwrap().0;
-            assert!(holds_conflict_baseline(body), "{name}");
+            assert_eq!(holds_conflict_baseline(body), Ok(()), "{name}");
         }
     }
 
     #[test]
     fn cherry_pick_skip_results_are_bound() {
-        fn skip_results_are_bound(source: &str) -> bool {
+        fn skip_results_are_bound(source: &str) -> Result<(), String> {
             let code: String = source
                 .lines()
                 .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
@@ -19249,40 +19296,74 @@ mod tests {
                 .filter(|ch| !ch.is_whitespace())
                 .collect();
             let sites: Vec<_> = code.match_indices("[\"cherry-pick\",\"--skip\"]").collect();
-            !sites.is_empty()
-                && sites.iter().all(|(at, _)| {
-                    let Some(run) = code[..*at].rfind("run_git") else {
-                        return false;
-                    };
-                    let lead = &code[..run];
-                    let start = lead.rfind([';', '{', '}']).map_or(0, |pos| pos + 1);
-                    let Some(assignment) = lead[start..].strip_prefix("let") else {
-                        return false;
-                    };
-                    let Some((binding, _)) = assignment.split_once('=') else {
-                        return false;
-                    };
-                    binding.starts_with(|ch: char| ch.is_ascii_alphabetic())
-                        && binding
-                            .chars()
-                            .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
-                })
+            if sites.is_empty() {
+                return Err("a `[\"cherry-pick\", \"--skip\"]` argv".into());
+            }
+            for (at, _) in sites {
+                let Some(run) = code[..at].rfind("run_git") else {
+                    return Err("a `run_git` run ahead of the argv".into());
+                };
+                let lead = &code[..run];
+                let start = lead.rfind([';', '{', '}']).map_or(0, |pos| pos + 1);
+                let Some(assignment) = lead[start..].strip_prefix("let") else {
+                    return Err("a `let` binding the run".into());
+                };
+                let Some((binding, _)) = assignment.split_once('=') else {
+                    return Err("an `=` in the `let`".into());
+                };
+                if !binding.starts_with(|ch: char| ch.is_ascii_alphabetic()) {
+                    return Err("a binding that starts with a letter".into());
+                }
+                if !binding
+                    .chars()
+                    .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+                {
+                    return Err("a binding that is one identifier".into());
+                }
+            }
+            Ok(())
         }
-        assert!(!skip_results_are_bound(
-            "let _ = run_git(repo, &[\"cherry-pick\", \"--skip\"], timeout).await;"
-        ));
-        assert!(!skip_results_are_bound(
-            "let _skip = run_git(repo, &[\"cherry-pick\", \"--skip\"], timeout).await;"
-        ));
-        assert!(!skip_results_are_bound(
-            "run_git(repo, &[\"cherry-pick\", \"--skip\"], timeout).await;"
-        ));
-        assert!(skip_results_are_bound(
-            "let skip = run_git(repo, &[\"cherry-pick\", \"--skip\"], timeout).await?;"
-        ));
+        for (text, clause) in [
+            (
+                "let _ = run_git(repo, &[\"cherry-pick\", \"--skip\"], timeout).await;",
+                "a binding that starts with a letter",
+            ),
+            (
+                "let _skip = run_git(repo, &[\"cherry-pick\", \"--skip\"], timeout).await;",
+                "a binding that starts with a letter",
+            ),
+            (
+                "run_git(repo, &[\"cherry-pick\", \"--skip\"], timeout).await;",
+                "a `let` binding the run",
+            ),
+            (
+                "let skip = run_git(repo, &[\"cherry-pick\", \"--abort\"], timeout).await?;",
+                "a `[\"cherry-pick\", \"--skip\"]` argv",
+            ),
+            (
+                "let skip = other(repo, &[\"cherry-pick\", \"--skip\"], timeout).await?;",
+                "a `run_git` run ahead of the argv",
+            ),
+            (
+                "let skip run_git(repo, &[\"cherry-pick\", \"--skip\"], timeout).await?;",
+                "an `=` in the `let`",
+            ),
+            (
+                "let s: Out = run_git(repo, &[\"cherry-pick\", \"--skip\"], timeout).await?;",
+                "a binding that is one identifier",
+            ),
+        ] {
+            assert_eq!(skip_results_are_bound(text), Err(clause.into()), "{text}");
+        }
+        assert_eq!(
+            skip_results_are_bound(
+                "let skip = run_git(repo, &[\"cherry-pick\", \"--skip\"], timeout).await?;"
+            ),
+            Ok(())
+        );
         let source = include_str!("ops.rs").replace("\r\n", "\n");
         let production = source.split_once("\nmod tests {").unwrap().0;
-        assert!(skip_results_are_bound(production));
+        assert_eq!(skip_results_are_bound(production), Ok(()));
     }
 
     #[tokio::test]
@@ -28069,35 +28150,94 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         }
-        let ops = include_str!("ops.rs");
-        for name in [
+        const DISCARDS: [&str; 4] = [
             "replace_file_lines",
             "git_discard_paths_core",
             "git_discard_untracked_lines_core",
             "git_discard_all_core",
-        ] {
-            assert!(body(ops, name).contains("discard_rel_path("), "{name}");
-        }
-        let conflict = include_str!("conflict.rs");
-        for name in [
+        ];
+        const CONFLICTS: [&str; 4] = [
             "git_resolve_conflict_core",
             "git_conflict_sides",
             "git_conflict_marker_scan",
             "git_checkout_conflict_side_core",
-        ] {
-            assert!(
-                body(conflict, name).contains("conflict_rel_path("),
-                "{name}"
+        ];
+        // What breaks the gate wiring, if anything: each path core calls its rel-path gate.
+        fn gate_mismatch(ops: &str, conflict: &str) -> Result<(), String> {
+            for name in DISCARDS {
+                if !body(ops, name).contains("discard_rel_path(") {
+                    return Err(format!("{name}: a discard_rel_path call"));
+                }
+            }
+            for name in CONFLICTS {
+                if !body(conflict, name).contains("conflict_rel_path(") {
+                    return Err(format!("{name}: a conflict_rel_path call"));
+                }
+            }
+            let gate = body(conflict, "conflict_rel_path");
+            let Some(validate) = gate.find("validate_rel_path(") else {
+                return Err("conflict_rel_path: a validate_rel_path call".into());
+            };
+            let Some(discard) = gate.find("discard_rel_path(") else {
+                return Err("conflict_rel_path: a discard_rel_path call".into());
+            };
+            if validate > discard {
+                return Err("conflict_rel_path: validate_rel_path before discard_rel_path".into());
+            }
+            Ok(())
+        }
+        // `source` with `from` respelled `to` inside `fn {name}(` only.
+        fn respelled(source: &str, name: &str, from: &str, to: &str) -> String {
+            let start = source.find(&format!("fn {name}(")).expect(name);
+            let end = start + source[start..].find("\n}").expect(name);
+            assert!(source[start..end].contains(from), "{name}: {from}");
+            let edited = source[start..end].replace(from, to);
+            format!("{}{edited}{}", &source[..start], &source[end..])
+        }
+        let ops = include_str!("ops.rs");
+        let conflict = include_str!("conflict.rs");
+        assert_eq!(gate_mismatch(ops, conflict), Ok(()));
+        for name in DISCARDS {
+            let mutant = respelled(ops, name, "discard_rel_path(", "other_rel_path(");
+            assert_eq!(
+                gate_mismatch(&mutant, conflict),
+                Err(format!("{name}: a discard_rel_path call"))
             );
         }
-        let gate = body(conflict, "conflict_rel_path");
-        let validate = gate
-            .find("validate_rel_path(")
-            .expect("conflict_rel_path: validate_rel_path");
-        let discard = gate
-            .find("discard_rel_path(")
-            .expect("conflict_rel_path: discard_rel_path");
-        assert!(validate < discard, "conflict_rel_path");
+        for name in CONFLICTS {
+            let mutant = respelled(conflict, name, "conflict_rel_path(", "other_rel_path(");
+            assert_eq!(
+                gate_mismatch(ops, &mutant),
+                Err(format!("{name}: a conflict_rel_path call"))
+            );
+        }
+        let gate = "conflict_rel_path";
+        for (mutant, clause) in [
+            (
+                respelled(conflict, gate, "validate_rel_path(", "other_rel_path("),
+                "conflict_rel_path: a validate_rel_path call",
+            ),
+            (
+                respelled(conflict, gate, "discard_rel_path(", "other_rel_path("),
+                "conflict_rel_path: a discard_rel_path call",
+            ),
+            (
+                respelled(
+                    &respelled(
+                        &respelled(conflict, gate, "validate_rel_path(", "swapped_rel_path("),
+                        gate,
+                        "discard_rel_path(",
+                        "validate_rel_path(",
+                    ),
+                    gate,
+                    "swapped_rel_path(",
+                    "discard_rel_path(",
+                ),
+                "conflict_rel_path: validate_rel_path before discard_rel_path",
+            ),
+        ] {
+            assert_eq!(gate_mismatch(ops, &mutant), Err(clause.to_string()));
+        }
     }
 
     fn discard_arg(path: &str, untracked: bool) -> DiscardPath {
@@ -28651,30 +28791,131 @@ mod tests {
     #[test]
     fn discard_cores_trash_only_through_trash_entries() {
         let source = include_str!("ops.rs");
-        let strip_comments = |s: &str| -> String {
+        fn strip_comments(s: &str) -> String {
             s.lines()
                 .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
                 .collect::<Vec<_>>()
                 .join("\n")
-        };
-        let body = |name: &str| -> String {
+        }
+        fn body(source: &str, name: &str) -> String {
             let (_, tail) = source.split_once(&format!("fn {name}(")).unwrap();
             strip_comments(tail.split_once("\n}").unwrap().0)
-        };
-        for name in ["git_discard_paths_core", "git_discard_all_core"] {
-            let code = body(name);
-            assert!(code.contains("trash_entries("), "{name}");
-            assert!(!code.contains("trash_delete("), "{name}");
-            assert!(!code.contains("refuse_linked("), "{name}");
         }
-        let trash = body("trash_entries");
-        let check = trash.find("refuse_linked(").unwrap();
-        assert_eq!(trash.matches("refuse_linked(").count(), 1);
-        assert!(check < trash.find("for ").unwrap());
-        assert!(check < trash.find("trash_delete(").unwrap());
-        let production = strip_comments(source.split_once("\nmod tests {").unwrap().0);
-        assert_eq!(production.matches("trash_delete(").count(), 1);
-        assert_eq!(trash.matches("trash_delete(").count(), 1);
+        // What breaks the trash wiring in `source`, if anything.
+        fn trash_mismatch(source: &str) -> Result<(), String> {
+            for name in ["git_discard_paths_core", "git_discard_all_core"] {
+                let code = body(source, name);
+                if !code.contains("trash_entries(") {
+                    return Err(format!("{name}: a trash_entries call"));
+                }
+                if code.contains("trash_delete(") {
+                    return Err(format!("{name}: no trash_delete call"));
+                }
+                if code.contains("refuse_linked(") {
+                    return Err(format!("{name}: no refuse_linked call"));
+                }
+            }
+            let production = strip_comments(source.split_once("\nmod tests {").unwrap().0);
+            let trash = body(&production, "trash_entries");
+            let Some(check) = trash.find("refuse_linked(") else {
+                return Err("trash_entries: a refuse_linked call".into());
+            };
+            if trash.matches("refuse_linked(").count() != 1 {
+                return Err("trash_entries: one refuse_linked call".into());
+            }
+            if trash.find("for ").is_none_or(|at| check > at) {
+                return Err("trash_entries: refuse_linked before its loop".into());
+            }
+            let Some(delete) = trash.find("trash_delete(") else {
+                return Err("trash_entries: a trash_delete call".into());
+            };
+            if check > delete {
+                return Err("trash_entries: refuse_linked before trash_delete".into());
+            }
+            if production.matches("trash_delete(").count() != 1 {
+                return Err("one trash_delete call in production".into());
+            }
+            // Implied by the production count above (one call) and the find above (one here):
+            // `trash` is cut from that comment-stripped production text.
+            if trash.matches("trash_delete(").count() != 1 {
+                return Err("trash_entries: its one trash_delete call".into());
+            }
+            Ok(())
+        }
+        assert_eq!(trash_mismatch(source), Ok(()));
+        let edit = |name: &str, from: &str, to: &str| {
+            let start = source.find(&format!("fn {name}(")).expect(name);
+            let end = start + source[start..].find("\n}").expect(name);
+            assert!(source[start..end].contains(from), "{name}: {from}");
+            let edited = source[start..end].replacen(from, to, 1);
+            format!("{}{edited}{}", &source[..start], &source[end..])
+        };
+        let tests_at = source.find("\nmod tests {").unwrap();
+        let (paths, all) = ("git_discard_paths_core", "git_discard_all_core");
+        for (mutant, clause) in [
+            (
+                edit(paths, "trash_entries(", "other_entries("),
+                "git_discard_paths_core: a trash_entries call",
+            ),
+            (
+                edit(
+                    all,
+                    "trash_entries(",
+                    "trash_delete(x);\n    trash_entries(",
+                ),
+                "git_discard_all_core: no trash_delete call",
+            ),
+            (
+                edit(
+                    paths,
+                    "trash_entries(",
+                    "refuse_linked(x);\n    trash_entries(",
+                ),
+                "git_discard_paths_core: no refuse_linked call",
+            ),
+            (
+                edit("trash_entries", "refuse_linked(", "other_linked("),
+                "trash_entries: a refuse_linked call",
+            ),
+            (
+                edit(
+                    "trash_entries",
+                    "refuse_linked(",
+                    "refuse_linked(x)?;\n    refuse_linked(",
+                ),
+                "trash_entries: one refuse_linked call",
+            ),
+            (
+                edit(
+                    "trash_entries",
+                    "refuse_linked(",
+                    "for _ in x {}\n    refuse_linked(",
+                ),
+                "trash_entries: refuse_linked before its loop",
+            ),
+            (
+                edit("trash_entries", "trash_delete(", "trash_remove("),
+                "trash_entries: a trash_delete call",
+            ),
+            (
+                edit(
+                    "trash_entries",
+                    "refuse_linked(",
+                    "trash_delete(x)?;\n    refuse_linked(",
+                ),
+                "trash_entries: refuse_linked before trash_delete",
+            ),
+            (
+                format!(
+                    "{}\nfn x() {{ trash_delete(y); }}{}",
+                    &source[..tests_at],
+                    &source[tests_at..]
+                ),
+                "one trash_delete call in production",
+            ),
+        ] {
+            assert_eq!(trash_mismatch(&mutant), Err(clause.to_string()));
+        }
     }
 
     #[cfg(any(windows, unix))]
@@ -32173,9 +32414,40 @@ mod tests {
         let tail = production.split_once("fn merge_local_pr(").unwrap().1;
         let body = tail.split_once("\n}").unwrap().0;
         let read = "branch_first_rev(repo_path, head)";
-        assert_eq!(body.matches(read).count(), 1);
-        let add = body.find("&[\"worktree\", \"add\"").unwrap();
-        assert!(body.find(read).unwrap() > add);
+        let add = "&[\"worktree\", \"add\"";
+        // What breaks the head read's order in the body, if anything.
+        let ordered = |body: &str| -> Result<(), String> {
+            if body.matches(read).count() != 1 {
+                return Err("one `branch_first_rev(repo_path, head)` read".into());
+            }
+            let Some(added) = body.find(add) else {
+                return Err("a worktree add".into());
+            };
+            if body.find(read).unwrap() < added {
+                return Err("the head read after the worktree add".into());
+            }
+            Ok(())
+        };
+        assert_eq!(ordered(body), Ok(()));
+        let open = body.find('{').unwrap() + 1;
+        let early = format!(
+            "{}let _ = {read};{}",
+            &body[..open],
+            body[open..].replacen(read, "x", 1)
+        );
+        for (mutant, clause) in [
+            (
+                body.replacen(read, &format!("{read}.or({read})"), 1),
+                "one `branch_first_rev(repo_path, head)` read",
+            ),
+            (
+                body.replacen(add, "&[\"worktree\", \"plus\"", 1),
+                "a worktree add",
+            ),
+            (early, "the head read after the worktree add"),
+        ] {
+            assert_eq!(ordered(&mutant), Err(clause.to_string()));
+        }
     }
 
     /// A landed update whose worktree is still registered: the standing carries head's

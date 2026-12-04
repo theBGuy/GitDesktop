@@ -3063,93 +3063,78 @@ mod tests {
     /// Why the production text's requests break the read/write split, if they do: reads go
     /// through `raw_request`, which takes no `landed`, and only the three writes call
     /// `raw_request_split` with one.
-    fn request_split_mismatch(prod: &str) -> Option<String> {
+    fn request_split_mismatch(prod: &str) -> Result<(), String> {
         let reads = call_args(prod, "raw_request");
         if reads.len() != 4 {
-            return Some(format!("{} raw_request calls, want 4", reads.len()));
+            return Err(format!("{} raw_request calls, want 4", reads.len()));
         }
         if let Some(args) = reads.iter().find(|args| args.len() != 4) {
-            return Some(format!("a raw_request call with {} arguments", args.len()));
+            return Err(format!("a raw_request call with {} arguments", args.len()));
         }
         let gets = reads
             .iter()
             .filter(|args| args[1] == "reqwest::Method::GET")
             .count();
         if gets != 3 {
-            return Some(format!("{gets} GET reads, want 3"));
+            return Err(format!("{gets} GET reads, want 3"));
         }
         let splits = call_args(prod, "raw_request_split");
         let forward = ["creds", "method", "path", "json_body", "None"];
         let (forwards, writes): (Vec<_>, Vec<_>) =
             splits.iter().partition(|args| args[..] == forward[..]);
         if forwards.len() != 1 || writes.len() != 3 {
-            return Some(format!("raw_request_split calls {splits:?}"));
+            return Err(format!(
+                "{} forwarding and {} writing raw_request_split calls, want 1 and 3",
+                forwards.len(),
+                writes.len()
+            ));
         }
-        if let Some(args) = writes.iter().find(|args| {
-            args.len() != 5 || !args[4].starts_with("Some(") || args[1].contains("Method::GET")
-        }) {
-            return Some(format!("a write without a landed: {args:?}"));
+        if let Some(args) = writes.iter().find(|args| args.len() != 5) {
+            return Err(format!(
+                "a raw_request_split write with {} arguments",
+                args.len()
+            ));
+        }
+        if writes.iter().any(|args| !args[4].starts_with("Some(")) {
+            return Err("a raw_request_split write without a landed".into());
+        }
+        if writes.iter().any(|args| args[1].contains("Method::GET")) {
+            return Err("a GET sent as a raw_request_split write".into());
         }
         let sends = call_args(prod, "send_no_content");
-        if sends.len() != 8 || sends.iter().any(|args| args[1] == "reqwest::Method::GET") {
-            return Some(format!("send_no_content calls {sends:?}"));
+        if sends.len() != 8 {
+            return Err(format!("{} send_no_content calls, want 8", sends.len()));
         }
-        None
+        if sends.iter().any(|args| args[1] == "reqwest::Method::GET") {
+            return Err("a GET sent through send_no_content".into());
+        }
+        Ok(())
     }
 
-    /// Only the writes pass a `landed`: the edits, transitions, assignments and deletes; every
-    /// read, the `myself` probes and the JQL search (a read sent as POST) can pass none.
-    #[test]
-    fn only_jira_writes_hedge_a_timed_out_send() {
-        let src = include_str!("jira.rs");
-        // Three of these are generic (`fn get_json<T…>(`), so the head is matched either way.
-        let flat = src.replace("\r\n", "\n");
-        let prod: String = flat
-            .split("\nmod tests {")
-            .next()
-            .unwrap()
-            .split_whitespace()
-            .collect();
-        assert_eq!(request_split_mismatch(&prod), None);
-        let swap = |from: &str, to: &str| {
-            assert_eq!(prod.matches(from).count(), 1, "{from}");
-            prod.replace(from, to)
-        };
-        let gateway = swap(
-            "raw_request(&gateway,reqwest::Method::GET,\"myself\",None)",
-            "raw_request_split(&gateway,reqwest::Method::GET,\"myself\",None,Some(LandedWrite::Changed))",
-        );
-        let unmarked = swap("Some(body),Some(landed))", "Some(body),None)");
-        let first = &call_args(&prod, "send_no_content")[0];
-        let get_send = swap(
-            &format!("send_no_content({},{},", first[0], first[1]),
-            &format!("send_no_content({},reqwest::Method::GET,", first[0]),
-        );
-        // A call behind an expression keyword still counts.
-        let returned =
-            format!("{prod}fnx(){{returnraw_request(creds,reqwest::Method::PUT,path,Some(body))}}");
-        let matched = format!(
-            "{prod}fnx(){{matchsend_no_content(creds,reqwest::Method::PUT,path,None){{}}}}"
-        );
-        for mutant in [gateway, unmarked, get_send, returned, matched] {
-            assert!(request_split_mismatch(&mutant).is_some(), "{mutant}");
-        }
+    /// What breaks the send map and the creates' reads in the production text, if anything:
+    /// `raw_request_split` maps a failed send through `send_error` with its `landed`,
+    /// `raw_request` forwards with none, and the three creates read through `post_created`,
+    /// each naming what may have landed (the comment and worklog need the created id).
+    fn send_wiring_mismatch(prod: &str) -> Result<(), String> {
         let body = |name: &str| {
-            let start = flat
+            let start = prod
                 .find(&format!("fn {name}<"))
-                .or_else(|| flat.find(&format!("fn {name}(")))
-                .unwrap();
+                .or_else(|| prod.find(&format!("fn {name}(")))
+                .unwrap_or_else(|| panic!("no fn {name}"));
             // Whitespace-free, trailing commas dropped, so a rustfmt line wrap can't move it.
-            let text = flat[start..].split("\n}").next().unwrap();
+            let text = prod[start..].split("\n}").next().unwrap();
             text.split_whitespace()
                 .collect::<String>()
                 .replace(",)", ")")
         };
-        assert!(body("raw_request_split")
-            .contains("send_error(&e,\"Jirarequestfailed\",\"Jira\",landed,AppError::Jira)"));
-        assert!(body("raw_request").contains("raw_request_split(creds,method,path,json_body,None)"));
-        // The three creates read through `post_created`, each naming what may have landed; the
-        // comment and worklog need the created id.
+        if !body("raw_request_split")
+            .contains("send_error(&e,\"Jirarequestfailed\",\"Jira\",landed,AppError::Jira)")
+        {
+            return Err("a failed send mapped through send_error with its landed".into());
+        }
+        if !body("raw_request").contains("raw_request_split(creds,method,path,json_body,None)") {
+            return Err("raw_request forwarding with no landed".into());
+        }
         for (name, call, read) in [
             (
                 "issue_create",
@@ -3168,11 +3153,153 @@ mod tests {
             ),
         ] {
             let b = body(name);
-            assert!(
-                b.contains("post_created(") && b.contains(call) && b.contains(read),
-                "{name}: {b}"
-            );
-            assert!(!b.contains("post_json("), "{name}: {b}");
+            if !b.contains("post_created(") {
+                return Err(format!("{name}: a post_created call"));
+            }
+            if !b.contains(call) {
+                return Err(format!("{name}: its landed noun"));
+            }
+            if !b.contains(read) {
+                return Err(format!("{name}: its created read"));
+            }
+            if b.contains("post_json(") {
+                return Err(format!("{name}: no post_json call"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Only the writes pass a `landed`: the edits, transitions, assignments and deletes; every
+    /// read, the `myself` probes and the JQL search (a read sent as POST) can pass none.
+    #[test]
+    fn only_jira_writes_hedge_a_timed_out_send() {
+        let src = include_str!("jira.rs");
+        // Three of these are generic (`fn get_json<T…>(`), so the head is matched either way.
+        let flat = src.replace("\r\n", "\n");
+        let production = flat.split("\nmod tests {").next().unwrap();
+        let prod: String = production.split_whitespace().collect();
+        assert_eq!(request_split_mismatch(&prod), Ok(()));
+        let swap = |from: &str, to: &str| {
+            assert_eq!(prod.matches(from).count(), 1, "{from}");
+            prod.replace(from, to)
+        };
+        let myself = "raw_request(&gateway,reqwest::Method::GET,\"myself\",None)";
+        // A read turned into a landed write fails first on the read count.
+        let gateway = swap(
+            myself,
+            "raw_request_split(&gateway,reqwest::Method::GET,\"myself\",None,Some(LandedWrite::Changed))",
+        );
+        let unmarked = swap("Some(body),Some(landed))", "Some(body),None)");
+        let first = &call_args(&prod, "send_no_content")[0];
+        let get_send = swap(
+            &format!("send_no_content({},{},", first[0], first[1]),
+            &format!("send_no_content({},reqwest::Method::GET,", first[0]),
+        );
+        // A call behind an expression keyword still counts.
+        let returned =
+            format!("{prod}fnx(){{returnraw_request(creds,reqwest::Method::PUT,path,Some(body))}}");
+        let matched = format!(
+            "{prod}fnx(){{matchsend_no_content(creds,reqwest::Method::PUT,path,None){{}}}}"
+        );
+        let post = "raw_request_split(creds,reqwest::Method::POST,path,Some(body),Some(landed))";
+        let changed = "raw_request_split(creds,method,path,body,Some(LandedWrite::Changed))";
+        for (mutant, clause) in [
+            (gateway, "3 raw_request calls, want 4"),
+            (unmarked, "a raw_request_split write without a landed"),
+            (get_send, "a GET sent through send_no_content"),
+            (returned, "5 raw_request calls, want 4"),
+            (matched, "9 send_no_content calls, want 8"),
+            (
+                swap(myself, &myself.replace("None)", "None,x)")),
+                "a raw_request call with 5 arguments",
+            ),
+            (
+                swap(myself, &myself.replace("GET", "HEAD")),
+                "2 GET reads, want 3",
+            ),
+            (
+                format!("{prod}fnx(){{raw_request_split(c,reqwest::Method::PUT,p,b,Some(l))}}"),
+                "1 forwarding and 4 writing raw_request_split calls, want 1 and 3",
+            ),
+            (
+                format!("{prod}fnx(){{raw_request_split(creds,method,path,json_body,None)}}"),
+                "2 forwarding and 3 writing raw_request_split calls, want 1 and 3",
+            ),
+            (
+                swap(changed, &changed.replace("Changed))", "Changed),x)")),
+                "a raw_request_split write with 6 arguments",
+            ),
+            (
+                swap(post, &post.replace("POST", "GET")),
+                "a GET sent as a raw_request_split write",
+            ),
+        ] {
+            assert_eq!(request_split_mismatch(&mutant), Err(clause.to_string()));
+        }
+        assert_eq!(send_wiring_mismatch(production), Ok(()));
+        let edit = |from: &str, to: &str| {
+            assert_eq!(production.matches(from).count(), 1, "{from}");
+            production.replace(from, to)
+        };
+        for (mutant, clause) in [
+            (
+                edit(
+                    "\"Jira\", landed, AppError::Jira",
+                    "\"Jira\", None, AppError::Jira",
+                ),
+                "a failed send mapped through send_error with its landed",
+            ),
+            (
+                edit(
+                    "json_body, None).await?",
+                    "json_body, Some(LandedWrite::Changed)).await?",
+                ),
+                "raw_request forwarding with no landed",
+            ),
+            (
+                edit(
+                    "post_created(&creds, \"issue\",",
+                    "post_json(&creds, \"issue\",",
+                ),
+                "issue_create: a post_created call",
+            ),
+            (
+                edit(
+                    "let landed = LandedWrite::Created(\"issue\");",
+                    "let landed = LandedWrite::Changed;",
+                ),
+                "issue_create: its landed noun",
+            ),
+            (
+                edit(
+                    "created_issue_key(&reply)?;",
+                    "created_issue_key(&reply).ok();",
+                ),
+                "issue_create: its created read",
+            ),
+            (
+                edit(
+                    "let key = created_issue_key(&reply)?;",
+                    "let key = created_issue_key(&reply)?;\n    post_json(&creds);",
+                ),
+                "issue_create: no post_json call",
+            ),
+            (
+                edit(
+                    "\"comment\", LandedWrite::Posted)",
+                    "\"comment\", LandedWrite::Changed)",
+                ),
+                "issue_comment: its landed noun",
+            ),
+            (
+                edit(
+                    "created_with_id(&resp, \"worklog\")?",
+                    "created_with_id(&resp, \"worklog\").ok()",
+                ),
+                "worklog_add: its created read",
+            ),
+        ] {
+            assert_eq!(send_wiring_mismatch(&mutant), Err(clause.to_string()));
         }
     }
 
@@ -3181,6 +3308,7 @@ mod tests {
     /// no-content write's success.
     #[test]
     fn jira_writes_answer_an_unread_2xx_by_their_class() {
+        use crate::source_scan::first_failing;
         let flat = include_str!("jira.rs").replace("\r\n", "\n");
         let body = |name: &str| {
             let start = flat
@@ -3192,39 +3320,102 @@ mod tests {
         // The body read's Result reaches `write_answer` untouched: bound, then passed, and
         // never named anywhere else.
         const ANSWER: &str = "write_answer(status,resp_body,&creds.site)";
-        let unread = |b: &str| b.contains(ANSWER) && b.matches("resp_body").count() == 2;
-        let created = |b: &str| unread(b) && b.contains("jira_reply_unreadable(noun)");
-        let no_content = |b: &str| {
-            unread(b)
-                && !b.contains("jira_reply_unreadable")
-                && !b.contains("saved_reply_unreadable")
+        const HANDED: &str = "the body read handed to `write_answer`";
+        const ONCE: &str = "`resp_body` named only where it is bound and passed";
+        let unread = |b: &str| {
+            first_failing(&[
+                (b.contains(ANSWER), HANDED),
+                (b.matches("resp_body").count() == 2, ONCE),
+            ])
         };
-        let saved = |b: &str| {
-            unread(b)
-                && b.contains("saved_reply_unreadable(\"Jira\",AppError::Jira)")
-                && !b.contains("request_timed_out")
+        let created = |b: &str| -> Result<(), String> {
+            unread(b)?;
+            first_failing(&[(
+                b.contains("jira_reply_unreadable(noun)"),
+                "the create's `jira_reply_unreadable(noun)` hedge",
+            )])
         };
-        fn pin(name: &str, b: &str, holds: impl Fn(&str) -> bool, from: &str, to: &str) {
-            assert!(holds(b), "{name}: {b}");
-            assert!(b.contains(from), "{name}: {from}");
-            assert!(!holds(&b.replace(from, to)), "{name}: control");
+        let no_content = |b: &str| -> Result<(), String> {
+            unread(b)?;
+            first_failing(&[
+                (
+                    !b.contains("jira_reply_unreadable"),
+                    "no `jira_reply_unreadable` hedge",
+                ),
+                (
+                    !b.contains("saved_reply_unreadable"),
+                    "no `saved_reply_unreadable` sentence",
+                ),
+            ])
+        };
+        let saved = |b: &str| -> Result<(), String> {
+            unread(b)?;
+            first_failing(&[
+                (
+                    b.contains("saved_reply_unreadable(\"Jira\",AppError::Jira)"),
+                    "the edit's `saved_reply_unreadable` sentence",
+                ),
+                (
+                    !b.contains("request_timed_out"),
+                    "no `request_timed_out` sentence",
+                ),
+            ])
+        };
+        fn pin(
+            name: &str,
+            b: &str,
+            holds: impl Fn(&str) -> Result<(), String>,
+            controls: &[(&str, &str, &str)],
+        ) {
+            assert_eq!(holds(b), Ok(()), "{name}: {b}");
             let read_first = "write_answer(status,Ok(resp_body?),&creds.site)";
-            assert!(
-                !holds(&b.replace(ANSWER, read_first)),
-                "{name}: a read body"
-            );
             let shadowed = format!("letresp_body=Ok(resp_body?);{ANSWER}");
-            assert!(
-                !holds(&b.replace(ANSWER, &shadowed)),
-                "{name}: a shadowed body"
-            );
+            let shared = [(ANSWER, read_first, HANDED), (ANSWER, &shadowed, ONCE)];
+            for (from, to, clause) in controls.iter().chain(&shared) {
+                assert!(b.contains(from), "{name}: {from}");
+                assert_eq!(
+                    holds(&b.replace(from, to)),
+                    Err(clause.to_string()),
+                    "{name}: {to}"
+                );
+            }
         }
-        let (name, from, to) = ("post_created", "jira_reply_unreadable(noun)", "Err(e)");
-        pin(name, &body(name), created, from, to);
-        let (name, from, to) = ("send_no_content", "write_answer(", "Ok::<_,AppError>(");
-        pin(name, &body(name), no_content, from, to);
-        let (name, from, to) = ("put_json", "saved_reply_unreadable(", "request_timed_out(");
-        pin(name, &body(name), saved, from, to);
+        pin(
+            "post_created",
+            &body("post_created"),
+            created,
+            &[(
+                "jira_reply_unreadable(noun)",
+                "Err(e)",
+                "the create's `jira_reply_unreadable(noun)` hedge",
+            )],
+        );
+        let hedged = format!("{ANSWER};jira_reply_unreadable(noun)");
+        let worded = format!("{ANSWER};saved_reply_unreadable(e)");
+        pin(
+            "send_no_content",
+            &body("send_no_content"),
+            no_content,
+            &[
+                ("write_answer(", "Ok::<_,AppError>(", HANDED),
+                (ANSWER, &hedged, "no `jira_reply_unreadable` hedge"),
+                (ANSWER, &worded, "no `saved_reply_unreadable` sentence"),
+            ],
+        );
+        let timed = format!("{ANSWER};request_timed_out(e)");
+        pin(
+            "put_json",
+            &body("put_json"),
+            saved,
+            &[
+                (
+                    "saved_reply_unreadable(",
+                    "request_timed_out(",
+                    "the edit's `saved_reply_unreadable` sentence",
+                ),
+                (ANSWER, &timed, "no `request_timed_out` sentence"),
+            ],
+        );
     }
 
     #[test]

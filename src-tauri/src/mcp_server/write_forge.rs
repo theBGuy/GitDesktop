@@ -2021,7 +2021,16 @@ impl GitDesktopMcp {
 mod tests {
     use super::super::CiId;
     use super::*;
+    use crate::source_scan::{
+        first_failing, flips, holds, lex_rust, open_text, prepended, spliced, tokens, Kind, Scan,
+    };
     use rmcp::handler::server::wrapper::Parameters;
+
+    /// A string pin's control: `got` fails, on `clause`.
+    #[track_caller]
+    fn fails(got: Result<(), String>, clause: &str, what: &str) {
+        assert_eq!(got, Err(clause.to_string()), "{what}");
+    }
 
     #[test]
     fn merge_messages_from_maps_the_four_fields_onto_the_two_slots() {
@@ -2133,24 +2142,40 @@ mod tests {
                 &["labelable_node_id(", "crate::forge::forge_repo_labels("],
             ),
         ];
-        let pinned = |src: &str| {
-            tools.iter().all(|(name, uses)| {
+        let pinned = |src: &str| -> Result<(), String> {
+            for (name, uses) in &tools {
                 let body = method(src, name);
-                body.matches("ensure_issue_number(").count() == 1
-                    && uses
-                        .iter()
-                        .all(|used| in_order(&body, &["self.ensure_remote_write()?;", guard, used]))
-            }) && {
-                let labels = method(src, "edit_labels");
-                labels.contains("\"issue\" => \"issue\",")
-                    && labels.contains("if target == \"issue\" { ensure_issue_number(")
-            } && flat_body(src, "ensure_issue_number")
-                == "fn ensure_issue_number(repo: &str, number: u64) -> AppResult<()> { \
-                    if on_github(repo).await { \
-                    crate::github::issue::gh_refuse_pull_request(repo.to_string(), number).await \
-                    } else { Ok(()) }"
+                if body.matches("ensure_issue_number(").count() != 1 {
+                    return Err(format!("one guard in `{name}`"));
+                }
+                let ordered = |used: &&&str| {
+                    in_order(&body, &["self.ensure_remote_write()?;", guard, **used])
+                };
+                if let Some(used) = uses.iter().find(|used| !ordered(used)) {
+                    return Err(format!("`{name}`'s guard ahead of `{used}`"));
+                }
+            }
+            let labels = method(src, "edit_labels");
+            first_failing(&[
+                (
+                    labels.contains("\"issue\" => \"issue\","),
+                    "edit_labels mapping `\"issue\"` to the issue branch",
+                ),
+                (
+                    labels.contains("if target == \"issue\" { ensure_issue_number("),
+                    "edit_labels guarding its issue branch",
+                ),
+                (
+                    flat_body(src, "ensure_issue_number")
+                        == "fn ensure_issue_number(repo: &str, number: u64) -> AppResult<()> { \
+                            if on_github(repo).await { \
+                            crate::github::issue::gh_refuse_pull_request(repo.to_string(), number).await \
+                            } else { Ok(()) }",
+                    "an `ensure_issue_number` refusing on GitHub alone",
+                ),
+            ])
         };
-        assert!(pinned(&src));
+        assert_eq!(pinned(&src), Ok(()));
         let mutate = |anchor: &str, edits: &[(&str, &str)]| {
             let at = src.find(anchor).unwrap();
             let mut tail = src[at..].to_string();
@@ -2167,14 +2192,19 @@ mod tests {
         for (name, _) in &tools {
             let anchor = format!("async fn {name}(");
             let mutant = mutate(&anchor, &[("ensure_issue_number(", "drop_check(")]);
-            assert!(!pinned(&mutant), "unguarded {name} passed");
+            let clause = format!("one guard in `{name}`");
+            fails(pinned(&mutant), &clause, &format!("unguarded {name}"));
         }
         // The whole guard, commented out: only the method's comment stripping kills it.
         let commented = mutate(
             "async fn comment_issue(",
             &[(guard_src, &format!("/* {guard_src} */"))],
         );
-        assert!(!pinned(&commented), "a commented-out guard passed");
+        fails(
+            pinned(&commented),
+            "one guard in `comment_issue`",
+            "a commented-out guard",
+        );
         let read_first = mutate(
             "async fn update_issue(",
             &[(
@@ -2185,32 +2215,45 @@ mod tests {
                 ),
             )],
         );
-        assert!(
-            !pinned(&read_first),
-            "a preserve read before the guard passed"
+        fails(
+            pinned(&read_first),
+            "`update_issue`'s guard ahead of `issue_title_body_to_preserve(`",
+            "a preserve read before the guard",
         );
         let relabelled = mutate(
             "async fn edit_labels(",
             &[("\"issue\" => \"issue\"", "\"issue\" => \"mr\"")],
         );
-        assert!(
-            !pinned(&relabelled),
-            "kind \"issue\" mapped to the MR branch passed"
+        fails(
+            pinned(&relabelled),
+            "edit_labels mapping `\"issue\"` to the issue branch",
+            "kind \"issue\" mapped to the MR branch",
+        );
+        let unguarded_branch = mutate(
+            "async fn edit_labels(",
+            &[("if target == \"issue\" {", "if target != \"issue\" {")],
+        );
+        fails(
+            pinned(&unguarded_branch),
+            "edit_labels guarding its issue branch",
+            "the guard on another branch",
         );
         let branch = "let (title, body) = if args.title.is_none() || args.body.is_none() {";
         let moved = mutate(
             "async fn update_issue(",
             &[(guard_src, ""), (branch, &format!("{branch} {guard_src}"))],
         );
-        assert!(
-            !pinned(&moved),
-            "a guard inside update_issue's preserve branch passed"
+        fails(
+            pinned(&moved),
+            "`update_issue`'s guard ahead of `let (title, body) =`",
+            "a guard inside update_issue's preserve branch",
         );
         let hollow = mutate(
             "async fn ensure_issue_number(",
             &[("if on_github(repo).await {", "if false {")],
         );
-        assert!(!pinned(&hollow), "a hollow ensure_issue_number passed");
+        let refusing = "an `ensure_issue_number` refusing on GitHub alone";
+        fails(pinned(&hollow), refusing, "a hollow ensure_issue_number");
         let skipped = mutate(
             "async fn ensure_issue_number(",
             &[(
@@ -2218,9 +2261,10 @@ mod tests {
                 "if on_github(repo).await { return Ok(()); } if on_github(repo).await {",
             )],
         );
-        assert!(
-            !pinned(&skipped),
-            "an early return in ensure_issue_number passed"
+        fails(
+            pinned(&skipped),
+            refusing,
+            "an early return in ensure_issue_number",
         );
     }
 
@@ -2294,19 +2338,21 @@ mod tests {
         };
         let body = joined(raw);
         let slots = "expected_head, None, messages.squash, messages.merge, ) .await";
-        assert!(body.contains(slots), "{body}");
+        let slotted = "the head and both messages in their slots";
+        let slotted_in = |text: &str| first_failing(&[(text.contains(slots), slotted)]);
+        assert_eq!(slotted_in(&body), Ok(()), "{body}");
         let swapped = body.replacen(
             "messages.squash, messages.merge,",
             "messages.merge, messages.squash,",
             1,
         );
         assert_ne!(swapped, body);
-        assert!(!swapped.contains(slots));
+        fails(slotted_in(&swapped), slotted, "swapped messages");
         // The head rides the sha position, normalized, never dropped or raw.
         for to in ["None, None,", "args.expected_head_sha, None,"] {
             let dropped = body.replacen("expected_head, None,", to, 1);
             assert_ne!(dropped, body, "{to}");
-            assert!(!dropped.contains(slots), "{to}");
+            fails(slotted_in(&dropped), slotted, to);
         }
         let commented = raw.replacen(
             "messages.squash,\n            messages.merge,",
@@ -2317,7 +2363,7 @@ mod tests {
         assert_ne!(commented, raw);
         let unstripped = commented.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(unstripped.contains(slots), "a comment spells it");
-        assert!(!joined(&commented).contains(slots));
+        fails(slotted_in(&joined(&commented)), slotted, "a commented call");
     }
 
     const NEEDS_HEAD: &str = "A custom commit message needs expected_head_sha on GitHub and GitLab: pass the headSha that get_pull_request returned, so the message can only land on the commits you read.";
@@ -2359,16 +2405,21 @@ mod tests {
     }
 
     /// Over the flattened tool body: `forge_pr_merge`'s own Err goes through `app_err`.
-    fn merge_tool_propagates_the_merge_error(body: &str) -> bool {
+    fn merge_tool_propagates_the_merge_error(body: &str) -> Result<(), String> {
         let call = "crate::forge::forge_pr_merge(";
         let Some(at) = body.find(call) else {
-            return false;
+            return Err("a `forge_pr_merge` call".into());
         };
         let Some(end) = body[at..].find(';') else {
-            return false;
+            return Err("a `;` after the merge call".into());
         };
-        body.matches(call).count() == 1
-            && body[at..=at + end].ends_with(") .await .map_err(app_err)?;")
+        first_failing(&[
+            (body.matches(call).count() == 1, "one `forge_pr_merge` call"),
+            (
+                body[at..=at + end].ends_with(") .await .map_err(app_err)?;"),
+                "the merge's own error through `app_err`",
+            ),
+        ])
     }
 
     #[test]
@@ -2380,23 +2431,41 @@ mod tests {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(merge_tool_propagates_the_merge_error(&body), "{body}");
+        let check = merge_tool_propagates_the_merge_error;
+        assert_eq!(check(&body), Ok(()), "{body}");
+        let call = "crate::forge::forge_pr_merge(";
+        let at = body.find(call).unwrap() + call.len();
         let own = ".map_err(|_| app_err(AppError::Gh(String::new())))?;";
-        for (what, mutant) in [
+        let own_error = "the merge's own error through `app_err`";
+        for (what, mutant, clause) in [
+            (
+                "a renamed merge",
+                body.replacen(call, "crate::forge::forge_pr_merged(", 1),
+                "a `forge_pr_merge` call",
+            ),
+            (
+                "a cut-off merge",
+                body[..at].to_string(),
+                "a `;` after the merge call",
+            ),
+            (
+                "a second merge",
+                format!("{body} {call}"),
+                "one `forge_pr_merge` call",
+            ),
             (
                 "own error",
                 body.replacen(".await .map_err(app_err)?;", &format!(".await {own}"), 1),
+                own_error,
             ),
             (
                 "swallowed",
                 body.replacen(".await .map_err(app_err)?;", ".await .ok();", 1),
+                own_error,
             ),
         ] {
             assert_ne!(mutant, body, "{what}");
-            assert!(
-                !merge_tool_propagates_the_merge_error(&mutant),
-                "{what}: {mutant}"
-            );
+            fails(check(&mutant), clause, what);
         }
     }
 
@@ -2430,8 +2499,19 @@ mod tests {
     #[test]
     fn merge_pull_request_description_names_the_state_refusals() {
         let source = include_str!("write_forge.rs").replace("\r\n", "\n");
-        let described = |s: &str| merge_tool_description(s).contains(MERGE_STATE_SENTENCE);
-        assert!(described(&source), "{}", merge_tool_description(&source));
+        let sentence = "the state-refusal sentence in its own description";
+        let described = |s: &str| {
+            first_failing(&[(
+                merge_tool_description(s).contains(MERGE_STATE_SENTENCE),
+                sentence,
+            )])
+        };
+        assert_eq!(
+            described(&source),
+            Ok(()),
+            "{}",
+            merge_tool_description(&source)
+        );
         // The sentence moved onto the tool before it no longer describes this one.
         let raw = "A pull request that is closed (declined or superseded on Bitbucket), \\";
         let fn_at = source.find("async fn merge_pull_request(").unwrap();
@@ -2442,21 +2522,21 @@ mod tests {
                 .find("Requires --allow-remote-write.")
                 .unwrap();
         let moved_text = &source[start..end];
-        let without = format!("{}{}", &source[..start], &source[end..]);
+        let without = spliced(&source, start..end, "");
         let prev_attr = without[..attr_at].rfind("#[tool(").unwrap();
         let prev_req = prev_attr + without[prev_attr..].find("Requires ").unwrap();
         assert!(
             prev_req < attr_at,
             "the insertion must land on the previous tool"
         );
-        let moved = format!(
-            "{}{moved_text}{}",
-            &without[..prev_req],
-            &without[prev_req..]
-        );
+        let moved = spliced(&without, prev_req..prev_req, moved_text);
         assert_ne!(moved, source);
         assert!(moved.contains(MERGE_STATE_SENTENCE.split(' ').next().unwrap()));
-        assert!(!described(&moved), "{}", merge_tool_description(&moved));
+        fails(
+            described(&moved),
+            sentence,
+            "the sentence on the previous tool",
+        );
     }
 
     fn head_msg(t: &str) -> crate::forge::MergeMessage {
@@ -2549,16 +2629,20 @@ mod tests {
 
     const VALIDATE: &str = "crate::forge::validate_merge_message(m).map_err(app_err)?;";
 
-    fn refuses_before_merging(body: &str) -> bool {
-        match (
-            body.find("merge_messages_from("),
-            body.find(VALIDATE),
-            body.find("mcp_merge_head_refusal(provider, &messages, expected_head.as_deref())"),
-            body.find("forge_pr_merge("),
-        ) {
-            (Some(a), Some(v), Some(b), Some(c)) => a < v && v < b && b < c,
-            _ => false,
-        }
+    fn refuses_before_merging(body: &str) -> Result<(), String> {
+        let found = |part: &str, clause: &str| body.find(part).ok_or_else(|| clause.to_string());
+        let a = found("merge_messages_from(", "a `merge_messages_from` mapping")?;
+        let v = found(VALIDATE, "the shape check")?;
+        let b = found(
+            "mcp_merge_head_refusal(provider, &messages, expected_head.as_deref())",
+            "the head refusal over the normalized head",
+        )?;
+        let c = found("forge_pr_merge(", "a `forge_pr_merge` call")?;
+        first_failing(&[
+            (a < v, "the mapping ahead of the shape check"),
+            (v < b, "the shape check ahead of the head refusal"),
+            (b < c, "the head refusal ahead of the merge"),
+        ])
     }
 
     /// Message mapping, then the shape checks, then the head refusal over the normalized
@@ -2572,19 +2656,54 @@ mod tests {
             .flat_map(str::split_whitespace)
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(refuses_before_merging(&body), "{body}");
-        assert!(body.contains("let expected_head = mcp_expected_head(args.expected_head_sha);"));
+        let refuses = refuses_before_merging;
+        assert_eq!(refuses(&body), Ok(()), "{body}");
+        // The head is normalized before the refusal, and the result carries no `stacked` key.
+        let shaped = |body: &str| -> Result<(), String> {
+            if !body.contains("let expected_head = mcp_expected_head(args.expected_head_sha);") {
+                return Err("the expected head normalized through mcp_expected_head".into());
+            }
+            if body.contains("stacked") {
+                return Err("no `stacked` key in the result".into());
+            }
+            Ok(())
+        };
+        assert_eq!(shaped(&body), Ok(()));
+        for (mutant, clause) in [
+            (
+                body.replacen(
+                    "mcp_expected_head(args.expected_head_sha)",
+                    "args.expected_head_sha",
+                    1,
+                ),
+                "the expected head normalized through mcp_expected_head",
+            ),
+            (
+                format!("{body} let stacked = true;"),
+                "no `stacked` key in the result",
+            ),
+        ] {
+            assert_eq!(shaped(&mutant), Err(clause.to_string()));
+        }
         let call = "mcp_merge_head_refusal(provider, &messages, expected_head.as_deref()).map_err(app_err)?;";
         assert!(body.contains(call), "{body}");
         let moved = format!("{} {call}", body.replacen(call, "", 1));
-        assert!(!refuses_before_merging(&moved));
+        fails(
+            refuses(&moved),
+            "the head refusal ahead of the merge",
+            "a late refusal",
+        );
         let raw = body.replacen(
             "expected_head.as_deref())",
             "args.expected_head_sha.as_deref())",
             1,
         );
         assert_ne!(raw, body);
-        assert!(!refuses_before_merging(&raw));
+        fails(
+            refuses(&raw),
+            "the head refusal over the normalized head",
+            "a raw head",
+        );
         let check = format!(
             "for m in [&messages.squash, &messages.merge].into_iter().flatten() {{ {VALIDATE} }}"
         );
@@ -2593,8 +2712,37 @@ mod tests {
             .replacen(&check, "", 1)
             .replacen(call, &format!("{call} {check}"), 1);
         assert!(late.contains(&format!("{call} {check}")));
-        assert!(!refuses_before_merging(&late));
-        assert!(!body.contains("stacked"), "{body}");
+        fails(
+            refuses(&late),
+            "the shape check ahead of the head refusal",
+            "a late shape check",
+        );
+        for (what, mutant, clause) in [
+            (
+                "no mapping",
+                body.replacen("merge_messages_from(", "merge_msgs(", 1),
+                "a `merge_messages_from` mapping",
+            ),
+            (
+                "no shape check",
+                body.replacen(VALIDATE, "", 1),
+                "the shape check",
+            ),
+            (
+                "no merge",
+                body.replacen("forge_pr_merge(", "forge_pr_merged(", 1),
+                "a `forge_pr_merge` call",
+            ),
+            (
+                "a mapping after the shape check",
+                body.replacen("merge_messages_from(", "merge_msgs(", 1)
+                    .replacen(VALIDATE, &format!("{VALIDATE} merge_messages_from("), 1),
+                "the mapping ahead of the shape check",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{what}");
+            fails(refuses(&mutant), clause, what);
+        }
     }
 
     /// A malformed message is refused by its shape before the head is asked for, and
@@ -2831,23 +2979,203 @@ mod tests {
     /// provider; every create tool attaches the warning.
     #[test]
     fn created_warnings_are_wired_into_every_create_tool() {
-        use crate::github::repo_meta::tests::wiring_body;
         let source = include_str!("write_forge.rs");
-        let early = |body: &str| {
-            body.find("return None")
-                .zip(body.find("detect_non_github("))
-                .is_some_and(|(r, d)| r < d)
-                && body.contains("mcp_pr_noun(")
+        // A `return None` ahead of the first provider detection of any callee suffix (a method's
+        // name follows its receiver), the gate `if number != 0 { return None; }` as a body
+        // statement starting before that detection, and a plain mcp_pr_noun call; else the
+        // first unmet clause.
+        // A detection (call or method) read by token shape panics on its receiver read (none
+        // today), failing closed; a return read by token shape is an unstructured Return whose
+        // `expr()` read panics, failing closed too.
+        let early = |s: &Scan| -> Result<(), String> {
+            let detect = s
+                .reach("detect_non_github")
+                .iter()
+                .map(|n| n.receiver().map_or(n.at().start, |r| r.at().end))
+                .min();
+            let known = s
+                .nodes()
+                .kind(Kind::Return)
+                .filter(|r| r.expr().is_some_and(|e| e.is("None")))
+                .first();
+            let Some(detect) = known
+                .zip(detect)
+                .filter(|(r, d)| r.at().start < *d)
+                .map(|(_, d)| d)
+            else {
+                return Err("known number returns first".into());
+            };
+            let gate = s.stmts().filter(|st| {
+                st.expr().is_some_and(|i| {
+                    i.kind() == Kind::If
+                        && i.cond().is_some_and(|c| c.is("number != 0"))
+                        && i.else_body().is_none()
+                        && i.stmts().len() == 1
+                        && i.stmts().iter().all(|r| {
+                            r.expr().is_some_and(|e| {
+                                e.kind() == Kind::Return && e.expr().is_some_and(|v| v.is("None"))
+                            })
+                        })
+                })
+            });
+            let Some(gate) = gate.iter().map(|st| st.at().start).min() else {
+                return Err("no `if number != 0 { return None; }` body statement".into());
+            };
+            if gate >= detect {
+                return Err("the known-number gate follows a detection".into());
+            }
+            if s.calls("mcp_pr_noun").is_empty() {
+                return Err("noun from provider".into());
+            }
+            Ok(())
         };
-        let body = wiring_body(source, "created_pr_warning");
-        assert!(early(&body), "{body}");
-        let swapped = body
-            .replacen("return None", "@@", 1)
-            .replacen("detect_non_github(", "return None", 1)
-            .replacen("@@", "detect_non_github(", 1);
-        assert!(!early(&swapped), "the order control must flip");
-        let literal = body.replace("mcp_pr_noun(provider)", "\"pull request\"");
-        assert!(!early(&literal), "the noun control must flip");
+        let scan = Scan::of_fn("mcp_server/write_forge.rs", source, "created_pr_warning");
+        if let Err(clause) = early(&scan) {
+            panic!("{}: {clause}", scan.label());
+        }
+        let body = open_text(&scan);
+        let first = "known number returns first";
+        let gate_at = scan
+            .nodes()
+            .kind(Kind::If)
+            .filter(|i| i.cond().is_some_and(|c| c.is("number != 0")))
+            .expect_one()
+            .stmt()
+            .unwrap()
+            .at();
+        let detection_end = scan
+            .reach("detect_non_github")
+            .expect_one()
+            .stmt()
+            .unwrap()
+            .at()
+            .end;
+        for (what, mutant, clause) in [
+            (
+                "the gate after the detection behind a guarded return",
+                prepended(
+                    scan.label(),
+                    &format!(
+                        "{}{}\n    {}{}",
+                        &body[..gate_at.start],
+                        &body[gate_at.end..detection_end],
+                        &body[gate_at.clone()],
+                        &body[detection_end..],
+                    ),
+                    "if repo.is_empty() { return None; }",
+                ),
+                "the known-number gate follows a detection",
+            ),
+            (
+                "a detection ahead of the known number",
+                prepended(
+                    scan.label(),
+                    &body,
+                    "let early = crate::forge::detect_non_github(repo).await;",
+                ),
+                first,
+            ),
+            (
+                "a literal noun",
+                body.replace("mcp_pr_noun(provider)", "\"pull request\""),
+                "noun from provider",
+            ),
+            (
+                "a longer-named noun",
+                body.replacen("mcp_pr_noun(", "xmcp_pr_noun(", 1),
+                "noun from provider",
+            ),
+            (
+                "a return of something else",
+                body.replacen("return None;", "return Some(String::new());", 1),
+                first,
+            ),
+            (
+                "an inverted known-number test",
+                {
+                    let c = scan
+                        .nodes()
+                        .kind(Kind::If)
+                        .filter(|i| i.cond().is_some_and(|c| c.is("number != 0")))
+                        .expect_one()
+                        .cond()
+                        .unwrap()
+                        .at();
+                    spliced(&body, c.start..c.end, "number == 0")
+                },
+                "no `if number != 0 { return None; }` body statement",
+            ),
+            (
+                "a binding instead of the return",
+                body.replacen("return None;", "let _x = None;", 1),
+                first,
+            ),
+            (
+                "an early suffixed detection",
+                prepended(scan.label(), &body, "xdetect_non_github(a);"),
+                first,
+            ),
+            (
+                "an early method detection",
+                prepended(scan.label(), &body, "x.detect_non_github(a);"),
+                first,
+            ),
+            (
+                "an early detection inside a method detection's receiver",
+                prepended(
+                    scan.label(),
+                    &body,
+                    "(detect_non_github(a), { return None }).detect_non_github(b);",
+                ),
+                first,
+            ),
+            (
+                "a literal noun call",
+                prepended(
+                    scan.label(),
+                    &body.replacen("mcp_pr_noun(provider)", "other(provider)", 1),
+                    "let _ = \"mcp_pr_noun(provider)\";",
+                ),
+                "noun from provider",
+            ),
+            (
+                "a literal known-number return",
+                prepended(
+                    scan.label(),
+                    &body.replacen("return None;", "let _x = None;", 1),
+                    "let _ = \"return None\";",
+                ),
+                first,
+            ),
+        ] {
+            flips(&early, &scan, &mutant, what, clause);
+        }
+        holds(
+            &early,
+            &scan,
+            &prepended(
+                scan.label(),
+                &body,
+                "if false { return Some(String::new()); }",
+            ),
+            "another return ahead",
+        );
+        holds(
+            &early,
+            &scan,
+            &spliced(
+                &body,
+                gate_at.end..gate_at.end,
+                "\n    (return None).detect_non_github(a);",
+            ),
+            "a return inside a detection's receiver after the gate",
+        );
+        holds(
+            &early,
+            &scan,
+            &prepended(scan.label(), &body, "let _ = \"detect_non_github(repo)\";"),
+            "a literal detection ahead",
+        );
         let tools = [
             "create_pull_request",
             "create_issue",
@@ -2855,15 +3183,20 @@ mod tests {
             "create_release",
         ];
         let source = source.replace("\r\n", "\n");
-        let wired = |source: &str, name: &str| {
-            method_body(source, name)
+        let wired = |source: &str, name: &str| -> Result<(), String> {
+            if method_body(source, name)
                 .lines()
                 .filter(|line| !line.trim_start().starts_with("//"))
                 .any(|line| line.contains("with_created_warning("))
+            {
+                Ok(())
+            } else {
+                Err(format!("a `with_created_warning` call in `{name}`"))
+            }
         };
         for name in tools {
             let body = method_body(&source, name);
-            assert!(wired(&source, name), "{name}\n{body}");
+            assert_eq!(wired(&source, name), Ok(()), "{name}\n{body}");
             for other in tools.iter().filter(|&&other| other != name) {
                 assert!(
                     !body.contains(&format!("fn {other}(")),
@@ -2876,9 +3209,14 @@ mod tests {
                 1,
             );
             for other in tools {
+                let want = if other == name {
+                    Err(format!("a `with_created_warning` call in `{name}`"))
+                } else {
+                    Ok(())
+                };
                 assert_eq!(
                     wired(&mutant, other),
-                    other != name,
+                    want,
                     "dropping {name}'s warning: {other}"
                 );
             }
@@ -2890,55 +3228,411 @@ mod tests {
         for (name, calls) in [
             (
                 "pr_title_body_to_preserve",
-                vec!["gh_pr_title_body(", "forge_pr_view("],
+                vec!["gh_pr_title_body", "forge_pr_view"],
             ),
             (
                 "issue_title_body_to_preserve",
-                vec!["gh_issue_title_body(", "forge_issue_view("],
+                vec!["gh_issue_title_body", "forge_issue_view"],
             ),
             (
                 "labelable_node_id",
                 vec![
-                    "gh_pr_node_id(",
-                    "gh_issue_node_id(",
-                    "forge_pr_view(",
-                    "forge_issue_view(",
+                    "gh_pr_node_id",
+                    "gh_issue_node_id",
+                    "forge_pr_view",
+                    "forge_issue_view",
                 ],
             ),
         ] {
-            let body =
-                crate::github::repo_meta::tests::wiring_body(include_str!("write_forge.rs"), name);
-            assert!(body.contains("on_github("), "{name}");
-            for call in &calls {
-                assert!(body.contains(call), "{name}: {call}");
+            // Ok when the fn asks on_github and calls each listed callee.
+            // With one lean read and one fallback, the first lean call sits in the then branch of
+            // the `if` on on_github, and the fallback of any callee suffix whose name comes first
+            // (a method's name follows its receiver) sits in its else branch, which orders the two.
+            // Else the first unmet clause.
+            // A fallback read by token shape panics on its receiver read (none today), failing
+            // closed.
+            let lean = |s: &Scan| -> Result<(), String> {
+                if s.calls("on_github").is_empty() {
+                    return Err("asks on_github".into());
+                }
+                for c in &calls {
+                    if s.calls(c).is_empty() {
+                        return Err(format!("calls {c}"));
+                    }
+                }
+                // With four callees, the match on `(target, on_github(repo).await)` holds exactly
+                // the four unguarded arms in order, each reaching its own callee and no other.
+                if let [pr_read, issue_read, pr_view, issue_view] = calls.as_slice() {
+                    let Some(m) = s
+                        .nodes()
+                        .kind(Kind::Match)
+                        .filter(|m| {
+                            m.expr()
+                                .is_some_and(|e| e.is("(target, on_github(repo).await)"))
+                        })
+                        .first()
+                    else {
+                        return Err("no match on `(target, on_github(repo).await)`".into());
+                    };
+                    // The match's own arms: a match nested in an arm's body adds none.
+                    let mut arms: Vec<_> = s
+                        .nodes()
+                        .kind(Kind::Arm)
+                        .filter(|a| a.parent() == Some(m))
+                        .iter()
+                        .collect();
+                    arms.sort_by_key(|a| a.at().start);
+                    let want = [
+                        ("(\"mr\", true)", pr_read),
+                        ("(\"mr\", false)", pr_view),
+                        ("(_, true)", issue_read),
+                        ("(_, false)", issue_view),
+                    ];
+                    if arms.len() != want.len() {
+                        return Err(format!("expected 4 match arms, found {}", arms.len()));
+                    }
+                    for (arm, (pat, own)) in arms.iter().zip(want) {
+                        if arm.pat() != Some(tokens(pat)) || arm.guard().is_some() {
+                            return Err(format!("no unguarded `{pat}` arm in its place"));
+                        }
+                        // Implied by the arm's own clause: a match arm always has a body.
+                        let Some(value) = arm.body() else {
+                            return Err(format!("the `{pat}` arm has no body"));
+                        };
+                        for c in &calls {
+                            if s.reach(c).within(&value).is_empty() == (c == own) {
+                                return Err(format!(
+                                    "the `{pat}` arm does not reach `{own}` alone"
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let [read, fallback] = calls.as_slice() {
+                    let branch = s
+                        .nodes()
+                        .kind(Kind::If)
+                        .filter(|i| i.cond().is_some_and(|c| c.is("on_github(repo).await")))
+                        .first();
+                    let in_then = branch.and_then(|i| i.body()).is_some_and(|t| {
+                        s.calls(read).first().is_some_and(|r| {
+                            s.calls(read).within(&t).iter().any(|w| w.at() == r.at())
+                        })
+                    });
+                    if !in_then {
+                        return Err("lean read in the GitHub branch".into());
+                    }
+                    let in_else = branch.and_then(|i| i.else_body()).is_some_and(|e| {
+                        s.reach(fallback)
+                            .iter()
+                            .min_by_key(|n| n.receiver().map_or(n.at().start, |r| r.at().end))
+                            .is_some_and(|f| {
+                                s.reach(fallback)
+                                    .within(&e)
+                                    .iter()
+                                    .any(|w| w.at() == f.at())
+                            })
+                    });
+                    if !in_else {
+                        return Err("fallback in the else branch".into());
+                    }
+                }
+                Ok(())
+            };
+            let scan = Scan::of_fn(
+                "mcp_server/write_forge.rs",
+                include_str!("write_forge.rs"),
+                name,
+            );
+            if let Err(clause) = lean(&scan) {
+                panic!("{}: {clause}", scan.label());
             }
-            if calls.len() == 2 {
-                assert!(
-                    body.find(calls[0]).unwrap() < body.find(calls[1]).unwrap(),
-                    "{name}: GitHub lean read must precede the forge fallback"
+            let body = open_text(&scan);
+            if body.contains("(target, on_github(repo).await)") {
+                let unmatched = body.replacen(
+                    "(target, on_github(repo).await)",
+                    "(target, on_github(repo))",
+                    1,
                 );
+                flips(
+                    &lean,
+                    &scan,
+                    &unmatched,
+                    "no target match",
+                    "no match on `(target, on_github(repo).await)`",
+                );
+            }
+            let mut controls = vec![
+                (
+                    "a renamed on_github".to_string(),
+                    body.replacen("on_github(", "other(", 1),
+                    "asks on_github".to_string(),
+                ),
+                (
+                    "a longer-named on_github".to_string(),
+                    body.replacen("on_github(", "xon_github(", 1),
+                    "asks on_github".to_string(),
+                ),
+                (
+                    "a literal on_github".to_string(),
+                    prepended(
+                        scan.label(),
+                        &body.replacen("on_github(", "other(", 1),
+                        "let _ = \"on_github(repo)\";",
+                    ),
+                    "asks on_github".to_string(),
+                ),
+            ];
+            for c in &calls {
+                for to in ["other(".to_string(), format!("x{c}(")] {
+                    controls.push((
+                        format!("{c} renamed to {to}"),
+                        body.replacen(&format!("{c}("), &to, 1),
+                        format!("calls {c}"),
+                    ));
+                }
+                controls.push((
+                    format!("a literal {c}"),
+                    prepended(
+                        scan.label(),
+                        &body.replacen(&format!("{c}("), "other(", 1),
+                        &format!("let _ = \"{c}(repo)\";"),
+                    ),
+                    format!("calls {c}"),
+                ));
+            }
+            if calls.len() == 4 {
+                let at = |c: &str| scan.calls(c).expect_one().at();
+                let (pr, issue) = (at("gh_pr_node_id"), at("gh_issue_node_id"));
+                // The swap control's premise: its splice cuts the body between the two reads.
+                assert!(
+                    pr.end <= issue.start,
+                    "{}: the PR read comes first",
+                    scan.label()
+                );
+                let first_arm = scan
+                    .nodes()
+                    .kind(Kind::Arm)
+                    .filter(|a| a.pat() == Some(tokens("(\"mr\", true)")))
+                    .expect_one()
+                    .at();
+                // `text` with the first arm's pattern guarded: its arrow found with comments
+                // and literals blanked, the pattern's end trimmed with comments blanked.
+                let guard_first = |text: &str| {
+                    let s = Scan::body(scan.label(), text);
+                    let arm = s
+                        .nodes()
+                        .kind(Kind::Arm)
+                        .filter(|a| a.pat() == Some(tokens("(\"mr\", true)")))
+                        .expect_one()
+                        .at();
+                    let lexed = lex_rust(s.text()).unwrap_or_else(|e| panic!("{}: {e}", s.label()));
+                    let arrow = arm.start + lexed.masked_view()[arm.start..].find("=>").unwrap();
+                    let pat_end = arm.start + lexed.code_view()[arm.start..arrow].trim_end().len();
+                    spliced(text, pat_end..pat_end, " if number > 0")
+                };
+                // A match nested in the first arm's body adds no arm to the target match.
+                let value = scan
+                    .nodes()
+                    .kind(Kind::Arm)
+                    .filter(|a| a.pat() == Some(tokens("(\"mr\", true)")))
+                    .expect_one()
+                    .body()
+                    .unwrap_or_else(|| panic!("{}: the first arm's body", scan.label()))
+                    .at();
+                holds(
+                    &lean,
+                    &scan,
+                    &format!(
+                        "{}{{ match number {{ 0 => {{}} _ => {{}} }} {} }}{}",
+                        &body[..value.start],
+                        &body[value.clone()],
+                        &body[value.end..]
+                    ),
+                    "a match nested in the first arm's body",
+                );
+                // A commented arrow holds alone, and the guard lands on the first arm itself.
+                let commented =
+                    body.replacen("(\"mr\", true) =>", "(\"mr\", true) /* => x */ =>", 1);
+                holds(&lean, &scan, &commented, "a commented arrow");
+                let commented_guard = guard_first(&commented);
+                assert!(
+                    Scan::body(scan.label(), &commented_guard)
+                        .nodes()
+                        .kind(Kind::Arm)
+                        .iter()
+                        .any(|a| a.pat() == Some(tokens("(\"mr\", true)"))
+                            && a.guard().is_some_and(|g| g.is("number > 0"))),
+                    "{}: a guard behind a commented arrow: the arm as spliced",
+                    scan.label()
+                );
+                controls.extend([
+                    (
+                        "the two lean reads swapped".to_string(),
+                        format!(
+                            "{}{}{}{}{}",
+                            &body[..pr.start],
+                            &body[issue.clone()],
+                            &body[pr.end..issue.start],
+                            &body[pr.clone()],
+                            &body[issue.end..]
+                        ),
+                        "the `(\"mr\", true)` arm does not reach `gh_pr_node_id` alone".to_string(),
+                    ),
+                    (
+                        "a guarded first arm".to_string(),
+                        spliced(
+                            &body,
+                            first_arm.start..first_arm.start,
+                            "(\"mr\", true) if number > 0 => todo!(),\n        ",
+                        ),
+                        "expected 4 match arms, found 5".to_string(),
+                    ),
+                    (
+                        "a guard on the first arm".to_string(),
+                        guard_first(&body),
+                        "no unguarded `(\"mr\", true)` arm in its place".to_string(),
+                    ),
+                    (
+                        "a guard on the first arm behind a commented arrow".to_string(),
+                        commented_guard,
+                        "no unguarded `(\"mr\", true)` arm in its place".to_string(),
+                    ),
+                ]);
+            }
+            if let [read, fallback] = calls.as_slice() {
+                let (in_then, in_else) = (
+                    "lean read in the GitHub branch".to_string(),
+                    "fallback in the else branch".to_string(),
+                );
+                let stmt = scan
+                    .calls(read)
+                    .first()
+                    .and_then(|c| c.stmt())
+                    .unwrap_or_else(|| panic!("{}: no lean read statement", scan.label()));
+                let moved = spliced(&body, stmt.at().start..stmt.at().end, "todo!()").replacen(
+                    "} else {",
+                    &format!("}} else {{\n        let lean = {};", stmt.src()),
+                    1,
+                );
+                controls.extend([
+                    (
+                        "another condition".to_string(),
+                        body.replacen("on_github(repo)", "on_github(other)", 1),
+                        in_then.clone(),
+                    ),
+                    (
+                        "a negated condition".to_string(),
+                        body.replacen("if on_github(repo).await", "if !on_github(repo).await", 1),
+                        in_then.clone(),
+                    ),
+                    (
+                        "a fallback after the branch".to_string(),
+                        format!(
+                            "{};\n    {fallback}(a)",
+                            body.replacen(&format!("{fallback}("), "other(", 1)
+                        ),
+                        in_else.clone(),
+                    ),
+                    (
+                        "a fallback after the lean read in the GitHub branch".to_string(),
+                        format!(
+                            "{}{{ let lean = {}; {fallback}(a); lean }}{}",
+                            &body[..stmt.at().start],
+                            stmt.src(),
+                            &body[stmt.at().end..]
+                        ),
+                        in_else.clone(),
+                    ),
+                    (
+                        "the lean read in the else branch".to_string(),
+                        moved,
+                        in_then.clone(),
+                    ),
+                    (
+                        "a lean read ahead of the branch".to_string(),
+                        prepended(scan.label(), &body, &format!("{read}(a);")),
+                        in_then,
+                    ),
+                    (
+                        "a fallback ahead of the branch".to_string(),
+                        prepended(scan.label(), &body, &format!("{fallback}(a);")),
+                        in_else.clone(),
+                    ),
+                    (
+                        "a suffixed fallback ahead".to_string(),
+                        prepended(scan.label(), &body, &format!("x{fallback}(a);")),
+                        in_else.clone(),
+                    ),
+                    (
+                        "a method fallback ahead".to_string(),
+                        prepended(scan.label(), &body, &format!("x.{fallback}(a);")),
+                        in_else,
+                    ),
+                ]);
+                let wrapped = body.replacen("    if on_github(", "    (if on_github(", 1);
+                holds(
+                    &lean,
+                    &scan,
+                    &format!("{wrapped}).{fallback}(x)"),
+                    "the branch inside a method fallback's receiver",
+                );
+                holds(
+                    &lean,
+                    &scan,
+                    &prepended(scan.label(), &body, &format!("let _ = \"{fallback}(a)\";")),
+                    "a literal fallback ahead",
+                );
+                holds(
+                    &lean,
+                    &scan,
+                    &prepended(scan.label(), &body, "if other(repo).await {}"),
+                    "another if ahead",
+                );
+            }
+            for (what, mutant, clause) in &controls {
+                flips(&lean, &scan, mutant, what, clause);
             }
         }
     }
 
     #[test]
     fn write_tools_use_lean_read_helpers() {
-        let source = include_str!("write_forge.rs").replace("\r\n", "\n");
-        for (name, helper) in [
+        const LEAN: [(&str, &str); 3] = [
             ("update_pull_request", "pr_title_body_to_preserve("),
             ("edit_labels", "labelable_node_id("),
             ("update_issue", "issue_title_body_to_preserve("),
-        ] {
+        ];
+        // The tool whose body misses its lean read helper, if one does.
+        fn lean_mismatch(source: &str) -> Result<(), String> {
+            for (name, helper) in LEAN {
+                let start = source.find(&format!("    async fn {name}(")).unwrap();
+                let body = source[start..]
+                    .split("\n    }")
+                    .next()
+                    .unwrap()
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !body.contains(helper) {
+                    return Err(format!("{name} calls {helper}..)"));
+                }
+            }
+            Ok(())
+        }
+        let source = include_str!("write_forge.rs").replace("\r\n", "\n");
+        assert_eq!(lean_mismatch(&source), Ok(()));
+        for (name, helper) in LEAN {
             let start = source.find(&format!("    async fn {name}(")).unwrap();
-            let body = source[start..]
-                .split("\n    }")
-                .next()
-                .unwrap()
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(body.contains(helper), "{name} must call {helper}");
+            let end = start + source[start..].find("\n    }").unwrap();
+            assert!(source[start..end].contains(helper), "{name}");
+            let edited = source[start..end].replace(helper, "other_read(");
+            let mutant = format!("{}{edited}{}", &source[..start], &source[end..]);
+            assert_eq!(
+                lean_mismatch(&mutant),
+                Err(format!("{name} calls {helper}..)"))
+            );
         }
     }
 
