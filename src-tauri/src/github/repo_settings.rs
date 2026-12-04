@@ -917,7 +917,9 @@ pub async fn gh_repo_settings_update(
 #[cfg(test)]
 mod tests {
     use super::{write_access_from_repo_json, GhOutput};
-    use crate::source_scan::{appended, flips, holds, open_text, spliced, Kind, Scan};
+    use crate::source_scan::{
+        appended, first_failing, flips, holds, open_text, spliced, Kind, Scan,
+    };
 
     /// Webhook create and update map their run's timeout to their own noun's hedge, right
     /// on the run and before the reply is read. Read as code, so the map's layout and a
@@ -1175,37 +1177,29 @@ mod tests {
             "before the parse",
         );
         let reads = |s: &Scan| {
-            s.calls("created_webhook")
-                .iter()
-                .any(|c| c.args_are(&["&out.stdout_lossy()"]))
+            first_failing(&[(
+                s.calls("created_webhook")
+                    .iter()
+                    .any(|c| c.args_are(&["&out.stdout_lossy()"])),
+                "a `created_webhook(&out.stdout_lossy())` reader",
+            )])
         };
-        assert!(
-            reads(&create),
-            "{}: created_webhook(&out.stdout_lossy())",
-            create.label()
-        );
+        assert_eq!(reads(&create), Ok(()), "{}", create.label());
+        let reader = "a `created_webhook(&out.stdout_lossy())` reader";
         let raw = open_text(&create).replacen(
             "created_webhook(&out.stdout_lossy())",
             "created_webhook(&raw)",
             1,
         );
         assert_ne!(raw, open_text(&create), "{}: another reply", create.label());
-        assert!(
-            !reads(&Scan::body(create.label(), &raw)),
-            "{}: another reply must flip",
-            create.label()
-        );
+        flips(&reads, &create, &raw, "another reply", reader);
         // A reader spelled in a string literal is no reader.
         let decoy = appended(
             create.label(),
             &raw,
             "let _ = \"created_webhook(&out.stdout_lossy())\"",
         );
-        assert!(
-            !reads(&Scan::body(create.label(), &decoy)),
-            "{}: a literal decoy",
-            create.label()
-        );
+        flips(&reads, &create, &decoy, "a literal decoy", reader);
     }
 
     /// The created webhook's reply: one with the hook is read; an empty, non-JSON or

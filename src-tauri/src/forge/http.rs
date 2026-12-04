@@ -848,7 +848,7 @@ async fn incomplete_body_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{appended, flips, open_text, Kind, Scan};
+    use crate::source_scan::{appended, first_failing, flips, open_text, Kind, Scan};
 
     /// Every `bb_post_json` create: JSON and an empty body are accepted, anything else
     /// the forge took is the may-already-exist hedge, under kind `bitbucket`.
@@ -1525,20 +1525,26 @@ mod tests {
             include_str!("http.rs"),
             "sent_write_timed_out",
         );
-        let holds = |s: &Scan| {
-            s.nodes()
-                .iter()
-                .any(|n| n.is("e.is_timeout() && !e.is_connect()"))
+        let excludes = |s: &Scan| {
+            first_failing(&[(
+                s.nodes()
+                    .iter()
+                    .any(|n| n.is("e.is_timeout() && !e.is_connect()")),
+                "a rule excluding a connect timeout",
+            )])
         };
         let label = scan.label();
-        assert!(holds(&scan), "{label}: no rule excluding a connect timeout");
+        assert_eq!(excludes(&scan), Ok(()), "{label}");
         let body = open_text(&scan);
         let connect_dropped = body.replace(" && !e.is_connect()", "");
         assert_ne!(connect_dropped, body, "{label}: the connect arm");
-        let dropped = Scan::body(label, &connect_dropped);
-        assert!(
-            !holds(&dropped),
-            "{label}: a rule without its connect arm must flip"
+        let clause = "a rule excluding a connect timeout";
+        flips(
+            &excludes,
+            &scan,
+            &connect_dropped,
+            "a rule without its connect arm",
+            clause,
         );
         // The rule spelled in a string literal is no rule.
         let decoy = appended(
@@ -1546,20 +1552,28 @@ mod tests {
             &connect_dropped,
             "let _ = \"e.is_timeout() && !e.is_connect()\"",
         );
-        assert!(
-            !holds(&Scan::body(label, &decoy)),
-            "{label}: a literal rule must not hold"
-        );
+        flips(&excludes, &scan, &decoy, "a literal rule", clause);
         // The rule is one whole node: an operand that goes on past it makes another rule.
         let longer = body.replacen("!e.is_connect()", "!e.is_connect().not()", 1);
         assert_ne!(longer, body, "{label}: a longer operand");
-        assert!(
-            !holds(&Scan::body(label, &longer)),
-            "{label}: a longer operand must flip"
-        );
+        flips(&excludes, &scan, &longer, "a longer operand", clause);
         let src = include_str!("http.rs").replace("\r\n", "\n");
-        let rule = src.split("\nmod tests {").next().unwrap();
-        assert_eq!(rule.matches("is_timeout() && !").count(), 1);
+        let production = src.split("\nmod tests {").next().unwrap();
+        let one_rule = |text: &str| -> Result<(), String> {
+            match text.matches("is_timeout() && !").count() {
+                1 => Ok(()),
+                n => Err(format!(
+                    "{n} `is_timeout() && !` rules in production, want 1"
+                )),
+            }
+        };
+        assert_eq!(one_rule(production), Ok(()));
+        let second =
+            format!("{production}\nfn x(e: E) -> bool {{ e.is_timeout() && !e.is_body() }}");
+        assert_eq!(
+            one_rule(&second),
+            Err("2 `is_timeout() && !` rules in production, want 1".into())
+        );
     }
 
     /// A non-GET send through the split helper is a write; a GET is not.

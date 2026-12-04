@@ -243,7 +243,7 @@ pub(crate) fn transfer_destination(value: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::source_scan::{lex_rust, spliced, tokens, Kind, Node, Scan, Seen};
+    use crate::source_scan::{flips, lex_rust, spliced, tokens, Kind, Node, Scan, Seen};
 
     /// The text of the first fn item named `name` in `source` (`source_scan::fn_text`): from
     /// its `fn` keyword to just before its body's `}`, comment text and quoted `//`-led lines
@@ -481,11 +481,9 @@ pub(crate) mod tests {
             .unwrap_or_default()
             .replace('\\', "/");
         let lead = format!("text read at {}:{line}:", file!().replace('\\', "/"));
-        assert!(
-            site.starts_with(&lead)
-                && site.ends_with(": `fn write(`: code follows its close on line 2"),
-            "{site:?}"
-        );
+        // The column is the `wiring_body` call's in the `site` line above.
+        let tail = "35: `fn write(`: code follows its close on line 2";
+        assert_eq!(site, format!("{lead}{tail}"));
         for (source, want) in [
             (
                 "fn write() {\n    \"x\n}\n",
@@ -571,14 +569,14 @@ pub(crate) mod tests {
     /// attempt or after that attempt's repo-metadata eviction, with `result?` after it.
     /// A `?` after the eviction, or the eviction, read by token shape panics on its `expr()` or
     /// `stmt()` read (none today), failing closed; a match arm read by token shape is no node.
-    fn stack_eviction_fault(name: &str, scan: &Scan) -> Option<String> {
+    fn stack_eviction_fault(name: &str, scan: &Scan) -> Result<(), String> {
         let Some((evict, stmt)) =
             stack_eviction(scan).and_then(|e| Some((e, expression_statement(&e)?)))
         else {
-            return Some(format!("{name}: missing stack eviction after the attempt"));
+            return Err(format!("{name}: missing stack eviction after the attempt"));
         };
         if !(evict.kind() == Kind::Call && evict.is_named("invalidate_stack_memo_after")) {
-            return Some(format!(
+            return Err(format!(
                 "{name}: the stack eviction is not an `invalidate_stack_memo_after` path call"
             ));
         }
@@ -601,7 +599,7 @@ pub(crate) mod tests {
                     }))
         });
         if !after_attempt {
-            return Some(format!("{name}: post-attempt ordering"));
+            return Err(format!("{name}: post-attempt ordering"));
         }
         // A repo-metadata eviction before it directly follows the attempt in the same block, so
         // no condition can skip the stack eviction while the attempt runs.
@@ -611,7 +609,7 @@ pub(crate) mod tests {
             .is_some_and(|e| e.kind() == Kind::Call);
         let attempt_first = prev.and_then(|p| p.prev()).is_some_and(|p| attempt(&p));
         if via_meta && !attempt_first {
-            return Some(format!(
+            return Err(format!(
                 "{name}: the repo-metadata eviction does not follow the attempt"
             ));
         }
@@ -621,14 +619,14 @@ pub(crate) mod tests {
             .after(&evict)
             .filter(|t| t.expr().is_some_and(|e| e.is("result")));
         if propagations.is_empty() {
-            return Some(format!("{name}: evict before propagation"));
+            return Err(format!("{name}: evict before propagation"));
         }
         if name == "gh_pr_edit" {
             let patch = scan.nodes().kind(Kind::Local).iter().any(|l| {
                 l.is("let result = run_gh_api_write_json(&repo_path, \"PATCH\", &endpoint, &payload).await;")
             });
             if !patch {
-                return Some(format!("{name}: `result` is the PATCH attempt"));
+                return Err(format!("{name}: `result` is the PATCH attempt"));
             }
             // A condition or match guard mentioning `base`, or opening with a `base`-led path,
             // counts.
@@ -663,7 +661,7 @@ pub(crate) mod tests {
                         .is_some_and(|g| base_led(g.at().start..arm.at().end))
             });
             if on_base_if || on_base_guard {
-                return Some(format!("{name}: no `if` on `base`"));
+                return Err(format!("{name}: no `if` on `base`"));
             }
         }
         if name == "gh_pr_merge" {
@@ -680,12 +678,12 @@ pub(crate) mod tests {
                     && !tail.has_semi()
                     && tail.expr().is_some_and(|e| e.is("outcome")));
             if !exits {
-                return Some(format!(
+                return Err(format!(
                     "{name}: evict the stack on `outcome` right before the tail `outcome`"
                 ));
             }
         }
-        None
+        Ok(())
     }
 
     pub(crate) fn assert_stack_eviction_wiring() {
@@ -693,7 +691,7 @@ pub(crate) mod tests {
         for name in STACK_WRITES {
             let body = wiring_body(source, name);
             let scan = Scan::body(&format!("pr.rs: {name}"), &body);
-            if let Some(fault) = stack_eviction_fault(name, &scan) {
+            if let Err(fault) = stack_eviction_fault(name, &scan) {
                 panic!("{fault}");
             }
         }
@@ -709,20 +707,20 @@ pub(crate) mod tests {
         for name in STACK_WRITES {
             let body = wiring_body(source, name);
             let scan = Scan::body(&format!("pr.rs: {name}"), &body);
-            assert_eq!(stack_eviction_fault(name, &scan), None);
+            assert_eq!(stack_eviction_fault(name, &scan), Ok(()));
             let evict = stack_eviction(&scan).unwrap();
             let stmt = evict.stmt().unwrap().at();
             let removed = spliced(&body, stmt.start..stmt.end, "");
             assert_ne!(removed, body);
             assert_eq!(
-                fault(name, &removed).as_deref(),
-                Some(format!("{name}: missing stack eviction after the attempt").as_str())
+                fault(name, &removed),
+                Err(format!("{name}: missing stack eviction after the attempt"))
             );
             let bound = spliced(&body, stmt.start..stmt.start, "let _ = ");
             assert_ne!(bound, body);
             assert_eq!(
-                fault(name, &bound).as_deref(),
-                Some(format!("{name}: missing stack eviction after the attempt").as_str())
+                fault(name, &bound),
+                Err(format!("{name}: missing stack eviction after the attempt"))
             );
             // A method form and a longer name read as the eviction, so each fails the kind and
             // name clause.
@@ -731,6 +729,7 @@ pub(crate) mod tests {
                 let mutant = spliced(&body, at..at, lead);
                 assert_ne!(mutant, body, "{name}: {what}");
                 let why = fault(name, &mutant)
+                    .err()
                     .unwrap_or_else(|| panic!("{name}: a {what} stack eviction must flip"));
                 assert_eq!(
                     why,
@@ -743,8 +742,8 @@ pub(crate) mod tests {
             let parted = spliced(&body, stmt.start..stmt.start, "drop(());\n    ");
             assert_ne!(parted, body);
             assert_eq!(
-                fault(name, &parted).as_deref(),
-                Some(format!("{name}: post-attempt ordering").as_str())
+                fault(name, &parted),
+                Err(format!("{name}: post-attempt ordering"))
             );
             // Both evictions nested under a condition past the attempt.
             let prev = evict.stmt().and_then(|s| s.prev()).unwrap();
@@ -757,11 +756,10 @@ pub(crate) mod tests {
                     &body[stmt.end..]
                 );
                 assert_eq!(
-                    fault(name, &nested).as_deref(),
-                    Some(
-                        format!("{name}: the repo-metadata eviction does not follow the attempt")
-                            .as_str()
-                    )
+                    fault(name, &nested),
+                    Err(format!(
+                        "{name}: the repo-metadata eviction does not follow the attempt"
+                    ))
                 );
                 // The meta and stack evictions under a condition behind another await.
                 let behind = format!(
@@ -771,11 +769,10 @@ pub(crate) mod tests {
                     &body[stmt.end..]
                 );
                 assert_eq!(
-                    fault(name, &behind).as_deref(),
-                    Some(
-                        format!("{name}: the repo-metadata eviction does not follow the attempt")
-                            .as_str()
-                    )
+                    fault(name, &behind),
+                    Err(format!(
+                        "{name}: the repo-metadata eviction does not follow the attempt"
+                    ))
                 );
             }
             // The stack eviction alone under a condition behind another await.
@@ -786,8 +783,8 @@ pub(crate) mod tests {
                 &body[stmt.end..]
             );
             assert_eq!(
-                fault(name, &behind).as_deref(),
-                Some(format!("{name}: post-attempt ordering").as_str())
+                fault(name, &behind),
+                Err(format!("{name}: post-attempt ordering"))
             );
             // Cut from the last `?` back, so each earlier offset stays valid.
             let mut unpropagated = body.clone();
@@ -803,8 +800,8 @@ pub(crate) mod tests {
             }
             assert_ne!(unpropagated, body);
             assert_eq!(
-                fault(name, &unpropagated).as_deref(),
-                Some(format!("{name}: evict before propagation").as_str())
+                fault(name, &unpropagated),
+                Err(format!("{name}: evict before propagation"))
             );
         }
         assert!(
@@ -820,15 +817,15 @@ pub(crate) mod tests {
         );
         assert_ne!(let_else, dissolve);
         assert_eq!(
-            fault("gh_stack_dissolve", &let_else).as_deref(),
-            Some("gh_stack_dissolve: post-attempt ordering")
+            fault("gh_stack_dissolve", &let_else),
+            Err("gh_stack_dissolve: post-attempt ordering".to_string())
         );
         let edit = wiring_body(source, "gh_pr_edit");
         let put = edit.replacen("\"PATCH\"", "\"PUT\"", 1);
         assert_ne!(put, edit);
         assert_eq!(
-            fault("gh_pr_edit", &put).as_deref(),
-            Some("gh_pr_edit: `result` is the PATCH attempt")
+            fault("gh_pr_edit", &put),
+            Err("gh_pr_edit: `result` is the PATCH attempt".to_string())
         );
         // The attempt reads whole, so an annotated spelling is not it.
         let annotated = edit.replacen(
@@ -838,8 +835,8 @@ pub(crate) mod tests {
         );
         assert_ne!(annotated, edit);
         assert_eq!(
-            fault("gh_pr_edit", &annotated).as_deref(),
-            Some("gh_pr_edit: `result` is the PATCH attempt")
+            fault("gh_pr_edit", &annotated),
+            Err("gh_pr_edit: `result` is the PATCH attempt".to_string())
         );
         let first = Scan::body("gh_pr_edit", &edit)
             .stmts()
@@ -858,8 +855,8 @@ pub(crate) mod tests {
             let mutant = spliced(&edit, first..first, &format!("{branch}\n    "));
             assert_ne!(mutant, edit);
             assert_eq!(
-                fault("gh_pr_edit", &mutant).as_deref(),
-                Some("gh_pr_edit: no `if` on `base`"),
+                fault("gh_pr_edit", &mutant),
+                Err("gh_pr_edit: no `if` on `base`".to_string()),
                 "{branch}"
             );
         }
@@ -872,8 +869,11 @@ pub(crate) mod tests {
         let wrapped = spliced(&merge, tail.start..tail.end, "Ok(outcome?)");
         assert_ne!(wrapped, merge);
         assert_eq!(
-            fault("gh_pr_merge", &wrapped).as_deref(),
-            Some("gh_pr_merge: evict the stack on `outcome` right before the tail `outcome`")
+            fault("gh_pr_merge", &wrapped),
+            Err(
+                "gh_pr_merge: evict the stack on `outcome` right before the tail `outcome`"
+                    .to_string()
+            )
         );
     }
 
@@ -882,13 +882,13 @@ pub(crate) mod tests {
     /// The eviction, or a `?` or `map_err` after it, read by token shape panics on its `stmt()`,
     /// `expr()` or `receiver()` read (none today), failing closed; a `return` read by token shape
     /// is an unstructured Return node, whose structural reads panic the same way.
-    fn eviction_fault(name: &str, scan: &Scan) -> Option<String> {
+    fn eviction_fault(name: &str, scan: &Scan) -> Result<(), String> {
         let Some(evict) = scan
             .reach("invalidate_repo_meta_after")
             .first()
             .or_else(|| scan.reach("invalidate_all_repo_meta_after").first())
         else {
-            return Some(format!("{name}: missing post-attempt eviction"));
+            return Err(format!("{name}: missing post-attempt eviction"));
         };
         let stmt = evict.stmt();
         let leads = evict.kind() == Kind::Call
@@ -904,7 +904,7 @@ pub(crate) mod tests {
             p.else_body().is_none() && p.expr().is_some_and(|e| e.kind() == Kind::Await)
         });
         if !(leads && after_attempt) {
-            return Some(format!("{name}: evict immediately after the attempt"));
+            return Err(format!("{name}: evict immediately after the attempt"));
         }
         let propagates = scan.nodes().after(&evict).iter().any(|n| match n.kind() {
             Kind::Try => n.expr().is_some_and(|e| e.is("result")),
@@ -914,7 +914,7 @@ pub(crate) mod tests {
             _ => false,
         });
         if !propagates {
-            return Some(format!("{name}: propagate only after eviction"));
+            return Err(format!("{name}: propagate only after eviction"));
         }
         if name == "gh_repo_delete" {
             // Fork deletion's all-repo eviction sits in the run of eviction statements that
@@ -939,15 +939,13 @@ pub(crate) mod tests {
                             .is_some_and(|st| run.iter().any(|s| s.at() == st.at()))
                 });
             if !in_run {
-                return Some(
-                    "gh_repo_delete: fork deletion must also evict parent metadata".into(),
-                );
+                return Err("gh_repo_delete: fork deletion must also evict parent metadata".into());
             }
         }
         if matches!(name, "gh_pr_create_core" | "gh_repo_settings_update") {
             let found = scan.reach("invalidate_repo_meta_after").len();
             if found != 2 {
-                return Some(format!(
+                return Err(format!(
                     "{name}: expected 2 repo-metadata evictions, found {found}"
                 ));
             }
@@ -961,7 +959,7 @@ pub(crate) mod tests {
                 })
                 .first();
             if topics.is_none_or(|t| evict.at().start >= t.at().start) {
-                return Some(format!("{name}: evict before `topics_out` is bound"));
+                return Err(format!("{name}: evict before `topics_out` is bound"));
             }
         }
         if name == "gh_pr_merge" {
@@ -990,7 +988,7 @@ pub(crate) mod tests {
                     *capture
                 }
                 _ => {
-                    return Some(
+                    return Err(
                         "gh_pr_merge: evict at exit after both merge arms and branch cleanup"
                             .into(),
                     )
@@ -1008,7 +1006,7 @@ pub(crate) mod tests {
                         .strip_prefix("async")
                         .is_some_and(|rest| rest.trim_start().starts_with('{'))
             }) else {
-                return Some(
+                return Err(
                     "gh_pr_merge: capture the merge in `let outcome = async { .. }.await`".into(),
                 );
             };
@@ -1041,18 +1039,18 @@ pub(crate) mod tests {
                 ),
             ] {
                 if !first.is_some_and(|n| inside(&n, &block)) {
-                    return Some(format!("{step}: captured exit"));
+                    return Err(format!("{step}: captured exit"));
                 }
             }
         }
-        None
+        Ok(())
     }
 
     #[track_caller]
     fn assert_eviction_wiring(source: &str, functions: &[&str]) {
         for name in functions {
             let body = wiring_body(source, name);
-            if let Some(fault) = eviction_fault(name, &Scan::body(name, &body)) {
+            if let Err(fault) = eviction_fault(name, &Scan::body(name, &body)) {
                 panic!("{fault}");
             }
         }
@@ -1234,12 +1232,12 @@ pub(crate) mod tests {
             assert_ne!(good, bad);
             assert_eq!(
                 eviction_fault(name, &Scan::body(name, good)),
-                None,
+                Ok(()),
                 "{good}"
             );
             assert_eq!(
-                eviction_fault(name, &Scan::body(name, bad)).as_deref(),
-                Some(*fault),
+                eviction_fault(name, &Scan::body(name, bad)),
+                Err(fault.to_string()),
                 "{bad}"
             );
         }
@@ -1324,26 +1322,26 @@ pub(crate) mod tests {
     /// so a receiver holding the seed cannot move the fetch ahead.
     /// A call or method read by token shape panics on its receiver read (none today), failing
     /// closed.
-    fn settings_read_fault(scan: &Scan) -> Option<String> {
+    fn settings_read_fault(scan: &Scan) -> Result<(), String> {
         let named_at = |n: Node| n.receiver().map_or(n.at().start, |r| r.at().end);
         let fetch = scan.reach("run_gh_on_host").iter().map(named_at).min();
         for stamp in ["gh_auth_epoch", "repo_meta_generation"] {
             if scan.calls(stamp).first().is_some_and(|c| !c.args_are(&[])) {
-                return Some(format!(
+                return Err(format!(
                     "{}: {stamp}(): the stamp takes an argument",
                     scan.label()
                 ));
             }
             let stamped = scan.calls(stamp).first().map(|c| c.at().start);
             if stamped.zip(fetch).is_none_or(|(s, f)| s >= f) {
-                return Some(format!("{}: {stamp}(): stamp before fetch", scan.label()));
+                return Err(format!("{}: {stamp}(): stamp before fetch", scan.label()));
             }
         }
         let seed = scan.reach("seed_repo_meta").iter().map(named_at).min();
         if fetch.zip(seed).is_none_or(|(f, s)| f >= s) {
-            return Some(format!("{}: seed after fetch", scan.label()));
+            return Err(format!("{}: seed after fetch", scan.label()));
         }
-        None
+        Ok(())
     }
 
     #[test]
@@ -1352,7 +1350,7 @@ pub(crate) mod tests {
         let label = format!("repo_settings.rs: {name}");
         let body = wiring_body(include_str!("repo_settings.rs"), name);
         let scan = Scan::body(&label, &body);
-        assert_eq!(settings_read_fault(&scan), None);
+        assert_eq!(settings_read_fault(&scan), Ok(()));
         for (what, keyed) in [
             (
                 "a qualified keyed stamp",
@@ -1366,7 +1364,7 @@ pub(crate) mod tests {
             assert_ne!(keyed, body, "{what}");
             assert_eq!(
                 settings_read_fault(&Scan::body(&label, &keyed)),
-                Some(format!(
+                Err(format!(
                     "{label}: gh_auth_epoch(): the stamp takes an argument"
                 )),
                 "{what} must flip"
@@ -1418,7 +1416,7 @@ pub(crate) mod tests {
             assert_ne!(mutant, body);
             assert_eq!(
                 settings_read_fault(&Scan::body(&label, &mutant)),
-                Some(fault)
+                Err(fault)
             );
         }
     }
@@ -1675,6 +1673,7 @@ pub(crate) mod tests {
         }
         // The attempt is the write's own: the first `let result` holding or following the
         // anchor, so a later request rebinding `result` cannot take the write's hedge.
+        // Implied by "the write's anchor does not start before the map": the same read found it.
         let write = anchor_first(scan, anchor, from).ok_or("no write anchor")?;
         let first = scan
             .nodes()
@@ -1736,7 +1735,16 @@ pub(crate) mod tests {
         assert_ne!(extra, body);
         let why = hedges(&Scan::body(&label, &extra), &maps, token)
             .expect_err("a second landed-write argument must flip");
-        assert!(why.contains("landed-write argument is not"), "{why}");
+        assert_eq!(
+            why, "map 1: the map's landed-write argument is not `LandedWrite::Saved`",
+            "{why}"
+        );
+        // The map's statement made the body's tail: cut at its `;`, what follows dropped.
+        let at = body.find("timed_out_write(").expect("the map");
+        let tail = &body[..at + body[at..].find(';').expect("the map's `;`")];
+        let why = hedges(&Scan::body(&label, tail), &maps, token)
+            .expect_err("a map in no `;` statement must flip");
+        assert_eq!(why, "map 1: the map ends no `;` statement", "{why}");
     }
 
     #[test]
@@ -2410,6 +2418,8 @@ pub(crate) mod tests {
         let mut broken = 0;
         let mut cut_after = 0;
         let mut second_requests = 0;
+        let mut unbound_attempts = 0;
+        let mut tail_propagates = 0;
         for &(source, name, anchor, token, count, evicts) in rows {
             // A two-map row's later write: (anchor of its own run, whether its map rebinds).
             let later: &[(Anchor, bool)] = match name {
@@ -2421,18 +2431,13 @@ pub(crate) mod tests {
             let maps: Vec<(Anchor, bool)> = std::iter::once((anchor, evicts))
                 .chain(later.iter().copied())
                 .collect();
-            let holds = |body: &str| hedges(&Scan::body(name, body), &maps, token).is_ok();
             let body = wiring_body(source, name);
             let scan = Scan::body(name, &body);
             if let Err(fault) = hedges(&scan, &maps, token) {
                 panic!("{}: {fault}", scan.label());
             }
             // Each control flips with exactly the fault of the clause it targets.
-            let flips = |mutant: &str, want: &str, what: &str| {
-                assert_ne!(mutant, body, "{name}: {what}");
-                let fault = hedges(&Scan::body(name, mutant), &maps, token).err();
-                assert_eq!(fault.as_deref(), Some(want), "{name}: {what}");
-            };
+            let check = |s: &Scan| hedges(s, &maps, token);
             let short = format!("{} `timed_out_write` calls for {count} maps", count - 1);
             let fake_call = format!("timed_out_write(e, \"GitHub\", LandedWrite::{token})");
             let fake_stmt = format!("{fake_call}; ");
@@ -2458,11 +2463,15 @@ pub(crate) mod tests {
             };
             let firsts = map_names(&body);
             let deleted = respell(&body, firsts[0], "mapped");
-            flips(&deleted, &short, "a deleted map");
+            flips(&check, &scan, &deleted, "a deleted map", &short);
             // The same deletion behind a quoted spelling still deletes the map.
             let at = scan.stmts().expect_first().at().start;
             let quoted = spliced(&body, at..at, "let _ = \"timed_out_write(\"; ");
-            assert!(holds(&quoted), "{name}: a quoted spelling ahead of the map");
+            assert_eq!(
+                hedges(&Scan::body(name, &quoted), &maps, token),
+                Ok(()),
+                "{name}: a quoted spelling ahead of the map"
+            );
             let quoted_deleted = respell(&quoted, map_names(&quoted)[0], "mapped");
             assert_eq!(
                 hedges(&Scan::body(name, &quoted_deleted), &maps, token).err(),
@@ -2471,9 +2480,11 @@ pub(crate) mod tests {
             );
             let prefixed = respell(&body, firsts[0], "xtimed_out_write");
             flips(
+                &check,
+                &scan,
                 &prefixed,
-                "map 1: no `timed_out_write(..)` call",
                 "a first map named otherwise",
+                "map 1: no `timed_out_write(..)` call",
             );
             let anchor_break = match name {
                 "gh_pr_close" => Some(("\"pr\", \"close\"", "\"pr\", \"x\", \"close\"")),
@@ -2484,9 +2495,11 @@ pub(crate) mod tests {
             if let Some((from, to)) = anchor_break {
                 // A pair split, the path made a call, the receiver renamed.
                 flips(
+                    &check,
+                    &scan,
                     &body.replacen(from, to, 1),
-                    "map 1: the write's anchor does not start before the map",
                     "a broken anchor shape",
+                    "map 1: the write's anchor does not start before the map",
                 );
                 broken += 1;
             }
@@ -2496,9 +2509,11 @@ pub(crate) mod tests {
                 let list = lit.parent().unwrap().at();
                 let cut = spliced(&body, lit.at().end..list.end - 1, "");
                 flips(
+                    &check,
+                    &scan,
                     &cut,
-                    "map 1: the write's anchor does not start before the map",
                     "an argv cut after its anchor",
+                    "map 1: the write's anchor does not start before the map",
                 );
                 cut_after += 1;
             }
@@ -2512,9 +2527,11 @@ pub(crate) mod tests {
             let ahead = spliced(&deleted, lead..lead, &fake_stmt);
             assert_ne!(ahead, deleted);
             flips(
+                &check,
+                &scan,
                 &ahead,
-                "map 1: the write's anchor does not start before the map",
                 "a map ahead of the write",
+                "map 1: the write's anchor does not start before the map",
             );
             let at_maps: Vec<Node> = scan.reach("timed_out_write").iter().collect();
             assert_eq!(
@@ -2536,12 +2553,14 @@ pub(crate) mod tests {
                     &body[first.end..]
                 );
                 flips(
+                    &check,
+                    &scan,
                     &exits,
+                    "an exit inside the map's arguments",
                     &format!(
                         "map {}: the map's arguments hold a statement or an exit",
                         i + 1
                     ),
-                    "an exit inside the map's arguments",
                 );
                 if rebinds {
                     // The rebind reads whole up to its `=` and has no let-else `else`.
@@ -2561,9 +2580,9 @@ pub(crate) mod tests {
                         r.start..r.start + "let result".len(),
                         "let result: AppResult<_>",
                     );
-                    flips(&typed, &rebind, "an annotated rebind");
+                    flips(&check, &scan, &typed, "an annotated rebind", &rebind);
                     let let_else = spliced(&body, r.end - 1..r.end, " else { return Err(x) };");
-                    flips(&let_else, &rebind, "a let-else rebind");
+                    flips(&check, &scan, &let_else, "a let-else rebind", &rebind);
                     // The map behind a statement of its own inside the rebind.
                     let nested = format!(
                         "{}{{ drop(()); {} }}{}",
@@ -2572,12 +2591,14 @@ pub(crate) mod tests {
                         &body[m.end..]
                     );
                     flips(
+                        &check,
+                        &scan,
                         &nested,
+                        "a map behind a statement in the rebind",
                         &format!(
                             "map {}: the map is not in the rebind's own expression",
                             i + 1
                         ),
-                        "a map behind a statement in the rebind",
                     );
                     continue;
                 }
@@ -2593,7 +2614,11 @@ pub(crate) mod tests {
                 let kept = format!("{prefix}{}", &body[expr.start..]);
                 assert_ne!(kept, body);
                 let swallowed = if stmt.expr().unwrap().kind() == Kind::Try {
-                    assert!(holds(&kept), "{name}: a propagating `let _ =` must hold");
+                    assert_eq!(
+                        hedges(&Scan::body(name, &kept), &maps, token),
+                        Ok(()),
+                        "{name}: a propagating `let _ =` must hold"
+                    );
                     propagating += 1;
                     let q = expr.end - 1;
                     format!("{prefix}{}{}", &body[expr.start..q], &body[q + 1..])
@@ -2606,14 +2631,16 @@ pub(crate) mod tests {
                         &body[m.end..]
                     );
                     flips(
+                        &check,
+                        &scan,
                         &enclosed,
-                        &discards,
                         "a map discarded around its own statement",
+                        &discards,
                     );
                     nested_discards += 1;
                     kept
                 };
-                flips(&swallowed, &discards, "a discarded map");
+                flips(&check, &scan, &swallowed, "a discarded map", &discards);
             }
             if name == "gh_issue_close" {
                 let swapped = body.replacen(
@@ -2624,14 +2651,16 @@ pub(crate) mod tests {
                 );
                 assert_ne!(swapped, body);
                 flips(
+                    &check,
+                    &scan,
                     &swapped,
-                    "map 1: the map's landed-write argument is not `LandedWrite::Changed`",
                     "a discarded variant ahead of the landed one",
+                    "map 1: the map's landed-write argument is not `LandedWrite::Changed`",
                 );
             }
             if count > 1 {
                 let second = respell(&body, firsts[firsts.len() - 1], "mapped");
-                flips(&second, &short, "a deleted later map");
+                flips(&check, &scan, &second, "a deleted later map", &short);
                 let variant = token.split_once('(').map_or(token, |(variant, _)| variant);
                 let noun = format!("LandedWrite::{variant}");
                 let other = if token == "Changed" {
@@ -2659,7 +2688,13 @@ pub(crate) mod tests {
                 };
                 let other_noun =
                     format!("map {count}: the map's landed-write argument is not `{noun}`");
-                flips(&renamed(&body), &other_noun, "a later map's other noun");
+                flips(
+                    &check,
+                    &scan,
+                    &renamed(&body),
+                    "a later map's other noun",
+                    &other_noun,
+                );
                 // The noun literal replaced whole by a raw spelling of its value: `r"..."`, or
                 // one more `#` than it has when it is raw already, so each spelling is new.
                 let rawed = |text: &str| {
@@ -2694,11 +2729,17 @@ pub(crate) mod tests {
                         (&rawer, "a hashed raw-string"),
                         (&rawest, "a twice-hashed raw-string"),
                     ] {
-                        assert!(holds(text), "{name}: {what} noun must hold");
+                        assert_eq!(
+                            hedges(&Scan::body(name, text), &maps, token),
+                            Ok(()),
+                            "{name}: {what} noun must hold"
+                        );
                         flips(
+                            &check,
+                            &scan,
                             &renamed(text),
-                            &other_noun,
                             &format!("{what} later map's other noun"),
+                            &other_noun,
                         );
                     }
                 }
@@ -2715,9 +2756,11 @@ pub(crate) mod tests {
                 let early = spliced(&deleted, at..at, &fake_stmt);
                 assert_ne!(early, deleted);
                 flips(
+                    &check,
+                    &scan,
                     &early,
-                    "map 1: the map is not in the rebind's own expression",
                     "a map ahead of the eviction",
+                    "map 1: the map is not in the rebind's own expression",
                 );
                 // The evictions hoisted above the write's `let result` evict before the write.
                 let ev = eviction.stmt().unwrap().at();
@@ -2751,9 +2794,19 @@ pub(crate) mod tests {
                 }
                 let hoisted = format!("{}{lifted}{hoisted}", &body[..run.start]);
                 flips(
+                    &check,
+                    &scan,
                     &hoisted,
-                    "map 1: the last eviction precedes the write's `let result`",
                     "an eviction above the write's `let result`",
+                    "map 1: the last eviction precedes the write's `let result`",
+                );
+                // Every `invalidate_*` call renamed away leaves the attempt unevicted.
+                flips(
+                    &check,
+                    &scan,
+                    &body.replace("invalidate_", "refresh_"),
+                    "no eviction on `result`",
+                    "map 1: no eviction on `result` before `result?`",
                 );
                 // A statement opening the body that comes first in the `?` or rebind reach.
                 let first = scan.stmts().first().unwrap().at().start;
@@ -2772,7 +2825,7 @@ pub(crate) mod tests {
                     ),
                 ] {
                     let mutant = spliced(&body, first..first, &format!("{lead}\n    "));
-                    flips(&mutant, want, lead);
+                    flips(&check, &scan, &mutant, lead, want);
                 }
             }
             let rebind_maps: Vec<usize> = (1..=maps.len()).filter(|&k| maps[k - 1].1).collect();
@@ -2801,39 +2854,46 @@ pub(crate) mod tests {
                 );
                 assert_ne!(lifted, body);
                 let fault = hedges(&Scan::body(name, &lifted), &maps, token).unwrap_err();
-                assert!(
-                    [
-                        "the rebind does not follow the last eviction",
-                        "no `let result` before the rebind in its block",
-                        "the statement after the rebind does not open with `result?`",
-                    ]
-                    .iter()
-                    .any(|clause| fault == format!("map {k}: {clause}")),
-                    "{name}: a rebind lifted a line: {fault}"
+                // The lift's first failure, read per write: most lift the rebind over the last
+                // eviction, the two transfers over their own attempt, and `gh_repo_fork`'s over
+                // its remote-URL drops.
+                let clause = match name {
+                    "gh_issue_transfer" | "gh_repo_transfer" => {
+                        "no `let result` before the rebind in its block"
+                    }
+                    "gh_repo_fork" => "the statement after the rebind does not open with `result?`",
+                    _ => "the rebind does not follow the last eviction",
+                };
+                assert_eq!(
+                    fault,
+                    format!("map {k}: {clause}"),
+                    "{name}: a rebind lifted a line"
                 );
                 let parted = spliced(&body, end..end, "    drop(());\n");
                 flips(
+                    &check,
+                    &scan,
                     &parted,
+                    "a parted rebind",
                     &format!(
                         "map {k}: the statement after the rebind does not open with `result?`"
                     ),
-                    "a parted rebind",
                 );
                 let late = spliced(&body, end..end, "    invalidate_x(&result);\n");
                 flips(
+                    &check,
+                    &scan,
                     &late,
-                    &format!("map {k}: the rebind does not follow the last eviction"),
                     "an eviction after the rebind",
+                    &format!("map {k}: the rebind does not follow the last eviction"),
                 );
                 // A non-awaited `let result` directly before the rebind hides the attempt from it.
                 let shadowed = spliced(&body, rebind..rebind, "let result = result;\n    ");
-                flips(
-                    &shadowed,
-                    &format!(
-                        "map {k}: the nearest `let result` before the rebind is not the awaited attempt"
-                    ),
-                    "a non-awaited `let result` before the rebind",
+                let unawaited = format!(
+                    "map {k}: the nearest `let result` before the rebind is not the awaited attempt"
                 );
+                let what = "a non-awaited `let result` before the rebind";
+                flips(&check, &scan, &shadowed, what, &unawaited);
                 // A second awaited request in a block after the write, rebinding `result` and
                 // taking the write's map, leaves a failed write unpropagated.
                 let indent = &body[start..rebind];
@@ -2845,13 +2905,47 @@ pub(crate) mod tests {
                     &body[after..]
                 );
                 flips(
+                    &check,
+                    &scan,
                     &second,
+                    "a second request's `let result` before the rebind",
                     &format!(
                         "map {k}: the nearest `let result` before the rebind is not the write's"
                     ),
-                    "a second request's `let result` before the rebind",
                 );
                 second_requests += 1;
+                // The attempt bound under another name, with no other `let result` ahead of it,
+                // leaves the rebind's block without one.
+                let attempt = body[..rebind]
+                    .match_indices("let result =")
+                    .map(|(at, _)| at)
+                    .filter(|&at| !body[at..].starts_with("let result = result.map_err("))
+                    .last()
+                    .unwrap_or_else(|| panic!("{name}: map {k}'s attempt"));
+                if !body[..attempt].contains("let result") {
+                    let renamed =
+                        spliced(&body, attempt..attempt + "let result".len(), "let outcome");
+                    flips(
+                        &check,
+                        &scan,
+                        &renamed,
+                        "an attempt bound otherwise",
+                        &format!("map {k}: no `let result` before the rebind in its block"),
+                    );
+                    unbound_attempts += 1;
+                }
+                // A top-level last rebind's next statement made the body's tail `result?`.
+                if k == maps.len() && &body[start..rebind] == "    " {
+                    let next = end + body[end..].find(|c: char| !c.is_whitespace()).unwrap();
+                    flips(
+                        &check,
+                        &scan,
+                        &format!("{}result?", &body[..next]),
+                        "a tail `result?`",
+                        &format!("map {k}: `result?` ends no `;` statement"),
+                    );
+                    tail_propagates += 1;
+                }
             }
             if name == "apply_feature" {
                 // The code-scanning map moved onto a toggle arm's run must flip.
@@ -2896,9 +2990,11 @@ pub(crate) mod tests {
                 };
                 let (receiver, moved) = on_another_arm(&body);
                 flips(
+                    &check,
+                    &scan,
                     &moved,
-                    "map 2: the write's anchor does not start before the map",
                     "a map on another arm",
+                    "map 2: the write's anchor does not start before the map",
                 );
                 // The same move from behind a parenthesised receiver, which the pin accepts.
                 let parened = format!(
@@ -2907,14 +3003,17 @@ pub(crate) mod tests {
                     &body[receiver.clone()],
                     &body[receiver.end..]
                 );
-                assert!(
-                    holds(&parened),
+                assert_eq!(
+                    hedges(&Scan::body(name, &parened), &maps, token),
+                    Ok(()),
                     "{name}: a parenthesised receiver must hold"
                 );
                 flips(
+                    &check,
+                    &scan,
                     &on_another_arm(&parened).1,
-                    "map 2: the write's anchor does not start before the map",
                     "a map on another arm behind a parenthesised receiver",
+                    "map 2: the write's anchor does not start before the map",
                 );
             }
             if name == "gh_workflow_run" {
@@ -2926,9 +3025,11 @@ pub(crate) mod tests {
                 );
                 assert_ne!(arm, deleted);
                 flips(
+                    &check,
+                    &scan,
                     &arm,
-                    "map 1: the write's anchor does not start before the map",
                     "a map on one arm",
+                    "map 1: the write's anchor does not start before the map",
                 );
             }
         }
@@ -2943,6 +3044,11 @@ pub(crate) mod tests {
         assert_eq!(broken, 3, "one anchor-shape control per variant");
         assert_eq!(cut_after, 8, "one cut-argv control per `LitBefore` row");
         assert!(second_requests > 0, "no row ran the second-request control");
+        assert!(
+            unbound_attempts > 0,
+            "no row ran the unbound-attempt control"
+        );
+        assert!(tail_propagates > 0, "no row ran the tail `result?` control");
     }
 
     #[test]

@@ -950,12 +950,20 @@ mod tests {
             on_disk_remote,
             "the roster's remote/ entries plus EXCLUDED differ from the files in src/git/remote"
         );
-        let excluded_clean =
-            |file: &str, text: &str| column0_fns(file, &production_text(file, text)).is_empty();
+        let excluded_clean = |file: &str, text: &str| match column0_fns(
+            file,
+            &production_text(file, text),
+        )
+        .first()
+        {
+            Some((name, _)) => Err(format!("a column-0 fn `{name}`")),
+            None => Ok(()),
+        };
         for name in EXCLUDED {
             let text = std::fs::read_to_string(git_dir.join("remote").join(name)).unwrap();
-            assert!(
+            assert_eq!(
                 excluded_clean(name, &text),
+                Ok(()),
                 "src/git/remote/{name} holds a column-0 fn: move {name} from EXCLUDED to the roster"
             );
         }
@@ -1022,12 +1030,16 @@ mod tests {
             "run_git_mutating_with_creds(",
         );
         assert_ne!(m1, ops, "m1 changed nothing");
-        assert!(
-            roster_holds(&Scan::of_fn("m1", &m1, "push_pr_head"), "head", 1).is_err(),
+        assert_eq!(
+            roster_holds(&Scan::of_fn("m1", &m1, "push_pr_head"), "head", 1),
+            Err(format!(
+                "m1: push_pr_head: 0 call(s) of `{BRANCH_RUNNER}`, expected 1"
+            )),
             "m1: R1"
         );
-        assert!(
-            unrechecked_pushes("m1", &m1).contains(&"push_pr_head".to_string()),
+        assert_eq!(
+            unrechecked_pushes("m1", &m1),
+            ["push_pr_head", "git_push_tag_core", "git_delete_tag_core"],
             "m1: R2"
         );
         // m2: a PR create re-checking the base instead of the head at its second spawn.
@@ -1046,8 +1058,11 @@ mod tests {
         );
         let mut m2 = scan.text().to_string();
         m2.replace_range(last.at(), "&base");
-        assert!(
-            roster_holds(&Scan::file("m2", &m2), "&head", 2).is_err(),
+        assert_eq!(
+            roster_holds(&Scan::file("m2", &m2), "&head", 2),
+            Err(format!(
+                "m2: a `{BRANCH_RUNNER}` call names `& base` last, expected `&head`"
+            )),
             "m2: R1"
         );
         // m3: a new push on the plain runner.
@@ -1070,7 +1085,13 @@ mod tests {
             .filter(|(file, _)| *file != "branches/update.rs")
             .cloned()
             .collect();
-        assert_ne!(listed(&m5), on_disk, "m5");
+        assert_eq!(
+            listed(&m5)
+                .symmetric_difference(&on_disk)
+                .collect::<Vec<_>>(),
+            ["update.rs"],
+            "m5"
+        );
         // m6: a plain-runner push planted in one seam's text is flagged.
         const PLANTED: &str =
             "\nasync fn planted() { run_git_mutating_with_creds(s, r, &[], &[\"push\", \"o\", \"b\"], T).await }\n";
@@ -1098,7 +1119,13 @@ mod tests {
             .filter(|(file, _)| *file != "remote/fetch.rs")
             .cloned()
             .collect();
-        assert_ne!(covered(&m8), on_disk_remote, "m8");
+        assert_eq!(
+            covered(&m8)
+                .symmetric_difference(&on_disk_remote)
+                .collect::<Vec<_>>(),
+            ["fetch.rs"],
+            "m8"
+        );
         // m9: a plain-runner push planted in remote/push.rs's text is flagged.
         let mut m9 = files.clone();
         for (file, text) in &mut m9 {
@@ -1111,7 +1138,11 @@ mod tests {
         let mod_text = std::fs::read_to_string(git_dir.join("remote/mod.rs")).unwrap();
         let m10 = format!("fn planted() {{}}\n{mod_text}");
         assert_ne!(m10, mod_text, "m10 changed nothing");
-        assert!(!excluded_clean("m10", &m10), "m10");
+        assert_eq!(
+            excluded_clean("m10", &m10),
+            Err("a column-0 fn `planted`".to_string()),
+            "m10"
+        );
         // m11: two remote/ files' texts swapped under their labels are both reported.
         let mut m11 = files.clone();
         let (push, creds) = (at("remote/push.rs"), at("remote/creds.rs"));
@@ -1130,10 +1161,9 @@ mod tests {
             ("g1c", "fn a() {}\n#[cfg(test)]\nmod tests {\n}\n"),
         ] {
             let text = production_text(label, &format!("{source}{PLANTED}"));
-            assert!(
-                unrechecked_pushes(label, &text).contains(&"planted".to_string()),
-                "{label}"
-            );
+            let mut want = unrechecked_pushes(label, &production_text(label, source));
+            want.push("planted".to_string());
+            assert_eq!(unrechecked_pushes(label, &text), want, "{label}");
         }
         // g2: a column-0 `}` inside a string or comment ends no body, and a column-0 fn
         // spelled inside a comment or literal is no fn.
@@ -1147,8 +1177,9 @@ mod tests {
             "#[doc = \"\nfn phantom() {}\n\"]\nconst D: () = ();\n",
             "const S: &str = \"\nfn phantom() {}\n\";\n",
         ] {
-            assert!(
+            assert_eq!(
                 excluded_clean("g2c", &format!("{prefix}{mod_text}")),
+                Ok(()),
                 "g2c: {prefix}"
             );
         }
@@ -1546,49 +1577,49 @@ mod tests {
     #[test]
     fn roster_reads_runner_calls_not_literals() {
         let mut wrong = Vec::new();
-        for (label, src, ok) in [
+        for (label, src, want) in [
             (
                 "plain runner in a literal",
                 "async fn f() {\n    let _ = \"run_git_mutating_with_creds(s, r, &[], &[], T)\";\n    run_git_mutating_with_creds_for_branch(s, r, &[], &[], T, head).await\n}\n",
-                true,
+                Ok(()),
             ),
             (
                 "branch runner only in a literal",
                 "async fn f() {\n    let _ = \"run_git_mutating_with_creds_for_branch(s, r, &[], &[], T, head)\";\n}\n",
-                false,
+                Err("fixture: f: 0 call(s) of `run_git_mutating_with_creds_for_branch`, expected 1"),
             ),
             (
                 "quotes and brackets in the argv",
                 "async fn f() {\n    run_git_mutating_with_creds_for_branch(s, r, &[], &[\"\\\")\", \"[\"], '\"', head).await\n}\n",
-                true,
+                Ok(()),
             ),
             (
                 "spaced call",
                 "async fn f() {\n    run_git_mutating_with_creds_for_branch (s, r, &[], &[], T, head).await\n}\n",
-                true,
+                Ok(()),
             ),
             (
                 "plain runner as a method",
                 "async fn f() {\n    run_git_mutating_with_creds_for_branch(s, r, &[], &[], T, head).await;\n    x.run_git_mutating_with_creds(s, r, &[], &[], T).await\n}\n",
-                false,
+                Err("fixture: f: calls the plain runner `run_git_mutating_with_creds`"),
             ),
             (
                 "base named last",
                 "async fn f() {\n    run_git_mutating_with_creds_for_branch(s, r, &[], &[], T, base).await\n}\n",
-                false,
+                Err("fixture: f: a `run_git_mutating_with_creds_for_branch` call names `base` last, expected `head`"),
             ),
             (
                 "suffix-named plain runner",
                 "async fn f() {\n    run_git_mutating_with_creds_for_branch(s, r, &[], &[], T, head).await;\n    retry_run_git_mutating_with_creds(s, r, &[], &[], T).await\n}\n",
-                false,
+                Err("fixture: f: calls the plain runner `run_git_mutating_with_creds`"),
             ),
         ] {
             let got = roster_holds(&Scan::of_fn("fixture", src, "f"), "head", 1);
-            if got.is_ok() != ok {
+            if got != want.map_err(str::to_string) {
                 wrong.push(format!("{label}: {got:?}"));
             }
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     /// c2: a test module whose matching close sits off column 0 fails the cut closed, so the

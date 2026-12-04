@@ -1123,7 +1123,7 @@ mod tests {
         if let Err(clause) = holds(&full) {
             panic!("{LABEL}: {clause}");
         }
-        let flips = |mutant: &str, what: &str, clause: &str| {
+        let flips_full = |mutant: &str, what: &str, clause: &str| {
             assert_ne!(mutant, full, "{LABEL}: {what}");
             let got = holds(mutant).expect_err(&format!("{LABEL}: {what} must flip"));
             assert_eq!(got, clause, "{LABEL}: {what}");
@@ -1140,11 +1140,11 @@ mod tests {
             &host.replace("discussion_write_error", "discussion_scope_error"),
             1,
         );
-        flips(&unmapped, "an unmapped run", "host maps: mutation_result");
+        flips_full(&unmapped, "an unmapped run", "host maps: mutation_result");
         let remapped = in_fn(MAPPED_IN, &|b| {
             appended(&label(MAPPED_IN), b, "let _ = discussion_write_error")
         });
-        flips(
+        flips_full(
             &remapped,
             "a second map in the host",
             "host maps: mutation_result",
@@ -1154,21 +1154,21 @@ mod tests {
             "fn x() { y.timed_out_write(); }\nfn discussion_scope_error(",
             1,
         );
-        flips(&method, "a hedge method", "four hedges");
+        flips_full(&method, "a hedge method", "four hedges");
         let doubled = full.replacen(
             "fn discussion_scope_error(",
             "fn x() { timed_out_write(); }\nfn discussion_scope_error(",
             1,
         );
-        flips(&doubled, "a second map", "four hedges");
+        flips_full(&doubled, "a second map", "four hedges");
         let reused = full.replacen(
             "fn discussion_scope_error(",
             "fn x() { let _ = discussion_write_error; }\nfn discussion_scope_error(",
             1,
         );
-        flips(&reused, "a second use", "one use");
+        flips_full(&reused, "a second use", "one use");
         let bypass = full.replacen("mutation_result(run_gh(", "Ok::<_, AppError>(run_gh(", 1);
-        flips(
+        flips_full(
             &bypass,
             "an argv run past the mapping",
             "spawns end in the map: run_mutation",
@@ -1178,7 +1178,7 @@ mod tests {
             "    mutation_result(prior);\n    drop(\n        run_gh_input(",
             1,
         );
-        flips(
+        flips_full(
             &outside,
             "a stdin run outside the map",
             "spawns end in the map: run_mutation_input",
@@ -1189,33 +1189,33 @@ mod tests {
             1,
         );
         let mapper = "mapper: discussion_write_error";
-        flips(&nested, "a hedge outside the scope map", mapper);
+        flips_full(&nested, "a hedge outside the scope map", mapper);
         let twice = in_fn("discussion_write_error", &|b| {
             appended(&label("discussion_write_error"), b, "timed_out_write(a)")
         });
-        flips(&twice, "a second hedge in the mapper", mapper);
+        flips_full(&twice, "a second hedge in the mapper", mapper);
         let suffixed = full.replacen(
             "discussion_scope_error(timed_out_write(",
             "discussion_scope_error(xtimed_out_write(",
             1,
         );
-        flips(&suffixed, "a suffix-named hedge in the mapper", mapper);
+        flips_full(&suffixed, "a suffix-named hedge in the mapper", mapper);
         let method = full.replacen(
             "discussion_scope_error(timed_out_write(",
             "discussion_scope_error(e.timed_out_write(",
             1,
         );
-        flips(&method, "a hedge method in the mapper", mapper);
+        flips_full(&method, "a hedge method in the mapper", mapper);
         let second = full.replacen(
             "discussion_scope_error(timed_out_write(e, \"GitHub\", LandedWrite::Changed))",
             "discussion_scope_error(timed_out_write(e, \"GitHub\", LandedWrite::Changed), e)",
             1,
         );
-        flips(&second, "a second scope-map argument", mapper);
+        flips_full(&second, "a second scope-map argument", mapper);
         let suffixed = in_fn("run_mutation", &|b| {
             b.replacen("mutation_result(", "xmutation_result(", 1)
         });
-        flips(
+        flips_full(
             &suffixed,
             "a suffix-named map",
             "spawns end in the map: run_mutation",
@@ -1223,7 +1223,7 @@ mod tests {
         let method = in_fn("run_mutation", &|b| {
             b.replacen("mutation_result(", "x.mutation_result(", 1)
         });
-        flips(
+        flips_full(
             &method,
             "a map method",
             "spawns end in the map: run_mutation",
@@ -1231,7 +1231,7 @@ mod tests {
         let remapped = in_fn("run_mutation_input", &|b| {
             appended(&label("run_mutation_input"), b, "mutation_result(x)")
         });
-        flips(
+        flips_full(
             &remapped,
             "a second map",
             "spawns end in the map: run_mutation_input",
@@ -1289,22 +1289,22 @@ mod tests {
                     "a `move` map closure",
                 ),
             ] {
-                flips(&in_fn(name, edit), &format!("{name}: {what}"), &lead);
+                flips_full(&in_fn(name, edit), &format!("{name}: {what}"), &lead);
             }
             let dropped = in_fn(name, &|b| b.replacen(&site, "", 1));
-            flips(
+            flips_full(
                 &dropped,
                 &format!("{name}: a dropped re-lead"),
                 &format!("re-leads: {name}"),
             );
             let renamed = in_fn(name, &|b| b.replacen(token, "LandedWrite::Changed", 1));
-            flips(
+            flips_full(
                 &renamed,
                 &format!("{name}: a swapped noun"),
                 &format!("re-leads: {name}"),
             );
             let rerun = in_fn(name, &|b| appended(&at, b, "run_mutation_input(a, b)"));
-            flips(
+            flips_full(
                 &rerun,
                 &format!("{name}: a second run"),
                 &format!("re-leads: {name}"),
@@ -1643,7 +1643,7 @@ mod tests {
                 s.reach("run_mutation_input").first(),
                 s.reach("created_discussion_ref").first(),
             ) else {
-                return Err("reader after the run".into());
+                return Err("a run and a reader in reach".into());
             };
             if run.at().start >= reader.at().start {
                 return Err("reader after the run".into());
@@ -1660,6 +1660,8 @@ mod tests {
             if chain != ["await", "map_err", "?"] {
                 return Err("the run's `?` follows its `map_err`".into());
             }
+            // Implied by the arm below (same clause): a call in a fn body always sits in a
+            // statement, a block's tail included, so no mutant reaches this arm.
             let Some(stmt) = run.stmt() else {
                 return Err("run statement ends at its ?".into());
             };
@@ -1689,6 +1691,14 @@ mod tests {
             &early,
             "a reader ahead of the run",
             "reader after the run",
+        );
+        let no_reader = body.replacen("created_discussion_ref(", "other_ref(", 1);
+        flips(
+            &after_run,
+            &create,
+            &no_reader,
+            "a renamed reader",
+            "a run and a reader in reach",
         );
         let kept = body.replacen(")))?;", ")));", 1);
         flips(

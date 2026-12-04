@@ -1523,11 +1523,13 @@ mod tests {
         let code = lexed.code_view();
         let header = child_repo_header(lexed, &code).ok_or("no `mod child_repo`")?;
         if code[header..].split('\n').next().map(str::trim_end) != Some("mod child_repo {") {
-            return Err("child_repo's end".to_string());
+            return Err("`mod child_repo {` has code after its `{`".to_string());
         }
+        // Implied by `lex_rust`'s unclosed-`{` refusal (control c5b): a lexed text closes every
+        // `{`, so no mutant reaches this arm.
         let close = lexed
             .matching_close(header + "mod child_repo ".len())
-            .ok_or("child_repo's end")?;
+            .ok_or("`mod child_repo` has no matching close")?;
         let inner = lexed
             .line_starts()
             .iter()
@@ -1621,8 +1623,8 @@ mod tests {
                 folder_status,
             ),
         ] {
-            let spliced = source.replacen(anchor, &format!("{splice}\n{anchor}"), 1);
-            assert_eq!(unpinned_child_calls(&spliced).1, [want], "{splice}");
+            let planted = source.replacen(anchor, &format!("{splice}\n{anchor}"), 1);
+            assert_eq!(unpinned_child_calls(&planted).1, [want], "{splice}");
         }
     }
 
@@ -1789,6 +1791,8 @@ mod tests {
         let prod = match markers[..] {
             [] => source.as_str(),
             [(marker, header)] => {
+                // Implied by `lex_rust`'s unclosed-`{` refusal (control c5c), as in
+                // `child_repo_span`.
                 let close = lexed
                     .matching_close(header + "mod tests ".len())
                     .ok_or_else(|| format!("{label}: its test module has no matching close"))?;
@@ -2050,9 +2054,9 @@ mod tests {
             "fn spliced() {\n    'r#fn: loop {\n        break 'r#fn\n        run_git_raw(Some(dir), &[], DEFAULT_TIMEOUT)\n    }\n}",
         ];
         for (splice, want) in splices.into_iter().zip(raised) {
-            let spliced = spliced(mod_rs, at..at, &format!("\n{splice}"));
+            let planted = spliced(mod_rs, at..at, &format!("\n{splice}"));
             assert_eq!(
-                child_side_spawns(&scanned_text("mod.rs", &spliced).unwrap()).1,
+                child_side_spawns(&scanned_text("mod.rs", &planted).unwrap()).1,
                 want,
                 "{splice}"
             );
@@ -2204,6 +2208,33 @@ mod tests {
             Err("refs.rs holds a `mod child_repo`".to_string()),
             "c5"
         );
+        // c5b: mod.rs needs its `mod child_repo`, the header alone on its line, and a close.
+        for (text, error) in [
+            ("fn a() {}\n", "mod.rs: no `mod child_repo`"),
+            (
+                "fn a() {}\nmod child_repo { fn b() {}\n}\n",
+                "mod.rs: `mod child_repo {` has code after its `{`",
+            ),
+            (
+                "fn a() {}\nmod child_repo {\n    fn b() {}\n",
+                "mod.rs: unclosed `{` opened on line 2",
+            ),
+        ] {
+            assert_eq!(
+                scanned_text("mod.rs", text),
+                Err(error.to_string()),
+                "c5b {text:?}"
+            );
+        }
+        // c5c: an unclosed test module fails the lex, before the cut.
+        assert_eq!(
+            scanned_text(
+                "x.rs",
+                "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n"
+            ),
+            Err("x.rs: unclosed `{` opened on line 3".to_string()),
+            "c5c"
+        );
         // c6: production text that pulls in other source fails the cut closed.
         let pulls = [
             "fn a() {}\ninclude!(\"extra.inc\");\n",
@@ -2293,6 +2324,16 @@ mod tests {
                 "foo.RS is missing from the roster".to_string(),
             ],
             "c7"
+        );
+        let gone: Vec<(std::ffi::OsString, bool)> = SPAWN_ROSTER
+            .iter()
+            .filter(|(label, _)| *label != "manage.rs")
+            .map(|(label, _)| (label.into(), false))
+            .collect();
+        assert_eq!(
+            listing_gaps(&gone, &SPAWN_ROSTER, read),
+            ["manage.rs is not a file of src/git/submodule"],
+            "c7 gone"
         );
         // c8: `mod child_repo` ends at its in-code column-0 `}`, so a comment after that
         // `}` keeps a plant below the module in the scan, and code after it fails both
@@ -2407,7 +2448,7 @@ mod tests {
                 wrong.push(format!("{text:?}: {got:?}"));
             }
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     #[test]
@@ -2479,7 +2520,7 @@ mod tests {
             pinned("mod outer {\nmod child_repo {\n    fn f() {}\n    }\n}\n"),
             (0, &["child_repo's end"]),
         );
-        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     #[test]

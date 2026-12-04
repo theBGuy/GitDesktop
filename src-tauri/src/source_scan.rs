@@ -691,6 +691,7 @@ struct Data {
     else_body: Option<usize>,
     pat: Option<Range<usize>>,
     semi: bool,
+    item: bool,
 }
 
 /// A source text read as syn nodes: every expression, statement, match arm and fn item with
@@ -1676,6 +1677,7 @@ impl Walk<'_> {
             else_body: None,
             pat: None,
             semi: false,
+            item: false,
         });
         self.nodes.len() - 1
     }
@@ -1858,6 +1860,7 @@ impl Walk<'_> {
                 let at = span_of(item);
                 let id = self.add(Kind::Stmt, at.clone(), Some(block));
                 self.nodes[id].semi = self.text[at].ends_with(';');
+                self.nodes[id].item = true;
                 self.item(item, Some(id));
                 id
             }
@@ -3188,42 +3191,143 @@ impl<'s> Node<'s> {
 // Mutation builders and control checks the source-shape pins share: one copy, so a fix to
 // one reaches every pin that builds its controls with it.
 
-/// `body` with `stmt` as one more last statement; a tail expression takes a `;` first.
-/// `label` names the fn, so a body that does not parse panics naming it. The result is
-/// built from the text the scan read, so a CRLF body yields its LF form's edit.
+/// `body` with `stmt` as one more last statement; a tail expression takes a `;` first, an
+/// item (`fn g() {}`) none. `label` names the fn, so a body that does not parse panics naming
+/// it. The result is built from the text the scan read, so a CRLF body yields its LF form's
+/// edit. Panics when the result's statements are not the body's followed by `stmt`'s own.
 pub(crate) fn appended(label: &str, body: &str, stmt: &str) -> String {
     let scan = Scan::body(label, body);
     let body = open_text(&scan);
-    match scan.stmts().last() {
-        Some(last) if !last.has_semi() => {
+    let out = match scan.stmts().last() {
+        Some(last) if takes_semi(&last) => {
             let end = last.at().end;
             format!("{};{}\n{stmt};", &body[..end], &body[end..])
         }
         _ => format!("{body}\n{stmt};"),
-    }
+    };
+    appended_landed(label, &scan, stmt, &out);
+    out
 }
 
 /// `body` with `stmt` as its first statement: written verbatim (the caller writes its
-/// terminator) before the body's first statement, found by node, or just inside the body's
-/// `{` when it has none. `label` names the fn in a parse refusal; the result is built from
-/// the text the scan read, so a CRLF body yields its LF form's edit.
+/// terminator) ahead of the first token after the body's `{` and its inner attributes, so
+/// `#![..]` still leads the block and the first statement keeps its outer attributes, and
+/// followed by a newline, so a line comment in `stmt` ends there.
+/// `label` names the fn in a parse refusal; the result is built from the text the scan read,
+/// so a CRLF body yields its LF form's edit. Panics when `stmt`'s statements do not lead the
+/// result, right after the `{`, followed by the body's.
 pub(crate) fn prepended(label: &str, body: &str, stmt: &str) -> String {
     let scan = Scan::body(label, body);
     let body = open_text(&scan);
-    let Some(first) = scan.stmts().first() else {
-        let open = scan.node(scan.body.expect("a one-fn scan")).at().start + 1;
-        return spliced(&body, open..open, stmt);
+    let (lead, first) = inner_attributes(&scan);
+    let out = match first {
+        Some(at) if !scan.stmts().is_empty() => {
+            let line = &body[body[..at].rfind('\n').map_or(0, |k| k + 1)..at];
+            let indent = &line[..line.len() - line.trim_start().len()];
+            spliced(&body, at..at, &format!("{stmt}\n{indent}"))
+        }
+        _ => spliced(&body, lead.end..lead.end, stmt),
     };
-    let at = first.at().start;
-    let line = body[..at].rfind('\n').map_or(0, |k| k + 1);
-    // A statement that opens its own line keeps that line's indent after `stmt`.
-    let indent = &body[line..at];
-    let after = if indent.trim().is_empty() {
-        format!("\n{indent}")
-    } else {
-        " ".to_string()
-    };
-    spliced(&body, at..at, &format!("{stmt}{after}"))
+    prepended_landed(label, &scan, stmt, &out);
+    out
+}
+
+/// A tail expression, which `appended` closes with a `;`: no `;` and no item.
+fn takes_semi(stmt: &Node) -> bool {
+    !stmt.has_semi() && !stmt.data().item
+}
+
+/// The range from a one-fn scan's `{` to the end of the block's inner attributes (`#![..]`,
+/// which must lead the block), and the start of the first token after them.
+fn inner_attributes(scan: &Scan) -> (Range<usize>, Option<usize>) {
+    let open = scan.node(scan.body.expect("a one-fn scan")).at().start + 1;
+    let toks: Vec<&Tok> = scan.tokens.iter().filter(|t| t.at.start >= open).collect();
+    let text = |k: usize| toks.get(k).map(|t| &scan.text()[t.at.clone()]);
+    let (mut k, mut end) = (0, open);
+    while text(k) == Some("#") && text(k + 1) == Some("!") && text(k + 2) == Some("[") {
+        let mut depth = 0;
+        let close = (k + 2..toks.len()).find(|&j| {
+            match text(j) {
+                Some("[") => depth += 1,
+                Some("]") => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        let Some(j) = close else { break };
+        (k, end) = (j + 1, toks[j].at.end);
+    }
+    (open..end, toks.get(k).map(|t| t.at.start))
+}
+
+/// Panics unless `out` reads as `before`'s statements, a final tail with the `;` `appended`
+/// gives it, followed by `stmt`'s own.
+#[track_caller]
+fn appended_landed(label: &str, before: &Scan, stmt: &str, out: &str) {
+    let mut want: Vec<String> = before
+        .stmts()
+        .iter()
+        .map(|s| {
+            if !takes_semi(&s) || s.next().is_some() {
+                s.text()
+            } else {
+                tokens(&format!("{};", s.src()))
+            }
+        })
+        .collect();
+    want.extend(
+        alone(label, &format!("{stmt};"))
+            .stmts()
+            .iter()
+            .map(|s| s.text()),
+    );
+    same_statements(label, "appended", stmt, &want, &Scan::body(label, out));
+}
+
+/// Panics unless `out` reads as `stmt`'s statements followed by `before`'s, with no token
+/// between the body's `{` and `stmt` that `stmt` does not carry itself.
+#[track_caller]
+fn prepended_landed(label: &str, before: &Scan, stmt: &str, out: &str) {
+    let own = alone(label, stmt);
+    let mut want: Vec<String> = own.stmts().iter().map(|s| s.text()).collect();
+    want.extend(before.stmts().iter().map(|s| s.text()));
+    let after = Scan::body(label, out);
+    same_statements(label, "prepended", stmt, &want, &after);
+    let lead = ahead_of_first(&after);
+    let (inner, _) = inner_attributes(before);
+    let inner = &before.text()[inner];
+    if lead != tokens(&format!("{inner} {}", ahead_of_first(&own))) {
+        panic!("{label}: prepended {stmt:?} did not land: `{lead}` sits between the `{{` and it");
+    }
+}
+
+/// `stmts` read as the body of a fn of their own.
+fn alone(label: &str, stmts: &str) -> Scan {
+    Scan::body(label, &format!("fn f() {{\n{stmts}"))
+}
+
+/// The canonical tokens between a one-fn scan's `{` and its first statement's range, which
+/// starts after that statement's outer attributes.
+fn ahead_of_first(scan: &Scan) -> String {
+    let open = scan.node(scan.body.expect("a one-fn scan")).at().start + 1;
+    let first = scan.stmts().first().map_or(open, |s| s.at().start);
+    tokens(&scan.text()[open..first])
+}
+
+/// Panics `{label}: {builder} {stmt:?} did not land: ..` naming the first statement of `out`
+/// that is not `want`'s.
+#[track_caller]
+fn same_statements(label: &str, builder: &str, stmt: &str, want: &[String], out: &Scan) {
+    let have: Vec<String> = out.stmts().iter().map(|s| s.text()).collect();
+    let read = |s: Option<&String>| s.map_or("nothing".to_string(), |s| format!("`{s}`"));
+    if let Some(k) = (0..have.len().max(want.len())).find(|&k| have.get(k) != want.get(k)) {
+        panic!(
+            "{label}: {builder} {stmt:?} did not land: statement {} reads {} where {} belongs",
+            k + 1,
+            read(have.get(k)),
+            read(want.get(k))
+        );
+    }
 }
 
 /// `body` with the bytes at `at` replaced by `with`: a mutation builder.
@@ -3235,6 +3339,7 @@ pub(crate) fn spliced(body: &str, at: std::ops::Range<usize>, with: &str) -> Str
 /// `name` callee respelled `to`, found by node so a quoted or commented spelling never takes
 /// it, and a qualifier or turbofish stays as written; `label` names the fn in a parse refusal.
 /// The result is built from the text the scan read, so a CRLF text yields its LF form's edit.
+/// Panics when no `to` callee starts where the `name` callee did.
 pub(crate) fn respell_first_callee(label: &str, text: &str, name: &str, to: &str) -> String {
     let scan = Scan::body(label, text);
     let callee = scan
@@ -3243,8 +3348,10 @@ pub(crate) fn respell_first_callee(label: &str, text: &str, name: &str, to: &str
         .first()
         .unwrap_or_else(|| panic!("{label}: no `{name}` call"));
     let span = callee.at();
-    // The last identifier outside generic arguments; a `->` inside them closes no `<`.
+    // The last identifier outside generic arguments and outside any `{}`, `()` or `[]` group
+    // in them; a `->` inside them closes no `<`.
     let mut depth = 0usize;
+    let mut groups = 0usize;
     let mut arrow = false;
     let mut last = None;
     for token in scan
@@ -3252,15 +3359,19 @@ pub(crate) fn respell_first_callee(label: &str, text: &str, name: &str, to: &str
         .iter()
         .filter(|t| span.start <= t.at.start && t.at.end <= span.end)
     {
-        match &scan.text[token.at.clone()] {
+        let spelled = &scan.text[token.at.clone()];
+        match spelled {
+            "{" | "(" | "[" if token.shape == Shape::Delim => groups += 1,
+            "}" | ")" | "]" if token.shape == Shape::Delim => groups = groups.saturating_sub(1),
+            _ if groups > 0 => {}
             "<" => depth += 1,
             ">" if !arrow => depth = depth.saturating_sub(1),
             _ if depth == 0 && token.shape == Shape::Ident => last = Some(token.at.clone()),
             _ => {}
         }
-        arrow = &scan.text[token.at.clone()] == "-" && token.shape == Shape::Joint;
+        arrow = spelled == "-" && token.shape == Shape::Joint;
     }
-    let segment = name.rsplit("::").next().unwrap_or(name);
+    let segment = callee.name();
     let ident = last
         .filter(|at| {
             let spelled = &scan.text[at.clone()];
@@ -3272,7 +3383,22 @@ pub(crate) fn respell_first_callee(label: &str, text: &str, name: &str, to: &str
                 callee.src()
             )
         });
-    spliced(&open_text(&scan), ident, to)
+    let out = spliced(&open_text(&scan), ident, to);
+    respelled_landed(label, span.start, name, to, &out);
+    out
+}
+
+/// Panics unless a `to` callee starts in `out` at `start`, where the `name` callee was.
+#[track_caller]
+fn respelled_landed(label: &str, start: usize, name: &str, to: &str, out: &str) {
+    let after = Scan::body(label, out);
+    if after
+        .paths(to)
+        .filter(|p| p.is_callee() && p.at().start == start)
+        .is_empty()
+    {
+        panic!("{label}: respelling `{name}` to `{to}` did not land: no `{to}` callee starts where the `{name}` callee did");
+    }
 }
 
 /// The open text of a one-fn scan: for `Scan::body`, its text without the `\n}` it appended;
@@ -3298,6 +3424,14 @@ pub(crate) fn flips(
     assert_ne!(mutant, open_text(scan), "{label}: {what}");
     let got = check(&Scan::body(label, mutant)).expect_err(&format!("{label}: {what} must flip"));
     assert_eq!(got, clause, "{label}: {what}");
+}
+
+/// The first clause whose condition does not hold, by its name; `Ok` when every one holds.
+pub(crate) fn first_failing(clauses: &[(bool, &str)]) -> Result<(), String> {
+    match clauses.iter().find(|(held, _)| !held) {
+        Some((_, clause)) => Err(clause.to_string()),
+        None => Ok(()),
+    }
 }
 
 /// `check` holds on the open text of `scan` edited to `mutant` too.
@@ -3371,11 +3505,73 @@ mod tests {
             ("x::m::<u8>()", "x::n::<u8>()"),
             ("m::<fn() -> u8>(g)", "n::<fn() -> u8>(g)"),
             ("<T as Tr>::m(1)", "<T as Tr>::n(1)"),
+            ("m::<{ A > B }>()", "n::<{ A > B }>()"),
+            ("m::<{ A > m }>()", "n::<{ A > m }>()"),
+            ("a::<{ A < B }>::m()", "a::<{ A < B }>::n()"),
+            (
+                "m::<[u8; { 1 > 0 } as usize]>()",
+                "n::<[u8; { 1 > 0 } as usize]>()",
+            ),
         ] {
             let text = format!("fn f() {{\n    {call};");
             let out = respell_first_callee("f", &text, "m", "n");
             assert_eq!(out, text.replacen(call, want, 1), "{call}");
         }
+    }
+
+    /// A raw callee is found under either spelling of its name, and both select one edit.
+    #[test]
+    fn respell_first_callee_reads_a_raw_name() {
+        for (call, names, want) in [
+            ("r#type()", ["r#type", "type"], "n()"),
+            ("x::r#m()", ["x::r#m", "x::m"], "x::n()"),
+        ] {
+            let text = format!("fn f() {{\n    {call};");
+            for name in names {
+                let out = respell_first_callee("f", &text, name, "n");
+                assert_eq!(out, text.replacen(call, want, 1), "{call} as {name}");
+            }
+        }
+    }
+
+    /// Each builder panics when its edit did not land as meant: the outputs below are the
+    /// ones the builders gave before they anchored by token, ended `stmt`'s line, skipped
+    /// groups in generic arguments, and kept a tail.
+    #[test]
+    fn builders_refuse_an_edit_that_did_not_land() {
+        let attributed = "fn f() {\n    #[cfg(any())]\n    let x = g();\n    h(x);";
+        let ahead = "fn f() {\n    #[cfg(any())]\n    s();\n    let x = g();\n    h(x);";
+        let why = panic_text(|| prepended_landed("t", &Scan::body("t", attributed), "s();", ahead));
+        assert_eq!(
+            why,
+            "t: prepended \"s();\" did not land: `# [ cfg ( any ( ) ) ]` sits between the `{` and it"
+        );
+        let swallowed = "fn f() { s(); // c a();";
+        let why = panic_text(|| {
+            prepended_landed(
+                "t",
+                &Scan::body("t", "fn f() { a();"),
+                "s(); // c",
+                swallowed,
+            )
+        });
+        assert_eq!(
+            why,
+            "t: prepended \"s(); // c\" did not land: statement 2 reads nothing where `a ( ) ;` belongs"
+        );
+        let argument = "fn f() {\n    m::<{ A > n }>();";
+        let why = panic_text(|| respelled_landed("t", 13, "m", "n", argument));
+        assert_eq!(
+            why,
+            "t: respelling `m` to `n` did not land: no `n` callee starts where the `m` callee did"
+        );
+        let tail = "fn f() -> u8 {\n    a();\n    g()";
+        let dropped = "fn f() -> u8 {\n    a();\nb();";
+        let why = panic_text(|| appended_landed("t", &Scan::body("t", tail), "b()", dropped));
+        assert_eq!(
+            why,
+            "t: appended \"b()\" did not land: statement 2 reads `b ( ) ;` where `g ( ) ;` belongs"
+        );
     }
 
     /// A text without the `\n}` that `Scan::body` appends loses its final `}` and the
@@ -3393,11 +3589,16 @@ mod tests {
     }
 
     /// The statement lands first by node: before a first statement on the `{` line, after a
-    /// signature that spans lines, just inside an empty body, and a CRLF body as its LF form.
+    /// signature that spans lines, ahead of the first statement's attributes, just inside an
+    /// empty body, and a CRLF body as its LF form.
     #[test]
     fn prepended_takes_the_first_statement_place() {
         let cases = [
-            ("fn f() { g();\n    h();", "fn f() { s(); g();\n    h();"),
+            ("fn f() { g();\n    h();", "fn f() { s();\ng();\n    h();"),
+            (
+                "fn f() {\n    #[cfg(any())]\n    let x = g();\n    h(x);",
+                "fn f() {\n    s();\n    #[cfg(any())]\n    let x = g();\n    h(x);",
+            ),
             (
                 "fn f(\n    a: u8,\n) -> u8 {\n    g();\n    a",
                 "fn f(\n    a: u8,\n) -> u8 {\n    s();\n    g();\n    a",
@@ -3418,6 +3619,34 @@ mod tests {
                 .map(|n| n.src().to_string());
             assert_eq!(first.as_deref(), Some("s();"), "{want:?}");
         }
+        let commented = prepended("t", "fn f() { a();", "s(); // c");
+        assert_eq!(commented, "fn f() { s(); // c\na();");
+    }
+
+    #[test]
+    fn prepended_keeps_inner_attributes_first() {
+        let cases = [
+            (
+                "fn f() {\n    #![allow(x)]\n    g();",
+                "fn f() {\n    #![allow(x)]\n    s();\n    g();",
+            ),
+            (
+                "fn f() {\n    #![allow(x)]\n    #![cfg_attr(a, b(c))]\n    #[cfg(any())]\n    g();",
+                "fn f() {\n    #![allow(x)]\n    #![cfg_attr(a, b(c))]\n    s();\n    #[cfg(any())]\n    g();",
+            ),
+            ("fn f() { #![allow(x)]", "fn f() { #![allow(x)]s();"),
+        ];
+        for (body, want) in cases {
+            assert_eq!(prepended("t", body, "s();"), want, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn appended_gives_an_item_tail_no_semicolon() {
+        let out = appended("t", "fn f() {\n    fn inner() {}", "b()");
+        assert_eq!(out, "fn f() {\n    fn inner() {}\nb();");
+        let tail = appended("t", "fn f() {\n    g()", "b()");
+        assert_eq!(tail, "fn f() {\n    g();\nb();");
     }
 
     fn letter(lex: Lex) -> char {
@@ -3690,7 +3919,7 @@ mod tests {
                 wrong.push(format!("{text:?}: {got:?}"));
             }
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     #[test]
@@ -5938,51 +6167,79 @@ fn planted() {}
         type Tally = std::collections::BTreeMap<(String, &'static str), usize>;
         // A Scan stays on the thread that built it, so each thread scans every n-th file.
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        let tally = std::thread::scope(|scope| {
-            let parts: Vec<_> = (0..threads)
-                .map(|first| {
-                    let sources = &sources;
-                    scope.spawn(move || {
-                        let mut part = Tally::new();
-                        for (path, text) in sources.iter().skip(first).step_by(threads) {
-                            let scan = Scan::file(path, text);
-                            for mac in scan.nodes().kind(Kind::Macro).iter() {
-                                let tier = match mac.data().input {
-                                    Some(Input::Exprs) => "tier 1",
-                                    Some(Input::Tokens) => "tier 2",
-                                    _ => "unread",
-                                };
-                                *part.entry((mac.name().to_string(), tier)).or_default() += 1;
+        let tally_of = |sources: &[(String, String)]| -> Tally {
+            std::thread::scope(|scope| {
+                let parts: Vec<_> = (0..threads)
+                    .map(|first| {
+                        let sources = &sources;
+                        scope.spawn(move || {
+                            let mut part = Tally::new();
+                            for (path, text) in sources.iter().skip(first).step_by(threads) {
+                                let scan = Scan::file(path, text);
+                                for mac in scan.nodes().kind(Kind::Macro).iter() {
+                                    let tier = match mac.data().input {
+                                        Some(Input::Exprs) => "tier 1",
+                                        Some(Input::Tokens) => "tier 2",
+                                        _ => "unread",
+                                    };
+                                    *part.entry((mac.name().to_string(), tier)).or_default() += 1;
+                                }
                             }
-                        }
-                        part
+                            part
+                        })
                     })
-                })
-                .collect();
-            let mut tally = Tally::new();
-            for part in parts {
-                let part = part
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                for (key, count) in part {
-                    *tally.entry(key).or_default() += count;
+                    .collect();
+                let mut tally = Tally::new();
+                for part in parts {
+                    let part = part
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    for (key, count) in part {
+                        *tally.entry(key).or_default() += count;
+                    }
                 }
-            }
-            tally
-        });
-        let ours = |name: &str| {
-            tally
+                tally
+            })
+        };
+        // A crate macro is invoked (an entry's count is at least 1), in one tier, tier 1.
+        let gated = |tally: &Tally, name: &str| -> Result<(), String> {
+            let tiers: Vec<(&str, usize)> = tally
                 .iter()
                 .filter(|((n, _), _)| n == name)
                 .map(|((_, tier), count)| (*tier, *count))
-                .collect::<Vec<_>>()
+                .collect();
+            if tiers.is_empty() {
+                return Err(format!("{name}: no invocation"));
+            }
+            if tiers.len() != 1 {
+                return Err(format!("{name}: read in {} tiers, want one", tiers.len()));
+            }
+            if tiers[0].0 != "tier 1" {
+                return Err(format!("{name}: read as {}, want tier 1", tiers[0].0));
+            }
+            Ok(())
         };
+        let tally = tally_of(&sources[..]);
         for name in ["gl_only", "bb_only"] {
-            let tiers = ours(name);
-            assert!(
-                tiers.len() == 1 && tiers[0].0 == "tier 1" && tiers[0].1 > 0,
-                "{name}: {tiers:?}"
-            );
+            assert_eq!(gated(&tally, name), Ok(()), "{name}");
         }
+        // Each clause fails first on the macros' own file, edited.
+        let forge = include_str!("forge/mod.rs");
+        let one = |text: String| tally_of(&[("forge/mod.rs".to_string(), text)]);
+        assert_eq!(gated(&one(forge.to_string()), "gl_only"), Ok(()));
+        let gone = forge.replace("gl_only!", "gl_onlx!");
+        assert_eq!(
+            gated(&one(gone.clone()), "gl_only"),
+            Err("gl_only: no invocation".to_string())
+        );
+        let tokens = "\nfn tokens() {\n    gl_only!(@ x);\n}\n";
+        assert_eq!(
+            gated(&one(format!("{forge}{tokens}")), "gl_only"),
+            Err("gl_only: read in 2 tiers, want one".to_string())
+        );
+        assert_eq!(
+            gated(&one(format!("{gone}{tokens}")), "gl_only"),
+            Err("gl_only: read as tier 2, want tier 1".to_string())
+        );
     }
 }

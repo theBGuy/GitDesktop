@@ -2259,17 +2259,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **Rust source-shape tests read syntax nodes:** a converted pin of how
   production code is written reads it through `crate::source_scan` (syn nodes
   from the test-only `syn` and `proc-macro2` dev-dependencies) rather than a
-  text search over fn bodies, and each pin keeps an in-memory mutation
-  control, using the shared builders and control checks in `source_scan`
-  (`appended`, `prepended`, `spliced`, `respell_first_callee`, `open_text`,
-  `flips`, `holds`) rather than a module-local copy. Some checks still match
-  spellings (a whole-file substring count of a helper or endpoint name over
-  the production text, some with full-line `//` comments dropped and some
-  with comments kept), and some roster rows anchor on adjacent argv literals
-  rather than a call; a new pin reads nodes. A control may fail loudly (a red
-  test) on a production spelling the code does not use, and is fixed when
-  that spelling lands; a pin weaker than the text check it replaced, or a
-  control that can pass without testing its clause, is a defect.
+  text search over fn bodies, and builds its controls with the shared builders
+  and control checks in `source_scan` (`appended`, `prepended`, `spliced`,
+  `respell_first_callee`, `open_text`, `flips`, `holds`, `first_failing`)
+  rather than a module-local copy. A new or edited pin names what failed (a
+  `Result<(), String>` naming its first failing clause, or a violation list
+  compared whole) and has an in-memory mutation control that asserts that
+  clause or list exactly, through `flips` or an exact `assert_eq!`. Some
+  checks still match spellings (a whole-file substring count of a helper or
+  endpoint name over the production text, some with full-line `//` comments
+  dropped and some with comments kept), and some roster rows anchor on
+  adjacent argv literals rather than a call; a new pin reads nodes. A control
+  may fail loudly (a red test) on a production spelling the code does not
+  use, and is fixed when that spelling lands.
 - **A test that writes a script and then runs it as a program** (a git hook, a
   fake tool on PATH) writes it with `crate::test_exec::write_executable`: on
   unix a `sh` child writes it, so no forked child of the test binary holds its

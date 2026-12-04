@@ -2022,9 +2022,15 @@ mod tests {
     use super::super::CiId;
     use super::*;
     use crate::source_scan::{
-        flips, holds, lex_rust, open_text, prepended, spliced, tokens, Kind, Scan,
+        first_failing, flips, holds, lex_rust, open_text, prepended, spliced, tokens, Kind, Scan,
     };
     use rmcp::handler::server::wrapper::Parameters;
+
+    /// A string pin's control: `got` fails, on `clause`.
+    #[track_caller]
+    fn fails(got: Result<(), String>, clause: &str, what: &str) {
+        assert_eq!(got, Err(clause.to_string()), "{what}");
+    }
 
     #[test]
     fn merge_messages_from_maps_the_four_fields_onto_the_two_slots() {
@@ -2136,24 +2142,40 @@ mod tests {
                 &["labelable_node_id(", "crate::forge::forge_repo_labels("],
             ),
         ];
-        let pinned = |src: &str| {
-            tools.iter().all(|(name, uses)| {
+        let pinned = |src: &str| -> Result<(), String> {
+            for (name, uses) in &tools {
                 let body = method(src, name);
-                body.matches("ensure_issue_number(").count() == 1
-                    && uses
-                        .iter()
-                        .all(|used| in_order(&body, &["self.ensure_remote_write()?;", guard, used]))
-            }) && {
-                let labels = method(src, "edit_labels");
-                labels.contains("\"issue\" => \"issue\",")
-                    && labels.contains("if target == \"issue\" { ensure_issue_number(")
-            } && flat_body(src, "ensure_issue_number")
-                == "fn ensure_issue_number(repo: &str, number: u64) -> AppResult<()> { \
-                    if on_github(repo).await { \
-                    crate::github::issue::gh_refuse_pull_request(repo.to_string(), number).await \
-                    } else { Ok(()) }"
+                if body.matches("ensure_issue_number(").count() != 1 {
+                    return Err(format!("one guard in `{name}`"));
+                }
+                let ordered = |used: &&&str| {
+                    in_order(&body, &["self.ensure_remote_write()?;", guard, **used])
+                };
+                if let Some(used) = uses.iter().find(|used| !ordered(used)) {
+                    return Err(format!("`{name}`'s guard ahead of `{used}`"));
+                }
+            }
+            let labels = method(src, "edit_labels");
+            first_failing(&[
+                (
+                    labels.contains("\"issue\" => \"issue\","),
+                    "edit_labels mapping `\"issue\"` to the issue branch",
+                ),
+                (
+                    labels.contains("if target == \"issue\" { ensure_issue_number("),
+                    "edit_labels guarding its issue branch",
+                ),
+                (
+                    flat_body(src, "ensure_issue_number")
+                        == "fn ensure_issue_number(repo: &str, number: u64) -> AppResult<()> { \
+                            if on_github(repo).await { \
+                            crate::github::issue::gh_refuse_pull_request(repo.to_string(), number).await \
+                            } else { Ok(()) }",
+                    "an `ensure_issue_number` refusing on GitHub alone",
+                ),
+            ])
         };
-        assert!(pinned(&src));
+        assert_eq!(pinned(&src), Ok(()));
         let mutate = |anchor: &str, edits: &[(&str, &str)]| {
             let at = src.find(anchor).unwrap();
             let mut tail = src[at..].to_string();
@@ -2170,14 +2192,19 @@ mod tests {
         for (name, _) in &tools {
             let anchor = format!("async fn {name}(");
             let mutant = mutate(&anchor, &[("ensure_issue_number(", "drop_check(")]);
-            assert!(!pinned(&mutant), "unguarded {name} passed");
+            let clause = format!("one guard in `{name}`");
+            fails(pinned(&mutant), &clause, &format!("unguarded {name}"));
         }
         // The whole guard, commented out: only the method's comment stripping kills it.
         let commented = mutate(
             "async fn comment_issue(",
             &[(guard_src, &format!("/* {guard_src} */"))],
         );
-        assert!(!pinned(&commented), "a commented-out guard passed");
+        fails(
+            pinned(&commented),
+            "one guard in `comment_issue`",
+            "a commented-out guard",
+        );
         let read_first = mutate(
             "async fn update_issue(",
             &[(
@@ -2188,32 +2215,45 @@ mod tests {
                 ),
             )],
         );
-        assert!(
-            !pinned(&read_first),
-            "a preserve read before the guard passed"
+        fails(
+            pinned(&read_first),
+            "`update_issue`'s guard ahead of `issue_title_body_to_preserve(`",
+            "a preserve read before the guard",
         );
         let relabelled = mutate(
             "async fn edit_labels(",
             &[("\"issue\" => \"issue\"", "\"issue\" => \"mr\"")],
         );
-        assert!(
-            !pinned(&relabelled),
-            "kind \"issue\" mapped to the MR branch passed"
+        fails(
+            pinned(&relabelled),
+            "edit_labels mapping `\"issue\"` to the issue branch",
+            "kind \"issue\" mapped to the MR branch",
+        );
+        let unguarded_branch = mutate(
+            "async fn edit_labels(",
+            &[("if target == \"issue\" {", "if target != \"issue\" {")],
+        );
+        fails(
+            pinned(&unguarded_branch),
+            "edit_labels guarding its issue branch",
+            "the guard on another branch",
         );
         let branch = "let (title, body) = if args.title.is_none() || args.body.is_none() {";
         let moved = mutate(
             "async fn update_issue(",
             &[(guard_src, ""), (branch, &format!("{branch} {guard_src}"))],
         );
-        assert!(
-            !pinned(&moved),
-            "a guard inside update_issue's preserve branch passed"
+        fails(
+            pinned(&moved),
+            "`update_issue`'s guard ahead of `let (title, body) =`",
+            "a guard inside update_issue's preserve branch",
         );
         let hollow = mutate(
             "async fn ensure_issue_number(",
             &[("if on_github(repo).await {", "if false {")],
         );
-        assert!(!pinned(&hollow), "a hollow ensure_issue_number passed");
+        let refusing = "an `ensure_issue_number` refusing on GitHub alone";
+        fails(pinned(&hollow), refusing, "a hollow ensure_issue_number");
         let skipped = mutate(
             "async fn ensure_issue_number(",
             &[(
@@ -2221,9 +2261,10 @@ mod tests {
                 "if on_github(repo).await { return Ok(()); } if on_github(repo).await {",
             )],
         );
-        assert!(
-            !pinned(&skipped),
-            "an early return in ensure_issue_number passed"
+        fails(
+            pinned(&skipped),
+            refusing,
+            "an early return in ensure_issue_number",
         );
     }
 
@@ -2297,19 +2338,21 @@ mod tests {
         };
         let body = joined(raw);
         let slots = "expected_head, None, messages.squash, messages.merge, ) .await";
-        assert!(body.contains(slots), "{body}");
+        let slotted = "the head and both messages in their slots";
+        let slotted_in = |text: &str| first_failing(&[(text.contains(slots), slotted)]);
+        assert_eq!(slotted_in(&body), Ok(()), "{body}");
         let swapped = body.replacen(
             "messages.squash, messages.merge,",
             "messages.merge, messages.squash,",
             1,
         );
         assert_ne!(swapped, body);
-        assert!(!swapped.contains(slots));
+        fails(slotted_in(&swapped), slotted, "swapped messages");
         // The head rides the sha position, normalized, never dropped or raw.
         for to in ["None, None,", "args.expected_head_sha, None,"] {
             let dropped = body.replacen("expected_head, None,", to, 1);
             assert_ne!(dropped, body, "{to}");
-            assert!(!dropped.contains(slots), "{to}");
+            fails(slotted_in(&dropped), slotted, to);
         }
         let commented = raw.replacen(
             "messages.squash,\n            messages.merge,",
@@ -2320,7 +2363,7 @@ mod tests {
         assert_ne!(commented, raw);
         let unstripped = commented.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(unstripped.contains(slots), "a comment spells it");
-        assert!(!joined(&commented).contains(slots));
+        fails(slotted_in(&joined(&commented)), slotted, "a commented call");
     }
 
     const NEEDS_HEAD: &str = "A custom commit message needs expected_head_sha on GitHub and GitLab: pass the headSha that get_pull_request returned, so the message can only land on the commits you read.";
@@ -2362,16 +2405,21 @@ mod tests {
     }
 
     /// Over the flattened tool body: `forge_pr_merge`'s own Err goes through `app_err`.
-    fn merge_tool_propagates_the_merge_error(body: &str) -> bool {
+    fn merge_tool_propagates_the_merge_error(body: &str) -> Result<(), String> {
         let call = "crate::forge::forge_pr_merge(";
         let Some(at) = body.find(call) else {
-            return false;
+            return Err("a `forge_pr_merge` call".into());
         };
         let Some(end) = body[at..].find(';') else {
-            return false;
+            return Err("a `;` after the merge call".into());
         };
-        body.matches(call).count() == 1
-            && body[at..=at + end].ends_with(") .await .map_err(app_err)?;")
+        first_failing(&[
+            (body.matches(call).count() == 1, "one `forge_pr_merge` call"),
+            (
+                body[at..=at + end].ends_with(") .await .map_err(app_err)?;"),
+                "the merge's own error through `app_err`",
+            ),
+        ])
     }
 
     #[test]
@@ -2383,23 +2431,41 @@ mod tests {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(merge_tool_propagates_the_merge_error(&body), "{body}");
+        let check = merge_tool_propagates_the_merge_error;
+        assert_eq!(check(&body), Ok(()), "{body}");
+        let call = "crate::forge::forge_pr_merge(";
+        let at = body.find(call).unwrap() + call.len();
         let own = ".map_err(|_| app_err(AppError::Gh(String::new())))?;";
-        for (what, mutant) in [
+        let own_error = "the merge's own error through `app_err`";
+        for (what, mutant, clause) in [
+            (
+                "a renamed merge",
+                body.replacen(call, "crate::forge::forge_pr_merged(", 1),
+                "a `forge_pr_merge` call",
+            ),
+            (
+                "a cut-off merge",
+                body[..at].to_string(),
+                "a `;` after the merge call",
+            ),
+            (
+                "a second merge",
+                format!("{body} {call}"),
+                "one `forge_pr_merge` call",
+            ),
             (
                 "own error",
                 body.replacen(".await .map_err(app_err)?;", &format!(".await {own}"), 1),
+                own_error,
             ),
             (
                 "swallowed",
                 body.replacen(".await .map_err(app_err)?;", ".await .ok();", 1),
+                own_error,
             ),
         ] {
             assert_ne!(mutant, body, "{what}");
-            assert!(
-                !merge_tool_propagates_the_merge_error(&mutant),
-                "{what}: {mutant}"
-            );
+            fails(check(&mutant), clause, what);
         }
     }
 
@@ -2433,8 +2499,19 @@ mod tests {
     #[test]
     fn merge_pull_request_description_names_the_state_refusals() {
         let source = include_str!("write_forge.rs").replace("\r\n", "\n");
-        let described = |s: &str| merge_tool_description(s).contains(MERGE_STATE_SENTENCE);
-        assert!(described(&source), "{}", merge_tool_description(&source));
+        let sentence = "the state-refusal sentence in its own description";
+        let described = |s: &str| {
+            first_failing(&[(
+                merge_tool_description(s).contains(MERGE_STATE_SENTENCE),
+                sentence,
+            )])
+        };
+        assert_eq!(
+            described(&source),
+            Ok(()),
+            "{}",
+            merge_tool_description(&source)
+        );
         // The sentence moved onto the tool before it no longer describes this one.
         let raw = "A pull request that is closed (declined or superseded on Bitbucket), \\";
         let fn_at = source.find("async fn merge_pull_request(").unwrap();
@@ -2455,7 +2532,11 @@ mod tests {
         let moved = spliced(&without, prev_req..prev_req, moved_text);
         assert_ne!(moved, source);
         assert!(moved.contains(MERGE_STATE_SENTENCE.split(' ').next().unwrap()));
-        assert!(!described(&moved), "{}", merge_tool_description(&moved));
+        fails(
+            described(&moved),
+            sentence,
+            "the sentence on the previous tool",
+        );
     }
 
     fn head_msg(t: &str) -> crate::forge::MergeMessage {
@@ -2548,16 +2629,20 @@ mod tests {
 
     const VALIDATE: &str = "crate::forge::validate_merge_message(m).map_err(app_err)?;";
 
-    fn refuses_before_merging(body: &str) -> bool {
-        match (
-            body.find("merge_messages_from("),
-            body.find(VALIDATE),
-            body.find("mcp_merge_head_refusal(provider, &messages, expected_head.as_deref())"),
-            body.find("forge_pr_merge("),
-        ) {
-            (Some(a), Some(v), Some(b), Some(c)) => a < v && v < b && b < c,
-            _ => false,
-        }
+    fn refuses_before_merging(body: &str) -> Result<(), String> {
+        let found = |part: &str, clause: &str| body.find(part).ok_or_else(|| clause.to_string());
+        let a = found("merge_messages_from(", "a `merge_messages_from` mapping")?;
+        let v = found(VALIDATE, "the shape check")?;
+        let b = found(
+            "mcp_merge_head_refusal(provider, &messages, expected_head.as_deref())",
+            "the head refusal over the normalized head",
+        )?;
+        let c = found("forge_pr_merge(", "a `forge_pr_merge` call")?;
+        first_failing(&[
+            (a < v, "the mapping ahead of the shape check"),
+            (v < b, "the shape check ahead of the head refusal"),
+            (b < c, "the head refusal ahead of the merge"),
+        ])
     }
 
     /// Message mapping, then the shape checks, then the head refusal over the normalized
@@ -2571,19 +2656,54 @@ mod tests {
             .flat_map(str::split_whitespace)
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(refuses_before_merging(&body), "{body}");
-        assert!(body.contains("let expected_head = mcp_expected_head(args.expected_head_sha);"));
+        let refuses = refuses_before_merging;
+        assert_eq!(refuses(&body), Ok(()), "{body}");
+        // The head is normalized before the refusal, and the result carries no `stacked` key.
+        let shaped = |body: &str| -> Result<(), String> {
+            if !body.contains("let expected_head = mcp_expected_head(args.expected_head_sha);") {
+                return Err("the expected head normalized through mcp_expected_head".into());
+            }
+            if body.contains("stacked") {
+                return Err("no `stacked` key in the result".into());
+            }
+            Ok(())
+        };
+        assert_eq!(shaped(&body), Ok(()));
+        for (mutant, clause) in [
+            (
+                body.replacen(
+                    "mcp_expected_head(args.expected_head_sha)",
+                    "args.expected_head_sha",
+                    1,
+                ),
+                "the expected head normalized through mcp_expected_head",
+            ),
+            (
+                format!("{body} let stacked = true;"),
+                "no `stacked` key in the result",
+            ),
+        ] {
+            assert_eq!(shaped(&mutant), Err(clause.to_string()));
+        }
         let call = "mcp_merge_head_refusal(provider, &messages, expected_head.as_deref()).map_err(app_err)?;";
         assert!(body.contains(call), "{body}");
         let moved = format!("{} {call}", body.replacen(call, "", 1));
-        assert!(!refuses_before_merging(&moved));
+        fails(
+            refuses(&moved),
+            "the head refusal ahead of the merge",
+            "a late refusal",
+        );
         let raw = body.replacen(
             "expected_head.as_deref())",
             "args.expected_head_sha.as_deref())",
             1,
         );
         assert_ne!(raw, body);
-        assert!(!refuses_before_merging(&raw));
+        fails(
+            refuses(&raw),
+            "the head refusal over the normalized head",
+            "a raw head",
+        );
         let check = format!(
             "for m in [&messages.squash, &messages.merge].into_iter().flatten() {{ {VALIDATE} }}"
         );
@@ -2592,8 +2712,37 @@ mod tests {
             .replacen(&check, "", 1)
             .replacen(call, &format!("{call} {check}"), 1);
         assert!(late.contains(&format!("{call} {check}")));
-        assert!(!refuses_before_merging(&late));
-        assert!(!body.contains("stacked"), "{body}");
+        fails(
+            refuses(&late),
+            "the shape check ahead of the head refusal",
+            "a late shape check",
+        );
+        for (what, mutant, clause) in [
+            (
+                "no mapping",
+                body.replacen("merge_messages_from(", "merge_msgs(", 1),
+                "a `merge_messages_from` mapping",
+            ),
+            (
+                "no shape check",
+                body.replacen(VALIDATE, "", 1),
+                "the shape check",
+            ),
+            (
+                "no merge",
+                body.replacen("forge_pr_merge(", "forge_pr_merged(", 1),
+                "a `forge_pr_merge` call",
+            ),
+            (
+                "a mapping after the shape check",
+                body.replacen("merge_messages_from(", "merge_msgs(", 1)
+                    .replacen(VALIDATE, &format!("{VALIDATE} merge_messages_from("), 1),
+                "the mapping ahead of the shape check",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{what}");
+            fails(refuses(&mutant), clause, what);
+        }
     }
 
     /// A malformed message is refused by its shape before the head is asked for, and
@@ -3034,15 +3183,20 @@ mod tests {
             "create_release",
         ];
         let source = source.replace("\r\n", "\n");
-        let wired = |source: &str, name: &str| {
-            method_body(source, name)
+        let wired = |source: &str, name: &str| -> Result<(), String> {
+            if method_body(source, name)
                 .lines()
                 .filter(|line| !line.trim_start().starts_with("//"))
                 .any(|line| line.contains("with_created_warning("))
+            {
+                Ok(())
+            } else {
+                Err(format!("a `with_created_warning` call in `{name}`"))
+            }
         };
         for name in tools {
             let body = method_body(&source, name);
-            assert!(wired(&source, name), "{name}\n{body}");
+            assert_eq!(wired(&source, name), Ok(()), "{name}\n{body}");
             for other in tools.iter().filter(|&&other| other != name) {
                 assert!(
                     !body.contains(&format!("fn {other}(")),
@@ -3055,9 +3209,14 @@ mod tests {
                 1,
             );
             for other in tools {
+                let want = if other == name {
+                    Err(format!("a `with_created_warning` call in `{name}`"))
+                } else {
+                    Ok(())
+                };
                 assert_eq!(
                     wired(&mutant, other),
-                    other != name,
+                    want,
                     "dropping {name}'s warning: {other}"
                 );
             }
@@ -3136,6 +3295,7 @@ mod tests {
                         if arm.pat() != Some(tokens(pat)) || arm.guard().is_some() {
                             return Err(format!("no unguarded `{pat}` arm in its place"));
                         }
+                        // Implied by the arm's own clause: a match arm always has a body.
                         let Some(value) = arm.body() else {
                             return Err(format!("the `{pat}` arm has no body"));
                         };
@@ -3188,6 +3348,20 @@ mod tests {
                 panic!("{}: {clause}", scan.label());
             }
             let body = open_text(&scan);
+            if body.contains("(target, on_github(repo).await)") {
+                let unmatched = body.replacen(
+                    "(target, on_github(repo).await)",
+                    "(target, on_github(repo))",
+                    1,
+                );
+                flips(
+                    &lean,
+                    &scan,
+                    &unmatched,
+                    "no target match",
+                    "no match on `(target, on_github(repo).await)`",
+                );
+            }
             let mut controls = vec![
                 (
                     "a renamed on_github".to_string(),
@@ -3230,6 +3404,7 @@ mod tests {
             if calls.len() == 4 {
                 let at = |c: &str| scan.calls(c).expect_one().at();
                 let (pr, issue) = (at("gh_pr_node_id"), at("gh_issue_node_id"));
+                // The swap control's premise: its splice cuts the body between the two reads.
                 assert!(
                     pr.end <= issue.start,
                     "{}: the PR read comes first",
@@ -3423,22 +3598,41 @@ mod tests {
 
     #[test]
     fn write_tools_use_lean_read_helpers() {
-        let source = include_str!("write_forge.rs").replace("\r\n", "\n");
-        for (name, helper) in [
+        const LEAN: [(&str, &str); 3] = [
             ("update_pull_request", "pr_title_body_to_preserve("),
             ("edit_labels", "labelable_node_id("),
             ("update_issue", "issue_title_body_to_preserve("),
-        ] {
+        ];
+        // The tool whose body misses its lean read helper, if one does.
+        fn lean_mismatch(source: &str) -> Result<(), String> {
+            for (name, helper) in LEAN {
+                let start = source.find(&format!("    async fn {name}(")).unwrap();
+                let body = source[start..]
+                    .split("\n    }")
+                    .next()
+                    .unwrap()
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !body.contains(helper) {
+                    return Err(format!("{name} calls {helper}..)"));
+                }
+            }
+            Ok(())
+        }
+        let source = include_str!("write_forge.rs").replace("\r\n", "\n");
+        assert_eq!(lean_mismatch(&source), Ok(()));
+        for (name, helper) in LEAN {
             let start = source.find(&format!("    async fn {name}(")).unwrap();
-            let body = source[start..]
-                .split("\n    }")
-                .next()
-                .unwrap()
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(body.contains(helper), "{name} must call {helper}");
+            let end = start + source[start..].find("\n    }").unwrap();
+            assert!(source[start..end].contains(helper), "{name}");
+            let edited = source[start..end].replace(helper, "other_read(");
+            let mutant = format!("{}{edited}{}", &source[..start], &source[end..]);
+            assert_eq!(
+                lean_mismatch(&mutant),
+                Err(format!("{name} calls {helper}..)"))
+            );
         }
     }
 

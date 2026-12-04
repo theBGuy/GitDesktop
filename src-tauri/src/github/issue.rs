@@ -2249,19 +2249,23 @@ pub(crate) mod tests {
         found.iter().all(Option::is_some) && found.windows(2).all(|w| w[0] < w[1])
     }
 
-    /// Each mutant (one replacement after `anchor`) must turn `pinned` false.
+    /// Each mutant (one replacement after `anchor`) must fail `pinned` on its own clause.
     pub(crate) fn assert_mutants_fail(
         src: &str,
         anchor: &str,
-        mutants: &[(&str, &str)],
-        pinned: impl Fn(&str) -> bool,
+        mutants: &[(&str, &str, &str)],
+        pinned: impl Fn(&str) -> Result<(), String>,
     ) {
-        assert!(pinned(src), "the pin must hold on the real source");
+        assert_eq!(pinned(src), Ok(()), "the pin must hold on the real source");
         let at = src.find(anchor).unwrap();
-        for (from, to) in mutants {
+        for (from, to, clause) in mutants {
             let mutant = format!("{}{}", &src[..at], src[at..].replacen(from, to, 1));
             assert_ne!(mutant, src, "{from}");
-            assert!(!pinned(&mutant), "mutant passed: {from} -> {to}");
+            assert_eq!(
+                pinned(&mutant),
+                Err(clause.to_string()),
+                "mutant: {from} -> {to}"
+            );
         }
     }
 
@@ -2496,7 +2500,7 @@ pub(crate) mod tests {
         if let Err(e) = state_reads_fault(&src) {
             panic!("{e}");
         }
-        let pinned = |src: &str| state_reads_fault(src).is_ok();
+        let pinned = state_reads_fault;
         // A `run_gh`-suffixed method call ahead of the path is in reach.
         assert_mutants_fail(
             &src,
@@ -2506,15 +2510,18 @@ pub(crate) mod tests {
                     "let issue_path =",
                     "x.run_gh(Some(repo_path), &[\"api\", &issue_path], GH_TIMEOUT); \
                      let issue_path =",
+                    "issue.rs: gh_issue_closed_now: `issue_path`, then `run_gh`",
                 ),
                 (
                     "-> AppResult<()> {\n    let slug",
                     "-> AppResult<()> {\n    \
                      x.run_gh(Some(&repo_path), &[\"api\", &issue_path], GH_TIMEOUT); let slug",
+                    "issue.rs: gh_refuse_pull_request: `slug`, `issue_path`, then `run_gh`",
                 ),
                 (
                     "(&state.stdout_lossy(), number)\n}",
                     "(&state.stdout_lossy(), number);\n}",
+                    "issue.rs: gh_issue_closed_now: the tail classifies the state",
                 ),
             ],
             pinned,
@@ -2523,18 +2530,36 @@ pub(crate) mod tests {
             &src,
             "async fn gh_issue_closed_now(",
             &[
-                ("issues/{number}", "issues/1"),
+                (
+                    "issues/{number}",
+                    "issues/1",
+                    "issue.rs: gh_issue_closed_now: `issue_path`, then `run_gh`",
+                ),
                 (
                     "run_gh(Some(repo_path)",
                     "run_gh_cached_get(Some(repo_path)",
+                    "issue.rs: gh_issue_closed_now: `issue_path`, then `run_gh`",
                 ),
                 (
                     "(&state.stdout_lossy(), number)",
                     "(&state.stdout_lossy(), number).or(Ok(false))",
+                    "issue.rs: gh_issue_closed_now: the tail classifies the state",
                 ),
-                ("/{number}\");\n    let out", "/1\");\n    let out"),
-                ("(&out.stdout_lossy(), number)", "(\"{}\", number)"),
-                (".map(|_| ())", "; Ok(())"),
+                (
+                    "/{number}\");\n    let out",
+                    "/1\");\n    let out",
+                    "issue.rs: gh_refuse_pull_request: `slug`, `issue_path`, then `run_gh`",
+                ),
+                (
+                    "(&out.stdout_lossy(), number)",
+                    "(\"{}\", number)",
+                    "issue.rs: gh_refuse_pull_request: the tail refuses a pull request",
+                ),
+                (
+                    ".map(|_| ())",
+                    "; Ok(())",
+                    "issue.rs: gh_refuse_pull_request: the tail refuses a pull request",
+                ),
             ],
             pinned,
         );
@@ -2565,7 +2590,7 @@ pub(crate) mod tests {
             let mutant = format!("{}{}", &src[..at], src[at..].replacen(from, to, 1));
             assert_ne!(mutant, src, "{from}");
             let got = state_reads_fault(&mutant).expect_err(&format!("{to}: must flip"));
-            assert!(got.ends_with(clause), "{to}: {got}");
+            assert_eq!(got, format!("issue.rs: {clause}"), "{to}");
         }
     }
 
@@ -2577,7 +2602,7 @@ pub(crate) mod tests {
         if let Err(e) = close_fault(&src) {
             panic!("{e}");
         }
-        let pinned = |src: &str| close_fault(src).is_ok();
+        let pinned = close_fault;
         // `run_gh`- and `Ok`-suffixed method calls ahead of the reads are in reach.
         assert_mutants_fail(
             &src,
@@ -2588,18 +2613,33 @@ pub(crate) mod tests {
                     "let result = x.run_gh(Some(&repo_path), \
                      &issue_close_args(&n, &slug, gh_reason), GH_NETWORK_TIMEOUT).await; \
                      let slug =",
+                    "issue.rs: gh_issue_close: `let result = run_gh(..)` is not after state guard",
                 ),
                 (
                     "let n =",
                     "x.Ok(IssueCloseOutcome::Closed(Some(reason))); let n =",
+                    "issue.rs: gh_issue_close: `Ok(Closed(Some(reason)))` is not after no-op guard",
                 ),
-                ("let result = run_gh(", "let res = run_gh("),
-                ("let result = run_gh(", "let result: _ = run_gh("),
-                ("let result = run_gh(", "let result = alternate::run_gh("),
+                (
+                    "let result = run_gh(",
+                    "let res = run_gh(",
+                    "issue.rs: gh_issue_close: no `let result = run_gh(..)`",
+                ),
+                (
+                    "let result = run_gh(",
+                    "let result: _ = run_gh(",
+                    "issue.rs: gh_issue_close: the write opener does not start a `let result`",
+                ),
+                (
+                    "let result = run_gh(",
+                    "let result = alternate::run_gh(",
+                    "issue.rs: gh_issue_close: the write opener is not `run_gh`",
+                ),
                 (
                     "    Ok(IssueCloseOutcome::Closed(Some(reason)))\n}",
                     "    if false { return Ok(IssueCloseOutcome::AlreadyClosed); }\n    \
                      Ok(IssueCloseOutcome::Closed(Some(reason)))\n}",
+                    "issue.rs: gh_issue_close: expected two `return`s, found 3",
                 ),
             ],
             pinned,
@@ -2611,21 +2651,48 @@ pub(crate) mod tests {
                 (
                     "Closed(Some(reason))",
                     "Closed(Some(crate::forge::CloseReason::Completed))",
+                    "issue.rs: gh_issue_close: no `Ok(Closed(Some(reason)))`",
                 ),
-                ("GH_ALREADY_CLOSED) {", "GH_ALREADY_OPEN) {"),
-                ("return Ok(IssueCloseOutcome::AlreadyClosed);", ""),
-                ("&slug, number).await?", "&slug, 1).await?"),
-                ("number.to_string()", "(number + 1).to_string()"),
-                ("lens.as_deref()", "None"),
-                ("let result = run_gh(", "let result = run_gh_raw("),
+                (
+                    "GH_ALREADY_CLOSED) {",
+                    "GH_ALREADY_OPEN) {",
+                    "issue.rs: gh_issue_close: no no-op guard",
+                ),
+                (
+                    "return Ok(IssueCloseOutcome::AlreadyClosed);",
+                    "",
+                    "issue.rs: gh_issue_close: expected two `return`s, found 1",
+                ),
+                (
+                    "&slug, number).await?",
+                    "&slug, 1).await?",
+                    "issue.rs: gh_issue_close: no state guard",
+                ),
+                (
+                    "number.to_string()",
+                    "(number + 1).to_string()",
+                    "issue.rs: gh_issue_close: no `let n`",
+                ),
+                (
+                    "lens.as_deref()",
+                    "None",
+                    "issue.rs: gh_issue_close: no `let slug`",
+                ),
+                (
+                    "let result = run_gh(",
+                    "let result = run_gh_raw(",
+                    "issue.rs: gh_issue_close: no `let result = run_gh(..)`",
+                ),
                 (
                     "let result = run_gh(",
                     "tokio::select! { _ = std::future::ready(()) => \
                      return Ok(IssueCloseOutcome::AlreadyClosed), }\n    let result = run_gh(",
+                    "issue.rs: gh_issue_close: expected two `return`s, found 3",
                 ),
                 (
                     "let slug =",
                     "return Ok(IssueCloseOutcome::Closed(Some(reason))); let slug =",
+                    "issue.rs: gh_issue_close: expected two `return`s, found 3",
                 ),
                 // Commented out whole, the guard must not count: a comment is not code.
                 (
@@ -2633,6 +2700,7 @@ pub(crate) mod tests {
                      return Ok(IssueCloseOutcome::AlreadyClosed);\n    }",
                     "/* if gh_issue_closed_now(&repo_path, &slug, number).await? { \
                      return Ok(IssueCloseOutcome::AlreadyClosed); } */",
+                    "issue.rs: gh_issue_close: expected two `return`s, found 1",
                 ),
                 // A nested block comment must not end the outer one early.
                 (
@@ -2640,6 +2708,7 @@ pub(crate) mod tests {
                      return Ok(IssueCloseOutcome::AlreadyClosed);\n    }",
                     "/* x /* y */ if gh_issue_closed_now(&repo_path, &slug, number).await? { \
                      return Ok(IssueCloseOutcome::AlreadyClosed); } */",
+                    "issue.rs: gh_issue_close: expected two `return`s, found 1",
                 ),
             ],
             pinned,
@@ -2657,21 +2726,91 @@ pub(crate) mod tests {
             &src,
             "pub async fn gh_issue_close(",
             &[
-                ("let result = run_gh(", "let result = cached_run_gh("),
-                ("let result = run_gh(", "let result = x.run_gh("),
-                (write, &wrapped),
-                (write, &if_let),
-                ("let slug =", &early_if_let),
+                (
+                    "let result = run_gh(",
+                    "let result = cached_run_gh(",
+                    "issue.rs: gh_issue_close: the write opener is not `run_gh`",
+                ),
+                (
+                    "let result = run_gh(",
+                    "let result = x.run_gh(",
+                    "issue.rs: gh_issue_close: the write opener is not a call",
+                ),
+                (
+                    write,
+                    &wrapped,
+                    "issue.rs: gh_issue_close: no `let result = run_gh(..)`",
+                ),
+                (
+                    write,
+                    &if_let,
+                    "issue.rs: gh_issue_close: the write opener does not start a `let result`",
+                ),
+                (
+                    "let slug =",
+                    &early_if_let,
+                    "issue.rs: gh_issue_close: `let result = run_gh(..)` is not after state guard",
+                ),
                 (
                     "AlreadyClosed);\n    }\n    let result",
                     "AlreadyClosed);\n    } else {}\n    let result",
+                    "issue.rs: gh_issue_close: no state guard",
                 ),
                 (
                     "let n = number.to_string();",
                     "let n = number.to_string() else { unreachable!() };",
+                    "issue.rs: gh_issue_close: no `let n`",
                 ),
             ],
             pinned,
+        );
+        // Each step moved ahead of the step it follows.
+        let n = "    let n = number.to_string();\n";
+        let slug =
+            "    let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;\n";
+        let guard = "    if gh_issue_closed_now(&repo_path, &slug, number).await? {\n        \
+                     return Ok(IssueCloseOutcome::AlreadyClosed);\n    }\n";
+        let reason = "    let gh_reason = gh_close_reason(reason);\n";
+        let (n_reason, reason_n) = (format!("{n}{reason}"), format!("{reason}{n}"));
+        let (reason_slug, slug_reason) = (format!("{reason}{slug}"), format!("{slug}{reason}"));
+        let slug_guard = format!("{slug}{guard}");
+        let guard_slug = format!("{guard}{slug}");
+        assert_mutants_fail(
+            &src,
+            "pub async fn gh_issue_close(",
+            &[
+                (
+                    &n_reason,
+                    &reason_n,
+                    "issue.rs: gh_issue_close: `let gh_reason` is not after `let n`",
+                ),
+                (
+                    &reason_slug,
+                    &slug_reason,
+                    "issue.rs: gh_issue_close: `let slug` is not after `let gh_reason`",
+                ),
+                (
+                    &slug_guard,
+                    &guard_slug,
+                    "issue.rs: gh_issue_close: state guard is not after `let slug`",
+                ),
+            ],
+            pinned,
+        );
+        // The no-op guard moved ahead of the write.
+        let noop = "    if gh_reported_noop(&out.stderr, GH_ALREADY_CLOSED) {\n        \
+                    return Ok(IssueCloseOutcome::AlreadyClosed);\n    }\n";
+        let at = src.find("pub async fn gh_issue_close(").unwrap();
+        let write = "    let result = run_gh(";
+        let early = src[at..]
+            .replacen(noop, "", 1)
+            .replacen(write, &format!("{noop}{write}"), 1);
+        assert_eq!(
+            close_fault(&format!("{}{early}", &src[..at])),
+            Err(
+                "issue.rs: gh_issue_close: no-op guard is not after `let result = run_gh(..)`"
+                    .into()
+            )
         );
         // Each `let` reads whole, so an annotated spelling is not the statement.
         let at = src
@@ -2700,7 +2839,7 @@ pub(crate) mod tests {
         if let Err(e) = reopen_fault(&src) {
             panic!("{e}");
         }
-        let pinned = |src: &str| reopen_fault(src).is_ok();
+        let pinned = reopen_fault;
         // `run_gh`- and `Ok`-suffixed method calls ahead of the reads are in reach.
         assert_mutants_fail(
             &src,
@@ -2711,15 +2850,33 @@ pub(crate) mod tests {
                     "let result = x.run_gh(Some(&repo_path), \
                      &[\"issue\", \"reopen\", &n, \"--repo\", &slug], GH_NETWORK_TIMEOUT).await; \
                      let slug =",
+                    "issue.rs: gh_issue_reopen: `let result = run_gh(..)` is not after state guard",
                 ),
-                ("let n =", "x.Ok(IssueReopenOutcome::Reopened); let n ="),
-                ("let result = run_gh(", "let res = run_gh("),
-                ("let result = run_gh(", "let result: _ = run_gh("),
-                ("let result = run_gh(", "let result = alternate::run_gh("),
+                (
+                    "let n =",
+                    "x.Ok(IssueReopenOutcome::Reopened); let n =",
+                    "issue.rs: gh_issue_reopen: `Ok(Reopened)` is not after no-op guard",
+                ),
+                (
+                    "let result = run_gh(",
+                    "let res = run_gh(",
+                    "issue.rs: gh_issue_reopen: no `let result = run_gh(..)`",
+                ),
+                (
+                    "let result = run_gh(",
+                    "let result: _ = run_gh(",
+                    "issue.rs: gh_issue_reopen: the write opener does not start a `let result`",
+                ),
+                (
+                    "let result = run_gh(",
+                    "let result = alternate::run_gh(",
+                    "issue.rs: gh_issue_reopen: the write opener is not `run_gh`",
+                ),
                 (
                     "    Ok(IssueReopenOutcome::Reopened)\n}",
                     "    if false { return Ok(IssueReopenOutcome::AlreadyOpen); }\n    \
                      Ok(IssueReopenOutcome::Reopened)\n}",
+                    "issue.rs: gh_issue_reopen: expected two `return`s, found 3",
                 ),
             ],
             pinned,
@@ -2728,20 +2885,94 @@ pub(crate) mod tests {
             &src,
             "pub async fn gh_issue_reopen(",
             &[
-                ("if !gh_issue_closed_now(", "if gh_issue_closed_now("),
-                ("GH_ALREADY_OPEN) {", "GH_ALREADY_CLOSED) {"),
-                ("return Ok(IssueReopenOutcome::AlreadyOpen);", ""),
-                ("number.to_string()", "(number + 1).to_string()"),
-                ("lens.as_deref()", "None"),
-                ("let result = run_gh(", "let result = run_gh_raw("),
+                (
+                    "if !gh_issue_closed_now(",
+                    "if gh_issue_closed_now(",
+                    "issue.rs: gh_issue_reopen: no state guard",
+                ),
+                (
+                    "GH_ALREADY_OPEN) {",
+                    "GH_ALREADY_CLOSED) {",
+                    "issue.rs: gh_issue_reopen: no no-op guard",
+                ),
+                (
+                    "return Ok(IssueReopenOutcome::AlreadyOpen);",
+                    "",
+                    "issue.rs: gh_issue_reopen: expected two `return`s, found 1",
+                ),
+                (
+                    "number.to_string()",
+                    "(number + 1).to_string()",
+                    "issue.rs: gh_issue_reopen: no `let n`",
+                ),
+                (
+                    "lens.as_deref()",
+                    "None",
+                    "issue.rs: gh_issue_reopen: no `let slug`",
+                ),
+                (
+                    "let result = run_gh(",
+                    "let result = run_gh_raw(",
+                    "issue.rs: gh_issue_reopen: no `let result = run_gh(..)`",
+                ),
                 (
                     "let slug =",
                     "return Ok(IssueReopenOutcome::Reopened); let slug =",
+                    "issue.rs: gh_issue_reopen: expected two `return`s, found 3",
                 ),
-                ("let result = run_gh(", "let result = cached_run_gh("),
-                ("let result = run_gh(", "let result = x.run_gh("),
+                (
+                    "let result = run_gh(",
+                    "let result = cached_run_gh(",
+                    "issue.rs: gh_issue_reopen: the write opener is not `run_gh`",
+                ),
+                (
+                    "let result = run_gh(",
+                    "let result = x.run_gh(",
+                    "issue.rs: gh_issue_reopen: the write opener is not a call",
+                ),
             ],
             pinned,
+        );
+        // Each step moved ahead of the step it follows.
+        let n = "    let n = number.to_string();\n";
+        let slug =
+            "    let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;\n";
+        let guard = "    if !gh_issue_closed_now(&repo_path, &slug, number).await? {\n        \
+                     return Ok(IssueReopenOutcome::AlreadyOpen);\n    }\n";
+        let (n_slug, slug_n) = (format!("{n}{slug}"), format!("{slug}{n}"));
+        let slug_guard = format!("{slug}{guard}");
+        let guard_slug = format!("{guard}{slug}");
+        assert_mutants_fail(
+            &src,
+            "pub async fn gh_issue_reopen(",
+            &[
+                (
+                    &n_slug,
+                    &slug_n,
+                    "issue.rs: gh_issue_reopen: `let slug` is not after `let n`",
+                ),
+                (
+                    &slug_guard,
+                    &guard_slug,
+                    "issue.rs: gh_issue_reopen: state guard is not after `let slug`",
+                ),
+            ],
+            pinned,
+        );
+        // The no-op guard moved ahead of the write.
+        let noop = "    if gh_reported_noop(&out.stderr, GH_ALREADY_OPEN) {\n        \
+                    return Ok(IssueReopenOutcome::AlreadyOpen);\n    }\n";
+        let at = src.find("pub async fn gh_issue_reopen(").unwrap();
+        let write = "    let result = run_gh(";
+        let early = src[at..]
+            .replacen(noop, "", 1)
+            .replacen(write, &format!("{noop}{write}"), 1);
+        assert_eq!(
+            reopen_fault(&format!("{}{early}", &src[..at])),
+            Err(
+                "issue.rs: gh_issue_reopen: no-op guard is not after `let result = run_gh(..)`"
+                    .into()
+            )
         );
         // Each `let` reads whole, so an annotated spelling is not the statement.
         let at = src

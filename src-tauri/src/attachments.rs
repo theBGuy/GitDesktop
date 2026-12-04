@@ -922,7 +922,7 @@ pub async fn attachment_discard(session: String, names: Option<Vec<String>>) -> 
 pub(crate) mod tests {
     use super::*;
     use crate::image_sniff::{gif_fixture, jpeg_fixture, png_fixture, webp_lossy_fixture};
-    use crate::source_scan::{open_text, prepended, Scan};
+    use crate::source_scan::{first_failing, open_text, prepended, Scan};
     use base64::Engine;
 
     fn b64(bytes: &[u8]) -> String {
@@ -1672,26 +1672,33 @@ pub(crate) mod tests {
     /// of any callee suffix, a method's name sitting after its receiver.
     /// A call or method read by token shape panics on its receiver read (none today), failing
     /// closed.
-    fn exact_entry_filter_precedes_removal(scan: &Scan) -> bool {
-        let removal = scan
+    fn exact_entry_filter_precedes_removal(scan: &Scan) -> Result<(), String> {
+        let calls = scan.calls("has_exact_entry");
+        let Some(filter) = calls.first() else {
+            return Err("a `has_exact_entry` call".into());
+        };
+        let Some(removal) = scan
             .reach("remove_file")
             .iter()
             .map(|n| n.receiver().map_or(n.at().start, |r| r.at().end))
-            .min();
-        scan.calls("has_exact_entry")
-            .first()
-            .zip(removal)
-            .is_some_and(|(filter, removal)| filter.at().start < removal)
+            .min()
+        else {
+            return Err("a `remove_file` removal".into());
+        };
+        first_failing(&[(
+            filter.at().start < removal,
+            "the filter ahead of every removal",
+        )])
     }
 
     /// The filter pin on the production fn `name`, and the controls it must answer.
     fn pin_exact_entry_filter(name: &str) {
         let scan = Scan::of_fn("attachments.rs", include_str!("attachments.rs"), name);
         let label = scan.label();
-        assert!(
-            exact_entry_filter_precedes_removal(&scan),
-            "{label}: no has_exact_entry call ahead of every remove_file"
-        );
+        let check = exact_entry_filter_precedes_removal;
+        assert_eq!(check(&scan), Ok(()), "{label}");
+        let filter = "a `has_exact_entry` call";
+        let ahead = "the filter ahead of every removal";
         let body = open_text(&scan);
         // Every callee spelling of the filter replaced by `to`, found by span, so the spelling
         // between the name and its `(` never decides a control.
@@ -1711,27 +1718,32 @@ pub(crate) mod tests {
             out
         };
         let dropped = respell(&body, "kept");
-        for (what, mutant, holds) in [
-            ("a dropped filter", dropped.clone(), false),
+        for (what, mutant, want) in [
+            ("a dropped filter", dropped.clone(), Err(filter)),
+            (
+                "a dropped removal",
+                body.replace("remove_file", "kept_file"),
+                Err("a `remove_file` removal"),
+            ),
             (
                 "a literal filter",
                 prepended(label, &dropped, "let _ = \"has_exact_entry(&listed, n)\";"),
-                false,
+                Err(filter),
             ),
             (
                 "a longer-named filter",
                 respell(&body, "xhas_exact_entry"),
-                false,
+                Err(filter),
             ),
             (
                 "an earlier suffixed removal",
                 prepended(label, &body, "xremove_file(a);"),
-                false,
+                Err(ahead),
             ),
             (
                 "an earlier method removal",
                 prepended(label, &body, "x.remove_file(a);"),
-                false,
+                Err(ahead),
             ),
             (
                 "an earlier removal inside a method removal's receiver",
@@ -1740,36 +1752,38 @@ pub(crate) mod tests {
                     &body,
                     "(remove_file(a), has_exact_entry(&l, b)).remove_file(c);",
                 ),
-                false,
+                Err(ahead),
             ),
             (
                 "a filter inside a removal's receiver",
                 prepended(label, &body, "has_exact_entry(&l, a).remove_file(b);"),
-                true,
+                Ok(()),
             ),
             (
                 "a literal removal ahead",
                 prepended(label, &body, "let _ = \"remove_file(a)\";"),
-                true,
+                Ok(()),
             ),
         ] {
             assert_ne!(mutant, body, "{label}: {what}");
             assert_eq!(
-                exact_entry_filter_precedes_removal(&Scan::body(label, &mutant)),
-                holds,
+                check(&Scan::body(label, &mutant)),
+                want.map_err(str::to_string),
                 "{label}: {what}"
             );
         }
         let commented = respell(&body, "has_exact_entry /* filter */");
-        assert!(
-            exact_entry_filter_precedes_removal(&Scan::body(label, &commented)),
+        assert_eq!(
+            check(&Scan::body(label, &commented)),
+            Ok(()),
             "{label}: a comment after the filter's name must hold"
         );
         for to in ["kept", "xhas_exact_entry"] {
             let mutant = respell(&commented, to);
             assert_ne!(mutant, commented, "{label}: {to}");
-            assert!(
-                !exact_entry_filter_precedes_removal(&Scan::body(label, &mutant)),
+            assert_eq!(
+                check(&Scan::body(label, &mutant)),
+                Err(filter.to_string()),
                 "{label}: `{to}` over a commented filter must flip"
             );
         }

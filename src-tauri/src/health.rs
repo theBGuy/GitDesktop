@@ -341,12 +341,42 @@ mod tests {
         let moved = spliced(&removed, at..at, arm);
         for (text, mark) in [
             (&removed, "no clear on fresh"),
-            (&moved, "after the first spawn"),
+            (&moved, "the clear comes after the first spawn"),
         ] {
-            let bad = recheck_clear_violations(text);
-            assert!(
-                bad.len() == 1 && bad[0].contains(mark),
-                "the `{mark}` control: {bad:?}"
+            assert_eq!(
+                recheck_clear_violations(text),
+                [mark],
+                "the `{mark}` control"
+            );
+        }
+        // The header renamed, the closing line gone, every spawn in the body respelled.
+        let renamed = src.replace(
+            "\npub async fn system_health(",
+            "\npub async fn other_health(",
+        );
+        let start = src.find("\npub async fn system_health(").expect("the fn");
+        let close = start + src[start..].find("\n}\n").expect("the close");
+        let unclosed = format!(
+            "{}{}",
+            &src[..start],
+            src[start..].replace("\n}\n", "\n} \n")
+        );
+        let unspawned = format!(
+            "{}{}{}",
+            &src[..start],
+            src[start..close].replace("spawn(", "launch("),
+            &src[close..]
+        );
+        for (text, mark) in [
+            (&renamed, "no system_health at a line start"),
+            (&unclosed, "system_health has no closing line"),
+            (&unspawned, "no spawn"),
+        ] {
+            assert_ne!(text, &src, "the `{mark}` control must change the text");
+            assert_eq!(
+                recheck_clear_violations(text),
+                [mark],
+                "the `{mark}` control"
             );
         }
     }

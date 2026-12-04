@@ -2628,50 +2628,55 @@ mod tree_tests {
         );
         let unarmed = src.replacen("guard.disarm();", "", 1);
         assert_ne!(unarmed, src);
-        assert!(
-            !unarmed_spawns(&unarmed).0.is_empty(),
+        // Every control pins its whole violation list, in the order the scan reports it.
+        let f = "glab_exchange";
+        let unprepared = format!(
+            "fn `{f}` spawns without TreeGuard::prepare( and kill_on_drop(true), then \
+             .spawn(), then TreeGuard::arm(, then .disarm()"
+        );
+        let miscount = |spawns: u8, arms: u8| {
+            format!("fn `{f}` spawns {spawns} times and arms {arms} times, not once each")
+        };
+        let undisarmed =
+            format!("fn `{f}`'s disarm is not one `guard.disarm();` right after its reap");
+        let moved = format!("fn `{f}` moves or rebinds `child` after its one `let mut child =`");
+        let awaited = format!("fn `{f}` awaits between its spawn and its arm");
+        assert_eq!(
+            unarmed_spawns(&unarmed).0,
+            [unprepared.as_str(), undisarmed.as_str()],
             "a dropped disarm must trip"
         );
-        // One control per body rule, each tripping that rule's own message.
+        // One control per body rule, each tripping that rule's own message alone.
         let arm = "let guard = crate::proc_tree::TreeGuard::arm(&child);";
         let below_arm = |text: &str| src.replacen(arm, &format!("{arm}\n{text}"), 1);
         let controls = [
             (
                 src.replacen(arm, &format!("tokio::task::yield_now().await;\n{arm}"), 1),
-                "`glab_exchange` awaits between",
+                awaited,
             ),
             (
                 src.replacen("guard.disarm();", "settle().await?;\nguard.disarm();", 1),
-                "`glab_exchange`'s disarm",
+                undisarmed.clone(),
             ),
-            (below_arm("let _ = cmd.spawn();"), "`glab_exchange` spawns"),
-            (
-                below_arm("let _ = TreeGuard::arm(&child);"),
-                "`glab_exchange` spawns",
-            ),
+            (below_arm("let _ = cmd.spawn();"), miscount(2, 1)),
+            (below_arm("let _ = TreeGuard::arm(&child);"), miscount(1, 2)),
             (
                 src.replacen("guard.disarm();", "if ok { guard.disarm(); }", 1),
-                "`glab_exchange`'s disarm",
+                undisarmed.clone(),
             ),
             (
                 src.replacen("guard.disarm();", "guard.disarm();\nguard.disarm();", 1),
-                "`glab_exchange`'s disarm",
+                undisarmed,
             ),
-            (
-                below_arm("let mut child = child;"),
-                "`glab_exchange` moves or rebinds",
-            ),
-            (
-                below_arm("consume(child);"),
-                "`glab_exchange` moves or rebinds",
-            ),
+            (below_arm("let mut child = child;"), moved.clone()),
+            (below_arm("consume(child);"), moved),
         ];
-        for (text, mark) in &controls {
-            assert_ne!(text, &src, "the {mark} control must change the text");
-            let (found, _) = unarmed_spawns(text);
-            assert!(
-                found.iter().any(|v| v.contains(mark)),
-                "a control left no {mark} violation: {found:#?}"
+        for (text, want) in &controls {
+            assert_ne!(text, &src, "the control for {want} must change the text");
+            assert_eq!(
+                unarmed_spawns(text).0,
+                [want.as_str()],
+                "a control for {want}"
             );
         }
     }

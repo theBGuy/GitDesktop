@@ -3519,7 +3519,7 @@ mod tests {
         // The one bypass branch returns the awaited delegate itself as a `;` statement, and
         // the fn's first `key` binding (an `if let` / `while let` included) starts past the
         // branch.
-        let holds = |s: &Scan| -> Result<(), String> {
+        let check = |s: &Scan| -> Result<(), String> {
             let branches = s
                 .nodes()
                 .kind(Kind::If)
@@ -3563,21 +3563,21 @@ mod tests {
             }
             Ok(())
         };
-        if let Err(clause) = holds(&scan) {
+        if let Err(clause) = check(&scan) {
             panic!("{}: {clause}", scan.label());
         }
         let label = scan.label();
         let body = open_text(&scan);
         const RETURN: &str = "return run_gh_raw_resolved(&gh, repo_path, host, args, timeout)";
         flips(
-            &holds,
+            &check,
             &scan,
             &appended(label, &body, "if bypassed {}"),
             "a second bypass branch",
             "bypass branch",
         );
         flips(
-            &holds,
+            &check,
             &scan,
             &body.replacen(
                 RETURN,
@@ -3588,7 +3588,7 @@ mod tests {
             "delegates",
         );
         flips(
-            &holds,
+            &check,
             &scan,
             &body.replacen(
                 "        return run_gh_raw_resolved(&gh, repo_path, host, args, timeout).await;\n    }",
@@ -3599,14 +3599,14 @@ mod tests {
             "delegates",
         );
         flips(
-            &holds,
+            &check,
             &scan,
             &body.replacen(&format!("{RETURN}.await;"), &format!("{RETURN}?;"), 1),
             "an unawaited return",
             "delegates",
         );
         flips(
-            &holds,
+            &check,
             &scan,
             &body.replacen(
                 "return run_gh_raw_resolved(",
@@ -3617,7 +3617,7 @@ mod tests {
             "delegates",
         );
         flips(
-            &holds,
+            &check,
             &scan,
             &body.replacen(
                 "    if bypassed {",
@@ -3628,7 +3628,7 @@ mod tests {
             "before the key",
         );
         flips(
-            &holds,
+            &check,
             &scan,
             &body.replacen(
                 "    if bypassed {",
@@ -3639,35 +3639,35 @@ mod tests {
             "before the key",
         );
         flips(
-            &holds,
+            &check,
             &scan,
             &body.replacen("let key = (", "let key2 = (", 1),
             "no key binding",
             "before the key",
         );
         flips(
-            &holds,
+            &check,
             &scan,
             &body.replacen("let key = (", "let key: (String, RateBucket) = (", 1),
             "an annotated key binding",
             "the first key binding is no `let key =`",
         );
         flips(
-            &holds,
+            &check,
             &scan,
             &body.replacen("    if bypassed {", "    if !bypassed {", 1),
             "an inverted bypass branch",
             "bypass branch",
         );
         flips(
-            &holds,
+            &check,
             &scan,
             &body.replacen(&format!("{RETURN}.await;"), &format!("{RETURN}.await"), 1),
             "a return with no `;`",
             "delegates",
         );
         flips(
-            &holds,
+            &check,
             &scan,
             &body.replacen(
                 "return run_gh_raw_resolved(",
@@ -3683,7 +3683,7 @@ mod tests {
             "    let _ = \"let key = 0;\";\n    if bypassed {",
             1,
         );
-        crate::source_scan::holds(&holds, &scan, &early, "a literal key ahead of the branch");
+        holds(&check, &scan, &early, "a literal key ahead of the branch");
         // A delegate spelled in a string literal is no delegate.
         let decoy = appended(
             label,
@@ -3691,7 +3691,7 @@ mod tests {
             &format!("let _ = \"{RETURN}.await; let key =\""),
         );
         flips(
-            &holds,
+            &check,
             &scan,
             &decoy,
             "a renamed delegate beside its spelling",
@@ -5022,9 +5022,52 @@ mod tests {
             .filter(|l| l.trim_end() != "#[cfg(test)]")
             .collect::<Vec<_>>()
             .join("\n");
+        // Every control pins its whole violation list, in the order the scan reports it.
+        let unprepared = |f: &str| {
+            format!(
+                "fn `{f}` spawns without TreeGuard::prepare( and kill_on_drop(true), then \
+                 .spawn(), then TreeGuard::arm(, then .disarm()"
+            )
+        };
+        let miscount = |f: &str, spawns: u8, arms: u8| {
+            format!("fn `{f}` spawns {spawns} times and arms {arms} times, not once each")
+        };
+        let undisarmed = |f: &str| {
+            format!("fn `{f}`'s disarm is not one `guard.disarm();` right after its reap")
+        };
+        let moved =
+            |f: &str| format!("fn `{f}` moves or rebinds `child` after its one `let mut child =`");
+        let awaited = |f: &str| format!("fn `{f}` awaits between its spawn and its arm");
+        let output = "`.output()` hides the Child from the tree guard".to_string();
+        let outside = "a `.spawn()` outside every column-0 fn body (an impl method, a nested \
+                       module, an initializer)"
+            .to_string();
+        let untested_found = vec![
+            "no test module found, so the file was misread".to_string(),
+            output.clone(),
+            "`.status()` hides the Child from the tree guard".to_string(),
+            "`wait_with_output` hides the Child from the tree guard".to_string(),
+            outside.clone(),
+        ];
+        let rogue_found = vec![
+            unprepared("rogue"),
+            miscount("rogue", 1, 0),
+            undisarmed("rogue"),
+            moved("rogue"),
+        ];
         let mut trips = vec![
-            (above(&src, next, rogue), "`rogue`"),
-            (above(&src, next, one_line), "was not read"),
+            (above(&src, next, rogue), "`rogue`", rogue_found.clone()),
+            (
+                above(&src, next, one_line),
+                "was not read",
+                vec![
+                    "fn `rogue` was not read: its body runs into fn `spawn_gh_resolved` (a \
+                     one-line fn has no closing line of its own)"
+                        .to_string(),
+                    unprepared("rogue"),
+                    miscount("rogue", 2, 1),
+                ],
+            ),
             (
                 swap(
                     &src,
@@ -5033,21 +5076,49 @@ mod tests {
                     &format!("    cmd.output();\n    {kill}\n"),
                 ),
                 "`.output()`",
+                vec![output],
             ),
-            (above(&src, next, in_impl), "outside"),
-            (above(&src, next, &format!("{seam}{rogue}")), "`rogue`"),
-            (untested.clone(), "no test module"),
-            (untested, "outside"),
+            (above(&src, next, in_impl), "outside", vec![outside]),
+            (
+                above(&src, next, &format!("{seam}{rogue}")),
+                "`rogue`",
+                rogue_found,
+            ),
+            (untested.clone(), "no test module", untested_found.clone()),
+            (untested, "outside", untested_found),
+            (
+                format!("{src}\n#[cfg(test)]\nmod extra {{\n    fn x() {{}}\n    }}\n"),
+                "no column-0 close",
+                vec!["test module `extra` has no column-0 close".to_string()],
+            ),
         ];
         for name in ["probe_exit", "spawn_gh_resolved"] {
             let arm = "TreeGuard::arm(";
+            let alone = vec![unprepared(name)];
+            let with = |extra: String| vec![unprepared(name), extra];
             trips.extend([
-                (rename(&src, name, arm, "TreeGuard::arm_tree("), name),
-                (swap(&src, name, "guard.disarm();", ""), name),
-                (swap(&src, name, kill, ""), name),
-                (swap(&src, name, "TreeGuard::prepare(&mut cmd);", ""), name),
-                (hoist(&src, name, "guard.disarm();", arm), name),
-                (hoist(&src, name, arm, ".spawn()"), name),
+                (
+                    rename(&src, name, arm, "TreeGuard::arm_tree("),
+                    name,
+                    with(miscount(name, 1, 0)),
+                ),
+                (
+                    swap(&src, name, "guard.disarm();", ""),
+                    name,
+                    with(undisarmed(name)),
+                ),
+                (swap(&src, name, kill, ""), name, alone.clone()),
+                (
+                    swap(&src, name, "TreeGuard::prepare(&mut cmd);", ""),
+                    name,
+                    alone.clone(),
+                ),
+                (
+                    hoist(&src, name, "guard.disarm();", arm),
+                    name,
+                    with(undisarmed(name)),
+                ),
+                (hoist(&src, name, arm, ".spawn()"), name, alone),
                 // A removed statement kept alive by a comment line still trips.
                 (
                     swap(
@@ -5057,42 +5128,33 @@ mod tests {
                         "        // guard.disarm();\n",
                     ),
                     name,
+                    with(undisarmed(name)),
                 ),
             ]);
         }
-        for (text, mark) in &trips {
+        for (text, mark, want) in &trips {
             assert_ne!(text, &src, "the {mark} control must change the text");
-            let (found, _) = unarmed_spawns(text);
-            assert!(
-                found.iter().any(|v| v.contains(mark)),
-                "a control left no {mark} violation: {found:#?}"
-            );
+            assert_eq!(&unarmed_spawns(text).0, want, "the {mark} control");
         }
-        // One control per body rule, each tripping that rule's own message.
+        // One control per body rule, each tripping that rule's own message alone.
         for name in ["probe_exit", "spawn_gh_resolved"] {
             let arm = "TreeGuard::arm(";
-            let (spawns, disarm, moves, awaits) = (
-                format!("`{name}` spawns"),
-                format!("`{name}`'s disarm"),
-                format!("`{name}` moves or rebinds"),
-                format!("`{name}` awaits between"),
-            );
             let controls = [
                 (
                     above_line(&src, name, arm, "        tokio::task::yield_now().await;\n"),
-                    &awaits,
+                    awaited(name),
                 ),
                 (
                     above_line(&src, name, "guard.disarm();", "        settle().await?;\n"),
-                    &disarm,
+                    undisarmed(name),
                 ),
                 (
                     below(&src, name, arm, "        let _ = cmd.spawn();\n"),
-                    &spawns,
+                    miscount(name, 2, 1),
                 ),
                 (
                     below(&src, name, arm, "        let _ = TreeGuard::arm(&child);\n"),
-                    &spawns,
+                    miscount(name, 1, 2),
                 ),
                 (
                     swap(
@@ -5101,32 +5163,35 @@ mod tests {
                         "guard.disarm();",
                         "        if ok { guard.disarm(); }\n",
                     ),
-                    &disarm,
+                    undisarmed(name),
                 ),
                 (
                     below(&src, name, "guard.disarm();", "        guard.disarm();\n"),
-                    &disarm,
+                    undisarmed(name),
                 ),
                 (
                     below(&src, name, arm, "        let mut child = child;\n"),
-                    &moves,
+                    moved(name),
                 ),
-                (below(&src, name, arm, "        consume(child);\n"), &moves),
+                (
+                    below(&src, name, arm, "        consume(child);\n"),
+                    moved(name),
+                ),
             ];
-            for (text, mark) in &controls {
-                assert_ne!(text, &src, "the {mark} control must change the text");
-                let (found, _) = unarmed_spawns(text);
-                assert!(
-                    found.iter().any(|v| v.contains(mark.as_str())),
-                    "a control left no {mark} violation: {found:#?}"
+            for (text, want) in &controls {
+                assert_ne!(text, &src, "the {want} control must change the text");
+                assert_eq!(
+                    unarmed_spawns(text).0,
+                    [want.as_str()],
+                    "the {want} control"
                 );
             }
         }
 
         let gone = rename(&src, "probe_exit", "probe_exit(", "probe_exit_gone(");
-        assert_ne!(
+        assert_eq!(
             unarmed_spawns(&gone).1,
-            roster,
+            ["probe_exit_gone", "spawn_gh_resolved"],
             "a renamed fn must move the roster"
         );
 
@@ -5211,7 +5276,7 @@ mod tests {
             }
             Ok(())
         };
-        let holds = |login: &Scan, probe: &Scan| -> Result<(), String> {
+        let pins = |login: &Scan, probe: &Scan| -> Result<(), String> {
             let outs = login.methods("stdout");
             if outs.len() != 1 || !outs.first().is_some_and(|o| o.args_are(&["Stdio::null()"])) {
                 return Err("null stdout".into());
@@ -5229,12 +5294,12 @@ mod tests {
             captures(probe)
         };
         let (login, probe) = (of("gh_stored_login"), of("probe_exit"));
-        if let Err(clause) = holds(&login, &probe) {
+        if let Err(clause) = pins(&login, &probe) {
             panic!("{} / {}: {clause}", login.label(), probe.label());
         }
         let (login_text, probe_text) = (open_text(&login), open_text(&probe));
         // `edit` replaces the login's open text, or the probe's when `on_login` is false.
-        let flips = |on_login: bool, edit: &str, what: &str, clause: &str| {
+        let flips_on = |on_login: bool, edit: &str, what: &str, clause: &str| {
             let (scan, text) = if on_login {
                 (&login, &login_text)
             } else {
@@ -5244,9 +5309,9 @@ mod tests {
             assert_ne!(edit, text.as_str(), "{label}: {what}");
             let mutant = Scan::body(label, edit);
             let got = if on_login {
-                holds(&mutant, &probe)
+                pins(&mutant, &probe)
             } else {
-                holds(&login, &mutant)
+                pins(&login, &mutant)
             };
             assert_eq!(
                 got.expect_err(&format!("{label}: {what} must flip")),
@@ -5254,25 +5319,25 @@ mod tests {
                 "{label}: {what}"
             );
         };
-        flips(
+        flips_on(
             true,
             &login_text.replace(".stdout(Stdio::null())", ".stdout(Stdio::piped())"),
             "a piped stdout",
             "null stdout",
         );
-        flips(
+        flips_on(
             true,
             &login_text.replace("probe_exit(", "spawn_gh_resolved("),
             "a capturing runner",
             "via probe_exit",
         );
-        flips(
+        flips_on(
             false,
             &appended(probe.label(), &probe_text, "cmd.stdout(Stdio::null())"),
             "stdio set in probe_exit",
             "probe sets no stdio",
         );
-        flips(
+        flips_on(
             true,
             &appended(login.label(), &login_text, "cmd.stdout(sink)"),
             "a second stdout, which would win",
@@ -5299,13 +5364,13 @@ mod tests {
             ("run_gh", "run_gh_anything(a)"),
             ("spawn_gh_resolved(", "x.spawn_gh_resolved(a)"),
         ] {
-            flips(
+            flips_on(
                 true,
                 &appended(login.label(), &login_text, stmt),
                 stmt,
                 clause,
             );
-            flips(
+            flips_on(
                 false,
                 &appended(probe.label(), &probe_text, stmt),
                 stmt,
@@ -5313,7 +5378,7 @@ mod tests {
             );
         }
         for stmt in ["cmd.stderr(x)", "cmd.stdin(x)"] {
-            flips(
+            flips_on(
                 false,
                 &appended(probe.label(), &probe_text, stmt),
                 stmt,
@@ -5324,7 +5389,7 @@ mod tests {
         for stmt in ["let _ = x.child().stdout_x()", "let _ = other.stdout_x()"] {
             let kept = appended(login.label(), &login_text, stmt);
             assert_eq!(
-                holds(&Scan::body(login.label(), &kept), &probe),
+                pins(&Scan::body(login.label(), &kept), &probe),
                 Ok(()),
                 "{}: {stmt}",
                 login.label()
@@ -5336,7 +5401,7 @@ mod tests {
             "let _ = \"Stdio::piped() cmd.output() child.stdout run_gh(x) exchange_with_stdin(x)\"",
         );
         assert_eq!(
-            holds(&Scan::body(login.label(), &decoy), &probe),
+            pins(&Scan::body(login.label(), &decoy), &probe),
             Ok(()),
             "{}: a literal decoy",
             login.label()

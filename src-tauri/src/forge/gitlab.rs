@@ -4708,7 +4708,8 @@ pub async fn post_note_with_images(
 mod attach_tests {
     use super::*;
     use crate::source_scan::{
-        appended, lex_rust, respell_first_callee, spliced, tokens, Kind, Node, Scan, Seen,
+        appended, first_failing, flips, lex_rust, prepended, respell_first_callee, spliced, tokens,
+        Kind, Node, Scan, Seen,
     };
 
     fn out(code: i32, stdout: &str, stderr: &str) -> GlabOutput {
@@ -4804,22 +4805,28 @@ mod attach_tests {
     /// A call or method read by token shape panics on its receiver read (none today), failing
     /// closed.
     fn calls_in_order(scan: &Scan, names: &[&str]) -> bool {
+        in_order(scan, names).is_ok()
+    }
+
+    /// `calls_in_order`, naming its first failure: a missing call, or a call at or before
+    /// the one ahead of it.
+    fn in_order(scan: &Scan, names: &[&str]) -> Result<(), String> {
         let named_at = |n: Node| n.receiver().map_or(n.at().start, |r| r.at().end);
-        let mut last = None;
+        let mut last: Option<(usize, &str)> = None;
         for (i, name) in names.iter().enumerate() {
             let at = match i {
                 0 => scan.calls(name).first().map(|c| c.at().start),
                 _ => scan.reach(name).iter().map(named_at).min(),
             };
             let Some(at) = at else {
-                return false;
+                return Err(format!("a `{name}` call"));
             };
-            if last.is_some_and(|last| at <= last) {
-                return false;
+            if let Some((_, prev)) = last.filter(|(before, _)| at <= *before) {
+                return Err(format!("`{name}` after `{prev}`"));
             }
-            last = Some(at);
+            last = Some((at, name));
         }
-        true
+        Ok(())
     }
 
     /// `body` with `let _ = (later(x), 0).1.mid(y);` ahead of the statement holding `mid`'s first
@@ -5013,48 +5020,81 @@ mod attach_tests {
         // The core holds the only upload call, and only `glab_upload` (the endpoint) and
         // `upload_url_ok` (the prefix) spell `/uploads`.
         let spelled_once = |gitlab: &str, forge: &str| {
-            gitlab.matches("glab_upload").count() == 2
-                && gitlab.matches("/uploads").count() == 2
-                && forge.matches("/uploads").count() == 0
+            first_failing(&[
+                (
+                    gitlab.matches("glab_upload").count() == 2,
+                    "two `glab_upload` spellings in gitlab.rs",
+                ),
+                (
+                    gitlab.matches("/uploads").count() == 2,
+                    "two `/uploads` spellings in gitlab.rs",
+                ),
+                (
+                    forge.matches("/uploads").count() == 0,
+                    "no `/uploads` in forge/mod.rs",
+                ),
+            ])
         };
-        assert!(spelled_once(&gitlab_code, &forge_code));
+        assert_eq!(spelled_once(&gitlab_code, &forge_code), Ok(()));
         let extra_call = format!("{gitlab_code}\nglab_upload(x)");
-        assert!(!spelled_once(&extra_call, &forge_code));
+        assert_eq!(
+            spelled_once(&extra_call, &forge_code),
+            Err("two `glab_upload` spellings in gitlab.rs".into())
+        );
         let extra_endpoint = format!("{forge_code}\n/uploads");
-        assert!(!spelled_once(&gitlab_code, &extra_endpoint));
+        assert_eq!(
+            spelled_once(&gitlab_code, &extra_endpoint),
+            Err("no `/uploads` in forge/mod.rs".into())
+        );
+        let extra_prefix = format!("{gitlab_code}\n/uploads");
+        assert_eq!(
+            spelled_once(&extra_prefix, &forge_code),
+            Err("two `/uploads` spellings in gitlab.rs".into())
+        );
         for name in ["glab_upload", "upload_url_ok"] {
             let body = wiring_body(gitlab, name);
             // Each occurrence in a string literal's value counts.
-            let uploads = |text: &str| -> usize {
-                Scan::body(name, text)
+            let uploads = |text: &str| -> Result<(), String> {
+                let n: usize = Scan::body(name, text)
                     .lits()
                     .iter()
                     .map(|l| l.value().map_or(0, |v| v.matches("/uploads").count()))
-                    .sum()
+                    .sum();
+                if n != 1 {
+                    return Err(format!("{name}: {n} `/uploads` spellings, want 1"));
+                }
+                Ok(())
             };
-            assert_eq!(uploads(&body), 1, "{name}\n{body}");
+            assert_eq!(uploads(&body), Ok(()), "{name}\n{body}");
             let moved = body.replace("/uploads", "/files");
-            assert_eq!(uploads(&moved), 0, "{name}: control");
+            assert_eq!(
+                uploads(&moved),
+                Err(format!("{name}: 0 `/uploads` spellings, want 1"))
+            );
             let second = appended(name, &body, "x(\"/uploads\")");
             assert_eq!(
                 uploads(&second),
-                2,
+                Err(format!("{name}: 2 `/uploads` spellings, want 1")),
                 "{name}: a second endpoint literal must count"
             );
         }
         // Every staged file is found before the upload loop, so a missing one uploads nothing.
-        let found_first = |s: &Scan| calls_in_order(s, &["no_longer_attached", "glab_upload"]);
+        let found_first = |s: &Scan| in_order(s, &["no_longer_attached", "glab_upload"]);
         let body = wiring_body(gitlab, core);
         let scan = Scan::body(core, &body);
-        assert!(
+        assert_eq!(
             found_first(&scan),
+            Ok(()),
             "{}: the staged-file check must precede the upload",
             scan.label()
         );
         let swapped = swap_first(&body, "no_longer_attached(", "glab_upload(");
-        assert!(
-            !found_first(&Scan::body(core, &swapped)),
-            "the control must flip"
+        flips(
+            &found_first,
+            &scan,
+            &swapped,
+            "an upload ahead of the check",
+            "`glab_upload` after `no_longer_attached`",
         );
         // Each route reaches the uploads only through the core and the write after them.
         let routes: [(&str, &str, &[&str]); 8] = [
@@ -5086,33 +5126,41 @@ mod attach_tests {
         ];
         for (source, name, calls) in routes {
             let body = wiring_body(source, name);
-            let holds = |s: &Scan| calls.iter().all(|call| !s.calls(call).is_empty());
+            let present = |s: &Scan| match calls.iter().find(|call| s.calls(call).is_empty()) {
+                Some(call) => Err(format!("a `{call}` call")),
+                None => Ok(()),
+            };
             let scan = Scan::body(name, &body);
-            assert!(
-                holds(&scan),
+            assert_eq!(
+                present(&scan),
+                Ok(()),
                 "{}: a call of {calls:?} is missing",
                 scan.label()
             );
             for call in calls {
                 let moved = body.replace(&format!("{call}("), "moved(");
-                assert_ne!(moved, body, "{name}: {call}");
-                assert!(!holds(&Scan::body(name, &moved)), "{name}: {call} control");
+                let what = format!("{name}: {call} moved");
+                flips(&present, &scan, &moved, &what, &format!("a `{call}` call"));
             }
         }
         // The assignee lookup precedes the first upload: a lookup miss uploads nothing.
-        let looked_up = |s: &Scan| calls_in_order(s, &["create_assignee_ids", "body_with_uploads"]);
+        let looked_up = |s: &Scan| in_order(s, &["create_assignee_ids", "body_with_uploads"]);
         let name = "forge_issue_create";
         let create = wiring_body(forge, name);
         let scan = Scan::body(name, &create);
-        assert!(
+        assert_eq!(
             looked_up(&scan),
+            Ok(()),
             "{}: the assignee lookup must precede the upload",
             scan.label()
         );
         let swapped = swap_first(&create, "create_assignee_ids(", "body_with_uploads(");
-        assert!(
-            !looked_up(&Scan::body(name, &swapped)),
-            "the control must flip"
+        flips(
+            &looked_up,
+            &scan,
+            &swapped,
+            "an upload ahead of the lookup",
+            "`body_with_uploads` after `create_assignee_ids`",
         );
     }
 
@@ -5219,9 +5267,9 @@ mod attach_tests {
         let mut rogue = files.clone();
         let text = "fn rogue() { gitlab::body_with_uploads(a) }";
         rogue.push(("src/x.rs".to_string(), text.to_string()));
-        let rogue = upload_callers(&rogue);
-        assert!(rogue.contains(&entry(("src/x.rs", "rogue", "body_with_uploads"))));
-        assert_ne!(rogue, roster);
+        let mut with_rogue = roster.clone();
+        with_rogue.push(entry(("src/x.rs", "rogue", "body_with_uploads")));
+        assert_eq!(upload_callers(&rogue), with_rogue);
         // A second wrapper call inside a roster function.
         let mut twice = files.clone();
         let (_, forge) = twice
@@ -5230,7 +5278,14 @@ mod attach_tests {
             .unwrap();
         let call = "gitlab::body_with_uploads(";
         *forge = forge.replacen(call, &format!("{call}x); {call}"), 1);
-        assert_ne!(upload_callers(&twice), roster);
+        let mut doubled = roster.clone();
+        doubled.push(entry((
+            "forge/mod.rs",
+            "forge_pr_edit",
+            "body_with_uploads",
+        )));
+        doubled.sort();
+        assert_eq!(upload_callers(&twice), doubled);
         // A roster call renamed away drops exactly its own entry.
         let mut dropped = files.clone();
         let (_, forge) = dropped
@@ -5304,31 +5359,42 @@ mod attach_tests {
             ),
         ];
         for (source, name, read, calls) in routes {
-            let pinned = |s: &Scan| calls_in_order(s, calls) && s.reach(read).len() == 1;
+            let read_once = format!("one `{read}` read");
+            let pinned = |s: &Scan| {
+                in_order(s, calls)?;
+                first_failing(&[(s.reach(read).len() == 1, &read_once)])
+            };
             let body = wiring_body(source, name);
             let scan = Scan::body(name, &body);
-            assert!(
+            assert_eq!(
                 pinned(&scan),
+                Ok(()),
                 "{}: {calls:?} out of order or `{read}` not read once",
                 scan.label()
             );
             for pair in calls.windows(2) {
                 let swapped = swap_first(&body, &format!("{}(", pair[0]), &format!("{}(", pair[1]));
-                assert!(
-                    !pinned(&Scan::body(name, &swapped)),
-                    "{name}: swapping {pair:?}"
+                let what = format!("{name}: swapping {pair:?}");
+                flips(
+                    &pinned,
+                    &scan,
+                    &swapped,
+                    &what,
+                    &format!("`{}` after `{}`", pair[1], pair[0]),
                 );
             }
             let again = appended(name, &body, &format!("{read}(x)"));
-            assert!(
-                !pinned(&Scan::body(name, &again)),
-                "{name}: a second read must flip"
-            );
+            let what = format!("{name}: a second read");
+            flips(&pinned, &scan, &again, &what, &read_once);
             if let [_, mid, later, ..] = calls {
                 let held = receiver_held(&scan, &body, mid, later);
-                assert!(
-                    !pinned(&Scan::body(name, &held)),
-                    "{name}: `{later}` in a receiver of `{mid}` must flip"
+                let what = format!("{name}: `{later}` in a receiver of `{mid}`");
+                flips(
+                    &pinned,
+                    &scan,
+                    &held,
+                    &what,
+                    &format!("`{later}` after `{mid}`"),
                 );
             }
         }
@@ -5380,25 +5446,62 @@ mod attach_tests {
             "{}: one origin read and one lookup, both before the push",
             scan.label()
         );
-        let flips = |mutant: &str| pinned(&Scan::body(name, mutant)).is_err();
         let reread = appended(name, &body, "project_path(x)");
-        assert!(flips(&reread), "a second project read must flip");
+        flips(
+            &pinned,
+            &scan,
+            &reread,
+            "a second project read",
+            "no project_path read",
+        );
+        let reorigin = appended(name, &body, "git_remote_url(x)");
+        flips(
+            &pinned,
+            &scan,
+            &reorigin,
+            "a second origin read",
+            "one origin read",
+        );
+        let reurl = appended(name, &body, "project_path_from_url(x)");
+        flips(
+            &pinned,
+            &scan,
+            &reurl,
+            "a second project_path_from_url read",
+            "one project_path_from_url read",
+        );
         let late = appended(
             name,
             &body.replacen("git_remote_url(", "deferred(", 1),
             "git_remote_url(x)",
         );
-        assert!(flips(&late), "an origin read after the push must flip");
+        flips(
+            &pinned,
+            &scan,
+            &late,
+            "an origin read after the push",
+            "the origin read before the push",
+        );
         let lookup = appended(
             name,
             &body.replacen("create_assignee_ids(", "deferred(", 1),
             "create_assignee_ids(x)",
         );
-        assert!(flips(&lookup), "a lookup after the push must flip");
+        flips(
+            &pinned,
+            &scan,
+            &lookup,
+            "a lookup after the push",
+            "the lookup before the push",
+        );
         let direct = body.replace("create_assignee_ids(", "resolve_assignee_ids(");
-        assert!(
-            flips(&direct),
-            "a lookup that reads its own project must flip"
+        flips(
+            &pinned,
+            &scan,
+            &direct,
+            // Renaming every lookup also drops the one required lookup, which fails first.
+            "a lookup that reads its own project",
+            "one create_assignee_ids lookup",
         );
         // Beside the one required lookup, a resolver use fails on its own clause.
         let resolver = appended(name, &body, "resolve_assignee_ids(x)");
@@ -5423,12 +5526,18 @@ mod attach_tests {
             ("create_issue_in", "created_ref"),
             ("create_release", "created_release_url"),
         ] {
-            let tolerant =
-                |s: &Scan| !s.calls(reader).is_empty() && s.reach("gl_unreadable").is_empty();
+            let reader_call = format!("a `{reader}` call");
+            let tolerant = |s: &Scan| {
+                first_failing(&[
+                    (!s.calls(reader).is_empty(), &reader_call),
+                    (s.reach("gl_unreadable").is_empty(), "no `gl_unreadable`"),
+                ])
+            };
             let body = wiring_body(gitlab, name);
             let scan = Scan::body(name, &body);
-            assert!(
+            assert_eq!(
                 tolerant(&scan),
+                Ok(()),
                 "{}: `{reader}` missing or `gl_unreadable` used",
                 scan.label()
             );
@@ -5438,35 +5547,49 @@ mod attach_tests {
                 "x.gl_unreadable(y)",
             ] {
                 let mutant = appended(name, &body, strict);
-                assert!(
-                    !tolerant(&Scan::body(name, &mutant)),
-                    "{name}: `{strict}` must flip"
+                flips(
+                    &tolerant,
+                    &scan,
+                    &mutant,
+                    &format!("{name}: `{strict}`"),
+                    "no `gl_unreadable`",
                 );
             }
             // The run's own chain ends in its `?`: `create_mr` maps its POST through the push
             // lead first.
-            let after_run = |s: &Scan| {
-                let (Some(run), Some(read)) = (s.calls(RUN).first(), s.reach(reader).first())
-                else {
-                    return false;
+            let after_run = |s: &Scan| -> Result<(), String> {
+                let Some(run) = s.calls(RUN).first() else {
+                    return Err(format!("a `{RUN}` call"));
+                };
+                let Some(read) = s.reach(reader).first() else {
+                    return Err(format!("a `{reader}` read"));
                 };
                 let chain = run.chain_names();
-                // The reader starts past the end of the run's own `?`, the link the arm below
-                // names.
                 let own_try = if name == "create_mr" { 2 } else { 1 };
-                run.chain()
+                if !run
+                    .chain()
                     .get(own_try)
                     .is_some_and(|t| t.at().end <= read.at().start)
-                    && match name {
-                        "create_mr" => {
-                            chain.starts_with(&["await", "map_err", "?"].map(String::from))
-                                && run.chain()[1].arg(0).is_some_and(|a| a.is("mr_post_error"))
-                        }
-                        _ => chain.starts_with(&["await", "?"].map(String::from)),
-                    }
+                {
+                    return Err(format!("`{reader}` past the run's own `?`"));
+                }
+                if name != "create_mr" {
+                    return first_failing(&[(
+                        chain.starts_with(&["await", "?"].map(String::from)),
+                        "the run's chain `.await?`",
+                    )]);
+                }
+                if !chain.starts_with(&["await", "map_err", "?"].map(String::from)) {
+                    return Err("the run's chain `.await.map_err(..)?`".into());
+                }
+                first_failing(&[(
+                    run.chain()[1].arg(0).is_some_and(|a| a.is("mr_post_error")),
+                    "the run mapped through `mr_post_error`",
+                )])
             };
-            assert!(
+            assert_eq!(
                 after_run(&scan),
+                Ok(()),
                 "{}: `{reader}` must follow the run's own `?`",
                 scan.label()
             );
@@ -5483,9 +5606,12 @@ mod attach_tests {
                 &format!("let _early = {reader}(x)?;\n    "),
             );
             assert_ne!(early, body);
-            assert!(
-                !after_run(&Scan::body(name, &early)),
-                "{name}: a reader ahead of the run must flip"
+            flips(
+                &after_run,
+                &scan,
+                &early,
+                &format!("{name}: a reader ahead of the run"),
+                &format!("`{reader}` past the run's own `?`"),
             );
             let held = body.replacen(
                 &format!("{RUN}("),
@@ -5493,56 +5619,130 @@ mod attach_tests {
                 1,
             );
             assert_ne!(held, body);
-            assert!(
-                !after_run(&Scan::body(name, &held)),
-                "{name}: a reader in the run's arguments must flip"
+            flips(
+                &after_run,
+                &scan,
+                &held,
+                &format!("{name}: a reader in the run's arguments"),
+                &format!("`{reader}` past the run's own `?`"),
             );
+            // Rule 7: the reader or the run renamed away, and the run's chain re-spelled.
+            let unread = body.replace(&format!("{reader}("), "renamed_reader(");
+            flips(
+                &tolerant,
+                &scan,
+                &unread,
+                &format!("{name}: no reader call"),
+                &reader_call,
+            );
+            flips(
+                &after_run,
+                &scan,
+                &unread,
+                &format!("{name}: no reader read"),
+                &format!("a `{reader}` read"),
+            );
+            let unrun = body.replace(&format!("{RUN}("), "other_write_fields(");
+            flips(
+                &after_run,
+                &scan,
+                &unrun,
+                &format!("{name}: no run"),
+                &format!("a `{RUN}` call"),
+            );
+            if name == "create_mr" {
+                // The run's own map, found from the run's start (the body maps other calls alike).
+                const MAP: &str = ".map_err(mr_post_error)";
+                let start = scan.calls(RUN).expect_first().at().start;
+                let m = start + body[start..].find(MAP).expect("the run's map");
+                let inspected = spliced(&body, m..m + MAP.len(), ".inspect_err(mr_post_error)");
+                flips(
+                    &after_run,
+                    &scan,
+                    &inspected,
+                    "create_mr: the POST not mapped",
+                    "the run's chain `.await.map_err(..)?`",
+                );
+                let remapped = spliced(&body, m..m + MAP.len(), ".map_err(other_error)");
+                flips(
+                    &after_run,
+                    &scan,
+                    &remapped,
+                    "create_mr: another map",
+                    "the run mapped through `mr_post_error`",
+                );
+            } else {
+                let at = scan.calls(RUN).expect_first().chain()[0].at().end;
+                let mapped = spliced(&body, at..at, ".map_err(other_error)");
+                flips(
+                    &after_run,
+                    &scan,
+                    &mapped,
+                    &format!("{name}: a mapped run"),
+                    "the run's chain `.await?`",
+                );
+            }
             if name == "create_mr" {
                 // The POST's own `?`, the last byte of the Try that ends its chain.
                 let q = scan.calls(RUN).expect_first().chain()[2].at().end - 1;
                 assert_eq!(&body[q..=q], "?");
                 let unchecked = spliced(&body, q..q + 1, "");
                 assert_ne!(unchecked, body);
-                assert!(
-                    !after_run(&Scan::body(name, &unchecked)),
-                    "create_mr: a dropped `?` must flip"
+                flips(
+                    &after_run,
+                    &scan,
+                    &unchecked,
+                    "create_mr: a dropped `?`",
+                    "`created_ref` past the run's own `?`",
                 );
             }
         }
         // The reader's own `?` ends its statement, which has no let-else `else`, and nothing
         // fallible follows it before the staged files are released.
-        let released = |s: &Scan| {
+        let released = |s: &Scan| -> Result<(), String> {
             let Some(read) = s.reach("created_ref").first() else {
-                return false;
+                return Err("a `created_ref` read".into());
             };
             let Some(tried) = read.chain().first().copied() else {
-                return false;
+                return Err("a chain on the reader".into());
             };
             let Some(statement) = tried
                 .stmt()
                 .filter(|st| st.has_semi() && st.else_body().is_none())
             else {
-                return false;
+                return Err("the reader's statement ends in `;` with no `else`".into());
             };
             let release = s
                 .reach("release_posted")
                 .filter(|n| n.at().start > read.at().start)
                 .first();
-            // The reply argument holds no statement and no early exit.
             let jumps = s
                 .nodes()
                 .filter(|n| matches!(n.kind(), Kind::Stmt | Kind::Local | Kind::Return));
-            read.chain_names() == ["?"]
-                && jumps.within(&read).is_empty()
-                && statement.expr().map(|e| e.at()) == Some(tried.at())
-                && release.is_some_and(|o| {
-                    o.at().start >= statement.at().end && tries_between(s, statement, o) == 0
-                })
+            first_failing(&[
+                (read.chain_names() == ["?"], "the reader's chain is one `?`"),
+                (
+                    jumps.within(&read).is_empty(),
+                    "no statement or return in the reader's call",
+                ),
+                (
+                    statement.expr().map(|e| e.at()) == Some(tried.at()),
+                    "the reader's `?` as its statement's whole expression",
+                ),
+                (
+                    release.is_some_and(|o| {
+                        o.at().start >= statement.at().end && tries_between(s, statement, o) == 0
+                    }),
+                    "the release after the reader with no `?` between",
+                ),
+            ])
         };
         let name = "create_mr";
         let mr = wiring_body(gitlab, name);
-        assert!(
-            released(&Scan::body(name, &mr)),
+        let mr_scan = Scan::body(name, &mr);
+        assert_eq!(
+            released(&mr_scan),
+            Ok(()),
             "{name}: the reader's `?` must end its statement with nothing fallible after it"
         );
         let blocked_read = mr.replacen(
@@ -5551,20 +5751,29 @@ mod attach_tests {
             1,
         );
         assert_ne!(blocked_read, mr);
-        assert!(
-            !released(&Scan::body(name, &blocked_read)),
-            "{name}: a statement in the reader's argument must flip"
+        flips(
+            &released,
+            &mr_scan,
+            &blocked_read,
+            &format!("{name}: a statement in the reader's argument"),
+            "no statement or return in the reader's call",
         );
         let step = mr.replacen("release_posted(", "step().await?; release_posted(", 1);
-        assert!(
-            !released(&Scan::body(name, &step)),
-            "create_mr: a fallible step must flip"
+        flips(
+            &released,
+            &mr_scan,
+            &step,
+            "create_mr: a fallible step",
+            "the release after the reader with no `?` between",
         );
         let unchecked = mr.replacen("\"merge request\", true)?;", "\"merge request\", true);", 1);
         assert_ne!(unchecked, mr);
-        assert!(
-            !released(&Scan::body(name, &unchecked)),
-            "create_mr: a reader without `?` must flip"
+        flips(
+            &released,
+            &mr_scan,
+            &unchecked,
+            "create_mr: a reader without `?`",
+            "a chain on the reader",
         );
         let received = mr.replacen(
             "crate::attachments::release_posted(",
@@ -5572,11 +5781,13 @@ mod attach_tests {
             1,
         );
         assert_ne!(received, mr);
-        assert!(
-            !released(&Scan::body(name, &received)),
-            "create_mr: a `?` on the release's receiver must flip"
+        flips(
+            &released,
+            &mr_scan,
+            &received,
+            "create_mr: a `?` on the release's receiver",
+            "the release after the reader with no `?` between",
         );
-        let mr_scan = Scan::body(name, &mr);
         let read_at = mr_scan
             .calls("created_ref")
             .expect_first()
@@ -5584,18 +5795,32 @@ mod attach_tests {
             .expect("the reader's statement")
             .at();
         let earlier = spliced(&mr, read_at.start..read_at.start, "x.created_ref(y); ");
-        assert!(
-            !released(&Scan::body(name, &earlier)),
-            "create_mr: an earlier `.created_ref(` must flip"
+        flips(
+            &released,
+            &mr_scan,
+            &earlier,
+            "create_mr: an earlier `.created_ref(`",
+            "a chain on the reader",
+        );
+        let unread = mr.replace("created_ref(", "renamed_ref(");
+        flips(
+            &released,
+            &mr_scan,
+            &unread,
+            "create_mr: no reader",
+            "a `created_ref` read",
         );
         let wrapped = spliced(
             &mr,
             read_at.clone(),
             &format!("{{ {} Err::<(), AppError>(x) }}?;", &mr[read_at.clone()]),
         );
-        assert!(
-            !released(&Scan::body(name, &wrapped)),
-            "create_mr: a `?` closing a block around the reader must flip"
+        flips(
+            &released,
+            &mr_scan,
+            &wrapped,
+            "create_mr: a `?` closing a block around the reader",
+            "the release after the reader with no `?` between",
         );
         let let_else = mr.replacen(
             "\"merge request\", true)?;",
@@ -5603,9 +5828,12 @@ mod attach_tests {
             1,
         );
         assert_ne!(let_else, mr);
-        assert!(
-            !released(&Scan::body(name, &let_else)),
-            "create_mr: a let-else reader must flip"
+        flips(
+            &released,
+            &mr_scan,
+            &let_else,
+            "create_mr: a let-else reader",
+            "the reader's statement ends in `;` with no `else`",
         );
         let tail_read = mr.replacen(
             "let created = created_ref(&out.stdout_lossy(), \"merge request\", true)?;",
@@ -5613,15 +5841,42 @@ mod attach_tests {
             1,
         );
         assert_ne!(tail_read, mr);
-        assert!(
-            !released(&Scan::body(name, &tail_read)),
-            "create_mr: a reader as a block's tail must flip"
+        flips(
+            &released,
+            &mr_scan,
+            &tail_read,
+            "create_mr: a reader as a block's tail",
+            "the reader's statement ends in `;` with no `else`",
+        );
+        let chained = mr.replacen(
+            "\"merge request\", true)?;",
+            "\"merge request\", true)?.clone();",
+            1,
+        );
+        flips(
+            &released,
+            &mr_scan,
+            &chained,
+            "create_mr: a call chained past the reader's `?`",
+            "the reader's chain is one `?`",
+        );
+        let nested = mr.replacen(
+            "= created_ref(&out.stdout_lossy(), \"merge request\", true)?;",
+            "= Some(created_ref(&out.stdout_lossy(), \"merge request\", true)?);",
+            1,
+        );
+        flips(
+            &released,
+            &mr_scan,
+            &nested,
+            "create_mr: the reader's `?` inside a wider initializer",
+            "the reader's `?` as its statement's whole expression",
         );
         // The write's own `.await?` is the whole initializer of its statement, which has no
         // let-else `else`, and its arguments hold no `?`; nothing fallible follows the statement.
-        let settled = |s: &Scan| {
+        let settled = |s: &Scan| -> Result<(), String> {
             let Some(write) = s.reach("create_issue_in").first() else {
-                return false;
+                return Err("a `create_issue_in` write".into());
             };
             let chain = write.chain();
             let Some(tried) = chain
@@ -5629,35 +5884,38 @@ mod attach_tests {
                 .copied()
                 .filter(|_| write.chain_names() == ["await", "?"])
             else {
-                return false;
+                return Err("the write's chain `.await?`".into());
             };
             let Some(statement) = tried.stmt().filter(|st| {
                 st.else_body().is_none() && st.expr().map(|e| e.at()) == Some(tried.at())
             }) else {
-                return false;
+                return Err("the write's `?` alone as its statement, with no `else`".into());
             };
             if !s.nodes().kind(Kind::Try).within(&write).is_empty() {
-                return false;
+                return Err("no `?` in the write's arguments".into());
             }
-            // The write's arguments hold no statement and no early exit.
             let jumps = s
                 .nodes()
                 .filter(|n| matches!(n.kind(), Kind::Stmt | Kind::Local | Kind::Return));
             if !jumps.within(&write).is_empty() {
-                return false;
+                return Err("no statement or return in the write's arguments".into());
             }
-            s.reach("created_outcome")
-                .filter(|n| n.at().start > write.at().start)
-                .first()
-                .is_some_and(|o| {
-                    o.at().start >= statement.at().end && tries_between(s, statement, o) == 0
-                })
+            first_failing(&[(
+                s.reach("created_outcome")
+                    .filter(|n| n.at().start > write.at().start)
+                    .first()
+                    .is_some_and(|o| {
+                        o.at().start >= statement.at().end && tries_between(s, statement, o) == 0
+                    }),
+                "the outcome after the write with no `?` between",
+            )])
         };
         let name = "forge_issue_create";
         let create = wiring_body(forge, name);
         let scan = Scan::body(name, &create);
-        assert!(
+        assert_eq!(
             settled(&scan),
+            Ok(()),
             "{}: nothing fallible may follow the create's statement",
             scan.label()
         );
@@ -5671,9 +5929,12 @@ mod attach_tests {
             .at()
             .start;
         let lookup = spliced(&create, at..at, "lookup().await?; ");
-        assert!(
-            !settled(&Scan::body(name, &lookup)),
-            "forge_issue_create: the control must flip"
+        flips(
+            &settled,
+            &scan,
+            &lookup,
+            "forge_issue_create: a fallible lookup ahead of the outcome",
+            "the outcome after the write with no `?` between",
         );
         let received = create.replacen(
             "created_outcome(pr, Some(",
@@ -5681,9 +5942,20 @@ mod attach_tests {
             1,
         );
         assert_ne!(received, create);
-        assert!(
-            !settled(&Scan::body(name, &received)),
-            "forge_issue_create: a `?` on the outcome's receiver must flip"
+        flips(
+            &settled,
+            &scan,
+            &received,
+            "forge_issue_create: a `?` on the outcome's receiver",
+            "the outcome after the write with no `?` between",
+        );
+        let unwritten = create.replace("create_issue_in(", "create_issue_at(");
+        flips(
+            &settled,
+            &scan,
+            &unwritten,
+            "forge_issue_create: no `create_issue_in` write",
+            "a `create_issue_in` write",
         );
         let write_at = scan
             .calls("create_issue_in")
@@ -5696,9 +5968,12 @@ mod attach_tests {
             write_at.start..write_at.start,
             "x.create_issue_in(y)?; ",
         );
-        assert!(
-            !settled(&Scan::body(name, &earlier)),
-            "forge_issue_create: an earlier `.create_issue_in(` must flip"
+        flips(
+            &settled,
+            &scan,
+            &earlier,
+            "forge_issue_create: an earlier `.create_issue_in(`",
+            "the write's chain `.await?`",
         );
         let wrapped = spliced(
             &create,
@@ -5708,9 +5983,12 @@ mod attach_tests {
                 &create[write_at.clone()]
             ),
         );
-        assert!(
-            !settled(&Scan::body(name, &wrapped)),
-            "forge_issue_create: a `?` closing a block around the write must flip"
+        flips(
+            &settled,
+            &scan,
+            &wrapped,
+            "forge_issue_create: a `?` closing a block around the write",
+            "the outcome after the write with no `?` between",
         );
         let write = scan.calls("create_issue_in").expect_first();
         let (awaited, tried) = (write.chain()[0].at(), write.chain()[1].at());
@@ -5718,13 +5996,15 @@ mod attach_tests {
             .last_arg()
             .unwrap_or_else(|| panic!("forge_issue_create: the write's last argument"))
             .at();
-        for (what, mutant) in [
+        for (what, clause, mutant) in [
             (
                 "an unchecked write",
+                "the write's chain `.await?`",
                 spliced(&create, tried.end - 1..tried.end, ".ok()"),
             ),
             (
                 "a let-else write",
+                "the write's `?` alone as its statement, with no `else`",
                 spliced(&create, tried.end..tried.end, " else { return Err(x) }").replacen(
                     "let pr = gitlab::create_issue_in(",
                     "let Some(pr) = gitlab::create_issue_in(",
@@ -5733,6 +6013,7 @@ mod attach_tests {
             ),
             (
                 "a fallible step chained onto the write",
+                "the write's chain `.await?`",
                 spliced(
                     &create,
                     awaited.end..awaited.end,
@@ -5741,6 +6022,7 @@ mod attach_tests {
             ),
             (
                 "a fallible step beside the write",
+                "the write's `?` alone as its statement, with no `else`",
                 spliced(
                     &spliced(&create, tried.end..tried.end, ", step()?).0"),
                     write.at().start..write.at().start,
@@ -5749,6 +6031,7 @@ mod attach_tests {
             ),
             (
                 "a write argument holding a `?`",
+                "no `?` in the write's arguments",
                 spliced(
                     &create,
                     last.clone(),
@@ -5757,6 +6040,7 @@ mod attach_tests {
             ),
             (
                 "a write argument holding a `?` in macro input",
+                "no `?` in the write's arguments",
                 spliced(
                     &create,
                     last.clone(),
@@ -5768,6 +6052,7 @@ mod attach_tests {
             ),
             (
                 "a write argument holding a return",
+                "no statement or return in the write's arguments",
                 spliced(
                     &create,
                     last.clone(),
@@ -5779,9 +6064,12 @@ mod attach_tests {
             ),
         ] {
             assert_ne!(mutant, create, "forge_issue_create: {what}");
-            assert!(
-                !settled(&Scan::body(name, &mutant)),
-                "forge_issue_create: {what} must flip"
+            flips(
+                &settled,
+                &scan,
+                &mutant,
+                &format!("forge_issue_create: {what}"),
+                clause,
             );
         }
     }
@@ -5932,32 +6220,62 @@ mod attach_tests {
     fn only_add_spent_time_reads_its_reply_as_a_create() {
         use crate::github::repo_meta::tests::wiring_body;
         // The `if` with no else whose one statement returns the reader's call.
-        fn guard(s: &Scan) -> Option<Node<'_>> {
+        fn guard(s: &Scan) -> Result<Node<'_>, String> {
             let calls = s.reach("added_time_stats");
-            let call = calls.first().filter(|_| calls.len() == 1)?;
-            let ret = call.parent().filter(|r| r.kind() == Kind::Return)?;
-            let statement = ret.stmt()?;
-            let block = statement.parent().filter(|b| b.kind() == Kind::Block)?;
-            let owner = block.parent().filter(|i| i.kind() == Kind::If)?;
-            (call.is("added_time_stats(&out.stdout_lossy())")
-                && ret.expr().map(|e| e.at()) == Some(call.at())
-                && statement.expr().map(|e| e.at()) == Some(ret.at())
-                && statement.has_semi()
-                && block.stmts().len() == 1
-                && owner.else_body().is_none())
-            .then_some(owner)
+            let call = calls
+                .first()
+                .filter(|_| calls.len() == 1)
+                .ok_or("one `added_time_stats` read")?;
+            let ret = call
+                .parent()
+                .filter(|r| r.kind() == Kind::Return)
+                .ok_or("a return of the reader")?;
+            // Implied by the return of the reader: a return in a body always sits in a statement.
+            let statement = ret.stmt().ok_or("the return's statement")?;
+            // Implied by the return's statement: statements live only in blocks.
+            let block = statement
+                .parent()
+                .filter(|b| b.kind() == Kind::Block)
+                .ok_or("the return in a block")?;
+            let owner = block
+                .parent()
+                .filter(|i| i.kind() == Kind::If)
+                .ok_or("the block of an `if`")?;
+            first_failing(&[
+                (
+                    call.is("added_time_stats(&out.stdout_lossy())"),
+                    "the reader of the run's stdout",
+                ),
+                // Implied by the return of the reader: a parenthesized value fails that first.
+                (
+                    ret.expr().map(|e| e.at()) == Some(call.at()),
+                    "the reader as the return's whole value",
+                ),
+                (
+                    statement.expr().map(|e| e.at()) == Some(ret.at()),
+                    "the return as its statement's whole expression",
+                ),
+                (statement.has_semi(), "the return ends in `;`"),
+                (block.stmts().len() == 1, "the return alone in its block"),
+                (owner.else_body().is_none(), "an `if` with no `else`"),
+            ])?;
+            Ok(owner)
         }
         let guarded = |s: &Scan| {
-            guard(s).is_some_and(|i| {
-                i.cond()
-                    .is_some_and(|c| c.is("suffix == \"add_spent_time\""))
-            })
+            let owner = guard(s)?;
+            first_failing(&[(
+                owner
+                    .cond()
+                    .is_some_and(|c| c.is("suffix == \"add_spent_time\"")),
+                "the guard `suffix == \"add_spent_time\"`",
+            )])
         };
         let name = "write_time";
         let body = wiring_body(include_str!("gitlab.rs"), name);
         let scan = Scan::body(name, &body);
-        assert!(
+        assert_eq!(
             guarded(&scan),
+            Ok(()),
             "{}: only the add route may read its reply as a create",
             scan.label()
         );
@@ -5965,15 +6283,20 @@ mod attach_tests {
         let (head, cond) = (owner.at().start, owner.cond().expect("a condition").at());
         let block = owner.body().expect("a then block").at().start;
         let unguarded = spliced(&body, head..block, "");
-        assert!(
-            !guarded(&Scan::body(name, &unguarded)),
-            "an unguarded call must flip"
+        flips(
+            &guarded,
+            &scan,
+            &unguarded,
+            "an unguarded call",
+            "the block of an `if`",
         );
         let widened = spliced(&body, cond.start..cond.end, "!is_reset");
-        assert_ne!(widened, body);
-        assert!(
-            !guarded(&Scan::body(name, &widened)),
-            "a widened guard must flip"
+        flips(
+            &guarded,
+            &scan,
+            &widened,
+            "a widened guard",
+            "the guard `suffix == \"add_spent_time\"`",
         );
         let ret = scan
             .reach("added_time_stats")
@@ -5982,12 +6305,61 @@ mod attach_tests {
             .expect("the guarded return");
         let statement = ret.stmt().expect("the return's statement").at();
         let unended = spliced(&body, ret.at().end..statement.end, "");
-        assert_ne!(unended, body);
-        assert!(
-            !guarded(&Scan::body(name, &unended)),
-            "{}: a return without `;` must flip",
-            scan.label()
+        flips(
+            &guarded,
+            &scan,
+            &unended,
+            "a return without `;`",
+            "the return ends in `;`",
         );
+        let read = "return added_time_stats(&out.stdout_lossy());";
+        let then_end = owner.body().expect("a then block").at().end;
+        for (what, mutant, clause) in [
+            (
+                "a second reader",
+                appended(name, &body, "added_time_stats(x)"),
+                "one `added_time_stats` read",
+            ),
+            (
+                "a reader under a `?`",
+                body.replacen(
+                    read,
+                    "return Ok(added_time_stats(&out.stdout_lossy())?);",
+                    1,
+                ),
+                "a return of the reader",
+            ),
+            (
+                "a reader of stderr",
+                body.replacen(read, "return added_time_stats(&out.stderr_lossy());", 1),
+                "the reader of the run's stdout",
+            ),
+            (
+                "a return inside a call",
+                body.replacen(
+                    read,
+                    "drop(return added_time_stats(&out.stdout_lossy()));",
+                    1,
+                ),
+                "the return as its statement's whole expression",
+            ),
+            (
+                "a statement ahead of the return",
+                body.replacen(
+                    read,
+                    "log(); return added_time_stats(&out.stdout_lossy());",
+                    1,
+                ),
+                "the return alone in its block",
+            ),
+            (
+                "an `else` on the guard",
+                spliced(&body, then_end..then_end, " else {}"),
+                "an `if` with no `else`",
+            ),
+        ] {
+            flips(&guarded, &scan, &mutant, what, clause);
+        }
     }
 
     /// Each GitLab reader classifies its reply through `created_reply` and parses nothing
@@ -6111,15 +6483,27 @@ mod attach_tests {
         // The route's landed write carries the noun, and the reader call's second and third
         // arguments are that noun and the pushed flag, whatever the call's layout.
         let named = |s: &Scan, landed: Landed, noun: &str, pushed: &str| {
-            landed_count(s, landed) >= 1
-                && s.reach("created_ref")
-                    .first()
-                    .filter(|c| c.kind() == Kind::Call && c.is_named("created_ref"))
-                    .is_some_and(|c| {
-                        c.args().len() == 3
-                            && c.arg(1).and_then(|a| a.value()) == Some(noun)
-                            && c.arg(2).is_some_and(|a| a.is(pushed))
-                    })
+            if landed_count(s, landed) < 1 {
+                return Err("a landed write naming the noun".to_string());
+            }
+            let Some(c) = s
+                .reach("created_ref")
+                .first()
+                .filter(|c| c.kind() == Kind::Call && c.is_named("created_ref"))
+            else {
+                return Err("a `created_ref` call as the first reader".into());
+            };
+            first_failing(&[
+                (c.args().len() == 3, "three reader arguments"),
+                (
+                    c.arg(1).and_then(|a| a.value()) == Some(noun),
+                    "the reader's noun",
+                ),
+                (
+                    c.arg(2).is_some_and(|a| a.is(pushed)),
+                    "the reader's pushed flag",
+                ),
+            ])
         };
         // `body` with the reader call's argument `n` replaced by `to`.
         let with_arg = |name: &str, body: &str, n: usize, to: &str| {
@@ -6131,8 +6515,10 @@ mod attach_tests {
         let (name, mr_landed) = ("create_mr", ("CreatedAfterPush", Some("merge request")));
         let mr = wiring_body(gitlab, name);
         let scan = Scan::body(name, &mr);
-        assert!(
-            named(&scan, mr_landed, "merge request", "true"),
+        let mr_named = |s: &Scan| named(s, mr_landed, "merge request", "true");
+        assert_eq!(
+            mr_named(&scan),
+            Ok(()),
             "{}: the reader must name the merge request after a push",
             scan.label()
         );
@@ -6140,21 +6526,39 @@ mod attach_tests {
         let issue = wiring_body(gitlab, issue_name);
         let issue_scan = Scan::body(issue_name, &issue);
         let issue_landed = ("Created", Some("issue"));
-        assert!(
-            named(&issue_scan, issue_landed, "issue", "false"),
+        let issue_named = |s: &Scan| named(s, issue_landed, "issue", "false");
+        assert_eq!(
+            issue_named(&issue_scan),
+            Ok(()),
             "{}: the reader must name the issue",
             issue_scan.label()
         );
         let respelled_noun = with_arg(issue_name, &issue, 1, "\"merge request\"");
-        assert_ne!(respelled_noun, issue);
-        assert!(
-            !named(
-                &Scan::body(issue_name, &respelled_noun),
-                issue_landed,
-                "issue",
-                "false"
-            ),
-            "create_issue_in: a swapped noun must flip"
+        let what = "create_issue_in: a swapped noun";
+        flips(
+            &issue_named,
+            &issue_scan,
+            &respelled_noun,
+            what,
+            "the reader's noun",
+        );
+        let unlanded = issue.replacen("LandedWrite::Created(\"issue\")", "LandedWrite::Changed", 1);
+        let what = "create_issue_in: a write landing no noun";
+        flips(
+            &issue_named,
+            &issue_scan,
+            &unlanded,
+            what,
+            "a landed write naming the noun",
+        );
+        let widened = with_arg(issue_name, &issue, 2, "false, x");
+        let what = "create_issue_in: a fourth reader argument";
+        flips(
+            &issue_named,
+            &issue_scan,
+            &widened,
+            what,
+            "three reader arguments",
         );
         // rustfmt's one-argument-per-line form of the same call, built from the real body and
         // closed at the call's own `)`, so a body already in that form respells to itself. The
@@ -6180,40 +6584,29 @@ mod attach_tests {
         );
         let commented = mr.replacen("created_ref(", "created_ref /* (x) */ (", 1);
         assert_ne!(commented, mr);
-        assert!(
-            named(
-                &Scan::body(name, &respell(&commented)),
-                mr_landed,
-                "merge request",
-                "true"
-            ),
+        assert_eq!(
+            mr_named(&Scan::body(name, &respell(&commented))),
+            Ok(()),
             "create_mr: a comment holding `(` after the callee must respell to a reader"
         );
         for body in [&mr, &respelled] {
-            assert!(
-                named(&Scan::body(name, body), mr_landed, "merge request", "true"),
+            let base = Scan::body(name, body);
+            assert_eq!(
+                mr_named(&base),
+                Ok(()),
                 "create_mr: the respelled reader must still hold\n{body}"
             );
             let swapped = with_arg(name, body, 1, "\"issue\"");
-            assert!(
-                !named(
-                    &Scan::body(name, &swapped),
-                    mr_landed,
-                    "merge request",
-                    "true"
-                ),
-                "create_mr: a swapped noun must flip\n{swapped}"
+            flips(
+                &mr_named,
+                &base,
+                &swapped,
+                "create_mr: a swapped noun",
+                "the reader's noun",
             );
             let flipped = with_arg(name, body, 2, "false");
-            assert!(
-                !named(
-                    &Scan::body(name, &flipped),
-                    mr_landed,
-                    "merge request",
-                    "true"
-                ),
-                "create_mr: a flipped pushed flag must flip\n{flipped}"
-            );
+            let what = "create_mr: a flipped pushed flag";
+            flips(&mr_named, &base, &flipped, what, "the reader's pushed flag");
         }
         // The first reader in reach is the one read: an earlier method-form or longer-named one
         // ahead of the reader's statement flips it, right arguments and all.
@@ -6229,14 +6622,13 @@ mod attach_tests {
             "xcreated_ref(a, \"merge request\", true); ",
         ] {
             let mutant = spliced(&mr, reader_at..reader_at, early);
-            assert!(
-                !named(
-                    &Scan::body(name, &mutant),
-                    mr_landed,
-                    "merge request",
-                    "true"
-                ),
-                "{name}: an earlier `{early}` must flip"
+            let what = format!("{name}: an earlier `{early}`");
+            flips(
+                &mr_named,
+                &scan,
+                &mutant,
+                &what,
+                "a `created_ref` call as the first reader",
             );
         }
     }
@@ -6256,23 +6648,27 @@ mod attach_tests {
             matches!(&kept, AppError::Glab(m) if m == "refused"),
             "{kept:?}"
         );
-        let routed = |s: &Scan| calls_in_order(s, &["glab_upload", "upload_failure"]);
+        let routed = |s: &Scan| in_order(s, &["glab_upload", "upload_failure"]);
         let name = "upload_and_rewrite";
         let body = wiring_body(include_str!("gitlab.rs"), name);
         let scan = Scan::body(name, &body);
-        assert!(
+        assert_eq!(
             routed(&scan),
+            Ok(()),
             "{}: the upload's refusal must route through `upload_failure`",
             scan.label()
         );
         let plain = body.replace("upload_failure(", "plain(");
-        assert!(!routed(&Scan::body(name, &plain)), "the control must flip");
+        flips(&routed, &scan, &plain, "plain", "a `upload_failure` call");
         // A suffix-named call of the later name ahead of the upload breaks the order.
         let at = scan.stmts().expect_first().at().start;
         let early = spliced(&body, at..at, "retry_upload_failure(x); ");
-        assert!(
-            !routed(&Scan::body(name, &early)),
-            "an earlier `retry_upload_failure` must flip"
+        flips(
+            &routed,
+            &scan,
+            &early,
+            "an earlier `retry_upload_failure`",
+            "`upload_failure` after `glab_upload`",
         );
     }
 
@@ -6290,68 +6686,104 @@ mod attach_tests {
         let mr = wiring_body(include_str!("gitlab.rs"), name);
         let scan = Scan::body(name, &mr);
         let call = |c: &str| format!("{c}(");
-        let ordered = |s: &Scan| calls_in_order(s, &[PUSH, UPLOAD, POST]);
-        assert!(
+        let ordered = |s: &Scan| in_order(s, &[PUSH, UPLOAD, POST]);
+        assert_eq!(
             ordered(&scan),
+            Ok(()),
             "{}: the push, the uploads and the POST must run in that order",
             scan.label()
         );
         let early = swap_first(&mr, &call(PUSH), &call(UPLOAD));
-        assert!(
-            !ordered(&Scan::body(name, &early)),
-            "an upload ahead of the push must flip"
+        flips(
+            &ordered,
+            &scan,
+            &early,
+            "an upload ahead of the push",
+            "`upload_and_rewrite` after `run_git_mutating_with_creds_for_branch`",
         );
         let posted = swap_first(&mr, &call(UPLOAD), &call(POST));
-        assert!(
-            !ordered(&Scan::body(name, &posted)),
-            "a POST ahead of the uploads must flip"
+        flips(
+            &ordered,
+            &scan,
+            &posted,
+            "a POST ahead of the uploads",
+            "`glab_write_fields` after `upload_and_rewrite`",
         );
         let held = receiver_held(&scan, &mr, UPLOAD, POST);
-        assert!(
-            !ordered(&Scan::body(name, &held)),
-            "a POST inside an upload's receiver must flip"
+        flips(
+            &ordered,
+            &scan,
+            &held,
+            "a POST inside an upload's receiver",
+            "`glab_write_fields` after `upload_and_rewrite`",
         );
         // The check is an awaited statement of its own whose `?` is the only one between
         // it and the push call.
-        let adjacent = |s: &Scan| {
+        let adjacent = |s: &Scan| -> Result<(), String> {
             let Some(check) = s.reach(CHECK).first() else {
-                return false;
+                return Err(format!("a `{CHECK}` read"));
             };
             if check.chain_names() != ["await", "?"] {
-                return false;
+                return Err("the check's chain `.await?`".into());
             }
             let tried = check.chain()[1];
+            // Implied by the check's chain: a `?` in a fn body always sits in a statement.
             let Some(statement) = tried.stmt() else {
-                return false;
+                return Err("the check's statement".into());
             };
-            statement.expr().map(|e| e.at()) == Some(tried.at())
-                && statement.has_semi()
-                && statement.else_body().is_none()
-                && s.nodes().kind(Kind::Try).within(&statement).len() == 1
-                && s.reach(PUSH).first().is_some_and(|push| {
-                    push.at().start >= statement.at().end && tries_between(s, statement, push) == 0
-                })
+            first_failing(&[
+                (
+                    statement.expr().map(|e| e.at()) == Some(tried.at()),
+                    "the check's `?` as its statement's whole expression",
+                ),
+                (statement.has_semi(), "the check's statement ends in `;`"),
+                (
+                    statement.else_body().is_none(),
+                    "the check's statement has no `else`",
+                ),
+                (
+                    s.nodes().kind(Kind::Try).within(&statement).len() == 1,
+                    "one `?` in the check's statement",
+                ),
+                (
+                    s.reach(PUSH).first().is_some_and(|push| {
+                        push.at().start >= statement.at().end
+                            && tries_between(s, statement, push) == 0
+                    }),
+                    "the push after the check with no `?` between",
+                ),
+            ])
         };
-        assert!(
+        assert_eq!(
             adjacent(&scan),
+            Ok(()),
             "{}: nothing fallible may sit between the origin check and the push",
             scan.label()
         );
         let step = mr.replacen(&call(PUSH), &format!("step().await?; {PUSH}("), 1);
-        assert!(
-            !adjacent(&Scan::body(name, &step)),
-            "a fallible step after the check must flip"
+        flips(
+            &adjacent,
+            &scan,
+            &step,
+            "a fallible step after the check",
+            "the push after the check with no `?` between",
         );
         let after = swap_first(&mr, &call(CHECK), &call(PUSH));
-        assert!(
-            !adjacent(&Scan::body(name, &after)),
-            "a check after the push must flip"
+        flips(
+            &adjacent,
+            &scan,
+            &after,
+            "a check after the push",
+            "the push after the check with no `?` between",
         );
         let received = mr.replacen(&call(PUSH), &format!("step()?.{PUSH}("), 1);
         assert_ne!(received, mr);
-        assert!(
-            !adjacent(&Scan::body(name, &received)),
-            "a `?` on the push's receiver must flip"
+        flips(
+            &adjacent,
+            &scan,
+            &received,
+            "a `?` on the push's receiver",
+            "the push after the check with no `?` between",
         );
         let check_at = scan
             .calls(CHECK)
@@ -6364,18 +6796,24 @@ mod attach_tests {
             check_at.start..check_at.start,
             &format!("x.{CHECK}(y); "),
         );
-        assert!(
-            !adjacent(&Scan::body(name, &earlier)),
-            "an earlier `.{CHECK}(` must flip"
+        flips(
+            &adjacent,
+            &scan,
+            &earlier,
+            &format!("an earlier `.{CHECK}(`"),
+            "the check's chain `.await?`",
         );
         let wrapped = spliced(
             &mr,
             check_at.clone(),
             &format!("{{ {} Err::<(), AppError>(x) }}?;", &mr[check_at.clone()]),
         );
-        assert!(
-            !adjacent(&Scan::body(name, &wrapped)),
-            "a `?` closing a block around the check must flip"
+        flips(
+            &adjacent,
+            &scan,
+            &wrapped,
+            "a `?` closing a block around the check",
+            "the push after the check with no `?` between",
         );
         let let_else = spliced(
             &mr,
@@ -6385,9 +6823,39 @@ mod attach_tests {
                 &mr[check_at.start..check_at.end - 1]
             ),
         );
-        assert!(
-            !adjacent(&Scan::body(name, &let_else)),
-            "a let-else check must flip"
+        flips(
+            &adjacent,
+            &scan,
+            &let_else,
+            "a let-else check",
+            "the check's statement has no `else`",
+        );
+        let check = "refuse_moved_origin(repo_path, &origin).await?;";
+        for (what, to, clause) in [
+            (
+                "a check inside a call",
+                "drop(refuse_moved_origin(repo_path, &origin).await?);",
+                "the check's `?` as its statement's whole expression",
+            ),
+            (
+                "a check as a block's tail",
+                "{ refuse_moved_origin(repo_path, &origin).await? }",
+                "the check's statement ends in `;`",
+            ),
+            (
+                "a `?` in the check's arguments",
+                "refuse_moved_origin(repo_path, &origin?).await?;",
+                "one `?` in the check's statement",
+            ),
+        ] {
+            flips(&adjacent, &scan, &mr.replacen(check, to, 1), what, clause);
+        }
+        flips(
+            &adjacent,
+            &scan,
+            &mr.replace(&call(CHECK), "other_check("),
+            "no check",
+            &format!("a `{CHECK}` read"),
         );
     }
 
@@ -6465,7 +6933,7 @@ mod attach_tests {
         // The first push in reach is a whole `.await?` statement whose arguments hold no `?`.
         let led = |s: &Scan| {
             let Some(call) = s.reach(PUSH).first() else {
-                return false;
+                return Err("a push in reach".into());
             };
             let chain = call.chain();
             let Some(tried) = chain
@@ -6473,7 +6941,7 @@ mod attach_tests {
                 .copied()
                 .filter(|_| call.chain_names() == ["await", "?"])
             else {
-                return false;
+                return Err("the push's `.await?` chain".into());
             };
             // A statement of the fn's own block, never a block's tail inside it.
             let Some(push) = tried.stmt().filter(|st| {
@@ -6484,10 +6952,10 @@ mod attach_tests {
                         .and_then(|b| b.parent())
                         .is_some_and(|f| f.kind() == Kind::Fn)
             }) else {
-                return false;
+                return Err("the push's `?` as a statement of the fn's own block".into());
             };
             if !s.nodes().kind(Kind::Try).within(&call).is_empty() {
-                return false;
+                return Err("no `?` in the push's arguments".into());
             }
             let after: Vec<_> = s
                 .nodes()
@@ -6503,7 +6971,8 @@ mod attach_tests {
                     c.arg(1).and_then(|a| a.value()) == Some("merge request")
                         && c.arg(2).is_some_and(|a| a.is("true"))
                 }),
-            ];
+            ]
+            .map(|t| t.as_ref().is_some_and(|t| after.contains(t)));
             // The upload's own `?` is the whole body of the unguarded `Some(s)` arm.
             fn arm_of(n: Node<'_>) -> Option<Node<'_>> {
                 n.parent()
@@ -6525,21 +6994,35 @@ mod attach_tests {
                     })
                 })
             };
-            after.len() == 3
-                && supplies
-                && ends_local(s.calls("glab_write_fields").first())
-                && ends_local(s.calls("created_ref").first())
-                && own
-                    .iter()
-                    .all(|t| t.as_ref().is_some_and(|t| after.contains(t)))
-                && s.idents("mr_post_error").len() == 2
+            first_failing(&[
+                (after.len() == 3, "three `?` after the push"),
+                (
+                    supplies,
+                    "the upload's `?` as the unguarded `Some(s)` arm's whole body",
+                ),
+                (
+                    ends_local(s.calls("glab_write_fields").first()),
+                    "the POST's `?` as its local's whole initializer",
+                ),
+                (
+                    ends_local(s.calls("created_ref").first()),
+                    "the reader's `?` as its local's whole initializer",
+                ),
+                (own[0], "the led upload's own `?` after the push"),
+                (own[1], "the led POST's own `?` after the push"),
+                (own[2], "the reader's own `?` after the push"),
+                (
+                    s.idents("mr_post_error").len() == 2,
+                    "two `mr_post_error` spellings",
+                ),
+            ])
         };
-        assert!(
+        assert_eq!(
             led(&scan),
+            Ok(()),
             "{}: after the push only the led upload, the led POST and the reader may fail",
             scan.label()
         );
-        let flips = |mutant: &str| !led(&Scan::body(name, mutant));
         let push_at = scan
             .reach(PUSH)
             .expect_first()
@@ -6554,13 +7037,18 @@ mod attach_tests {
                 &mr[push_at.clone()]
             ),
         );
-        assert!(
-            flips(&wrapped),
-            "a `?` closing a block around the push must flip"
+        flips(
+            &led,
+            &scan,
+            &wrapped,
+            "a `?` closing a block around the push",
+            "the push's `?` as a statement of the fn's own block",
         );
-        let wrapped_in_match: [(&str, &[(&str, &str)]); 2] = [
+        type Edits = &'static [(&'static str, &'static str)];
+        let wrapped_in_match: [(&str, &str, Edits); 2] = [
             (
                 "a POST wrapped in a match",
+                "the POST's `?` as its local's whole initializer",
                 &[
                     (
                         ".map_err(mr_post_error)?;\n    let created",
@@ -6573,24 +7061,31 @@ mod attach_tests {
             ),
             (
                 "a reader wrapped in a match",
+                "the reader's `?` as its local's whole initializer",
                 &[(
                     "let created = created_ref(&out.stdout_lossy(), \"merge request\", true)?;",
                     "let created = match created_ref(&out.stdout_lossy(), \"merge request\", true)? { c => c };",
                 )],
             ),
         ];
-        for (what, edits) in wrapped_in_match {
+        for (what, clause, edits) in wrapped_in_match {
             let mut mutant = mr.clone();
             for (from, to) in edits {
                 let next = mutant.replacen(from, to, 1);
                 assert_ne!(next, mutant, "{what}: {from}");
                 mutant = next;
             }
-            assert!(flips(&mutant), "{what} must flip");
+            flips(&led, &scan, &mutant, what, clause);
         }
         let push_text = mr[push_at.clone()].trim_end_matches(';').to_string();
         let block_tail = spliced(&mr, push_at.clone(), &format!("let _ = {{ {push_text} }};"));
-        assert!(flips(&block_tail), "a push in a block's tail must flip");
+        flips(
+            &led,
+            &scan,
+            &block_tail,
+            "a push in a block's tail",
+            "the push's `?` as a statement of the fn's own block",
+        );
         let arm_value = mr
             .replacen(
                 "Some(s) => upload_and_rewrite(",
@@ -6603,9 +7098,12 @@ mod attach_tests {
                 1,
             );
         assert_ne!(arm_value, mr);
-        assert!(
-            flips(&arm_value),
-            "an upload that does not supply the `Some(s)` arm must flip"
+        flips(
+            &led,
+            &scan,
+            &arm_value,
+            "an upload that does not supply the `Some(s)` arm",
+            "the upload's `?` as the unguarded `Some(s)` arm's whole body",
         );
         let tail_value = mr
             .replacen(
@@ -6619,9 +7117,12 @@ mod attach_tests {
                 1,
             );
         assert_ne!(tail_value, mr);
-        assert!(
-            flips(&tail_value),
-            "an upload in its arm block's tail must flip"
+        flips(
+            &led,
+            &scan,
+            &tail_value,
+            "an upload in its arm block's tail",
+            "the upload's `?` as the unguarded `Some(s)` arm's whole body",
         );
         // The upload arm's pattern, from the arm's start to the end of the code before its `=>`:
         // the arrow is found with comments and literals blanked, the end trimmed with comments
@@ -6663,26 +7164,28 @@ mod attach_tests {
                 .any(|a| guarded_arm(&a)),
             "a guarded upload arm behind a commented arrow: the arm as spliced"
         );
-        for (what, mutant, landed) in [
+        for (what, mutant, landed, clause) in [
             (
                 "a guarded upload arm",
                 spliced(&mr, pat_end..pat_end, " if !draft"),
                 guarded_arm,
+                "the upload's `?` as the unguarded `Some(s)` arm's whole body",
             ),
             (
                 "another upload pattern",
                 spliced(&mr, arm.start..pat_end, "Some(_)"),
                 other_arm,
+                "the upload's `?` as the unguarded `Some(s)` arm's whole body",
             ),
         ] {
             assert_ne!(mutant, mr, "{what}");
-            let spliced = Scan::body(scan.label(), &mutant);
-            let arms = spliced.nodes().kind(Kind::Arm);
+            let mutant_scan = Scan::body(scan.label(), &mutant);
+            let arms = mutant_scan.nodes().kind(Kind::Arm);
             assert!(
                 arms.iter().any(|a| landed(&a)),
                 "{what}: the arm as spliced"
             );
-            assert!(flips(&mutant), "{what} must flip");
+            flips(&led, &scan, &mutant, what, clause);
         }
         let push = scan
             .reach(PUSH)
@@ -6699,8 +7202,12 @@ mod attach_tests {
                 .unwrap_or_else(|| panic!("{name}: the push's last argument"))
                 .at(),
         );
-        for (what, mutant) in [
-            ("an unchecked push", spliced(&mr, q..q + 1, ".ok()")),
+        for (what, mutant, clause) in [
+            (
+                "an unchecked push",
+                spliced(&mr, q..q + 1, ".ok()"),
+                "the push's `.await?` chain",
+            ),
             (
                 "a bound unchecked push",
                 format!(
@@ -6709,8 +7216,13 @@ mod attach_tests {
                     &mr[st.start..q],
                     &mr[q + 1..]
                 ),
+                "the push's `.await?` chain",
             ),
-            ("a bound push", spliced(&mr, st.start..st.start, "let _ = ")),
+            (
+                "a bound push",
+                spliced(&mr, st.start..st.start, "let _ = "),
+                "the push's `?` as a statement of the fn's own block",
+            ),
             (
                 "a fallible step beside the push",
                 format!(
@@ -6719,6 +7231,7 @@ mod attach_tests {
                     &mr[st.start..=q],
                     &mr[q + 1..]
                 ),
+                "the push's `?` as a statement of the fn's own block",
             ),
             (
                 "a push argument holding a `?`",
@@ -6728,6 +7241,7 @@ mod attach_tests {
                     &mr[last.clone()],
                     &mr[last.end..]
                 ),
+                "no `?` in the push's arguments",
             ),
             (
                 "a push argument holding a `?` in macro input",
@@ -6737,31 +7251,83 @@ mod attach_tests {
                     &mr[last.clone()],
                     &mr[last.end..]
                 ),
+                "no `?` in the push's arguments",
             ),
         ] {
             assert_ne!(mutant, mr, "{what}");
-            assert!(flips(&mutant), "{what} must flip");
+            flips(&led, &scan, &mutant, what, clause);
         }
         let at = push.at().end;
         let read = spliced(&mr, at..at, " repo_base(repo_path).await?;");
-        assert!(flips(&read), "a read after the push must flip");
+        flips(
+            &led,
+            &scan,
+            &read,
+            "a read after the push",
+            "three `?` after the push",
+        );
         // `c`'s own `.map_err(..)` removed: from its `.await`'s end to the map's end.
         let unmapped = |c: &str| {
             let chain = scan.calls(c).expect_first().chain();
             spliced(&mr, chain[0].at().end..chain[1].at().end, "")
         };
         let bare = unmapped("glab_write_fields");
-        assert!(flips(&bare), "an unmapped POST must flip");
+        flips(
+            &led,
+            &scan,
+            &bare,
+            "an unmapped POST",
+            "the led POST's own `?` after the push",
+        );
         let upload = unmapped("upload_and_rewrite");
         assert_ne!(upload, mr);
-        assert!(flips(&upload), "an unmapped upload must flip");
+        flips(
+            &led,
+            &scan,
+            &upload,
+            "an unmapped upload",
+            "the led upload's own `?` after the push",
+        );
         let check = scan.calls("refuse_moved_origin").expect_first().chain()[0]
             .at()
             .end;
         let early = spliced(&mr, check..check, ".map_err(mr_post_error)");
-        assert!(flips(&early), "a lead before the push must flip");
+        flips(
+            &led,
+            &scan,
+            &early,
+            "a lead before the push",
+            "two `mr_post_error` spellings",
+        );
         let named = appended(name, &mr, "drop(xmr_post_error_y)");
-        assert!(flips(&named), "a longer name spelling the lead must flip");
+        flips(
+            &led,
+            &scan,
+            &named,
+            "a longer name spelling the lead",
+            "two `mr_post_error` spellings",
+        );
+        let pushless = mr.replace(PUSH, "run_git_elsewhere");
+        flips(
+            &led,
+            &scan,
+            &pushless,
+            "no push in reach",
+            "a push in reach",
+        );
+        let unpushed = mr.replacen(
+            "\"merge request\", true)?;",
+            "\"merge request\", false)?;",
+            1,
+        );
+        let what = "a reader not saying it pushed";
+        flips(
+            &led,
+            &scan,
+            &unpushed,
+            what,
+            "the reader's own `?` after the push",
+        );
     }
 
     /// Each text write reaches glab only through `glab_write_fields`, with no `-f` field;
@@ -6771,9 +7337,17 @@ mod attach_tests {
         use crate::github::repo_meta::tests::wiring_body;
         let gitlab = include_str!("gitlab.rs");
         let on_stdin = |s: &Scan| {
-            !s.calls("glab_write_fields").is_empty()
-                && s.reach("run_glab").is_empty()
-                && !s.lits().iter().any(|l| l.value() == Some("-f"))
+            first_failing(&[
+                (
+                    !s.calls("glab_write_fields").is_empty(),
+                    "a `glab_write_fields` call",
+                ),
+                (s.reach("run_glab").is_empty(), "no `run_glab` in reach"),
+                (
+                    !s.lits().iter().any(|l| l.value() == Some("-f")),
+                    "no `-f` literal",
+                ),
+            ])
         };
         for name in [
             "post_note_with_images",
@@ -6794,49 +7368,78 @@ mod attach_tests {
         ] {
             let body = wiring_body(gitlab, name);
             let scan = Scan::body(name, &body);
-            assert!(
+            assert_eq!(
                 on_stdin(&scan),
+                Ok(()),
                 "{}: not one JSON-body write\n{body}",
                 scan.label()
             );
             // A plain runner without `-f`, and a `-f` literal without a runner, each alone.
-            for (what, stmt) in [
-                ("a plain runner", "run_glab(Some(repo_path), &[\"api\"], t)"),
-                ("a `-f` literal", "x(&[\"-f\"])"),
+            for (what, stmt, clause) in [
+                (
+                    "a plain runner",
+                    "run_glab(Some(repo_path), &[\"api\"], t)",
+                    "no `run_glab` in reach",
+                ),
+                ("a `-f` literal", "x(&[\"-f\"])", "no `-f` literal"),
             ] {
                 let restored = appended(name, &body, stmt);
-                assert!(
-                    !on_stdin(&Scan::body(name, &restored)),
-                    "{name}: {what} must flip"
-                );
+                flips(&on_stdin, &scan, &restored, what, clause);
             }
         }
+        let mr_comment = wiring_body(gitlab, "comment_mr");
+        let mr_comment_scan = Scan::body("comment_mr", &mr_comment);
+        let unfielded = mr_comment.replace("glab_write_fields(", "glab_write_json(");
+        let what = "a write without `glab_write_fields`";
+        let clause = "a `glab_write_fields` call";
+        flips(&on_stdin, &mr_comment_scan, &unfielded, what, clause);
         let token_pair = |s: &Scan| {
-            s.nodes()
+            let pair = s
+                .nodes()
                 .kind(Kind::Tuple)
                 .iter()
-                .any(|t| t.elem(0).and_then(|key| key.value()) == Some("GITLAB_TOKEN"))
+                .any(|t| t.elem(0).and_then(|key| key.value()) == Some("GITLAB_TOKEN"));
+            first_failing(&[(pair, "a `GITLAB_TOKEN` pair")])
         };
-        let host = |s: &Scan| !s.paths("REVIEW_TOKEN_HOST").is_empty();
+        let host = |s: &Scan| {
+            first_failing(&[(
+                !s.paths("REVIEW_TOKEN_HOST").is_empty(),
+                "a `REVIEW_TOKEN_HOST` path",
+            )])
+        };
         let body = wiring_body(gitlab, "comment_mr");
         let comment = Scan::body("comment_mr", &body);
-        assert!(
+        assert_eq!(
             token_pair(&comment),
+            Ok(()),
             "{}: no GITLAB_TOKEN pair",
             comment.label()
         );
-        assert!(host(&comment), "{}: no REVIEW_TOKEN_HOST", comment.label());
+        assert_eq!(
+            host(&comment),
+            Ok(()),
+            "{}: no REVIEW_TOKEN_HOST",
+            comment.label()
+        );
         let respelled = body.replace("\"GITLAB_TOKEN\"", "\"GITLAB_PAT\"");
         assert_ne!(respelled, body);
-        assert!(
-            !token_pair(&Scan::body("comment_mr", &respelled)),
-            "another token key must flip"
+        let what = "another token key";
+        flips(
+            &token_pair,
+            &comment,
+            &respelled,
+            what,
+            "a `GITLAB_TOKEN` pair",
         );
         let renamed = body.replace("REVIEW_TOKEN_HOST", "REVIEW_HOST");
         assert_ne!(renamed, body);
-        assert!(
-            !host(&Scan::body("comment_mr", &renamed)),
-            "another host must flip"
+        let what = "another host";
+        flips(
+            &host,
+            &comment,
+            &renamed,
+            what,
+            "a `REVIEW_TOKEN_HOST` path",
         );
     }
 
@@ -6880,18 +7483,24 @@ mod attach_tests {
             })
         }
         let on_stdin = |s: &Scan| {
-            !s.lits().iter().any(|l| l.value() == Some("-f"))
-                && note_run(s).is_some()
-                && s.lits().iter().any(|l| {
-                    l.value().is_some_and(|v| {
-                        v.contains("The review summary couldn't be saved as a draft")
-                    })
-                })
+            let wrapped = s.lits().iter().any(|l| {
+                l.value()
+                    .is_some_and(|v| v.contains("The review summary couldn't be saved as a draft"))
+            });
+            first_failing(&[
+                (
+                    !s.lits().iter().any(|l| l.value() == Some("-f")),
+                    "no `-f` literal",
+                ),
+                (note_run(s).is_some(), "the draft note run"),
+                (wrapped, "the summary's draft-failure wrap"),
+            ])
         };
         let body = wiring_body(include_str!("gitlab.rs"), "review_submit");
         let scan = Scan::body("review_submit", &body);
-        assert!(
+        assert_eq!(
             on_stdin(&scan),
+            Ok(()),
             "{}: the summary note is not one JSON body\n{body}",
             scan.label()
         );
@@ -6912,21 +7521,15 @@ mod attach_tests {
             ),
         ] {
             let mutant = body.replacen(fields, to, 1);
-            assert_ne!(mutant, body, "{what}");
-            assert!(
-                !on_stdin(&Scan::body("review_submit", &mutant)),
-                "{what} must flip"
-            );
+            flips(&on_stdin, &scan, &mutant, what, "the draft note run");
         }
         let restored = appended(
             "review_submit",
             &body,
             "run_glab(Some(repo_path), &[\"-f\", &note_arg], t)",
         );
-        assert!(
-            !on_stdin(&Scan::body("review_submit", &restored)),
-            "the control must flip"
-        );
+        let what = "a `-f` runner";
+        flips(&on_stdin, &scan, &restored, what, "no `-f` literal");
         let endpoint = note_run(&scan)
             .and_then(|run| run.arg(1))
             .and_then(|a| a.expr())
@@ -6934,9 +7537,19 @@ mod attach_tests {
             .expect("the draft endpoint argument")
             .at();
         let elsewhere = spliced(&body, endpoint, "&endpoint");
-        assert!(
-            !on_stdin(&Scan::body("review_submit", &elsewhere)),
-            "another endpoint must flip"
+        let what = "another endpoint";
+        flips(&on_stdin, &scan, &elsewhere, what, "the draft note run");
+        let unworded = body.replace(
+            "The review summary couldn't be saved as a draft",
+            "The summary failed",
+        );
+        let what = "a draft failure without its wrap";
+        flips(
+            &on_stdin,
+            &scan,
+            &unworded,
+            what,
+            "the summary's draft-failure wrap",
         );
     }
 
@@ -6976,7 +7589,7 @@ mod attach_tests {
         // The wrap's literal sits in a statement W whose previous statement binds
         // `paren_parts(&e)`, the one such binding between W's owner and W, and that
         // owner binds the error.
-        fn split(s: &Scan, wrap: &str) -> bool {
+        fn split(s: &Scan, wrap: &str) -> Result<(), String> {
             let pair = tokens("(first, rest)");
             let lits: Vec<Node> = s
                 .lits()
@@ -6984,13 +7597,15 @@ mod attach_tests {
                 .filter(|l| l.value().is_some_and(|v| v.contains(wrap)))
                 .collect();
             let [l] = lits.as_slice() else {
-                return false;
+                return Err("one literal holding the wrap".into());
             };
+            // Implied by the one literal: a literal in a body always sits in a statement.
             let Some(w) = l.stmt() else {
-                return false;
+                return Err("the wrap's statement".into());
             };
+            // Implied by the wrap's statement: the block holding it always has an owner.
             let Some(owner) = w.parent().and_then(|block| block.parent()) else {
-                return false;
+                return Err("an owner around the wrap's statement".into());
             };
             let in_closure = s
                 .nodes()
@@ -7036,20 +7651,25 @@ mod attach_tests {
                 .iter()
                 .all(|n| !s.paths(n).in_range(l.at()).is_empty());
             // The capture follows its lead, so the partial-state line leads the message.
-            l.value().is_some_and(|v| {
+            let led = l.value().is_some_and(|v| {
                 v.find(wrap)
                     .is_some_and(|i| v[i..].contains("({first}){rest}"))
-            }) && captured
-                && !in_closure
-                && bound
-                && once
-                && binds
-                && !rebinds_e
+            });
+            first_failing(&[
+                (led, "the capture after its lead"),
+                (captured, "the `first` and `rest` captures"),
+                (!in_closure, "no closure around the wrap"),
+                (bound, "`paren_parts(&e)` bound by the previous statement"),
+                (once, "one `(first, rest)` binding before the wrap"),
+                (binds, "an owner binding the error"),
+                (!rebinds_e, "no rebinding of `e` before the wrap"),
+            ])
         }
         for (name, wraps) in rosters {
             let body = wiring_body(include_str!("gitlab.rs"), name);
             let scan = Scan::body(name, &body);
             for wrap in wraps {
+                let check = |s: &Scan| split(s, wrap);
                 let token = "({first}){rest}";
                 let lead = body
                     .find(wrap)
@@ -7064,12 +7684,23 @@ mod attach_tests {
                     &body[lead..capture],
                     &body[capture + token.len()..]
                 );
-                assert!(
-                    !split(&Scan::body(name, &front), wrap),
-                    "{wrap}: a capture ahead of its lead must flip"
-                );
-                assert!(
+                let what = format!("{wrap}: a capture ahead of its lead");
+                flips(&check, &scan, &front, &what, "the capture after its lead");
+                let twice = appended(name, &body, &format!("let _ = \"{wrap}\""));
+                let what = format!("{wrap}: a second literal holding it");
+                flips(&check, &scan, &twice, &what, "one literal holding the wrap");
+                let lit = scan
+                    .lits()
+                    .iter()
+                    .find(|l| l.value().is_some_and(|v| v.contains(wrap)))
+                    .unwrap_or_else(|| panic!("{name}: `{wrap}` literal"));
+                let held = lit.parent().unwrap_or(lit).at();
+                let closed = spliced(&body, held.clone(), &format!("(|| {})()", &body[held]));
+                let what = format!("{wrap}: the wrap inside a closure");
+                flips(&check, &scan, &closed, &what, "no closure around the wrap");
+                assert_eq!(
                     split(&scan, wrap),
+                    Ok(()),
                     "{}: `{wrap}` does not embed a split error\n{body}",
                     scan.label()
                 );
@@ -7086,10 +7717,9 @@ mod attach_tests {
                     binding.clone(),
                     "let (first, rest) = (e.to_string(), String::new());",
                 );
-                assert!(
-                    !split(&Scan::body(name, &unsplit), wrap),
-                    "{wrap}: an unsplit error must flip"
-                );
+                let what = format!("{wrap}: an unsplit error");
+                let clause = "`paren_parts(&e)` bound by the previous statement";
+                flips(&check, &scan, &unsplit, &what, clause);
                 for (what, split_as) in [
                     (
                         "an annotated split",
@@ -7101,20 +7731,18 @@ mod attach_tests {
                     ),
                 ] {
                     let mutant = spliced(&body, binding.clone(), split_as);
-                    assert!(
-                        !split(&Scan::body(name, &mutant), wrap),
-                        "{wrap}: {what} must flip"
-                    );
+                    let what = format!("{wrap}: {what}");
+                    let clause = "`paren_parts(&e)` bound by the previous statement";
+                    flips(&check, &scan, &mutant, &what, clause);
                 }
                 let rebound = spliced(
                     &body,
                     binding.start..binding.start,
                     "if let (first, rest) = x {} ",
                 );
-                assert!(
-                    !split(&Scan::body(name, &rebound), wrap),
-                    "{wrap}: a second `if let (first, rest)` must flip"
-                );
+                let what = format!("{wrap}: a second `if let (first, rest)`");
+                let clause = "one `(first, rest)` binding before the wrap";
+                flips(&check, &scan, &rebound, &what, clause);
                 // An explicit `first` or `rest` argument overrides its capture and drops the
                 // error's first line or its detail.
                 let lit_end = scan
@@ -7125,10 +7753,9 @@ mod attach_tests {
                     .end;
                 for named in ["first", "rest"] {
                     let overridden = spliced(&body, lit_end..lit_end, &format!(", {named} = \"\""));
-                    assert!(
-                        !split(&Scan::body(name, &overridden), wrap),
-                        "{wrap}: an explicit `{named}` must flip"
-                    );
+                    let what = format!("{wrap}: an explicit `{named}`");
+                    let clause = "the `first` and `rest` captures";
+                    flips(&check, &scan, &overridden, &what, clause);
                 }
                 // The split reads the owner's own `e` (the fn parameter or the `if let Err(e)`
                 // binding), never a renamed error or a rebinding of `e`.
@@ -7149,46 +7776,59 @@ mod attach_tests {
                     }
                 };
                 let insert = |code: &str| spliced(&body, binding.start..binding.start, code);
-                for (what, mutant) in [
-                    ("a renamed error", rename(&body)),
+                for (what, mutant, clause) in [
+                    (
+                        "a renamed error",
+                        rename(&body),
+                        "an owner binding the error",
+                    ),
                     (
                         "a renamed and rebound error",
                         rename(&insert("let e = AppError::Glab(source.to_string());\n    ")),
+                        "an owner binding the error",
                     ),
                     (
                         "a rebound error",
                         insert("let e = AppError::Glab(e.to_string());\n    "),
+                        "no rebinding of `e` before the wrap",
                     ),
                 ] {
-                    assert_ne!(mutant, body, "{wrap}: {what}");
-                    assert!(
-                        !split(&Scan::body(name, &mutant), wrap),
-                        "{wrap}: {what} must flip"
-                    );
+                    let what = format!("{wrap}: {what}");
+                    flips(&check, &scan, &mutant, &what, clause);
                 }
             }
-            let embedded = |s: &Scan| -> usize {
-                s.lits()
+            let every_wrap_listed = |s: &Scan| -> Result<(), String> {
+                let embedded: usize = s
+                    .lits()
                     .iter()
                     .filter_map(|l| l.value())
                     .map(|v| v.matches("({first}){rest}").count())
-                    .sum()
+                    .sum();
+                if embedded != wraps.len() {
+                    return Err(format!(
+                        "{embedded} parenthesised wraps, want the {} listed",
+                        wraps.len()
+                    ));
+                }
+                Ok(())
             };
-            assert_eq!(
-                embedded(&scan),
-                wraps.len(),
-                "{name}: an unlisted parenthesised wrap"
-            );
+            assert_eq!(every_wrap_listed(&scan), Ok(()), "{name}");
             let unlisted = body.replacen(
                 "let (first, rest) = paren_parts(&e);",
                 "let (first, rest) = paren_parts(&e);\n    let _extra = format!(\"({first}){rest}\");",
                 1,
             );
-            assert_ne!(unlisted, body);
-            assert_ne!(
-                embedded(&Scan::body(name, &unlisted)),
-                wraps.len(),
-                "{name}: an unlisted wrap must count"
+            let clause = format!(
+                "{} parenthesised wraps, want the {} listed",
+                wraps.len() + 1,
+                wraps.len()
+            );
+            flips(
+                &every_wrap_listed,
+                &scan,
+                &unlisted,
+                "an unlisted wrap",
+                &clause,
             );
         }
     }
@@ -7203,11 +7843,15 @@ mod attach_tests {
         let source = include_str!("gitlab.rs");
         let comment = "if let Err(e) = comment_mr(repo_path, number, body, false).await { \
                        return Err(change_request_comment_error(e)); }";
-        let hands_off = |s: &Scan| s.nodes().kind(Kind::If).iter().any(|i| i.is(comment));
+        let hands_off = |s: &Scan| {
+            let handed = s.nodes().kind(Kind::If).iter().any(|i| i.is(comment));
+            first_failing(&[(handed, "the comment's error handed to its wrap")])
+        };
         let changes = wiring_body(source, "request_changes_mr");
         let changes_scan = Scan::body("request_changes_mr", &changes);
-        assert!(
+        assert_eq!(
             hands_off(&changes_scan),
+            Ok(()),
             "{}: the comment error is not handed off\n{changes}",
             changes_scan.label()
         );
@@ -7223,13 +7867,14 @@ mod attach_tests {
         }
         let reaches = |s: &Scan| {
             let Some(verdict) = verdict_if(s) else {
-                return false;
+                return Err("the verdict's `if let Err(e)`".into());
             };
+            // Implied by the verdict's `if let Err(e)`: an `if` always has its block.
             let Some(block) = verdict.body() else {
-                return false;
+                return Err("the verdict's block".into());
             };
             let Some(wrap) = verdict.stmts().last().filter(|r| r.is(WRAP)) else {
-                return false;
+                return Err("the wrap as the verdict block's last statement".into());
             };
             let ahead = s
                 .nodes()
@@ -7237,16 +7882,24 @@ mod attach_tests {
                 .iter()
                 .any(|x| x.is(WRAP) && x.at().start < verdict.at().start);
             let span = s.nodes().within(&block).before(&wrap);
-            !ahead
-                && span.kind(Kind::Return).is_empty()
-                && span.kind(Kind::Try).is_empty()
-                && span
-                    .kind(Kind::Local)
-                    .filter(|l| l.pat() == Some(tokens("e")) || l.pat() == Some(tokens("mut e")))
-                    .is_empty()
+            let rebinds = span
+                .kind(Kind::Local)
+                .filter(|l| l.pat() == Some(tokens("e")) || l.pat() == Some(tokens("mut e")));
+            first_failing(&[
+                (!ahead, "no wrap ahead of the verdict"),
+                (
+                    span.kind(Kind::Return).is_empty(),
+                    "no `return` before the wrap",
+                ),
+                (span.kind(Kind::Try).is_empty(), "no `?` before the wrap"),
+                (rebinds.is_empty(), "no `e` rebinding before the wrap"),
+            ])
         };
+        // The publish run, narrowed one clause at a time: the first clause no run passes names
+        // the failure.
+        type Keep<'a> = &'a dyn Fn(&Node) -> bool;
         let publishes = |s: &Scan| {
-            s.calls("run_glab").iter().any(|run| {
+            let argv = |run: &Node| {
                 run.args().len() == 3
                     && run.arg(2).is_some_and(|t| t.is("GLAB_NETWORK_TIMEOUT"))
                     && run.arg(1).and_then(|a| a.expr()).is_some_and(|argv| {
@@ -7256,48 +7909,99 @@ mod attach_tests {
                                 .last()
                                 .is_some_and(|e| e.is("&publish_endpoint"))
                     })
-                    && run.chain_names() == ["await", "map_err", "?"]
-                    && run.chain()[1].args_are(&["publish_step_error"])
-                    && run.chain()[2].stmt().is_some_and(|st| {
-                        st.has_semi()
-                            && st.else_body().is_none()
-                            && st.expr().is_some_and(|x| x.at() == run.chain()[2].at())
-                    })
-            })
+            };
+            let chained = |run: &Node| run.chain_names() == ["await", "map_err", "?"];
+            let wrapped = |run: &Node| run.chain()[1].args_are(&["publish_step_error"]);
+            let statement = |run: &Node| {
+                run.chain()[2].stmt().is_some_and(|st| {
+                    st.has_semi()
+                        && st.else_body().is_none()
+                        && st.expr().is_some_and(|x| x.at() == run.chain()[2].at())
+                })
+            };
+            let stages: [(Keep, &str); 4] = [
+                (
+                    &argv,
+                    "a `run_glab` of `&publish_endpoint` under the network timeout",
+                ),
+                (&chained, "the publish run's `.await.map_err(..)?` chain"),
+                (
+                    &wrapped,
+                    "the publish run mapped by `publish_step_error` alone",
+                ),
+                (
+                    &statement,
+                    "the publish run's `?` as its whole `;` statement",
+                ),
+            ];
+            let mut runs: Vec<Node> = s.calls("run_glab").iter().collect();
+            for (keep, clause) in stages {
+                runs.retain(|run| keep(run));
+                if runs.is_empty() {
+                    return Err(clause.to_string());
+                }
+            }
+            Ok(())
         };
         let submit = wiring_body(source, "review_submit");
         let scan = Scan::body("review_submit", &submit);
-        assert!(
+        assert_eq!(
             reaches(&scan),
+            Ok(()),
             "{}: the verdict error does not reach its wrap\n{submit}",
             scan.label()
         );
-        assert!(
+        assert_eq!(
             publishes(&scan),
+            Ok(()),
             "{}: the publish run does not hand its error to publish_step_error\n{submit}",
             scan.label()
         );
+        let verdict = "if let Err(e) = verdict_result {";
+        for (what, mutant, clause) in [
+            (
+                "a verdict binding another name",
+                submit.replacen(verdict, "if let Err(err) = verdict_result {", 1),
+                "the verdict's `if let Err(e)`",
+            ),
+            (
+                "a wrap ahead of the verdict",
+                submit.replacen(verdict, &format!("{WRAP} {verdict}"), 1),
+                "no wrap ahead of the verdict",
+            ),
+            (
+                "a `?` ahead of the wrap",
+                submit.replacen(WRAP, &format!("step()?; {WRAP}"), 1),
+                "no `?` before the wrap",
+            ),
+        ] {
+            flips(&reaches, &scan, &mutant, what, clause);
+        }
+        let elsewhere = submit.replace("&publish_endpoint", "&endpoint");
+        let what = "a publish run of another endpoint";
+        let clause = "a `run_glab` of `&publish_endpoint` under the network timeout";
+        flips(&publishes, &scan, &elsewhere, what, clause);
         // Controls: the publish error wrapped, replaced, or mapped before the hand-off.
-        for (from, to) in [
+        let alone = "the publish run mapped by `publish_step_error` alone";
+        for (from, to, clause) in [
             (
                 "map_err(publish_step_error)",
                 "map_err(|e| publish_step_error(AppError::Glab(e.to_string())))",
+                alone,
             ),
             (
                 "map_err(publish_step_error)",
                 "map_err(|_| publish_step_error(AppError::Timeout(150)))",
+                alone,
             ),
             (
                 ".map_err(publish_step_error)",
                 ".map_err(|e| AppError::Glab(e.to_string())).map_err(publish_step_error)",
+                "the publish run's `.await.map_err(..)?` chain",
             ),
         ] {
             let mutant = submit.replacen(from, to, 1);
-            assert_ne!(mutant, submit);
-            assert!(
-                !publishes(&Scan::body("review_submit", &mutant)),
-                "{to} must flip"
-            );
+            flips(&publishes, &scan, &mutant, to, clause);
         }
         // Controls: the bound error wrapped before the hand-off, and an early return.
         let mutant = changes.replacen(
@@ -7305,38 +8009,36 @@ mod attach_tests {
             "change_request_comment_error(AppError::Glab(e.to_string()))",
             1,
         );
-        assert_ne!(mutant, changes);
-        assert!(
-            !hands_off(&Scan::body("request_changes_mr", &mutant)),
-            "a wrapped comment error must flip"
+        let (what, clause) = (
+            "a wrapped comment error",
+            "the comment's error handed to its wrap",
         );
+        flips(&hands_off, &changes_scan, &mutant, what, clause);
         let mutant = submit.replacen(
             "verdict_step_error(e,",
             "verdict_step_error(AppError::Glab(e.to_string()),",
             1,
         );
-        assert_ne!(mutant, submit);
-        assert!(
-            !reaches(&Scan::body("review_submit", &mutant)),
-            "a wrapped verdict error must flip"
+        let (what, clause) = (
+            "a wrapped verdict error",
+            "the wrap as the verdict block's last statement",
         );
+        flips(&reaches, &scan, &mutant, what, clause);
         let open = verdict_if(&scan)
             .and_then(|verdict| verdict.body())
             .expect("the verdict block")
             .at()
             .start
             + 1;
-        for first in [
-            "return Err(e);",
-            "let e = AppError::Glab(e.to_string());",
-            "let mut e = e;",
+        let rebinding = "no `e` rebinding before the wrap";
+        for (first, clause) in [
+            ("return Err(e);", "no `return` before the wrap"),
+            ("let e = AppError::Glab(e.to_string());", rebinding),
+            ("let mut e = e;", rebinding),
         ] {
             let mutant = spliced(&submit, open..open, first);
-            assert_ne!(mutant, submit);
-            assert!(
-                !reaches(&Scan::body("review_submit", &mutant)),
-                "an early return or a rebind of the verdict error must flip: {first}"
-            );
+            let what = format!("an early return or a rebind of the verdict error: {first}");
+            flips(&reaches, &scan, &mutant, &what, clause);
         }
         // Control: the publish run as a block's tail, its statement without `;`.
         let tried = scan
@@ -7351,18 +8053,26 @@ mod attach_tests {
             statement.clone(),
             &format!("{{ {} }}", &submit[tried.at()]),
         );
-        assert!(
-            !publishes(&Scan::body("review_submit", &tail)),
-            "a publish statement without `;` must flip"
+        let what = "a publish statement without `;`";
+        flips(
+            &publishes,
+            &scan,
+            &tail,
+            what,
+            "the publish run's `?` as its whole `;` statement",
         );
         let let_else = spliced(
             &submit,
             statement,
             &format!("let () = {} else {{ return Err(x) }};", &submit[tried.at()]),
         );
-        assert!(
-            !publishes(&Scan::body("review_submit", &let_else)),
-            "a let-else publish statement must flip"
+        let what = "a let-else publish statement";
+        flips(
+            &publishes,
+            &scan,
+            &let_else,
+            what,
+            "the publish run's `?` as its whole `;` statement",
         );
     }
 
@@ -7417,21 +8127,28 @@ mod attach_tests {
         // Source shape: the cause comes from the shared line, never a local CLI literal.
         use crate::github::repo_meta::tests::wiring_body;
         let shared_cause = |s: &Scan| {
-            s.calls("write_timed_out").iter().any(|c| {
+            let shared = s.calls("write_timed_out").iter().any(|c| {
                 c.is("crate::forge::write_timed_out(\"GitLab\", LandedWrite::Changed, seconds)")
-            }) && s
+            });
+            let cause = s
                 .calls("timed_out_cause")
                 .iter()
-                .any(|c| c.is("crate::forge::timed_out_cause(&timed_out)"))
-                && !s
-                    .lits()
-                    .iter()
-                    .any(|l| l.value().is_some_and(|v| v.contains("CLI timed out")))
+                .any(|c| c.is("crate::forge::timed_out_cause(&timed_out)"));
+            let literal = s
+                .lits()
+                .iter()
+                .any(|l| l.value().is_some_and(|v| v.contains("CLI timed out")));
+            first_failing(&[
+                (shared, "the shared `write_timed_out` call"),
+                (cause, "the shared `timed_out_cause` call"),
+                (!literal, "no local `CLI timed out` literal"),
+            ])
         };
         let body = wiring_body(include_str!("gitlab.rs"), "publish_step_error");
         let scan = Scan::body("publish_step_error", &body);
-        assert!(
+        assert_eq!(
             shared_cause(&scan),
+            Ok(()),
             "{}: the cause is not the shared CLI line\n{body}",
             scan.label()
         );
@@ -7440,11 +8157,26 @@ mod attach_tests {
             "let cause = Some(format!(\"GitLab CLI timed out after {seconds}s.\"))",
             1,
         );
-        assert_ne!(local, body);
-        assert!(
-            !shared_cause(&Scan::body("publish_step_error", &local)),
-            "a local CLI literal must flip"
+        let what = "a local CLI literal";
+        flips(
+            &shared_cause,
+            &scan,
+            &local,
+            what,
+            "the shared `timed_out_cause` call",
         );
+        let unshared = body.replacen(
+            "LandedWrite::Changed, seconds)",
+            "LandedWrite::Changed, 150)",
+            1,
+        );
+        let what = "a write_timed_out of a fixed budget";
+        let clause = "the shared `write_timed_out` call";
+        flips(&shared_cause, &scan, &unshared, what, clause);
+        let literal = appended("publish_step_error", &body, "let _ = \"CLI timed out\"");
+        let what = "a local CLI literal beside the shared cause";
+        let clause = "no local `CLI timed out` literal";
+        flips(&shared_cause, &scan, &literal, what, clause);
     }
 
     /// A timed-out verdict step or change-request comment gets its own may-or-may-not
@@ -7548,12 +8280,13 @@ mod attach_tests {
             ])
         );
         let pushes_untrimmed = |s: &Scan| {
-            s.methods("push").iter().any(|push| {
+            let pushed = s.methods("push").iter().any(|push| {
                 push.receiver().is_some_and(|r| r.is("fields"))
                     && push
                         .arg(0)
                         .is_some_and(|a| a.is("(\"description\", notes.to_string())"))
-            })
+            });
+            first_failing(&[(pushed, "a `fields.push` of the untrimmed description")])
         };
         let untrimmed = |src: &str| {
             pushes_untrimmed(&Scan::body(
@@ -7566,8 +8299,9 @@ mod attach_tests {
             "release_edit_fields",
             &crate::github::repo_meta::tests::wiring_body(src, "release_edit_fields"),
         );
-        assert!(
+        assert_eq!(
             pushes_untrimmed(&scan),
+            Ok(()),
             "{}: the description is not pushed untrimmed",
             scan.label()
         );
@@ -7576,7 +8310,11 @@ mod attach_tests {
             "(\"description\", notes.trim().to_string())",
             1,
         );
-        assert!(!untrimmed(&trimmed), "a trimmed description must flip");
+        assert_eq!(
+            untrimmed(&trimmed),
+            Err("a `fields.push` of the untrimmed description".into()),
+            "a trimmed description"
+        );
         assert!(release_edit_fields("", " \n ", false).is_empty());
         assert_eq!(release_edit_fields(" T ", "", false), own(&[("name", "T")]));
         assert_eq!(
@@ -7740,13 +8478,20 @@ mod attach_tests {
                 .filter(|(_, v)| v.contains("line\n"))
                 .map(|(k, v)| (*k, v.as_str()))
                 .collect();
-            holders == [("description", long.as_str())]
+            first_failing(&[(
+                holders == [("description", long.as_str())],
+                "the long text whole in `description` alone",
+            )])
         };
         let fields = edit_issue_fields("T", &long);
-        assert!(whole(&fields));
+        assert_eq!(whole(&fields), Ok(()));
         let mut cut = fields.clone();
         cut[1].1.truncate(10);
-        assert!(!whole(&cut), "a shortened text must flip");
+        assert_eq!(
+            whole(&cut),
+            Err("the long text whole in `description` alone".into()),
+            "a shortened text"
+        );
     }
 
     #[test]
@@ -7934,21 +8679,46 @@ mod attach_tests {
                 .iter()
                 .find(|(name, _)| name == "create_mr")
                 .map_or("", |(_, body)| body.as_str());
-            naming == ["lead", "create_mr"]
-                && mr.matches("UploadVerb::AfterPush").count() == 1
-                && !mr.contains("UploadVerb::Posted")
+            first_failing(&[
+                (
+                    naming == ["lead", "create_mr"],
+                    "`::AfterPush` named only in `lead` and `create_mr`",
+                ),
+                (
+                    mr.matches("UploadVerb::AfterPush").count() == 1,
+                    "one `UploadVerb::AfterPush` in `create_mr`",
+                ),
+                (
+                    !mr.contains("UploadVerb::Posted"),
+                    "no `UploadVerb::Posted` in `create_mr`",
+                ),
+            ])
         };
-        assert!(pinned(&production));
+        assert_eq!(pinned(&production), Ok(()));
+        let naming = "`::AfterPush` named only in `lead` and `create_mr`";
         let posted = production.replacen("UploadVerb::AfterPush", "UploadVerb::Posted", 1);
         assert_ne!(posted, production);
-        assert!(!pinned(&posted), "create_mr passing Posted must flip");
+        // Posted drops create_mr from the naming clause, which outranks its count.
+        let what = "create_mr passing Posted";
+        assert_eq!(pinned(&posted), Err(naming.into()), "{what}");
         let note = "staged, UploadVerb::Posted)";
         let shared = production.replacen(note, "staged, UploadVerb::AfterPush)", 1);
         assert_ne!(shared, production);
-        assert!(
-            !pinned(&shared),
-            "post_note_with_images passing it must flip"
+        let what = "post_note_with_images passing it";
+        assert_eq!(pinned(&shared), Err(naming.into()), "{what}");
+        let after_push = "UploadVerb::AfterPush";
+        let twice = production.replacen(
+            after_push,
+            "UploadVerb::AfterPush, UploadVerb::AfterPush",
+            1,
         );
+        let what = "create_mr passing AfterPush twice";
+        let clause = "one `UploadVerb::AfterPush` in `create_mr`";
+        assert_eq!(pinned(&twice), Err(clause.into()), "{what}");
+        let both = production.replacen(after_push, "UploadVerb::AfterPush, UploadVerb::Posted", 1);
+        let what = "create_mr passing Posted beside AfterPush";
+        let clause = "no `UploadVerb::Posted` in `create_mr`";
+        assert_eq!(pinned(&both), Err(clause.into()), "{what}");
     }
 
     /// The distinct functions of `production` that call the write helper, definition
@@ -7974,21 +8744,32 @@ mod attach_tests {
         let source = include_str!("gitlab.rs");
         let helper = wiring_body(source, "glab_write_fields");
         let mapped = |s: &Scan| {
-            s.reach("timed_out_write").len() == 1
-                && calls_in_order(s, &["run_glab_ex", "timed_out_write"])
+            if s.reach("timed_out_write").len() != 1 {
+                return Err("one `timed_out_write` in reach".to_string());
+            }
+            in_order(s, &["run_glab_ex", "timed_out_write"])
         };
         let helper_scan = Scan::body("glab_write_fields", &helper);
-        assert!(
+        assert_eq!(
             mapped(&helper_scan),
+            Ok(()),
             "{}: its run is not mapped once\n{helper}",
             helper_scan.label()
         );
         let deleted =
             respell_first_callee(helper_scan.label(), &helper, "timed_out_write", "mapped");
-        assert!(
-            !mapped(&Scan::body("glab_write_fields", &deleted)),
-            "the delete control must flip"
+        let what = "a deleted map";
+        flips(
+            &mapped,
+            &helper_scan,
+            &deleted,
+            what,
+            "one `timed_out_write` in reach",
         );
+
+        let unrun = helper.replace("run_glab_ex(", "run_glab_other(");
+        let what = "a helper without `run_glab_ex`";
+        flips(&mapped, &helper_scan, &unrun, what, "a `run_glab_ex` call");
 
         // Kinds as data, noun included, so a caller passing another kind's noun goes red.
         let posted: Landed = ("Posted", None);
@@ -8029,16 +8810,24 @@ mod attach_tests {
             ("edit_release", release_saved, 1),
             ("update_repo_settings", settings_saved, 1),
         ];
+        // The first kind passed another number of times than its own, by name.
         let passes_only = |s: &Scan, kind: Landed, count: usize| {
-            kinds
-                .iter()
-                .all(|&k| landed_count(s, k) == if k == kind { count } else { 0 })
+            let want = |k: Landed| if k == kind { count } else { 0 };
+            match kinds.iter().find(|&&k| landed_count(s, k) != want(k)) {
+                Some(&(variant, noun)) => Err(format!(
+                    "`{variant}` ({}) passes exactly {} time(s)",
+                    noun.unwrap_or("no noun"),
+                    want((variant, noun))
+                )),
+                None => Ok(()),
+            }
         };
         for (name, kind, count) in roster {
             let body = wiring_body(source, name);
             let scan = Scan::body(name, &body);
-            assert!(
+            assert_eq!(
                 passes_only(&scan, kind, count),
+                Ok(()),
                 "{}: passes another kind or count\n{body}",
                 scan.label()
             );
@@ -8049,17 +8838,25 @@ mod attach_tests {
             &spelled(("Created", Some("merge request"))),
             1,
         );
-        assert_ne!(swapped, create_mr);
-        assert!(
-            !passes_only(&Scan::body("create_mr", &swapped), mr_created, 1),
-            "the swap control must flip"
+        let mr_scan = Scan::body("create_mr", &create_mr);
+        let check = |s: &Scan| passes_only(s, mr_created, 1);
+        flips(
+            &check,
+            &mr_scan,
+            &swapped,
+            "a swapped kind",
+            "`CreatedAfterPush` (merge request) passes exactly 1 time(s)",
         );
         let edit_mr = wiring_body(source, "edit_mr_in");
         let renamed = edit_mr.replacen(&spelled(mr_saved), &spelled(issue_saved), 1);
-        assert_ne!(renamed, edit_mr);
-        assert!(
-            !passes_only(&Scan::body("edit_mr_in", &renamed), mr_saved, 1),
-            "the noun control must flip"
+        let edit_scan = Scan::body("edit_mr_in", &edit_mr);
+        let check = |s: &Scan| passes_only(s, mr_saved, 1);
+        flips(
+            &check,
+            &edit_scan,
+            &renamed,
+            "another kind's noun",
+            "`Saved` (merge request) passes exactly 1 time(s)",
         );
         let routed = edit_mr.replacen(
             &spelled(mr_saved),
@@ -8070,10 +8867,13 @@ mod attach_tests {
             ),
             1,
         );
-        assert_ne!(routed, edit_mr);
-        assert!(
-            !passes_only(&Scan::body("edit_mr_in", &routed), mr_saved, 1),
-            "a forbidden noun in a pattern must flip"
+        let what = "a forbidden noun in a pattern";
+        flips(
+            &check,
+            &edit_scan,
+            &routed,
+            what,
+            "`Saved` (issue) passes exactly 0 time(s)",
         );
 
         // Both commit-comment arms hedge: the positioned arm's own run carries its map.
@@ -8083,14 +8883,18 @@ mod attach_tests {
                 && run.chain()[1].arg(0).is_some_and(|m| m.is(arm_map))
         };
         let both_arms = |s: &Scan| {
-            passes_only(s, posted, 2)
-                && s.calls("run_glab_ex").iter().any(|run| arm_run(&run))
-                && calls_in_order(s, &["run_glab_ex", "timed_out_write"])
+            passes_only(s, posted, 2)?;
+            if !s.calls("run_glab_ex").iter().any(|run| arm_run(&run)) {
+                return Err("the positioned arm's run carrying its own map".to_string());
+            }
+            // The arm clause above implies `in_order`'s "a `run_glab_ex` call".
+            in_order(s, &["run_glab_ex", "timed_out_write"])
         };
         let commit = wiring_body(source, "commit_comment_create");
         let scan = Scan::body("commit_comment_create", &commit);
-        assert!(
+        assert_eq!(
             both_arms(&scan),
+            Ok(()),
             "{}: an arm does not hedge\n{commit}",
             scan.label()
         );
@@ -8111,21 +8915,29 @@ mod attach_tests {
         );
         let moved = spliced(&spliced(&commit, stmt_end..stmt_end, &later), map_at, "");
         assert_ne!(moved, commit);
-        let moved = Scan::body("commit_comment_create", &moved);
+        let moved_scan = Scan::body("commit_comment_create", &moved);
         assert!(
-            passes_only(&moved, posted, 2)
-                && calls_in_order(&moved, &["run_glab_ex", "timed_out_write"]),
+            passes_only(&moved_scan, posted, 2).is_ok()
+                && calls_in_order(&moved_scan, &["run_glab_ex", "timed_out_write"]),
             "a map moved off the arm's run keeps the count and the order"
         );
-        assert!(
-            !both_arms(&moved),
-            "a map moved off the arm's run must flip"
+        let what = "a map moved off the arm's run";
+        flips(
+            &both_arms,
+            &scan,
+            &moved,
+            what,
+            "the positioned arm's run carrying its own map",
         );
         let first = scan.stmts().expect_first().at().start;
         let hedged_first = spliced(&commit, first..first, "x.timed_out_write(y); ");
-        assert!(
-            !both_arms(&Scan::body("commit_comment_create", &hedged_first)),
-            "a `timed_out_write` ahead of the run must flip"
+        let what = "a `timed_out_write` ahead of the run";
+        flips(
+            &both_arms,
+            &scan,
+            &hedged_first,
+            what,
+            "`timed_out_write` after `run_glab_ex`",
         );
 
         let production = production_text(source);
@@ -8133,9 +8945,12 @@ mod attach_tests {
         names.sort_unstable();
         assert_eq!(write_helper_callers(&production), names);
         let rogue = format!("{production}\nfn rogue() {{\n    glab_write_fields(x);\n}}\n");
-        assert_ne!(
+        let mut with_rogue = names.clone();
+        with_rogue.push("rogue");
+        with_rogue.sort_unstable();
+        assert_eq!(
             write_helper_callers(&rogue),
-            names,
+            with_rogue,
             "an unlisted caller must flip"
         );
     }
@@ -8241,11 +9056,19 @@ mod attach_tests {
         ];
         let runners = ["run_glab", "run_glab_ex", "run_glab_raw"];
         let row_ok = |s: &Scan, passed: &[Landed], hedges: usize, bare_runs: usize| {
-            both(s, "glab_write") + both(s, "timed_out_write") == hedges
-                && bare_of(s, &runners) == bare_runs
-                && kinds
-                    .iter()
-                    .all(|&k| landed_count(s, k) == passed.iter().filter(|&&p| p == k).count())
+            if both(s, "glab_write") + both(s, "timed_out_write") != hedges {
+                return Err("the row's hedged runs".to_string());
+            }
+            if bare_of(s, &runners) != bare_runs {
+                return Err("the row's bare runner calls".to_string());
+            }
+            match kinds
+                .iter()
+                .find(|&&k| landed_count(s, k) != passed.iter().filter(|&&p| p == k).count())
+            {
+                Some(&k) => Err(format!("the row's `{}` writes", spelled(k))),
+                None => Ok(()),
+            }
         };
 
         // (name, kinds it passes, hedges, bare runner calls)
@@ -8320,8 +9143,9 @@ mod attach_tests {
         for &(name, passed, hedges, bare_runs) in hedged.iter().chain(bare_rows) {
             let body = wiring_body(source, name);
             let scan = Scan::body(name, &body);
-            assert!(
+            assert_eq!(
                 row_ok(&scan, passed, hedges, bare_runs),
+                Ok(()),
                 "{}: its hedges, bare runs or kinds differ from the row\n{body}",
                 scan.label()
             );
@@ -8342,16 +9166,25 @@ mod attach_tests {
             let jumps = s
                 .nodes()
                 .filter(|n| matches!(n.kind(), Kind::Stmt | Kind::Local | Kind::Return));
-            first.is_some_and(|call| {
-                self::hedged(s.label(), call)
-                    && call.chain()[1].arg(0).is_some_and(|m| m.is(reviewer_map))
-                    && jumps.within(&call).is_empty()
-            })
+            let Some(call) = first else {
+                return Err("a `set_mr_reviewer_ids` call first in reach".to_string());
+            };
+            if !self::hedged(s.label(), call) {
+                return Err("the reviewer write hedged".to_string());
+            }
+            if !call.chain()[1].arg(0).is_some_and(|m| m.is(reviewer_map)) {
+                return Err("the reviewer map on the write's own chain".to_string());
+            }
+            if !jumps.within(&call).is_empty() {
+                return Err("no statement or return in the write's arguments".to_string());
+            }
+            Ok(())
         };
         let set_pr = wiring_body(source, "set_pr_reviewers");
         let scan = Scan::body("set_pr_reviewers", &set_pr);
-        assert!(
+        assert_eq!(
             same_statement(&scan),
+            Ok(()),
             "{}: the reviewer write is not mapped on its own chain\n{set_pr}",
             scan.label()
         );
@@ -8369,23 +9202,34 @@ mod attach_tests {
         let moved_text = spliced(&unmapped, read_back..read_back, map);
         assert_ne!(moved_text, unmapped);
         let moved = Scan::body("set_pr_reviewers", &moved_text);
-        assert!(!same_statement(&moved), "a map on the read-back must flip");
+        flips(
+            &same_statement,
+            &scan,
+            &moved_text,
+            "a map on the read-back",
+            "the reviewer write hedged",
+        );
         // A map whose closure drops the error and passes an outer `e` is no hedge.
         let outer_e = set_pr.replacen(reviewer_map, &reviewer_map.replacen("|e|", "|_|", 1), 1);
-        assert_ne!(outer_e, set_pr);
-        assert!(
-            !same_statement(&Scan::body("set_pr_reviewers", &outer_e)),
-            "a map ignoring its own error must flip"
+        flips(
+            &same_statement,
+            &scan,
+            &outer_e,
+            "a map ignoring its own error",
+            "the reviewer write hedged",
         );
         let early_exit = set_pr.replacen(
             "number, &ids)",
             "number, {\n        if ids.is_empty() {\n            return Ok(());\n        }\n        &ids\n    })",
             1,
         );
-        assert_ne!(early_exit, set_pr);
-        assert!(
-            !same_statement(&Scan::body("set_pr_reviewers", &early_exit)),
-            "a return inside the write's arguments must flip"
+        let what = "a return inside the write's arguments";
+        flips(
+            &same_statement,
+            &scan,
+            &early_exit,
+            what,
+            "no statement or return in the write's arguments",
         );
         // The first reviewer write in reach is the one read, whatever its chain.
         for early in [
@@ -8393,32 +9237,49 @@ mod attach_tests {
             "    xset_mr_reviewer_ids(repo_path",
         ] {
             let mutant = set_pr.replacen("    set_mr_reviewer_ids(repo_path", early, 1);
-            assert_ne!(mutant, set_pr);
-            assert!(
-                !same_statement(&Scan::body("set_pr_reviewers", &mutant)),
-                "set_pr_reviewers: `{early}` must flip"
+            flips(
+                &same_statement,
+                &scan,
+                &mutant,
+                &format!("`{early}`"),
+                "a `set_mr_reviewer_ids` call first in reach",
             );
         }
+        let map_arg = chain[1].arg(0).expect("the reviewer map").at();
+        let noun_map = set_pr[map_arg.clone()].replacen("Changed", "Posted", 1);
+        let noun_map = spliced(&set_pr, map_arg, &noun_map);
+        flips(
+            &same_statement,
+            &scan,
+            &noun_map,
+            "a map passing another kind",
+            "the reviewer map on the write's own chain",
+        );
         assert!(calls_in_order(
             &moved,
             &["set_mr_reviewer_ids", "timed_out_write"]
         ));
         let request = wiring_body(source, "request_changes_mr");
         let request_scan = Scan::body("request_changes_mr", &request);
+        let three_reviewer_writes = |s: &Scan| -> Result<(), String> {
+            match both(s, "set_mr_reviewer_ids") {
+                3 => Ok(()),
+                n => Err(format!("{n} `set_mr_reviewer_ids` writes, want 3")),
+            }
+        };
         assert_eq!(
-            both(&request_scan, "set_mr_reviewer_ids"),
-            3,
+            three_reviewer_writes(&request_scan),
+            Ok(()),
             "{}: the reviewer writes\n{request}",
             request_scan.label()
         );
         let added = appended("request_changes_mr", &request, "set_mr_reviewer_ids(x)");
-        assert_eq!(
-            both(
-                &Scan::body("request_changes_mr", &added),
-                "set_mr_reviewer_ids"
-            ),
-            4,
-            "the control must count"
+        flips(
+            &three_reviewer_writes,
+            &request_scan,
+            &added,
+            "a fourth reviewer write",
+            "4 `set_mr_reviewer_ids` writes, want 3",
         );
 
         // The roster is the computed set: the hedged-before rows, this test's rows with a
@@ -8456,7 +9317,7 @@ mod attach_tests {
             .collect();
         expected.sort();
         assert_eq!(expected.len(), 71);
-        let tokens = [
+        let runners = [
             "run_glab(",
             "run_glab_ex(",
             "run_glab_raw(",
@@ -8467,53 +9328,119 @@ mod attach_tests {
             "glab_write_fields(",
             "glab_write(",
         ];
-        assert_eq!(write_fns(&production, &tokens), expected);
+        assert_eq!(write_fns(&production, &runners), expected);
         let rogue = format!(
             "{production}\nfn rogue() {{\n    run_glab(x, &[\"api\", \"--method\", \"POST\"]);\n}}\n"
         );
-        assert_ne!(
-            write_fns(&rogue, &tokens),
-            expected,
+        let mut with_rogue = expected.clone();
+        with_rogue.push("rogue".to_string());
+        with_rogue.sort();
+        assert_eq!(
+            write_fns(&rogue, &runners),
+            with_rogue,
             "an unlisted write must flip"
         );
-        let blind: Vec<&str> = tokens
+        let blind: Vec<&str> = runners
             .iter()
             .copied()
             .filter(|t| *t != "glab_write(")
             .collect();
-        assert_ne!(
+        // The routes left are those that also reach a runner token.
+        let without_helper = [
+            "add_member",
+            "comment_issue",
+            "comment_mr",
+            "commit_comment_create",
+            "commit_comment_edit",
+            "create_hook",
+            "create_issue_in",
+            "create_mr",
+            "create_release",
+            "delete_release_asset",
+            "edit_issue_comment",
+            "edit_issue_in",
+            "edit_mr_comment",
+            "edit_mr_in",
+            "edit_release",
+            "fork_repo",
+            "glab_upload",
+            "merge_mr_inner",
+            "move_issue",
+            "post_note_with_images",
+            "remove_reaction",
+            "reply_thread",
+            "review_submit",
+            "run_pipeline",
+            "set_mr_reviewer_ids",
+            "set_variable",
+            "star_repo",
+            "thread_create",
+            "update_hook",
+            "update_repo_settings",
+        ];
+        assert_eq!(
             write_fns(&production, &blind),
-            expected,
+            without_helper,
             "a token set without the helper must flip"
         );
 
         // The helper maps its one run once.
         let helper = wiring_body(source, "glab_write");
         let mapped = |s: &Scan| {
-            both(s, "run_glab") == 1
-                && both(s, "timed_out_write") == 1
-                && calls_in_order(s, &["run_glab", "timed_out_write"])
+            first_failing(&[
+                (both(s, "run_glab") == 1, "one `run_glab` call"),
+                (
+                    both(s, "timed_out_write") == 1,
+                    "one `timed_out_write` call",
+                ),
+            ])?;
+            // Its "a `timed_out_write` call" is implied by the count clause before it.
+            in_order(s, &["run_glab", "timed_out_write"])
         };
         let helper_scan = Scan::body("glab_write", &helper);
-        assert!(
+        assert_eq!(
             mapped(&helper_scan),
+            Ok(()),
             "{}: its run is not mapped once\n{helper}",
             helper_scan.label()
         );
         let unmapped =
             respell_first_callee(helper_scan.label(), &helper, "timed_out_write", "mapped");
-        assert!(
-            !mapped(&Scan::body("glab_write", &unmapped)),
-            "a deleted helper map must flip"
+        flips(
+            &mapped,
+            &helper_scan,
+            &unmapped,
+            "a deleted helper map",
+            "one `timed_out_write` call",
         );
         let method = appended("glab_write", &helper, "x.run_glab(y)");
-        assert!(
-            !mapped(&Scan::body("glab_write", &method)),
-            "a method-call run must count"
+        flips(
+            &mapped,
+            &helper_scan,
+            &method,
+            "a method-call run",
+            "one `run_glab` call",
+        );
+        let reordered = prepended("glab_write", &unmapped, "crate::forge::timed_out_write(x);");
+        flips(
+            &mapped,
+            &helper_scan,
+            &reordered,
+            "a map ahead of the run",
+            "`timed_out_write` after `run_glab`",
+        );
+        let method_only = helper.replacen("    run_glab(Some", "    x.run_glab(Some", 1);
+        flips(
+            &mapped,
+            &helper_scan,
+            &method_only,
+            "a method-form run alone",
+            "a `run_glab` call",
         );
         let longer = appended("glab_write", &helper, "xrun_glab(y)");
-        assert!(
+        assert_eq!(
             mapped(&Scan::body("glab_write", &longer)),
+            Ok(()),
             "a longer name is another fn"
         );
 
@@ -8525,30 +9452,59 @@ mod attach_tests {
                 .find(|row| row.0 == name)
                 .unwrap()
         };
-        let mutant_flips = |name: &str, mutated: String| {
+        let row_flips = |name: &str, mutated: String, what: &str, clause: &str| {
             let (_, passed, hedges, bare_runs) = row(name);
-            assert_ne!(mutated, wiring_body(source, name), "{name}: the mutant");
-            !row_ok(&Scan::body(name, &mutated), passed, hedges, bare_runs)
+            let body = wiring_body(source, name);
+            let check = |s: &Scan| row_ok(s, passed, hedges, bare_runs);
+            flips(&check, &Scan::body(name, &body), &mutated, what, clause);
         };
-        let flips = |name: &str, from: &str, to: &str| {
-            mutant_flips(name, wiring_body(source, name).replacen(from, to, 1))
+        let replaced = |name: &str, from: &str, to: &str, what: &str, clause: &str| {
+            row_flips(
+                name,
+                wiring_body(source, name).replacen(from, to, 1),
+                what,
+                clause,
+            );
         };
-        assert!(
-            flips("retry_run", "glab_write(", "run_glab("),
-            "a reverted write"
+        replaced(
+            "retry_run",
+            "glab_write(",
+            "run_glab(",
+            "a reverted write",
+            "the row's hedged runs",
         );
-        assert!(
-            flips("fork_repo", &spelled(fork), &spelled(pipeline)),
-            "a swapped noun"
+        let retry = wiring_body(source, "retry_run");
+        let bare_run = appended("retry_run", &retry, "run_glab(x, &[])");
+        row_flips(
+            "retry_run",
+            bare_run,
+            "an added bare run",
+            "the row's bare runner calls",
         );
-        assert!(
-            flips("set_mr_reviewer_ids", "run_glab(", "glab_write("),
-            "a hedged reviewer helper"
+        let (fork_kind, pipeline_kind) = (spelled(fork), spelled(pipeline));
+        replaced(
+            "fork_repo",
+            &fork_kind,
+            &pipeline_kind,
+            "a swapped noun",
+            "the row's `LandedWrite::Created(\"fork\")` writes",
+        );
+        let what = "a hedged reviewer helper";
+        replaced(
+            "set_mr_reviewer_ids",
+            "run_glab(",
+            "glab_write(",
+            what,
+            "the row's hedged runs",
         );
         let review = ["review", "submit"].join("_");
-        assert!(
-            flips(&review, "run_glab(", "glab_write("),
-            "a hedged review publish"
+        let what = "a hedged review publish";
+        replaced(
+            &review,
+            "run_glab(",
+            "glab_write(",
+            what,
+            "the row's hedged runs",
         );
         let submit = wiring_body(source, &review);
         let publish = Scan::body(&review, &submit)
@@ -8556,14 +9512,17 @@ mod attach_tests {
             .expect_first()
             .at();
         let wrapped = format!("timed_out_write({})", &submit[publish.clone()]);
-        assert!(
-            mutant_flips(&review, spliced(&submit, publish, &wrapped)),
-            "a mapped review publish"
+        let mapped_publish = spliced(&submit, publish, &wrapped);
+        row_flips(
+            &review,
+            mapped_publish,
+            "a mapped review publish",
+            "the row's hedged runs",
         );
 
         // Rows with a bare run beside the hedged one: the hedge sits on the write. A read
         // comes first and stays on `run_glab`, the write follows on `glab_write`.
-        let read_first = |s: &Scan| calls_in_order(s, &["run_glab", "glab_write"]);
+        let read_first = |s: &Scan| in_order(s, &["run_glab", "glab_write"]);
         for name in [
             "move_issue",
             "remove_reaction",
@@ -8571,29 +9530,57 @@ mod attach_tests {
             "add_member",
         ] {
             let body = wiring_body(source, name);
-            assert!(
-                read_first(&Scan::body(name, &body)),
+            let scan = Scan::body(name, &body);
+            assert_eq!(
+                read_first(&scan),
+                Ok(()),
                 "{name}: the read does not come first\n{body}"
             );
-            let swapped = Scan::body(name, &swap_first(&body, "run_glab(", "glab_write("));
-            assert!(row_ok(&swapped, &[changed], 1, 1), "{name}: counts hold");
-            assert!(!read_first(&swapped), "{name}: a hedged read must flip");
+            let swapped_text = swap_first(&body, "run_glab(", "glab_write(");
+            let swapped = Scan::body(name, &swapped_text);
+            assert_eq!(
+                row_ok(&swapped, &[changed], 1, 1),
+                Ok(()),
+                "{name}: counts hold"
+            );
+            flips(
+                &read_first,
+                &scan,
+                &swapped_text,
+                "a hedged read",
+                "`glab_write` after `run_glab`",
+            );
         }
         // The merge's map follows its stdin-body run; the attribute PUT ahead of it stays bare.
         let merge_map = "|e| crate::forge::timed_out_write(e, \"GitLab\", LandedWrite::Changed)";
         let merge_mapped = |s: &Scan| {
-            bare_of(s, &["run_glab"]) == 1
-                && bare_of(s, &["run_glab_ex", "run_glab_raw"]) == 0
-                && calls_in_order(s, &["run_glab_ex", "timed_out_write"])
-                && s.calls("run_glab_ex").first().is_some_and(|run| {
-                    starts_chain(run, &["await", "map_err"])
-                        && run.chain()[1].arg(0).is_some_and(|m| m.is(merge_map))
-                })
+            first_failing(&[
+                (bare_of(s, &["run_glab"]) == 1, "one bare `run_glab`"),
+                (
+                    bare_of(s, &["run_glab_ex", "run_glab_raw"]) == 0,
+                    "no bare `run_glab_ex` or `run_glab_raw`",
+                ),
+            ])?;
+            // Its "a `timed_out_write` call" is implied by the bare-run clause: an unmapped run is bare.
+            in_order(s, &["run_glab_ex", "timed_out_write"])?;
+            // Implied by `in_order`, which reads this same first call.
+            let Some(run) = s.calls("run_glab_ex").first() else {
+                return Err("a `run_glab_ex` run".to_string());
+            };
+            // Implied by the bare-run clause: `hedged` reads this chain first.
+            if !starts_chain(run, &["await", "map_err"]) {
+                return Err("the run's chain `.await.map_err`".to_string());
+            }
+            if !run.chain()[1].arg(0).is_some_and(|m| m.is(merge_map)) {
+                return Err("the merge map on the run's own chain".to_string());
+            }
+            Ok(())
         };
         let merge = wiring_body(source, "merge_mr_inner");
         let scan = Scan::body("merge_mr_inner", &merge);
-        assert!(
+        assert_eq!(
             merge_mapped(&scan),
+            Ok(()),
             "{}: the stdin-body run is not the mapped one\n{merge}",
             scan.label()
         );
@@ -8602,42 +9589,109 @@ mod attach_tests {
         let put = scan.calls("run_glab").expect_first().chain()[0].at().end;
         assert!(put < map_at.start, "the PUT runs first");
         let unmoved = spliced(&merge, map_at.clone(), "");
-        let moved = spliced(&unmoved, put..put, &merge[map_at]);
-        let moved = Scan::body("merge_mr_inner", &moved);
-        assert!(row_ok(&moved, &[changed], 1, 1), "the counts hold");
-        assert!(!merge_mapped(&moved), "a map moved onto the PUT must flip");
+        let moved_text = spliced(&unmoved, put..put, &merge[map_at]);
+        let moved = Scan::body("merge_mr_inner", &moved_text);
+        assert_eq!(row_ok(&moved, &[changed], 1, 1), Ok(()), "the counts hold");
+        flips(
+            &merge_mapped,
+            &scan,
+            &moved_text,
+            "a map moved onto the PUT",
+            "one bare `run_glab`",
+        );
+        let other = respell_first_callee("merge_mr_inner", &merge, "run_glab_ex", "run_glab_other");
+        flips(
+            &merge_mapped,
+            &scan,
+            &other,
+            "an unrunnable stdin-body run",
+            "a `run_glab_ex` call",
+        );
+        let raw = appended("merge_mr_inner", &merge, "run_glab_raw(x)");
+        flips(
+            &merge_mapped,
+            &scan,
+            &raw,
+            "an added bare raw run",
+            "no bare `run_glab_ex` or `run_glab_raw`",
+        );
+        let ahead = prepended(
+            "merge_mr_inner",
+            &merge,
+            "crate::forge::timed_out_write(x);",
+        );
+        flips(
+            &merge_mapped,
+            &scan,
+            &ahead,
+            "a map call ahead of the run",
+            "`timed_out_write` after `run_glab_ex`",
+        );
+        let merge_arg = ex[1].arg(0).expect("the merge map").at();
+        let noun_map = merge[merge_arg.clone()].replacen("Changed", "Posted", 1);
+        let noun_map = spliced(&merge, merge_arg, &noun_map);
+        flips(
+            &merge_mapped,
+            &scan,
+            &noun_map,
+            "a map passing another kind",
+            "the merge map on the run's own chain",
+        );
 
         // The add-spent-time branch is the one that passes the time-entry kind.
         let time_kind = "if suffix == \"add_spent_time\" { LandedWrite::Created(\"time entry\") } \
                          else { LandedWrite::Changed }";
         let by_branch = |s: &Scan| {
-            s.nodes().kind(Kind::Local).iter().any(|l| {
-                l.text().starts_with(&self::tokens("let write ="))
-                    && l.pat() == Some(self::tokens("write"))
-                    && l.expr().is_some_and(|x| x.is(time_kind))
-            })
+            let locals = s.nodes().kind(Kind::Local);
+            let writes: Vec<_> = locals
+                .iter()
+                .filter(|l| l.text().starts_with(&self::tokens("let write =")))
+                .collect();
+            if writes.is_empty() {
+                return Err("a `let write =` local".to_string());
+            }
+            let binds = |l: &Node| l.pat() == Some(self::tokens("write"));
+            // Implied by the `let write =` local: its text spells the pattern.
+            if !writes.iter().any(binds) {
+                return Err("the local binding `write` alone".to_string());
+            }
+            if !writes
+                .iter()
+                .any(|l| binds(l) && l.expr().is_some_and(|x| x.is(time_kind)))
+            {
+                return Err("the kind chosen by the add-spent-time branch".to_string());
+            }
+            Ok(())
         };
         let time = wiring_body(source, "write_time");
         let time_scan = Scan::body("write_time", &time);
-        assert!(
+        assert_eq!(
             by_branch(&time_scan),
+            Ok(()),
             "{}: the kind is not chosen by the branch\n{time}",
             time_scan.label()
         );
-        let arms = Scan::body(
-            "write_time",
-            &swap_first(&time, &spelled(time_entry), &spelled(changed)),
-        );
-        assert!(
+        let arms_text = swap_first(&time, &spelled(time_entry), &spelled(changed));
+        let arms = Scan::body("write_time", &arms_text);
+        assert_eq!(
             row_ok(&arms, &[time_entry, changed], 1, 0),
+            Ok(()),
             "the counts hold"
         );
-        assert!(!by_branch(&arms), "swapped arms must flip");
+        flips(
+            &by_branch,
+            &time_scan,
+            &arms_text,
+            "swapped arms",
+            "the kind chosen by the add-spent-time branch",
+        );
         let typed = time.replacen("let write = if", "let write: LandedWrite = if", 1);
-        assert_ne!(typed, time);
-        assert!(
-            !by_branch(&Scan::body("write_time", &typed)),
-            "an annotated `let write` must flip"
+        flips(
+            &by_branch,
+            &time_scan,
+            &typed,
+            "an annotated `let write`",
+            "a `let write =` local",
         );
     }
 
@@ -8665,10 +9719,11 @@ mod attach_tests {
                         && c.expr().is_some_and(|x| x.is("mutation_result"))
                 })
             }) else {
-                return false;
+                return Err("an `if let Err(e) = mutation_result`".to_string());
             };
+            // Implied by the `if let Err(e)` clause, which found the `if` by its condition.
             let Some(cond) = failed.cond() else {
-                return false;
+                return Err("the failure branch's condition".to_string());
             };
             let unseen_before = s
                 .idents("WriteTimedOut")
@@ -8681,7 +9736,7 @@ mod attach_tests {
                 .iter()
                 .find(|g| g.is(guard))
             else {
-                return false;
+                return Err("the timeout guard in the failure branch".to_string());
             };
             // The first reset after the condition is the one read, before its chain is: a bare
             // `set_mr_reviewer_ids(..)` whose own `.await` is a `let _ =` initializer. A reset
@@ -8691,7 +9746,7 @@ mod attach_tests {
                 .filter(|c| c.at().start >= cond.at().end)
                 .first()
             else {
-                return false;
+                return Err("a reset after the failure condition".to_string());
             };
             let awaited = first.kind() == Kind::Call
                 && first.path() == "set_mr_reviewer_ids"
@@ -8702,33 +9757,52 @@ mod attach_tests {
                     && l.text().starts_with(&tokens("let _ ="))
                     && first.chain().last().map(|a| a.at()) == l.expr().map(|e| e.at())
             }) else {
-                return false;
+                return Err("the first reset's own `.await` as a `let _ =` initializer".to_string());
             };
             // The restore is a statement of the guarding `if`'s THEN block, whose condition is
             // exactly `added_viewer && <guard>`.
-            unseen_before
-                && g.at().start < r.at().start
-                && r.parent()
-                    .and_then(|block| block.parent().map(|owner| (block, owner)))
-                    .is_some_and(|(block, owner)| {
-                        owner.kind() == Kind::If
-                            && owner.body() == Some(block)
-                            && owner.cond().is_some_and(|c| {
-                                c.is(&format!("added_viewer && {guard}")) && c.rhs() == Some(g)
-                            })
-                    })
+            let in_then = r
+                .parent()
+                .and_then(|block| block.parent().map(|owner| (block, owner)))
+                .is_some_and(|(block, owner)| {
+                    owner.kind() == Kind::If
+                        && owner.body() == Some(block)
+                        && owner.cond().is_some_and(|c| {
+                            c.is(&format!("added_viewer && {guard}")) && c.rhs() == Some(g)
+                        })
+                });
+            first_failing(&[
+                (
+                    unseen_before,
+                    "no `WriteTimedOut` ahead of the failure branch",
+                ),
+                (
+                    g.at().start < r.at().start,
+                    "the guard ahead of the restore",
+                ),
+                (
+                    in_then,
+                    "the restore in the THEN block of `added_viewer && <guard>`",
+                ),
+            ])
         };
         let body = wiring_body(include_str!("gitlab.rs"), "request_changes_mr");
         let scan = Scan::body("request_changes_mr", &body);
-        assert!(
+        assert_eq!(
             guarded(&scan),
+            Ok(()),
             "{}: the restore is not guarded against a timeout\n{body}",
             scan.label()
         );
         let unguarded = body.replacen(&format!(" && {guard}"), "", 1);
-        assert_ne!(unguarded, body);
         let unguarded_scan = Scan::body("request_changes_mr", &unguarded);
-        assert!(!guarded(&unguarded_scan), "a dropped guard must flip");
+        flips(
+            &guarded,
+            &scan,
+            &unguarded,
+            "a dropped guard",
+            "the timeout guard in the failure branch",
+        );
         // An unchecked reset ahead of the guarded one, first in the failure branch.
         let opened_err = "if let Err(e) = mutation_result {";
         let extra = body.replacen(
@@ -8739,10 +9813,13 @@ mod attach_tests {
             ),
             1,
         );
-        assert_ne!(extra, body);
-        assert!(
-            !guarded(&Scan::body("request_changes_mr", &extra)),
-            "an unchecked reset ahead of the guarded one must flip"
+        let what = "an unchecked reset ahead of the guarded one";
+        flips(
+            &guarded,
+            &scan,
+            &extra,
+            what,
+            "the first reset's own `.await` as a `let _ =` initializer",
         );
         let earlier = unguarded_scan
             .nodes()
@@ -8754,9 +9831,12 @@ mod attach_tests {
             earlier.at(),
             &format!("if {guard} {{ {} }}", earlier.src()),
         );
-        assert!(
-            !guarded(&Scan::body("request_changes_mr", &moved)),
-            "a guard on the earlier restore must flip"
+        flips(
+            &guarded,
+            &scan,
+            &moved,
+            "a guard on the earlier restore",
+            "the timeout guard in the failure branch",
         );
         // The guarding condition respelled by its span and its operands' spans.
         let cond = scan
@@ -8789,22 +9869,31 @@ mod attach_tests {
             cond_is(&only_guard, rhs.src()),
             "the guard alone is a condition"
         );
-        assert!(
-            !guarded(&Scan::body("request_changes_mr", &only_guard)),
-            "the guard as the whole condition must flip"
+        let what = "the guard as the whole condition";
+        flips(
+            &guarded,
+            &scan,
+            &only_guard,
+            what,
+            "the restore in the THEN block of `added_viewer && <guard>`",
         );
         let joined = format!("{} || {}", lhs.src(), rhs.src());
         let either = spliced(&body, cond.at(), &joined);
         assert!(cond_is(&either, &joined), "the `||` join is a condition");
-        assert!(
-            !guarded(&Scan::body("request_changes_mr", &either)),
-            "the guard joined with `||` must flip"
+        flips(
+            &guarded,
+            &scan,
+            &either,
+            "the guard joined with `||`",
+            "the restore in the THEN block of `added_viewer && <guard>`",
         );
         let in_else = body.replacen(&opened, &format!("{} }} else {{", opened), 1);
-        assert_ne!(in_else, body);
-        assert!(
-            !guarded(&Scan::body("request_changes_mr", &in_else)),
-            "a restore in the else branch must flip"
+        flips(
+            &guarded,
+            &scan,
+            &in_else,
+            "a restore in the else branch",
+            "the restore in the THEN block of `added_viewer && <guard>`",
         );
         const RESET: &str =
             "let _ = set_mr_reviewer_ids(repo_path, &enc, number, &existing_ids).await;";
@@ -8838,11 +9927,47 @@ mod attach_tests {
             ),
         ] {
             let mutant = spliced(&body, at..at + RESET.len(), with);
-            assert!(
-                !guarded(&Scan::body("request_changes_mr", &mutant)),
-                "{what} must flip"
-            );
+            flips(&guarded, &scan, &mutant, what, "the first reset's own `.await` as a `let _ =` initializer");
         }
+        let bare_ahead = body.replacen(opened_err, &format!("{opened_err}\n        {RESET}"), 1);
+        let what = "a bare restore ahead of the guarded one";
+        flips(
+            &guarded,
+            &scan,
+            &bare_ahead,
+            what,
+            "the guard ahead of the restore",
+        );
+        let other_result = body.replacen(opened_err, "if let Err(e) = other_result {", 1);
+        flips(
+            &guarded,
+            &scan,
+            &other_result,
+            "a failure branch on another result",
+            "an `if let Err(e) = mutation_result`",
+        );
+        let unnamed = RESET.replacen("set_mr_reviewer_ids", "restore_reviewer_ids", 1);
+        let unnamed = spliced(&body, at..at + RESET.len(), &unnamed);
+        flips(
+            &guarded,
+            &scan,
+            &unnamed,
+            "no reset after the failure condition",
+            "a reset after the failure condition",
+        );
+        let seen = prepended(
+            "request_changes_mr",
+            &body,
+            "drop(AppError::WriteTimedOut);",
+        );
+        let what = "a `WriteTimedOut` ahead of the failure branch";
+        flips(
+            &guarded,
+            &scan,
+            &seen,
+            what,
+            "no `WriteTimedOut` ahead of the failure branch",
+        );
     }
 
     /// An upload that timed out never ran the write, so it keeps "Nothing was posted",
@@ -8864,19 +9989,37 @@ mod attach_tests {
             "{pushed:?}"
         );
         let refuses = |s: &Scan| {
-            !s.calls("upload_refusal").is_empty() && s.reach("timed_out_write").is_empty()
+            first_failing(&[
+                (
+                    !s.calls("upload_refusal").is_empty(),
+                    "an `upload_refusal` call",
+                ),
+                (
+                    s.reach("timed_out_write").is_empty(),
+                    "no `timed_out_write` in reach",
+                ),
+            ])
         };
         let upload = wiring_body(include_str!("gitlab.rs"), "glab_upload");
         let upload_scan = Scan::body("glab_upload", &upload);
-        assert!(
+        assert_eq!(
             refuses(&upload_scan),
+            Ok(()),
             "{}: a timeout is not a refusal\n{upload}",
             upload_scan.label()
         );
         let hedged = upload.replacen("upload_refusal(", "timed_out_write(", 1);
-        assert!(
-            !refuses(&Scan::body("glab_upload", &hedged)),
+        assert_eq!(
+            refuses(&Scan::body("glab_upload", &hedged)),
+            Err("an `upload_refusal` call".into()),
             "the control must flip"
+        );
+        // A hedge beside the refusal.
+        let beside = appended("glab_upload", &upload, "timed_out_write(e);");
+        assert_eq!(
+            refuses(&Scan::body("glab_upload", &beside)),
+            Err("no `timed_out_write` in reach".into()),
+            "a hedge beside the refusal must flip"
         );
     }
 
@@ -8909,17 +10052,26 @@ mod attach_tests {
     fn the_origin_check_reads_origin_uncached() {
         use crate::github::repo_meta::tests::wiring_body;
         let uncached = |s: &Scan| {
-            both(s, "run_git") == 1
-                && s.reach("git_remote_url").is_empty()
-                && s.calls("invalidate_remote_url_cache")
-                    .first()
-                    .zip(s.idents("MOVED_ORIGIN_REFUSAL").first())
-                    .is_some_and(|(drop, refusal)| drop.at().start < refusal.start)
+            first_failing(&[
+                (both(s, "run_git") == 1, "one `run_git` call"),
+                (
+                    s.reach("git_remote_url").is_empty(),
+                    "no `git_remote_url` in reach",
+                ),
+                (
+                    s.calls("invalidate_remote_url_cache")
+                        .first()
+                        .zip(s.idents("MOVED_ORIGIN_REFUSAL").first())
+                        .is_some_and(|(drop, refusal)| drop.at().start < refusal.start),
+                    "the cache dropped ahead of the refusal",
+                ),
+            ])
         };
         let body = wiring_body(include_str!("gitlab.rs"), "refuse_moved_origin");
         let origin_scan = Scan::body("refuse_moved_origin", &body);
-        assert!(
+        assert_eq!(
             uncached(&origin_scan),
+            Ok(()),
             "{}: origin is not re-read uncached\n{body}",
             origin_scan.label()
         );
@@ -8929,13 +10081,27 @@ mod attach_tests {
             1,
         );
         assert_ne!(cached, body);
-        assert!(
-            !uncached(&Scan::body("refuse_moved_origin", &cached)),
+        // Fails first on the lost `run_git`; `beside` below pins the cached read itself.
+        assert_eq!(
+            uncached(&Scan::body("refuse_moved_origin", &cached)),
+            Err("one `run_git` call".into()),
             "a cached read must flip"
         );
+        // A cached read beside the uncached one.
+        let beside = appended(
+            "refuse_moved_origin",
+            &body,
+            "crate::git::remote::git_remote_url(r, o);",
+        );
+        assert_eq!(
+            uncached(&Scan::body("refuse_moved_origin", &beside)),
+            Err("no `git_remote_url` in reach".into()),
+            "a cached read beside it must flip"
+        );
         let kept = body.replacen("invalidate_remote_url_cache(", "kept(", 1);
-        assert!(
-            !uncached(&Scan::body("refuse_moved_origin", &kept)),
+        assert_eq!(
+            uncached(&Scan::body("refuse_moved_origin", &kept)),
+            Err("the cache dropped ahead of the refusal".into()),
             "a refusal that keeps the cache must flip"
         );
     }
@@ -17080,7 +18246,9 @@ mod my_work_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{appended, spliced, tokens, Kind, Node, Scan, Seen};
+    use crate::source_scan::{
+        appended, first_failing, flips, prepended, spliced, tokens, Kind, Node, Scan, Seen,
+    };
 
     /// `body` with the statement at `from` moved to the statement boundary `to`.
     fn moved_to(body: &str, from: std::ops::Range<usize>, to: usize) -> String {
@@ -17222,28 +18390,57 @@ mod tests {
                 .is_some_and(|(argv, st)| argv.at().start >= st.at().end);
             let write_tail = tail_is(&write, "Ok(gl_issue_is_closed(&out.stdout_lossy()).ok())");
             let write_unresolved = write.reach("project_path").is_empty();
-            reads_once
-                && read_tail
-                && read_unresolved
-                && lets
-                && argv_after
-                && write_tail
-                && write_unresolved
+            first_failing(&[
+                (
+                    reads_once,
+                    "the read's one `let out = run_glab(..)` of the issue",
+                ),
+                (read_tail, "the read's tail classifying the state"),
+                (read_unresolved, "no `project_path` in the read"),
+                (lets, "`endpoint`, then `state_arg`, in the write"),
+                (
+                    argv_after,
+                    "the write's argv borrowed and handed on after `state_arg`",
+                ),
+                (write_tail, "the write's tail reporting the answer"),
+                (write_unresolved, "no `project_path` in the write"),
+            ])
         };
         assert_mutants_fail(
             &src,
             "async fn gl_issue_closed_now(",
             &[
-                ("issues/{number}", "issues/1"),
-                ("Some(repo_path),", "None,"),
+                (
+                    "issues/{number}",
+                    "issues/1",
+                    "the read's one `let out = run_glab(..)` of the issue",
+                ),
+                (
+                    "Some(repo_path),",
+                    "None,",
+                    "the read's one `let out = run_glab(..)` of the issue",
+                ),
                 (
                     "gl_issue_is_closed(&out.stdout_lossy())\n}",
                     "gl_issue_is_closed(&out.stdout_lossy()).or(Ok(false))\n}",
+                    "the read's tail classifying the state",
                 ),
                 // The run nested inside the `out` initializer, never its head.
-                ("let out = run_glab(", "let out = x + run_glab("),
-                ("let out = run_glab(", "let out = alternate::run_glab("),
-                ("let out = run_glab(", "let out: _ = run_glab("),
+                (
+                    "let out = run_glab(",
+                    "let out = x + run_glab(",
+                    "the read's one `let out = run_glab(..)` of the issue",
+                ),
+                (
+                    "let out = run_glab(",
+                    "let out = alternate::run_glab(",
+                    "the read's one `let out = run_glab(..)` of the issue",
+                ),
+                (
+                    "let out = run_glab(",
+                    "let out: _ = run_glab(",
+                    "the read's one `let out = run_glab(..)` of the issue",
+                ),
             ],
             pinned,
         );
@@ -17262,44 +18459,79 @@ mod tests {
         let borrow = |to: &str| spliced(&src, fn_at + r.start..fn_at + r.end, to);
         let commented = borrow(&format!("& /* shared */ {}", argv.src()));
         assert_ne!(commented, src);
-        assert!(
+        assert_eq!(
             pinned(&commented),
+            Ok(()),
             "a comment inside the shared borrow must hold"
         );
         // The argv handed to the write unborrowed, or borrowed mutably.
+        let clause = "the write's argv borrowed and handed on after `state_arg`";
         for (what, mutant) in [
             ("unborrowed", borrow(argv.src())),
             ("mutably borrowed", borrow(&format!("&mut {}", argv.src()))),
         ] {
             assert_ne!(mutant, src, "{what}");
-            assert!(!pinned(&mutant), "mutant passed: {what}");
+            assert_eq!(pinned(&mutant), Err(clause.to_string()), "{what}");
         }
         assert_mutants_fail(
             &src,
             "async fn set_issue_state(",
             &[
-                ("issues/{number}", "issues/1"),
+                (
+                    "issues/{number}",
+                    "issues/1",
+                    "`endpoint`, then `state_arg`, in the write",
+                ),
                 (
                     "&endpoint, \"-f\"",
                     "&format!(\"projects/{enc}/issues/1\"), \"-f\"",
+                    "the write's argv borrowed and handed on after `state_arg`",
                 ),
                 (
                     "Ok(gl_issue_is_closed(&out.stdout_lossy()).ok())",
                     "Ok(None)",
+                    "the write's tail reporting the answer",
                 ),
                 // Appended after the intact expression, so only the tail check kills it.
                 (
                     "Ok(gl_issue_is_closed(&out.stdout_lossy()).ok())\n}",
                     "Ok(gl_issue_is_closed(&out.stdout_lossy()).ok()).map(|_| None)\n}",
+                    "the write's tail reporting the answer",
                 ),
-                ("state_event={event}", "state_event=close"),
+                (
+                    "state_event={event}",
+                    "state_event=close",
+                    "`endpoint`, then `state_arg`, in the write",
+                ),
                 // The argv as the last argument of a wrapper call, not followed by the outcome.
                 (
                     "&[\"api\", \"--method\", \"PUT\", &endpoint, \"-f\", &state_arg],",
                     "std::convert::identity(&[\"api\", \"--method\", \"PUT\", &endpoint, \
                      \"-f\", &state_arg]),",
+                    "the write's argv borrowed and handed on after `state_arg`",
                 ),
             ],
+            pinned,
+        );
+        // A second project resolution in either fn.
+        assert_mutants_fail(
+            &src,
+            "async fn gl_issue_closed_now(",
+            &[(
+                "    let out = run_glab(",
+                "    let _p = project_path(repo_path);\n    let out = run_glab(",
+                "no `project_path` in the read",
+            )],
+            pinned,
+        );
+        assert_mutants_fail(
+            &src,
+            "async fn set_issue_state(",
+            &[(
+                "    Ok(gl_issue_is_closed(&out.stdout_lossy()).ok())\n}",
+                "    project_path(repo_path);\n    Ok(gl_issue_is_closed(&out.stdout_lossy()).ok())\n}",
+                "no `project_path` in the write",
+            )],
             pinned,
         );
     }
@@ -17348,7 +18580,17 @@ mod tests {
                 .len()
                 == 1;
             let tail = tail_is(&s, "Ok(IssueCloseOutcome::Closed(None))");
-            signature && ordered && closed && returns && answers && tail
+            first_failing(&[
+                (signature, "the close's signature taking no reason"),
+                (
+                    ordered,
+                    "the project, the state guard, the write, then the read-back guard",
+                ),
+                (closed, "one `Closed(`"),
+                (returns, "two `return`s"),
+                (answers, "one `answer` binding"),
+                (tail, "the tail reporting `Closed(None)`"),
+            ])
         };
         assert_mutants_fail(
             &src,
@@ -17357,30 +18599,67 @@ mod tests {
                 (
                     "Closed(None)",
                     "Closed(Some(super::CloseReason::Completed))",
+                    "the tail reporting `Closed(None)`",
                 ),
                 (
                     "number: u64) -> AppResult<IssueCloseOutcome>",
                     "number: u64, _r: u8) -> AppResult<IssueCloseOutcome>",
+                    "the close's signature taking no reason",
                 ),
-                ("return Ok(IssueCloseOutcome::AlreadyClosed);", ""),
-                ("&enc, number).await?", "&enc, 1).await?"),
-                ("\"close\").await?", "\"close\").await.unwrap_or(None)"),
-                ("if !gl_issue_closed_after(", "if gl_issue_closed_after("),
-                ("number, answer)", "number, Some(true))"),
+                (
+                    "return Ok(IssueCloseOutcome::AlreadyClosed);",
+                    "",
+                    "the project, the state guard, the write, then the read-back guard",
+                ),
+                (
+                    "&enc, number).await?",
+                    "&enc, 1).await?",
+                    "the project, the state guard, the write, then the read-back guard",
+                ),
+                (
+                    "\"close\").await?",
+                    "\"close\").await.unwrap_or(None)",
+                    "the project, the state guard, the write, then the read-back guard",
+                ),
+                (
+                    "if !gl_issue_closed_after(",
+                    "if gl_issue_closed_after(",
+                    "the project, the state guard, the write, then the read-back guard",
+                ),
+                (
+                    "number, answer)",
+                    "number, Some(true))",
+                    "the project, the state guard, the write, then the read-back guard",
+                ),
                 (
                     "if !gl_issue_closed_after(",
                     "let answer = Some(true); if !gl_issue_closed_after(",
+                    "one `answer` binding",
                 ),
                 (
                     "if !gl_issue_closed_after(",
                     "let answer = answer.or(Some(true)); if !gl_issue_closed_after(",
+                    "one `answer` binding",
                 ),
                 // A second `Closed(`, as a pattern.
                 (
                     "if !gl_issue_closed_after(",
                     "if let IssueCloseOutcome::Closed(_) = x {} if !gl_issue_closed_after(",
+                    "one `Closed(`",
                 ),
             ],
+            pinned,
+        );
+        // A third `return`, every pinned statement intact.
+        assert_mutants_fail(
+            &src,
+            "pub async fn close_issue(",
+            &[(
+                "    Ok(IssueCloseOutcome::Closed(None))\n}",
+                "    if false {\n        return Ok(IssueCloseOutcome::AlreadyClosed);\n    }\n    \
+                 Ok(IssueCloseOutcome::Closed(None))\n}",
+                "two `return`s",
+            )],
             pinned,
         );
     }
@@ -17415,28 +18694,58 @@ mod tests {
                     "Ok(IssueReopenOutcome::Reopened)",
                 ],
             );
-            returns && answers && ordered
+            first_failing(&[
+                (returns, "two `return`s"),
+                (answers, "one `answer` binding"),
+                (
+                    ordered,
+                    "the project, the state guard, the write, the read-back guard, then `Reopened`",
+                ),
+            ])
         };
         assert_mutants_fail(
             &src,
             "pub async fn reopen_issue(",
             &[
-                ("if !gl_issue_closed_now(", "if gl_issue_closed_now("),
-                ("return Ok(IssueReopenOutcome::AlreadyOpen);", ""),
-                ("\"reopen\").await?", "\"reopen\").await.unwrap_or(None)"),
-                ("if gl_issue_closed_after(", "if !gl_issue_closed_after("),
-                ("number, answer)", "number, Some(false))"),
+                (
+                    "if !gl_issue_closed_now(",
+                    "if gl_issue_closed_now(",
+                    "the project, the state guard, the write, the read-back guard, then `Reopened`",
+                ),
+                (
+                    "return Ok(IssueReopenOutcome::AlreadyOpen);",
+                    "",
+                    "two `return`s",
+                ),
+                (
+                    "\"reopen\").await?",
+                    "\"reopen\").await.unwrap_or(None)",
+                    "the project, the state guard, the write, the read-back guard, then `Reopened`",
+                ),
+                (
+                    "if gl_issue_closed_after(",
+                    "if !gl_issue_closed_after(",
+                    "the project, the state guard, the write, the read-back guard, then `Reopened`",
+                ),
+                (
+                    "number, answer)",
+                    "number, Some(false))",
+                    "the project, the state guard, the write, the read-back guard, then `Reopened`",
+                ),
                 (
                     "if gl_issue_closed_after(",
                     "let answer = Some(false); if gl_issue_closed_after(",
+                    "one `answer` binding",
                 ),
                 (
                     "if gl_issue_closed_after(",
                     "let answer = answer.or(Some(false)); if gl_issue_closed_after(",
+                    "one `answer` binding",
                 ),
                 (
                     "let enc =",
                     "return Ok(IssueReopenOutcome::Reopened); let enc =",
+                    "two `return`s",
                 ),
             ],
             pinned,
@@ -17450,30 +18759,38 @@ mod tests {
         use crate::github::issue::tests::{assert_mutants_fail, flat_body};
         let src = gitlab_rs_source();
         let pinned = |src: &str| {
-            flat_body(src, "gl_issue_closed_after")
+            let held = flat_body(src, "gl_issue_closed_after")
                 == "fn gl_issue_closed_after( repo_path: &str, enc: &str, number: u64, \
                     answer: Option<bool>, ) -> AppResult<bool> { match answer { \
                     Some(closed) => Ok(closed), \
                     None => gl_issue_closed_now(repo_path, enc, number) .await \
-                    .map_err(|_| crate::forge::saved_reply_unreadable(\"GitLab\", AppError::Glab)), }"
+                    .map_err(|_| crate::forge::saved_reply_unreadable(\"GitLab\", AppError::Glab)), }";
+            first_failing(&[(held, "the body as written")])
         };
         assert_mutants_fail(
             &src,
             "async fn gl_issue_closed_after(",
             &[
-                ("Some(closed) => Ok(closed)", "Some(closed) => Ok(!closed)"),
-                ("enc, number)\n", "enc, 1)\n"),
+                (
+                    "Some(closed) => Ok(closed)",
+                    "Some(closed) => Ok(!closed)",
+                    "the body as written",
+                ),
+                ("enc, number)\n", "enc, 1)\n", "the body as written"),
                 (
                     ".await\n            .map_err(",
                     ".await\n            .or(Ok(true))\n            .map_err(",
+                    "the body as written",
                 ),
                 (
                     "None => gl_issue_closed_now",
                     "None => Ok(true), _ => gl_issue_closed_now",
+                    "the body as written",
                 ),
                 (
                     "crate::forge::saved_reply_unreadable(\"GitLab\", AppError::Glab)",
                     "AppError::Glab(\"unconfirmed\".into())",
+                    "the body as written",
                 ),
             ],
             pinned,
@@ -18300,18 +19617,13 @@ mod tests {
     /// controls run on the carved text.
     #[test]
     fn gitlab_publish_guards_precede_the_network_existing_origin() {
-        fn guards_precede(s: &Scan) -> bool {
-            let network = [
-                "current_user",
-                "run_glab",
-                "clone_credential_config",
-                "run_git_mutating_with_creds_for_branch",
-            ]
-            .iter()
-            .filter_map(|f| s.reach(f).first().map(|n| n.at().start))
-            .min();
+        fn guards_precede(s: &Scan) -> Result<(), String> {
+            let network = NETWORK
+                .iter()
+                .filter_map(|f| s.reach(f).first().map(|n| n.at().start))
+                .min();
             let Some(network) = network else {
-                return false;
+                return Err("a network call in reach".into());
             };
             let branch = s
                 .calls("publish_branch")
@@ -18336,8 +19648,21 @@ mod tests {
                         || !s.reach("unwrap_or").within(&st).is_empty()
                 })
             });
-            branch && origin && !fail_open
+            first_failing(&[
+                (branch, "`publish_branch` ahead of the network"),
+                (
+                    origin,
+                    "the origin check's `?` as its own `;` statement ahead of the network",
+                ),
+                (!fail_open, "no fail-open origin check"),
+            ])
         }
+        const NETWORK: [&str; 4] = [
+            "current_user",
+            "run_glab",
+            "clone_credential_config",
+            "run_git_mutating_with_creds_for_branch",
+        ];
         fn without(body: &str, needle: &str) -> String {
             body.lines()
                 .filter(|line| !line.contains(needle))
@@ -18358,72 +19683,98 @@ mod tests {
         let body =
             crate::github::repo_meta::tests::wiring_body(include_str!("gitlab.rs"), "publish_repo");
         let scan = Scan::body("publish_repo", &body);
-        assert!(
+        assert_eq!(
             guards_precede(&scan),
+            Ok(()),
             "{}: a local guard does not precede the network\n{body}",
             scan.label()
         );
-        let reads_inline = |s: &Scan| {
-            s.lits().iter().any(|l| {
+        let no_inline_read = |s: &Scan| {
+            let inline = s.lits().iter().any(|l| {
                 l.value()
                     .is_some_and(|v| v == "get-url" || v.contains("\"get-url\""))
-            })
+            });
+            first_failing(&[(!inline, "no inline `get-url` read")])
         };
-        assert!(
-            !reads_inline(&scan),
+        assert_eq!(
+            no_inline_read(&scan),
+            Ok(()),
             "{}: the inline origin read is gone",
             scan.label()
         );
         let inline = appended("publish_repo", &body, "drop([\"get-url\"])");
-        assert!(
-            reads_inline(&Scan::body("publish_repo", &inline)),
-            "an inline `get-url` must flip"
+        flips(
+            &no_inline_read,
+            &scan,
+            &inline,
+            "an inline `get-url`",
+            "no inline `get-url` read",
         );
         let quoted = appended(
             "publish_repo",
             &body,
             "drop(r#\"git remote \"get-url\" origin\"#)",
         );
-        assert!(
-            reads_inline(&Scan::body("publish_repo", &quoted)),
-            "a quoted `get-url` must flip"
+        flips(
+            &no_inline_read,
+            &scan,
+            &quoted,
+            "a quoted `get-url`",
+            "no inline `get-url` read",
         );
         let opened = appended(
             "publish_repo",
             &body,
             "refuse_existing_origin(repo_path).await.ok()",
         );
-        assert!(
-            !guards_precede(&Scan::body("publish_repo", &opened)),
-            "a fail-open origin check must flip"
+        flips(
+            &guards_precede,
+            &scan,
+            &opened,
+            "a fail-open origin check",
+            "no fail-open origin check",
         );
         let let_else = body.replacen(
             "crate::git::remote::refuse_existing_origin(repo_path).await?;",
             "let () = crate::git::remote::refuse_existing_origin(repo_path).await? else { return Err(x) };",
             1,
         );
-        assert_ne!(let_else, body);
-        assert!(
-            !guards_precede(&Scan::body("publish_repo", &let_else)),
-            "a let-else origin check must flip"
+        flips(
+            &guards_precede,
+            &scan,
+            &let_else,
+            "a let-else origin check",
+            "the origin check's `?` as its own `;` statement ahead of the network",
+        );
+        let offline = NETWORK.iter().fold(body.clone(), |text, f| {
+            text.replace(&format!("{f}("), &format!("{f}_offline("))
+        });
+        flips(
+            &guards_precede,
+            &scan,
+            &offline,
+            "no network call left in reach",
+            "a network call in reach",
         );
         let mutants = [
             (
                 "origin check deleted",
                 without(&body, "refuse_existing_origin("),
+                "the origin check's `?` as its own `;` statement ahead of the network",
             ),
             (
                 "origin check after current_user",
                 moved_after(&body, "refuse_existing_origin(", "current_user("),
+                "the origin check's `?` as its own `;` statement ahead of the network",
             ),
-            ("publish_branch deleted", without(&body, "publish_branch(")),
+            (
+                "publish_branch deleted",
+                without(&body, "publish_branch("),
+                "`publish_branch` ahead of the network",
+            ),
         ];
-        for (what, mutant) in mutants {
-            assert_ne!(mutant, body, "{what}: the mutation changed nothing");
-            assert!(
-                !guards_precede(&Scan::body("publish_repo", &mutant)),
-                "{what}"
-            );
+        for (what, mutant, clause) in mutants {
+            flips(&guards_precede, &scan, &mutant, what, clause);
         }
     }
 
@@ -18479,44 +19830,57 @@ mod tests {
     fn gitlab_publish_discloses_a_refusal_at_the_push() {
         use crate::github::repo_meta::tests::wiring_body;
         const MAP: &str = "gl_publish_push_error(&project_path, e)";
-        fn mapped_after_the_push(s: &Scan) -> bool {
-            s.reach("run_git_mutating_with_creds_for_branch")
-                .first()
-                .filter(|p| {
-                    p.kind() == Kind::Call && p.is_named("run_git_mutating_with_creds_for_branch")
-                })
-                .is_some_and(|push| {
-                    let names = push.chain_names();
-                    names.len() >= 2
-                        && names[0] == "await"
-                        && names[1] == "map_err"
-                        && push.chain()[1]
-                            .arg(0)
-                            .and_then(|closure| closure.body())
-                            .is_some_and(|b| b.is(MAP))
-                })
+        fn mapped_after_the_push(s: &Scan) -> Result<(), String> {
+            const PUSH: &str = "run_git_mutating_with_creds_for_branch";
+            let Some(push) = s.reach(PUSH).first() else {
+                return Err("a push in reach".into());
+            };
+            if push.kind() != Kind::Call || !push.is_named(PUSH) {
+                return Err("the first push a plain call by that name".into());
+            }
+            let names = push.chain_names();
+            if names.len() < 2 || names[0] != "await" || names[1] != "map_err" {
+                return Err("the push's chain `.await.map_err(..)`".into());
+            }
+            first_failing(&[(
+                push.chain()[1]
+                    .arg(0)
+                    .and_then(|closure| closure.body())
+                    .is_some_and(|b| b.is(MAP)),
+                "the map's closure body the disclosure call",
+            )])
         }
-        fn helper_discloses(s: &Scan) -> bool {
-            s.calls("is_publishing_refusal")
-                .iter()
-                .any(|c| c.arg(0).is_some_and(|a| a.kind() == Kind::Reference))
-                && s.lits().iter().any(|l| {
-                    l.value()
-                        .is_some_and(|v| v.contains("added as the origin remote."))
-                })
+        fn helper_discloses(s: &Scan) -> Result<(), String> {
+            first_failing(&[
+                (
+                    s.calls("is_publishing_refusal")
+                        .iter()
+                        .any(|c| c.arg(0).is_some_and(|a| a.kind() == Kind::Reference)),
+                    "an `is_publishing_refusal(&..)` call",
+                ),
+                (
+                    s.lits().iter().any(|l| {
+                        l.value()
+                            .is_some_and(|v| v.contains("added as the origin remote."))
+                    }),
+                    "a literal saying the project was added as the origin remote",
+                ),
+            ])
         }
         let source = include_str!("gitlab.rs");
         let body = wiring_body(source, "publish_repo");
         let helper = wiring_body(source, "gl_publish_push_error");
         let scan = Scan::body("publish_repo", &body);
-        assert!(
+        assert_eq!(
             mapped_after_the_push(&scan),
+            Ok(()),
             "{}: the push does not map its error\n{body}",
             scan.label()
         );
         let helper_scan = Scan::body("gl_publish_push_error", &helper);
-        assert!(
+        assert_eq!(
             helper_discloses(&helper_scan),
+            Ok(()),
             "{}: no refusal disclosure\n{helper}",
             helper_scan.label()
         );
@@ -18541,24 +19905,49 @@ mod tests {
             "crate::git::remote::xrun_git_mutating_with_creds_for_branch(",
             1,
         );
-        for (what, mutant) in [
-            ("map_err deleted", deleted),
-            ("map_err above the push", moved),
-            ("a method-form push", method),
-            ("a longer-named push", longer),
+        let chain = "the push's chain `.await.map_err(..)`";
+        let unpushed = body.replacen(push, "crate::git::remote::other_runner(", 1);
+        let remapped = body.replacen(MAP, "gl_publish_push_error(&other_path, e)", 1);
+        for (what, mutant, clause) in [
+            ("map_err deleted", deleted, chain),
+            ("map_err above the push", moved, chain),
+            (
+                "a method-form push",
+                method,
+                "the first push a plain call by that name",
+            ),
+            (
+                "a longer-named push",
+                longer,
+                "the first push a plain call by that name",
+            ),
+            ("no push", unpushed, "a push in reach"),
+            (
+                "another map",
+                remapped,
+                "the map's closure body the disclosure call",
+            ),
         ] {
             assert_ne!(mutant, body, "{what}: the mutation changed nothing");
-            assert!(
-                !mapped_after_the_push(&Scan::body("publish_repo", &mutant)),
-                "{what}"
-            );
+            flips(&mapped_after_the_push, &scan, &mutant, what, clause);
         }
         let blind = helper.replace("is_publishing_refusal(&", "matches_nothing(&");
-        assert_ne!(blind, helper, "the helper mutation changed nothing");
-        assert!(
-            !helper_discloses(&Scan::body("gl_publish_push_error", &blind)),
-            "refusal check removed"
-        );
+        let unworded = helper.replace("added as the origin remote.", "added as a remote.");
+        for (what, mutant, clause) in [
+            (
+                "refusal check removed",
+                blind,
+                "an `is_publishing_refusal(&..)` call",
+            ),
+            (
+                "the disclosure reworded",
+                unworded,
+                "a literal saying the project was added as the origin remote",
+            ),
+        ] {
+            assert_ne!(mutant, helper, "{what}: the mutation changed nothing");
+            flips(&helper_discloses, &helper_scan, &mutant, what, clause);
+        }
     }
 
     #[test]
@@ -22144,15 +23533,35 @@ mod tests {
 
         // The async constructor has no pure fold seam; both flags must stay wired
         // directly to overflow to preserve PrDetails' truncated-implies-unknown contract.
-        let constructor = include_str!("gitlab.rs")
-            .split_once("pub async fn view_pr(")
-            .unwrap()
-            .1
-            .split_once("\n}")
-            .unwrap()
-            .0;
-        assert!(constructor.contains("files_unknown: mr.overflow,"));
-        assert!(constructor.contains("files_truncated: mr.overflow,"));
+        let wired = |text: &str| -> Result<(), String> {
+            let (_, rest) = text.split_once("pub async fn view_pr(").unwrap();
+            let view = rest.split_once("\n}").unwrap().0;
+            if !view.contains("files_unknown: mr.overflow,") {
+                return Err("files_unknown wired to overflow".into());
+            }
+            if !view.contains("files_truncated: mr.overflow,") {
+                return Err("files_truncated wired to overflow".into());
+            }
+            Ok(())
+        };
+        let text = include_str!("gitlab.rs");
+        assert_eq!(wired(text), Ok(()));
+        // Each flag cut from overflow inside view_pr.
+        let (lead, rest) = text.split_once("pub async fn view_pr(").unwrap();
+        for (from, clause) in [
+            (
+                "files_unknown: mr.overflow,",
+                "files_unknown wired to overflow",
+            ),
+            (
+                "files_truncated: mr.overflow,",
+                "files_truncated wired to overflow",
+            ),
+        ] {
+            let cut = rest.replacen(from, &from.replace("mr.overflow", "false"), 1);
+            let mutant = format!("{lead}pub async fn view_pr({cut}");
+            assert_eq!(wired(&mutant), Err(clause.to_string()));
+        }
     }
 
     #[test]
@@ -22171,24 +23580,63 @@ mod tests {
 
         // The async constructor has no pure seam: the lock maps straight to `locked`,
         // and the createNote read runs only inside the locked arm.
-        let constructor = include_str!("gitlab.rs")
-            .split_once("pub async fn view_pr(")
-            .unwrap()
-            .1
-            .split_once("\n}")
-            .unwrap()
-            .0;
-        assert!(constructor.contains("locked: mr.discussion_locked,"));
-        assert!(constructor.contains("viewer_can_react: viewer_can_comment,"));
-        let locked_arm = constructor
-            .split_once("let viewer_can_comment = if mr.discussion_locked {")
-            .expect("the createNote read is gated on the lock")
-            .1
-            .split_once("} else {")
-            .unwrap()
-            .0;
-        assert!(locked_arm.contains("mr_viewer_can_note("));
-        assert_eq!(constructor.matches("mr_viewer_can_note(").count(), 1);
+        let gate = "let viewer_can_comment = if mr.discussion_locked {";
+        let wired = |text: &str| -> Result<(), String> {
+            let (_, rest) = text.split_once("pub async fn view_pr(").unwrap();
+            let view = rest.split_once("\n}").unwrap().0;
+            if !view.contains("locked: mr.discussion_locked,") {
+                return Err("locked wired to discussion_locked".into());
+            }
+            if !view.contains("viewer_can_react: viewer_can_comment,") {
+                return Err("viewer_can_react wired to viewer_can_comment".into());
+            }
+            let Some((_, arm)) = view.split_once(gate) else {
+                return Err("the createNote read gated on the lock".into());
+            };
+            if !arm
+                .split_once("} else {")
+                .unwrap()
+                .0
+                .contains("mr_viewer_can_note(")
+            {
+                return Err("the createNote read inside the locked arm".into());
+            }
+            if view.matches("mr_viewer_can_note(").count() != 1 {
+                return Err("one createNote read".into());
+            }
+            Ok(())
+        };
+        let text = include_str!("gitlab.rs");
+        assert_eq!(wired(text), Ok(()));
+        let (lead, rest) = text.split_once("pub async fn view_pr(").unwrap();
+        let twice = format!("mr_viewer_can_note(x);\n    {gate}");
+        for (from, to, clause) in [
+            (
+                "locked: mr.discussion_locked,",
+                "locked: false,",
+                "locked wired to discussion_locked",
+            ),
+            (
+                "viewer_can_react: viewer_can_comment,",
+                "viewer_can_react: true,",
+                "viewer_can_react wired to viewer_can_comment",
+            ),
+            (
+                gate,
+                "let viewer_can_comment = if true {",
+                "the createNote read gated on the lock",
+            ),
+            (
+                "mr_viewer_can_note(",
+                "other_note(",
+                "the createNote read inside the locked arm",
+            ),
+            (gate, twice.as_str(), "one createNote read"),
+        ] {
+            let cut = rest.replacen(from, to, 1);
+            let mutant = format!("{lead}pub async fn view_pr({cut}");
+            assert_eq!(wired(&mutant), Err(clause.to_string()), "{from}");
+        }
     }
 
     #[test]
@@ -22815,7 +24263,7 @@ mod tests {
 
     /// The merge body: the state guard runs as its own `?;` statement, after the
     /// project-shape read and before the attributes PUT and the merge PUT.
-    fn merge_body_guards_state_first(s: &Scan) -> bool {
+    fn merge_body_guards_state_first(s: &Scan) -> Result<(), String> {
         // A `"PUT"` read by token shape has no list neighbour to read, so its pair can't be
         // ruled out: the scan refuses it rather than skip it.
         let token_put = s.lits().iter().find(|l| {
@@ -22830,7 +24278,7 @@ mod tests {
         }
         let guards: Vec<Node> = s.reach("gl_merge_guard_outcome").iter().collect();
         let [guard] = guards.as_slice() else {
-            return false;
+            return Err("one `gl_merge_guard_outcome` call".into());
         };
         let shaped = guard.is(MR_GUARD_CALL)
             && guard.chain_names() == ["?"]
@@ -22862,12 +24310,20 @@ mod tests {
             .reach("json_body_args")
             .iter()
             .find(|c| c.args_are(&["\"PUT\"", "&endpoint"]));
-        shaped
-            && !discarded
-            && shape_first
-            && attr_put.zip(merge_put).is_some_and(|(a, m)| {
-                guard.at().start < a.at().start && guard.at().start < m.at().start
-            })
+        let puts_after = attr_put.zip(merge_put).is_some_and(|(a, m)| {
+            guard.at().start < a.at().start && guard.at().start < m.at().start
+        });
+        first_failing(&[
+            (shaped, "the guard's `?` as its own `;` statement"),
+            // Implied by the two clauses above: a `let _ =` guard is a second call or the one
+            // carrying no `?`.
+            (!discarded, "no guard discarded by `let _ =`"),
+            (shape_first, "the shape read ahead of the guard"),
+            (
+                puts_after,
+                "the guard ahead of the attributes PUT and the merge PUT",
+            ),
+        ])
     }
 
     #[test]
@@ -22877,8 +24333,9 @@ mod tests {
             "merge_mr_inner",
         );
         let scan = Scan::body("merge_mr_inner", &body);
-        assert!(
+        assert_eq!(
             merge_body_guards_state_first(&scan),
+            Ok(()),
             "{}: the state guard does not run first\n{body}",
             scan.label()
         );
@@ -22903,9 +24360,12 @@ mod tests {
             .at()
             .end;
         let discarded_try = spliced(&body, guard.clone(), &format!("let _ = {MR_GUARD_CALL}?;"));
-        assert!(
-            !merge_body_guards_state_first(&Scan::body("merge_mr_inner", &discarded_try)),
-            "a `let _ =` guard keeping its `?` must flip"
+        flips(
+            &merge_body_guards_state_first,
+            &scan,
+            &discarded_try,
+            "a `let _ =` guard keeping its `?`",
+            "the guard's `?` as its own `;` statement",
         );
         let early_put = spliced(
             &body,
@@ -22913,9 +24373,12 @@ mod tests {
             "let _ = run_glab(Some(repo_path), &[\"api\", \"--method\", &\"PUT\", &mr_endpoint], \
              GLAB_NETWORK_TIMEOUT).await;\n    ",
         );
-        assert!(
-            !merge_body_guards_state_first(&Scan::body("merge_mr_inner", &early_put)),
-            "a referenced `&\"PUT\"` attributes write ahead of the guard must flip"
+        flips(
+            &merge_body_guards_state_first,
+            &scan,
+            &early_put,
+            "a referenced `&\"PUT\"` attributes write ahead of the guard",
+            "the guard ahead of the attributes PUT and the merge PUT",
         );
         let macro_put = spliced(
             &body,
@@ -22932,38 +24395,43 @@ mod tests {
             .unwrap_or_default();
         assert!(refusal.contains("read by token shape"), "{refusal}");
         let mutants = [
-            ("removed", spliced(&body, guard.clone(), "")),
+            (
+                "removed",
+                spliced(&body, guard.clone(), ""),
+                "one `gl_merge_guard_outcome` call",
+            ),
             (
                 "before the shape read",
                 moved_to(&body, guard.clone(), shape_read),
+                "the shape read ahead of the guard",
             ),
             (
                 "after the attributes run",
                 moved_to(&body, guard.clone(), attr_run),
+                "the guard ahead of the attributes PUT and the merge PUT",
             ),
             (
                 "fail-open .ok()",
                 spliced(&body, guard.clone(), &format!("{MR_GUARD_CALL}.ok();")),
+                "the guard's `?` as its own `;` statement",
             ),
+            // Fails first on the statement clause, which implies the discard clause.
             (
                 "fail-open let _",
                 spliced(&body, guard, &format!("let _ = {MR_GUARD_CALL};")),
+                "the guard's `?` as its own `;` statement",
             ),
         ];
-        for (what, mutant) in mutants {
-            assert_ne!(mutant, body, "{what}");
-            assert!(
-                !merge_body_guards_state_first(&Scan::body("merge_mr_inner", &mutant)),
-                "{what}: {mutant}"
-            );
+        for (what, mutant, clause) in mutants {
+            flips(&merge_body_guards_state_first, &scan, &mutant, what, clause);
         }
     }
 
     /// The merge body: the project read and the slot check run before the first write,
     /// the run takes a stdin JSON body, and the message text is only ever a field value.
-    fn merge_body_checks_first(s: &Scan) -> bool {
+    fn merge_body_checks_first(s: &Scan) -> Result<(), String> {
         let Some(first_run) = s.reach("run_glab").first() else {
-            return false;
+            return Err("a `run_glab` call in reach".into());
         };
         let put = s
             .calls("json_body_args")
@@ -22989,7 +24457,15 @@ mod tests {
         ]
         .iter()
         .all(|check| check.is_some_and(|c| c.at().start < first_run.at().start));
-        put && stdin && unnamed && checks_first
+        first_failing(&[
+            (put, "the merge PUT's argv from `json_body_args`"),
+            (stdin, "the fields as the run's stdin body"),
+            (unnamed, "no message field named in the body"),
+            (
+                checks_first,
+                "the shape read, its refusal and the slot check ahead of the first run",
+            ),
+        ])
     }
 
     #[test]
@@ -22999,8 +24475,9 @@ mod tests {
             "merge_mr_inner",
         );
         let scan = Scan::body("merge_mr_inner", &body);
-        assert!(
+        assert_eq!(
             merge_body_checks_first(&scan),
+            Ok(()),
             "{}: a check follows the first write\n{body}",
             scan.label()
         );
@@ -23009,28 +24486,40 @@ mod tests {
             "&[\"api\", \"--method\", \"PUT\", &endpoint]",
             1,
         );
-        assert_ne!(respelled, body);
-        assert!(
-            !merge_body_checks_first(&Scan::body("merge_mr_inner", &respelled)),
-            "{}: a hand-built PUT argv must flip",
-            scan.label()
+        flips(
+            &merge_body_checks_first,
+            &scan,
+            &respelled,
+            "a hand-built PUT argv",
+            "the merge PUT's argv from `json_body_args`",
         );
         let no_stdin = body.replacen("Some(&glab_fields_json(&fields))", "None", 1);
-        assert_ne!(no_stdin, body);
-        assert!(
-            !merge_body_checks_first(&Scan::body("merge_mr_inner", &no_stdin)),
-            "{}: a run without the stdin body must flip",
-            scan.label()
+        flips(
+            &merge_body_checks_first,
+            &scan,
+            &no_stdin,
+            "a run without the stdin body",
+            "the fields as the run's stdin body",
+        );
+        let unrun = body.replace("run_glab(", "run_glab_unrun(");
+        flips(
+            &merge_body_checks_first,
+            &scan,
+            &unrun,
+            "no `run_glab` call",
+            "a `run_glab` call in reach",
         );
         for named in [
             "let merge_commit_message = 1",
             "drop(\"squash_commit_message\")",
         ] {
             let mutant = appended("merge_mr_inner", &body, named);
-            assert!(
-                !merge_body_checks_first(&Scan::body("merge_mr_inner", &mutant)),
-                "{}: `{named}` must flip",
-                scan.label()
+            flips(
+                &merge_body_checks_first,
+                &scan,
+                &mutant,
+                named,
+                "no message field named in the body",
             );
         }
         let slots = scan
@@ -23052,43 +24541,61 @@ mod tests {
             .at()
             .end;
         let moved = moved_to(&body, slots.at(), attr_run);
-        let moved = Scan::body("merge_mr_inner", &moved);
-        assert!(!moved.calls("run_glab").is_empty(), "{}", moved.text());
         assert!(
-            !merge_body_checks_first(&moved),
-            "{}: a slot check after the first run must flip",
-            moved.label()
+            !Scan::body("merge_mr_inner", &moved)
+                .calls("run_glab")
+                .is_empty(),
+            "{moved}"
+        );
+        flips(
+            &merge_body_checks_first,
+            &scan,
+            &moved,
+            "a slot check after the first run",
+            "the shape read, its refusal and the slot check ahead of the first run",
         );
 
-        assert!(
+        assert_eq!(
             merge_body_wires_messages(&scan),
+            Ok(()),
             "{}: the messages are not wired\n{body}",
             scan.label()
         );
-        for (from, to) in [
-            (" || messages.merge", " && messages.merge"),
+        for (from, to, clause) in [
+            (
+                " || messages.merge",
+                " && messages.merge",
+                "one `if` reading both message slots",
+            ),
             (
                 "gl_merge_commits(&shape, squash)",
                 "gl_merge_commits(&shape, true)",
+                "`gl_merge_commits(&shape, squash)` through `.map_err(merge_shape_unknown)?`",
             ),
-            (".map_err(merge_shape_unknown)", ""),
+            (
+                ".map_err(merge_shape_unknown)",
+                "",
+                "two `merge_shape_unknown` wraps",
+            ),
             (
                 "when_pipeline_succeeds, messages)",
                 "when_pipeline_succeeds, &crate::forge::MergeMessages::default())",
+                "the caller's messages in the merge fields",
             ),
         ] {
-            let mutant = body.replacen(from, to, 1);
-            assert_ne!(mutant, body, "{from}");
-            assert!(
-                !merge_body_wires_messages(&Scan::body("merge_mr_inner", &mutant)),
-                "{from}"
+            flips(
+                &merge_body_wires_messages,
+                &scan,
+                &body.replacen(from, to, 1),
+                from,
+                clause,
             );
         }
     }
 
     /// The message check reads both slots and the strategy's squash flag, wraps both
     /// reads under one lead, and the PUT's fields carry the caller's messages.
-    fn merge_body_wires_messages(s: &Scan) -> bool {
+    fn merge_body_wires_messages(s: &Scan) -> Result<(), String> {
         let both_slots = s.nodes().kind(Kind::If).iter().any(|i| {
             i.cond()
                 .is_some_and(|c| c.is("messages.squash.is_some() || messages.merge.is_some()"))
@@ -23109,7 +24616,15 @@ mod tests {
         let fields = s.calls("merge_mr_fields").iter().any(|c| {
             c.is("merge_mr_fields(squash, delete_branch, sha, when_pipeline_succeeds, messages)")
         });
-        both_slots && commits && wrapped && fields
+        first_failing(&[
+            (both_slots, "one `if` reading both message slots"),
+            (
+                commits,
+                "`gl_merge_commits(&shape, squash)` through `.map_err(merge_shape_unknown)?`",
+            ),
+            (wrapped, "two `merge_shape_unknown` wraps"),
+            (fields, "the caller's messages in the merge fields"),
+        ])
     }
 
     /// The first `let` at any depth whose whole statement is `stmt`.
@@ -23119,7 +24634,7 @@ mod tests {
 
     /// The settings read precedes the first write, and `squash` is rebound to the policy's
     /// value once, ahead of the attribute PUT's argument and the merge PUT's fields.
-    fn merge_body_sends_the_policy_squash(s: &Scan) -> bool {
+    fn merge_body_sends_the_policy_squash(s: &Scan) -> Result<(), String> {
         let read = first_local(s, "let read = project_merge_shape(repo_path, &enc).await;");
         let sent = first_local(
             s,
@@ -23140,45 +24655,90 @@ mod tests {
                 matches!(n.kind(), Kind::Local | Kind::Let) && n.pat() == Some(tokens("squash"))
             })
             .len();
-        let (Some(read), Some(sent), Some(attr), Some(put), Some(fields)) =
-            (read, sent, attr, put, fields)
-        else {
-            return false;
+        let Some(read) = read else {
+            return Err("the settings read as its own `let read`".into());
+        };
+        let Some(sent) = sent else {
+            return Err("the policy squash as its own `let squash`".into());
+        };
+        let Some(attr) = attr else {
+            return Err("the attribute argument formatted from `squash`".into());
+        };
+        let Some(put) = put else {
+            return Err("a `run_glab` call in reach".into());
+        };
+        let Some(fields) = fields else {
+            return Err("`squash` as the merge fields' first argument".into());
         };
         let start = |n: Node| n.at().start;
-        rebinds == 2
-            && start(read) < start(sent)
-            && start(sent) < start(attr)
-            && start(attr) < start(put)
-            && start(sent) < start(fields)
+        first_failing(&[
+            (rebinds == 2, "`squash` bound twice"),
+            (
+                start(read) < start(sent),
+                "the settings read ahead of the policy squash",
+            ),
+            (
+                start(sent) < start(attr),
+                "the policy squash ahead of the attribute argument",
+            ),
+            (
+                start(attr) < start(put),
+                "the attribute argument ahead of the attribute PUT",
+            ),
+            (
+                start(sent) < start(fields),
+                "the policy squash ahead of the merge fields",
+            ),
+        ])
     }
 
     /// Only a merge carrying a message refuses on a failed settings read; one without
     /// keeps the strategy's flag.
-    fn merge_body_falls_back_without_a_message(s: &Scan) -> bool {
-        s.nodes().kind(Kind::Local).iter().any(|l| {
-            l.pat() == Some(tokens("shape"))
-                && l.expr().is_some_and(|i| {
-                    i.kind() == Kind::If
-                        && {
-                            let then = i.stmts();
-                            then.iter()
-                                .any(|st| st.is("let shape = read.map_err(merge_shape_unknown)?;"))
-                                && then
-                                    .last()
-                                    .is_some_and(|t| !t.has_semi() && t.is("Some(shape)"))
-                        }
-                        && i.else_body().is_some_and(|e| {
-                            e.kind() == Kind::Block && {
-                                let stmts = e.stmts();
-                                stmts.len() == 1
-                                    && stmts
-                                        .first()
-                                        .is_some_and(|t| !t.has_semi() && t.is("read.ok()"))
-                            }
-                        })
-                })
-        })
+    fn merge_body_falls_back_without_a_message(s: &Scan) -> Result<(), String> {
+        // Each stage keeps the `let shape = if ..` locals that still hold; the first stage
+        // that empties the list names the failure.
+        let mut ifs: Vec<Node> = s
+            .nodes()
+            .kind(Kind::Local)
+            .iter()
+            .filter(|l| l.pat() == Some(tokens("shape")))
+            .filter_map(|l| l.expr())
+            .filter(|i| i.kind() == Kind::If)
+            .collect();
+        if ifs.is_empty() {
+            return Err("a `let shape = if ..` local".into());
+        }
+        ifs.retain(|i| {
+            i.stmts()
+                .iter()
+                .any(|st| st.is("let shape = read.map_err(merge_shape_unknown)?;"))
+        });
+        if ifs.is_empty() {
+            return Err("the settings refusal in the message branch".into());
+        }
+        ifs.retain(|i| {
+            i.stmts()
+                .last()
+                .is_some_and(|t| !t.has_semi() && t.is("Some(shape)"))
+        });
+        if ifs.is_empty() {
+            return Err("`Some(shape)` as the message branch's tail".into());
+        }
+        ifs.retain(|i| {
+            i.else_body().is_some_and(|e| {
+                e.kind() == Kind::Block && {
+                    let stmts = e.stmts();
+                    stmts.len() == 1
+                        && stmts
+                            .first()
+                            .is_some_and(|t| !t.has_semi() && t.is("read.ok()"))
+                }
+            })
+        });
+        if ifs.is_empty() {
+            return Err("`read.ok()` alone as the else block's tail".into());
+        }
+        Ok(())
     }
 
     #[test]
@@ -23188,13 +24748,15 @@ mod tests {
             "merge_mr_inner",
         );
         let scan = Scan::body("merge_mr_inner", &body);
-        assert!(
+        assert_eq!(
             merge_body_sends_the_policy_squash(&scan),
+            Ok(()),
             "{}: the policy squash is not what the PUTs send\n{body}",
             scan.label()
         );
-        assert!(
+        assert_eq!(
             merge_body_falls_back_without_a_message(&scan),
+            Ok(()),
             "{}: a message-less merge does not fall back\n{body}",
             scan.label()
         );
@@ -23227,10 +24789,12 @@ mod tests {
                     "format!(\"squash={}\", gl_requested_squash(strategy)?)",
                     1,
                 ),
+                "the attribute argument formatted from `squash`",
             ),
             (
                 "the policy value bound after the attribute argument",
                 moved_to(&body, sent, at("attr_squash_arg").end),
+                "the policy squash ahead of the attribute argument",
             ),
             (
                 "the merge fields take the request",
@@ -23239,14 +24803,18 @@ mod tests {
                     "merge_mr_fields(gl_requested_squash(strategy)?, delete_branch,",
                     1,
                 ),
+                "`squash` as the merge fields' first argument",
             ),
+            // Fails first on the read's order against the policy squash, which precedes the PUT.
             (
                 "the settings read after the attribute PUT",
                 moved_to(&body, at("read"), attr_run),
+                "the settings read ahead of the policy squash",
             ),
             (
                 "an annotated settings read",
                 body.replacen("let read = ", "let read: AppResult<MergeShape> = ", 1),
+                "the settings read as its own `let read`",
             ),
             (
                 "an annotated policy squash",
@@ -23255,6 +24823,7 @@ mod tests {
                     "let squash: bool = shape.map_or(",
                     1,
                 ),
+                "the policy squash as its own `let squash`",
             ),
             (
                 "an annotated attribute argument",
@@ -23263,32 +24832,88 @@ mod tests {
                     "let attr_squash_arg: String = ",
                     1,
                 ),
+                "the attribute argument formatted from `squash`",
             ),
         ];
-        for (what, mutant) in mutants {
-            assert_ne!(mutant, body, "{what}");
-            assert!(
-                !merge_body_sends_the_policy_squash(&Scan::body("merge_mr_inner", &mutant)),
-                "{what}: {mutant}"
+        for (what, mutant, clause) in mutants {
+            flips(
+                &merge_body_sends_the_policy_squash,
+                &scan,
+                &mutant,
+                what,
+                clause,
+            );
+        }
+        let added = [
+            (
+                "no `run_glab` call",
+                body.replace("run_glab(", "run_glab_unrun("),
+                "a `run_glab` call in reach",
+            ),
+            (
+                "a third `squash` binding",
+                appended("merge_mr_inner", &body, "let squash = squash;"),
+                "`squash` bound twice",
+            ),
+            (
+                "the attribute argument after the attribute PUT",
+                moved_to(&body, at("attr_squash_arg"), attr_run),
+                "the attribute argument ahead of the attribute PUT",
+            ),
+            (
+                "merge fields ahead of the policy squash",
+                prepended(
+                    "merge_mr_inner",
+                    &body,
+                    "drop(merge_mr_fields(squash, delete_branch, sha, when_pipeline_succeeds, messages));",
+                ),
+                "the policy squash ahead of the merge fields",
+            ),
+        ];
+        for (what, mutant, clause) in added {
+            flips(
+                &merge_body_sends_the_policy_squash,
+                &scan,
+                &mutant,
+                what,
+                clause,
             );
         }
         let propagates = body.replacen("read.ok()", "Some(read?)", 1);
-        assert_ne!(propagates, body);
-        assert!(
-            !merge_body_falls_back_without_a_message(&Scan::body("merge_mr_inner", &propagates)),
-            "{}: a propagated settings read must flip",
-            scan.label()
+        flips(
+            &merge_body_falls_back_without_a_message,
+            &scan,
+            &propagates,
+            "a propagated settings read",
+            "`read.ok()` alone as the else block's tail",
+        );
+        let unbound = body.replacen("let shape = if ", "let shaped = if ", 1);
+        flips(
+            &merge_body_falls_back_without_a_message,
+            &scan,
+            &unbound,
+            "no `let shape = if` local",
+            "a `let shape = if ..` local",
+        );
+        let cloned = body.replacen("Some(shape)", "Some(shape.clone())", 1);
+        flips(
+            &merge_body_falls_back_without_a_message,
+            &scan,
+            &cloned,
+            "another message-branch tail",
+            "`Some(shape)` as the message branch's tail",
         );
         let annotated = body.replacen(
             "let shape = read.map_err(",
             "let shape: MergeShape = read.map_err(",
             1,
         );
-        assert_ne!(annotated, body);
-        assert!(
-            !merge_body_falls_back_without_a_message(&Scan::body("merge_mr_inner", &annotated)),
-            "{}: an annotated settings refusal must flip",
-            scan.label()
+        flips(
+            &merge_body_falls_back_without_a_message,
+            &scan,
+            &annotated,
+            "an annotated settings refusal",
+            "the settings refusal in the message branch",
         );
     }
 
@@ -23303,25 +24928,33 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
-        let requests =
-            |s: &Scan| first_local(s, "let squash = gl_requested_squash(strategy)?;").is_some();
+        let requests = |s: &Scan| {
+            let request = first_local(s, "let squash = gl_requested_squash(strategy)?;");
+            first_failing(&[(
+                request.is_some(),
+                "`let squash = gl_requested_squash(strategy)?;`",
+            )])
+        };
         let unworded = |s: &Scan| {
-            !s.lits().iter().any(|l| {
+            let worded = s.lits().iter().any(|l| {
                 l.value()
                     .is_some_and(|v| v.contains("isn't a per-MR option"))
-            })
+            });
+            first_failing(&[(!worded, "no local per-MR refusal text")])
         };
         let source = include_str!("gitlab.rs");
         for name in ["merge_mr_inner", "mr_merge_message_defaults"] {
             let body = crate::github::repo_meta::tests::wiring_body(source, name);
             let scan = Scan::body(name, &body);
-            assert!(
+            assert_eq!(
                 requests(&scan),
+                Ok(()),
                 "{}: squash is not the one strategy check\n{body}",
                 scan.label()
             );
-            assert!(
+            assert_eq!(
                 unworded(&scan),
+                Ok(()),
                 "{}: a local strategy refusal\n{body}",
                 scan.label()
             );
@@ -23330,25 +24963,32 @@ mod tests {
                 "strategy == \"squash\"",
                 1,
             );
-            assert_ne!(inline, body);
-            assert!(
-                !requests(&Scan::body(name, &inline)),
-                "{name}: an inline strategy check must flip"
+            flips(
+                &requests,
+                &scan,
+                &inline,
+                "an inline strategy check",
+                "`let squash = gl_requested_squash(strategy)?;`",
             );
             let annotated = body.replacen(
                 "let squash = gl_requested_squash(",
                 "let squash: bool = gl_requested_squash(",
                 1,
             );
-            assert_ne!(annotated, body);
-            assert!(
-                !requests(&Scan::body(name, &annotated)),
-                "{name}: an annotated strategy check must flip"
+            flips(
+                &requests,
+                &scan,
+                &annotated,
+                "an annotated strategy check",
+                "`let squash = gl_requested_squash(strategy)?;`",
             );
             let worded = appended(name, &body, "drop(\"'rebase' isn't a per-MR option\")");
-            assert!(
-                !unworded(&Scan::body(name, &worded)),
-                "{name}: a local refusal must flip"
+            flips(
+                &unworded,
+                &scan,
+                &worded,
+                "a local refusal",
+                "no local per-MR refusal text",
             );
         }
     }
@@ -23534,7 +25174,7 @@ mod tests {
         );
         // The parsed head reaches the answer; only the fast-forward arm carries none. Err
         // names the first clause the scan fails.
-        let reads_head = |s: &Scan| -> Result<(), &'static str> {
+        let reads_head = |s: &Scan| -> Result<(), String> {
             let args = s
                 .calls("mr_defaults_args")
                 .iter()
@@ -23593,7 +25233,7 @@ mod tests {
                 (carried, "carried"),
             ] {
                 if !holds {
-                    return Err(clause);
+                    return Err(clause.to_string());
                 }
             }
             Ok(())
@@ -23606,25 +25246,29 @@ mod tests {
             "{}: the head does not reach the answer\n{body}",
             scan.label()
         );
-        for (from, to) in [
+        for (from, to, clause) in [
             (
                 "mr_defaults_args(&path, number)",
                 "mr_defaults_args(&path, 1)",
+                "args",
             ),
             (
                 "mr_defaults_outcome(run)?",
                 "mr_defaults_outcome(run).unwrap_or_default()",
+                "parsed",
             ),
-            ("Some(repo_path), &argv", "Some(repo_path), &[]"),
+            ("Some(repo_path), &argv", "Some(repo_path), &[]", "run"),
             (
                 "let (defaults, head_sha) = ",
                 "let (defaults, head_sha): (D, Option<String>) = ",
+                "parsed",
             ),
         ] {
             let mutant = body.replacen(from, to, 1);
             assert_ne!(mutant, body, "{from}");
-            assert!(
-                reads_head(&Scan::body("mr_merge_message_defaults", &mutant)).is_err(),
+            assert_eq!(
+                reads_head(&Scan::body("mr_merge_message_defaults", &mutant)),
+                Err(clause.to_string()),
                 "{from} must flip"
             );
         }
@@ -23658,7 +25302,7 @@ mod tests {
             assert_ne!(mutant, body, "{what}");
             assert_eq!(
                 reads_head(&Scan::body("mr_merge_message_defaults", &mutant)),
-                Err(clause),
+                Err(clause.to_string()),
                 "{what} must flip"
             );
         }
@@ -23701,7 +25345,7 @@ mod tests {
             assert_ne!(mutant, bound, "{what}");
             assert_eq!(
                 reads_head(&Scan::body("mr_merge_message_defaults", &mutant)),
-                Err(clause),
+                Err(clause.to_string()),
                 "{what} headless pattern must flip"
             );
         }
