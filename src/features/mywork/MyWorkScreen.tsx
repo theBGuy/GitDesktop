@@ -67,6 +67,10 @@ import {
 } from "@/lib/list-keyboard-nav";
 import { resolveAtClick } from "@/lib/local-landing/click-proof";
 import {
+  LOCAL_LANDING_BUDGET_MS,
+  withDeadline,
+} from "@/lib/local-landing/deadline";
+import {
   type LocalLandingTarget,
   openableMatches,
   openingStatus,
@@ -322,13 +326,18 @@ function navPathOf(path: string): string {
     : path;
 }
 
-/** A review clone whose origin didn't prove to be the item's repository: the
- *  item opens on the web instead, and the toast says why. */
+/** A review clone whose origin wasn't proven to be the item's repository (a
+ *  mismatch, a failed read or a spent budget alike): the item opens on the web
+ *  instead, and the toast says why once the browser opened: an opener that
+ *  fails shows only its own error. */
 function openClonedInBrowser(item: MyWorkItem, root: string) {
-  openUrl(item.url).catch(toastError);
-  toast.error(
-    `The clone at ${root} doesn't match ${item.repoFullName}, so ${myWorkRef(item)} opened in your browser.`,
-  );
+  openUrl(item.url)
+    .then(() => {
+      toast.error(
+        `GitDesktop couldn't confirm that the clone at ${root} is ${item.repoFullName}, so ${myWorkRef(item)} opened in your browser.`,
+      );
+    })
+    .catch(toastError);
 }
 
 /** Why a row opens in the browser, after "Opens on <host> — ". */
@@ -418,9 +427,20 @@ async function openClonedPr(
   const gen = bumpOpenGen();
   const claimed = claimRepoOpen();
   const superseded = () => gen !== openGen || !claimed();
-  try {
-    await validateRepo(info.root);
-  } catch (e) {
+  // One budget for the folder check and the origin proof: a stalled check
+  // spends it and the pull request opens in the browser.
+  const deadline = Date.now() + LOCAL_LANDING_BUDGET_MS;
+  const checked = await withDeadline<{ error: unknown } | "valid" | null>(
+    validateRepo(info.root).then(
+      () => "valid" as const,
+      (error: unknown) => ({ error }),
+    ),
+    deadline,
+    null,
+  );
+  if (superseded()) return;
+  if (checked !== null && checked !== "valid") {
+    const e = checked.error;
     if (isAppError(e) && e.kind === "notARepo") {
       toast.error(`${info.root} is no longer a git repository.`);
     } else {
@@ -428,8 +448,9 @@ async function openClonedPr(
     }
     return;
   }
-  if (superseded()) return;
-  const proved = await originProven(landingTarget(item), info.root);
+  const proved =
+    checked === "valid" &&
+    (await originProven(landingTarget(item), info.root, deadline));
   if (superseded()) return;
   if (!proved) {
     openClonedInBrowser(item, info.root);
@@ -477,11 +498,13 @@ function openRowContextMenu(url: string): void {
  * GitHub, GitLab and Bitbucket, newest first, without switching repositories to
  * find them. Each forge loads on its own, so a provider you aren't signed in to
  * (or one that is down) never decides what the others can show.
- * Read-only: Enter (or a click) navigates, to the repo when it's cloned locally
- * (a fork clone counts through its `upstream` remote) and to the browser when it
- * isn't, except a pull request with no clone, which offers one ("Clone to
- * review"). Palette-reachable and launched from the
- * Welcome screen; Back / Esc return to the previous view.
+ * Changes nothing while browsing: Enter (or a click) opens the item. A matching
+ * recent repository (a fork clone counts through its `upstream` remote) is a
+ * candidate, and the click-time proof decides whether the item opens there or
+ * in the browser. With no match it opens in the browser, except a pull request,
+ * which offers a clone ("Clone to review"), even when a checkout that was never
+ * added sits on disk. Palette-reachable and
+ * launched from the Welcome screen; Back / Esc return to the previous view.
  */
 export function MyWorkScreen() {
   const closeMyWork = useUiStore((s) => s.closeMyWork);
@@ -851,7 +874,7 @@ export function MyWorkScreen() {
   function closeCloneOffer() {
     if (cloneOffer !== null) {
       const key = reviewCloneKey(cloneOffer);
-      if (clonesInFlight.has(key)) setHeldThroughExit(cloneOffer);
+      if (isReviewCloneInFlight(key)) setHeldThroughExit(cloneOffer);
       dismissReviewClone(key);
     }
     setCloneOffer(null);
@@ -893,6 +916,7 @@ export function MyWorkScreen() {
         item.provider,
         CLONE_HOST[item.provider](item),
         item.repoFullName,
+        urlAuthority(item.url) ?? undefined,
       );
       const clonedPath = await forgeClone(
         item.provider,

@@ -131,18 +131,16 @@ async function originMatches(
   );
 }
 
-/** {@link originMatches} under a fresh budget, for a checkout the open made
- *  itself (a review clone): its origin is the item's repository, or the open
- *  takes the browser. */
+/** {@link originMatches} for a checkout the open made itself (a review clone):
+ *  its origin is the item's repository, or the open takes the browser. Under
+ *  the caller's `deadline` when its other reads spend from the same budget, a
+ *  fresh budget otherwise. */
 export function originProven(
   target: LocalLandingTarget,
   repoPath: string,
+  deadline: number = Date.now() + LOCAL_LANDING_BUDGET_MS,
 ): Promise<boolean> {
-  return originMatches(
-    target,
-    repoPath,
-    Date.now() + LOCAL_LANDING_BUDGET_MS,
-  ).catch(() => false);
+  return originMatches(target, repoPath, deadline).catch(() => false);
 }
 
 /** Whether a fork clone at `repoPath` reaches the target as its parent: its
@@ -296,7 +294,11 @@ async function branchWorktreeOf(
 }
 
 /** Never rejects. `candidates` is the caller's `openableMatches(...)` result,
- *  in recents order. */
+ *  in the order to prove them: origin-side matches first, then fork clones,
+ *  each in recents order, except that `resolveAtClick` moves the fork clone
+ *  its re-read landed to the front. Callers re-read only a cannot-land
+ *  verdict, which no origin-side match yields, so that move reorders fork
+ *  clones alone. */
 export async function resolveLocalLanding(
   target: LocalLandingTarget,
   candidates: readonly LocalMatch[],
@@ -372,8 +374,6 @@ async function resolveLanding(
     [],
   );
   if (superseded()) return { kind: "superseded" };
-  // The main-workspace fallback is resolved before the optional network leg can
-  // spend the budget, so landing there never depends on the head-ref read.
   const mainPath = mainWorktreeOf(worktrees, proven.path);
   // Proving a head matters only when a branch-bearing checkout sits somewhere
   // other than the fallback; otherwise every outcome is the path already held.
@@ -381,11 +381,39 @@ async function resolveLanding(
   const lookupCanMove = worktrees.some(
     (w) => w.branch !== "" && normPath(w.path) !== normPath(fallbackPath),
   );
-  let landing: { path: string; name: string } | null = null;
+  // A move off the proven checkout (its main workspace, a worktree) lands only
+  // where the same side's proof holds too: a linked worktree can carry its own
+  // remotes config. On the upstream side the move's origin must also be the
+  // proven head repository, the fork a local branch of this clone pushes to;
+  // an unread one (empty) names no fork, so it proves no move.
+  const moveHolds = async (path: string): Promise<boolean> => {
+    if (side !== "upstream") return originMatches(target, path, deadline);
+    if (found.headRepo === "") return false;
+    const moved = await upstreamMatches(target, path, deadline);
+    return moved?.toLowerCase() === found.headRepo.toLowerCase();
+  };
+  type Landing = { path: string; name: string; holds: Promise<boolean> };
+  // A move's proof starts once its checkout validates, beside any later leg,
+  // so the main-workspace move's proof doesn't wait behind the head-ref read;
+  // only the selected move's proof is awaited. Awaited at the end unless the
+  // open retires first; the `catch` only marks a rejection handled in the
+  // meantime.
+  const moveTo = (to: { path: string; name: string }): Landing => {
+    if (normPath(to.path) === normPath(proven.path)) {
+      return { ...to, holds: Promise.resolve(true) };
+    }
+    const holds = moveHolds(to.path);
+    holds.catch(() => undefined);
+    return { ...to, holds };
+  };
+  let landing: Landing | null = null;
   if (mainPath) {
-    landing = await resolveTarget(mainPath, deadline);
+    const main = await resolveTarget(mainPath, deadline);
     if (superseded()) return { kind: "superseded" };
-    if (landing) opts.onLandingPath?.(landing.path);
+    if (main) {
+      landing = moveTo(main);
+      opts.onLandingPath?.(main.path);
+    }
   }
   if (lookupCanMove && target.isPullRequest && opts.preferWorktree) {
     // `providerAgrees` already dropped candidates whose stored provider
@@ -408,19 +436,18 @@ async function resolveLanding(
       if (superseded()) return { kind: "superseded" };
       // A branch that won't validate keeps whatever landing is already held.
       if (branchTarget) {
-        landing = branchTarget;
+        // The head in the main workspace reuses the proof already running.
+        landing =
+          landing && normPath(landing.path) === normPath(branchTarget.path)
+            ? { ...branchTarget, holds: landing.holds }
+            : moveTo(branchTarget);
         opts.onLandingPath?.(branchTarget.path);
       }
     }
   }
-  // A move off the proven checkout (its main workspace, a worktree) lands only
-  // where the same side's proof holds too: a linked worktree can carry its own
-  // remotes config. A failed or late proof keeps the proven checkout.
+  // A failed or late proof keeps the proven checkout.
   if (landing && normPath(landing.path) !== normPath(proven.path)) {
-    const holds =
-      side === "upstream"
-        ? (await upstreamMatches(target, landing.path, deadline)) !== null
-        : await originMatches(target, landing.path, deadline);
+    const holds = await landing.holds;
     if (superseded()) return { kind: "superseded" };
     if (!holds) landing = null;
   }

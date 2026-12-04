@@ -1,6 +1,6 @@
 import { useSelector } from "@tanstack/react-store";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { type ComponentProps, useEffectEvent } from "react";
+import { type ComponentProps, useEffectEvent, useState } from "react";
 import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
 import {
@@ -123,6 +123,12 @@ export function ExploreCloneDialog({
     );
   });
   const open = target !== null;
+  // The last target shown, for display only: closing nulls `target` at once,
+  // and the title and destination line must hold through the exit fade. The
+  // submit reads the live target.
+  const [shownTarget, setShownTarget] = useState(target);
+  if (target !== null && target !== shownTarget) setShownTarget(target);
+  const display = target ?? shownTarget;
   useSeedOnOpen(open, seedOnOpen);
 
   const values = useSelector(form.store, (s) => s.values);
@@ -152,7 +158,7 @@ export function ExploreCloneDialog({
         >
           <DialogHeader>
             <DialogTitle className="pr-8">
-              {review ? "Clone to review" : `Clone ${target?.name ?? ""}`}
+              {review ? "Clone to review" : `Clone ${display?.name ?? ""}`}
             </DialogTitle>
             {review && (
               <p className="flex min-w-0 gap-1 text-xs">
@@ -171,9 +177,12 @@ export function ExploreCloneDialog({
                 </span>
               </p>
             )}
+            {/* Only the review address is HTTPS by construction: Explore clones the
+                row's own clone URL, which a self-managed GitLab may serve over HTTP. */}
             <DialogDescription>
-              Choose a folder to clone into. Clones over HTTPS or SSH using your
-              system git credentials.
+              {review
+                ? "Choose a folder to clone into. Uses the repository's HTTPS clone address."
+                : "Choose a folder to clone into."}
             </DialogDescription>
           </DialogHeader>
 
@@ -199,14 +208,14 @@ export function ExploreCloneDialog({
                 Choose…
               </Button>
             </div>
-            {values.destination.trim() && target && (
+            {values.destination.trim() && display && (
               // gap-1, not a trailing label space — flex line boxes trim those.
               <p className="flex min-w-0 gap-1 text-[11px] text-muted-foreground">
                 <span className="shrink-0">Clones into</span>
                 <PathText
                   path={`${values.destination.trim().replace(/[\\/]$/, "")}${
                     values.destination.includes("/") ? "/" : "\\"
-                  }${target.name}`}
+                  }${display.name}`}
                   className="font-mono"
                 />
               </p>

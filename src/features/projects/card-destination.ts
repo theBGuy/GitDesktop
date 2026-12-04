@@ -1,7 +1,11 @@
 /**
  * Where a Projects board card's issue or pull request opens, and what its menu
  * rows say. Pure: no React, no store, no IPC, so the labels and the open read
- * one classification and cannot promise a destination the open won't use.
+ * one classification. The click can still differ from the label: a card the
+ * menu sends to a clone opens on GitHub when that checkout can't be confirmed
+ * at the click, and a card the menu sends to GitHub because of a fork clone's
+ * `upstream` remote checks that remote again at the click and can open in the
+ * app.
  */
 import type {
   BoardItem,
@@ -140,12 +144,18 @@ export function cardDestination(
   return { kind: "browser" };
 }
 
-/** `https://${forgeHost}/${repoNameWithOwner}/${"issues" | "pull"}/${number}` */
+/** `https://<authority>/${repoNameWithOwner}/${"issues" | "pull"}/${number}`, on
+ *  the same authority the landing target resolves (the origin's port kept on a
+ *  port-less forge host), or the forge host as spelled when no target parses. */
 export function cardWebUrl(
   content: OpenableContent,
   forgeHost: string,
+  forgeAuthority: string | null = null,
 ): string {
-  return `https://${forgeHost}/${content.repoNameWithOwner}/${WEB_PATH[content.kind]}/${content.number}`;
+  const authority =
+    cardLandingTarget(content, forgeHost, forgeAuthority)?.authority ??
+    forgeHost;
+  return `https://${authority}/${content.repoNameWithOwner}/${WEB_PATH[content.kind]}/${content.number}`;
 }
 
 /** The primary row's words for a destination. A clone row names the card's own

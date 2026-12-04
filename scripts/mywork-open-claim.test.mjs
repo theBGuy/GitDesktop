@@ -395,9 +395,9 @@ const MUTANTS = {
       TOAST_SUPERSEDED,
       "  const superseded = () => gen !== openGen;\n",
     ),
-    "the superseded checks after the folder check and the origin proof removed": once(
-      "  }\n  if (superseded()) return;\n  const proved = await originProven(landingTarget(item), info.root);\n  if (superseded()) return;\n",
-      "  }\n  const proved = await originProven(landingTarget(item), info.root);\n",
+    "the superseded check after the origin proof removed": once(
+      "info.root, deadline));\n  if (superseded()) return;\n",
+      "info.root, deadline));\n",
     ),
     "the openPr call drops stillValid": once(
       TOAST_LAND,

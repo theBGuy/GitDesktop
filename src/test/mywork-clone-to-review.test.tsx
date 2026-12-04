@@ -19,7 +19,10 @@ import {
   it,
   vi,
 } from "vitest";
-import { ExploreCloneDialog } from "@/features/explore/ExploreCloneDialog";
+import {
+  ExploreCloneDialog,
+  type ExploreCloneTarget,
+} from "@/features/explore/ExploreCloneDialog";
 import { MyWorkScreen } from "@/features/mywork/MyWorkScreen";
 import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import { probeAndPersistVisibility } from "@/features/repository/useRepoVisibilityProbe";
@@ -31,8 +34,10 @@ import {
   validateRepo,
 } from "@/lib/git/api";
 import type { MyWorkItem, RepoInfo } from "@/lib/git/types";
+import { LOCAL_LANDING_BUDGET_MS } from "@/lib/local-landing/deadline";
 import {
   __resetReviewClonesForTests,
+  isReviewCloneInFlight,
   reviewCloneKey,
 } from "@/lib/local-landing/review-clones";
 import { lensKey } from "@/lib/repo-lens/queries";
@@ -329,6 +334,7 @@ async function startClone(input: HTMLElement) {
 describe("Clone to review", () => {
   it("a pull request with no clone opens the dialog: no browser page, no claim", async () => {
     const { input } = renderScreen();
+    const before = claimRepoOpen();
     expect(
       screen.getByRole("img", {
         name: "Not a local repository — offers to clone it for review",
@@ -336,6 +342,7 @@ describe("Clone to review", () => {
     ).toBeInTheDocument();
     press(input);
     await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(before()).toBe(true);
     expect(screen.getByText("Clone to review")).toBeInTheDocument();
     expect(screen.getByText("acme/widgets #12")).toBeInTheDocument();
     expect(screen.getByText("Add the widget", { selector: "p span" }));
@@ -396,6 +403,7 @@ describe("Clone to review", () => {
       "github",
       "github.com",
       "acme/widgets",
+      "github.com",
     );
     expect(clone).toHaveBeenCalledWith(
       "github",
@@ -422,14 +430,14 @@ describe("Clone to review", () => {
   });
 
   it("reads a GitLab subgroup's address from the forge and clones it unchanged", async () => {
-    const gitlabUrl = "git@gitlab.example.com:group/sub/app.git";
+    const gitlabUrl = "https://gitlab.example.com/group/sub/app.git";
     cloneUrl.mockResolvedValue(gitlabUrl);
     data.items = [
       pr({
         provider: "gitlab",
         host: "gitlab.example.com",
         repoFullName: "group/sub/app",
-        repoOwner: "group/sub",
+        repoOwner: "sub",
         repoName: "app",
         url: "https://gitlab.example.com/group/sub/app/-/merge_requests/12",
       }),
@@ -440,6 +448,7 @@ describe("Clone to review", () => {
       "gitlab",
       "gitlab.example.com",
       "group/sub/app",
+      "gitlab.example.com",
     );
     expect(clone).toHaveBeenCalledWith(
       "gitlab",
@@ -463,6 +472,28 @@ describe("Clone to review", () => {
       "github",
       "ghe.example.com:8443",
       "acme/widgets",
+      "ghe.example.com:8443",
+    );
+  });
+
+  it("asks a ported GitLab instance by its host, the answer held to the item's authority", async () => {
+    data.items = [
+      pr({
+        provider: "gitlab",
+        host: "gitlab.example.com",
+        repoFullName: "group/app",
+        repoOwner: "group",
+        repoName: "app",
+        url: "https://gitlab.example.com:8443/group/app/-/merge_requests/12",
+      }),
+    ];
+    const { input } = renderScreen();
+    await startClone(input);
+    expect(cloneUrl).toHaveBeenCalledWith(
+      "gitlab",
+      "gitlab.example.com",
+      "group/app",
+      "gitlab.example.com:8443",
     );
   });
 
@@ -661,9 +692,21 @@ describe("Clone to review", () => {
     expect(st().selectedPr).toBeNull();
     expect(opened).toHaveBeenCalledWith(data.items[0].url);
     expect(toast.error).toHaveBeenCalledWith(
-      expect.stringContaining(
-        `The clone at ${ROOT} doesn't match acme/widgets`,
-      ),
+      `GitDesktop couldn't confirm that the clone at ${ROOT} is acme/widgets, so #12 opened in your browser.`,
+    );
+  });
+
+  it("L6: an unconfirmed clone whose browser fails to open shows only the error", async () => {
+    origin.mockResolvedValue(ELSEWHERE);
+    const failure = new Error("no browser");
+    opened.mockRejectedValue(failure);
+    const { input } = renderScreen();
+    await startClone(input);
+    await settle();
+    expect(opened).toHaveBeenCalledWith(data.items[0].url);
+    expect(toastError).toHaveBeenCalledWith(failure);
+    expect(toast.error).not.toHaveBeenCalledWith(
+      expect.stringContaining("opened in your browser"),
     );
   });
 
@@ -711,10 +754,69 @@ describe("Clone to review", () => {
       expect(st().selectedPr).toBeNull();
       expect(opened).toHaveBeenCalledWith(data.items[0].url);
       expect(toast.error).toHaveBeenCalledWith(
-        expect.stringContaining(
-          `The clone at ${ROOT} doesn't match acme/widgets`,
-        ),
+        `GitDesktop couldn't confirm that the clone at ${ROOT} is acme/widgets, so #12 opened in your browser.`,
       );
+    });
+
+    it("a folder check that never answers lands in the browser within the budget", async () => {
+      const { action } = await finishDismissed();
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        validate.mockReturnValue(new Promise<RepoInfo>(() => undefined));
+        origin.mockClear();
+        opened.mockClear();
+        action.onClick();
+        await act(() => vi.advanceTimersByTimeAsync(LOCAL_LANDING_BUDGET_MS));
+        await settle();
+        expect(opened).toHaveBeenCalledWith(data.items[0].url);
+        expect(origin).not.toHaveBeenCalled();
+        expect(toast.error).toHaveBeenCalledWith(
+          expect.stringContaining("GitDesktop couldn't confirm"),
+        );
+        expect(st().selectedPr).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("the folder check and the origin proof spend one budget", async () => {
+      const { action } = await finishDismissed();
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        validate.mockImplementation(
+          (p) =>
+            new Promise<RepoInfo>((res) =>
+              setTimeout(() => res({ root: p, name: "widgets" }), 1000),
+            ),
+        );
+        origin.mockReturnValue(new Promise(() => undefined));
+        opened.mockClear();
+        action.onClick();
+        await act(() => vi.advanceTimersByTimeAsync(1000));
+        expect(origin).toHaveBeenCalledWith(ROOT);
+        expect(opened).not.toHaveBeenCalled();
+        await act(() =>
+          vi.advanceTimersByTimeAsync(LOCAL_LANDING_BUDGET_MS - 1000),
+        );
+        await settle();
+        expect(opened).toHaveBeenCalledWith(data.items[0].url);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("a folder failure after a newer open toasts nothing", async () => {
+      const { action } = await finishDismissed();
+      const check = deferred<RepoInfo>();
+      validate.mockReturnValue(check.promise);
+      action.onClick();
+      act(() => {
+        claimRepoOpen();
+      });
+      check.reject({ kind: "notARepo", message: "not a repo" });
+      await settle();
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(toastError).not.toHaveBeenCalled();
     });
 
     it("a pinned folder that stopped being a repository names it and goes nowhere", async () => {
@@ -761,6 +863,9 @@ describe("Clone to review: the dialog's edges", () => {
 
   it("a recents write that fails keeps the clone, lands, warns and releases the key", async () => {
     addRecent.mockRejectedValue({ kind: "io", message: "settings locked" });
+    // No recents row is written, so the row stays a clone offer and its busy
+    // mark reads the key alone.
+    persistOwners.mockResolvedValue(null);
     const { input } = renderScreen();
     await startClone(input);
     expect(toast.warning).toHaveBeenCalledWith(
@@ -770,6 +875,7 @@ describe("Clone to review: the dialog's edges", () => {
     act(() => transitions.flush());
     expect(st().repoPath).toBe(ROOT);
     expect(st().selectedPr).toEqual({ kind: "remote", id: "12" });
+    expect(isReviewCloneInFlight(reviewCloneKey(pr()))).toBe(false);
     expect(row()).not.toHaveAttribute("aria-busy", "true");
   });
 
@@ -824,20 +930,29 @@ describe("Clone to review: the dialog's edges", () => {
   });
 
   it("through the origin proof the dialog still shows the running clone", async () => {
-    const proof = deferred<Awaited<ReturnType<typeof repoOriginPath>>>();
-    origin.mockReturnValue(proof.promise);
-    const { input } = renderScreen();
-    await startClone(input);
-    expect(origin).toHaveBeenCalledWith(ROOT);
-    // Still the running clone's dialog, its submit held: no idle form offers
-    // a second clone into the same folder.
-    expect(footerClose()).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Clone and open" })).toBeNull();
-    expect(clone).toHaveBeenCalledTimes(1);
-    proof.resolve({ ...ELSEWHERE, path: "acme/widgets" });
-    await settle();
-    act(() => transitions.flush());
-    expect(st().selectedPr).toEqual({ kind: "remote", id: "12" });
+    // Fake time moves only while the event loop runs, so a stalled runner never
+    // spends the proof's budget before the proof answers.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const proof = deferred<Awaited<ReturnType<typeof repoOriginPath>>>();
+      origin.mockReturnValue(proof.promise);
+      const { input } = renderScreen();
+      await startClone(input);
+      expect(origin).toHaveBeenCalledWith(ROOT);
+      // Still the running clone's dialog, its submit held: no idle form offers
+      // a second clone into the same folder.
+      expect(footerClose()).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: /Clone and open/ }),
+      ).toHaveAttribute("aria-disabled", "true");
+      expect(clone).toHaveBeenCalledTimes(1);
+      proof.resolve({ ...ELSEWHERE, path: "acme/widgets" });
+      await settle();
+      act(() => transitions.flush());
+      expect(st().selectedPr).toEqual({ kind: "remote", id: "12" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a dismissal during the origin proof offers the landing in the toast", async () => {
@@ -914,6 +1029,21 @@ describe("Clone to review: the dialog's edges", () => {
       expect.objectContaining({ cloning: true }),
     );
   });
+
+  it("the exit keeps the title and the destination line", async () => {
+    const { input } = renderScreen();
+    press(input);
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    const frames = recordClosingFrames();
+    fireEvent.click(button("Cancel"));
+    await waitFor(() => expect(dialog()).toBeNull());
+    frames.stop();
+    expect(frames.seen.length).toBeGreaterThan(0);
+    for (const frame of frames.seen) {
+      expect(frame.text).toContain("Clone to review");
+      expect(frame.text).toContain("Clones into");
+    }
+  });
 });
 
 /**
@@ -921,7 +1051,7 @@ describe("Clone to review: the dialog's edges", () => {
  * `data-closed`): the held "cloning" footer, or the idle one.
  */
 function recordClosingFrames() {
-  const seen: { cloning: boolean; submitEnabled: boolean }[] = [];
+  const seen: { cloning: boolean; submitEnabled: boolean; text: string }[] = [];
   const observer = new MutationObserver(() => {
     const popup = dialog();
     if (!popup?.hasAttribute("data-closed")) return;
@@ -936,6 +1066,7 @@ function recordClosingFrames() {
         submit !== undefined &&
         !submit.disabled &&
         submit.getAttribute("aria-disabled") !== "true",
+      text: popup.textContent ?? "",
     });
   });
   observer.observe(document.body, {
@@ -983,5 +1114,27 @@ describe("Explore's clone dialog without a review", () => {
     await settle();
     expect(toastError).toHaveBeenCalledWith(failure);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("its exit keeps the repository's name and the destination line", async () => {
+    const tree = (target: ExploreCloneTarget | null) => (
+      <QueryClientProvider client={queryClient}>
+        <ExploreCloneDialog target={target} onOpenChange={vi.fn()} />
+      </QueryClientProvider>
+    );
+    queryClient = new QueryClient();
+    const view = render(
+      tree({ provider: "github", cloneUrl: URL_, name: "widgets" }),
+    );
+    await waitFor(() => expect(screen.getByText("Clones into")).toBeTruthy());
+    const frames = recordClosingFrames();
+    view.rerender(tree(null));
+    await waitFor(() => expect(dialog()).toBeNull());
+    frames.stop();
+    expect(frames.seen.length).toBeGreaterThan(0);
+    for (const frame of frames.seen) {
+      expect(frame.text).toContain("Clone widgets");
+      expect(frame.text).toContain("Clones into");
+    }
   });
 });

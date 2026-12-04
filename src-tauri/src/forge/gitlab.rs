@@ -17662,12 +17662,13 @@ pub async fn search_repos(query: &str, sort: &str, page: u32) -> AppResult<Forge
     })
 }
 
-/// The https clone address GitLab reports for the project `full_path` on `host`,
-/// mapped through Explore's row mapper so it is the value Explore's rows carry.
-/// `host` is the spelling the caller's own read addressed; one glab cannot address
-/// (a port, a leading `-`, an unsafe character) refuses before any spawn, as does a
-/// malformed path.
-pub async fn repo_clone_url(host: &str, full_path: &str) -> AppResult<String> {
+/// The https clone address GitLab reports for the project `full_path`, mapped through
+/// Explore's row mapper so it is the value Explore's rows carry. `host` routes glab: the
+/// spelling the caller's own read addressed, bare because glab rejects a port; one glab
+/// cannot address (a port, a leading `-`, an unsafe character) refuses before any spawn,
+/// as does a malformed path. The answer is verified on `authority`, the project's own
+/// web authority, which may carry a port `host` lacks.
+pub async fn repo_clone_url(host: &str, full_path: &str, authority: &str) -> AppResult<String> {
     clone_url_target(host, full_path)?;
     let endpoint = format!("projects/{}", encode_project(full_path));
     let out = run_glab_api_for_host(host, &[&endpoint], GLAB_NETWORK_TIMEOUT).await?;
@@ -17677,7 +17678,7 @@ pub async fn repo_clone_url(host: &str, full_path: &str) -> AppResult<String> {
             format!("could not parse the GitLab project: {e}"),
         )
     })?;
-    clone_url_from_project_value(&value, host, full_path)
+    clone_url_from_project_value(&value, authority, full_path)
 }
 
 /// The argv-safety gate of [`repo_clone_url`]: an addressable host and a
@@ -17698,12 +17699,12 @@ fn clone_url_target(host: &str, full_path: &str) -> AppResult<()> {
 }
 
 /// A project object's clone address, only once its `path_with_namespace` is
-/// `full_path` and its `web_url` is on `host` (`crate::forge::verified_clone_url`), or
-/// an `Err`: the caller clones exactly what the forge reported for the project it
-/// asked for. Pure.
+/// `full_path`, its `web_url` is on `authority`, and the address itself is on that
+/// authority at that path (`crate::forge::verified_clone_url`), or an `Err`: the caller
+/// clones exactly what the forge reported for the project it asked for. Pure.
 fn clone_url_from_project_value(
     value: &serde_json::Value,
-    host: &str,
+    authority: &str,
     full_path: &str,
 ) -> AppResult<String> {
     let repo = gl_search_repo_from_value(value).ok_or_else(|| {
@@ -17712,7 +17713,7 @@ fn clone_url_from_project_value(
             "the project answer carried no path_with_namespace".into(),
         )
     })?;
-    crate::forge::verified_clone_url(repo, Some(host), full_path)
+    crate::forge::verified_clone_url(repo, authority, full_path)
         .map_err(|why| gl_unreadable("the project's clone address", why))
 }
 
@@ -18357,6 +18358,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn repo_clone_url_verifies_the_web_port_independently_of_glab_routing() {
+        let host = "gitlab.example";
+        let path = "group/sub/app";
+        let url = "https://gitlab.example:8443/group/sub/app.git";
+        let mut project = serde_json::json!({
+            "path_with_namespace": path,
+            "web_url": "https://gitlab.example:8443/group/sub/app",
+            "http_url_to_repo": url,
+        });
+        clone_url_target(host, path).unwrap();
+        let verify = |value: &serde_json::Value, authority| {
+            let authority = crate::forge::clone_web_authority(host, authority)?;
+            clone_url_from_project_value(value, authority, path)
+        };
+        assert_eq!(verify(&project, Some("gitlab.example:8443")).unwrap(), url);
+        assert!(matches!(verify(&project, None), Err(AppError::Glab(_))));
+        project["web_url"] = "https://gitlab.example/group/sub/app".into();
+        project["http_url_to_repo"] = "https://gitlab.example/group/sub/app.git".into();
+        assert_eq!(
+            verify(&project, None).unwrap(),
+            "https://gitlab.example/group/sub/app.git"
+        );
+        project["http_url_to_repo"] = url.into();
+        assert!(matches!(verify(&project, None), Err(AppError::Glab(_))));
+    }
+
     /// The answered project must be the one asked for, on the host asked for, and
     /// its clone address an https URL; anything else refuses under GitLab's kind.
     #[test]
@@ -18418,7 +18446,7 @@ mod tests {
             "evil.com;x",
             "",
         ] {
-            let refused = repo_clone_url(host, "group/app").await;
+            let refused = repo_clone_url(host, "group/app", host).await;
             assert!(
                 matches!(refused, Err(AppError::InvalidArgument(_))),
                 "host {host:?}: {refused:?}",
@@ -18435,7 +18463,7 @@ mod tests {
             "g/../app",
             "g/a p",
         ] {
-            let refused = repo_clone_url("gitlab.acme.dev", path).await;
+            let refused = repo_clone_url("gitlab.acme.dev", path, "gitlab.acme.dev").await;
             assert!(
                 matches!(refused, Err(AppError::InvalidArgument(_))),
                 "path {path:?}: {refused:?}",

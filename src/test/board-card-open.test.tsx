@@ -850,6 +850,49 @@ describe("the browser arms", () => {
     expectNoNavigation();
   });
 
+  it("the web links keep a ported origin's authority once its read answers", async () => {
+    const ported = (forgeAuthority: string | null) =>
+      forkCtx({ forgeHost: "ghe.example.com", forgeAuthority });
+    const h = renderOpen(ported("ghe.example.com:8443"));
+    open(h, GIZMOS_ISSUE);
+    act(() => h.result.current.openOnWeb(WIDGETS_ISSUE));
+    await advance(0);
+    expect(opened.mock.calls).toEqual([
+      ["https://ghe.example.com:8443/acme/gizmos/issues/3"],
+      [WIDGETS_ISSUE_URL.replace("github.com", "ghe.example.com:8443")],
+    ]);
+    // While the origin read is pending the forge host is all the board has.
+    opened.mockClear();
+    h.rerender({
+      repoPath: REPO,
+      ctx: ported(null),
+      noteOpener: h.noteOpener,
+      announce: h.announce,
+      announceArrival: h.announceArrival,
+    });
+    act(() => h.result.current.openOnWeb(WIDGETS_ISSUE));
+    expect(opened).toHaveBeenCalledWith(
+      WIDGETS_ISSUE_URL.replace("github.com", "ghe.example.com"),
+    );
+  });
+
+  it("a matched ported card whose clone can't be confirmed opens its web page on the port", async () => {
+    const h = renderOpen(
+      forkCtx({
+        forgeHost: "ghe.example.com",
+        forgeAuthority: "ghe.example.com:8443",
+        recents: [{ ...WIDGETS_CLONE, host: "ghe.example.com" }],
+      }),
+    );
+    open(h, WIDGETS_ISSUE);
+    await advance(0);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    await pending[0].settle(UNPROVEN);
+    expect(opened.mock.calls).toEqual([
+      [WIDGETS_ISSUE_URL.replace("github.com", "ghe.example.com:8443")],
+    ]);
+  });
+
   it("H14: a draft and a redacted item open nothing, and a pending open stays pending", async () => {
     const h = renderOpen();
     open(h, WIDGETS_ISSUE);

@@ -169,14 +169,6 @@ export function openableMatches(
   ];
 }
 
-/** `openableMatches` reduced to its yes/no: either side counts. */
-export function hasOpenableMatch(
-  key: LocalMatchKey,
-  recents: readonly RecentRepo[],
-): boolean {
-  return openableMatches(key, recents).length > 0;
-}
-
 /** `new URL(url).host.toLowerCase()`, or null when it won't parse. `URL.host`
  *  drops the scheme's default port (`:443` on https) and keeps any other: the
  *  spelling the origin side answers with. */

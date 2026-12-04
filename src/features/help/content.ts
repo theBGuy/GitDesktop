@@ -348,7 +348,7 @@ switches to that repository and lands on the pull request or issue. A pull reque
 a repository you haven't added offers to **clone** it: the row opens **Clone to review**,
 where you pick a folder, and once the clone finishes GitDesktop opens the repository on
 that pull request. You can close the dialog while it clones; a notice offers to open the
-pull request when it's done. A fresh clone that turns out not to be the pull request's
+pull request when it's done. A fresh clone that can't be confirmed as the pull request's
 repository opens the pull request in your browser instead. An issue from such a
 repository opens **on its own host in your browser**. The match reads each repo's resolved owner,
 host, and the name its remote spells, so a clone sitting in a folder you renamed still
@@ -358,11 +358,12 @@ instead. A clone of your **fork** counts for
 items on the repository it was forked from, as long as the clone has an \`upstream\`
 remote pointing there: the item opens under the **Upstream** view. A fork clone that
 can't open the item (no \`upstream\` remote, one pointing somewhere else, or a forge
-other than GitHub) opens it in your browser, and the row's ↗ says which. GitDesktop
-re-checks a fork clone's \`upstream\` remote as you open the item.
+other than GitHub) opens it in your browser, and the row's ↗ says which (for a missing
+or mismatched remote, once GitDesktop has read it). GitDesktop re-checks a GitHub fork
+clone's \`upstream\` remote as you open the item.
 The **↗** on a row marks the ones
 GitDesktop already knows open in the browser, and a row that offers a clone carries a
-download mark instead; a row without it can still land there
+download mark instead; a row without the **↗** can still land there
 when its checkout can't be confirmed at open time, or not within a moment (a folder on a
 drive that doesn't answer, say). Browsing the inbox changes nothing: it finds the item
 and hands you to the place where you can act on it. **Clone to review** is the one
@@ -3377,7 +3378,11 @@ on a drive that doesn't answer, or its origin now points somewhere else, say). I
 check takes more than a moment, the card (or its row, in a table or roadmap) dims while
 it runs and a screen reader hears that it's opening. Clicking a card or pressing
 {{key:enter}} on it, and clicking a title or pressing {{key:enter}} on it in a table or
-roadmap, does what the first row of its menu says.
+roadmap, opens it where the first row of its menu says. When that row names another of
+your clones, GitDesktop confirms that checkout as you open the card, and a card it can't
+confirm opens on GitHub instead; a card the menu sends to GitHub because of a fork
+clone's \`upstream\` remote checks that remote again first and opens in the app when it
+now can.
 
 From an item you opened here, {{kbd:go-back}} or your mouse's back button returns to the
 board on the same project and view with that card focused (its row, in a table or
@@ -3486,7 +3491,7 @@ key) opens it on the card you're on. For an issue or pull request the menu opens
 row that names where the item will open: **Open** for this repository, **Open in** and
 the repository's name for a clone of another one, **Open in Upstream** or **Open in
 Fork** for the other side of a fork, and **Open on GitHub** when the app has nowhere to
-open it. Under it, **Open on GitHub** is always there too, unless the first row already
+open it (with the reason beside it when a clone of your fork can't open it). Under it, **Open on GitHub** is always there too, unless the first row already
 says it. Next, **Move to** lists the columns of whatever the board is grouped by: pick one
 and the card is there straight away, with the write going to GitHub behind it. The row
 matching the card's current value is ticked and can't be picked, so a move can't be sent as a

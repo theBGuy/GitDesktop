@@ -9,8 +9,9 @@ import {
 } from "@/lib/git/api";
 import type { ForgeStatus, PrHeadRef, RepoOrigin } from "@/lib/git/types";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
-import { resolveAtClick } from "@/lib/local-landing/click-proof";
+import { freshOpenKind, resolveAtClick } from "@/lib/local-landing/click-proof";
 import type { LocalLandingTarget, LocalMatch } from "@/lib/local-landing/match";
+import type { OpenKind } from "@/lib/local-landing/open-kind";
 import type { LocalLanding } from "@/lib/local-landing/resolve";
 import type { RecentRepo } from "@/lib/settings/api";
 
@@ -225,5 +226,98 @@ describe("resolveAtClick: an upstream-side landing's lens", () => {
     const state = start();
     await vi.advanceTimersByTimeAsync(1600);
     expect(state.result).toEqual({ kind: "browser", reason: "unproven" });
+  });
+});
+
+describe("freshOpenKind: two fork clones", () => {
+  const STALLED: LocalMatch = {
+    recent: { ...FORK, path: "C:/fork-a", name: "fork-a" },
+    side: "upstream",
+  };
+  const ANSWERING: LocalMatch = {
+    recent: { ...FORK, path: "C:/fork-b", name: "fork-b" },
+    side: "upstream",
+  };
+  const ELSEWHERE = { ...FORK_ORIGIN, path: "other/widgets" };
+
+  /** Runs the kind over both forks and records when it settles. */
+  function kindOf() {
+    const state: { kind?: OpenKind; landed?: string | null; at?: number } = {};
+    const t0 = Date.now();
+    void freshOpenKind(queryClient, PR, [STALLED, ANSWERING], t0 + 1500).then(
+      (k) => {
+        state.kind = k.kind;
+        state.landed = k.landed?.recent.path ?? null;
+        state.at = Date.now() - t0;
+      },
+    );
+    return state;
+  }
+
+  /** fork-a's reads never settle; fork-b is the fork whose upstream is the target. */
+  function stalledFirst() {
+    origin.mockImplementation((p, remote) => {
+      if (p === "C:/fork-a") return never();
+      return after(
+        100,
+        remote === "upstream"
+          ? { ...FORK_ORIGIN, path: "acme/widgets" }
+          : FORK_ORIGIN,
+      );
+    });
+  }
+
+  it("L3: one fresh answer that lands decides at once, beside a stalled read", async () => {
+    stalledFirst();
+    const state = kindOf();
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(state).toEqual({ kind: "local", landed: "C:/fork-b", at: 100 });
+  });
+
+  it("L3: a cannot-land kind waits on every answer", async () => {
+    origin.mockImplementation((p) =>
+      after(p === "C:/fork-a" ? 300 : 100, ELSEWHERE),
+    );
+    const state = kindOf();
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(state).toEqual({
+      kind: "upstream-elsewhere",
+      landed: null,
+      at: 300,
+    });
+  });
+
+  it("L1: a re-check that lands the second fork lands there, though the first stalls", async () => {
+    stalledFirst();
+    const state: { result?: LocalLanding } = {};
+    void resolveAtClick(queryClient, PR, [STALLED, ANSWERING], {
+      preferWorktree: true,
+      superseded: () => false,
+      recheck: true,
+      navPath: (p) => p,
+    }).then((r) => {
+      state.result = r;
+    });
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(state.result).toEqual(landed("C:/fork-b", "fork-b"));
+  });
+});
+
+describe("resolveAtClick: a throwing re-check", () => {
+  it("L3: a throw in the zero-fork kind resolves to the browser, never rejects", async () => {
+    const throwing = {
+      ...PR,
+      get isPullRequest(): boolean {
+        throw new Error("boom");
+      },
+    };
+    await expect(
+      resolveAtClick(queryClient, throwing, [], {
+        preferWorktree: true,
+        superseded: () => false,
+        recheck: true,
+        navPath: (p) => p,
+      }),
+    ).resolves.toEqual({ kind: "browser", reason: "unproven" });
   });
 });

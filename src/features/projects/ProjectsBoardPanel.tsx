@@ -1174,20 +1174,19 @@ export function ProjectsBoardPanel({
   const forkPaths = useMemo(() => forkClonePaths(recents), [recents]);
   const upstreamOf = useRemoteIdentities(forkPaths, "upstream", active);
   const ownPath = useMemo(() => [repoPath], [repoPath]);
-  // With no recents no card can land in a clone, so the port is moot.
-  const originOf = useRemoteIdentities(
-    ownPath,
-    "origin",
-    active && recents.length > 0,
-  );
+  // Read with no recents too: a card's web link takes its port from it.
+  const originOf = useRemoteIdentities(ownPath, "origin", active);
   const forgeAuthority = originOf(repoPath)?.authority || null;
   const forkReads = useMemo(
     () => ({ upstreamOf, forgeAuthority }),
     [upstreamOf, forgeAuthority],
   );
-  // One object for the menu's labels and the open itself, so the row can't promise
-  // a destination the click won't use. Identity-stable: it reaches memoized cards
-  // through `openItem`.
+  // One object for the menu's labels and the open itself, so the row and the
+  // click start from one destination. The click can still differ: a row naming a
+  // clone opens on GitHub when that checkout can't be confirmed at the click, and
+  // a row sent to GitHub by a fork clone's `upstream` remote checks it again and
+  // can land in the app. Identity-stable: it reaches memoized cards through
+  // `openItem`.
   const cardOpenCtx = useMemo<CardOpenContext>(
     () => ({
       repoSlug,

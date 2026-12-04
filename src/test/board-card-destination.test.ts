@@ -280,6 +280,26 @@ describe("cardWebUrl", () => {
       "https://github.com/acme/widgets/pull/12",
     );
   });
+
+  it("keeps the origin's port on a port-less forge host, and only on that host", () => {
+    expect(
+      cardWebUrl(
+        issue("acme/widgets"),
+        "ghe.example.com",
+        "ghe.example.com:8443",
+      ),
+    ).toBe("https://ghe.example.com:8443/acme/widgets/issues/12");
+    expect(
+      cardWebUrl(
+        issue("acme/widgets"),
+        "ghe.example.com",
+        "other.example.com:8443",
+      ),
+    ).toBe("https://ghe.example.com/acme/widgets/issues/12");
+    expect(cardWebUrl(issue("acme/widgets"), "ghe.example.com", null)).toBe(
+      "https://ghe.example.com/acme/widgets/issues/12",
+    );
+  });
 });
 
 describe("openRowLabels", () => {

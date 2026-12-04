@@ -39,8 +39,9 @@ export function isCannotLand(kind: OpenKind): kind is CannotLand {
  * local; fork clones land only on GitHub, whose Upstream view is the only one
  * there is. A fork clone counts as landable until its `upstream` read answers
  * otherwise (`upstreamOf` undefined = no answer yet, pending or failed), so a
- * cannot-land line renders only from a read that said so; the open's proof
- * decides the rest.
+ * missing-upstream or upstream-elsewhere line renders only from a read that
+ * said so, while fork-unsupported comes from the provider alone; the open's
+ * proof decides the rest.
  */
 export function openKind(
   target: Pick<

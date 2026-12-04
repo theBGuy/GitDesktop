@@ -7043,10 +7043,11 @@ fn clone_url_slug(full_name: &str) -> AppResult<(&str, &str)> {
     Ok((workspace, slug))
 }
 
-/// A repository object's https clone address, only once it names `full_name`
-/// (`crate::forge::verified_clone_url`; the fixed API base is the authority), or an
-/// `Err`: the caller clones exactly what the forge reported for the repository it
-/// asked for. Pure.
+/// A repository object's https clone address, only once it names `full_name` and its
+/// web and clone addresses are on bitbucket.org, the clone address at that path
+/// (`crate::forge::verified_clone_url`; the fixed API base answers for that authority
+/// alone), or an `Err`: the caller clones exactly what the forge reported for the
+/// repository it asked for. Pure.
 fn clone_url_from_repo_value(value: &serde_json::Value, full_name: &str) -> AppResult<String> {
     let repo = bb_search_repo_from_value(value).ok_or_else(|| {
         http::bb_unreadable(
@@ -7054,7 +7055,7 @@ fn clone_url_from_repo_value(value: &serde_json::Value, full_name: &str) -> AppR
             "the repository answer carried no full_name".into(),
         )
     })?;
-    crate::forge::verified_clone_url(repo, None, full_name)
+    crate::forge::verified_clone_url(repo, "bitbucket.org", full_name)
         .map_err(|why| http::bb_unreadable("the repository's clone address", why))
 }
 
@@ -7495,10 +7496,13 @@ mod tests {
         let repo = serde_json::json!({
             "full_name": "acme/app",
             "slug": "app",
-            "links": { "clone": [
-                { "name": "ssh", "href": "git@bitbucket.org:acme/app.git" },
-                { "name": "https", "href": "https://someone@bitbucket.org/acme/app.git" },
-            ] },
+            "links": {
+                "html": { "href": "https://bitbucket.org/acme/app" },
+                "clone": [
+                    { "name": "ssh", "href": "git@bitbucket.org:acme/app.git" },
+                    { "name": "https", "href": "https://someone@bitbucket.org/acme/app.git" },
+                ],
+            },
         });
         assert_eq!(
             clone_url_from_repo_value(&repo, "acme/app").unwrap(),
@@ -7509,20 +7513,25 @@ mod tests {
             "https://someone@bitbucket.org/acme/app.git",
             "the Explore row carries the same value",
         );
+        for clone_links in [
+            serde_json::Value::Null,
+            serde_json::json!([]),
+            serde_json::json!([{ "name": "ssh", "href": "git@bitbucket.org:acme/app.git" }]),
+            serde_json::json!([{ "name": "https", "href": "" }]),
+        ] {
+            let mut missing = repo.clone();
+            missing["links"]["clone"] = clone_links;
+            assert!(
+                matches!(
+                    clone_url_from_repo_value(&missing, "acme/app"),
+                    Err(AppError::Bitbucket(_))
+                ),
+                "{missing}",
+            );
+        }
         for missing in [
-            serde_json::json!({ "full_name": "acme/app" }),
-            serde_json::json!({ "full_name": "acme/app", "links": { "clone": [] } }),
-            serde_json::json!({
-                "full_name": "acme/app",
-                "links": { "clone": [{ "name": "ssh", "href": "git@bitbucket.org:acme/app.git" }] },
-            }),
-            serde_json::json!({
-                "full_name": "acme/app",
-                "links": { "clone": [{ "name": "https", "href": "" }] },
-            }),
-            serde_json::json!({
-                "links": { "clone": [{ "name": "https", "href": "https://bitbucket.org/a/b.git" }] },
-            }),
+            serde_json::json!({ "links": repo["links"] }),
+            serde_json::json!({ "full_name": "acme/app", "links": { "clone": repo["links"]["clone"] } }),
             serde_json::json!([]),
         ] {
             assert!(
@@ -7542,7 +7551,10 @@ mod tests {
         let repo = |full_name: &str, href: &str| {
             serde_json::json!({
                 "full_name": full_name,
-                "links": { "clone": [{ "name": "https", "href": href }] },
+                "links": {
+                    "html": { "href": format!("https://bitbucket.org/{full_name}") },
+                    "clone": [{ "name": "https", "href": href }],
+                },
             })
         };
         assert!(clone_url_from_repo_value(
@@ -7551,6 +7563,15 @@ mod tests {
         )
         .is_ok());
         for value in [
+            repo("acme/app", "https://someone@other.example/acme/app.git"),
+            repo("acme/app", "https://bitbucket.org/acme/other.git"),
+            serde_json::json!({
+                "full_name": "acme/app",
+                "links": {
+                    "html": {"href": "https://other.example/acme/app"},
+                    "clone": [{"name": "https", "href": "https://bitbucket.org/acme/app.git"}],
+                },
+            }),
             repo("acme/other", "https://bitbucket.org/acme/other.git"),
             repo("acme/app", "file:///srv/acme/app"),
             repo("acme/app", "ssh://git@bitbucket.org/acme/app.git"),

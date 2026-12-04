@@ -597,7 +597,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Clone to review — open a pull request from My work with no local clone: clone its repository and land on the request",
+      "Clone to review — open a pull request from My work in a repository you haven't added to GitDesktop: clone its repository and land on the request",
     ai: false,
   },
   {

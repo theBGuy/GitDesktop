@@ -12,7 +12,6 @@ import { test } from "node:test";
 
 import {
   asForgeProvider,
-  hasOpenableMatch,
   matchLocalRepos,
   openableMatches,
   openingStatus,
@@ -119,7 +118,7 @@ test("providerAgrees drops only a KNOWN different stored provider", () => {
   );
 });
 
-test("openableMatches and hasOpenableMatch agree on one mixed recents list", () => {
+test("openableMatches keeps every key match the provider gate passes", () => {
   const recents = [
     probed("C:/gitlab-classified", { provider: "gitlab" }),
     recent("C:/unprobed"),
@@ -131,11 +130,9 @@ test("openableMatches and hasOpenableMatch agree on one mixed recents list", () 
     openableMatches(KEY, recents).map((m) => m.recent.path),
     ["C:/unknown", "C:/github", "C:/unclassified"],
   );
-  assert.equal(hasOpenableMatch(KEY, recents), true);
   const refused = [probed("C:/gitlab-classified", { provider: "gitlab" })];
   assert.deepEqual(openableMatches(KEY, refused), []);
-  assert.equal(hasOpenableMatch(KEY, refused), false);
-  assert.equal(hasOpenableMatch(KEY, []), false);
+  assert.deepEqual(openableMatches(KEY, []), []);
 });
 
 const fork = (path, extra = {}) =>
@@ -157,7 +154,6 @@ test("a fork clone of the target's repository matches on the upstream side, on e
     assert.deepEqual(sides(key, [fork("C:/fork", { provider })]), [
       ["C:/fork", "upstream"],
     ]);
-    assert.equal(hasOpenableMatch(key, [fork("C:/fork", { provider })]), true);
   }
 });
 
@@ -178,7 +174,6 @@ test("the fork arm compares parent and host case-insensitively and needs every f
     fork("C:/gitlab", { provider: "gitlab" }),
   ]) {
     assert.deepEqual(openableMatches(KEY, [row]), [], row.path);
-    assert.equal(hasOpenableMatch(KEY, [row]), false, row.path);
   }
   assert.deepEqual(
     openableMatches({ ...KEY, repoOwner: "" }, [fork("C:/f")]),

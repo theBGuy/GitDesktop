@@ -397,6 +397,67 @@ describe("resolveLocalLanding", () => {
     });
   });
 
+  it("L1: a head-ref read that outlives the budget still lands the proven main workspace", async () => {
+    worktrees.mockResolvedValue([
+      tree("C:/main", "master", true),
+      tree("C:/wt", "feat"),
+    ]);
+    headRef.mockImplementation(() => never());
+    // The main workspace's proof takes 0.2 s: it fits only when it runs beside
+    // the head-ref read rather than after it.
+    origin.mockImplementation((p) =>
+      p === "C:\\main"
+        ? new Promise<RepoOrigin>((resolve) => {
+            setTimeout(() => resolve(PROVEN_ORIGIN), 200);
+          })
+        : Promise.resolve(PROVEN_ORIGIN),
+    );
+    const state = start(PR, [recent("C:/wt")]);
+    await vi.advanceTimersByTimeAsync(LOCAL_LANDING_BUDGET_MS - 1);
+    expect(state.result).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.result).toEqual({
+      kind: "local",
+      side: "origin",
+      path: "C:\\main",
+      name: "main-validated",
+    });
+    expect(headRef).toHaveBeenCalledTimes(1);
+  });
+
+  it("L1: a branch leg that moves off the main workspace lands only where the branch target proves", async () => {
+    worktrees.mockResolvedValue([
+      tree("C:/main", "master", true),
+      tree("C:/wt", "wip"),
+      tree("C:/feat", "feat"),
+    ]);
+    headRef.mockResolvedValue({
+      headRefName: "feat",
+      headRepoFullName: "acme/widgets",
+    });
+    expect(await settle(PR, [recent("C:/wt")])).toEqual({
+      kind: "local",
+      side: "origin",
+      path: "C:\\feat",
+      name: "feat-validated",
+    });
+    // The main workspace proves, the branch target doesn't: its own proof
+    // decides, and a refused move keeps the proven checkout.
+    origin.mockImplementation(async (p) =>
+      p === "C:\\feat"
+        ? { ...PROVEN_ORIGIN, path: "someone/else" }
+        : PROVEN_ORIGIN,
+    );
+    expect(await settle(PR, [recent("C:/wt")])).toEqual({
+      kind: "local",
+      side: "origin",
+      path: "C:/wt",
+      name: "wt",
+    });
+    expect(origin).toHaveBeenCalledWith("C:\\main");
+    expect(origin).toHaveBeenCalledWith("C:\\feat");
+  });
+
   it("R9: a head checked out in the matched checkout stays there", async () => {
     worktrees.mockResolvedValue([
       tree("C:/main", "master", true),
@@ -734,6 +795,20 @@ describe("resolveLocalLanding: a fork clone (upstream side)", () => {
     });
   });
 
+  it("L4: host-only origins on both checkouts name no fork, so the move is refused", async () => {
+    identities({ origin: { path: "" } });
+    worktrees.mockResolvedValue([
+      tree("C:/fork-main", "main", true),
+      tree("C:/fork", "feat/x"),
+    ]);
+    expect(await settle(PR, [FORK_MATCH])).toEqual({
+      kind: "local",
+      path: "C:/fork",
+      name: "fork",
+      side: "upstream",
+    });
+  });
+
   describe("the worktree leg", () => {
     beforeEach(() => {
       identities();
@@ -756,6 +831,37 @@ describe("resolveLocalLanding: a fork clone (upstream side)", () => {
       });
       expect(headRef).toHaveBeenCalledTimes(1);
       expect(headRef).toHaveBeenCalledWith("github", "C:/fork", 12, "upstream");
+    });
+
+    it("L2: a head's worktree whose upstream proves but whose origin is another fork stays on the proven checkout", async () => {
+      headRef.mockResolvedValue({
+        headRefName: "feat/x",
+        headRepoFullName: "me/widgets",
+      });
+      const worktreeOrigin = (path: string) =>
+        origin.mockImplementation(async (p, remote) =>
+          remote === "upstream"
+            ? PROVEN_ORIGIN
+            : p === "C:\\fork-wt"
+              ? { ...FORK_ORIGIN, path }
+              : FORK_ORIGIN,
+        );
+      worktreeOrigin("you/widgets");
+      expect(await settle(PR, [FORK_MATCH])).toEqual({
+        kind: "local",
+        path: "C:/fork",
+        name: "fork",
+        side: "upstream",
+      });
+      expect(origin).toHaveBeenCalledWith("C:\\fork-wt", "upstream");
+      // The same fork spelled in another case is the proven head repository.
+      worktreeOrigin("ME/Widgets");
+      expect(await settle(PR, [FORK_MATCH])).toEqual({
+        kind: "local",
+        path: "C:\\fork-wt",
+        name: "fork-wt-validated",
+        side: "upstream",
+      });
     });
 
     it("asking for the main workspace reads no head and stays there", async () => {

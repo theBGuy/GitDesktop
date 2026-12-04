@@ -326,7 +326,8 @@ export function slugFromRemoteUrl(url: string): string | null {
   // Case-sensitive to agree with Rust `remote_path`, whose slug the detail
   // requests use: a `.GIT` remote keeps its suffix on both sides.
   const trimmed = unslashed.replace(/\.git$/, "");
-  // A drive letter is a local path, which Rust `remote_path` also refuses.
+  // A drive letter is a local path. Rust refuses one in `forge_url_host` (on
+  // Windows) and `parse_owner_host`; `remote_path` alone reads `C:/x` as host `c`.
   if (/^[a-z]:[\\/]/i.test(trimmed)) return null;
   // scp-like `[user@]host:owner/repo`, the user optional and a bracketed IPv6
   // host keeping its own colons; a scheme URL never reads that way.

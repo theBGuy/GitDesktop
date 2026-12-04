@@ -153,7 +153,9 @@ export function useCardOpen(input: CardOpenInput): {
     if (landing.kind === "superseded") return;
     if (landing.kind === "browser") {
       // No toast: the browser opening is its own explanation.
-      void openUrl(cardWebUrl(item.content, ctx.forgeHost)).catch(toastError);
+      void openUrl(
+        cardWebUrl(item.content, ctx.forgeHost, ctx.forgeAuthority),
+      ).catch(toastError);
       return;
     }
     // Recents can spell the open checkout differently, and the history tells a
@@ -174,6 +176,8 @@ export function useCardOpen(input: CardOpenInput): {
         persist: false,
       });
       noteOpener(item.itemId);
+      // The arrival names the checkout it landed in (a worktree's, say), where
+      // the menu row named the card's repository.
       if (!here) announceArrival?.(openedInStatus(landing.name));
       else if (switchesSide) announceArrival?.(openedInSideStatus(side));
     };
@@ -311,7 +315,9 @@ export function useCardOpen(input: CardOpenInput): {
           );
           return;
         }
-        void openUrl(cardWebUrl(content, ctx.forgeHost)).catch(toastError);
+        void openUrl(
+          cardWebUrl(content, ctx.forgeHost, ctx.forgeAuthority),
+        ).catch(toastError);
         return;
       }
     }
@@ -323,7 +329,9 @@ export function useCardOpen(input: CardOpenInput): {
     // Supersedes a pending open, never claims: it opens no repository.
     bumpBoardOpenGen();
     setWait(null);
-    void openUrl(cardWebUrl(content, ctx.forgeHost)).catch(toastError);
+    void openUrl(cardWebUrl(content, ctx.forgeHost, ctx.forgeAuthority)).catch(
+      toastError,
+    );
   }
 
   return {

@@ -1199,12 +1199,13 @@ pub async fn search_repos(query: &str, sort: &str, page: u32) -> AppResult<Forge
     })
 }
 
-/// The https clone address GitHub reports for `full_name` (exactly `owner/name`) on
-/// `host` (an item URL's authority), mapped through Explore's row mapper so it is the
-/// value Explore's rows carry. The host resolves as every gh call's does, authority
-/// first and then the bare host, to a spelling gh holds a stored login for; with
-/// neither, gh runs unpinned. Both halves of the slug are validated before any spawn.
-pub async fn repo_clone_url(host: &str, full_name: &str) -> AppResult<String> {
+/// The https clone address GitHub reports for `full_name` (exactly `owner/name`),
+/// mapped through Explore's row mapper so it is the value Explore's rows carry. `host`
+/// (an item URL's authority) routes the read: it resolves as every gh call's does,
+/// authority first and then the bare host, to a spelling gh holds a stored login for;
+/// with neither, gh runs unpinned. The answer is verified on `authority`, the item's own
+/// web authority. Both halves of the slug are validated before any spawn.
+pub async fn repo_clone_url(host: &str, full_name: &str, authority: &str) -> AppResult<String> {
     let (owner, name) = clone_url_slug(full_name)?;
     let gh_host =
         crate::github::runner::gh_host_for_url(&format!("https://{host}/{owner}/{name}")).await;
@@ -1222,7 +1223,7 @@ pub async fn repo_clone_url(host: &str, full_name: &str) -> AppResult<String> {
             format!("could not parse the repository: {e}"),
         )
     })?;
-    clone_url_from_repo_value(&value, host, full_name)
+    clone_url_from_repo_value(&value, authority, full_name)
 }
 
 /// `owner/name` split and validated with the pair `valid_github_slug` uses. Pure.
@@ -1237,17 +1238,18 @@ fn clone_url_slug(full_name: &str) -> AppResult<(&str, &str)> {
     Ok((owner, name))
 }
 
-/// A repository object's clone address, only once it names `full_name` on `host`
+/// A repository object's clone address, only once it names `full_name` on `authority`
+/// and the address itself is on that authority at that path
 /// (`crate::forge::verified_clone_url`), or an `Err`: the caller clones exactly what
 /// the forge reported for the repository it asked for. Pure.
-fn clone_url_from_repo_value(value: &Value, host: &str, full_name: &str) -> AppResult<String> {
+fn clone_url_from_repo_value(value: &Value, authority: &str, full_name: &str) -> AppResult<String> {
     let repo = search_repo_from_value(value).ok_or_else(|| {
         gh_unreadable(
             "the repository's clone address",
             "the repository answer carried no full_name".into(),
         )
     })?;
-    crate::forge::verified_clone_url(repo, Some(host), full_name)
+    crate::forge::verified_clone_url(repo, authority, full_name)
         .map_err(|why| gh_unreadable("the repository's clone address", why))
 }
 
@@ -1653,6 +1655,20 @@ mod tests {
             "https://ghe.example:8443/Team/Svc.git",
         );
         assert!(clone_url_from_repo_value(&ok, "ghe.example:8443", "team/svc").is_ok());
+        for url in [
+            "https://ghe.example/team/svc.git",
+            "https://ghe.example:8443/team/other.git",
+        ] {
+            let mut answer = ok.clone();
+            answer["clone_url"] = url.into();
+            assert!(
+                matches!(
+                    clone_url_from_repo_value(&answer, "ghe.example:8443", "team/svc"),
+                    Err(AppError::Gh(_))
+                ),
+                "{url}"
+            );
+        }
         for (value, host) in [
             (
                 repo(
@@ -1713,7 +1729,7 @@ mod tests {
             "", "o", "o/", "/r", "o/r/x", "-o/r", "o/-r", "o/{r}", "o/:repo", "../r", "o/..",
             "o/r?x", "o r/x",
         ] {
-            let refused = repo_clone_url("github.com", bad).await;
+            let refused = repo_clone_url("github.com", bad, "github.com").await;
             assert!(
                 matches!(refused, Err(AppError::InvalidArgument(_))),
                 "{bad:?}: {refused:?}",

@@ -822,7 +822,7 @@ without leaving the columns. A card from another repository opens in the app
 too when a clone of that repository is among your repositories: GitDesktop
 switches to it (a pull request lands in the worktree that has its branch,
 when there is one), and a card from the other side of a fork switches sides.
-The card menu names where each open lands (**Open in** the repository,
+The card menu names where each open is meant to land (**Open in** the repository,
 **Open in Upstream** or **Open in Fork**) and always offers **Open on GitHub**
 as well. **Go back** (`Alt`+`←`, `⌘`+`[` on macOS, or the mouse's back
 button) returns you to the board on the same project, view and card, even
@@ -1082,13 +1082,13 @@ in your browser), and
 the ↗ marks the rows GitDesktop already knows will open on their host in
 your browser — a row without it can still land there when its checkout
 can't be confirmed as you open it. A pull request from a repository you
-haven't cloned offers **Clone to review** instead, and lands on the pull
-request once the clone finishes. A pull request usually lands in the
+haven't added offers **Clone to review** instead, which clones its repository so the pull
+request can open in the app. A pull request usually lands in the
 **worktree** its head branch is checked out in (when GitDesktop can
 resolve that in time), so you arrive in the checkout the work lives in;
 **Shift+Enter** (or *Open in main workspace* on the row's right-click
 menu) takes you to the main workspace instead.
-Read-only, with a **Refresh** in the header, plus *Open on GitHub / GitLab /
+Read-only apart from **Clone to review**, with a **Refresh** in the header, plus *Open on GitHub / GitLab /
 Bitbucket* and *Copy link* alongside. Reach it with `Ctrl`/`⌘`+`Shift`+`M`,
 from the welcome screen, or from the command palette (*My work*).
 

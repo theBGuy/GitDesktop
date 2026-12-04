@@ -60,12 +60,21 @@ export const forgeSearchRepos = (
 /** The https clone address the provider reports for `fullName`, as Explore's rows
  *  carry it. `host` is the item URL's authority on GitHub and the item's host on
  *  GitLab (one glab cannot address, a port included, rejects); Bitbucket ignores
- *  it. A failed read rejects; it never answers an empty or built address. */
+ *  it. `webAuthority`, when given, is the authority the answer's web and clone
+ *  URLs must carry (the item URL's, port included); absent, the routing host.
+ *  Bitbucket always verifies against bitbucket.org. A failed read rejects; it never answers an empty or built address. */
 export const forgeRepoCloneUrl = (
   provider: ForgeProvider,
   host: string,
   fullName: string,
-) => invoke<string>("forge_repo_clone_url", { provider, host, fullName });
+  webAuthority?: string,
+) =>
+  invoke<string>("forge_repo_clone_url", {
+    provider,
+    host,
+    fullName,
+    webAuthority: webAuthority ?? null,
+  });
 
 /** Fork a repository under the signed-in user's account. Async server-side — the
  *  result's `ready` is false when the fork's git objects may not be clonable yet. */
