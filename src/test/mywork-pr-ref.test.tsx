@@ -76,6 +76,7 @@ const item = (
   url: `https://${HOSTS[provider]}/acme/app/${isPullRequest ? "pr" : "issue"}/${number}`,
   updatedAt: `2026-01-0${number}T00:00:00Z`,
   provider,
+  reviewState: "none",
 });
 
 /** The number cell of a row: the row's first tabular-nums span. */

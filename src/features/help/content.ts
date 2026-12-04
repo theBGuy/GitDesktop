@@ -302,7 +302,8 @@ underneath.
 
 On **GitHub** it gathers anything you **authored**, are **assigned** to, were
 **mentioned** in, or **commented on**, together with anything **awaiting your
-review**, across every repository your account can see, so items from repos you've
+review**, and open pull requests you've already **reviewed**, across every
+repository your account can see, so items from repos you've
 never cloned sit alongside the ones you have. **GitLab** contributes the merge
 requests you authored, are assigned to, or are asked to review, plus the issues
 you authored or are assigned to, from every host you're signed in to, and
@@ -320,7 +321,11 @@ there stays put while it catches up.
 Each row is a single line: a pull-request or issue glyph, the item's number, its
 title, then the forge's mark beside the repository it lives in, and when it last
 changed. That mark is monochrome, drawn in the same ink as the rest of the row.
-A draft pull or merge request carries a Draft badge after its title. The
+A draft pull or merge request carries a Draft badge after its title. A pull or
+merge request that is waiting on your review carries a **To review** badge, and one
+you've already reviewed a **Reviewed** badge with a check mark. A request you have
+no review role on carries neither, and neither does one whose forge couldn't report
+the state. The
 number beside the title in the header is how many items came back, and each tab
 carries its own count.
 
@@ -328,8 +333,8 @@ Rows are ordered by **most recently updated**, merged across the forges that ans
 Each forge fetches a single page of results, so a big inbox won't arrive whole. When
 items may be missing (a page filled up, or part of a fetch didn't arrive), a note
 says so at the bottom: *This list may be missing items. Filter to narrow what's
-loaded.* You'll see it under the rows, and under **No items match** as well, since a
-filter that finds nothing is when a missing item matters most.
+loaded.* You'll see it under the rows, and under a filter that matches nothing as
+well, since that is when a missing item matters most.
 
 ## Narrowing and opening
 
@@ -338,9 +343,34 @@ box** beside them matches on **title**, **repository**, or **number** (\`#123\`,
 \`!123\` for a GitLab merge request, or just the digits) as you type, filtering
 what's already loaded rather than searching again.
 
+Under the tabs, a second row appears when there is more to narrow by. With rows from
+more than one forge or host it shows a **chip for each**, with its count: press one
+or several to keep only those, and release them all to see everything again. A forge
+with two or more hosts gets one chip per host, labelled with the host. Beside the
+chips, the **Review** switch picks **Any**, **To review**, or **Reviewed** for pull
+and merge requests. **To review** and **Reviewed** follow each forge's own review
+record: on Bitbucket a reviewer who only commented stays under **To review**, and
+GitLab counts a review you started but haven't submitted as **To review**. A review
+pick shows pull and merge requests only, so on **All**
+it leaves the issues out; on **Issues** the switch is held and your pick waits, since
+issues have no review state. Each number counts under the other picks: a tab's number
+counts the rows from the forges you pressed (and, except on **Issues**, in the review
+state you picked), a chip's the
+rows of the current tab and review pick, and the switch's the requests of the current
+tab and forges. Text typed in the filter box narrows the list without changing any
+of these numbers.
+
+When a forge couldn't say whether a request belongs under the review pick you made,
+the request is left out of that pick and still shows under **Any**; while the pick is
+active, a line under the list says how many were left out.
+When the filters leave nothing, the list names them and offers **Clear filters**. The
+review picks and *Clear My work filters* are in the command palette too, and every
+pick resets when you reopen My work.
+
 The keyboard flow lives in that box: **↑ / ↓** move the highlight through the visible
 rows and **Enter** opens the highlighted one, so you can type, arrow, and open without
-leaving it. Clicking a row does the same thing.
+leaving it. Clicking a row does the same thing. {{key:tab}} moves on from the box to the
+chips and the switch, where {{key:left}} / {{key:right}} move and {{key:space}} presses.
 
 Where a row opens depends on whether GitDesktop recognizes its repository as one of
 yours. An item from a repository you've added usually opens **in the app**: GitDesktop

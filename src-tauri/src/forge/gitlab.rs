@@ -26,7 +26,8 @@ use crate::forge::model::{
     ForgeTimelineEventOut, ForgeUserList, ForgeUserRef, Implemented, Provider, RemoteListFilter,
 };
 use crate::forge::my_work::{
-    merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MyWorkPage, MY_WORK_LIMIT,
+    merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MyWorkPage, MyWorkReviewState,
+    MY_WORK_LIMIT,
 };
 use crate::forge::pr_content::{head_proof_verdict, HeadProof};
 use crate::forge::session::{classify_glab_failure_for_host, mask_host_tokens, GlabFailure};
@@ -271,11 +272,85 @@ pub async fn owned_namespaces() -> AppResult<Vec<String>> {
 //
 // Account-scoped, across every host glab is signed in to. GitLab has no single
 // "involves me" qualifier, so the inbox is five REST scopes per host — three over
-// merge requests, two over issues — folded by the neutral merge.
+// merge requests, two over issues. One GraphQL read supplies the viewer's review states.
 
 /// Per-leg page size for the My work scopes. GitLab's REST `per_page` maxes at
 /// 100, so a leg returning exactly this many is the leg's own truncation signal.
 const GITLAB_MY_WORK_PER_PAGE: usize = 100;
+
+const MY_WORK_REVIEW_QUERY: &str = "query { currentUser { reviewRequestedMergeRequests(state: opened, first: 100, sort: UPDATED_DESC) { nodes { webUrl reviewers { nodes { username mergeRequestInteraction { reviewState } } } } } } }";
+
+type MyWorkReviews = HashMap<String, MyWorkReviewState>;
+
+fn is_my_work_reviewer(reviewer: &serde_json::Value, viewer: &str) -> Option<bool> {
+    reviewer["username"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| name.eq_ignore_ascii_case(viewer))
+}
+
+fn parse_my_work_reviews(stdout: &str, viewer: &str) -> Option<MyWorkReviews> {
+    let body: serde_json::Value = serde_json::from_str(stdout).ok()?;
+    let user = body.pointer("/data/currentUser")?.as_object()?;
+    let Some(nodes) = user
+        .get("reviewRequestedMergeRequests")
+        .and_then(|requests| requests["nodes"].as_array())
+    else {
+        return Some(MyWorkReviews::new());
+    };
+    let states = nodes.iter().filter_map(|node| {
+        let url = node["webUrl"]
+            .as_str()
+            .filter(|url| !url.trim().is_empty())?;
+        let reviewer = node
+            .pointer("/reviewers/nodes")?
+            .as_array()?
+            .iter()
+            .find(|entry| is_my_work_reviewer(entry, viewer) == Some(true))?;
+        let state = match reviewer
+            .pointer("/mergeRequestInteraction/reviewState")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("UNREVIEWED" | "REVIEW_STARTED" | "UNAPPROVED") => MyWorkReviewState::Requested,
+            Some("REVIEWED" | "APPROVED" | "REQUESTED_CHANGES") => MyWorkReviewState::Reviewed,
+            _ => MyWorkReviewState::Unknown,
+        };
+        Some((url.to_owned(), state))
+    });
+    Some(states.collect())
+}
+
+async fn my_work_reviews(hostname: &str, viewer: &str) -> Option<MyWorkReviews> {
+    let query = format!("query={MY_WORK_REVIEW_QUERY}");
+    let out = run_glab_api_for_host(hostname, &["graphql", "-f", &query], GLAB_TIMEOUT)
+        .await
+        .ok()?;
+    parse_my_work_reviews(&out.stdout_lossy(), viewer)
+}
+
+fn my_work_review_state(
+    raw: &serde_json::Value,
+    is_pull_request: bool,
+    viewer: &str,
+    reviews: Option<&MyWorkReviews>,
+) -> MyWorkReviewState {
+    if !is_pull_request {
+        return MyWorkReviewState::None;
+    }
+    if let Some(state) = raw["web_url"].as_str().and_then(|url| reviews?.get(url)) {
+        return *state;
+    }
+    match raw["reviewers"].as_array() {
+        Some(reviewers)
+            if reviewers
+                .iter()
+                .all(|entry| is_my_work_reviewer(entry, viewer) == Some(false)) =>
+        {
+            MyWorkReviewState::None
+        }
+        _ => MyWorkReviewState::Unknown,
+    }
+}
 
 /// The `--hostname` argv for a My work leg, or `None` when the host can't be
 /// addressed safely and must be SKIPPED.
@@ -331,7 +406,12 @@ fn my_work_project_from_web_url(web_url: &str) -> Option<(String, String, String
 /// Narrow one raw scope element to a wire item, or `None` when it can't address
 /// anything — a record without iid, title, or a parseable project URL has no
 /// usable link, so it is skipped rather than sinking the leg.
-fn my_work_item_from_value(raw: &serde_json::Value, is_pull_request: bool) -> Option<MyWorkItem> {
+fn my_work_item_from_value(
+    raw: &serde_json::Value,
+    is_pull_request: bool,
+    viewer: &str,
+    reviews: Option<&MyWorkReviews>,
+) -> Option<MyWorkItem> {
     let number = raw.get("iid").and_then(serde_json::Value::as_u64)?;
     let title = raw
         .get("title")
@@ -349,6 +429,7 @@ fn my_work_item_from_value(raw: &serde_json::Value, is_pull_request: bool) -> Op
         number,
         title,
         is_pull_request,
+        review_state: my_work_review_state(raw, is_pull_request, viewer, reviews),
         is_draft: is_pull_request
             && raw
                 .get("draft")
@@ -393,28 +474,15 @@ fn reviewer_filter(username: &str) -> AppResult<String> {
     Ok(encode_query_value(username))
 }
 
-/// Fetch one My work scope and parse it into a leg. Tolerant per element (a
-/// malformed record is skipped, never blanking the page), but a top-level parse
-/// failure IS an error — an empty inbox and unreadable output must not look alike.
-async fn my_work_leg(
-    endpoint: &str,
-    hostname: &str,
-    is_pull_request: bool,
-) -> AppResult<MyWorkLeg> {
+/// Keep the raw reviewer lists until the concurrent review-state read finishes.
+/// A top-level parse failure is an error so unreadable output stays distinct from an empty inbox.
+async fn my_work_leg(endpoint: &str, hostname: &str) -> AppResult<Vec<serde_json::Value>> {
     let out = run_glab_api_for_host(hostname, &[endpoint], GLAB_NETWORK_TIMEOUT).await?;
-    let raw: Vec<serde_json::Value> = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+    serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
         gl_unreadable(
             "your work items",
             format!("could not parse your GitLab work items: {e}"),
         )
-    })?;
-    let capped = raw.len() >= GITLAB_MY_WORK_PER_PAGE;
-    Ok(MyWorkLeg {
-        items: raw
-            .iter()
-            .filter_map(|v| my_work_item_from_value(v, is_pull_request))
-            .collect(),
-        capped,
     })
 }
 
@@ -424,9 +492,8 @@ async fn my_work_leg(
 /// because `scope=all` plus `reviewer_username` is the only filter GitLab offers
 /// for it.
 ///
-/// All-or-error WITHIN the host: a half-fetched host is ambiguous in a way the
-/// user can't see, so any failing leg fails this host. Whether that sinks the
-/// whole column is [`gitlab_my_work`]'s call.
+/// Each REST scope contributes rows, so losing one fails the host. The GraphQL
+/// read contributes only review states and may fail independently.
 async fn my_work_for_host(hostname: &str) -> AppResult<Vec<MyWorkLeg>> {
     // Same network round trip as the legs below and fail-CLOSED (`?`), so it takes
     // their timeout — not the short probe timeout `viewer_username` uses, which
@@ -458,13 +525,35 @@ async fn my_work_for_host(hostname: &str) -> AppResult<Vec<MyWorkLeg>> {
     ];
     // Independent reads of one host — run them concurrently (no spawn, so they may
     // borrow) and take the FIRST error in leg order.
-    let fetched = crate::forge::futures_join_all(
-        scopes
-            .iter()
-            .map(|(endpoint, is_pull_request)| my_work_leg(endpoint, hostname, *is_pull_request)),
-    )
-    .await;
-    fetched.into_iter().collect()
+    let (fetched, reviews) = tokio::join!(
+        crate::forge::futures_join_all(
+            scopes
+                .iter()
+                .map(|(endpoint, _)| my_work_leg(endpoint, hostname))
+        ),
+        my_work_reviews(hostname, &user.username),
+    );
+    fetched
+        .into_iter()
+        .zip(scopes)
+        .map(|(result, (_, is_pull_request))| {
+            let raw = result?;
+            Ok(MyWorkLeg {
+                capped: raw.len() >= GITLAB_MY_WORK_PER_PAGE,
+                items: raw
+                    .iter()
+                    .filter_map(|row| {
+                        my_work_item_from_value(
+                            row,
+                            is_pull_request,
+                            &user.username,
+                            reviews.as_ref(),
+                        )
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 /// Every open merge request and issue involving the signed-in GitLab user, across
@@ -17946,7 +18035,8 @@ pub async fn fork_activity(repo_path: &str) -> AppResult<ForgeForkActivity> {
 mod my_work_tests {
     use super::{
         my_work_column, my_work_hostname, my_work_item_from_value, my_work_project_from_web_url,
-        reviewer_filter,
+        my_work_review_state, parse_my_work_reviews, reviewer_filter, MyWorkReviewState,
+        MY_WORK_REVIEW_QUERY,
     };
     use crate::error::AppError;
     use crate::forge::model::Provider;
@@ -17961,6 +18051,7 @@ mod my_work_tests {
                 number: 1,
                 title: "t".into(),
                 is_pull_request: true,
+                review_state: MyWorkReviewState::None,
                 is_draft: false,
                 repo_full_name: "g/p".into(),
                 repo_owner: "g".into(),
@@ -17972,6 +18063,167 @@ mod my_work_tests {
             }],
             capped: false,
         }]
+    }
+
+    #[test]
+    fn review_query_reads_one_newest_first_page_with_viewer_interactions() {
+        assert_eq!(MY_WORK_REVIEW_QUERY, "query { currentUser { reviewRequestedMergeRequests(state: opened, first: 100, sort: UPDATED_DESC) { nodes { webUrl reviewers { nodes { username mergeRequestInteraction { reviewState } } } } } } }");
+    }
+
+    fn review_body(nodes: serde_json::Value) -> serde_json::Value {
+        json!({"data":{"currentUser":{"reviewRequestedMergeRequests":{"nodes":nodes}}}})
+    }
+
+    #[test]
+    fn review_states_join_by_full_url_and_viewer_username() {
+        let cases = [
+            ("UNREVIEWED", MyWorkReviewState::Requested),
+            ("REVIEW_STARTED", MyWorkReviewState::Requested),
+            ("UNAPPROVED", MyWorkReviewState::Requested),
+            ("REVIEWED", MyWorkReviewState::Reviewed),
+            ("APPROVED", MyWorkReviewState::Reviewed),
+            ("REQUESTED_CHANGES", MyWorkReviewState::Reviewed),
+            ("FUTURE_STATE", MyWorkReviewState::Unknown),
+        ];
+        let url =
+            |index: usize| format!("https://gitlab.acme.dev/g/p/-/merge_requests/{}", index + 1);
+        let mut nodes: Vec<_> = cases.iter().enumerate().map(|(index, (state, _))| {
+            json!({"webUrl": url(index), "reviewers": {"nodes": [
+                {"username":"someone-else", "mergeRequestInteraction":{"reviewState":"APPROVED"}},
+                {"username":"VIEWER", "mergeRequestInteraction":{"reviewState":state}}
+            ]}})
+        }).collect();
+        nodes.extend([
+            json!(null),
+            json!({"reviewers":{"nodes":[{"username":"viewer"}]}}),
+            json!({"webUrl":url(7), "reviewers":{"nodes":[{"username":"other"}]}}),
+            json!({"webUrl":url(8), "reviewers":{"nodes":[{"username":"viewer","mergeRequestInteraction":null}]}}),
+            json!({"webUrl":url(9), "reviewers":{"nodes":[{"username":"viewer","mergeRequestInteraction":{"reviewState":null}}]}}),
+        ]);
+        let reviews =
+            parse_my_work_reviews(&review_body(json!(nodes)).to_string(), "viewer").unwrap();
+        assert_eq!(reviews.len(), cases.len() + 2);
+        assert!(!reviews.contains_key(&url(7)));
+        for index in [8, 9] {
+            assert_eq!(reviews[&url(index)], MyWorkReviewState::Unknown);
+        }
+        for (index, (state, expected)) in cases.into_iter().enumerate() {
+            let raw = json!({"iid":index + 1, "title":"t", "web_url":url(index), "reviewers":[{"username":"Viewer"}]});
+            let item = my_work_item_from_value(&raw, true, "viewer", Some(&reviews)).unwrap();
+            assert_eq!(item.review_state, expected, "{state}");
+        }
+    }
+
+    #[test]
+    fn field_errors_preserve_other_review_interactions() {
+        let mut body = review_body(json!([
+            {"webUrl":"good", "reviewers":{"nodes":[{"username":"viewer","mergeRequestInteraction":{"reviewState":"APPROVED"}}]}},
+            {"webUrl":"errored", "reviewers":{"nodes":[{"username":"viewer","mergeRequestInteraction":null}]}}
+        ]));
+        body["errors"] = json!([{"message":"interaction unavailable","path":["currentUser","reviewRequestedMergeRequests","nodes",1,"reviewers","nodes",0,"mergeRequestInteraction"]}]);
+        let reviews = parse_my_work_reviews(&body.to_string(), "viewer");
+        assert_eq!(
+            reviews.as_ref().and_then(|r| r.get("good")),
+            Some(&MyWorkReviewState::Reviewed)
+        );
+        assert_eq!(reviews.unwrap()["errored"], MyWorkReviewState::Unknown);
+    }
+
+    #[test]
+    fn unreadable_review_envelopes_lack_a_current_user() {
+        for body in [
+            json!({"errors":[{"message":"unsupported field"}]}).to_string(),
+            json!({"data":{"currentUser":null}}).to_string(),
+            json!({"data":{}}).to_string(),
+            "not json".to_owned(),
+        ] {
+            assert!(parse_my_work_reviews(&body, "viewer").is_none(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_current_user_with_no_usable_nodes_yields_an_empty_map() {
+        for user in [
+            json!({}),
+            json!({"reviewRequestedMergeRequests":null}),
+            json!({"reviewRequestedMergeRequests":{"nodes":{}}}),
+        ] {
+            let body = json!({"data":{"currentUser":user}});
+            assert_eq!(
+                parse_my_work_reviews(&body.to_string(), "viewer"),
+                Some(Default::default())
+            );
+        }
+    }
+
+    #[test]
+    fn a_viewer_interaction_wins_over_an_incomplete_or_stale_rest_list() {
+        for expected in [
+            MyWorkReviewState::Reviewed,
+            MyWorkReviewState::Requested,
+            MyWorkReviewState::Unknown,
+        ] {
+            let reviews = [("mr".to_string(), expected)].into_iter().collect();
+            for raw in [
+                json!({"web_url":"mr"}),
+                json!({"web_url":"mr","reviewers":[]}),
+                json!({"web_url":"mr","reviewers":[{"username":"other"}]}),
+            ] {
+                assert_eq!(
+                    my_work_review_state(&raw, true, "viewer", Some(&reviews)),
+                    expected,
+                    "{raw}"
+                );
+                assert_eq!(
+                    my_work_review_state(&raw, false, "viewer", Some(&reviews)),
+                    MyWorkReviewState::None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_reviewer_missing_from_a_readable_page_has_unknown_state() {
+        let raw = json!({"web_url":"https://gitlab.acme.dev/g/p/-/merge_requests/1", "reviewers":[{"username":"viewer"}]});
+        let reviews = parse_my_work_reviews(&review_body(json!([])).to_string(), "viewer").unwrap();
+        for read in [Some(&reviews), None] {
+            assert_eq!(
+                my_work_review_state(&raw, true, "viewer", read),
+                MyWorkReviewState::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn rest_reviewer_membership_and_issues_survive_an_unreadable_review_page() {
+        let other = json!({"reviewers":[{"username":"other"}]});
+        assert_eq!(
+            my_work_review_state(&other, true, "viewer", None),
+            MyWorkReviewState::None
+        );
+        let authored = json!({"author":{"username":"viewer"}, "reviewers":[]});
+        assert_eq!(
+            my_work_review_state(&authored, true, "viewer", None),
+            MyWorkReviewState::None
+        );
+        for raw in [
+            json!({}),
+            json!({"reviewers":null}),
+            json!({"reviewers":{}}),
+            json!({"reviewers":[{"username":"other"},{}]}),
+            json!({"reviewers":[{"username":null}]}),
+            json!({"reviewers":[{"username":42}]}),
+            json!({"reviewers":[{"username":" "}]}),
+        ] {
+            assert_eq!(
+                my_work_review_state(&raw, true, "viewer", None),
+                MyWorkReviewState::Unknown
+            );
+            assert_eq!(
+                my_work_review_state(&raw, false, "viewer", None),
+                MyWorkReviewState::None
+            );
+        }
     }
 
     /// Hosts are isolated: a self-managed instance being down (or unaddressable
@@ -18188,7 +18440,7 @@ mod my_work_tests {
             "source_branch": "feat/x",
             "references": {"full": "group/sub/proj!42"}
         });
-        let item = my_work_item_from_value(&raw, true).expect("maps");
+        let item = my_work_item_from_value(&raw, true, "viewer", None).expect("maps");
         assert_eq!(item.provider, Provider::GitLab);
         assert_eq!(item.number, 42);
         assert!(item.is_pull_request);
@@ -18210,7 +18462,7 @@ mod my_work_tests {
             "updated_at": "2026-09-05T23:21:02Z",
             "draft": true
         });
-        let item = my_work_item_from_value(&self_managed, false).expect("maps");
+        let item = my_work_item_from_value(&self_managed, false, "viewer", None).expect("maps");
         assert_eq!(item.host, "gitlab.acme.dev");
         assert!(!item.is_pull_request);
         assert!(!item.is_draft);
@@ -18226,7 +18478,11 @@ mod my_work_tests {
             "web_url": "https://gitlab.com/g/p/-/merge_requests/7",
             "updated_at": "2026-09-05T00:00:00Z"
         });
-        assert!(!my_work_item_from_value(&good, true).expect("maps").is_draft);
+        assert!(
+            !my_work_item_from_value(&good, true, "viewer", None)
+                .expect("maps")
+                .is_draft
+        );
         for bad in [
             // No iid / title / web_url.
             json!({"title": "t", "web_url": "https://gitlab.com/g/p/-/merge_requests/1"}),
@@ -18241,7 +18497,7 @@ mod my_work_tests {
             json!({"iid": "seven", "title": "t", "web_url": "https://gitlab.com/g/p/-/issues/1"}),
         ] {
             assert!(
-                my_work_item_from_value(&bad, true).is_none(),
+                my_work_item_from_value(&bad, true, "viewer", None).is_none(),
                 "should have skipped {bad}"
             );
         }

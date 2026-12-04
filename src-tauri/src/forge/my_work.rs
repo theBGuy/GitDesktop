@@ -23,6 +23,24 @@ use crate::forge::model::Provider;
 /// number — its argv test pins the two together — and reports `capped` against it.
 pub const MY_WORK_LIMIT: usize = 200;
 
+/// The signed-in user's review relation to one inbox item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MyWorkReviewState {
+    /// An issue or a pull request with no review relation. The user's own GitHub PR
+    /// can carry `NotRequested` if the reviewed-by search failed or capped, or
+    /// `Unknown` if the review-requested search capped.
+    None,
+    /// The user's review is requested and they have not reviewed since.
+    Requested,
+    /// The user reviewed it and no newer request is waiting on them.
+    Reviewed,
+    /// Not awaiting the user's review; whether they reviewed it is unknown.
+    NotRequested,
+    /// The forge could not say. Never a default for the other four.
+    Unknown,
+}
+
 /// One open pull/merge request or issue in the inbox, flattened for the frontend.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +53,7 @@ pub struct MyWorkItem {
     pub number: u64,
     pub title: String,
     pub is_pull_request: bool,
+    pub review_state: MyWorkReviewState,
     /// Always false for issues.
     pub is_draft: bool,
     /// The repo's full path as its provider spells it. On GitHub and Bitbucket
@@ -180,7 +199,9 @@ pub fn merge_legs(legs: Vec<MyWorkLeg>, limit: usize) -> MyWorkPage {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MY_WORK_LIMIT};
+    use super::{
+        merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MyWorkReviewState, MY_WORK_LIMIT,
+    };
     use crate::forge::model::Provider;
     use serde_json::json;
 
@@ -190,6 +211,7 @@ mod tests {
             number,
             title: "t".into(),
             is_pull_request: true,
+            review_state: MyWorkReviewState::None,
             is_draft: false,
             repo_full_name: "group/proj".into(),
             repo_owner: "group".into(),
@@ -238,11 +260,26 @@ mod tests {
                 "repoFullName",
                 "repoName",
                 "repoOwner",
+                "reviewState",
                 "title",
                 "updatedAt",
                 "url",
             ]
         );
+        assert!(wire.get("review_state").is_none());
+        assert_eq!(wire["reviewState"], "none");
+        for (state, expected) in [
+            (MyWorkReviewState::None, "none"),
+            (MyWorkReviewState::Requested, "requested"),
+            (MyWorkReviewState::Reviewed, "reviewed"),
+            (MyWorkReviewState::NotRequested, "notRequested"),
+            (MyWorkReviewState::Unknown, "unknown"),
+        ] {
+            let tag = serde_json::to_value(state).unwrap();
+            assert_eq!(tag, expected);
+            assert_ne!(tag, "notrequested");
+            assert_ne!(tag, "not_requested");
+        }
         // The provider tag the frontend keys its badge and head-ref dispatch on.
         assert_eq!(wire.get("provider"), Some(&json!("gitlab")));
         assert_eq!(

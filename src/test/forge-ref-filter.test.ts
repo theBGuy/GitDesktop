@@ -65,6 +65,7 @@ const item = (
   url: `https://${provider}.com/o/r/${isPullRequest ? "pr" : "issue"}/${number}`,
   updatedAt: "2026-11-01T00:00:00Z",
   provider,
+  reviewState: "none",
 });
 
 describe("My work filter matches the ref each row prints", () => {

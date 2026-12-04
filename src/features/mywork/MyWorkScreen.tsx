@@ -1,19 +1,28 @@
+import { Toggle } from "@base-ui/react/toggle";
 import {
   ArrowLeftIcon,
   ArrowSquareOutIcon,
   ArrowsClockwiseIcon,
+  CheckIcon,
   CircleDashedIcon,
   CircleNotchIcon,
   GitPullRequestIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  defaultRangeExtractor,
+  type Range,
+  useVirtualizer,
+} from "@tanstack/react-virtual";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type RefObject,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -33,11 +42,14 @@ import {
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ToggleGroup } from "@/components/ui/toggle-group";
 import {
   OFFLINE_ROWS_NOTICE,
   offlinePendingMessage,
   refreshFailed,
 } from "@/features/conversations/remote-section-state";
+import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
+import { mergePinnedIndexes } from "@/features/repository/BranchSwitcherRows";
 import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
@@ -48,9 +60,11 @@ import { useForgeMyWork, useMyWorkSources } from "@/lib/git/queries";
 import {
   type ForgeProvider,
   type MyWorkItem,
+  type MyWorkReviewState,
   providerLabel,
 } from "@/lib/git/types";
 import { sameOpenCheckout } from "@/lib/git/worktree-default-path";
+import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import {
   keepNonRowPressOffList,
   listKeyboardNav,
@@ -77,14 +91,23 @@ import { useUiStore } from "@/lib/stores/ui";
 import { isAppError } from "@/lib/tauri/invoke";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
+import {
+  ARIA_DISABLED_CLASS,
+  useDisabledReason,
+} from "@/lib/use-disabled-reason";
 import { cn } from "@/lib/utils";
 import {
   filterMyWork,
   MY_WORK_LISTBOX_ID,
+  type MyWorkReviewPick,
+  type MyWorkSource,
   type MyWorkTab,
   mergeMyWorkPages,
+  myWorkFacets,
   myWorkOptionId,
   myWorkRef,
+  myWorkSources,
+  reviewStateOf,
 } from "./mywork-utils";
 
 /** Stable empty default, so a settings read that hasn't landed doesn't hand a
@@ -185,6 +208,76 @@ function scopeSentence(providers: ForgeProvider[]): string {
     );
   }
   return parts.join(" ");
+}
+
+/** The Review switch's caption. My work mounts once, so a constant id is unique. */
+const REVIEW_CAPTION_ID = "my-work-review-caption";
+
+/** Why the Review switch holds on the Issues tab. */
+const REVIEW_HELD_REASON = "Issues have no review state";
+
+const REVIEW_PICKS: readonly MyWorkReviewPick[] = [
+  "any",
+  "requested",
+  "reviewed",
+];
+
+const REVIEW_PICK_LABEL: Record<MyWorkReviewPick, string> = {
+  any: "Any",
+  requested: "To review",
+  reviewed: "Reviewed",
+};
+
+/** What the filtered-empty line calls the current tab's rows. */
+const KIND_NOUN: Record<MyWorkTab, string> = {
+  all: "items",
+  prs: "pull requests",
+  issues: "issues",
+};
+
+/** The row badge per review state. A state the forge couldn't report gets
+ *  none: the badge text is the meaning, so it is never a guess. */
+const REVIEW_BADGE: Record<
+  MyWorkReviewState,
+  { label: string; variant: "secondary" | "outline"; check: boolean } | null
+> = {
+  none: null,
+  requested: { label: "To review", variant: "secondary", check: false },
+  reviewed: { label: "Reviewed", variant: "outline", check: true },
+  notRequested: null,
+  unknown: null,
+};
+
+const NO_NOTES: string[] = [];
+const NO_SOURCES: string[] = [];
+
+/** A chip's label: the forge alone, or with its host once that forge has two
+ *  or more hosts in the rows. */
+function sourceLabel(source: MyWorkSource): string {
+  const name = providerLabel(source.provider);
+  return source.multiHost && source.host ? `${name} · ${source.host}` : name;
+}
+
+/** The note for one source's pull requests a review pick leaves out because
+ *  the forge couldn't say. */
+function unreportedLine(source: MyWorkSource, n: number): string {
+  const noun = `${PR_NOUN[source.provider]}${n === 1 ? "" : "s"}`;
+  const shown = n === 1 ? "it isn't" : "they aren't";
+  return `${sourceLabel(source)} couldn't report your review state for ${n} ${noun}, so ${shown} shown under this filter.`;
+}
+
+/** Marks a control as holding focus, for useFocusOnControlsSwap's leaving
+ *  edge. A blur to nowhere keeps the mark: a focused control removed from the
+ *  DOM, or a click on blank space, leaves focus lost either way. */
+function focusMark(ref: RefObject<boolean>) {
+  return {
+    onFocus: () => {
+      ref.current = true;
+    },
+    onBlur: (e: ReactFocusEvent) => {
+      if (e.relatedTarget !== null) ref.current = false;
+    },
+  };
 }
 
 /** One provider's slice of the inbox: whether it is configured at all, and the
@@ -340,6 +433,10 @@ export function MyWorkScreen() {
   // skeleton. Component state because the screen unmounts on close, so each open
   // gets its own window.
   const [firstPaint, setFirstPaint] = useState(false);
+  // The forge pick (source keys) and the review pick. Component state, so both
+  // reset each time My work opens.
+  const [sourcePick, setSourcePick] = useState<string[]>([]);
+  const [reviewPick, setReviewPick] = useState<MyWorkReviewPick>("any");
 
   const settings = useSettings();
   const recents = settings.data?.recentRepos ?? NO_RECENTS;
@@ -383,8 +480,27 @@ export function MyWorkScreen() {
   const pendingGenRef = useRef(0);
 
   const items = page.items;
-  const prCount = items.filter((i) => i.isPullRequest).length;
-  const visible = filterMyWork(items, tab, filter);
+  const hasPullRequest = items.some((i) => i.isPullRequest);
+  const sourceList = myWorkSources(items);
+  // A pick narrows only while its control is on screen: a pressed source with
+  // no rows left, or any pick once the chips hide at one source, applies
+  // nothing (and is released below), and with no pull request the review pick
+  // is kept but applies nothing. Keyed on the sources, never on `loading`, so a
+  // refresh keeps the pick.
+  const effectiveSources =
+    sourceList.length >= 2
+      ? sourcePick.filter((key) => sourceList.some((s) => s.key === key))
+      : NO_SOURCES;
+  const effectiveReview = hasPullRequest ? reviewPick : "any";
+  const facets = myWorkFacets(items, {
+    tab,
+    sources: effectiveSources,
+    review: effectiveReview,
+  });
+  const visible = filterMyWork(items, tab, filter, {
+    sources: effectiveSources,
+    review: effectiveReview,
+  });
 
   const anySettled = enabledLegs.some(settled);
   const allSettled = enabledLegs.every(settled);
@@ -431,13 +547,41 @@ export function MyWorkScreen() {
   const showCounts =
     !loading && (items.length > 0 || (allSettled && answeredLegs.length > 0));
   const counts = showCounts
-    ? { all: items.length, prs: prCount, issues: items.length - prCount }
+    ? facets.tabs
     : { all: null, prs: null, issues: null };
   // Derived, never stored: a row the filter has hidden simply stops being
   // active, and arrow keys restart from the ends of the new visible set.
   const activeIndex = interactive.findIndex((i) => i.url === activeUrl);
   const activeId =
     activeIndex >= 0 ? myWorkOptionId(interactive[activeIndex].url) : undefined;
+  // The second toolbar row's state. The switch holds on Issues, which keeps the
+  // pick for the other tabs.
+  const reviewHeld = tab === "issues";
+  const reviewInEffect = effectiveReview !== "any" && !reviewHeld;
+  const query = filter.trim();
+  const filtering =
+    effectiveSources.length > 0 || reviewInEffect || query !== "";
+  const showSourceChips = !loading && sourceList.length >= 2;
+  const showReviewSwitch = !loading && hasPullRequest;
+  // The body's filtered-empty branch, which is where Clear filters renders.
+  const clearShown =
+    !loading && items.length > 0 && visible.length === 0 && filtering;
+  const filterParts = [
+    ...sourceList
+      .filter((s) => effectiveSources.includes(s.key))
+      .map(sourceLabel),
+    ...(reviewInEffect ? [REVIEW_PICK_LABEL[effectiveReview]] : []),
+    ...(query !== "" ? [`“${query}”`] : []),
+  ];
+  const filteredEmpty = filtering
+    ? `No ${KIND_NOUN[tab]} match these filters: ${filterParts.join(", ")}.`
+    : null;
+  const reviewNotes = loading
+    ? NO_NOTES
+    : sourceList.flatMap((s) => {
+        const n = facets.unreported[s.key] ?? 0;
+        return n > 0 ? [unreportedLine(s, n)] : [];
+      });
   // Only a total failure earns the error screen — one failed leg among several
   // is a quiet notice under the rows the rest supplied.
   const errors = failedLegs(
@@ -465,6 +609,77 @@ export function MyWorkScreen() {
     void sources.refetch();
     for (const leg of enabledLegs) void leg.query.refetch();
   }
+
+  // A pressed source whose rows are gone is released, so it comes back
+  // unpressed; the other pressed sources stand.
+  const sourcePickDropped = effectiveSources.length < sourcePick.length;
+  const releaseDroppedSources = useEffectEvent(() =>
+    setSourcePick(effectiveSources),
+  );
+  useEffect(() => {
+    if (sourcePickDropped) releaseDroppedSources();
+  }, [sourcePickDropped]);
+
+  // Clears what the filtered-empty line names; the kind tab is the slice, not a
+  // filter, so it stays, and a pick the Issues tab holds isn't in effect, so it
+  // waits for the other tabs.
+  function clearFilters() {
+    setSourcePick([]);
+    if (!reviewHeld) setReviewPick("any");
+    setFilter("");
+  }
+  const reviewOperable = showReviewSwitch && !reviewHeld;
+  useHotkeyAction(
+    "my-work-review-any",
+    () => setReviewPick("any"),
+    reviewOperable,
+  );
+  useHotkeyAction(
+    "my-work-review-requested",
+    () => setReviewPick("requested"),
+    reviewOperable,
+  );
+  useHotkeyAction(
+    "my-work-review-reviewed",
+    () => setReviewPick("reviewed"),
+    reviewOperable,
+  );
+  useHotkeyAction("my-work-clear-filters", clearFilters, filtering);
+
+  // A filter control that unmounts while holding focus hands it to the filter
+  // input, the list's driving control.
+  const inputRef = useRef<HTMLInputElement>(null);
+  const chipsFocusRef = useRef(false);
+  const reviewFocusRef = useRef(false);
+  const clearFocusRef = useRef(false);
+  useFocusOnControlsSwap(showSourceChips, inputRef, chipsFocusRef);
+  useFocusOnControlsSwap(showReviewSwitch, inputRef, reviewFocusRef);
+  useFocusOnControlsSwap(clearShown, inputRef, clearFocusRef);
+  // WebKit doesn't focus a button on click, so the Clear button's rescue may
+  // never arm: its press lands focus on the input itself.
+  function clearFromButton() {
+    clearFilters();
+    inputRef.current?.focus();
+  }
+  // One chip leaving while the group stays (its source's rows went) unmounts
+  // the focused node with no swap for the hook above to see. The mark keeps
+  // the hook's rule: only focus that chip held, now on <body>, is moved.
+  const focusedChipRef = useRef<string | null>(null);
+  const sourceKeys = sourceList.map((s) => s.key).join("\n");
+  useLayoutEffect(() => {
+    const key = focusedChipRef.current;
+    if (key === null || sourceKeys.split("\n").includes(key)) return;
+    focusedChipRef.current = null;
+    if (document.activeElement === document.body) inputRef.current?.focus();
+  }, [sourceKeys]);
+  // Held by aria-disabled, never the trigger's `disabled` prop: Base UI keeps a
+  // disabled tab focusable and swallows every key but Tab on it, Escape included.
+  const reviewHold = useDisabledReason({
+    disabled: reviewHeld,
+    reason: REVIEW_HELD_REASON,
+  });
+  // The list's Menu-key route to a row, registered by MyWorkList.
+  const revealRowRef = useRef<((url: string) => void) | null>(null);
 
   // Esc closes the inbox. Guarded so Base UI popups (which mark the event
   // consumed) get first claim; an effect event reads the latest closeMyWork.
@@ -661,7 +876,7 @@ export function MyWorkScreen() {
       // menu to ask for, so that menu stays reachable.
       if (item) {
         e.preventDefault();
-        openRowContextMenu(item.url);
+        revealRowRef.current?.(item.url);
         if (e.key === "ContextMenu") armMenuKeyFollowUp();
       }
       return;
@@ -734,8 +949,109 @@ export function MyWorkScreen() {
           aria-autocomplete="list"
           aria-activedescendant={activeId}
           className="h-8 min-w-40 flex-1"
+          ref={inputRef}
         />
       </div>
+      {(showSourceChips || showReviewSwitch) && (
+        <div className="flex flex-wrap items-center gap-2 border-b px-3 py-1.5">
+          {showSourceChips && (
+            <ToggleGroup
+              aria-label="Forges"
+              multiple
+              spacing={1}
+              value={effectiveSources}
+              onValueChange={(next) => setSourcePick(next as string[])}
+              className="flex-wrap"
+              {...focusMark(chipsFocusRef)}
+            >
+              {sourceList.map((source) => (
+                <Toggle
+                  key={source.key}
+                  value={source.key}
+                  onFocus={() => {
+                    focusedChipRef.current = source.key;
+                  }}
+                  onBlur={(e) => {
+                    if (e.relatedTarget !== null) focusedChipRef.current = null;
+                  }}
+                  render={
+                    <Button
+                      variant={
+                        effectiveSources.includes(source.key)
+                          ? "secondary"
+                          : "ghost"
+                      }
+                      size="xs"
+                    />
+                  }
+                >
+                  <ProviderIcon
+                    provider={source.provider}
+                    className="size-3 shrink-0"
+                  />
+                  {sourceLabel(source)}
+                  <Count
+                    n={showCounts ? (facets.sources[source.key] ?? 0) : null}
+                  />
+                </Toggle>
+              ))}
+            </ToggleGroup>
+          )}
+          {showReviewSwitch && (
+            <div
+              className="ml-auto flex items-center gap-2"
+              {...focusMark(reviewFocusRef)}
+            >
+              <span
+                id={REVIEW_CAPTION_ID}
+                className="text-xs text-muted-foreground"
+              >
+                Review
+              </span>
+              <span
+                className={cn(
+                  "inline-flex",
+                  reviewHold.blockedReason !== null && "cursor-not-allowed",
+                )}
+                title={reviewHold.wrapperTitle}
+              >
+                <Tabs
+                  value={reviewPick}
+                  onValueChange={(v) => {
+                    if (!reviewHeld) setReviewPick(v as MyWorkReviewPick);
+                  }}
+                >
+                  <TabsList aria-labelledby={REVIEW_CAPTION_ID}>
+                    {REVIEW_PICKS.map((pick) => (
+                      <TabsTrigger
+                        key={pick}
+                        value={pick}
+                        aria-disabled={reviewHeld || undefined}
+                        aria-describedby={reviewHold.describedBy}
+                        className={ARIA_DISABLED_CLASS}
+                      >
+                        {REVIEW_PICK_LABEL[pick]}
+                        <Count
+                          n={
+                            pick === "any" || !showCounts
+                              ? null
+                              : facets.review[pick]
+                          }
+                        />
+                      </TabsTrigger>
+                    ))}
+                  </TabsList>
+                </Tabs>
+                {reviewHold.blockedReason !== null && (
+                  <span id={reviewHold.reasonId} className="sr-only">
+                    {reviewHold.blockedReason}
+                  </span>
+                )}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
 
       <MyWorkBody
         loading={loading}
@@ -758,6 +1074,10 @@ export function MyWorkScreen() {
         onSelect={setActiveUrl}
         onOpen={(item, opts) => void openItem(item, opts)}
         onOpenOnWeb={openOnWeb}
+        filteredEmpty={filteredEmpty}
+        onClearFilters={clearFromButton}
+        clearFocusRef={clearFocusRef}
+        revealRef={revealRowRef}
       />
       {/* Outside every body branch and never unmounted: a live region announces
           CHANGES, so one that appears already carrying its first line is silent.
@@ -766,6 +1086,7 @@ export function MyWorkScreen() {
         legs={fatal ? NO_LEGS : enabledLegs}
         bodyOffline={offline}
         sourcesFailed={!fatal && sources.isError}
+        reviewNotes={reviewNotes}
       />
       {/* A slow open's spoken wait, mounted empty for the same reason. Nothing
           visible: the row's spinner is the sighted cue, and focus stays put. */}
@@ -799,6 +1120,10 @@ function MyWorkBody({
   onSelect,
   onOpen,
   onOpenOnWeb,
+  filteredEmpty,
+  onClearFilters,
+  clearFocusRef,
+  revealRef,
 }: {
   loading: boolean;
   /** Nothing drawn while a leg waits offline: a parked first fetch never ends
@@ -819,6 +1144,11 @@ function MyWorkBody({
   onSelect: (url: string) => void;
   onOpen: OpenItem;
   onOpenOnWeb: (item: MyWorkItem) => void;
+  /** The filtered-empty line naming the filters in effect, or null with none. */
+  filteredEmpty: string | null;
+  onClearFilters: () => void;
+  clearFocusRef: RefObject<boolean>;
+  revealRef: RefObject<((url: string) => void) | null>;
 }) {
   if (offline) {
     return <QuietLine>{offlinePendingMessage("your work")}</QuietLine>;
@@ -870,7 +1200,24 @@ function MyWorkBody({
   if (visible.length === 0) {
     return (
       <>
-        <QuietLine>No items match.</QuietLine>
+        {filteredEmpty === null ? (
+          <QuietLine>No items match.</QuietLine>
+        ) : (
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
+            <p className="max-w-sm text-xs text-muted-foreground">
+              {filteredEmpty}
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onClearFilters}
+              {...focusMark(clearFocusRef)}
+            >
+              Clear filters
+            </Button>
+          </div>
+        )}
         {capped && <CapNote />}
       </>
     );
@@ -885,6 +1232,7 @@ function MyWorkBody({
         onSelect={onSelect}
         onOpen={onOpen}
         onOpenOnWeb={onOpenOnWeb}
+        revealRef={revealRef}
       />
       {capped && <CapNote />}
     </>
@@ -901,6 +1249,7 @@ function MyWorkList({
   onSelect,
   onOpen,
   onOpenOnWeb,
+  revealRef,
 }: {
   items: MyWorkItem[];
   activeIndex: number;
@@ -909,6 +1258,8 @@ function MyWorkList({
   onSelect: (url: string) => void;
   onOpen: OpenItem;
   onOpenOnWeb: (item: MyWorkItem) => void;
+  /** Filled with this list's route to a row's menu while it is mounted. */
+  revealRef: RefObject<((url: string) => void) | null>;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
   const [menuItem, setMenuItem] = useState<MyWorkItem | null>(null);
@@ -917,7 +1268,29 @@ function MyWorkList({
     getScrollElement: () => parentRef.current,
     estimateSize: () => 33,
     overscan: 12,
+    // The active row stays mounted however far the list scrolled, so
+    // aria-activedescendant always names an element in the document.
+    rangeExtractor: (range: Range) =>
+      mergePinnedIndexes(
+        defaultRangeExtractor(range),
+        [activeIndex],
+        items.length,
+      ),
   });
+
+  // The Menu key's route to a row: scroll it into the window, then open its
+  // menu. scrollToIndex writes the offset synchronously and the pin keeps the
+  // row mounted, so the anchor read right after is the revealed row's.
+  useLayoutEffect(() => {
+    revealRef.current = (url) => {
+      const index = items.findIndex((i) => i.url === url);
+      if (index >= 0) virtualizer.scrollToIndex(index, { align: "auto" });
+      openRowContextMenu(url);
+    };
+    return () => {
+      revealRef.current = null;
+    };
+  }, [items, virtualizer, revealRef]);
 
   // Armed by a right-click, consumed by the very next run of the align effect:
   // the menu opens anchored to the cursor, so aligning the row it selected would
@@ -1058,11 +1431,14 @@ function MyWorkNotices({
   legs,
   bodyOffline,
   sourcesFailed,
+  reviewNotes,
 }: {
   legs: MyWorkLeg[];
   /** The body already says the inbox waits offline; parked legs add nothing. */
   bodyOffline: boolean;
   sourcesFailed: boolean;
+  /** One line per source whose unreported pull requests a review pick hides. */
+  reviewNotes: string[];
 }) {
   const lines = legs.flatMap((leg) => {
     // A parked leg is waiting, not failing: no failure line. Its drawn rows are
@@ -1077,6 +1453,7 @@ function MyWorkNotices({
     return settledNow(leg) ? [] : [FETCH_NOTICE[leg.provider]];
   });
   if (sourcesFailed) lines.push(SOURCES_NOTICE);
+  lines.push(...reviewNotes);
   return (
     <div aria-live="polite" className="px-3 text-[11px] text-muted-foreground">
       {/* Deduped: several parked legs share the one offline line. */}
@@ -1172,6 +1549,7 @@ function MyWorkRow({
           Draft
         </Badge>
       )}
+      <ReviewBadge item={item} />
       {/* The glyph is decorative, so the forge rides the row's ACCESSIBLE text,
           announced after the name (rows are scanned by repo): one name can live
           on several forges, and a shape says nothing to a screen reader.
@@ -1220,6 +1598,19 @@ function Count({ n }: { n: number | null }) {
     <span className="ml-1.5 text-[10px] tabular-nums text-muted-foreground">
       {n}
     </span>
+  );
+}
+
+/** A pull request's review badge, sized like Draft. Its text is part of the
+ *  option's accessible text, so the meaning never rides color alone. */
+function ReviewBadge({ item }: { item: MyWorkItem }) {
+  const badge = REVIEW_BADGE[reviewStateOf(item)];
+  if (badge === null) return null;
+  return (
+    <Badge variant={badge.variant} className="h-4">
+      {badge.check && <CheckIcon aria-hidden />}
+      {badge.label}
+    </Badge>
   );
 }
 

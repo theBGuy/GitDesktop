@@ -5,9 +5,11 @@
 //! auth and never handles a token. Account-scoped — no repo path — because the
 //! whole point is the items that live OUTSIDE the checked-out repo.
 //!
-//! Three queries: `involves:` does NOT cover review-requested, and measured gh
-//! behavior rejects `isDraft` on `search issues`, so involved PRs need their own
-//! `search prs` leg. Their results ride the neutral [`merge_legs`].
+//! Separate PR searches cover involvement, review requests (including team
+//! requests), and reviews on other authors' PRs. Involved issues use a fourth
+//! query because `gh search issues` rejects the PR field `isDraft`.
+
+use std::collections::HashSet;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -15,7 +17,8 @@ use serde_json::Value;
 use crate::error::AppResult;
 use crate::forge::model::Provider;
 use crate::forge::my_work::{
-    merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MyWorkPage, MY_WORK_LIMIT,
+    merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MyWorkPage, MyWorkReviewState,
+    MY_WORK_LIMIT,
 };
 use crate::github::gh_unreadable;
 use crate::github::runner::{run_gh, GH_NETWORK_TIMEOUT};
@@ -109,10 +112,7 @@ const INVOLVES_ISSUES_ARGS: &[&str] = &[
     MY_WORK_ISSUE_FIELDS,
 ];
 
-/// Leg 3: the pull requests awaiting the user's review, which `involves:` cannot see.
-/// Every hit here is a PR by construction — `gh search prs` cannot return an
-/// issue — which is what [`my_work`] passes as this leg's `is_pull_request`
-/// default.
+/// A team request can match the author's own PR, which belongs in the involves leg.
 const REVIEW_REQUESTED_ARGS: &[&str] = &[
     "search",
     "prs",
@@ -126,13 +126,33 @@ const REVIEW_REQUESTED_ARGS: &[&str] = &[
     "desc",
     "--json",
     MY_WORK_PR_FIELDS,
+    "--",
+    "-author:@me",
+];
+
+/// GitHub counts an author's review replies as reviews on their own PR.
+const REVIEWED_BY_ARGS: &[&str] = &[
+    "search",
+    "prs",
+    "--reviewed-by=@me",
+    "--state=open",
+    "--limit",
+    "200",
+    "--sort",
+    "updated",
+    "--order",
+    "desc",
+    "--json",
+    MY_WORK_PR_FIELDS,
+    "--",
+    "-author:@me",
 ];
 
 /// Narrow one intake hit to a wire item, or `None` when it can't address
 /// anything: a hit without number, title, url, or a splittable `owner/name` has
 /// no usable link, so it is dropped rather than rendered broken.
 ///
-/// `default_is_pull_request` applies only when gh omits the field: both PR legs
+/// `default_is_pull_request` applies only when gh omits the field: all PR legs
 /// query `gh search prs`, where every hit is a PR, so a blanket `false` would
 /// classify those PRs as issues.
 fn item_from_intake(raw: GhSearchItem, default_is_pull_request: bool) -> Option<MyWorkItem> {
@@ -152,11 +172,17 @@ fn item_from_intake(raw: GhSearchItem, default_is_pull_request: bool) -> Option<
     // The shared remote-URL host parser, so Enterprise hosts and IPv6 literals
     // are spelled the same here as everywhere else in the app.
     let host = crate::forge::remote_host(&url).unwrap_or_default();
+    let is_pull_request = raw.is_pull_request.unwrap_or(default_is_pull_request);
     Some(MyWorkItem {
         provider: Provider::GitHub,
         number,
         title,
-        is_pull_request: raw.is_pull_request.unwrap_or(default_is_pull_request),
+        is_pull_request,
+        review_state: if is_pull_request {
+            MyWorkReviewState::Unknown
+        } else {
+            MyWorkReviewState::None
+        },
         is_draft: raw.is_draft.unwrap_or(false),
         repo_full_name,
         repo_owner,
@@ -170,62 +196,129 @@ fn item_from_intake(raw: GhSearchItem, default_is_pull_request: bool) -> Option<
     })
 }
 
-/// Parse one leg's `gh search … --json` stdout into wire items. Per-hit
-/// tolerance: each element is deserialized on its own so one malformed hit is
-/// skipped rather than sinking the batch. A top-level parse failure IS an error —
-/// an empty inbox and unreadable output must not look alike to the caller.
-fn parse_my_work(stdout: &str, default_is_pull_request: bool) -> AppResult<MyWorkLeg> {
-    let raw: Vec<Value> = serde_json::from_str(stdout).map_err(|e| {
+/// A top-level parse failure is an error so unreadable output stays distinct from an empty inbox.
+fn search_hits(stdout: &str) -> AppResult<Vec<Value>> {
+    serde_json::from_str(stdout).map_err(|e| {
         gh_unreadable(
             "your work items",
             format!("could not parse your GitHub work items: {e}"),
         )
-    })?;
-    // A leg that came back with as many elements as it ASKED for may have had
-    // more on the server; dropped hits below already shrank `items`, so this is
-    // the last point that can see it.
+    })
+}
+
+fn display_leg(raw: Vec<Value>, default_is_pull_request: bool) -> MyWorkLeg {
     let capped = raw.len() >= MY_WORK_LIMIT;
-    Ok(MyWorkLeg {
+    MyWorkLeg {
         items: raw
             .into_iter()
             .filter_map(|v| serde_json::from_value::<GhSearchItem>(v).ok())
             .filter_map(|raw| item_from_intake(raw, default_is_pull_request))
             .collect(),
         capped,
-    })
+    }
 }
 
-/// Every open pull request and issue involving the signed-in GitHub user,
-/// across every repo they can see, plus the ones awaiting their review.
-///
-/// Sequential rather than concurrent: three `gh` spawns keep the failure mode
-/// simple, and any leg failing fails the call rather than partially filling the
-/// inbox.
+fn parse_my_work(stdout: &str, default_is_pull_request: bool) -> AppResult<MyWorkLeg> {
+    Ok(display_leg(search_hits(stdout)?, default_is_pull_request))
+}
+
+struct ReviewMembership {
+    urls: HashSet<String>,
+    incomplete: bool,
+}
+
+fn parse_review_leg(stdout: &str) -> AppResult<(MyWorkLeg, ReviewMembership)> {
+    let hits = search_hits(stdout)?;
+    let mut urls = HashSet::new();
+    let mut incomplete = hits.len() >= MY_WORK_LIMIT;
+    // A hit can identify a PR even when its title or other display fields are unreadable.
+    for hit in &hits {
+        if let Some(url) = hit["url"].as_str().filter(|url| !url.trim().is_empty()) {
+            urls.insert(url.to_owned());
+        } else {
+            incomplete = true;
+        }
+    }
+    Ok((
+        display_leg(hits, true),
+        ReviewMembership { urls, incomplete },
+    ))
+}
+
+fn review_page(
+    involves_prs: MyWorkLeg,
+    involves_issues: MyWorkLeg,
+    (requested_rows, requested): (MyWorkLeg, ReviewMembership),
+    reviewed_by: Option<(MyWorkLeg, ReviewMembership)>,
+) -> MyWorkPage {
+    let (reviewed_rows, reviewed) = reviewed_by.unzip();
+    let mut legs = vec![involves_prs, involves_issues, requested_rows];
+    legs.extend(reviewed_rows);
+    // The merge keeps the first copy, so every leg must see the same URL sets.
+    for item in legs.iter_mut().flat_map(|leg| &mut leg.items) {
+        item.review_state = if !item.is_pull_request {
+            MyWorkReviewState::None
+        } else if requested.urls.contains(&item.url) {
+            MyWorkReviewState::Requested
+        } else if requested.incomplete {
+            MyWorkReviewState::Unknown
+        } else if reviewed
+            .as_ref()
+            .is_some_and(|leg| leg.urls.contains(&item.url))
+        {
+            MyWorkReviewState::Reviewed
+        } else if reviewed.as_ref().is_none_or(|leg| leg.incomplete) {
+            MyWorkReviewState::NotRequested
+        } else {
+            MyWorkReviewState::None
+        };
+    }
+    let mut page = merge_legs(legs, MY_WORK_LIMIT);
+    page.truncated |= reviewed.is_none();
+    page
+}
+
+/// The three required searches run in order, and any failure fails the call.
+/// The reviewed-by search runs alongside them because it is the slowest.
+/// Its failure only marks the page truncated.
 pub async fn my_work() -> AppResult<MyWorkPage> {
-    let involves_prs = run_gh(None, INVOLVES_PRS_ARGS, GH_NETWORK_TIMEOUT).await?;
-    let involves_prs = parse_my_work(&involves_prs.stdout_lossy(), true)?;
-    let involves_issues = run_gh(None, INVOLVES_ISSUES_ARGS, GH_NETWORK_TIMEOUT).await?;
-    let involves_issues = parse_my_work(&involves_issues.stdout_lossy(), false)?;
-    let review_requested = run_gh(None, REVIEW_REQUESTED_ARGS, GH_NETWORK_TIMEOUT).await?;
-    // `gh search prs`: an omitted `isPullRequest` still means PR.
-    let review_requested = parse_my_work(&review_requested.stdout_lossy(), true)?;
-    Ok(merge_legs(
-        vec![involves_prs, involves_issues, review_requested],
-        MY_WORK_LIMIT,
+    let required = async {
+        let involves_prs = run_gh(None, INVOLVES_PRS_ARGS, GH_NETWORK_TIMEOUT).await?;
+        let involves_prs = parse_my_work(&involves_prs.stdout_lossy(), true)?;
+        let involves_issues = run_gh(None, INVOLVES_ISSUES_ARGS, GH_NETWORK_TIMEOUT).await?;
+        let involves_issues = parse_my_work(&involves_issues.stdout_lossy(), false)?;
+        let review_requested = run_gh(None, REVIEW_REQUESTED_ARGS, GH_NETWORK_TIMEOUT).await?;
+        let review_requested = parse_review_leg(&review_requested.stdout_lossy())?;
+        AppResult::Ok((involves_prs, involves_issues, review_requested))
+    };
+    let reviewed_by = async {
+        run_gh(None, REVIEWED_BY_ARGS, GH_NETWORK_TIMEOUT)
+            .await
+            .and_then(|out| parse_review_leg(&out.stdout_lossy()))
+            .ok()
+    };
+    let (required, reviewed_by) = tokio::join!(required, reviewed_by);
+    let (involves_prs, involves_issues, review_requested) = required?;
+    Ok(review_page(
+        involves_prs,
+        involves_issues,
+        review_requested,
+        reviewed_by,
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        merge_legs, parse_my_work, MyWorkItem, MyWorkLeg, MyWorkPage, INVOLVES_ISSUES_ARGS,
-        INVOLVES_PRS_ARGS, MY_WORK_ISSUE_FIELDS, MY_WORK_LIMIT, MY_WORK_PR_FIELDS,
+        merge_legs, parse_my_work, parse_review_leg, review_page, MyWorkItem, MyWorkLeg,
+        MyWorkPage, MyWorkReviewState, ReviewMembership, INVOLVES_ISSUES_ARGS, INVOLVES_PRS_ARGS,
+        MY_WORK_ISSUE_FIELDS, MY_WORK_LIMIT, MY_WORK_PR_FIELDS, REVIEWED_BY_ARGS,
         REVIEW_REQUESTED_ARGS,
     };
     use serde_json::{json, Value};
 
     /// A two-leg fold over the neutral N-leg merge — what the merge-semantics
-    /// tests below need; [`super::my_work`] itself folds three legs.
+    /// tests below need.
     fn merge_my_work(involves: MyWorkLeg, review_requested: MyWorkLeg) -> MyWorkPage {
         merge_legs(vec![involves, review_requested], MY_WORK_LIMIT)
     }
@@ -250,9 +343,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&items[0]).unwrap()["isDraft"], false);
     }
 
-    /// All three legs are pinned because each carries a correctness constraint,
-    /// not just a preference: without `--sort updated`, gh's best-match default
-    /// makes `--limit 200` a relevance subset that can omit recent items.
+    /// Without newest-first ordering the search limit can omit recent items.
     #[test]
     fn args_carry_the_whole_inbox_query() {
         assert!(INVOLVES_PRS_ARGS.starts_with(&["search", "prs"]));
@@ -264,6 +355,10 @@ mod tests {
         // `involves:` doesn't cover review-requested.
         assert!(REVIEW_REQUESTED_ARGS.starts_with(&["search", "prs"]));
         assert!(REVIEW_REQUESTED_ARGS.contains(&"--review-requested=@me"));
+        assert!(REVIEW_REQUESTED_ARGS.ends_with(&["--", "-author:@me"]));
+        assert!(REVIEWED_BY_ARGS.starts_with(&["search", "prs"]));
+        assert!(REVIEWED_BY_ARGS.contains(&"--reviewed-by=@me"));
+        assert!(REVIEWED_BY_ARGS.ends_with(&["--", "-author:@me"]));
         assert_eq!(
             MY_WORK_ISSUE_FIELDS,
             "number,title,isPullRequest,repository,updatedAt,url,author"
@@ -281,6 +376,7 @@ mod tests {
             (INVOLVES_PRS_ARGS, MY_WORK_PR_FIELDS),
             (INVOLVES_ISSUES_ARGS, MY_WORK_ISSUE_FIELDS),
             (REVIEW_REQUESTED_ARGS, MY_WORK_PR_FIELDS),
+            (REVIEWED_BY_ARGS, MY_WORK_PR_FIELDS),
         ] {
             let has_pair = |pair: &[&str; 2]| args.windows(2).any(|w| w == pair.as_slice());
             assert!(args.contains(&"--state=open"));
@@ -297,6 +393,171 @@ mod tests {
                 "{args:?} limit must match MY_WORK_LIMIT",
             );
         }
+    }
+
+    fn search_json(numbers: &[u64], is_pr: bool, capped: bool) -> String {
+        let mut hits: Vec<_> = numbers.iter().map(|number| json!({
+            "number": number, "title": "t", "repository": {"nameWithOwner": "org/repo"},
+            "url": format!("https://github.com/org/repo/{}/{number}", if is_pr { "pull" } else { "issues" }),
+        })).collect();
+        if capped {
+            hits.resize(MY_WORK_LIMIT, hits[0].clone());
+        }
+        json!(hits).to_string()
+    }
+
+    fn reviews(numbers: &[u64], capped: bool) -> (MyWorkLeg, ReviewMembership) {
+        parse_review_leg(&search_json(numbers, true, capped)).unwrap()
+    }
+
+    fn prs(numbers: &[u64]) -> MyWorkLeg {
+        parse_my_work(&search_json(numbers, true, false), true).unwrap()
+    }
+
+    fn row(page: &MyWorkPage, number: u64) -> &MyWorkItem {
+        page.items
+            .iter()
+            .find(|item| item.number == number)
+            .expect("row survives the merge")
+    }
+
+    #[test]
+    fn a_new_request_wins_over_a_review_on_the_involves_copy() {
+        let mut involves = prs(&[1]);
+        involves.items[0].title = "involves copy".into();
+        let page = review_page(
+            involves,
+            prs(&[]),
+            reviews(&[1], false),
+            Some(reviews(&[1], false)),
+        );
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(row(&page, 1).title, "involves copy");
+        assert_eq!(row(&page, 1).review_state, MyWorkReviewState::Requested);
+    }
+
+    #[test]
+    fn review_membership_survives_dropped_display_fields() {
+        let requested =
+            parse_review_leg(r#"[{"url":"https://github.com/org/repo/pull/1"}]"#).unwrap();
+        let reviewed =
+            parse_review_leg(r#"[{"url":"https://github.com/org/repo/pull/2","number":"bad"}]"#)
+                .unwrap();
+        let page = review_page(prs(&[1, 2, 3]), prs(&[]), requested, Some(reviewed));
+        assert_eq!(row(&page, 1).review_state, MyWorkReviewState::Requested);
+        assert_eq!(row(&page, 2).review_state, MyWorkReviewState::Reviewed);
+        assert_eq!(row(&page, 3).review_state, MyWorkReviewState::None);
+    }
+
+    #[test]
+    fn an_unidentified_review_hit_makes_only_absence_uncertain() {
+        for hit in [
+            json!({}),
+            json!({"url":null}),
+            json!({"url":3}),
+            json!({"url":" "}),
+        ] {
+            let hits = json!([{"url":"https://github.com/org/repo/pull/1"}, hit]).to_string();
+            let requested = parse_review_leg(&hits).unwrap();
+            let page = review_page(
+                prs(&[1, 2]),
+                prs(&[]),
+                requested,
+                Some(reviews(&[2], false)),
+            );
+            assert_eq!(
+                row(&page, 2).review_state,
+                MyWorkReviewState::Unknown,
+                "{hit}"
+            );
+            assert_eq!(row(&page, 1).review_state, MyWorkReviewState::Requested);
+            let reviewed = parse_review_leg(&hits).unwrap();
+            let page = review_page(prs(&[1, 2]), prs(&[]), reviews(&[], false), Some(reviewed));
+            assert_eq!(
+                row(&page, 2).review_state,
+                MyWorkReviewState::NotRequested,
+                "{hit}"
+            );
+            assert_eq!(row(&page, 1).review_state, MyWorkReviewState::Reviewed);
+        }
+    }
+
+    #[test]
+    fn a_reviewed_only_pull_request_appears_as_reviewed() {
+        let page = review_page(
+            prs(&[]),
+            prs(&[]),
+            reviews(&[], false),
+            Some(reviews(&[1], false)),
+        );
+        assert_eq!(row(&page, 1).review_state, MyWorkReviewState::Reviewed);
+        assert!(!page.truncated);
+    }
+
+    #[test]
+    fn absence_from_two_complete_searches_means_no_review_relation() {
+        let page = review_page(
+            prs(&[1]),
+            prs(&[]),
+            reviews(&[], false),
+            Some(reviews(&[], false)),
+        );
+        assert_eq!(row(&page, 1).review_state, MyWorkReviewState::None);
+    }
+
+    #[test]
+    fn unreadable_reviewed_search_keeps_rows_and_the_exact_requested_answer() {
+        let reviewed = parse_review_leg("not json").ok();
+        let page = review_page(
+            prs(&[1]),
+            parse_my_work(&search_json(&[2], false, false), false).unwrap(),
+            reviews(&[3], false),
+            reviewed,
+        );
+        assert_eq!(row(&page, 1).review_state, MyWorkReviewState::NotRequested);
+        assert_eq!(row(&page, 2).review_state, MyWorkReviewState::None);
+        assert_eq!(row(&page, 3).review_state, MyWorkReviewState::Requested);
+        assert_eq!(page.items.len(), 3);
+        assert!(page.truncated);
+    }
+
+    #[test]
+    fn a_capped_reviewed_search_only_confirms_its_own_hits() {
+        let reviewed = reviews(&[2], true);
+        let page = review_page(prs(&[1]), prs(&[]), reviews(&[], false), Some(reviewed));
+        assert_eq!(row(&page, 1).review_state, MyWorkReviewState::NotRequested);
+        assert_eq!(row(&page, 2).review_state, MyWorkReviewState::Reviewed);
+        assert!(page.truncated);
+    }
+
+    #[test]
+    fn a_capped_requested_search_leaves_outside_rows_unknown() {
+        for reviewed in [Some(reviews(&[2], false)), None] {
+            let requested = reviews(&[1], true);
+            let page = review_page(prs(&[2]), prs(&[]), requested, reviewed);
+            assert_eq!(row(&page, 1).review_state, MyWorkReviewState::Requested);
+            assert_eq!(row(&page, 2).review_state, MyWorkReviewState::Unknown);
+            assert!(page.truncated);
+        }
+    }
+
+    #[test]
+    fn issues_have_no_review_relation_even_when_their_url_is_in_a_review_search() {
+        let hits = search_json(&[1], false, false);
+        let issues = parse_my_work(&hits, false).unwrap();
+        let requested = parse_review_leg(&hits).unwrap();
+        let page = review_page(prs(&[]), issues, requested, None);
+        assert!(!row(&page, 1).is_pull_request);
+        assert_eq!(row(&page, 1).review_state, MyWorkReviewState::None);
+    }
+
+    #[test]
+    fn not_requested_is_camel_case_on_the_item() {
+        let page = review_page(prs(&[1]), prs(&[]), reviews(&[], false), None);
+        assert_eq!(
+            serde_json::to_value(row(&page, 1)).unwrap()["reviewState"],
+            "notRequested"
+        );
     }
 
     /// The frontend mirrors this wire shape field-for-field, so the serialized
@@ -322,6 +583,7 @@ mod tests {
                 "repoFullName",
                 "repoName",
                 "repoOwner",
+                "reviewState",
                 "title",
                 "updatedAt",
                 "url",
@@ -334,6 +596,7 @@ mod tests {
                 "number": 309,
                 "title": "feat(settings): accent colour and UI font appearance",
                 "isPullRequest": false,
+                "reviewState": "none",
                 "isDraft": false,
                 "repoFullName": "theBGuy/GitDesktop",
                 "repoOwner": "theBGuy",

@@ -97,6 +97,17 @@ export interface ForgeProviderFeatures {
   implemented: ForgeImplemented;
 }
 
+/** The signed-in user's review relation to one My work item, as its forge
+ *  reported it. "notRequested" means it is not waiting on you but the forge
+ *  could not say whether you reviewed it; "unknown" means the forge could not
+ *  say at all. Never read either as "none". */
+export type MyWorkReviewState =
+  | "none"
+  | "requested"
+  | "reviewed"
+  | "notRequested"
+  | "unknown";
+
 /** One row of the cross-repo work inbox: the wire shape of `forge_my_work`.
  *  Items come from the provider, not a local repo, so each carries its own
  *  `host` + `repoFullName` — the only identity a row has to navigate by. */
@@ -117,6 +128,11 @@ export interface MyWorkItem {
    *  list, so the item carries its own provider rather than inheriting the
    *  screen's — it drives the row glyph and the per-row open/link copy. */
   provider: ForgeProvider;
+  /** "none" for an issue, and for a pull request you don't review, your own
+   *  usually included: your own reads "notRequested" when GitHub's reviewed-by
+   *  search failed or was capped, and "unknown" when its review-requested
+   *  search was capped. */
+  reviewState: MyWorkReviewState;
 }
 
 /** One page of the work inbox. `truncated` is true when a search leg hit its
