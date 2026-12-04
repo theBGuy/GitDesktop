@@ -1856,7 +1856,7 @@ describe("CreatePrDialog image attachments", () => {
 describe("CreatePrDialog created with a warning", () => {
   const SESSION = "d".repeat(32);
   const PR_FOLLOWUP =
-    "Pull request created, but its labels and assignees weren't applied. Add them from the pull request.";
+    "Pull request created, but its labels and assignees may not have been applied. Check them on the pull request.";
   const REASON =
     "HTTP 422: Validation Failed\ncould not add label 'needs triage'";
   const URL_7 = "https://github.com/me/project/pull/7";
@@ -1973,7 +1973,7 @@ describe("CreatePrDialog created with a warning", () => {
     const shown = useErrorDialog.getState().presentation;
     expect(shown?.summary).toBe(PR_FOLLOWUP);
     expect(shown?.fullText).toBe(
-      `Its labels and assignees weren't applied\n${REASON}`,
+      `Its labels and assignees may not have been applied\n${REASON}`,
     );
     expect(shown?.link).toEqual({ url: URL_7, label: "View" });
     // The success path ran whole; nothing of the old failure path did.
@@ -2076,7 +2076,7 @@ describe("CreatePrDialog created with a warning", () => {
       { description?: string; action?: { label: string }; cancel?: unknown },
     ];
     expect(title).toBe(
-      "Opened pull request, but its number couldn't be read, so your notes for reviewers weren't posted. Finish that from the pull request. Its labels and assignees weren't applied.",
+      "Opened pull request, but its number couldn't be read, so your notes for reviewers weren't posted. Finish that from the pull request. Its labels and assignees may not have been applied.",
     );
     expect(options.description).toBeUndefined();
     // No View without a URL; Details takes the action slot.

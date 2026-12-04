@@ -571,7 +571,8 @@ fn updater_notes_to_sync(notes: Option<&str>, sync: Option<bool>) -> Option<Stri
 }
 
 /// `create_pull_request`'s result: the PR ref, plus `followup_warning` only when the PR
-/// was created but its labels/assignees step failed (a caveat, not a tool error).
+/// was created but its labels/assignees step failed or timed out (a caveat, not a tool
+/// error). "May not have" covers both: a timed-out step may still have landed.
 fn pr_create_result(outcome: crate::attachments::PrCreateOutcome) -> serde_json::Value {
     let mut result = serde_json::json!({
         "number": outcome.pr.number,
@@ -579,7 +580,7 @@ fn pr_create_result(outcome: crate::attachments::PrCreateOutcome) -> serde_json:
     });
     if let Some(cause) = outcome.followup_error {
         result["followup_warning"] = serde_json::Value::String(format!(
-            "The pull request was created, but its labels and assignees weren't applied: {cause}"
+            "The pull request was created, but its labels and assignees may not have been applied: {cause}"
         ));
     }
     result
@@ -877,7 +878,7 @@ impl GitDesktopMcp {
                        letter case) or a `head` marked Keep local in GitDesktop, and refuses when \
                        pushing `head` would go to a remote configured as a mirror. Returns the \
                        created PR ref (number + URL) as JSON, plus `followup_warning` when the PR \
-                       was created but its labels/assignees couldn't be applied, and \
+                       was created but its labels/assignees may not have been applied, and \
                        `created_warning` when it was created but its number couldn't be read. \
                        Requires BOTH \
                        --allow-remote-write AND --allow-git-write, because it pushes `head` to \
@@ -2897,8 +2898,8 @@ mod tests {
         assert_eq!(warned["url"], "https://github.com/o/r/pull/7");
         assert_eq!(
             warned["followup_warning"],
-            "The pull request was created, but its labels and assignees weren't applied: \
-             could not add label: 'x' not found"
+            "The pull request was created, but its labels and assignees may not have been \
+             applied: could not add label: 'x' not found"
         );
         assert_eq!(warned.as_object().unwrap().len(), 3);
     }

@@ -6009,7 +6009,8 @@ pub async fn forge_pr_create(
 
 /// The attachment-free entry to [`forge_pr_create_with_attachments`] for the MCP
 /// server's `create_pull_request` tool, callable off the Tauri runtime. The outcome's
-/// `followup_error` is how a created PR reports labels/assignees that weren't applied.
+/// `followup_error` is how a created PR reports labels/assignees that may not have been
+/// applied (the step failed or timed out).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forge_pr_create_core(
     state: &crate::state::AppState,

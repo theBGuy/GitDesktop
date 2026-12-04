@@ -34,10 +34,10 @@ describe("create and edit warnings name the forge's item", () => {
       "Merge request created, but image-1.png didn't upload. Edit the description to add it again.",
     );
     expect(createdWarning("pr", [], "labels failed", opts)).toBe(
-      "Merge request created, but its labels and assignees weren't applied. Add them from the merge request.",
+      "Merge request created, but its labels and assignees may not have been applied. Check them on the merge request.",
     );
     expect(createdWarning("pr", ["image-1.png"], "labels failed", opts)).toBe(
-      "Merge request created, but its labels and assignees weren't applied. Add them from the merge request. Also, image-1.png didn't upload. Edit the description to add it again.",
+      "Merge request created, but its labels and assignees may not have been applied. Check them on the merge request. Also, image-1.png didn't upload. Edit the description to add it again.",
     );
   });
 
@@ -46,7 +46,7 @@ describe("create and edit warnings name the forge's item", () => {
       "Issue created, but image-1.png didn't upload. Edit the description to add it again.",
     );
     expect(createdWarning("issue", [], "x")).toBe(
-      "Issue created, but some of its details weren't applied. Check its labels, assignees, milestone and type.",
+      "Issue created, but some of its details may not have been applied. Check its labels, assignees, milestone and type.",
     );
   });
 });

@@ -435,7 +435,7 @@ describe("Create issue attachments", () => {
     expect(toast.warning).toHaveBeenCalledTimes(1);
     const [msg, opts] = vi.mocked(toast.warning).mock.calls[0];
     expect(msg).toBe(
-      "Issue created, but some of its details weren't applied. Check its labels, assignees, milestone and type.",
+      "Issue created, but some of its details may not have been applied. Check its labels, assignees, milestone and type.",
     );
     expect(opts).toMatchObject({
       duration: 10000,
@@ -447,7 +447,7 @@ describe("Create issue attachments", () => {
       .cancel;
     details.onClick({ currentTarget: { blur: () => undefined } });
     expect(useErrorDialog.getState().presentation?.fullText).toBe(
-      ["Some of its details weren't applied", reason].join("\n"),
+      ["Some of its details may not have been applied", reason].join("\n"),
     );
     expect(toastCount()).toBe(1);
     expect(selectIssue).toHaveBeenCalledTimes(1);
@@ -471,7 +471,7 @@ describe("Create issue attachments", () => {
       /^Created issue #12, but linking as a sub-issue failed: /,
     );
     expect(opts?.description).toBe(
-      "Issue created, but some of its details weren't applied. Check its labels, assignees, milestone and type. Also, 3 images didn't upload. Edit the description to add them again.",
+      "Issue created, but some of its details may not have been applied. Check its labels, assignees, milestone and type. Also, 3 images didn't upload. Edit the description to add them again.",
     );
     expect(toastCount()).toBe(1);
     expect(selectIssue).not.toHaveBeenCalled();

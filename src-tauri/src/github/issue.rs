@@ -662,7 +662,8 @@ fn issue_followup_payload(
     (!payload.is_empty()).then_some(serde_json::Value::Object(payload))
 }
 
-/// One result for the two follow-up calls: both causes, the PATCH's first, one per line.
+/// One result for the two follow-up calls: both causes, the PATCH's first, joined by a
+/// line break (a cause can itself span lines).
 fn fold_followup(patch: AppResult<()>, set_type: AppResult<()>) -> AppResult<()> {
     match (patch, set_type) {
         (Ok(()), Ok(())) => Ok(()),
@@ -673,7 +674,8 @@ fn fold_followup(patch: AppResult<()>, set_type: AppResult<()>) -> AppResult<()>
 
 /// The created issue's follow-up: one PATCH for the PATCH-route labels, assignees and
 /// milestone, then the type by `gh issue edit --type`, each sent whatever the other
-/// returned. With number 0 nothing is sent, and only a planned follow-up reports it.
+/// returned, a timeout read as may-have-landed. With number 0 nothing is sent, and only
+/// a planned follow-up reports it.
 async fn issue_create_followup(
     repo_path: &str,
     slug: &str,
@@ -700,6 +702,9 @@ async fn issue_create_followup(
             )
             .await
             .map(drop)
+            .map_err(|e| {
+                crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+            })
         }
         None => Ok(()),
     };
@@ -710,7 +715,10 @@ async fn issue_create_followup(
             GH_NETWORK_TIMEOUT,
         )
         .await
-        .map(drop),
+        .map(drop)
+        .map_err(|e| {
+            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+        }),
         None => Ok(()),
     };
     fold_followup(patch, set_type)
@@ -3443,6 +3451,29 @@ pub(crate) mod tests {
         assert_eq!(text(super::fold_followup(gh("a"), Ok(()))), "a");
         assert_eq!(text(super::fold_followup(Ok(()), gh("b"))), "b");
         assert_eq!(text(super::fold_followup(gh("a"), gh("b"))), "a\nb");
+    }
+
+    /// A step's hedged timeout keeps its may-have-landed sentence through the fold, alone
+    /// or ahead of the other step's cause; an unhedged one reads as a git timeout.
+    #[test]
+    fn fold_followup_keeps_a_hedged_timeout_whole() {
+        let hedged = || {
+            Err(crate::forge::timed_out_write(
+                AppError::Timeout(30),
+                "GitHub",
+                crate::forge::LandedWrite::Changed,
+            ))
+        };
+        let landed = "GitHub didn't answer in time, so your change may still have gone through. Check before trying again.\nGitHub CLI timed out after 30s.";
+        let alone = super::fold_followup(Ok(()), hedged()).unwrap_err();
+        assert!(
+            matches!(&alone, AppError::WriteTimedOut(m) if m == landed),
+            "{alone:?}"
+        );
+        let both = super::fold_followup(hedged(), Err(AppError::Gh("b".into()))).unwrap_err();
+        assert_eq!(both.to_string(), format!("{landed}\nb"));
+        let bare = super::fold_followup(Err(AppError::Timeout(30)), Ok(())).unwrap_err();
+        assert_eq!(bare.to_string(), "git operation timed out after 30s");
     }
 
     /// With the number unread nothing is sent: a planned follow-up reports the fixed
