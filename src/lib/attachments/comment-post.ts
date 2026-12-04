@@ -41,17 +41,19 @@ export function updatedToast(kind: ItemKind, noun?: string): string {
   return `${sentenceNoun(kind, noun)} updated`;
 }
 
+/** "May not have": the same title and heading sit over a follow-up that failed and one
+ *  that timed out and may still have landed; only the reason under them differs. */
 const FOLLOWUP_WARNING: Record<ItemKind, (noun: string) => string> = {
   issue: () =>
-    "Issue created, but some of its details weren't applied. Check its labels, assignees, milestone and type.",
+    "Issue created, but some of its details may not have been applied. Check its labels, assignees, milestone and type.",
   pr: (noun) =>
-    `${sentenceNoun("pr", noun)} created, but its labels and assignees weren't applied. Add them from the ${noun}.`,
+    `${sentenceNoun("pr", noun)} created, but its labels and assignees may not have been applied. Check them on the ${noun}.`,
 };
 
 /** The Details heading over a follow-up reason. */
 export const FOLLOWUP_HEADING: Record<ItemKind, string> = {
-  issue: "Some of its details weren't applied",
-  pr: "Its labels and assignees weren't applied",
+  issue: "Some of its details may not have been applied",
+  pr: "Its labels and assignees may not have been applied",
 };
 
 function didntUpload(failed: readonly string[]): string {

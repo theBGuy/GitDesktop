@@ -8,9 +8,24 @@ import {
   screen,
 } from "@testing-library/react";
 import { toast } from "sonner";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { MyWorkScreen } from "@/features/mywork/MyWorkScreen";
-import { forgePrHeadRef, repoOriginPath, validateRepo } from "@/lib/git/api";
+import {
+  forgePrHeadRef,
+  forgeStatus,
+  gitRemotes,
+  repoOriginPath,
+  validateRepo,
+} from "@/lib/git/api";
 import type { MyWorkItem, RepoInfo, RepoOrigin } from "@/lib/git/types";
 import { listUserWorktrees } from "@/lib/git/worktree";
 import { lensKey } from "@/lib/repo-lens/queries";
@@ -23,6 +38,8 @@ const DEFAULT_SOURCES = { github: true, gitlab: false, bitbucket: false };
 const data = vi.hoisted(() => ({
   items: [] as MyWorkItem[],
   recents: [] as RecentRepo[],
+  // Settings still unread: `useSettings` has no data.
+  settingsUnread: false,
   // Which sources are on, and which forge leg serves `items`.
   sources: { github: true, gitlab: false, bitbucket: false },
   leg: "github",
@@ -66,25 +83,33 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
 }));
 vi.mock("@/lib/settings/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/queries")>()),
-  useSettings: () => ({ data: { recentRepos: data.recents } }),
+  useSettings: () => ({
+    data: data.settingsUnread ? undefined : { recentRepos: data.recents },
+  }),
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   validateRepo: vi.fn(),
   repoOriginPath: vi.fn(),
   forgePrHeadRef: vi.fn(),
+  forgeStatus: vi.fn(),
+  gitRemotes: vi.fn(),
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
   listUserWorktrees: vi.fn(),
 }));
+const claims = vi.hoisted(() => ({ count: 0 }));
 // Every click here claims and is checked by its own generation; the claim
 // ordering itself is pinned by scripts/mywork-open-claim.test.mjs.
 vi.mock("@/features/repository/useOpenRepoByPath", async (importOriginal) => ({
   ...(await importOriginal<
     typeof import("@/features/repository/useOpenRepoByPath")
   >()),
-  claimRepoOpen: () => () => true,
+  claimRepoOpen: () => {
+    claims.count += 1;
+    return () => true;
+  },
 }));
 // `isWindows` and `isMac` are read once at import, and jsdom's empty platform
 // reads as neither: getters let a case pick the platform.
@@ -165,6 +190,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   data.sources = { ...DEFAULT_SOURCES };
   data.leg = "github";
+  data.settingsUnread = false;
   platformIs.windows = false;
   platformIs.mac = false;
   validate.mockReset().mockImplementation(
@@ -431,14 +457,15 @@ describe("My work open", () => {
     const refusal = new Error("the opener refused");
 
     it("when no clone is among the recents", async () => {
-      const pr = item("widgets", 12, true, "2026-01-02T00:00:00Z");
-      data.items = [pr];
+      // An issue: a pull request with no clone offers one instead.
+      const issue = item("widgets", 12, false, "2026-01-02T00:00:00Z");
+      data.items = [issue];
       data.recents = [];
       opened.mockRejectedValueOnce(refusal);
       const input = renderScreen();
       openNext(input);
       await advance(0);
-      expect(opened).toHaveBeenCalledWith(pr.url);
+      expect(opened).toHaveBeenCalledWith(issue.url);
       expect(toastError).toHaveBeenCalledTimes(1);
       expect(toastError).toHaveBeenCalledWith(refusal);
     });
@@ -536,6 +563,8 @@ describe("My work open", () => {
       headRefName: "feat",
       headRepoFullName: "acme/widgets",
     });
+    // Both worktrees share the repository's remotes, so each proves.
+    origin.mockImplementation(async () => proven("C:/src/widgets"));
     const input = renderScreen();
     fireEvent.keyDown(input, { key: "ArrowDown" });
     fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
@@ -670,5 +699,283 @@ describe("My work open", () => {
         }),
       );
     });
+  });
+});
+
+describe("My work: a fork clone of the item's repository", () => {
+  // jsdom lays nothing out, so the virtualized list paints no row without a
+  // client size (the row tests' shim).
+  const CLIENT_SIZE = { clientWidth: 800, clientHeight: 600 } as const;
+  beforeAll(() => {
+    for (const [k, v] of Object.entries(CLIENT_SIZE)) {
+      Object.defineProperty(HTMLElement.prototype, k, {
+        configurable: true,
+        get: () => v,
+      });
+    }
+  });
+  afterAll(() => {
+    for (const k of Object.keys(CLIENT_SIZE)) {
+      Reflect.deleteProperty(HTMLElement.prototype, k);
+    }
+  });
+  const FORK: RecentRepo = {
+    ...recent("widgets-fork"),
+    owner: "me",
+    repoName: "widgets",
+    isFork: true,
+    forkParent: "acme/widgets",
+  };
+  const FORK_ORIGIN: RepoOrigin = {
+    host: "github.com",
+    authority: "github.com",
+    path: "me/widgets",
+    provider: "github",
+  };
+  const UPSTREAM: RepoOrigin = { ...FORK_ORIGIN, path: "acme/widgets" };
+  const EMPTY: RepoOrigin = {
+    host: "",
+    authority: "",
+    path: "",
+    provider: "github",
+  };
+  function identities(upstream: RepoOrigin | "never") {
+    origin.mockImplementation(async (_p, remote) => {
+      if (remote !== "upstream") return FORK_ORIGIN;
+      return upstream === "never" ? never<RepoOrigin>() : upstream;
+    });
+  }
+  const hint = () =>
+    document.querySelector('[role="img"][aria-label^="Opens on "]');
+  // The fork clone's own lens inputs: signed in to GitHub, `upstream` listed.
+  beforeEach(() => {
+    vi.mocked(forgeStatus)
+      .mockReset()
+      .mockResolvedValue({ provider: "github", authenticated: true } as never);
+    vi.mocked(gitRemotes).mockReset().mockResolvedValue(["origin", "upstream"]);
+  });
+
+  it("a fork clone whose upstream lens can't be read opens the browser", async () => {
+    data.items = [item("widgets", 12, true, "2026-01-02T00:00:00Z")];
+    data.recents = [FORK];
+    identities(UPSTREAM);
+    vi.mocked(forgeStatus).mockRejectedValue(new Error("offline"));
+    const input = renderScreen();
+    await advance(0);
+    openNext(input);
+    await advance(1500);
+    expect(openPr).not.toHaveBeenCalled();
+    expect(opened).toHaveBeenCalledWith(data.items[0].url);
+  });
+
+  it("a cached missing upstream is re-read at the click: one added since lands", async () => {
+    data.items = [item("widgets", 12, true, "2026-01-02T00:00:00Z")];
+    data.recents = [FORK];
+    identities(EMPTY);
+    const input = renderScreen();
+    await advance(0);
+    expect(hint()?.getAttribute("aria-label")).toBe(
+      "Opens on github.com — add an upstream remote to open it here",
+    );
+    identities(UPSTREAM);
+    openNext(input);
+    await advance(10);
+    expect(openPr).toHaveBeenCalledTimes(1);
+    expect(opened).not.toHaveBeenCalled();
+  });
+
+  it("lands in the fork clone under the upstream lens", async () => {
+    data.items = [item("widgets", 12, true, "2026-01-02T00:00:00Z")];
+    data.recents = [FORK];
+    identities(UPSTREAM);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const input = renderScreen(client);
+    await advance(0);
+    expect(hint()).toBeNull();
+    openNext(input);
+    await advance(0);
+    expect(openPr).toHaveBeenCalledTimes(1);
+    const request = openPr.mock.calls[0][0];
+    expect(request).toMatchObject({
+      repoPath: "C:/src/widgets-fork",
+      ref: "12",
+    });
+    act(() => request.beforeSelect());
+    expect(client.getQueryData(lensKey("C:/src/widgets-fork"))).toBe(
+      "upstream",
+    );
+    expect(opened).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no upstream remote", EMPTY, "add an upstream remote to open it here"],
+    [
+      "an upstream pointing elsewhere",
+      { ...UPSTREAM, path: "someone/else" },
+      "your fork clone's upstream remote points at another repository",
+    ],
+  ])(
+    "%s: the row says why, and every open gesture takes the browser alone",
+    async (_l, upstream, reason) => {
+      data.items = [item("widgets", 12, false, "2026-01-02T00:00:00Z")];
+      data.recents = [FORK];
+      identities(upstream);
+      const input = renderScreen();
+      await advance(0);
+      expect(hint()?.getAttribute("aria-label")).toBe(
+        `Opens on github.com — ${reason}`,
+      );
+      // Each gesture re-reads the cached verdict at the click and, still
+      // refused, takes the browser without touching the folder.
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      const row = screen.getByRole("option");
+      const gestures = [
+        () => fireEvent.keyDown(input, { key: "Enter" }),
+        () => fireEvent.keyDown(input, { key: "Enter", shiftKey: true }),
+        () => fireEvent.click(row, { detail: 1 }),
+        () => fireEvent.click(row, { detail: 1, shiftKey: true }),
+      ];
+      for (const [i, gesture] of gestures.entries()) {
+        const reads = origin.mock.calls.length;
+        gesture();
+        await advance(1500);
+        expect(opened).toHaveBeenCalledTimes(i + 1);
+        expect(origin.mock.calls.slice(reads)).toContainEqual([
+          "C:/src/widgets-fork",
+          "upstream",
+        ]);
+      }
+      expect(opened).toHaveBeenCalledWith(data.items[0].url);
+      expect(validate).not.toHaveBeenCalled();
+      expect(openIssue).not.toHaveBeenCalled();
+    },
+  );
+
+  it("while settings are unread, a pull request row shows no clone mark and opens the browser with no claim", async () => {
+    data.items = [item("widgets", 12, true, "2026-01-02T00:00:00Z")];
+    data.settingsUnread = true;
+    const input = renderScreen();
+    await advance(0);
+    expect(screen.getByRole("option")).toBeTruthy();
+    expect(
+      document.querySelector('[role="img"][aria-label^="Not a local"]'),
+    ).toBeNull();
+    expect(hint()).toBeNull();
+    const claimed = claims.count;
+    openNext(input);
+    await advance(0);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(opened).toHaveBeenCalledWith(data.items[0].url);
+    expect(openPr).not.toHaveBeenCalled();
+    // A pending open made elsewhere survives a click that only opens a page.
+    expect(claims.count).toBe(claimed);
+  });
+
+  it("a pull request row that can't land offers no main-workspace entry", async () => {
+    data.items = [item("widgets", 12, true, "2026-01-02T00:00:00Z")];
+    data.recents = [FORK];
+    identities(EMPTY);
+    renderScreen();
+    await advance(0);
+    fireEvent.contextMenu(screen.getByRole("option"));
+    await advance(0);
+    expect(
+      screen.getByRole("menuitem", { name: "Open on GitHub" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("menuitem", { name: "Open in main workspace" }),
+    ).toBeNull();
+  });
+
+  it("pending evidence shows no ↗, and the open goes through the proof", async () => {
+    data.items = [item("widgets", 12, true, "2026-01-02T00:00:00Z")];
+    data.recents = [FORK];
+    identities("never");
+    const input = renderScreen();
+    await advance(0);
+    expect(hint()).toBeNull();
+    openNext(input);
+    await advance(1500);
+    expect(validate).toHaveBeenCalledWith("C:/src/widgets-fork");
+    expect(opened).toHaveBeenCalledWith(data.items[0].url);
+    expect(openPr).not.toHaveBeenCalled();
+  });
+
+  it("reads the upstream remote of GitHub and unclassified fork clones only", async () => {
+    data.items = [item("widgets", 12, true, "2026-01-02T00:00:00Z")];
+    data.recents = [
+      FORK,
+      {
+        ...FORK,
+        path: "C:/src/gl-fork",
+        host: "gitlab.com",
+        provider: "gitlab",
+      },
+      {
+        ...FORK,
+        path: "C:/src/bb-fork",
+        host: "bitbucket.org",
+        provider: "bitbucket",
+      },
+      { ...FORK, path: "C:/src/bare-fork", provider: undefined },
+    ];
+    identities(UPSTREAM);
+    renderScreen();
+    await advance(0);
+    const upstreamReads = origin.mock.calls
+      .filter(([, remote]) => remote === "upstream")
+      .map(([path]) => path)
+      .sort();
+    expect(upstreamReads).toEqual(["C:/src/bare-fork", "C:/src/widgets-fork"]);
+  });
+
+  it("a GitLab fork clone never offers the dialog: the browser, saying why", async () => {
+    data.sources = { github: false, gitlab: true, bitbucket: false };
+    data.leg = "gitlab";
+    data.items = [
+      {
+        ...item("widgets", 12, true, "2026-01-02T00:00:00Z"),
+        host: "gitlab.com",
+        provider: "gitlab",
+        url: "https://gitlab.com/acme/widgets/-/merge_requests/12",
+      },
+    ];
+    data.recents = [{ ...FORK, host: "gitlab.com", provider: "gitlab" }];
+    const input = renderScreen();
+    await advance(0);
+    expect(hint()?.getAttribute("aria-label")).toBe(
+      "Opens on gitlab.com — a fork clone can open its parent's items only on GitHub",
+    );
+    openNext(input);
+    await advance(0);
+    expect(opened).toHaveBeenCalledWith(data.items[0].url);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(validate).not.toHaveBeenCalled();
+  });
+
+  it("a fork-unsupported verdict takes the browser with no re-read and no claim", async () => {
+    data.sources = { github: false, gitlab: true, bitbucket: false };
+    data.leg = "gitlab";
+    data.items = [
+      {
+        ...item("widgets", 12, true, "2026-01-02T00:00:00Z"),
+        host: "gitlab.com",
+        provider: "gitlab",
+        url: "https://gitlab.com/acme/widgets/-/merge_requests/12",
+      },
+    ];
+    data.recents = [{ ...FORK, host: "gitlab.com", provider: "gitlab" }];
+    const input = renderScreen();
+    await advance(0);
+    const reads = origin.mock.calls.length;
+    const claimed = claims.count;
+    openNext(input);
+    await advance(1500);
+    expect(opened).toHaveBeenCalledTimes(1);
+    // A re-read can't move a verdict that rests on the provider.
+    expect(origin.mock.calls.slice(reads)).toEqual([]);
+    expect(claims.count).toBe(claimed);
   });
 });

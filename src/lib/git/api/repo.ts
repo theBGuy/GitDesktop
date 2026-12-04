@@ -22,9 +22,12 @@ export const pathIsDir = (path: string) =>
  *  verdict, each `""` when unknown. Proves a checkout really is a given
  *  repository where a recents match key cannot: that key keeps only the segment
  *  before the repo name, and its host is a stored value that goes stale the
- *  moment a remote is re-pointed. */
-export const repoOriginPath = (repoPath: string) =>
-  invoke<RepoOrigin>("repo_origin_path", { repoPath });
+ *  moment a remote is re-pointed. `remote: "upstream"` reads that remote's host,
+ *  path and authority (the verdict stays origin's): every axis `""` means the
+ *  remote is absent, and any other failure rejects, where the origin read
+ *  answers `""` axes for every failure. */
+export const repoOriginPath = (repoPath: string, remote?: RemoteLens) =>
+  invoke<RepoOrigin>("repo_origin_path", { repoPath, remote: remote ?? null });
 
 export const cloneRepo = (
   url: string,

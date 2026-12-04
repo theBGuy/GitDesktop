@@ -297,12 +297,21 @@ export const ghPrBaseDivergence = (
 
 /** Where one PR's head branch lives, by number. Targeted rather than a scan of
  *  the poll list, so it answers for a PR outside the poll's window. Takes the
- *  provider explicitly: the inbox asks about repositories it has not opened. */
+ *  provider explicitly: the inbox asks about repositories it has not opened.
+ *  `lens` picks whose pull request the number names (GitHub only; origin by
+ *  default). */
 export const forgePrHeadRef = (
   provider: ForgeProvider,
   repoPath: string,
   number: number,
-) => invoke<PrHeadRef>("forge_pr_head_ref", { provider, repoPath, number });
+  lens?: RemoteLens,
+) =>
+  invoke<PrHeadRef>("forge_pr_head_ref", {
+    provider,
+    repoPath,
+    number,
+    lens: lens ?? null,
+  });
 
 /** The open fork PR whose head `branch` already contains, or null. Advisory —
  *  a forge outage answers null rather than failing. */

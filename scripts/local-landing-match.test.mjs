@@ -12,7 +12,6 @@ import { test } from "node:test";
 
 import {
   asForgeProvider,
-  hasOpenableMatch,
   matchLocalRepos,
   openableMatches,
   openingStatus,
@@ -33,6 +32,7 @@ const KEY = {
   host: "github.com",
   repoOwner: "acme",
   repoName: "widgets",
+  repoFullName: "acme/widgets",
 };
 
 const probed = (path, extra = {}) =>
@@ -118,7 +118,7 @@ test("providerAgrees drops only a KNOWN different stored provider", () => {
   );
 });
 
-test("openableMatches and hasOpenableMatch agree on one mixed recents list", () => {
+test("openableMatches keeps every key match the provider gate passes", () => {
   const recents = [
     probed("C:/gitlab-classified", { provider: "gitlab" }),
     recent("C:/unprobed"),
@@ -127,14 +127,107 @@ test("openableMatches and hasOpenableMatch agree on one mixed recents list", () 
     probed("C:/unclassified"),
   ];
   assert.deepEqual(
-    openableMatches(KEY, recents).map((r) => r.path),
+    openableMatches(KEY, recents).map((m) => m.recent.path),
     ["C:/unknown", "C:/github", "C:/unclassified"],
   );
-  assert.equal(hasOpenableMatch(KEY, recents), true);
   const refused = [probed("C:/gitlab-classified", { provider: "gitlab" })];
   assert.deepEqual(openableMatches(KEY, refused), []);
-  assert.equal(hasOpenableMatch(KEY, refused), false);
-  assert.equal(hasOpenableMatch(KEY, []), false);
+  assert.deepEqual(openableMatches(KEY, []), []);
+});
+
+const fork = (path, extra = {}) =>
+  recent(path, {
+    host: "github.com",
+    owner: "me",
+    repoName: "widgets",
+    isFork: true,
+    forkParent: "acme/widgets",
+    ...extra,
+  });
+
+const sides = (key, recents) =>
+  openableMatches(key, recents).map((m) => [m.recent.path, m.side]);
+
+test("a fork clone of the target's repository matches on the upstream side, on every provider", () => {
+  for (const provider of ["github", "gitlab", "bitbucket"]) {
+    const key = { ...KEY, provider };
+    assert.deepEqual(sides(key, [fork("C:/fork", { provider })]), [
+      ["C:/fork", "upstream"],
+    ]);
+  }
+});
+
+test("the fork arm compares parent and host case-insensitively and needs every field", () => {
+  assert.deepEqual(
+    sides(KEY, [
+      fork("C:/cased", { forkParent: "ACME/Widgets", host: "GitHub.com" }),
+    ]),
+    [["C:/cased", "upstream"]],
+  );
+  for (const row of [
+    fork("C:/no-parent", { forkParent: undefined }),
+    fork("C:/not-fork", { isFork: false }),
+    fork("C:/fork-unset", { isFork: undefined }),
+    fork("C:/other-host", { host: "github.example.com" }),
+    fork("C:/no-host", { host: undefined }),
+    fork("C:/other-parent", { forkParent: "acme/gadgets" }),
+    fork("C:/gitlab", { provider: "gitlab" }),
+  ]) {
+    assert.deepEqual(openableMatches(KEY, [row]), [], row.path);
+  }
+  assert.deepEqual(
+    openableMatches({ ...KEY, repoOwner: "" }, [fork("C:/f")]),
+    [],
+  );
+  assert.deepEqual(
+    openableMatches({ ...KEY, repoFullName: "" }, [fork("C:/f")]),
+    [],
+  );
+});
+
+test("the fork arm compares the parent with the whole repoFullName (GitLab subgroups)", () => {
+  // GitLab's owner is only the last namespace segment of a subgroup project.
+  const sub = {
+    provider: "gitlab",
+    host: "gitlab.com",
+    repoOwner: "sub",
+    repoName: "app",
+    repoFullName: "group/sub/app",
+  };
+  const top = { ...sub, repoFullName: "sub/app" };
+  const subFork = fork("C:/sub-fork", {
+    provider: "gitlab",
+    host: "gitlab.com",
+    forkParent: "group/sub/app",
+  });
+  const topFork = fork("C:/top-fork", {
+    provider: "gitlab",
+    host: "gitlab.com",
+    forkParent: "sub/app",
+  });
+  assert.deepEqual(sides(sub, [subFork, topFork]), [
+    ["C:/sub-fork", "upstream"],
+  ]);
+  assert.deepEqual(sides(top, [subFork, topFork]), [
+    ["C:/top-fork", "upstream"],
+  ]);
+});
+
+test("origin matches come first, then forks, each in recents order; a row on both sides is origin", () => {
+  assert.deepEqual(
+    sides(KEY, [
+      fork("C:/fork-1"),
+      probed("C:/parent"),
+      fork("C:/fork-2"),
+      probed("C:/both", { isFork: true, forkParent: "acme/widgets" }),
+    ]),
+    [
+      ["C:/parent", "origin"],
+      ["C:/both", "origin"],
+      ["C:/fork-1", "upstream"],
+      ["C:/fork-2", "upstream"],
+    ],
+  );
 });
 
 test("asForgeProvider passes the known ids and nothing else", () => {

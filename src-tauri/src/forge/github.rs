@@ -1199,6 +1199,60 @@ pub async fn search_repos(query: &str, sort: &str, page: u32) -> AppResult<Forge
     })
 }
 
+/// The https clone address GitHub reports for `full_name` (exactly `owner/name`),
+/// mapped through Explore's row mapper so it is the value Explore's rows carry. `host`
+/// (an item URL's authority) routes the read: it resolves as every gh call's does,
+/// authority first and then the bare host, to a spelling gh holds a stored login for;
+/// with neither, gh runs unpinned. The answer is verified on `authority`, the item's own
+/// web authority. Both halves of the slug are validated before any spawn.
+pub async fn repo_clone_url(host: &str, full_name: &str, authority: &str) -> AppResult<String> {
+    let (owner, name) = clone_url_slug(full_name)?;
+    let gh_host =
+        crate::github::runner::gh_host_for_url(&format!("https://{host}/{owner}/{name}")).await;
+    let endpoint = format!("repos/{owner}/{name}");
+    let out = crate::github::runner::run_gh_on_host(
+        None,
+        gh_host.as_deref(),
+        &["api", &endpoint],
+        GH_NETWORK_TIMEOUT,
+    )
+    .await?;
+    let value: Value = serde_json::from_str(&out.stdout_lossy()).map_err(|e| {
+        gh_unreadable(
+            "the repository",
+            format!("could not parse the repository: {e}"),
+        )
+    })?;
+    clone_url_from_repo_value(&value, authority, full_name)
+}
+
+/// `owner/name` split and validated with the pair `valid_github_slug` uses. Pure.
+fn clone_url_slug(full_name: &str) -> AppResult<(&str, &str)> {
+    let Some((owner, name)) = full_name.split_once('/') else {
+        return Err(AppError::InvalidArgument(format!(
+            "invalid repository: {full_name}"
+        )));
+    };
+    validate_owner(owner)?;
+    validate_repo_name(name)?;
+    Ok((owner, name))
+}
+
+/// A repository object's clone address, only once it names `full_name` on `authority`
+/// and the address itself is on that authority at that path
+/// (`crate::forge::verified_clone_url`), or an `Err`: the caller clones exactly what
+/// the forge reported for the repository it asked for. Pure.
+fn clone_url_from_repo_value(value: &Value, authority: &str, full_name: &str) -> AppResult<String> {
+    let repo = search_repo_from_value(value).ok_or_else(|| {
+        gh_unreadable(
+            "the repository's clone address",
+            "the repository answer carried no full_name".into(),
+        )
+    })?;
+    crate::forge::verified_clone_url(repo, authority, full_name)
+        .map_err(|why| gh_unreadable("the repository's clone address", why))
+}
+
 /// Argv for forking `source` (an `owner/name` nwo) without touching the caller's
 /// working copy. `--clone=false` skips the non-TTY clone prompt; no `--remote` flag
 /// may ever join it — gh 2.88+ rejects `--remote`/`--remote-name` alongside a
@@ -1527,6 +1581,161 @@ mod tests {
     use crate::github::test_support::{
         gh_output, ANSWERED_STDERR, HELD_REST_STDERR, NOT_FOUND_STDERR,
     };
+
+    /// The clone address is the Explore row's own `clone_url`, so a review clone
+    /// clones exactly what Explore would; an object without one is an error, never
+    /// an address built from the name.
+    #[test]
+    fn repo_clone_url_maps_the_repository_object_through_the_explore_mapper() {
+        for (host, full_name, html_url, clone_url) in [
+            (
+                "github.com",
+                "git/git-scm.com",
+                "https://github.com/git/git-scm.com",
+                "https://github.com/git/git-scm.com.git",
+            ),
+            (
+                "ghe.example.com:8443",
+                "team/svc",
+                "https://ghe.example.com:8443/team/svc",
+                "https://ghe.example.com:8443/team/svc.git",
+            ),
+        ] {
+            let repo = serde_json::json!({
+                "full_name": full_name,
+                "html_url": html_url,
+                "clone_url": clone_url,
+                "ssh_url": "git@github.com:x/y.git",
+            });
+            assert_eq!(
+                clone_url_from_repo_value(&repo, host, full_name).unwrap(),
+                clone_url
+            );
+            assert_eq!(
+                search_repo_from_value(&repo).unwrap().clone_url,
+                clone_url,
+                "the Explore row carries the same value",
+            );
+        }
+        let web = "https://github.com/o/r";
+        for missing in [
+            serde_json::json!({ "full_name": "o/r", "html_url": web }),
+            serde_json::json!({ "full_name": "o/r", "html_url": web, "clone_url": "" }),
+            serde_json::json!({ "full_name": "o/r", "html_url": web, "clone_url": null }),
+            serde_json::json!({
+                "full_name": "o/r", "html_url": web, "ssh_url": "git@github.com:o/r.git",
+            }),
+            serde_json::json!({ "clone_url": "https://github.com/o/r.git" }),
+            serde_json::json!([]),
+        ] {
+            assert!(
+                matches!(
+                    clone_url_from_repo_value(&missing, "github.com", "o/r"),
+                    Err(AppError::Gh(_))
+                ),
+                "{missing}",
+            );
+        }
+    }
+
+    /// A gh host fallback (a bare-host login, or gh's default host) can answer for a
+    /// same-slug repository elsewhere: its clone address is refused unless the object
+    /// names the requested repository on the requested authority, and the address
+    /// itself is an https URL.
+    #[test]
+    fn repo_clone_url_refuses_another_repository_or_a_non_https_address() {
+        let repo = |full_name: &str, html_url: &str, clone_url: &str| {
+            serde_json::json!({
+                "full_name": full_name, "html_url": html_url, "clone_url": clone_url,
+            })
+        };
+        let ok = repo(
+            "Team/Svc",
+            "https://ghe.example:8443/Team/Svc",
+            "https://ghe.example:8443/Team/Svc.git",
+        );
+        assert!(clone_url_from_repo_value(&ok, "ghe.example:8443", "team/svc").is_ok());
+        for url in [
+            "https://ghe.example/team/svc.git",
+            "https://ghe.example:8443/team/other.git",
+        ] {
+            let mut answer = ok.clone();
+            answer["clone_url"] = url.into();
+            assert!(
+                matches!(
+                    clone_url_from_repo_value(&answer, "ghe.example:8443", "team/svc"),
+                    Err(AppError::Gh(_))
+                ),
+                "{url}"
+            );
+        }
+        for (value, host) in [
+            (
+                repo(
+                    "team/svc",
+                    "https://github.com/team/svc",
+                    "https://github.com/team/svc.git",
+                ),
+                "ghe.example:8443",
+            ),
+            (
+                repo(
+                    "team/svc",
+                    "https://ghe.example/team/svc",
+                    "https://ghe.example/team/svc.git",
+                ),
+                "ghe.example:8443",
+            ),
+            (
+                repo(
+                    "team/other",
+                    "https://ghe.example:8443/team/other",
+                    "https://ghe.example:8443/team/other.git",
+                ),
+                "ghe.example:8443",
+            ),
+            (
+                repo(
+                    "team/svc",
+                    "https://ghe.example:8443/team/svc",
+                    "file:///srv/svc",
+                ),
+                "ghe.example:8443",
+            ),
+            (
+                repo(
+                    "team/svc",
+                    "https://ghe.example:8443/team/svc",
+                    "ssh://git@ghe.example/team/svc.git",
+                ),
+                "ghe.example:8443",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    clone_url_from_repo_value(&value, host, "team/svc"),
+                    Err(AppError::Gh(_))
+                ),
+                "{value} on {host}",
+            );
+        }
+    }
+
+    /// A name that isn't exactly `owner/name` in the safe grammar refuses before any
+    /// spawn (the host probe and the read both spawn gh).
+    #[tokio::test]
+    async fn repo_clone_url_refuses_a_malformed_name_before_any_spawn() {
+        for bad in [
+            "", "o", "o/", "/r", "o/r/x", "-o/r", "o/-r", "o/{r}", "o/:repo", "../r", "o/..",
+            "o/r?x", "o r/x",
+        ] {
+            let refused = repo_clone_url("github.com", bad, "github.com").await;
+            assert!(
+                matches!(refused, Err(AppError::InvalidArgument(_))),
+                "{bad:?}: {refused:?}",
+            );
+        }
+    }
 
     #[test]
     fn forge_user_list_github_assignable_keeps_every_login() {

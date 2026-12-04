@@ -3447,10 +3447,17 @@ mod attach_tests {
         );
     }
 
-    /// The created PR's follow-up result reaches `created_outcome` as it came back: no
-    /// `?`, wrapper or early return, so a failed follow-up is Ok with its cause. The bare
-    /// identifier `followup` (not `followup_error`) appears only at its binding, its one
-    /// assignment and as `created_outcome`'s last argument.
+    /// The one wrapper the follow-up may carry: the timeout hedge, which leaves every other
+    /// error as it came back.
+    const FOLLOWUP_HEDGE: &str =
+        "|e| { crate::forge::timed_out_write(e, \"GitHub\", crate::forge::LandedWrite::Changed) }";
+    const FOLLOWUP_CHAIN: &str =
+        "the assignment is not `run_gh(..).await.map(drop).map_err(FOLLOWUP_HEDGE)`";
+
+    /// The created PR's follow-up result reaches `created_outcome` as it came back, past
+    /// only `FOLLOWUP_HEDGE`: no `?`, other wrapper or early return, so a failed follow-up
+    /// is Ok with its cause. The bare identifier `followup` (not `followup_error`) appears
+    /// only at its binding, its one assignment and as `created_outcome`'s last argument.
     fn followup_reaches_the_outcome(scan: &Scan) -> Result<(), String> {
         let locals = scan.nodes().kind(Kind::Local);
         let binds = locals.filter(|l| l.is("let mut followup = Ok(());"));
@@ -3482,11 +3489,12 @@ mod attach_tests {
             return Err("the follow-up run's arguments hold a statement or a `return`".into());
         }
         let chain = run.chain();
-        if run.chain_names() != ["await", "map"]
+        if run.chain_names() != ["await", "map", "map_err"]
             || !chain.get(1).is_some_and(|m| m.args_are(&["drop"]))
+            || !chain.get(2).is_some_and(|m| m.args_are(&[FOLLOWUP_HEDGE]))
             || chain.last().map(|n| n.at()) != assign.rhs().map(|r| r.at())
         {
-            return Err("the assignment is not `run_gh(..).await.map(drop)`".into());
+            return Err(FOLLOWUP_CHAIN.into());
         }
         let outcomes = scan.calls("crate::attachments::created_outcome");
         let args = [
@@ -3555,14 +3563,23 @@ mod attach_tests {
                 .expect_err(&format!("{name}: {what} must flip"));
             assert_eq!(why, clause, "{name}: {what}: {why}");
         }
+        // The hedge's `.map_err(..)` and the `;` ending the assignment, by text after the run.
+        let hedge = at
+            + body[at..]
+                .find(".map_err(")
+                .unwrap_or_else(|| panic!("{name}: the follow-up's hedge"));
+        let end = hedge
+            + body[hedge..]
+                .find(';')
+                .unwrap_or_else(|| panic!("{name}: the assignment's `;`"));
         let outcome = "    Ok(crate::attachments::created_outcome(";
         let clauses = [
-            "the assignment is not `run_gh(..).await.map(drop)`",
+            FOLLOWUP_CHAIN,
             "created_outcome does not take `followup` as it came back",
             "`followup` named 4 times, want 3",
         ];
         for (mutated, clause) in [
-            body.replacen(".map(drop);", ".map(drop)\n            .map_err(wrap);", 1),
+            spliced(&body, hedge..end, ".map_err(wrap)"),
             body.replacen("        followup,\n    )", "        followup?,\n    )", 1),
             body.replacen(
                 outcome,
@@ -3578,20 +3595,14 @@ mod attach_tests {
                 .expect_err(&format!("{name}: {clause} must flip"));
             assert_eq!(why, clause, "{name}: {why}");
         }
-        // The chain, the assignment's value and the shadowing `let` each flip alone.
+        // The hedge dropped, the chain, the assignment's value and the shadowing `let` each
+        // flip alone.
         let shadow =
             "        let followup = followup;\n    Ok(crate::attachments::created_outcome(";
         for (what, mutant, clause) in [
-            (
-                "chain",
-                body.replacen(".map(drop);", ".map(drop).into();", 1),
-                "the assignment is not `run_gh(..).await.map(drop)`",
-            ),
-            (
-                "value",
-                body.replacen(".map(drop);", ".map(drop) == x;", 1),
-                "the assignment is not `run_gh(..).await.map(drop)`",
-            ),
+            ("unhedged", spliced(&body, hedge..end, ""), FOLLOWUP_CHAIN),
+            ("chain", spliced(&body, end..end, ".into()"), FOLLOWUP_CHAIN),
+            ("value", spliced(&body, end..end, " == x"), FOLLOWUP_CHAIN),
             (
                 "shadow",
                 body.replacen(outcome, shadow, 1),
@@ -5227,21 +5238,23 @@ async fn gh_delete_remote_head_branch(repo_path: &str, merged: &MergedPull) -> A
     // exactly where the branch to delete lives. Substituting the origin slug here
     // would delete refs on the wrong repo for a cross-repository PR.
     let endpoint = format!("repos/{owner}/{repo}/git/refs/heads/{branch_path}");
-    match run_gh_on_host(
+    // Only a timeout is rewritten (to may-have-landed), so the text check below still
+    // reads gh's own error.
+    let deleted = run_gh_on_host(
         Some(repo_path),
         host,
         &["api", "--method", "DELETE", &endpoint],
         GH_NETWORK_TIMEOUT,
     )
     .await
-    {
+    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed));
+    match deleted {
         Ok(_) => {
             prune_local_tracking().await;
             Ok(())
         }
         Err(err) => {
-            let raw = err.to_string();
-            let lower = raw.to_ascii_lowercase();
+            let lower = err.to_string().to_ascii_lowercase();
             // Only the explicit missing-ref case (GitHub's 422 "Reference does not
             // exist") is the desired end state — the branch is already gone (the repo
             // auto-deletes head branches, or a prior attempt removed it). A permission
@@ -5250,16 +5263,33 @@ async fn gh_delete_remote_head_branch(repo_path: &str, merged: &MergedPull) -> A
                 prune_local_tracking().await;
                 return Ok(());
             }
-            let fork_note = if head.is_cross_repository {
-                " (the branch is on a fork, where you may not have permission to delete it)"
-            } else {
-                ""
-            };
-            Err(AppError::Gh(format!(
-                "Merged #{number}, but the remote branch \"{branch}\" could not be deleted: {raw}{fork_note}"
+            Err(AppError::Gh(head_delete_warning(
+                number,
+                &branch,
+                head.is_cross_repository,
+                &err,
             )))
         }
     }
+}
+
+/// The cleanup warning for a head-branch DELETE that failed. A timed-out DELETE may have
+/// landed, so it gets its own may-or-may-not sentence and never "could not be deleted".
+fn head_delete_warning(number: u64, branch: &str, cross_repo: bool, err: &AppError) -> String {
+    if let AppError::WriteTimedOut(_) = err {
+        let cause = crate::forge::timed_out_cause(err)
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        return format!(
+            "Merged #{number}, but GitHub didn't answer in time when deleting the remote branch \"{branch}\", so it may or may not have been deleted. Check the branch on GitHub.{cause}"
+        );
+    }
+    let fork_note = if cross_repo {
+        " (the branch is on a fork, where you may not have permission to delete it)"
+    } else {
+        ""
+    };
+    format!("Merged #{number}, but the remote branch \"{branch}\" could not be deleted: {err}{fork_note}")
 }
 
 pub async fn gh_pr_close(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
@@ -8532,14 +8562,19 @@ fn pr_head_ref_from_value(value: &serde_json::Value) -> PrHeadRef {
 
 /// The head branch of ONE pull request, plus the repo that branch lives in.
 ///
-/// Pins the origin slug like [`gh_pr_poll`]: an unpinned `gh repo view` on a fork
-/// with an `upstream` remote auto-resolves to the PARENT, which would answer for
-/// the upstream's PR of the same number.
+/// Pins the slug of the `lens` remote (origin by default) like [`gh_pr_poll`]: an
+/// unpinned `gh repo view` on a fork with an `upstream` remote auto-resolves to the
+/// PARENT, which would answer for the upstream's PR of the same number. A lens other
+/// than `origin`/`upstream` refuses before any spawn.
 ///
 /// Not a command: the frontend reaches this through `forge_pr_head_ref`, which
 /// dispatches on the item's provider — a My work row can name any repo.
-pub async fn gh_pr_head_ref(repo_path: String, number: u64) -> AppResult<PrHeadRef> {
-    let slug = crate::github::gh_origin_slug(&repo_path).await?;
+pub async fn gh_pr_head_ref(
+    repo_path: String,
+    number: u64,
+    lens: Option<&str>,
+) -> AppResult<PrHeadRef> {
+    let slug = crate::github::gh_lens_slug(&repo_path, lens).await?;
     let Some((owner, name)) = slug.split_once('/') else {
         return Err(AppError::Gh(
             "could not determine the repository owner".into(),
@@ -13244,7 +13279,10 @@ pub(crate) async fn gh_pr_create_core(
         }
         followup = run_gh(Some(&repo_path), &edit_args, GH_NETWORK_TIMEOUT)
             .await
-            .map(drop);
+            .map(drop)
+            .map_err(|e| {
+                crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+            });
     }
     // The PR exists, so a failed follow-up is the outcome's cause text, never an Err.
     Ok(crate::attachments::created_outcome(
@@ -17925,6 +17963,69 @@ mod tests {
         assert_eq!(keys, ["headRefName", "headRepoFullName"]);
     }
 
+    /// A lens outside `origin`/`upstream` refuses before any spawn: on a folder that
+    /// does not exist, a spawned git would fail with a git error kind instead.
+    #[tokio::test]
+    async fn head_ref_refuses_an_unknown_lens_before_any_spawn() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-head-ref-lens-")
+            .tempdir()
+            .expect("create temp dir");
+        let missing = dir.path().join("missing").to_string_lossy().into_owned();
+        for junk in ["junk", "Upstream", "--upload-pack=x"] {
+            let refused = super::gh_pr_head_ref(missing.clone(), 1, Some(junk)).await;
+            assert!(
+                matches!(refused, Err(crate::error::AppError::InvalidArgument(_))),
+                "lens {junk:?}: {refused:?}",
+            );
+        }
+    }
+
+    /// The slug comes from the lens's own remote, origin by default. Both remotes
+    /// here are nested paths no GitHub slug accepts, so each read fails before gh
+    /// runs, naming the remote it resolved.
+    #[tokio::test]
+    async fn head_ref_resolves_its_slug_through_the_lens_remote() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-head-ref-slug-")
+            .tempdir()
+            .expect("create temp dir");
+        let repo = dir.path().to_string_lossy().into_owned();
+        let guard = crate::git::runner::TEST_GIT_HANG_GUARD;
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/fork/nested/x.git",
+            ],
+            vec![
+                "remote",
+                "add",
+                "upstream",
+                "https://github.com/parent/nested/y.git",
+            ],
+        ] {
+            crate::git::runner::run_git(Some(&repo), &args, guard)
+                .await
+                .expect("set up the scratch repository");
+        }
+        for (lens, remote) in [
+            (None, "origin"),
+            (Some("origin"), "origin"),
+            (Some("upstream"), "upstream"),
+        ] {
+            match super::gh_pr_head_ref(repo.clone(), 1, lens).await {
+                Err(crate::error::AppError::Gh(message)) => assert!(
+                    message.contains(&format!("the {remote} remote")),
+                    "lens {lens:?}: {message}",
+                ),
+                other => panic!("lens {lens:?}: {other:?}"),
+            }
+        }
+    }
+
     /// The poll payload is read field-by-field in TypeScript, where a renamed or
     /// dropped key reads as `undefined` and silently disables a notification
     /// branch. Pin the wire names the frontend keys on; the struct literal makes a
@@ -20561,6 +20662,39 @@ github.acme.com
         for branch in ["{branch}", "{owner}", "feat{x", "x}"] {
             assert_eq!(escape_head_branch_path(branch), None);
         }
+    }
+
+    /// A timed-out DELETE gets its own may-or-may-not sentence, with no fork note; any
+    /// other failure keeps the could-not sentence. An unhedged timeout reads as a failure.
+    #[test]
+    fn head_delete_warning_never_calls_a_timed_out_delete_failed() {
+        use crate::error::AppError;
+        let hedged = crate::forge::timed_out_write(
+            AppError::Timeout(120),
+            "GitHub",
+            crate::forge::LandedWrite::Changed,
+        );
+        let timed_out = "Merged #12, but GitHub didn't answer in time when deleting the remote branch \"feat\", so it may or may not have been deleted. Check the branch on GitHub. (GitHub CLI timed out after 120s.)";
+        for cross in [false, true] {
+            assert_eq!(
+                super::head_delete_warning(12, "feat", cross, &hedged),
+                timed_out
+            );
+        }
+        let denied = AppError::Gh("HTTP 403: Resource not accessible".into());
+        let could_not = "Merged #12, but the remote branch \"feat\" could not be deleted: HTTP 403: Resource not accessible";
+        assert_eq!(
+            super::head_delete_warning(12, "feat", false, &denied),
+            could_not
+        );
+        assert_eq!(
+            super::head_delete_warning(12, "feat", true, &denied),
+            format!("{could_not} (the branch is on a fork, where you may not have permission to delete it)")
+        );
+        assert_eq!(
+            super::head_delete_warning(12, "feat", false, &AppError::Timeout(120)),
+            "Merged #12, but the remote branch \"feat\" could not be deleted: git operation timed out after 120s"
+        );
     }
 
     /// The upstream probe's filter rides raw `-f` fields under an explicit GET, so a

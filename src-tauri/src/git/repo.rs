@@ -158,8 +158,8 @@ pub struct RepoOrigin {
     pub provider: String,
 }
 
-/// The origin remote's identity — open-time proof that a matched checkout really
-/// is the row's project, on all four axes.
+/// A remote's identity (origin's by default) — open-time proof that a matched
+/// checkout really is the row's project, on all four axes.
 ///
 /// Three of them are IDENTITY axes, each closing a distinct way the stored match
 /// lies.
@@ -180,16 +180,44 @@ pub struct RepoOrigin {
 /// origin at all): the caller reads an absent axis as UNPROVEN, never as a
 /// mismatch, so a hostless origin proves nothing rather than matching everything.
 ///
+/// `remote` (a lens: `origin` by default, or `upstream`; anything else refuses
+/// before any spawn) picks whose URL feeds `host`/`path`/`authority`, while
+/// `provider` stays the origin-derived landing verdict. The origin read folds
+/// every failure into the default above; an `upstream` read answers the default
+/// only when a successful remote listing lacks the name, and any other failure
+/// (missing folder, not a repository, timeout, a listed remote whose URL yields
+/// no host or no path) is an `Err`.
+///
 /// Cost: one `detect_non_github`, which re-reads the origin remote through its
-/// TTL cache — warm, since the line above just populated it for this same path —
-/// plus glab's known-hosts config read for a host that isn't canonically GitHub,
-/// GitLab or Bitbucket. Both are local and sit inside the caller's existing
-/// open-time deadline.
+/// TTL cache, plus glab's known-hosts config read for a host that isn't
+/// canonically GitHub, GitLab or Bitbucket; an `upstream` read adds the remote
+/// listing. All are local and sit inside the caller's existing open-time
+/// deadline.
 #[tauri::command]
-pub async fn repo_origin_path(repo_path: String) -> AppResult<RepoOrigin> {
-    let Ok(url) = crate::git::remote::git_remote_url(repo_path.clone(), "origin".to_string()).await
-    else {
-        return Ok(RepoOrigin::default());
+pub async fn repo_origin_path(repo_path: String, remote: Option<String>) -> AppResult<RepoOrigin> {
+    let name = crate::github::lens_remote(remote.as_deref())?;
+    let url = if name == "origin" {
+        let Ok(url) = crate::git::remote::git_remote_url(repo_path.clone(), name.to_string()).await
+        else {
+            return Ok(RepoOrigin::default());
+        };
+        url
+    } else {
+        let listing = crate::git::remote::git_remotes(repo_path.clone()).await;
+        if !remote_is_listed(listing, name)? {
+            return Ok(RepoOrigin::default());
+        }
+        let url = crate::git::remote::git_remote_url(repo_path.clone(), name.to_string()).await?;
+        // Empty axes mean the remote is absent; a listed one that names no forge
+        // repository (a local folder, `file://`, a relative path) is a failure. The
+        // shape check comes first: `remote_host` alone reads `C:/x` as host `c`.
+        if crate::forge::forge_url_host(&url).is_none() || crate::forge::remote_path(&url).is_none()
+        {
+            return Err(AppError::Command(format!(
+                "The {name} remote's address names no forge repository."
+            )));
+        }
+        url
     };
     // The LANDING's own classifier (`resolve_status` dispatches on exactly this),
     // so the verdict is what the open will really get rather than a second
@@ -206,6 +234,15 @@ pub async fn repo_origin_path(repo_path: String) -> AppResult<RepoOrigin> {
         authority: crate::forge::web_authority(&url).unwrap_or_default(),
         provider: provider.to_string(),
     })
+}
+
+/// Whether `name` is a configured remote, read only from a listing that
+/// succeeded: a failed listing stays an `Err`, whatever its message says, since
+/// git's wording varies by version and locale while the listing's success does
+/// not (`git remote` exits 0 listing only the names that exist, and 128 outside a
+/// repository or for a missing folder; measured, git 2.51.1).
+fn remote_is_listed(listing: AppResult<Vec<String>>, name: &str) -> AppResult<bool> {
+    Ok(listing?.iter().any(|listed| listed == name))
 }
 
 /// The common git directory, shared by every checkout of a repository. GUI and
@@ -1317,7 +1354,29 @@ mod origin_path_tests {
         if let Some(url) = remote {
             run(&repo_s, &["remote", "add", "origin", url]).await;
         }
-        repo_origin_path(repo_s).await.unwrap()
+        repo_origin_path(repo_s, None).await.unwrap()
+    }
+
+    /// A fresh real repository with the given remotes, kept alive by the returned
+    /// guard (fresh per call for the same cache reason as [`origin_of`]).
+    async fn repo_with(tag: &str, remotes: &[(&str, &str)]) -> (tempfile::TempDir, String) {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("gd-origin-path-{tag}-"))
+            .tempdir()
+            .expect("create temp dir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        let guard = crate::git::runner::TEST_GIT_HANG_GUARD;
+        crate::git::runner::run_git(Some(&repo_s), &["init", "-q"], guard)
+            .await
+            .expect("git init");
+        for (name, url) in remotes {
+            crate::git::runner::run_git(Some(&repo_s), &["remote", "add", name, url], guard)
+                .await
+                .expect("git remote add");
+        }
+        (dir, repo_s)
     }
 
     fn origin(host: &str, path: &str, authority: &str, provider: &str) -> RepoOrigin {
@@ -1489,7 +1548,7 @@ mod origin_path_tests {
             .tempdir()
             .expect("create temp dir");
         let path = dir.path().to_string_lossy().into_owned();
-        let unproven = repo_origin_path(path).await.unwrap();
+        let unproven = repo_origin_path(path, None).await.unwrap();
         assert_eq!(unproven, RepoOrigin::default());
         assert!(
             unproven.host.is_empty()
@@ -1497,5 +1556,164 @@ mod origin_path_tests {
                 && unproven.authority.is_empty()
                 && unproven.provider.is_empty()
         );
+    }
+
+    /// `None` and an explicit `origin` are the same read.
+    #[tokio::test]
+    async fn an_explicit_origin_answers_what_the_default_answers() {
+        let (_dir, repo) = repo_with(
+            "explicit-origin",
+            &[
+                ("origin", "https://gitlab.com/team/app.git"),
+                ("upstream", "https://github.com/git/git-scm.com.git"),
+            ],
+        )
+        .await;
+        let default = repo_origin_path(repo.clone(), None).await.unwrap();
+        assert_eq!(
+            default,
+            origin("gitlab.com", "team/app", "gitlab.com", "gitlab")
+        );
+        let explicit = repo_origin_path(repo, Some("origin".into())).await.unwrap();
+        assert_eq!(explicit, default);
+    }
+
+    /// The upstream read takes its identity axes from the upstream URL and keeps
+    /// the ORIGIN-derived provider: the verdict is what a landing in this checkout
+    /// resolves to, and that follows origin whatever the lens.
+    #[tokio::test]
+    async fn upstream_reports_its_own_url_under_the_origin_provider() {
+        let (_dir, repo) = repo_with(
+            "upstream",
+            &[
+                ("origin", "https://gitlab.com/team/app.git"),
+                (
+                    "upstream",
+                    "https://github.example:8443/Git/git-scm.com.git",
+                ),
+            ],
+        )
+        .await;
+        let upstream = repo_origin_path(repo, Some("upstream".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            upstream,
+            origin(
+                "github.example",
+                "Git/git-scm.com",
+                "github.example:8443",
+                "gitlab",
+            ),
+        );
+    }
+
+    /// A repository without the remote is the one non-origin answer that folds to
+    /// the default: positively absent, read from a listing that succeeded.
+    #[tokio::test]
+    async fn a_repository_without_upstream_answers_every_axis_empty() {
+        let (_dir, repo) = repo_with(
+            "no-upstream",
+            &[("origin", "https://github.com/theBGuy/git-scm.com.git")],
+        )
+        .await;
+        let absent = repo_origin_path(repo, Some("upstream".into()))
+            .await
+            .unwrap();
+        assert_eq!(absent, RepoOrigin::default());
+    }
+
+    /// A LISTED upstream that names no forge repository (a local folder, a
+    /// `file://` URL, a relative path) is a failure, never the absent answer.
+    #[tokio::test]
+    async fn a_listed_upstream_naming_no_forge_repository_is_an_error() {
+        let scratch = tempfile::Builder::new()
+            .prefix("gd-origin-path-local-upstream-")
+            .tempdir()
+            .expect("create temp dir");
+        let folder = scratch.path().join("parent");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.to_string_lossy().replace('\\', "/");
+        let file_url = format!("file:///{}", folder.trim_start_matches('/'));
+        for (case, url) in [
+            ("folder", folder.as_str()),
+            ("file-url", file_url.as_str()),
+            ("relative", "../parent"),
+        ] {
+            let (_dir, repo) = repo_with(
+                &format!("local-upstream-{case}"),
+                &[
+                    ("origin", "https://github.com/theBGuy/git-scm.com.git"),
+                    ("upstream", url),
+                ],
+            )
+            .await;
+            let upstream = repo_origin_path(repo, Some("upstream".into())).await;
+            assert!(
+                matches!(upstream, Err(crate::error::AppError::Command(_))),
+                "case {case} ({url}): {upstream:?}",
+            );
+        }
+    }
+
+    /// A folder that is not a repository and a folder that does not exist are
+    /// failures, not absence, for the upstream read; the origin read keeps its
+    /// fold to the default on both.
+    #[tokio::test]
+    async fn upstream_on_a_missing_folder_or_a_non_repository_is_an_error() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-origin-path-upstream-nonrepo-")
+            .tempdir()
+            .expect("create temp dir");
+        let plain = dir.path().to_string_lossy().into_owned();
+        let missing = dir.path().join("missing").to_string_lossy().into_owned();
+        for (case, path) in [("plain", plain), ("missing", missing)] {
+            let upstream = repo_origin_path(path.clone(), Some("upstream".into())).await;
+            assert!(upstream.is_err(), "case {case}: {upstream:?}");
+            assert_eq!(
+                repo_origin_path(path, None).await.unwrap(),
+                RepoOrigin::default(),
+                "case {case}: the origin read still folds",
+            );
+        }
+    }
+
+    /// A lens outside `origin`/`upstream` refuses as `InvalidArgument` before any
+    /// spawn: on a missing folder a spawned git would fail with a git error kind.
+    #[tokio::test]
+    async fn an_unknown_remote_refuses_before_any_spawn() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-origin-path-junk-")
+            .tempdir()
+            .expect("create temp dir");
+        let missing = dir.path().join("missing").to_string_lossy().into_owned();
+        for junk in ["junk", "--upload-pack=x", "Upstream", ""] {
+            let refused = repo_origin_path(missing.clone(), Some(junk.into())).await;
+            assert!(
+                matches!(refused, Err(crate::error::AppError::InvalidArgument(_))),
+                "lens {junk:?}: {refused:?}",
+            );
+        }
+    }
+
+    /// Absence rests on the listing's SUCCESS, never on git's wording: a failed
+    /// listing whose stderr reads exactly like git's no-such-remote refusal is
+    /// still an error, and only an exact listed name counts as present.
+    #[test]
+    fn only_a_successful_listing_can_say_a_remote_is_absent() {
+        use super::remote_is_listed;
+        use crate::error::AppError;
+        let worded_like_absence = || {
+            Err(AppError::Git {
+                code: 2,
+                stderr: "error: No such remote 'upstream'".into(),
+            })
+        };
+        assert!(remote_is_listed(worded_like_absence(), "upstream").is_err());
+        let names = |list: &[&str]| Ok(list.iter().map(|n| n.to_string()).collect());
+        assert!(!remote_is_listed(names(&["origin"]), "upstream").unwrap());
+        assert!(!remote_is_listed(names(&[]), "upstream").unwrap());
+        assert!(!remote_is_listed(names(&["upstream-old", "Upstream"]), "upstream").unwrap());
+        assert!(remote_is_listed(names(&["origin", "upstream"]), "upstream").unwrap());
     }
 }

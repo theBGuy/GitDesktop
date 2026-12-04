@@ -279,9 +279,9 @@ describe("post copy helpers", () => {
 
   it("leads with the follow-up sentence, alone or with the image sentence", () => {
     const PR_FOLLOWUP =
-      "Pull request created, but its labels and assignees weren't applied. Add them from the pull request.";
+      "Pull request created, but its labels and assignees may not have been applied. Check them on the pull request.";
     const ISSUE_FOLLOWUP =
-      "Issue created, but some of its details weren't applied. Check its labels, assignees, milestone and type.";
+      "Issue created, but some of its details may not have been applied. Check its labels, assignees, milestone and type.";
     expect(createdWarning("pr", [], "HTTP 422")).toBe(PR_FOLLOWUP);
     expect(createdWarning("issue", [], "HTTP 422")).toBe(ISSUE_FOLLOWUP);
     expect(createdWarning("pr", ["image-1.png"], "HTTP 422")).toBe(
@@ -297,8 +297,8 @@ describe("post copy helpers", () => {
       `${ISSUE_FOLLOWUP} Also, 2 images didn't upload. Edit the description to add them again.`,
     );
     expect(FOLLOWUP_HEADING).toEqual({
-      pr: "Its labels and assignees weren't applied",
-      issue: "Some of its details weren't applied",
+      pr: "Its labels and assignees may not have been applied",
+      issue: "Some of its details may not have been applied",
     });
   });
 
@@ -338,14 +338,14 @@ describe("post copy helpers", () => {
     expect(
       createdWarning("pr", [], "HTTP 422", { skipped: ["reviewer-notes"] }),
     ).toBe(
-      "Opened pull request, but its number couldn't be read, so your notes for reviewers weren't posted. Finish that from the pull request. Its labels and assignees weren't applied.",
+      "Opened pull request, but its number couldn't be read, so your notes for reviewers weren't posted. Finish that from the pull request. Its labels and assignees may not have been applied.",
     );
     expect(
       createdWarning("pr", ["image-1.png"], "HTTP 422", {
         skipped: ["reviewer-notes"],
       }),
     ).toBe(
-      "Opened pull request, but its number couldn't be read, so your notes for reviewers weren't posted. Finish that from the pull request. Its labels and assignees weren't applied. Also, image-1.png didn't upload. Edit the description to add it again.",
+      "Opened pull request, but its number couldn't be read, so your notes for reviewers weren't posted. Finish that from the pull request. Its labels and assignees may not have been applied. Also, image-1.png didn't upload. Edit the description to add it again.",
     );
     expect(
       createdWarning("issue", ["image-1.png"], null, {
@@ -357,7 +357,7 @@ describe("post copy helpers", () => {
     expect(
       createdWarning("issue", [], "HTTP 422", { skipped: ["sub-issue"] }),
     ).toBe(
-      "Opened issue, but its number couldn't be read, so it wasn't linked to its parent issue. Finish that from the issue. Some of its details weren't applied.",
+      "Opened issue, but its number couldn't be read, so it wasn't linked to its parent issue. Finish that from the issue. Some of its details may not have been applied.",
     );
     // No skipped step: exactly the three-argument result, its item named by
     // the noun when one is given.
@@ -370,7 +370,7 @@ describe("post copy helpers", () => {
         noun: "merge request",
       }),
     ).toBe(
-      "Merge request created, but its labels and assignees weren't applied. Add them from the merge request. Also, image-1.png didn't upload. Edit the description to add it again.",
+      "Merge request created, but its labels and assignees may not have been applied. Check them on the merge request. Also, image-1.png didn't upload. Edit the description to add it again.",
     );
     expect(createdWarning("issue", [], null, { skipped: [] })).toBeNull();
   });

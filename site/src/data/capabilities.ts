@@ -491,7 +491,7 @@ export const capabilities: Capability[] = [
   {
     group: "Projects",
     label:
-      "Project cards open in the app — another repository's issue or PR in your local clone of it, or across a fork, with Open on GitHub always one row away",
+      "Project cards open in the app — another repository's issue or PR in your local clone of it or of your fork (through its upstream remote), or across a fork, with Open on GitHub always one row away",
   },
   {
     group: "Projects",
@@ -593,6 +593,12 @@ export const capabilities: Capability[] = [
       "My work — one cross-repo inbox of your open GitHub PRs and issues, GitLab MRs and issues, and Bitbucket PRs",
     ai: false,
     highlight: true,
+  },
+  {
+    group: "Repository & workspace",
+    label:
+      "Clone to review — open a pull request from My work in a repository you haven't added to GitDesktop: clone its repository and land on the request",
+    ai: false,
   },
   {
     group: "Repository & workspace",

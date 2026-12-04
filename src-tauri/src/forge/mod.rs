@@ -1338,14 +1338,22 @@ pub async fn forge_my_work_sources() -> AppResult<MyWorkSources> {
 /// Every arm answers `""` for what its provider can't supply rather than erroring:
 /// the caller's question is "which branch, on which repo", and the gate declines
 /// on an unknown — a usable answer where a failed call is not.
+///
+/// `lens` (`origin` by default, or `upstream`) picks the remote whose repository
+/// the number belongs to; only GitHub reads it, since only GitHub lands under the
+/// Upstream view. Any other lens refuses before dispatch, on every provider.
 #[tauri::command]
 pub async fn forge_pr_head_ref(
     provider: Provider,
     repo_path: String,
     number: u64,
+    lens: Option<String>,
 ) -> AppResult<crate::github::pr::PrHeadRef> {
+    crate::github::lens_remote(lens.as_deref())?;
     match provider {
-        Provider::GitHub => crate::github::pr::gh_pr_head_ref(repo_path, number).await,
+        Provider::GitHub => {
+            crate::github::pr::gh_pr_head_ref(repo_path, number, lens.as_deref()).await
+        }
         Provider::GitLab => gitlab::pr_head_ref(&repo_path, number).await,
         Provider::Bitbucket => bitbucket::pr_head_ref(&repo_path, number).await,
     }
@@ -1459,6 +1467,97 @@ pub async fn forge_provider_features(provider: Provider) -> AppResult<ProviderFe
         capabilities: Capabilities::for_provider(provider),
         implemented: Implemented::for_provider(provider),
     })
+}
+
+/// The clone address of a repository object, only once the object proves it is the
+/// repository asked for: its full name equals `full_name` and its web URL's authority
+/// equals `authority`, since a host fallback can answer for a same-slug repository on
+/// another instance. The address itself must be an absolute `https://` URL (git honours
+/// a URL's transport even after `--`) on that same authority, whose repository path is
+/// `full_name`, so an answer can't point the clone at another host or repository.
+/// Comparisons ignore ASCII case. `Err` is the reason. Pure.
+pub(crate) fn verified_clone_url(
+    repo: crate::forge::model::ForgeSearchRepo,
+    authority: &str,
+    full_name: &str,
+) -> Result<String, String> {
+    if !repo.full_name.eq_ignore_ascii_case(full_name) {
+        return Err(format!(
+            "the answer named {} rather than {full_name}",
+            repo.full_name
+        ));
+    }
+    let web = repo.web_url.as_deref().and_then(web_authority);
+    if !web.is_some_and(|a| a.eq_ignore_ascii_case(authority)) {
+        return Err(format!("the answer's web address is not on {authority}"));
+    }
+    let url = repo.clone_url;
+    let https = url
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+    let plain = !url.chars().any(|c| c.is_whitespace() || c.is_control());
+    let (_, clone_host, _) = split_remote_url(&url);
+    if url.is_empty() {
+        return Err("the answer carried no clone address".into());
+    }
+    if !https || !plain || !is_safe_authority(clone_host) {
+        return Err("the answer's clone address is not a valid HTTPS URL".into());
+    }
+    // A relative URL root (GitLab under `/gitlab`) also lands here: the sentence
+    // claims only that the address didn't match, never that it names another repository.
+    let elsewhere = || {
+        format!(
+            "GitDesktop couldn't match the clone address the forge reported to \
+             {full_name} on {authority}"
+        )
+    };
+    if !web_authority(&url).is_some_and(|a| a.eq_ignore_ascii_case(authority)) {
+        return Err(elsewhere());
+    }
+    if !remote_path(&url).is_some_and(|p| p.eq_ignore_ascii_case(full_name)) {
+        return Err(elsewhere());
+    }
+    Ok(url)
+}
+
+/// The authority a GitHub or GitLab clone answer must carry: `web_authority`, else
+/// `host` (Bitbucket verifies against bitbucket.org whatever is passed). Refuses an
+/// unsafe host or web authority before anything is dispatched, on every provider.
+fn clone_web_authority<'a>(host: &'a str, web_authority: Option<&'a str>) -> AppResult<&'a str> {
+    if !is_safe_authority(host) {
+        return Err(AppError::InvalidArgument(format!("invalid host: {host}")));
+    }
+    let authority = web_authority.unwrap_or(host);
+    if !is_safe_authority(authority) {
+        return Err(AppError::InvalidArgument(format!(
+            "invalid web authority: {authority}"
+        )));
+    }
+    Ok(authority)
+}
+
+/// The https clone address the forge reports for `full_name`, read from its repository
+/// object through the provider's Explore row mapper; an answer without one is an `Err`,
+/// never a synthesized URL. `host` routes the read: GitHub takes an item URL's authority
+/// and resolves it as every gh call does; GitLab takes the host the caller's own read
+/// addressed and refuses one glab cannot address; Bitbucket ignores it. `web_authority`
+/// is the item's own authority, which the answer's web and clone URLs must carry (a
+/// self-managed GitLab's can include a port its glab key lacks); omitted, `host` stands
+/// in. Bitbucket always verifies against bitbucket.org. An unsafe `host` or
+/// `web_authority` refuses before any dispatch. A read: no write hedge, no cache.
+#[tauri::command]
+pub async fn forge_repo_clone_url(
+    provider: Provider,
+    host: String,
+    full_name: String,
+    web_authority: Option<String>,
+) -> AppResult<String> {
+    let authority = clone_web_authority(&host, web_authority.as_deref())?;
+    match provider {
+        Provider::GitHub => github::repo_clone_url(&host, &full_name, authority).await,
+        Provider::GitLab => gitlab::repo_clone_url(&host, &full_name, authority).await,
+        Provider::Bitbucket => bitbucket::repo_clone_url(&full_name).await,
+    }
 }
 
 /// Clone a repo, supplying provider auth that plain `git clone` lacks. A private
@@ -1864,12 +1963,16 @@ enum RemoteForge {
 }
 
 /// The host of a remote URL that names one, decided by its SHAPE before [`remote_host`]
-/// (which reads `C:/x` as host `c`): a `file:` URL, a drive path on Windows, and anything
-/// without `://` that is not scp form are paths. Scp form, git's rule: the first `:` comes
-/// before any `/`, is not a drive letter's (on Windows only: one ASCII letter then `:`,
-/// decided on the whole string before a `user@` is stripped), and leaves a host. Pure.
-fn forge_url_host(url: &str) -> Option<String> {
+/// (which reads `C:/x` as host `c`): a UNC or verbatim path (a leading `\\` or `//`), a
+/// `file:` URL, a drive path on Windows, and anything without `://` that is not scp form
+/// are paths. Scp form, git's rule: the first `:` comes before any `/`, is not a drive
+/// letter's (on Windows only: one ASCII letter then `:`, decided on the whole string
+/// before a `user@` is stripped), and leaves a host. Pure.
+pub(crate) fn forge_url_host(url: &str) -> Option<String> {
     let url = url.trim();
+    if url.starts_with(r"\\") || url.starts_with("//") {
+        return None;
+    }
     if url
         .get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
@@ -6026,7 +6129,8 @@ pub async fn forge_pr_create(
 
 /// The attachment-free entry to [`forge_pr_create_with_attachments`] for the MCP
 /// server's `create_pull_request` tool, callable off the Tauri runtime. The outcome's
-/// `followup_error` is how a created PR reports labels/assignees that weren't applied.
+/// `followup_error` is how a created PR reports labels/assignees that may not have been
+/// applied (the step failed or timed out).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forge_pr_create_core(
     state: &crate::state::AppState,
@@ -6176,6 +6280,170 @@ pub(crate) async fn forge_pr_create_with_attachments(
 mod tests {
     use super::*;
     use crate::source_scan::{appended, flips, holds, open_text, spliced, Kind, Node, Scan};
+
+    /// The command's own host gate refuses an unsafe authority for every provider
+    /// before dispatch, Bitbucket's (which ignores the host) included. GitLab leads:
+    /// its arm would also refuse the host, but under its own sentence.
+    #[tokio::test]
+    async fn repo_clone_url_refuses_an_unsafe_host_before_dispatch() {
+        for provider in [Provider::GitLab, Provider::GitHub, Provider::Bitbucket] {
+            for host in [
+                "evil.com;x",
+                "github.com:443.helper=!evil #",
+                "",
+                "git hub.com",
+            ] {
+                match forge_repo_clone_url(provider, host.into(), "acme/app".into(), None).await {
+                    Err(AppError::InvalidArgument(message)) => assert!(
+                        message.starts_with("invalid host"),
+                        "{provider:?} {host:?}: {message}",
+                    ),
+                    other => panic!("{provider:?} {host:?}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repo_clone_url_refuses_an_unsafe_web_authority_before_dispatch() {
+        for provider in [Provider::GitLab, Provider::GitHub, Provider::Bitbucket] {
+            // The invalid slug keeps every provider offline if dispatch is reached.
+            let result = forge_repo_clone_url(
+                provider,
+                "forge.invalid".into(),
+                "invalid".into(),
+                Some("bad/host".into()),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(AppError::InvalidArgument(ref message)) if message == "invalid web authority: bad/host"),
+                "{provider:?}: {result:?}"
+            );
+        }
+    }
+
+    /// A lens outside `origin`/`upstream` refuses as `InvalidArgument` before
+    /// dispatch on every provider, the arms that ignore the lens included. The
+    /// folder is missing, so no arm could reach a remote either way.
+    #[tokio::test]
+    async fn pr_head_ref_refuses_an_unknown_lens_on_every_provider() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-head-ref-lens-")
+            .tempdir()
+            .expect("create temp dir");
+        let missing = dir.path().join("missing").to_string_lossy().into_owned();
+        for provider in [Provider::GitLab, Provider::Bitbucket, Provider::GitHub] {
+            for junk in ["junk", "Upstream", "", "--upload-pack=x"] {
+                let refused =
+                    forge_pr_head_ref(provider, missing.clone(), 7, Some(junk.into())).await;
+                assert!(
+                    matches!(refused, Err(AppError::InvalidArgument(_))),
+                    "{provider:?} {junk:?}: {refused:?}",
+                );
+            }
+        }
+    }
+
+    fn clone_row(
+        full_name: &str,
+        web_url: Option<&str>,
+        clone_url: &str,
+    ) -> crate::forge::model::ForgeSearchRepo {
+        crate::forge::model::ForgeSearchRepo {
+            full_name: full_name.into(),
+            owner: String::new(),
+            name: String::new(),
+            private: false,
+            archived: false,
+            fork: false,
+            clone_url: clone_url.into(),
+            ssh_url: String::new(),
+            description: None,
+            updated_at: None,
+            stars: None,
+            language: None,
+            web_url: web_url.map(str::to_string),
+            default_branch: None,
+        }
+    }
+
+    /// A clone address is used only from the repository asked for, on the authority
+    /// asked for, and only as an absolute https URL naming a repository.
+    #[test]
+    fn verified_clone_url_admits_only_the_requested_repository_over_https() {
+        let ok = "https://ghe.example:8443/Acme/App.git";
+        let web = Some("https://GHE.example:8443/acme/app");
+        assert_eq!(
+            verified_clone_url(
+                clone_row("Acme/App", web, ok),
+                "ghe.example:8443",
+                "acme/app"
+            ),
+            Ok(ok.to_string()),
+        );
+        // The scheme-default port is elided on both sides, as the item URL's is.
+        assert!(verified_clone_url(
+            clone_row(
+                "acme/app",
+                Some("https://gh.example:443/acme/app"),
+                "https://gh.example:443/acme/app.git"
+            ),
+            "gh.example",
+            "acme/app",
+        )
+        .is_ok());
+        let refused = |row, authority, full_name| {
+            verified_clone_url(row, authority, full_name).expect_err("refused")
+        };
+        // Another repository, or the same slug on another instance.
+        assert!(refused(
+            clone_row("acme/other", web, ok),
+            "ghe.example:8443",
+            "acme/app"
+        )
+        .contains("rather than"));
+        for (web_url, authority) in [
+            (Some("https://github.com/acme/app"), "ghe.example:8443"),
+            (Some("https://ghe.example/acme/app"), "ghe.example:8443"),
+            (Some("https://ghe.example:8443/acme/app"), "ghe.example"),
+            (None, "ghe.example:8443"),
+            (Some("not a url"), "ghe.example:8443"),
+        ] {
+            assert!(
+                refused(clone_row("acme/app", web_url, ok), authority, "acme/app")
+                    .contains("web address"),
+                "{web_url:?} vs {authority}",
+            );
+        }
+        // Anything but an absolute https URL with a safe authority and a path.
+        for url in [
+            "",
+            "file:///tmp/acme/app",
+            "ssh://git@ghe.example/acme/app.git",
+            "git@ghe.example:acme/app.git",
+            "http://ghe.example/acme/app.git",
+            "ext::sh -c touch% /tmp/x",
+            "/tmp/acme/app",
+            "C:/repos/app",
+            "acme/app",
+            "https://",
+            "https:///acme/app.git",
+            "https://ghe.example",
+            "https://ghe.ex;ample/acme/app.git",
+            " https://ghe.example/acme/app.git",
+            "https://ghe.example/acme/app.git\n",
+        ] {
+            assert!(
+                refused(
+                    clone_row("acme/app", web, url),
+                    "ghe.example:8443",
+                    "acme/app"
+                )
+                .contains("clone address"),
+                "{url:?}",
+            );
+        }
+    }
 
     /// The Issues panel reads `rows` and `capped` off this page, exactly as the PR
     /// panel reads [`PrListPage`].
@@ -8543,6 +8811,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(found.iter().map(|p| p.number).collect::<Vec<_>>(), [7]);
+    }
+
+    #[test]
+    fn forge_url_host_refuses_unc_and_verbatim_paths() {
+        for path in [
+            r"\\?\C:\repos\parent",
+            r"\\server\share\repo",
+            "//server/share/repo",
+        ] {
+            assert_eq!(forge_url_host(path), None, "{path}");
+        }
     }
 
     /// Which forge serves a remote, by URL shape first: a path is no forge, and so is a

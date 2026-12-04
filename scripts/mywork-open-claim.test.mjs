@@ -1,5 +1,6 @@
-// Pins the click-time open claim of the three clicks that await before calling a
-// ui-store navigator: My work's `openItem` (MyWorkScreen.tsx), the Activity
+// Pins the click-time open claim of the five sites that await before calling a
+// ui-store navigator: My work's `openItem`, its review clone's `cloneForReview`
+// and that clone's toast action `openClonedPr` (MyWorkScreen.tsx), the Activity
 // dock's `navigate` (ActivityDock.tsx) and the Projects board's `openInClone`
 // (use-card-open.ts), whose file holds no other claim. Each declares
 // `const claimed = claimRepoOpen();` once, as a top-level statement of its body,
@@ -18,7 +19,7 @@
 // An older jump still held on its repo-shell warm-up checks the open claims, so
 // a click that claimed late, or never read its claim, lets an older target land
 // over a newer one, or lets a newer open be retired by an older click. A narrow
-// pin on these three functions, not a src-wide scanner; each check must go red on
+// pin on these five functions, not a src-wide scanner; each check must go red on
 // the in-memory mutants below, so a scan that can't fail on those edits fails
 // here instead.
 //
@@ -73,9 +74,24 @@ const SITES = {
     head: /\basync function openInClone\s*\(/g,
     params: true,
     generation: "boardOpenGen",
-    // The board's browser arms and its fork hop open no repository, so the
-    // clone arm's claim is the file's only one.
+    // The board's plain browser arms, its menu's web row and its fork hop take
+    // no claim, and a cannot-land card's re-check runs through this function,
+    // so its claim is the file's only one.
     soleClaim: true,
+  },
+  // My work's review clone, whose settle lands on the pull request, and its
+  // toast's action, which lands later from wherever the user is.
+  cloneForReview: {
+    file: "src/features/mywork/MyWorkScreen.tsx",
+    head: /\basync function cloneForReview\s*\(/g,
+    params: true,
+    generation: "openGen",
+  },
+  openClonedPr: {
+    file: "src/features/mywork/MyWorkScreen.tsx",
+    head: /\basync function openClonedPr\s*\(/g,
+    params: true,
+    generation: "openGen",
   },
 };
 
@@ -320,8 +336,83 @@ const CLONE_ISSUE =
 const ITEM_ISSUE_CALL = "      openIssue({\n        repoPath: targetPath,\n";
 const NAV_REPO_CALL = "        openRepoView({\n          ...target,\n";
 
+/** cloneForReview's claim and the lines around it. */
+const REVIEW_CLAIM =
+  "    const gen = bumpOpenGen();\n    setCloneError(null);\n    const claimed = claimRepoOpen();\n";
+const REVIEW_LAND =
+  "      ...clonedPrTarget(item, info, queryClient),\n      stillValid,\n";
+/** openClonedPr's claim and its superseded. */
+const TOAST_CLAIM = "  const claimed = claimRepoOpen();\n";
+const TOAST_SUPERSEDED =
+  "  const superseded = () => gen !== openGen || !claimed();\n";
+const TOAST_LAND =
+  "    ...clonedPrTarget(item, info, queryClient),\n    stillValid,\n  });";
+/** Each site's navigator call, below its last await and check. */
+const REVIEW_CALL = "    openPr({\n      ...clonedPrTarget(";
+const TOAST_CALL = "  useUiStore.getState().openPr({\n";
+
 /** Each mutant breaks one clause of the contract. */
 const MUTANTS = {
+  cloneForReview: {
+    "the claim removed": once(
+      REVIEW_CLAIM,
+      REVIEW_CLAIM.replace(CLAIM, () => ""),
+    ),
+    "the claim after the first await": once(
+      REVIEW_CLAIM,
+      REVIEW_CLAIM.replace(CLAIM, () => `    await null;\n${CLAIM}`),
+    ),
+    "superseded no longer reads the claim": once("      !claimed() ||\n", ""),
+    "the claim read inside stillValid": once(
+      "re-takes.\n    const stillValid = (epochAtRequest: number) =>\n      gen === openGen &&\n",
+      "re-takes.\n    const stillValid = (epochAtRequest: number) =>\n      gen === openGen &&\n      claimed() &&\n",
+    ),
+    "the superseded check before the navigator removed": once(
+      "    if (superseded()) return;\n    setCloneOffer(null);\n",
+      "    setCloneOffer(null);\n",
+    ),
+    "the openPr call drops stillValid": once(
+      REVIEW_LAND,
+      "      ...clonedPrTarget(item, info, queryClient),\n",
+    ),
+    "a spread after the openPr call's stillValid": below(
+      REVIEW_LAND,
+      "      ...(opts ?? {}),\n",
+    ),
+    "a nested const shadow of stillValid": once(
+      REVIEW_CALL,
+      `    const stillValid = () => true;\n${REVIEW_CALL}`,
+    ),
+    [QUALIFIED]: qualified(REVIEW_CALL, "    "),
+  },
+  openClonedPr: {
+    "the claim removed": once(TOAST_CLAIM, ""),
+    "the claim after the first await": once(
+      TOAST_CLAIM,
+      `  await null;\n${TOAST_CLAIM}`,
+    ),
+    "superseded no longer reads the claim": once(
+      TOAST_SUPERSEDED,
+      "  const superseded = () => gen !== openGen;\n",
+    ),
+    "the superseded check after the origin proof removed": once(
+      "info.root, deadline));\n  if (superseded()) return;\n",
+      "info.root, deadline));\n",
+    ),
+    "the openPr call drops stillValid": once(
+      TOAST_LAND,
+      "    ...clonedPrTarget(item, info, queryClient),\n  });",
+    ),
+    "openClonedPr renamed": once(
+      "async function openClonedPr(",
+      "async function openCloned(",
+    ),
+    "a nested const shadow of stillValid": once(
+      TOAST_CALL,
+      `  const stillValid = () => true;\n${TOAST_CALL}`,
+    ),
+    [QUALIFIED]: qualified(TOAST_CALL, "  "),
+  },
   openItem: {
     "the claim removed": once(CLAIM, ""),
     "the claim inside a block": once(CLAIM, `    {\n  ${CLAIM}    }\n`),
