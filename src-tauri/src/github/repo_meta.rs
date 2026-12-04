@@ -2053,6 +2053,14 @@ pub(crate) mod tests {
                 false,
             ),
             (
+                pr,
+                "gh_pr_create_core",
+                Lits(&["pr", "edit"]),
+                "Changed",
+                1,
+                false,
+            ),
+            (
                 issue,
                 "gh_issue_pin",
                 Lits(&["issue", "pin"]),

@@ -662,7 +662,8 @@ fn issue_followup_payload(
     (!payload.is_empty()).then_some(serde_json::Value::Object(payload))
 }
 
-/// One result for the two follow-up calls: both causes, the PATCH's first, one per line.
+/// One result for the two follow-up calls: both causes, the PATCH's first, joined by a
+/// line break (a cause can itself span lines).
 fn fold_followup(patch: AppResult<()>, set_type: AppResult<()>) -> AppResult<()> {
     match (patch, set_type) {
         (Ok(()), Ok(())) => Ok(()),

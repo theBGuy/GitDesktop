@@ -1261,11 +1261,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   writes whose method token is a literal in their own function. A new GitHub or
   GitLab write adds its map and its roster row in the same change.
   `run_gh_maybe_attached` maps through `gh_write_error` (github/pr.rs). A write
-  with no noun at its helper takes `LandedWrite::Changed`. Left bare on purpose:
-  on GitHub, the publish create (its own sentence under kind `gh`) and the
-  writes reported under a sentence that says they did not happen (the
-  head-branch delete after a merge; the label, assignee and detail follow-ups of
-  a create); on GitLab, an image upload (its refusal says nothing was posted or
+  with no noun at its helper takes `LandedWrite::Changed`. A write reported
+  inside another sentence hedges too, and that sentence never says a timed-out
+  write failed: the head-branch delete after a merge gives a timeout its own
+  may-or-may-not sentence (`head_delete_warning`), and the follow-ups of an
+  issue or pull request create land under "may not have been applied"
+  (`FOLLOWUP_WARNING` / `FOLLOWUP_HEADING`, the MCP `followup_warning`).
+  Left bare on purpose: on GitHub, the publish create (its own sentence under
+  kind `gh`); on GitLab, an image upload (its refusal says nothing was posted or
   saved, or carries the pushed lead on a new merge request), a review's draft
   notes, the merge's attribute PUT, the reviewer add and restores around a
   change request (`set_mr_reviewer_ids`, hedged only at `set_pr_reviewers`), and
