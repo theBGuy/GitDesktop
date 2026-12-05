@@ -6,13 +6,17 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 import {
   applyMyWorkReviews,
   type MyWorkOverlay,
   type MyWorkShownReviews,
   shownMyWorkReviews,
 } from "@/features/mywork/mywork-utils";
+import {
+  myWorkGeneration,
+  subscribeMyWorkGeneration,
+} from "@/lib/account-change";
 import { useMutation } from "@/lib/started-mutation";
 import { COLD_START_NO_GH } from "@/lib/test-mode";
 import * as api from "../api";
@@ -23,7 +27,7 @@ import type {
   MyWorkReviews,
   MyWorkSources,
 } from "../types";
-import { keepPreviousDataForRepo } from "./core";
+import { keepPreviousDataForKeyAxes } from "./core";
 import { invalidateStarHistoryForSlug } from "./insights";
 import { useMutationCacheSnapshot } from "./internal";
 import {
@@ -88,14 +92,37 @@ export function useForgeOwnedNamespaces(
  *  window is otherwise how long a just-connected account stays invisible. */
 export const MY_WORK_SOURCES_KEY = ["my-work-sources"] as const;
 
-/** Every inbox page, as a key prefix: one entry per provider, each carrying a
- *  repo-paths axis after it. */
+/** Every inbox page and review read, as a key prefix: the provider follows it,
+ *  then the account generation. */
 export const MY_WORK_PAGES_KEY = ["forge-my-work"] as const;
 
-/** One provider's inbox page prefix — the sorted repo-paths axis follows it, so
- *  this is what an invalidation targets. */
+/** One provider's inbox prefix, across every account generation: what a
+ *  provider-wide invalidation targets. */
 export const myWorkPageKey = (provider: ForgeProvider) =>
   [...MY_WORK_PAGES_KEY, provider] as const;
+
+// The builders below are the only spelling of the inbox key layout. Every page
+// and review key carries the account generation (`myWorkGeneration`), so a
+// read answered for the previous account lands under a key no observer shows.
+
+/** One provider's inbox under one account generation. */
+export const myWorkGenerationKey = (
+  provider: ForgeProvider,
+  generation: number,
+) => [...myWorkPageKey(provider), generation] as const;
+
+/** One page entry: the sorted repo-paths axis (null when unscoped). */
+export const myWorkPageEntryKey = (
+  provider: ForgeProvider,
+  generation: number,
+  paths: string[] | null,
+) => [...myWorkGenerationKey(provider, generation), paths] as const;
+
+/** Every review read of one provider under one account generation. */
+export const myWorkReviewsPrefix = (
+  provider: ForgeProvider,
+  generation: number,
+) => [...myWorkGenerationKey(provider, generation), "reviews"] as const;
 
 /** The "no forge connected" answer cold-start test mode forces. */
 const NO_MY_WORK_SOURCES: MyWorkSources = {
@@ -139,12 +166,12 @@ export function usePrefetchMyWorkSources() {
   }, [queryClient]);
 }
 
-/** One provider's review read for one page load. Under the page root, so an
- *  account change resets it with the pages. */
+/** One provider's review read for one page load, under its page's generation. */
 export const myWorkReviewsKey = (
   provider: ForgeProvider,
+  generation: number,
   loadId: number | null,
-) => [...myWorkPageKey(provider), "reviews", loadId] as const;
+) => [...myWorkReviewsPrefix(provider, generation), loadId] as const;
 
 /** Where a leg's review read stands: `none` while it isn't running and has no
  *  outcome for the current page (the page is refetching, or the provider has
@@ -166,7 +193,8 @@ const HAS_REVIEWS_READ: Record<ForgeProvider, boolean> = {
 /** A page as cached: the wire page plus the id of the read that produced it,
  *  and `held`, what the load it replaced displayed when it landed (null when
  *  there was none, or the provider has no review read). The hold lives in the
- *  page entry, so a remount, a reset or a cache cleanup treats it as the page. */
+ *  page entry, so a remount or anything that drops the entry treats it as the
+ *  page. */
 type LoadedMyWorkPage = MyWorkPage & {
   loadId: number;
   held: MyWorkShownReviews | null;
@@ -205,19 +233,23 @@ function myWorkOverlayOf(
   return held === null ? { kind: "pending" } : { kind: "held", shown: held };
 }
 
-/** What the load cached under `pageKey` displays right now, for the load
+/** What the load cached under the page entry displays right now, for the load
  *  replacing it to hold. Read when the new page read has answered, so an
- *  outcome that landed while it ran is part of it. */
+ *  outcome that landed while it ran is part of it. Both keys come from the one
+ *  `generation`, so the outcome read is always the page's own. */
 function outgoingMyWorkDisplay(
   client: QueryClient,
   provider: ForgeProvider,
-  pageKey: readonly unknown[],
+  generation: number,
+  paths: string[] | null,
 ): MyWorkShownReviews | null {
   if (!HAS_REVIEWS_READ[provider]) return null;
-  const outgoing = client.getQueryData<LoadedMyWorkPage>(pageKey);
+  const outgoing = client.getQueryData<LoadedMyWorkPage>(
+    myWorkPageEntryKey(provider, generation, paths),
+  );
   if (outgoing === undefined) return null;
   const outcome = client.getQueryData<MyWorkReviewsOutcome>(
-    myWorkReviewsKey(provider, outgoing.loadId),
+    myWorkReviewsKey(provider, generation, outgoing.loadId),
   );
   return shownMyWorkReviews(
     provider,
@@ -229,17 +261,19 @@ function outgoingMyWorkDisplay(
 /** The viewer's work items across every repository on a provider, for the
  *  cross-repo inbox. Resolves the whole `MyWorkPage` envelope, not a bare array,
  *  so consumers can read its `truncated` flag. The key carries no host/account
- *  axis, same as `["forge-repos", provider]` — one ambient account per provider
- *  today. `repoPaths` scopes providers that can't search account-wide; it is
+ *  axis, one ambient account per provider; it carries the account generation
+ *  instead, which a route that changes the signed-in account bumps once that
+ *  change has succeeded (see `myWorkGeneration`). `repoPaths` scopes providers that can't search account-wide; it is
  *  sorted into the key so caller order can't fork the cache.
  *
  *  Two reads: the page read paints the rows, and the provider's optional review
  *  read follows it (`myWorkReviewsKey`), its answer applied over the page as an
- *  overlay (`data` is the overlay-applied page). The reviews key exists only
- *  from an id a successful page read returned, so that read cannot start before
- *  its page read succeeded, and one id is read once. Its `enabled` is a function
- *  that also reads the page's cache state live, so a refetch that names the
- *  page (an invalidation, a reset) never runs the review read while that page
+ *  overlay (`data` is the overlay-applied page). The reviews query can run only
+ *  under a load id a successful page read returned (its key holds null while
+ *  there is none), and never for a provider with no review read (Bitbucket),
+ *  and one id is read once. Its `enabled` is a function that also reads the
+ *  page's cache state live, so a refetch that names the
+ *  page (an invalidation) never runs the review read while that page
  *  is invalidated or fetching. Until a load's own read settles, its page shows
  *  the `held` display its entry carries. */
 export function useForgeMyWork(
@@ -248,13 +282,22 @@ export function useForgeMyWork(
   repoPaths?: string[],
 ) {
   const queryClient = useQueryClient();
+  const generation = useSyncExternalStore(
+    subscribeMyWorkGeneration,
+    myWorkGeneration,
+  );
   const paths = repoPaths ? [...repoPaths].sort() : null;
-  const pageKey = [...myWorkPageKey(provider), paths] as const;
+  const pageKey = myWorkPageEntryKey(provider, generation, paths);
   const page = useQuery({
     queryKey: pageKey,
     queryFn: async (): Promise<LoadedMyWorkPage> => {
       const read = await api.forgeMyWork(provider, paths ?? undefined);
-      const held = outgoingMyWorkDisplay(queryClient, provider, pageKey);
+      const held = outgoingMyWorkDisplay(
+        queryClient,
+        provider,
+        generation,
+        paths,
+      );
       return { ...read, loadId: nextMyWorkLoadId(), held };
     },
     enabled,
@@ -264,18 +307,22 @@ export function useForgeMyWork(
     // removed (only `path` is in the key, and the owner probe never rewrites it),
     // so keep the outgoing page instead of dropping its rows out of the merge
     // until the new key lands.
-    // Pinned on the provider segment (index 1) and no further: another forge's
-    // page is a different inbox, while another path set is the same forge's.
+    // Pinned on the provider (index 1) and the generation (index 2) and no
+    // further: another forge's page is a different inbox, and rows are reused
+    // only under the same generation (each bump advances it for every
+    // provider), while another path set is the same forge's.
     // CALLER CONTRACT: gate on `!isPlaceholderData` before counting a leg as
     // ANSWERED — placeholder rows belong to the previous key.
-    placeholderData: keepPreviousDataForRepo(provider, 1),
+    // Built from the render's generation: the observer reuses a placeholder it
+    // already placed for as long as the function's identity holds.
+    placeholderData: keepPreviousDataForKeyAxes(provider, [[2, generation]]),
   });
 
   const ownPage = page.isPlaceholderData ? undefined : page.data;
   const loadId = ownPage?.loadId ?? null;
   const hasReviews = HAS_REVIEWS_READ[provider];
   // The render-time half re-arms the read once its page settles; the live half
-  // sees an invalidation or reset that happened since this render.
+  // sees an invalidation that happened since this render.
   const snapshot =
     enabled && loadId !== null && hasReviews && page.fetchStatus === "idle";
   const live = () => {
@@ -290,7 +337,7 @@ export function useForgeMyWork(
     );
   };
   const reviews = useQuery({
-    queryKey: myWorkReviewsKey(provider, loadId),
+    queryKey: myWorkReviewsKey(provider, generation, loadId),
     queryFn: async (): Promise<MyWorkReviewsOutcome> => {
       try {
         const facts = await api.forgeMyWorkReviews(provider);

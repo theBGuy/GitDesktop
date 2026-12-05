@@ -553,6 +553,35 @@ describe("a held overlay", () => {
     });
   });
 
+  it("holds a row with no wire state as the unknown it showed (GitHub)", () => {
+    const a = pendingGh(1);
+    const { reviewState: _absent, ...stateless } = pendingGh(2);
+    const previous: MyWorkPage = {
+      items: [a, stateless as MyWorkItem],
+      truncated: false,
+    };
+    const held = shownBy("github", previous, {
+      kind: "landed",
+      facts: ghFacts([a.url], []),
+    });
+    // The refresh lists it pending, so only the held state speaks for it.
+    const out = applyMyWorkReviews(
+      "github",
+      {
+        items: [a, { ...stateless, reviewState: "pending" }],
+        truncated: false,
+      },
+      held,
+    );
+    expect(project(out)).toEqual({
+      rows: [
+        [a.url, "reviewed"],
+        [stateless.url, "unknown"],
+      ],
+      truncated: false,
+    });
+  });
+
   const glPending = (n: number) =>
     item("gitlab", glUrl(n), true, at(n), "pending");
   const glPage = (
@@ -633,6 +662,10 @@ describe("facts and seeds the overlay can't read", () => {
     ["a numeric title", { title: 7 }],
     ["another provider", { provider: "gitlab" }],
     ["a NaN number", { number: Number.NaN }],
+    ["a negative fractional number", { number: -1.5 }],
+    ["a fractional number", { number: 1.5 }],
+    ["a negative number", { number: -1 }],
+    ["a number past the safe range", { number: 2 ** 53 }],
     ["no review state", { reviewState: undefined }],
     ["a pull request state the command never sends", { reviewState: "none" }],
     ["an issue still pending", { isPullRequest: false }],
@@ -649,6 +682,21 @@ describe("facts and seeds the overlay can't read", () => {
       truncated: true,
     });
   });
+
+  it.each([0, Number.MAX_SAFE_INTEGER])(
+    "admits a late row numbered %d",
+    (number) => {
+      const late = { ...pendingGh(9), number };
+      const out = applyMyWorkReviews("github", page, {
+        kind: "landed",
+        facts: ghFacts([late.url], [late]),
+      });
+      expect(out.items.map((i) => [i.number, i.reviewState])).toEqual([
+        [row.number, "none"],
+        [number, "reviewed"],
+      ]);
+    },
+  );
 
   it.each([
     ["no hidden list", {}],

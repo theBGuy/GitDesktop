@@ -1,21 +1,28 @@
 // Pins the account-change reset (src/lib/account-change.ts): forge caches carry no
 // account axis, so when a forge-status read reports a different signed-in login on
-// a host, every cached forge read is reset instead of repainting the previous
-// account's answers. The contract under test: which login transitions count as a
-// change (null is UNKNOWN, never a sign-out), which cached queries a reset may
-// touch, and that the cache listener resets once per change per host.
+// a host, every cached read `shouldResetOnAccountChange` matches is reset
+// instead of repainting the previous account's answers (the work inbox's page
+// and review entries are isolated by its account generation, never reset). The
+// contract under test: which login transitions count as a change (null is
+// UNKNOWN, never a sign-out), which cached queries a reset may touch, that the
+// cache listener resets once per change per host, and the work
+// inbox's account generation, which that listener bumps instead of resetting it.
 //
 // The import below reaches straight into `src/` and relies on Node's default
 // type stripping (>= 23.6), which resolves no bundler aliases, so the module must
 // stay free of runtime imports (type-only imports are erased).
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
+  bumpMyWorkGeneration,
   FORGE_ROOTS,
   installAccountChangeReset,
   loginChange,
+  myWorkGeneration,
   shouldResetOnAccountChange,
+  subscribeMyWorkGeneration,
 } from "../src/lib/account-change.ts";
 
 const REPO = "C:/repos/app";
@@ -37,6 +44,12 @@ const MUST_NOT_RESET = [
   "npm-installs",
   "mcp-browse",
 ];
+
+/** Roots whose keys carry the work inbox's account generation, so an account
+ *  change abandons their entries instead of resetting them. Spelled out because
+ *  this suite cannot import the queries module; its test reads the real root
+ *  from the key builders' source. */
+const ISOLATED_BY_GENERATION = ["forge-my-work"];
 
 function q(queryKey, networkMode) {
   return {
@@ -79,7 +92,7 @@ test("shouldResetOnAccountChange: each query shape (table)", () => {
       true,
     ],
     ["explicit online mode", q(["repo", REPO, "pr-list"], "online"), true],
-    ["my-work page", q(["forge-my-work", "github", null]), true],
+    ["my-work page", q(["forge-my-work", "github", 3, null]), false],
     ["token scopes", q(["gh", "token-scopes", null]), true],
     // Reads outside the "repo" subtree that the lens's forge answers.
     [
@@ -132,6 +145,50 @@ test("every must-not-reset root survives", () => {
       `${root} is not reset`,
     );
   }
+});
+
+test("a root isolated by its account generation is never reset", () => {
+  const builders = readFileSync(
+    new URL("../src/lib/git/queries/forge-repos.ts", import.meta.url),
+    "utf8",
+  );
+  const inboxRoot = builders.match(
+    /export const MY_WORK_PAGES_KEY = \["([^"]+)"\] as const;/,
+  )?.[1];
+  assert.deepEqual(ISOLATED_BY_GENERATION, [inboxRoot], "the inbox's root");
+  for (const root of ISOLATED_BY_GENERATION) {
+    assert.equal(FORGE_ROOTS.has(root), false, `${root} is not a forge root`);
+    assert.equal(
+      shouldResetOnAccountChange(q([root, "github", 3, null])),
+      false,
+      `${root} page`,
+    );
+    assert.equal(
+      shouldResetOnAccountChange(q([root, "github", 3, "reviews", 7])),
+      false,
+      `${root} review read`,
+    );
+  }
+});
+
+test("the inbox generation: a bump adds one and calls each listener once", () => {
+  const start = myWorkGeneration();
+  assert.equal(myWorkGeneration(), start, "unchanged between bumps");
+  const heard = [];
+  const stopA = subscribeMyWorkGeneration(() => heard.push("a"));
+  const stopB = subscribeMyWorkGeneration(() =>
+    heard.push(`b${myWorkGeneration()}`),
+  );
+  bumpMyWorkGeneration();
+  assert.equal(myWorkGeneration(), start + 1);
+  assert.deepEqual(heard, ["a", `b${start + 1}`]);
+  stopA();
+  bumpMyWorkGeneration();
+  assert.equal(myWorkGeneration(), start + 2);
+  assert.deepEqual(heard, ["a", `b${start + 1}`, `b${start + 2}`]);
+  stopB();
+  bumpMyWorkGeneration();
+  assert.equal(heard.length, 3, "an unsubscribed listener is not called");
 });
 
 test("every forge root resets in a parkable mode", () => {
@@ -203,19 +260,29 @@ test("installs one cache subscription", () => {
 
 test("a login change resets once, then invalidates the always-mode reads", () => {
   const { calls, emit } = install();
-  emit(statusEvent({ login: "a" }));
+  const stop = subscribeMyWorkGeneration(() => calls.push(["bump"]));
+  const bumps = (event) => {
+    const before = myWorkGeneration();
+    emit(event);
+    return myWorkGeneration() - before;
+  };
+  assert.equal(bumps(statusEvent({ login: "a" })), 0, "first sighting");
   assert.equal(resets(calls), 0, "first observation only records");
-  emit(statusEvent({ login: "a" }));
+  assert.equal(bumps(statusEvent({ login: "a" })), 0, "same login");
   assert.equal(resets(calls), 0, "same login");
-  emit(statusEvent({ login: "b" }));
+  assert.equal(bumps(statusEvent({ login: null })), 0, "unknown login");
+  assert.equal(bumps(statusEvent({ login: "b" })), 1, "a changed login");
   assert.deepEqual(
-    calls.slice(1).map(([kind, arg]) => (kind === "reset" ? kind : arg)),
-    ["reset", ["bb-account"], ["my-work-sources"]],
+    calls
+      .slice(1)
+      .map(([kind, arg]) => (kind === "reset" || kind === "bump" ? kind : arg)),
+    ["reset", "bump", ["bb-account"], ["my-work-sources"]],
   );
   const [, filters] = calls.find(([kind]) => kind === "reset");
   assert.equal(filters.predicate, shouldResetOnAccountChange);
-  emit(statusEvent({ login: "b" }));
+  assert.equal(bumps(statusEvent({ login: "b" })), 0, "same login again");
   assert.equal(resets(calls), 1, "a -> b -> b resets once");
+  stop();
 });
 
 test("an unknown login neither resets nor replaces the baseline", () => {

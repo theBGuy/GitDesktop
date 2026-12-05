@@ -315,15 +315,17 @@ paint waits a moment for a slower forge, and a forge you haven't connected is si
 absent. One that still lags, or couldn't be reached, gets a muted line under the
 rows — what's already there stays put while it catches up.
 
-Your review state follows the rows. GitHub's **To review** badges come with them; its
-**Reviewed** badges, the pull requests you've only reviewed, and GitLab's review
-states arrive a moment later, so a few rows can join the list then. While rows still
-wait on that check, a line under the rows says *Checking your review state on GitHub…*
-(or names the forge being checked). A refresh keeps the last check's badges and rows
-on screen until its own check lands, so it can finish without that line when the last
-check already covered every row. With **To review** or **Reviewed** picked, when a pull
-request still waiting on that check passes your other filters, the list waits for the
-check before it says nothing matches.
+Your review state follows the rows. GitHub's **To review** badges come with them;
+its **Reviewed** badges, the pull requests you've only reviewed, and GitLab's review
+states arrive a moment later, so a few rows can join the list then. While GitDesktop
+checks your review state, a line under the rows can say *Checking your review state
+on GitHub…* (or name the forge being checked); offline, it says your review state
+will load once you're back online. Until a refresh's own check lands, rows still
+waiting on it keep the badges the list last showed, and the rows the last check
+added stay unless the refreshed list leaves them out; a row the refreshed list
+badges itself shows that badge at once. With **To review** or **Reviewed** picked,
+while the check runs and a pull request still waiting on it passes your other
+filters, the list waits for the check before it says nothing matches.
 
 ## Reading the list
 

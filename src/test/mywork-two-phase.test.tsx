@@ -5,7 +5,7 @@ import {
 } from "@tanstack/react-query";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import {
   afterAll,
   afterEach,
@@ -20,8 +20,21 @@ import { offlinePendingMessage } from "@/features/conversations/remote-section-s
 import { MyWorkScreen } from "@/features/mywork/MyWorkScreen";
 import { myWorkOptionId } from "@/features/mywork/mywork-utils";
 import {
+  bumpMyWorkGeneration,
+  installAccountChangeReset,
+  myWorkGeneration,
+  shouldResetOnAccountChange,
+  subscribeMyWorkGeneration,
+} from "@/lib/account-change";
+import {
   MY_WORK_PAGES_KEY,
+  myWorkPageEntryKey,
+  myWorkPageKey,
+  myWorkReviewsKey,
+  myWorkReviewsPrefix,
+  useForgeMyWork,
   useInvalidateAfterReconnect,
+  useSwitchAccount,
 } from "@/lib/git/queries";
 import type {
   ForgeProvider,
@@ -59,6 +72,9 @@ const reads = vi.hoisted(() => ({
   >,
   pages: {} as Record<string, Deferred<unknown>[]>,
   reviews: {} as Record<string, Deferred<unknown>[]>,
+  switchFails: false,
+  // When set, gh's switch waits on it, so a test decides when it lands.
+  switchGate: null as { promise: Promise<unknown> } | null,
 }));
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
@@ -75,6 +91,10 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
     reads.reviews[provider] ??= [];
     reads.reviews[provider].push(d);
     return d.promise;
+  }),
+  ghSwitchAccount: vi.fn(async () => {
+    if (reads.switchGate !== null) await reads.switchGate.promise;
+    if (reads.switchFails) throw new Error("gh refused the switch");
   }),
 }));
 vi.mock("@/lib/settings/queries", async (importOriginal) => ({
@@ -161,6 +181,8 @@ beforeEach(() => {
   reads.sources = { github: true, gitlab: false, bitbucket: false };
   reads.pages = {};
   reads.reviews = {};
+  reads.switchFails = false;
+  reads.switchGate = null;
   useUiStore.setState({ view: "mywork", closeMyWork: vi.fn() });
 });
 afterEach(() => cleanup());
@@ -204,24 +226,66 @@ function Reconnect({ capture }: { capture: (run: () => void) => void }) {
   return null;
 }
 
-async function mountWithReconnect() {
+async function mountWithReconnect(client = newClient()) {
   let run: (() => void) | undefined;
   const capture = (next: () => void) => {
     run = next;
   };
   render(
-    <QueryClientProvider client={newClient()}>
+    <QueryClientProvider client={client}>
       <MyWorkScreen />
       <Reconnect capture={capture} />
     </QueryClientProvider>,
   );
   await flush();
   return {
+    client,
     reconnect: async () => {
       if (run === undefined)
         throw new Error("the sign-in refresh never mounted");
       const reconnected = run;
       act(() => reconnected());
+      await flush();
+    },
+  };
+}
+
+/** Hands Settings → Switch to the test. */
+function Switch({
+  capture,
+}: {
+  capture: (run: () => Promise<unknown>) => void;
+}) {
+  const { mutateAsync } = useSwitchAccount();
+  useEffect(
+    () => capture(() => mutateAsync({ host: "github.com", login: "b" })),
+    [capture, mutateAsync],
+  );
+  return null;
+}
+
+async function mountWithSwitch(client = newClient()) {
+  let run: (() => Promise<unknown>) | undefined;
+  const capture = (next: () => Promise<unknown>) => {
+    run = next;
+  };
+  render(
+    <QueryClientProvider client={client}>
+      <MyWorkScreen />
+      <Switch capture={capture} />
+    </QueryClientProvider>,
+  );
+  await flush();
+  return {
+    client,
+    switchAccount: async () => {
+      if (run === undefined) throw new Error("the switch never mounted");
+      const switched = run;
+      // Not awaited: a failed switch settles only after the page re-read its
+      // sweep starts, which the test answers.
+      act(() => {
+        void switched().catch(() => undefined);
+      });
       await flush();
     },
   };
@@ -490,15 +554,13 @@ describe("the held display lives with the page", () => {
     held();
   });
 
-  it("holds nothing after a reset of the pages", async () => {
+  it("holds nothing after a bump of the account generation", async () => {
     const a = pr("github", "pending");
-    const { client } = await mount();
+    await mount();
     await settle(pageCalls("github")[0], page([a]));
     await settle(reviewCalls("github")[0], ghFacts([a.url]));
     expect(badge(a, "Reviewed")).not.toBeNull();
-    act(() => {
-      void client.resetQueries({ queryKey: MY_WORK_PAGES_KEY });
-    });
+    act(() => bumpMyWorkGeneration());
     await flush();
     await settle(pageCalls("github")[1], page([a]));
     expect(badge(a, "Reviewed")).toBeNull();
@@ -517,6 +579,191 @@ describe("the held display lives with the page", () => {
     expect(badge(a, "Reviewed")).toBeNull();
     expect(notices()).toEqual([CHECKING_GH]);
   });
+
+  it("holds nothing after a login change", async () => {
+    const a = pr("github", "pending");
+    const client = newClient();
+    installAccountChangeReset(client, { invalidateKeys: [] });
+    const status = ["repo", "C:/r", "forge-status"];
+    client.setQueryData(status, { host: "github.com", login: "a" });
+    await mount(client);
+    await settle(pageCalls("github")[0], page([a]));
+    await settle(reviewCalls("github")[0], ghFacts([a.url]));
+    expect(badge(a, "Reviewed")).not.toBeNull();
+    act(() => {
+      client.setQueryData(status, { host: "github.com", login: "b" });
+    });
+    await flush();
+    expect(pageCalls("github")).toHaveLength(2);
+    await settle(pageCalls("github")[1], page([a]));
+    expect(badge(a, "Reviewed")).toBeNull();
+    expect(notices()).toEqual([CHECKING_GH]);
+  });
+
+  it("never brings back a badge for a row the last refresh left out", async () => {
+    const a = pr("github", "pending");
+    const dropped = pr("github", "pending");
+    const { user } = await mount();
+    await settle(pageCalls("github")[0], page([a, dropped]));
+    await settle(reviewCalls("github")[0], ghFacts([a.url, dropped.url]));
+    expect(badge(dropped, "Reviewed")).not.toBeNull();
+
+    // Load 2 no longer lists it, and its read never answers.
+    await user.click(refreshButton());
+    await settle(pageCalls("github")[1], page([a]));
+    expect(option(dropped)).toBeNull();
+    expect(badge(a, "Reviewed")).not.toBeNull();
+
+    // Load 3 lists it again, pending: load 2 showed no state for it.
+    await user.click(refreshButton());
+    await settle(pageCalls("github")[2], page([a, dropped]));
+    expect(reviewCalls("github")).toHaveLength(3);
+    expect(badge(a, "Reviewed")).not.toBeNull();
+    expect(option(dropped)).not.toBeNull();
+    expect(badge(dropped, "Reviewed")).toBeNull();
+    expect(notices()).toEqual([CHECKING_GH]);
+  });
+
+  it("holds nothing after a bump once the held read was cleaned up", async () => {
+    const a = pr("github", "pending");
+    const late = pr("github", "pending");
+    // gcTime 0; the assertion below shows load 1's settled read is gone.
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const { user } = await mount(client);
+    await settle(pageCalls("github")[0], page([a]));
+    await settle(reviewCalls("github")[0], ghFacts([a.url, late.url], [late]));
+    await user.click(refreshButton());
+    await settle(pageCalls("github")[1], page([a]));
+    expect(reviewCalls("github")).toHaveLength(2);
+    expect(badge(late, "Reviewed")).not.toBeNull();
+    await flush();
+    const reviewReads = client.getQueryCache().findAll({
+      queryKey: myWorkReviewsPrefix("github", myWorkGeneration()),
+    });
+    // Load 2's read, still in flight: the filter does find review reads.
+    expect(
+      reviewReads.filter((q) => q.state.fetchStatus === "fetching"),
+    ).toHaveLength(1);
+    expect(reviewReads.filter((q) => q.state.data !== undefined)).toEqual([]);
+
+    act(() => bumpMyWorkGeneration());
+    await flush();
+    await settle(pageCalls("github")[2], page([a]));
+    expect(option(late)).toBeNull();
+    expect(badge(a, "Reviewed")).toBeNull();
+    expect(notices()).toEqual([CHECKING_GH]);
+  });
+});
+
+describe("Settings → Switch", () => {
+  const loadOne = async () => {
+    const a = pr("github", "pending");
+    const late = pr("github", "pending");
+    const { switchAccount } = await mountWithSwitch();
+    await settle(pageCalls("github")[0], page([a]));
+    await settle(reviewCalls("github")[0], ghFacts([a.url, late.url], [late]));
+    expect(badge(late, "Reviewed")).not.toBeNull();
+    return { a, late, switchAccount };
+  };
+
+  it("resets My work after a successful switch, with one page read", async () => {
+    const { a, late, switchAccount } = await loadOne();
+    await switchAccount();
+    expect(pageCalls("github")).toHaveLength(2);
+    await settle(pageCalls("github")[1], page([a]));
+    expect(pageCalls("github")).toHaveLength(2);
+    expect(option(late)).toBeNull();
+    expect(badge(a, "Reviewed")).toBeNull();
+    expect(notices()).toEqual([CHECKING_GH]);
+  });
+
+  it("keeps the held display after a failed switch", async () => {
+    reads.switchFails = true;
+    const { a, late, switchAccount } = await loadOne();
+    await switchAccount();
+    expect(pageCalls("github")).toHaveLength(2);
+    await settle(pageCalls("github")[1], page([a]));
+    expect(badge(a, "Reviewed")).not.toBeNull();
+    expect(badge(late, "Reviewed")).not.toBeNull();
+  });
+});
+
+describe("an account change across the whole inbox", () => {
+  it("the inbox key builders carry the generation after the provider", () => {
+    const g = myWorkGeneration();
+    const pageKey = myWorkPageEntryKey("github", g, null);
+    const reviewKey = myWorkReviewsKey("github", g, 7);
+    expect(pageKey).toEqual(["forge-my-work", "github", g, null]);
+    expect(reviewKey).toEqual(["forge-my-work", "github", g, "reviews", 7]);
+    expect(myWorkReviewsPrefix("github", g)).toEqual(reviewKey.slice(0, -1));
+    for (const key of [pageKey, reviewKey])
+      expect(key.slice(0, 2)).toEqual([...myWorkPageKey("github")]);
+  });
+
+  it("the account-change reset leaves the inbox's keys to their generation", () => {
+    const g = myWorkGeneration();
+    for (const queryKey of [
+      myWorkPageEntryKey("github", g, null),
+      myWorkReviewsKey("github", g, 1),
+    ])
+      expect(shouldResetOnAccountChange({ queryKey, options: {} })).toBe(false);
+  });
+
+  const routes = {
+    "an in-app sign-in": async (client: QueryClient) =>
+      (await mountWithReconnect(client)).reconnect,
+    "Settings → Switch": async (client: QueryClient) =>
+      (await mountWithSwitch(client)).switchAccount,
+    "a login change": async (client: QueryClient) => {
+      installAccountChangeReset(client, { invalidateKeys: [] });
+      const status = ["repo", "C:/r", "forge-status"];
+      client.setQueryData(status, { host: "github.com", login: "a" });
+      await mount(client);
+      return async () => {
+        act(() => {
+          client.setQueryData(status, { host: "github.com", login: "b" });
+        });
+        await flush();
+      };
+    },
+  };
+
+  it.each(Object.keys(routes) as (keyof typeof routes)[])(
+    "after %s, once the outstanding reads settle (gcTime 0), every cached inbox entry is the new generation's",
+    async (route) => {
+      const a = pr("github", "pending");
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 0 } },
+      });
+      const run = await routes[route](client);
+      const user = userEvent.setup();
+      await settle(pageCalls("github")[0], page([a]));
+      await settle(reviewCalls("github")[0], ghFacts([a.url]));
+      await user.click(refreshButton());
+      await flush();
+      expect(pageCalls("github")).toHaveLength(2);
+      const inbox = () =>
+        client.getQueryCache().findAll({ queryKey: MY_WORK_PAGES_KEY });
+
+      await run();
+      expect(inbox().some((q) => q.queryKey[2] !== myWorkGeneration())).toBe(
+        true,
+      );
+      expect(pageCalls("github")).toHaveLength(3);
+      await settle(pageCalls("github")[1], page([a]));
+      await settle(pageCalls("github")[2], page([a]));
+      expect(badge(a, "Reviewed")).toBeNull();
+      expect(notices()).toEqual([CHECKING_GH]);
+      await settle(reviewCalls("github")[1], ghFacts([]));
+      await flush();
+      expect(inbox().length).toBeGreaterThan(0);
+      expect(
+        inbox().filter((q) => q.queryKey[2] !== myWorkGeneration()),
+      ).toEqual([]);
+    },
+  );
 });
 
 describe("an empty inbox while the review read runs", () => {
@@ -610,13 +857,11 @@ describe("when the review read runs", () => {
     },
   );
 
-  it("a reset waits for the page re-read", async () => {
-    const { client } = await mount();
+  it("a bump waits for the page re-read", async () => {
+    await mount();
     await settle(pageCalls("github")[0], page([pr("github", "pending")]));
     await settle(reviewCalls("github")[0], ghFacts([]));
-    act(() => {
-      void client.resetQueries({ queryKey: MY_WORK_PAGES_KEY });
-    });
+    act(() => bumpMyWorkGeneration());
     await flush();
     expect(pageCalls("github")).toHaveLength(2);
     expect(reviewCalls("github")).toHaveLength(1);
@@ -627,7 +872,7 @@ describe("when the review read runs", () => {
   it("keeps the checking line beside the error screen", async () => {
     const client = newClient();
     client.setQueryData(
-      [...MY_WORK_PAGES_KEY, "github", null],
+      myWorkPageEntryKey("github", myWorkGeneration(), null),
       { ...page([]), loadId: -1 },
       { updatedAt: Date.now() - 120_000 },
     );
@@ -642,7 +887,7 @@ describe("when the review read runs", () => {
     const client = newClient();
     const waiting = pr("github", "pending");
     client.setQueryData(
-      [...MY_WORK_PAGES_KEY, "github", null],
+      myWorkPageEntryKey("github", myWorkGeneration(), null),
       { ...page([waiting]), loadId: -1 },
       { updatedAt: Date.now() - 120_000 },
     );
@@ -729,5 +974,500 @@ describe("other forges", () => {
     expect(shown()).toEqual([row.url]);
     expect(notices()).toEqual([]);
     expect(reviewCalls("bitbucket")).toHaveLength(0);
+  });
+});
+
+/** One provider leg, its rows listed by URL. */
+/** One commit of a leg, as the race tests read it. */
+type LegCommit = {
+  generation: number;
+  placeholder: boolean;
+  rows: [url: string, review: MyWorkReviewState][];
+  reviewsHeld: boolean;
+  reviewsPhase: string;
+};
+
+function Leg({
+  provider,
+  enabled,
+  paths,
+  log,
+}: {
+  provider: ForgeProvider;
+  enabled: boolean;
+  paths?: string[];
+  log?: LegCommit[];
+}) {
+  const leg = useForgeMyWork(provider, enabled, paths);
+  const generation = useSyncExternalStore(
+    subscribeMyWorkGeneration,
+    myWorkGeneration,
+  );
+  const commit: LegCommit = {
+    generation,
+    placeholder: leg.isPlaceholderData,
+    rows: (leg.data?.items ?? []).map((i) => [i.url, i.reviewState]),
+    reviewsHeld: leg.reviewsHeld,
+    reviewsPhase: leg.reviewsPhase,
+  };
+  useEffect(() => {
+    log?.push(commit);
+  });
+  return (
+    <ul aria-label="leg">
+      {leg.data?.items.map((i) => (
+        <li key={i.url}>{i.url}</li>
+      ))}
+    </ul>
+  );
+}
+
+describe("no previous account's rows survive an account change", () => {
+  type LegKit = {
+    client: QueryClient;
+    signIn?: () => void;
+    switchAccount?: () => Promise<unknown>;
+  };
+  const resets = {
+    "an in-app sign-in": (kit: LegKit) => {
+      if (kit.signIn === undefined) throw new Error("no sign-in mounted");
+      kit.signIn();
+    },
+    "Settings → Switch": (kit: LegKit) => {
+      if (kit.switchAccount === undefined) throw new Error("no switch mounted");
+      void kit.switchAccount().catch(() => undefined);
+    },
+    "a login change": (kit: LegKit) => {
+      installAccountChangeReset(kit.client, { invalidateKeys: [] });
+      const status = ["repo", "C:/r", "forge-status"];
+      kit.client.setQueryData(status, { host: "github.com", login: "a" });
+      kit.client.setQueryData(status, { host: "github.com", login: "b" });
+    },
+  };
+  const routes = Object.keys(resets) as (keyof typeof resets)[];
+
+  const legRows = () =>
+    within(screen.getByRole("list", { name: "leg" }))
+      .queryAllByRole("listitem")
+      .map((li) => li.textContent);
+
+  async function renderLeg(
+    props: Parameters<typeof Leg>[0],
+    client = newClient(),
+  ) {
+    const kit: LegKit = { client };
+    const captureSignIn = (run: () => void) => {
+      kit.signIn = run;
+    };
+    const captureSwitch = (run: () => Promise<unknown>) => {
+      kit.switchAccount = run;
+    };
+    const tree = (legProps: Parameters<typeof Leg>[0]) => (
+      <QueryClientProvider client={client}>
+        <Leg {...legProps} />
+        <Reconnect capture={captureSignIn} />
+        <Switch capture={captureSwitch} />
+      </QueryClientProvider>
+    );
+    const view = render(tree(props));
+    await flush();
+    const rerender = async (next: Parameters<typeof Leg>[0]) => {
+      view.rerender(tree(next));
+      await flush();
+    };
+    return { client, kit, rerender };
+  }
+
+  it.each(routes)(
+    "a source switched off across %s comes back without them",
+    async (route) => {
+      const before = pr("github", "none");
+      const after = pr("github", "none");
+      const { kit, rerender } = await renderLeg({
+        provider: "github",
+        enabled: true,
+      });
+      await settle(pageCalls("github")[0], page([before]));
+      expect(legRows()).toEqual([before.url]);
+      await rerender({ provider: "github", enabled: false });
+      act(() => resets[route](kit));
+      await flush();
+      expect(pageCalls("github")).toHaveLength(1);
+      await rerender({ provider: "github", enabled: true });
+      expect(pageCalls("github")).toHaveLength(2);
+      expect(legRows()).toEqual([]);
+      await settle(pageCalls("github")[1], page([after]));
+      expect(legRows()).toEqual([after.url]);
+    },
+  );
+
+  it.each(routes)(
+    "a new repository set loading across %s never shows them",
+    async (route) => {
+      const before = pr("bitbucket", "none");
+      const after = pr("bitbucket", "none");
+      const { kit, rerender } = await renderLeg({
+        provider: "bitbucket",
+        enabled: true,
+        paths: ["C:/one"],
+      });
+      await settle(pageCalls("bitbucket")[0], page([before]));
+      await rerender({
+        provider: "bitbucket",
+        enabled: true,
+        paths: ["C:/two"],
+      });
+      // The outgoing set's rows stand in while the new set loads.
+      expect(legRows()).toEqual([before.url]);
+      act(() => resets[route](kit));
+      await flush();
+      expect(legRows()).toEqual([]);
+      const calls = pageCalls("bitbucket");
+      await settle(calls[calls.length - 1], page([after]));
+      expect(legRows()).toEqual([after.url]);
+    },
+  );
+
+  it.each(routes)(
+    "an evicted outgoing set never stands in after %s",
+    async (route) => {
+      const before = pr("bitbucket", "none");
+      const after = pr("bitbucket", "none");
+      // gcTime 0; the assertion below shows the outgoing entry is gone.
+      const { client, kit, rerender } = await renderLeg(
+        { provider: "bitbucket", enabled: true, paths: ["C:/one"] },
+        new QueryClient({
+          defaultOptions: { queries: { retry: false, gcTime: 0 } },
+        }),
+      );
+      await settle(pageCalls("bitbucket")[0], page([before]));
+      await rerender({
+        provider: "bitbucket",
+        enabled: true,
+        paths: ["C:/two"],
+      });
+      await fail(pageCalls("bitbucket")[1]);
+      const outgoing = client.getQueryCache().find({
+        queryKey: myWorkPageEntryKey("bitbucket", myWorkGeneration(), [
+          "C:/one",
+        ]),
+      });
+      expect(outgoing).toBeUndefined();
+
+      act(() => resets[route](kit));
+      await flush();
+      expect(pageCalls("bitbucket")).toHaveLength(3);
+      expect(legRows()).toEqual([]);
+      await settle(pageCalls("bitbucket")[2], page([after]));
+      expect(legRows()).toEqual([after.url]);
+    },
+  );
+});
+
+const RACE_ROUTES = [
+  "an in-app sign-in",
+  "Settings → Switch",
+  "a login change",
+] as const;
+type RaceRoute = (typeof RACE_ROUTES)[number];
+const RACE_SHAPES = ["a first load", "a refresh"] as const;
+type RaceShape = (typeof RACE_SHAPES)[number];
+const RACE_OFFSETS = [-3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+const RACE_STATUS = ["repo", "C:/r", "forge-status"];
+
+/** The GitHub leg beside one account-change route under one client, logging
+ *  every commit. `arm` starts what the route waits on; `fire` changes the
+ *  account. `listen` also installs the login-change listener. */
+async function mountRace(
+  route: RaceRoute,
+  client = newClient(),
+  listen = route === "a login change",
+) {
+  const log: LegCommit[] = [];
+  let run: (() => unknown) | undefined;
+  const capture = (next: () => unknown) => {
+    run = next;
+  };
+  if (listen) {
+    installAccountChangeReset(client, { invalidateKeys: [] });
+    client.setQueryData(RACE_STATUS, { host: "github.com", login: "a" });
+  }
+  render(
+    <QueryClientProvider client={client}>
+      <Leg provider="github" enabled log={log} />
+      {route === "an in-app sign-in" && <Reconnect capture={capture} />}
+      {route === "Settings → Switch" && <Switch capture={capture} />}
+    </QueryClientProvider>,
+  );
+  await flush();
+  const gate = deferred<unknown>();
+  const arm = async () => {
+    if (route !== "Settings → Switch") return;
+    if (run === undefined) throw new Error("the switch never mounted");
+    reads.switchGate = gate;
+    const started = run;
+    act(() => {
+      void Promise.resolve(started()).catch(() => undefined);
+    });
+    await flush();
+  };
+  const changeLogin = () =>
+    client.setQueryData(RACE_STATUS, { host: "github.com", login: "b" });
+  const fire = () => {
+    if (route === "a login change") changeLogin();
+    else if (route === "Settings → Switch") gate.resolve(undefined);
+    else if (run === undefined) throw new Error("the sign-in never mounted");
+    else run();
+  };
+  return { client, log, arm, fire, changeLogin };
+}
+
+const raceRows = () =>
+  within(screen.getByRole("list", { name: "leg" }))
+    .queryAllByRole("listitem")
+    .map((li) => li.textContent);
+
+const itemUrls = (data: unknown) =>
+  ((data as MyWorkPage | undefined)?.items ?? []).map((i) => i.url);
+
+type RaceRowsOfA = { onlyA: MyWorkItem; lateA: MyWorkItem; shared: MyWorkItem };
+
+/** (a): the commits under a generation other than `before` that show any of
+ *  A's rows, `shared` in a state B's reads never gave it, or a held display.
+ *  B's own landed read may settle `shared` (to "none" for facts naming no URL),
+ *  so a test that lands it passes `sharedOk`. */
+const crossed = (
+  log: LegCommit[],
+  before: number,
+  a: RaceRowsOfA,
+  sharedOk: (state: MyWorkReviewState) => boolean = (s) => s === "pending",
+) =>
+  log
+    .filter((c) => c.generation !== before)
+    .filter(
+      (c) =>
+        c.reviewsHeld ||
+        c.rows.some(
+          ([url, state]) =>
+            url === a.onlyA.url ||
+            url === a.lateA.url ||
+            (url === a.shared.url && !sharedOk(state)),
+        ),
+    );
+
+/** A's rows, the read of A that races the route, and what it answers. */
+async function raceShape(shape: RaceShape, client: QueryClient) {
+  const onlyA = pr("github", "pending");
+  const shared = pr("github", "pending");
+  const lateA = pr("github", "pending");
+  const onlyB = pr("github", "pending");
+  if (shape === "a refresh") {
+    await settle(pageCalls("github")[0], page([shared]));
+    await settle(
+      reviewCalls("github")[0],
+      ghFacts([shared.url, lateA.url], [lateA]),
+    );
+    act(() => {
+      void client.invalidateQueries({ queryKey: MY_WORK_PAGES_KEY });
+    });
+    await flush();
+  }
+  const calls = pageCalls("github");
+  const racing = calls[calls.length - 1];
+  if (racing === undefined) throw new Error("A's read was never asked for");
+  return { onlyA, shared, lateA, onlyB, racing, aPage: page([onlyA, shared]) };
+}
+
+describe("a read of the previous account racing an account change", () => {
+  const members = RACE_ROUTES.flatMap((route) =>
+    RACE_SHAPES.flatMap((shape) =>
+      RACE_OFFSETS.map((offset) => [route, shape, offset] as const),
+    ),
+  );
+
+  it.each(members)("%s, %s, offset %i", async (route, shape, offset) => {
+    const { client, log, arm, fire } = await mountRace(route);
+    const race = await raceShape(shape, client);
+    await arm();
+    const before = pageCalls("github").length;
+    const reviewsBefore = reviewCalls("github").length;
+    const g = myWorkGeneration();
+    await act(async () => {
+      if (offset >= 0) {
+        race.racing.resolve(race.aPage);
+        for (let i = 0; i < offset; i++) await Promise.resolve();
+        fire();
+      } else {
+        fire();
+        for (let i = 0; i < -offset; i++) await Promise.resolve();
+        race.racing.resolve(race.aPage);
+      }
+    });
+    await flush();
+    // (b)
+    expect(raceRows()).toEqual([]);
+    expect(pageCalls("github")).toHaveLength(before + 1);
+    expect(myWorkGeneration()).toBe(g + 1);
+    // (d)
+    expect(
+      itemUrls(client.getQueryData(myWorkPageEntryKey("github", g, null))),
+    ).toContain(race.onlyA.url);
+    // (c)
+    await settle(pageCalls("github")[before], page([race.shared, race.onlyB]));
+    expect(raceRows()).toEqual([race.shared.url, race.onlyB.url]);
+    expect(log.at(-1)?.reviewsPhase).toBe("checking");
+    expect(reviewCalls("github")).toHaveLength(reviewsBefore + 1);
+    // (a)
+    expect(crossed(log, g, race)).toEqual([]);
+  });
+
+  it.each(
+    RACE_ROUTES.flatMap((route) =>
+      RACE_SHAPES.map((shape) => [route, shape] as const),
+    ),
+  )(
+    "%s, %s, fired and rendered before A's read lands",
+    async (route, shape) => {
+      const { client, log, arm, fire } = await mountRace(route);
+      const race = await raceShape(shape, client);
+      await arm();
+      const before = pageCalls("github").length;
+      const g = myWorkGeneration();
+      await act(async () => fire());
+      await flush();
+      await act(async () => race.racing.resolve(race.aPage));
+      await flush();
+      // (b)
+      expect(raceRows()).toEqual([]);
+      expect(pageCalls("github")).toHaveLength(before + 1);
+      expect(myWorkGeneration()).toBe(g + 1);
+      // (d): A's read was never cancelled, though nothing observed its entry.
+      expect(
+        itemUrls(client.getQueryData(myWorkPageEntryKey("github", g, null))),
+      ).toContain(race.onlyA.url);
+      // (a)
+      expect(crossed(log, g, race)).toEqual([]);
+    },
+  );
+
+  it("a failed switch leaves the generation", async () => {
+    reads.switchFails = true;
+    const { arm, fire } = await mountRace("Settings → Switch");
+    await settle(pageCalls("github")[0], page([]));
+    await arm();
+    const g = myWorkGeneration();
+    await act(async () => fire());
+    await flush();
+    expect(myWorkGeneration()).toBe(g);
+  });
+
+  it("a switch, then a login change that sees it, reads the pages twice", async () => {
+    const { client, log, arm, fire, changeLogin } = await mountRace(
+      "Settings → Switch",
+      newClient(),
+      true,
+    );
+    const onlyA = pr("github", "pending");
+    const shared = pr("github", "pending");
+    const onlyB = pr("github", "pending");
+    // Only the abandoned first read of B lists it.
+    const abandoned = pr("github", "pending");
+    await settle(pageCalls("github")[0], page([onlyA, shared]));
+    await arm();
+    const g = myWorkGeneration();
+    await act(async () => fire());
+    await flush();
+    expect(pageCalls("github")).toHaveLength(2);
+    expect(myWorkGeneration()).toBe(g + 1);
+    act(() => {
+      changeLogin();
+    });
+    await flush();
+    expect(pageCalls("github")).toHaveLength(3);
+    expect(myWorkGeneration()).toBe(g + 2);
+    // Neither page of B has answered: no post-bump commit lists any row.
+    expect(log.filter((c) => c.generation !== g && c.rows.length > 0)).toEqual(
+      [],
+    );
+    await settle(pageCalls("github")[1], page([shared, abandoned]));
+    expect(raceRows()).toEqual([]);
+    expect(
+      itemUrls(client.getQueryData(myWorkPageEntryKey("github", g + 1, null))),
+    ).toEqual([shared.url, abandoned.url]);
+    await settle(pageCalls("github")[2], page([shared, onlyB]));
+    expect(raceRows()).toEqual([shared.url, onlyB.url]);
+    expect(pageCalls("github")).toHaveLength(3);
+    expect(
+      log.filter((c) => c.rows.some(([url]) => url === abandoned.url)),
+    ).toEqual([]);
+    expect(
+      log.filter((c) => c.generation === g + 1 && c.rows.length > 0),
+    ).toEqual([]);
+    expect(crossed(log, g, { onlyA, lateA: onlyA, shared })).toEqual([]);
+  });
+});
+
+describe("a late review read of the previous account", () => {
+  const points = [
+    "with the route",
+    "while B's page is out",
+    "while B's review read is out",
+  ] as const;
+
+  it.each(
+    RACE_ROUTES.flatMap((route) =>
+      points.map((point) => [route, point] as const),
+    ),
+  )("%s, settled %s", async (route, point) => {
+    const { log, arm, fire } = await mountRace(route);
+    const shared = pr("github", "pending");
+    const lateA = pr("github", "pending");
+    const onlyB = pr("github", "pending");
+    await settle(pageCalls("github")[0], page([shared]));
+    expect(reviewCalls("github")).toHaveLength(1);
+    await arm();
+    const g = myWorkGeneration();
+    const lateRead = () =>
+      reviewCalls("github")[0]?.resolve(
+        ghFacts([shared.url, lateA.url], [lateA]),
+      );
+    await act(async () => {
+      fire();
+      if (point === "with the route") lateRead();
+    });
+    await flush();
+    if (point === "while B's page is out") {
+      await act(async () => lateRead());
+      await flush();
+    }
+    await settle(pageCalls("github")[1], page([shared, onlyB]));
+    expect(log.at(-1)?.reviewsPhase).toBe("checking");
+    if (point === "while B's review read is out") {
+      await act(async () => lateRead());
+      await flush();
+      expect(log.at(-1)?.reviewsPhase).toBe("checking");
+    }
+    expect(reviewCalls("github")).toHaveLength(2);
+    const beforeOwnRead = log.length;
+    await settle(reviewCalls("github")[1], ghFacts([]));
+    expect(log.at(-1)?.reviewsPhase).toBe("landed");
+    expect(raceRows()).toEqual([shared.url, onlyB.url]);
+    expect(
+      crossed(log, g, { onlyA: lateA, lateA, shared }, (s) => s !== "reviewed"),
+    ).toEqual([]);
+    // Until B's own read settles, nothing has landed and `shared` stays pending.
+    const early = log.slice(0, beforeOwnRead);
+    expect(crossed(early, g, { onlyA: lateA, lateA, shared })).toEqual([]);
+    expect(
+      early.filter((c) => c.generation !== g && c.reviewsPhase === "landed"),
+    ).toEqual([]);
+    // Every commit showing B's page before B's own read settles is checking.
+    expect(
+      early.filter(
+        (c) =>
+          c.rows.some(([url]) => url === onlyB.url) &&
+          c.reviewsPhase !== "checking",
+      ),
+    ).toEqual([]);
   });
 });

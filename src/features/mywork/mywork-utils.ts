@@ -330,9 +330,10 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 const stringsOf = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((s): s is string => typeof s === "string") : [];
 
-/** The page's seed, field by field: anything absent or malformed reads as the
- *  empty seed's value. The hidden-hit cause clears truncation, so it stands
- *  only beside a readable, non-empty list of the hits it names. */
+/** The page's seed, field by field: an absent or malformed field reads as the
+ *  empty seed's value, and a list keeps its readable entries and drops the
+ *  malformed ones. The hidden-hit cause clears truncation, so it stands only
+ *  beside a non-empty list of the hits it names whose every entry is readable. */
 function seedOf(page: MyWorkPage): MyWorkReviewSeed {
   const raw: unknown = page.reviewSeed;
   if (!isRecord(raw)) return EMPTY_SEED;
@@ -391,11 +392,14 @@ type GitlabHostFacts = Extract<
 
 /** A late row carries every field the screen reads, and the state the reviews
  *  command emits for it (pending for a pull request, none for an issue), so one
- *  malformed row can never reach the list. */
+ *  malformed row can never reach the list. Its number must be a non-negative
+ *  safe integer, since opening the row sends it to the backend as an unsigned
+ *  integer. */
 const isWireItem = (r: unknown): r is MyWorkItem =>
   isRecord(r) &&
   typeof r.number === "number" &&
-  Number.isFinite(r.number) &&
+  Number.isSafeInteger(r.number) &&
+  r.number >= 0 &&
   typeof r.title === "string" &&
   typeof r.isPullRequest === "boolean" &&
   r.reviewState === (r.isPullRequest ? "pending" : "none") &&
@@ -652,7 +656,8 @@ export function shownMyWorkReviews(
   const onPage = new Set(page.items.map((i) => i.url));
   const lateRows = final.items.filter((i) => !onPage.has(i.url));
   return {
-    states: final.items.map((i) => [i.url, i.reviewState] as const),
+    // The state the screen showed for the row, never its raw wire field.
+    states: final.items.map((i) => [i.url, reviewStateOf(i)] as const),
     lateRows,
     truncated: OVERLAY_MARKS_PAGE[provider] && final.truncated,
     limit: lateRows.length > 0 ? lateLimitOf(overlay) : null,

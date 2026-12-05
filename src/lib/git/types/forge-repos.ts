@@ -147,8 +147,8 @@ export interface MyWorkPage {
   truncated: boolean;
   /** What the review overlay needs that no row carries. Optional and
    *  untrusted: an absent seed, or one that isn't an object, reads as the
-   *  all-empty seed; otherwise each absent or malformed field reads as that
-   *  field's empty value, and its readable siblings still apply. */
+   *  all-empty seed, and `seedOf` (mywork-utils.ts) reads the rest field by
+   *  field. */
   reviewSeed?: MyWorkReviewSeed | null;
 }
 

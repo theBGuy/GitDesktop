@@ -806,12 +806,14 @@ export function MyWorkScreen() {
   // listbox no branch has mounted. Keyboard, ARIA and the painted list read this
   // one set, which is `visible` itself the moment anything paints.
   const interactive = loading ? NO_ITEMS : visible;
-  // Every page-derived total in the shell rides the body's paint gate together:
-  // a partial number sitting above skeletons and then changing as the held-back
-  // legs land is one defect, not one per tab. Header and tab strip share the
-  // predicate so they can't disagree: numbers appear once something is on screen
-  // for them to describe — rows, or a forge that answered empty. Skeletons, "no
-  // accounts connected" and the all-failed screen get none. Deliberately NOT
+  // The initial paint gate: every page-derived total in the shell rides the
+  // body's paint gate together, since a partial number sitting above skeletons
+  // and then changing as the held-back legs land is one defect, not one per tab.
+  // Header and tab strip share it so they can't disagree: numbers appear once
+  // something is on screen for them to describe — rows, or a forge that answered
+  // empty. The load's skeletons, "no accounts connected" and the all-failed
+  // screen get none; the review-pick skeleton hides only the review-dependent
+  // numbers (`reviewCounts`). Deliberately NOT
   // gated on allSettled while rows show: totals grow as legs land and the
   // per-provider pending notice is the disclosure — hiding numbers above
   // rendered rows would desync the header from the list it describes.
@@ -855,6 +857,9 @@ export function MyWorkScreen() {
         myWorkMatchesSource(i, effectiveSources) &&
         myWorkMatchesText(i, filter),
     );
+  // The review-pick skeleton gets no review-dependent numbers, for the same
+  // reason as `showCounts`: its waiting rows count under neither pick yet.
+  const reviewCounts = showCounts && !reviewPickHeld;
   // The body's filtered-empty branch, which is where Clear filters renders.
   const clearShown =
     !loading &&
@@ -1408,11 +1413,11 @@ export function MyWorkScreen() {
           <TabsList>
             <TabsTrigger value="all">
               All
-              <Count n={counts.all} />
+              <Count n={reviewCounts ? counts.all : null} />
             </TabsTrigger>
             <TabsTrigger value="prs">
               Pull requests
-              <Count n={counts.prs} />
+              <Count n={reviewCounts ? counts.prs : null} />
             </TabsTrigger>
             <TabsTrigger value="issues">
               Issues
@@ -1480,7 +1485,7 @@ export function MyWorkScreen() {
                   />
                   {sourceLabel(source)}
                   <Count
-                    n={showCounts ? (facets.sources[source.key] ?? 0) : null}
+                    n={reviewCounts ? (facets.sources[source.key] ?? 0) : null}
                   />
                 </Toggle>
               ))}
@@ -1522,7 +1527,7 @@ export function MyWorkScreen() {
                         {REVIEW_PICK_LABEL[pick]}
                         <Count
                           n={
-                            pick === "any" || !showCounts
+                            pick === "any" || !reviewCounts
                               ? null
                               : facets.review[pick]
                           }
@@ -1573,7 +1578,8 @@ export function MyWorkScreen() {
       />
       {/* Outside every body branch and never unmounted: a live region announces
           CHANGES, so one that appears already carrying its first line is silent.
-          Given nothing to say while the error screen owns the message. */}
+          While the error screen owns the message it gets no legs and no
+          sources failure, but its review lines stay live there. */}
       <MyWorkNotices
         legs={fatal ? NO_LEGS : enabledLegs}
         bodyOffline={offline}
@@ -1588,7 +1594,7 @@ export function MyWorkScreen() {
         {pendingOpen?.status}
       </div>
       {/* Focus returns to the filter box on close, so aria-activedescendant
-          still names the originating row. */}
+          still names the originating row while that row is still listed. */}
       <ExploreCloneDialog
         target={
           cloneOffer && {
