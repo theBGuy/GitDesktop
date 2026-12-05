@@ -325,7 +325,9 @@ waiting on it keep the badges the list last showed, and the rows the last check
 added stay unless the refreshed list leaves them out; a row the refreshed list
 badges itself shows that badge at once. With **To review** or **Reviewed** picked,
 while the check runs and a pull request still waiting on it passes your other
-filters, the list waits for the check before it says nothing matches.
+filters, the list waits for the check before it says nothing matches. With **Reviewed**
+picked, it also waits while GitHub's check can still add pull requests you've only
+reviewed.
 
 ## Reading the list
 

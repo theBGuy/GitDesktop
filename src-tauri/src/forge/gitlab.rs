@@ -5,7 +5,7 @@
 //! the frontend stays provider-agnostic. Which features are wired up is declared
 //! in `model.rs::Implemented::for_provider` — flip flags there as impls land.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,8 +26,8 @@ use crate::forge::model::{
     ForgeTimelineEventOut, ForgeUserList, ForgeUserRef, Implemented, Provider, RemoteListFilter,
 };
 use crate::forge::my_work::{
-    merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MyWorkPage, MyWorkReviewState,
-    MY_WORK_LIMIT,
+    merge_legs, normalize_updated_at, GitlabHostReviews, GitlabMyWorkReviews, MyWorkItem,
+    MyWorkLeg, MyWorkPage, MyWorkPendingHost, MyWorkReviewState, MY_WORK_LIMIT,
 };
 use crate::forge::pr_content::{head_proof_verdict, HeadProof};
 use crate::forge::session::{classify_glab_failure_for_host, mask_host_tokens, GlabFailure};
@@ -280,10 +280,7 @@ const GITLAB_MY_WORK_PER_PAGE: usize = 100;
 
 const MY_WORK_REVIEW_QUERY: &str = "query { currentUser { reviewRequestedMergeRequests(state: opened, first: 100, sort: UPDATED_DESC) { nodes { webUrl reviewers { nodes { username mergeRequestInteraction { reviewState } } } } } } }";
 
-use super::my_work::{GitlabHostReviews, GitlabMyWorkReviews, MyWorkPendingHost};
-use std::collections::BTreeMap;
-
-type MyWorkReviews = BTreeMap<String, MyWorkReviewState>;
+type ReviewStatesByUrl = BTreeMap<String, MyWorkReviewState>;
 
 fn is_my_work_viewer(user: &serde_json::Value, viewer: &str) -> Option<bool> {
     user["username"]
@@ -292,14 +289,14 @@ fn is_my_work_viewer(user: &serde_json::Value, viewer: &str) -> Option<bool> {
         .map(|name| name.eq_ignore_ascii_case(viewer))
 }
 
-fn parse_my_work_reviews(stdout: &str, viewer: &str) -> Option<MyWorkReviews> {
+fn parse_my_work_reviews(stdout: &str, viewer: &str) -> Option<ReviewStatesByUrl> {
     let body: serde_json::Value = serde_json::from_str(stdout).ok()?;
     let user = body.pointer("/data/currentUser")?.as_object()?;
     let Some(nodes) = user
         .get("reviewRequestedMergeRequests")
         .and_then(|requests| requests["nodes"].as_array())
     else {
-        return Some(MyWorkReviews::new());
+        return Some(ReviewStatesByUrl::new());
     };
     let states = nodes.iter().filter_map(|node| {
         let url = node["webUrl"]
@@ -516,12 +513,12 @@ impl MyWorkHostRows {
             .filter_map(|row| {
                 let item = my_work_item_from_value(row, is_pull_request, viewer)?;
                 if item.review_state == MyWorkReviewState::Pending {
-                    self.pending.entry(item.url.clone()).or_insert_with(|| {
-                        row["reviewers"].as_array().is_some_and(|list| {
-                            list.iter()
-                                .all(|entry| is_my_work_viewer(entry, viewer) == Some(false))
-                        })
+                    // Clear only when every copy on this host reads a list without the viewer.
+                    let clear = row["reviewers"].as_array().is_some_and(|list| {
+                        list.iter()
+                            .all(|entry| is_my_work_viewer(entry, viewer) == Some(false))
                     });
+                    *self.pending.entry(item.url.clone()).or_insert(clear) &= clear;
                 }
                 Some(item)
             })
@@ -536,8 +533,8 @@ impl MyWorkHostRows {
 /// because `scope=all` plus `reviewer_username` is the only filter GitLab offers
 /// for it.
 ///
-/// Each REST scope contributes rows, so losing one fails the host. The GraphQL
-/// read contributes only review states and may fail independently.
+/// Each REST scope contributes rows, so losing one fails the host. Review states
+/// come later from [`reviews_for_host`].
 async fn my_work_for_host(hostname: &str) -> AppResult<MyWorkHostRows> {
     // Same network round trip as the legs below and fail-CLOSED (`?`), so it takes
     // their timeout — not the short probe timeout `viewer_username` uses, which
@@ -18144,7 +18141,7 @@ mod my_work_tests {
     use super::{
         is_my_work_viewer, my_work_column, my_work_hostname, my_work_item_from_value,
         my_work_project_from_web_url, parse_my_work_reviews, reviewer_filter, MyWorkReviewState,
-        MyWorkReviews, MY_WORK_REVIEW_QUERY,
+        ReviewStatesByUrl, MY_WORK_REVIEW_QUERY,
     };
     use crate::error::AppError;
     use crate::forge::model::Provider;
@@ -18155,7 +18152,7 @@ mod my_work_tests {
         raw: &serde_json::Value,
         is_pull_request: bool,
         viewer: &str,
-        reviews: Option<&MyWorkReviews>,
+        reviews: Option<&ReviewStatesByUrl>,
     ) -> MyWorkReviewState {
         if !is_pull_request || is_my_work_viewer(&raw["author"], viewer) == Some(true) {
             return MyWorkReviewState::None;
@@ -18437,6 +18434,36 @@ mod my_work_tests {
                 my_work_review_state(&raw, false, "viewer", None),
                 MyWorkReviewState::None
             );
+        }
+    }
+
+    /// One MR listed by two scopes is reviewer-clear only when both copies read clear.
+    #[test]
+    fn reviewer_clear_needs_every_copy_of_a_url_to_exclude_the_viewer() {
+        let clear = json!({"reviewers":[{"username":"other"}]});
+        let lists_viewer = json!({"reviewers":[{"username":"Viewer"}]});
+        let unreadable = json!({"reviewers":null});
+        for (first, second, expected) in [
+            (&clear, &lists_viewer, false),
+            (&clear, &unreadable, false),
+            (&clear, &clear, true),
+        ] {
+            for (a, b) in [(first, second), (second, first)] {
+                let mut page = super::MyWorkHostRows {
+                    host: "gl".into(),
+                    legs: Vec::new(),
+                    pending: Default::default(),
+                };
+                for extra in [a, b] {
+                    page.push_scope(vec![gl_row(1, extra.clone()).0], true, "viewer");
+                }
+                assert_eq!(
+                    page.pending.get(&gl_url(1)),
+                    Some(&expected),
+                    "{a} then {b}"
+                );
+                assert_eq!(page.legs.len(), 2);
+            }
         }
     }
 

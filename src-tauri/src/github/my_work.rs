@@ -315,10 +315,9 @@ fn required_page(
     page
 }
 
-/// Run reviewed-by last because its rate limit can hold every search. If it fails,
-/// the page is truncated and omits PRs unique to that search. PRs absent from a
-/// complete review-requested search then read `NotRequested`. The optional search
-/// gets the shorter [`GH_TIMEOUT`] in a separate read so a stall cannot hold the required rows.
+/// The required page: the involves-PRs, involves-issues and review-requested searches,
+/// each on [`GH_NETWORK_TIMEOUT`]. PRs the review-requested search doesn't list come back
+/// `Pending` (`Unknown` when that search is incomplete) until [`my_work_reviews`] answers.
 pub async fn my_work() -> AppResult<MyWorkPage> {
     my_work_with(search_my_work).await
 }
@@ -329,6 +328,8 @@ async fn search_my_work(args: &'static [&'static str], timeout: Duration) -> App
         .map(|out| out.stdout_lossy())
 }
 
+/// The reviewed-by search, run after the page because its rate limit can hold every
+/// search, and on the shorter [`GH_TIMEOUT`] so a stall cannot hold the page.
 pub async fn my_work_reviews() -> AppResult<GithubMyWorkReviews> {
     reviews_with(search_my_work).await
 }
@@ -535,7 +536,7 @@ mod tests {
         }
     }
 
-    /// A stalled optional search takes only the short budget and cannot hold the required rows.
+    /// The three required searches run in order, each on [`GH_NETWORK_TIMEOUT`].
     #[tokio::test]
     async fn page_searches_run_in_order_with_the_network_timeout() {
         let calls = &std::cell::RefCell::new(Vec::new());
