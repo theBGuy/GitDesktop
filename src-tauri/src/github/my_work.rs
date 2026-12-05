@@ -158,7 +158,7 @@ const REVIEWED_BY_ARGS: &[&str] = &[
 fn item_from_intake(raw: GhSearchItem, default_is_pull_request: bool) -> Option<MyWorkItem> {
     let number = raw.number?;
     let title = raw.title.filter(|t| !t.is_empty())?;
-    let url = raw.url.filter(|u| !u.is_empty())?;
+    let url = raw.url.filter(|u| !u.trim().is_empty())?;
     let repo_full_name = raw
         .repository
         .and_then(|r| r.name_with_owner)
@@ -317,7 +317,7 @@ fn required_page(
 
 /// The required page: the involves-PRs, involves-issues and review-requested searches,
 /// each on [`GH_NETWORK_TIMEOUT`]. PRs the review-requested search doesn't list come back
-/// `Pending` (`Unknown` when that search is incomplete) until [`my_work_reviews`] answers.
+/// `Pending` until [`my_work_reviews`] answers, or `Unknown` when that search is incomplete.
 pub async fn my_work() -> AppResult<MyWorkPage> {
     my_work_with(search_my_work).await
 }
@@ -329,7 +329,7 @@ async fn search_my_work(args: &'static [&'static str], timeout: Duration) -> App
 }
 
 /// The reviewed-by search, run after the page because its rate limit can hold every
-/// search, and on the shorter [`GH_TIMEOUT`] so a stall cannot hold the page.
+/// search, and on the shorter [`GH_TIMEOUT`] so a stall ends the review check sooner.
 pub async fn my_work_reviews() -> AppResult<GithubMyWorkReviews> {
     reviews_with(search_my_work).await
 }
@@ -708,6 +708,23 @@ mod tests {
         assert_eq!(row(&page, 1).review_state, MyWorkReviewState::None);
     }
 
+    /// The involves and review legs share this narrowing, so a blank link drops the hit on both.
+    #[test]
+    fn intake_drops_a_whitespace_only_url_and_keeps_a_real_one() {
+        let mut hits: Value = serde_json::from_str(&pull_hits(&[1])).unwrap();
+        let read = |hit: &Value| {
+            super::item_from_intake(serde_json::from_value(hit.clone()).unwrap(), true)
+        };
+        assert_eq!(
+            read(&hits[0]).map(|item| item.url),
+            Some("https://github.com/org/repo/pull/1".to_owned())
+        );
+        for blank in ["", " ", "\t\n"] {
+            hits[0]["url"] = json!(blank);
+            assert!(read(&hits[0]).is_none(), "{blank:?} kept");
+        }
+    }
+
     fn pull_hits(numbers: &[u64]) -> String {
         search_json(numbers, true, false)
     }
@@ -1016,8 +1033,8 @@ mod tests {
             Some(true),
             [
                 r#"{"rows":[],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}"#, // tp:gh:blank-url-reviewed-row:page
-                r#"{"urls":[],"incomplete":true,"limit":200,"rows":[[" ",true,"","pending"]]}"#, // tp:gh:blank-url-reviewed-row:facts
-                r#"{"rows":[[" ","notRequested"]],"truncated":true}"#, // tp:gh:blank-url-reviewed-row:final
+                r#"{"urls":[],"incomplete":true,"limit":200,"rows":[]}"#, // tp:gh:blank-url-reviewed-row:facts
+                r#"{"rows":[],"truncated":true}"#, // tp:gh:blank-url-reviewed-row:final
             ],
         )
         .await;

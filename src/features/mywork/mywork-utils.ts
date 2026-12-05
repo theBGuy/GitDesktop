@@ -476,6 +476,24 @@ function resolvePending(
   );
 }
 
+/** Whether a row GitHub's review read can still add to `page` could carry
+ *  `pick`. It mirrors applyGithubReviews' `stateOf` for a late row, and its
+ *  cut filter, so a pick waits on joins only while that read could give one
+ *  of them its state. */
+export function lateRowsMayMatch(
+  page: MyWorkPage,
+  pick: MyWorkReviewPick,
+): boolean {
+  const seed = seedOf(page);
+  const cut = new Set(seed.cutUrls);
+  const mayMatch: Record<MyWorkReviewPick, boolean> = {
+    any: true,
+    requested: seed.requestedHiddenUrls.some((url) => !cut.has(url)),
+    reviewed: !seed.requestedIncomplete,
+  };
+  return mayMatch[pick];
+}
+
 /** GitHub's single-pass review page, rebuilt from phase 1 and the reviewed-by
  *  facts (null = that read failed): requested wins over reviewed, a capped
  *  requested search reads unknown, and reviewed-by-only rows join under the

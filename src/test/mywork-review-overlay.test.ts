@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   applyMyWorkReviews,
+  lateRowsMayMatch,
   type MyWorkOverlay,
   shownMyWorkReviews,
 } from "@/features/mywork/mywork-utils";
@@ -82,8 +83,8 @@ const TABLE: readonly string[] = [
   '{"urls":["https://github.com/org/repo/pull/1"],"incomplete":false,"limit":200,"rows":[["https://github.com/org/repo/pull/1",false,"","none"]]}', // tp:gh:late-issue-typed:facts
   '{"rows":[["https://github.com/org/repo/pull/1","none"]],"truncated":false}', // tp:gh:late-issue-typed:final
   '{"rows":[],"truncated":false,"seed":{"requestedIncomplete":false,"requestedHiddenUrls":[],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}', // tp:gh:blank-url-reviewed-row:page
-  '{"urls":[],"incomplete":true,"limit":200,"rows":[[" ",true,"","pending"]]}', // tp:gh:blank-url-reviewed-row:facts
-  '{"rows":[[" ","notRequested"]],"truncated":true}', // tp:gh:blank-url-reviewed-row:final
+  '{"urls":[],"incomplete":true,"limit":200,"rows":[]}', // tp:gh:blank-url-reviewed-row:facts
+  '{"rows":[],"truncated":true}', // tp:gh:blank-url-reviewed-row:final
   '{"rows":[["https://github.com/org/repo/pull/2",true,"","unknown"]],"truncated":true,"seed":{"requestedIncomplete":true,"requestedHiddenUrls":["https://github.com/org/repo/pull/1"],"requestedHiddenOnlyCause":false,"cutUrls":[],"reviewerClearUrls":[],"pendingHosts":[]}}', // tp:gh:urlless-plus-hidden-requested:page
   '{"urls":["https://github.com/org/repo/pull/1","https://github.com/org/repo/pull/2"],"incomplete":false,"limit":200,"rows":[["https://github.com/org/repo/pull/1",true,"","pending"],["https://github.com/org/repo/pull/2",true,"","pending"]]}', // tp:gh:urlless-plus-hidden-requested:facts
   '{"rows":[["https://github.com/org/repo/pull/2","unknown"],["https://github.com/org/repo/pull/1","requested"]],"truncated":true}', // tp:gh:urlless-plus-hidden-requested:final
@@ -321,6 +322,92 @@ describe("applyMyWorkReviews over the equivalence table", () => {
     expect(project(applyMyWorkReviews(provider, page, overlay))).toEqual(
       literal(`${name}:final`),
     );
+  });
+});
+
+describe("lateRowsMayMatch over the equivalence table", () => {
+  it("admits every badge a GitHub case's late rows land with", () => {
+    const admitted: string[] = [];
+    for (const name of CASES.filter((c) => c.startsWith("gh:"))) {
+      const p = literal(`${name}:page`);
+      const page: MyWorkPage = {
+        items: expand("github", p.rows),
+        truncated: p.truncated,
+        reviewSeed: p.seed,
+      };
+      const onPage = new Set(page.items.map((i) => i.url));
+      const final: [string, MyWorkReviewState][] = literal(
+        `${name}:final`,
+      ).rows;
+      for (const [url, state] of final) {
+        if (onPage.has(url)) continue;
+        if (state !== "requested" && state !== "reviewed") continue;
+        expect(lateRowsMayMatch(page, state), `${name} ${url}`).toBe(true);
+        admitted.push(state);
+      }
+    }
+    expect(new Set(admitted)).toEqual(new Set(["requested", "reviewed"]));
+  });
+});
+
+describe("lateRowsMayMatch by seed shape", () => {
+  const pageWith = (seed: {
+    requestedIncomplete?: boolean;
+    requestedHiddenUrls?: readonly string[];
+    cutUrls?: readonly string[];
+  }): MyWorkPage => {
+    const hidden = [...(seed.requestedHiddenUrls ?? [])];
+    const cutUrls = [...(seed.cutUrls ?? [])];
+    // required_page: a cut or an incomplete requested search truncates the
+    // page first, and hidden urls are its only cause otherwise.
+    const before = seed.requestedIncomplete === true || cutUrls.length > 0;
+    return {
+      items: [],
+      truncated: before || hidden.length > 0,
+      reviewSeed: {
+        ...NO_SEED,
+        ...seed,
+        requestedHiddenUrls: hidden,
+        requestedHiddenOnlyCause: !before && hidden.length > 0,
+        cutUrls,
+      },
+    };
+  };
+
+  it.each([
+    ["an empty seed", {}, { any: true, requested: false, reviewed: true }],
+    [
+      "hidden requested urls",
+      { requestedHiddenUrls: [ghUrl(1)] },
+      { any: true, requested: true, reviewed: true },
+    ],
+    [
+      "hidden but every hidden url cut",
+      { requestedHiddenUrls: [ghUrl(1)], cutUrls: [ghUrl(1)] },
+      { any: true, requested: false, reviewed: true },
+    ],
+    [
+      "hidden, one of them cut",
+      { requestedHiddenUrls: [ghUrl(1), ghUrl(2)], cutUrls: [ghUrl(1)] },
+      { any: true, requested: true, reviewed: true },
+    ],
+    [
+      "an incomplete requested search",
+      { requestedIncomplete: true },
+      { any: true, requested: false, reviewed: false },
+    ],
+    [
+      "both",
+      { requestedIncomplete: true, requestedHiddenUrls: [ghUrl(1)] },
+      { any: true, requested: true, reviewed: false },
+    ],
+  ] as const)("%s", (_, seed, expected) => {
+    const page = pageWith(seed);
+    expect({
+      any: lateRowsMayMatch(page, "any"),
+      requested: lateRowsMayMatch(page, "requested"),
+      reviewed: lateRowsMayMatch(page, "reviewed"),
+    }).toEqual(expected);
   });
 });
 

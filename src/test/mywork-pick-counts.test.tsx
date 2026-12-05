@@ -286,11 +286,42 @@ describe("counts while a review pick holds the skeleton", () => {
   });
 });
 
-/** Mounts with a GitHub pull request already requested of you and a GitLab
- *  issue, so no row waits on the GitHub review read, which is still out. */
-async function mountRequested() {
+describe("a pending row alone holds the pick", () => {
+  it("holds Reviewed on a pending GitLab merge request", async () => {
+    const mr = item("gitlab", "pending");
+    const { user } = await mountGithub(
+      [item("github", "unknown")],
+      { requestedIncomplete: true },
+      {
+        truncated: true,
+        gitlab: [mr],
+        gitlabSeed: { pendingHosts: [{ host: mr.host, urls: [mr.url] }] },
+      },
+    );
+    await user.click(reviewTab("Reviewed0"));
+    expect(screen.getByText("Loading your work…")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
+    expectTriggers({
+      kinds: ["All", "Pull requests", "Issues0"],
+      chips: ["GitHub", "GitLab"],
+      picks: ["Any", "To review", "Reviewed"],
+    });
+    expect(headerTotal()).toBe("2");
+  });
+});
+
+/** Mounts with the given GitHub rows under `seed` and the GitLab rows (a
+ *  GitLab issue by default), with both review reads still out. */
+async function mountGithub(
+  rows: MyWorkItem[],
+  seed: Partial<MyWorkPage["reviewSeed"]> = {},
+  more: {
+    truncated?: boolean;
+    gitlab?: MyWorkItem[];
+    gitlabSeed?: Partial<MyWorkPage["reviewSeed"]>;
+  } = {},
+) {
   const user = userEvent.setup();
-  const requested = item("github", "requested");
   const issue = item("gitlab", "none", false);
   render(
     <QueryClientProvider
@@ -302,9 +333,46 @@ async function mountRequested() {
     </QueryClientProvider>,
   );
   await flush();
-  await settle(reads.pages.github?.[0], page([requested]));
-  await settle(reads.pages.gitlab?.[0], page([issue]));
-  return { user, requested };
+  const github = page(rows);
+  await settle(reads.pages.github?.[0], {
+    ...github,
+    truncated: more.truncated ?? false,
+    reviewSeed: { ...github.reviewSeed, ...seed },
+  });
+  const gitlab = page(more.gitlab ?? [issue]);
+  await settle(reads.pages.gitlab?.[0], {
+    ...gitlab,
+    reviewSeed: { ...gitlab.reviewSeed, ...more.gitlabSeed },
+  });
+  return { user, issue };
+}
+
+/** Mounts with a GitHub pull request already requested of you and a GitLab
+ *  issue, so no row waits on the GitHub review read, which is still out. */
+async function mountRequested(
+  seed: Partial<MyWorkPage["reviewSeed"]> = {},
+  more: { truncated?: boolean } = {},
+) {
+  const requested = item("github", "requested");
+  return { ...(await mountGithub([requested], seed, more)), requested };
+}
+
+const reviewTabNamed = (prefix: string) =>
+  within(screen.getByRole("tablist", { name: "Review" })).getByRole("tab", {
+    name: new RegExp(`^${prefix}[0-9]*$`),
+  });
+
+/** The review-pick skeleton over one GitHub pull request and the GitLab issue:
+ *  no Clear filters and no review-dependent numbers. */
+function expectHeld() {
+  expect(screen.getByText("Loading your work…")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
+  expectTriggers({
+    kinds: ["All", "Pull requests", "Issues1"],
+    chips: ["GitHub", "GitLab"],
+    picks: ["Any", "To review", "Reviewed"],
+  });
+  expect(headerTotal()).toBe("2");
 }
 
 describe("Reviewed while the review read can still add rows", () => {
@@ -321,9 +389,23 @@ describe("Reviewed while the review read can still add rows", () => {
     expect(headerTotal()).toBe("2");
   });
 
+  it("holds with the GitHub chip picked", async () => {
+    const { user } = await mountRequested();
+    await user.click(
+      within(screen.getByRole("group", { name: "Forges" })).getByRole(
+        "button",
+        { name: /^GitHub/ },
+      ),
+    );
+    await user.click(reviewTabNamed("Reviewed"));
+    expect(screen.getByText("Loading your work…")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
+  });
+
   it("shows a late reviewed row with every number once the read lands", async () => {
     const { user } = await mountRequested();
     await user.click(reviewTab("Reviewed0"));
+    expectHeld();
     const late = item("github", "pending");
     await settle(reads.reviews.github?.[0], {
       ...ghFacts([late.url]),
@@ -343,6 +425,7 @@ describe("Reviewed while the review read can still add rows", () => {
   it("says nothing matches once the read lands with no late row", async () => {
     const { user } = await mountRequested();
     await user.click(reviewTab("Reviewed0"));
+    expectHeld();
     await settle(reads.reviews.github?.[0], ghFacts([]));
     expect(screen.getByText(/match these filters/)).toBeVisible();
     expect(screen.getByRole("button", { name: "Clear filters" })).toBeVisible();
@@ -354,12 +437,66 @@ describe("Reviewed while the review read can still add rows", () => {
     expect(headerTotal()).toBe("2");
   });
 
-  it("holds nothing under To review, whose rows show at once", async () => {
-    const { user, requested } = await mountRequested();
-    await user.click(reviewTab("To review1"));
+  it("holds nothing under To review when no joining row can be requested", async () => {
+    const { user, issue } = await mountRequested();
+    await user.type(
+      screen.getByRole("combobox", { name: "Filter your work" }),
+      issue.title,
+    );
+    await user.click(reviewTabNamed("To review"));
     expect(screen.queryByText("Loading your work…")).toBeNull();
+    expect(screen.getByText(/match these filters/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Clear filters" })).toBeVisible();
+  });
+
+  it("holds nothing under Reviewed while the requested search was incomplete", async () => {
+    const { user } = await mountRequested(
+      { requestedIncomplete: true },
+      { truncated: true },
+    );
+    await user.click(reviewTabNamed("Reviewed"));
+    expect(screen.queryByText("Loading your work…")).toBeNull();
+    expect(screen.getByText(/match these filters/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Clear filters" })).toBeVisible();
+  });
+
+  it("holds nothing under Reviewed once GitHub is filtered out", async () => {
+    const { user } = await mountRequested();
+    await user.click(
+      within(screen.getByRole("group", { name: "Forges" })).getByRole(
+        "button",
+        { name: /^GitLab/ },
+      ),
+    );
+    await user.click(reviewTabNamed("Reviewed"));
+    expect(screen.queryByText("Loading your work…")).toBeNull();
+    expect(screen.getByText(/match these filters/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Clear filters" })).toBeVisible();
+  });
+});
+
+describe("To review while the review read can still add a requested row", () => {
+  it("holds, then shows the requested row with its numbers", async () => {
+    const late = item("github", "pending");
+    const { user } = await mountGithub(
+      [item("github", "unknown")],
+      { requestedIncomplete: true, requestedHiddenUrls: [late.url] },
+      { truncated: true },
+    );
+    await user.click(reviewTab("To review0"));
+    expectHeld();
+    await settle(reads.reviews.github?.[0], {
+      ...ghFacts([late.url]),
+      rows: [late],
+    });
     expect(
       screen.getAllByRole("option").map((o) => o.dataset.myWorkUrl),
-    ).toEqual([requested.url]);
+    ).toEqual([late.url]);
+    expectTriggers({
+      kinds: ["All1", "Pull requests1", "Issues1"],
+      chips: ["GitHub1", "GitLab0"],
+      picks: ["Any", "To review1", "Reviewed0"],
+    });
+    expect(headerTotal()).toBe("3");
   });
 });

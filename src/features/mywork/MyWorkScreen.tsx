@@ -134,6 +134,7 @@ import {
 import { cn } from "@/lib/utils";
 import {
   filterMyWork,
+  lateRowsMayMatch,
   MY_WORK_LISTBOX_ID,
   type MyWorkReviewPick,
   type MyWorkSource,
@@ -839,30 +840,32 @@ export function MyWorkScreen() {
   const showSourceChips = !loading && sourceList.length >= 2;
   const showReviewSwitch = !loading && hasPullRequest;
   // Under a review pick, a row still waiting on a running review read could
-  // yet match it, and under Reviewed so could a row that read adds, so an
-  // empty result is no answer: the body holds a skeleton instead of the
+  // yet match it, and so could a row that read may still add, so an empty
+  // result is no answer: the body holds a skeleton instead of the
   // filtered-empty line. A read parked offline doesn't hold.
   const checkingProviders = new Set(
     enabledLegs
       .filter((l) => l.query.reviewsPhase === "checking")
       .map((l) => l.provider),
   );
-  const pendingMayMatch = items.some(
-    (i) =>
-      reviewStateOf(i) === "pending" &&
-      checkingProviders.has(i.provider) &&
-      myWorkMatchesKind(i, tab) &&
-      myWorkMatchesSource(i, effectiveSources) &&
-      myWorkMatchesText(i, filter),
-  );
-  // applyGithubReviews reads a joining row as reviewed unless the page's seed
-  // lists its url as requested off the page, so only Reviewed waits on joins.
-  const joinsMayMatch =
-    effectiveReview === "reviewed" &&
+  const pendingMayMatch = () =>
+    items.some(
+      (i) =>
+        reviewStateOf(i) === "pending" &&
+        checkingProviders.has(i.provider) &&
+        myWorkMatchesKind(i, tab) &&
+        myWorkMatchesSource(i, effectiveSources) &&
+        myWorkMatchesText(i, filter),
+    );
+  // A pick waits on joins only while a joining row could carry it, which the
+  // leg's phase-1 seed decides; `data` keeps that seed while its read checks.
+  const joinsMayMatch = () =>
     enabledLegs.some(
       (l) =>
         rowsMayJoin(l) &&
         l.query.reviewsPhase === "checking" &&
+        l.query.data !== undefined &&
+        lateRowsMayMatch(l.query.data, effectiveReview) &&
         (effectiveSources.length === 0 ||
           sourceList.some(
             (s) =>
@@ -872,7 +875,7 @@ export function MyWorkScreen() {
   const reviewPickHeld =
     reviewInEffect &&
     visible.length === 0 &&
-    (pendingMayMatch || joinsMayMatch);
+    (pendingMayMatch() || joinsMayMatch());
   // The review-pick skeleton gets no review-dependent numbers, for the same
   // reason as `showCounts`: its waiting rows count under neither pick yet.
   const reviewCounts = showCounts && !reviewPickHeld;

@@ -533,8 +533,9 @@ impl MyWorkHostRows {
 /// because `scope=all` plus `reviewer_username` is the only filter GitLab offers
 /// for it.
 ///
-/// Each REST scope contributes rows, so losing one fails the host. Review states
-/// come later from [`reviews_for_host`].
+/// Each REST scope contributes rows, so losing one fails the host. Pending merge
+/// requests get their review states later from [`reviews_for_host`], with this
+/// read's reviewer lists as the fallback.
 async fn my_work_for_host(hostname: &str) -> AppResult<MyWorkHostRows> {
     // Same network round trip as the legs below and fail-CLOSED (`?`), so it takes
     // their timeout — not the short probe timeout `viewer_username` uses, which
@@ -18462,7 +18463,12 @@ mod my_work_tests {
                     Some(&expected),
                     "{a} then {b}"
                 );
-                assert_eq!(page.legs.len(), 2);
+                let urls: Vec<Vec<&str>> = page
+                    .legs
+                    .iter()
+                    .map(|leg| leg.items.iter().map(|item| item.url.as_str()).collect())
+                    .collect();
+                assert_eq!(urls, [[gl_url(1)], [gl_url(1)]]);
             }
         }
     }
