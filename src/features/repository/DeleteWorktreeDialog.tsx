@@ -12,9 +12,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
+import { runningTasksUnder } from "@/features/terminal/session-shells";
 import { useBranches, useDefaultBranch } from "@/lib/git/queries";
 import type { UserWorktree } from "@/lib/git/worktree";
 import { repoNameFromPath } from "@/lib/stores/notifications";
+import { runningTaskRuns, useTaskRunStore } from "@/lib/stores/taskRun";
 import {
   registerRemovalListener,
   useIsRemovingWorktree,
@@ -74,6 +76,11 @@ export function DeleteWorktreeDialog({
   const branches = useBranches(repoPath);
   const alreadyArchived =
     branches.data?.find((b) => b.name === worktree?.branch)?.archived === true;
+  // The removal stops these first; the dialog is modal, so a line can only go.
+  const running = useTaskRunStore(runningTaskRuns);
+  const stoppedTasks = worktree
+    ? runningTasksUnder(running, worktree.path)
+    : [];
 
   // Behind a ref because the store invokes these from its own async stack, long
   // after the render that wrote them: what gets registered is a plain object
@@ -143,6 +150,13 @@ export function DeleteWorktreeDialog({
           path={worktree?.path ?? ""}
           className="rounded bg-muted px-2 py-1.5 font-mono text-[11px] text-muted-foreground"
         />
+
+        {stoppedTasks.map((run) => (
+          <p key={run.token} className="text-xs text-warning break-words">
+            “{run.task.name}” is still running in this worktree. Removing the
+            worktree stops it.
+          </p>
+        ))}
 
         {/* While a removal that recorded an archive intent runs, keep showing
             the checkbox even if the branch is archived from another surface

@@ -8,20 +8,32 @@ import {
   EyeIcon,
   GitMergeIcon,
   GitPullRequestIcon,
+  LightningIcon,
   ListChecksIcon,
   MagnifyingGlassIcon,
   ShieldCheckIcon,
   SparkleIcon,
+  StopIcon,
   WarningCircleIcon,
   XCircleIcon,
   XIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useId, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  type ReactNode,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ElapsedTime } from "@/components/elapsed-time";
 import { ForgeUserAvatar } from "@/components/forge-user-avatar";
 import { RelativeTime } from "@/components/relative-time";
+import { SizedLabel } from "@/components/sized-label";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -31,8 +43,14 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { useAutomationHistoryDialog } from "@/features/automations/AutomationHistoryDialog";
 import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
+import {
+  TASK_STOP_LABEL,
+  TASK_STOP_REASON,
+} from "@/features/terminal/task-stop-copy";
 import { openAutomationResult } from "@/lib/automations/results";
+import { clipTitle } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
+import { focusIsLost } from "@/lib/focus-lost";
 import { validateRepo } from "@/lib/git/api";
 import { displayLogin } from "@/lib/git/bot-login";
 import { normPath } from "@/lib/git/path";
@@ -63,8 +81,16 @@ import {
   resetReview,
   useReviewTasks,
 } from "@/lib/stores/reviews";
+import {
+  type ActiveRun,
+  dockTaskRuns,
+  runningTaskRuns,
+  taskFolderKey,
+  useTaskRunStore,
+} from "@/lib/stores/taskRun";
 import { isRepoTab, useUiStore } from "@/lib/stores/ui";
 import { formatDuration, validEpochMs } from "@/lib/time";
+import { toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
 /**
@@ -72,8 +98,9 @@ import { cn } from "@/lib/utils";
  * anchor (a bell that never vanishes, so a finished review is never a missed
  * click). Its popover has two zones:
  *
- * - **In progress** — live review runs (running / queued) with Cancel. Ephemeral;
- *   a run that finishes leaves this zone and lands in Notifications.
+ * - **In progress** — live review runs (running / queued) with Cancel, then task
+ *   runs with Stop. A finished review leaves for Notifications; a task that exited
+ *   unseen stays, with Dismiss, until its folder's Tasks tab shows it.
  * - **Notifications** — a persistent, restart-surviving history of terminal
  *   events (review done, checks, PR approvals/comments, CI runs, agent sessions).
  *   Each row click-navigates to its source; unread rows carry a mint dot.
@@ -92,6 +119,7 @@ export function ActivityStrip() {
   const tasks = useReviewTasks();
   const notifs = useNotifications();
   const aiEnabled = useAiEnabled();
+  const dockRuns = useTaskRunStore(dockTaskRuns);
   // The header dock already covers the repo view; the strip only fills in for
   // the header-less screens — when there's something to reach, OR when the
   // palette / hotkey opened the popover (so the bell + its empty state are
@@ -102,6 +130,7 @@ export function ActivityStrip() {
   const visible = visibleNotifications(notifs, aiEnabled);
   if (
     live.length === 0 &&
+    dockRuns.length === 0 &&
     stopped.length === 0 &&
     visible.length === 0 &&
     !activityOpen
@@ -162,14 +191,18 @@ function ActivityBell({ variant }: { variant: "header" | "strip" }) {
     (n, i) => (i.read ? n : n + 1),
     0,
   );
-  const live = liveTasks(tasks).length;
+  // Task runs are never AI rows, so Hide AI leaves them counted.
+  const running = useTaskRunStore(runningTaskRuns);
+  const dockRuns = useTaskRunStore(dockTaskRuns);
+  const live = liveTasks(tasks).length + running.length;
+  const finished = dockRuns.filter((run) => run.status === "exited").length;
   const stopped = stoppedTasks(tasks, aiEnabled).length;
 
   const label = `Activity & notifications${
     unread > 0 ? ` · ${unread} unread` : ""
   }${live > 0 ? ` · ${live} in progress` : ""}${
-    stopped > 0 ? ` · ${stopped} stopped` : ""
-  }`;
+    finished > 0 ? ` · ${finished} finished` : ""
+  }${stopped > 0 ? ` · ${stopped} stopped` : ""}`;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -367,8 +400,34 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
   const aiEnabled = useAiEnabled();
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const dockRuns = useTaskRunStore(dockTaskRuns);
+  const liveListRef = useRef<HTMLDivElement>(null);
+  // Always rendered, so the popup is reachable after the last live row leaves.
+  const notifHeaderRef = useRef<HTMLDivElement>(null);
+  // The live row that last held focus, and the row keys of the last commit.
+  const lastLiveKey = useRef<string | null>(null);
+  const prevLiveKeys = useRef<string[]>([]);
 
   const live = liveTasks(tasks);
+  const openKey = repoPath === null ? null : taskFolderKey(repoPath);
+  // Reviews keep their own order; task rows follow, oldest first.
+  const rows: LiveRow[] = [
+    ...live.map(
+      (task): LiveRow => ({
+        kind: "review",
+        key: `review-${task.key}`,
+        task,
+      }),
+    ),
+    ...dockRuns.map(
+      (run): LiveRow => ({
+        kind: "task",
+        key: `task-${taskFolderKey(run.folder)}`,
+        run,
+      }),
+    ),
+  ];
+  const liveKeys = rows.map((row) => row.key).join("\n");
   const stopped = stoppedTasks(tasks, aiEnabled);
   const visible = visibleNotifications(notifs, aiEnabled);
   // Queue position per lane (local + cloud run independently), FIFO by seq.
@@ -524,6 +583,90 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
     });
   };
 
+  // A task row opens its run's folder on the Tasks tab, guarded like `navigate`
+  // on the same click generation. The folder is validated first: openRepoView
+  // checks none, so a deleted one would open the repository view on a dead path.
+  const openTaskRun = (run: ActiveRun) => {
+    const gen = ++clickGen;
+    const startEpoch = useUiStore.getState().interactionEpoch;
+    onClose();
+    const claimed = claimRepoOpen();
+    const superseded = () =>
+      gen !== clickGen ||
+      useUiStore.getState().interactionEpoch !== startEpoch ||
+      !claimed();
+    void (async () => {
+      const info = await validateRepo(run.folder).catch(() => null);
+      if (superseded()) return;
+      const key = taskFolderKey(run.folder);
+      // A walk-up to an enclosing repository is not the run's folder either.
+      if (info === null || taskFolderKey(info.root) !== key) {
+        toast.info(
+          `The folder for ${run.repoName} no longer exists, so nothing was opened.`,
+        );
+        return;
+      }
+      // The folder on screen keeps the store's own spelling, so the navigator's
+      // repo compare stays equal and no CROSS_REPO_RESET fires.
+      const cur = useUiStore.getState();
+      const target =
+        cur.repoPath !== null && taskFolderKey(cur.repoPath) === key
+          ? { repoPath: cur.repoPath, repoName: cur.repoName ?? run.repoName }
+          : { repoPath: info.root, repoName: run.repoName };
+      const stillValid = (epochAtRequest: number) =>
+        gen === clickGen &&
+        useUiStore.getState().interactionEpoch === epochAtRequest;
+      openRepoView({
+        ...target,
+        tab: "tasks",
+        carryHistory: true,
+        stillValid,
+      });
+    })().catch(() => {
+      // best-effort — an unexpected throw degrades the click to a no-op
+    });
+  };
+
+  // A live row leaving with focus inside it (a dismiss, a stop's exit, a clear,
+  // a settled review) hands focus to the row now at its index, else the one
+  // before, else the popup. It only ever takes lost focus.
+  useLayoutEffect(() => {
+    const keys = liveKeys === "" ? [] : liveKeys.split("\n");
+    const prev = prevLiveKeys.current;
+    prevLiveKeys.current = keys;
+    const gone = lastLiveKey.current;
+    if (gone === null || keys.includes(gone)) return;
+    lastLiveKey.current = null;
+    if (!useUiStore.getState().activityOpen || !focusIsLost()) return;
+    const landing = keys[Math.min(prev.indexOf(gone), keys.length - 1)];
+    const row =
+      landing === undefined
+        ? null
+        : liveListRef.current?.querySelector<HTMLElement>(
+            `[data-row="${CSS.escape(landing)}"]`,
+          );
+    if (row) row.focus();
+    else
+      notifHeaderRef.current
+        ?.closest<HTMLElement>('[data-slot="popover-content"]')
+        ?.focus();
+  }, [liveKeys]);
+
+  // The arrow cursor is DOM focus: the active row is the one holding it, so the
+  // arrows also work from a row's own action button.
+  const onLiveKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const at =
+      e.target instanceof Element
+        ? e.target.closest("[data-live-row]")?.getAttribute("data-live-row")
+        : null;
+    listKeyboardNav({
+      items: rows,
+      activeIndex: rows.findIndex((row) => row.key === at),
+      onActivate: () => undefined,
+      rowKey: (row) => row.key,
+    })(e);
+  };
+
   // Keyboard delete: focus the neighbour that takes this row's place (next, else
   // previous) so arrow-key flow survives a delete instead of dropping to <body>.
   const handleDelete = (id: string) => {
@@ -574,25 +717,57 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
 
   return (
     <>
-      {live.length > 0 && (
+      {rows.length > 0 && (
         <div className="border-b">
           <div className="flex items-center justify-between px-3 py-2">
             <span className="text-xs font-medium">In progress</span>
             <span className="text-[11px] text-muted-foreground tabular-nums">
-              {live.length}
+              {rows.length}
             </span>
           </div>
-          <div className="max-h-44 overflow-y-auto">
-            {live.map((task) => (
-              <LiveTaskRow
-                key={task.key}
-                task={task}
-                crossRepo={task.target.repoPath !== repoPath}
-                queuePosition={
-                  task.phase === "queued" ? (queuePos.get(task.key) ?? 0) : 0
-                }
-              />
-            ))}
+          <div
+            ref={liveListRef}
+            className="max-h-44 overflow-y-auto"
+            onKeyDown={onLiveKeyDown}
+            onFocus={(e) => {
+              lastLiveKey.current =
+                e.target
+                  .closest("[data-live-row]")
+                  ?.getAttribute("data-live-row") ?? null;
+            }}
+            onBlur={(e) => {
+              // A removed node sends no reliable focus-out, so only a move to
+              // somewhere else outside the list forgets the row.
+              if (
+                e.relatedTarget instanceof Element &&
+                !e.currentTarget.contains(e.relatedTarget)
+              )
+                lastLiveKey.current = null;
+            }}
+          >
+            {rows.map((row) =>
+              row.kind === "review" ? (
+                <LiveTaskRow
+                  key={row.key}
+                  rowKey={row.key}
+                  task={row.task}
+                  crossRepo={row.task.target.repoPath !== repoPath}
+                  queuePosition={
+                    row.task.phase === "queued"
+                      ? (queuePos.get(row.task.key) ?? 0)
+                      : 0
+                  }
+                />
+              ) : (
+                <TaskRunRow
+                  key={row.key}
+                  rowKey={row.key}
+                  run={row.run}
+                  onScreen={taskFolderKey(row.run.folder) === openKey}
+                  onOpen={openTaskRun}
+                />
+              ),
+            )}
           </div>
         </div>
       )}
@@ -618,7 +793,10 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
         </div>
       )}
 
-      <div className="flex items-center justify-between px-3 py-2">
+      <div
+        ref={notifHeaderRef}
+        className="flex items-center justify-between px-3 py-2"
+      >
         <span className="text-xs font-medium">Notifications</span>
         {visible.length > 0 && (
           <div className="-mr-1 flex items-center gap-0.5">
@@ -691,11 +869,18 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
   );
 }
 
+/** One row of the In progress list: a live review or a task run. */
+type LiveRow =
+  | { kind: "review"; key: string; task: ReviewTask }
+  | { kind: "task"; key: string; run: ActiveRun };
+
 function LiveTaskRow({
+  rowKey,
   task,
   crossRepo,
   queuePosition,
 }: {
+  rowKey: string;
   task: ReviewTask;
   crossRepo: boolean;
   /** 1-based place in the run queue when queued, else 0. */
@@ -710,8 +895,17 @@ function LiveTaskRow({
         : `Queued · #${queuePosition}`
       : task.status.trim() || "Running…";
 
+  // The arrows land on the row itself, never on Cancel: Enter on a landed row
+  // must not cancel a review. Cancel stays the row's one Tab stop.
   return (
-    <div className="flex items-start gap-2 px-3 py-2 not-last:border-b">
+    <div
+      data-live-row={rowKey}
+      data-row={rowKey}
+      tabIndex={-1}
+      role="group"
+      aria-label={`${modeName} · ${task.title || "Pull request"}`}
+      className="flex items-start gap-2 px-3 py-2 outline-none not-last:border-b focus-visible:bg-muted"
+    >
       <ModeIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1">
         <p className="truncate text-xs font-medium" title={task.title}>
@@ -738,6 +932,194 @@ function LiveTaskRow({
       >
         Cancel
       </Button>
+    </div>
+  );
+}
+
+/** How a finished run ended, keyed on its exit code alone. */
+type RunResult = "exited" | "failed" | "stopped";
+
+function runResult(code: number | null): RunResult {
+  switch (true) {
+    case code === null:
+      return "stopped";
+    case code === 0:
+      return "exited";
+    default:
+      return "failed";
+  }
+}
+
+/** Word + icon per result, so the state never rides on the token alone. */
+const RUN_RESULT: Record<
+  RunResult,
+  {
+    text: (code: number | null) => string;
+    Icon: typeof CheckCircleIcon;
+    tone: string;
+  }
+> = {
+  exited: {
+    text: () => "Exited · 0",
+    Icon: CheckCircleIcon,
+    tone: "text-success",
+  },
+  failed: {
+    text: (code) => `Failed · ${code}`,
+    Icon: WarningCircleIcon,
+    tone: "text-destructive",
+  },
+  stopped: {
+    text: () => "Stopped",
+    Icon: WarningCircleIcon,
+    tone: "text-destructive",
+  },
+};
+
+/** The row's action: Stop while running, held while a stop runs, Dismiss once
+ *  exited. */
+type RunActionKind = "stop" | "stopping" | "dismiss";
+
+function runActionKind(run: ActiveRun): RunActionKind {
+  switch (true) {
+    case run.status === "exited":
+      return "dismiss";
+    case run.stopping === true:
+      return "stopping";
+    default:
+      return "stop";
+  }
+}
+
+/** The row's one action button per kind; `press` is null while it is held. */
+const RUN_ACTION: Record<
+  RunActionKind,
+  {
+    size: "xs" | "icon-xs";
+    className?: string;
+    label: (name: string) => string;
+    reason: string | null;
+    content: ReactNode;
+    press: ((folder: string) => void) | null;
+  }
+> = {
+  stop: {
+    size: "xs",
+    label: (name) => `Stop “${name}”`,
+    reason: null,
+    content: (
+      <>
+        <StopIcon data-icon="inline-start" />
+        <SizedLabel label={TASK_STOP_LABEL.stop} all={TASK_STOP_LABEL} />
+      </>
+    ),
+    press: (folder) => {
+      useTaskRunStore.getState().stop(folder).catch(toastError);
+    },
+  },
+  stopping: {
+    size: "xs",
+    label: (name) => `Stopping “${name}”`,
+    reason: TASK_STOP_REASON,
+    content: (
+      <>
+        <StopIcon data-icon="inline-start" />
+        <SizedLabel label={TASK_STOP_LABEL.stopping} all={TASK_STOP_LABEL} />
+      </>
+    ),
+    press: null,
+  },
+  dismiss: {
+    size: "icon-xs",
+    className: "text-muted-foreground",
+    label: (name) => `Dismiss “${name}”`,
+    reason: null,
+    content: <XIcon />,
+    press: (folder) => useTaskRunStore.getState().dismiss(folder),
+  },
+};
+
+/** A task run: running, or exited and not yet seen in its folder's Tasks tab.
+ *  The action is ONE element in every state, so a run that starts stopping or
+ *  exits under focus keeps it; both buttons ignore an Enter still held from a
+ *  neighbour's press. */
+function TaskRunRow({
+  rowKey,
+  run,
+  onScreen,
+  onOpen,
+}: {
+  rowKey: string;
+  run: ActiveRun;
+  /** The run's folder is the repository on screen. */
+  onScreen: boolean;
+  onOpen: (run: ActiveRun) => void;
+}) {
+  const metaId = useId();
+  const name = run.task.name;
+  const running = run.status === "running";
+  const result = running ? null : RUN_RESULT[runResult(run.code)];
+  const action = RUN_ACTION[runActionKind(run)];
+
+  return (
+    <div data-live-row={rowKey} className="not-last:border-b">
+      <div className="flex items-stretch hover:bg-muted/60">
+        <button
+          type="button"
+          data-row={rowKey}
+          aria-label={`Open “${name}” in ${run.repoName} on the Tasks tab`}
+          aria-describedby={metaId}
+          onClick={() => onOpen(run)}
+          onKeyDown={ignoreHeldEnter}
+          className="flex min-w-0 flex-1 items-start gap-2 px-3 py-2 text-left outline-none focus-visible:bg-muted"
+        >
+          <LightningIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1">
+            <span
+              className="block truncate text-xs font-medium"
+              onMouseEnter={clipTitle(name)}
+            >
+              {name}
+            </span>
+            <span
+              id={metaId}
+              className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground"
+            >
+              <span className="flex min-w-0 items-center gap-1 truncate">
+                {result ? (
+                  <result.Icon className={cn("size-3 shrink-0", result.tone)} />
+                ) : (
+                  <Spinner className="size-3 shrink-0" />
+                )}
+                <span className="truncate">
+                  Task · {result ? result.text(run.code) : "Running"}
+                  {onScreen ? "" : ` · ${run.repoName}`}
+                </span>
+              </span>
+              {running && (
+                <ElapsedTime
+                  since={run.startedAt}
+                  className="ml-auto shrink-0"
+                />
+              )}
+            </span>
+          </span>
+        </button>
+        {/* A sibling, never nested: the row body is itself a button. */}
+        <DisabledReasonButton
+          variant="ghost"
+          size={action.size}
+          wrapperClassName="my-1.5 mr-1 self-start"
+          className={action.className}
+          aria-label={action.label(name)}
+          disabled={action.press === null}
+          reason={action.reason}
+          onKeyDown={ignoreHeldEnter}
+          onClick={() => action.press?.(run.folder)}
+        >
+          {action.content}
+        </DisabledReasonButton>
+      </div>
     </div>
   );
 }

@@ -1,6 +1,11 @@
 import { toast } from "sonner";
 import { create } from "zustand";
 import {
+  endSessionShell,
+  forgetFolder,
+  releaseFolder,
+} from "@/features/terminal/session-shells";
+import {
   appendTranscriptNote,
   appendTranscriptText,
   appendTranscriptTool,
@@ -908,8 +913,12 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
         await squashWorktree(s.worktreePath, s.base, msg);
       }
       // Free the worktree dir but keep the branch (it holds the work). The
-      // session lingers as a `kept` record you can resume later.
+      // session lingers as a `kept` record you can resume later. What runs inside
+      // stops first, after the squash, so a failed squash leaves the shell running.
+      await endSessionShell(id);
+      await releaseFolder(s.worktreePath);
       await removeWorktree(s.repoPath, s.worktreePath, null, false);
+      void forgetFolder(s.worktreePath).catch(() => undefined);
       toast.success(`Kept on branch ${s.branch}`);
       persist(() => setKept(id, true));
       set({
@@ -971,12 +980,17 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     if (s.isolation === "container")
       await stopTestContainer(s.worktreePath).catch(() => undefined);
     try {
+      // What runs inside the worktree stops (and is waited for) before the delete;
+      // a failed release or removal keeps the session.
+      await endSessionShell(id);
+      await releaseFolder(s.worktreePath);
       const { branchCleanup } = await removeWorktree(
         s.repoPath,
         s.worktreePath,
         s.branch,
         true,
       );
+      void forgetFolder(s.worktreePath).catch(() => undefined);
       persist(() => removeTranscript(id));
       // The container home holds the agent's conversation and its sign-in copy, so it goes
       // only once the worktree is gone: a failed removal leaves the session usable. It is
@@ -998,6 +1012,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     if (!s || !s.kept) return;
     persist(() => removeTranscript(id));
     if (s.isolation === "container") cleanUpSandbox(s.claudeSessionId);
+    void endSessionShell(id).catch(() => undefined);
     removeSession(get, set, id);
   },
 }));

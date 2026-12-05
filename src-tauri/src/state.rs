@@ -169,6 +169,9 @@ pub struct AppState {
     /// webview's memory, so a quit discards them; pushed from the frontend, and
     /// false until it reports, which keeps quitting unguarded before that sync.
     parked_writes: AtomicBool,
+    /// Whether the frontend has a task run still running; a quit would kill it.
+    /// Pushed from the frontend, false until it reports.
+    running_tasks: AtomicBool,
     /// When the last quit prompt was emitted, in [`monotonic_ms`]; 0 = none open.
     quit_prompt_emitted_ms: AtomicU64,
     /// Whether the frontend's listener received that prompt. It acks before asking,
@@ -187,6 +190,7 @@ impl Default for AppState {
             session_containers: SyncMutex::new(HashMap::new()),
             close_to_tray: AtomicBool::new(true),
             parked_writes: AtomicBool::new(false),
+            running_tasks: AtomicBool::new(false),
             quit_prompt_emitted_ms: AtomicU64::new(0),
             quit_prompt_acked: AtomicBool::new(false),
         }
@@ -478,6 +482,10 @@ impl AppState {
         self.parked_writes.store(parked, Ordering::Relaxed);
     }
 
+    pub fn set_running_tasks(&self, running: bool) {
+        self.running_tasks.store(running, Ordering::Relaxed);
+    }
+
     pub fn ack_quit_prompt(&self) {
         self.quit_prompt_acked.store(true, Ordering::Relaxed);
     }
@@ -492,7 +500,8 @@ impl AppState {
     /// here; the ack and close commands may, which errs toward prompting again.
     pub fn begin_quit(&self, now_ms: u64) -> QuitDecision {
         let decision = quit_decision(
-            self.parked_writes.load(Ordering::Relaxed),
+            self.parked_writes.load(Ordering::Relaxed)
+                || self.running_tasks.load(Ordering::Relaxed),
             self.quit_prompt_emitted_ms.load(Ordering::Relaxed),
             self.quit_prompt_acked.load(Ordering::Relaxed),
             now_ms,
@@ -505,7 +514,8 @@ impl AppState {
     }
 }
 
-/// What a quit request does while the frontend may hold parked writes.
+/// What a quit request does while the frontend may hold parked writes or a
+/// running task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuitDecision {
     Exit,
@@ -519,11 +529,12 @@ pub enum QuitDecision {
 /// Alt+F4 key repeat) before a further quit treats the webview as hung and exits.
 pub const QUIT_ACK_GRACE_MS: u64 = 1500;
 
-/// The quit rule. An ACKED prompt answers a later quit with a fresh one rather
-/// than an exit: the user may have hidden or minimized it long ago. Only an
-/// unacknowledged prompt past the grace period exits, so the app is never trapped.
-pub fn quit_decision(parked: bool, emitted_ms: u64, acked: bool, now_ms: u64) -> QuitDecision {
-    if !parked {
+/// The quit rule. `guarded`: the frontend holds parked writes or a running task.
+/// An ACKED prompt answers a later quit with a fresh one rather than an exit: the
+/// user may have hidden or minimized it long ago. Only an unacknowledged prompt
+/// past the grace period exits, so the app is never trapped.
+pub fn quit_decision(guarded: bool, emitted_ms: u64, acked: bool, now_ms: u64) -> QuitDecision {
+    if !guarded {
         return QuitDecision::Exit;
     }
     if emitted_ms == 0 || acked {
@@ -1221,6 +1232,22 @@ mod quit_guard_tests {
         );
         state.close_quit_prompt();
         assert_eq!(state.begin_quit(T + 3), QuitDecision::PromptNew);
+    }
+
+    #[test]
+    fn a_running_task_alone_guards_the_quit() {
+        let state = AppState::default();
+        state.set_running_tasks(true);
+        assert_eq!(state.begin_quit(T), QuitDecision::PromptNew);
+    }
+
+    #[test]
+    fn neither_guard_set_exits() {
+        let state = AppState::default();
+        assert_eq!(state.begin_quit(T), QuitDecision::Exit);
+        state.set_running_tasks(true);
+        state.set_running_tasks(false);
+        assert_eq!(state.begin_quit(T + 1), QuitDecision::Exit);
     }
 
     #[test]

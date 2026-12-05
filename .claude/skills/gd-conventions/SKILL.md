@@ -1094,7 +1094,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   per stretch of one repository under one lens, and `useNavLensSync` re-seeds
   the current segment alone when the live lens differs. A repository change
   empties it, except a navigator landing that passes `carryHistory: true`
-  (the board's card opens and the Activity dock's four jumps): a change of
+  (the board's card opens, the Activity dock's four jumps and its task row's
+  open, `openTaskRun`): a change of
   repository or of the same repository's lens then starts a new segment, with
   the departing tab's anchor read at the landing; from under an overlay the
   departing stop is the stored one, its anchor read when the view left. A
@@ -1153,11 +1154,25 @@ one grep away on the named symbol. Grows via Conventions-sync.
   before them and checks that claim before calling, so a newer click retires
   an older held landing and a newer open retires the click (My work's
   `openItem`, `cloneForReview` and `openClonedPr`, the board's
-  `openInClone`, the Activity dock's `navigate`).
+  `openInClone`, the Activity dock's `navigate` and `openTaskRun`).
   A submodule opens as a repository only through `useOpenSubmoduleAsRepo`
   (`src/features/repository/`), which claims before its probe, drops
   a press retired while the probe ran, and reports a bad folder by its
   submodule-relative path.
+- **Terminal processes** — every terminal process (task runs, agent session
+  shells) lives in the session registry (`src/features/terminal/sessions.ts`);
+  a view only attaches and detaches, so no mount or unmount starts or kills
+  one, and `startTerminalSession` callers are pinned by
+  `scripts/pty-open-single-caller.test.mjs`. A folder delete or move (a
+  worktree rename) brackets the write with `releaseFolder` before it and
+  `forgetFolder` after it succeeds (`src/features/terminal/session-shells.ts`;
+  the forget drops the agent-shell records under the folder too). A non-forced
+  removal (a worktree, Clean up branches, a submodule) first predicts git's
+  refusal (`unforcedRemoveRefusalExpected` in `src/lib/stores/worktree-removal.ts`,
+  `useRemoveSubmodule`'s twin) and stops nothing when one is expected; git still
+  runs and stays the authority, and the forced retry releases first. Every delete
+  site's release is pinned by `scripts/folder-delete-release.test.mjs`, the
+  forget half by the component and store tests.
 - **Forge item in a local clone** — opening a forge issue or pull request in a
   local clone of its repository goes through `src/lib/local-landing`: the
   synchronous candidate check (`openableMatches` in `match.ts`, which
@@ -2146,9 +2161,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   read-back, the model listing and catalog, the sign-in export, and the
   container probe and import clients), and the login-shell probes, which arm
   their `setsid` child and never call `prepare`. Unarmed on purpose: the
-  gh/glab sign-in child in forge/session.rs and the two console launchers.
-  Not armed yet: the PTY children and their `taskkill` path (pty.rs
-  `kill_tree`), mcp.rs `run_client_cli`, agent_sandbox.rs `run_build`,
+  gh/glab sign-in child in forge/session.rs, the two console launchers, and
+  the PTY children (pty.rs `start_kill`), so a GUI app a terminal launches
+  outlives it: a teardown waits for `taskkill /T` before it kills the root.
+  Not armed yet: mcp.rs `run_client_cli`, agent_sandbox.rs `run_build`,
   hooks.rs `git_run_hook_manager` and agent.rs `run_capture_parts` (the CLI
   version and sign-in probes, the opencode 1.x, codex and copilot model
   listings, and the container runtime commands). Tree tests build

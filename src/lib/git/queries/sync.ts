@@ -9,6 +9,11 @@ import {
 import { useCallback, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { sameRepoRoot } from "@/features/repository/submodule-row";
+import {
+  forgetFolder,
+  releaseFolder,
+  submoduleFolder,
+} from "@/features/terminal/session-shells";
 import { isDirtyTreeRefusal } from "@/lib/error-summary";
 import { shouldRetryQuery } from "@/lib/forge-backoff";
 import { isWindows } from "@/lib/hotkeys/binding";
@@ -601,13 +606,40 @@ export function useAddSubmodule(repo: string) {
 export function useRemoveSubmodule(repo: string) {
   return useRepoMutation(
     repo,
-    (args: { path: string; force: boolean; deleteModuleData: boolean }) =>
-      api.gitSubmoduleRemove(
+    async (args: {
+      path: string;
+      force: boolean;
+      deleteModuleData: boolean;
+    }) => {
+      // What runs in the submodule's folder stops before the delete, unless an
+      // unforced remove is expected to refuse; the predicate mirrors the gate in
+      // `git_submodule_remove_core` (manage.rs: an unreadable checkout, a HEAD
+      // off the index gitlink, any inner status row). A failed read predicts
+      // nothing. A refusal deleted nothing, so its stopped runs stay listed.
+      const folder = submoduleFolder(repo, args.path);
+      let refusalExpected = false;
+      if (!args.force) {
+        try {
+          const c = await api.gitSubmoduleChanges(repo, args.path, false);
+          refusalExpected =
+            c.checkout === "unreadable" ||
+            (c.checkout === "ok" &&
+              (c.fromSha !== c.toSha || c.filesTotal > 0));
+        } catch {
+          refusalExpected = false;
+        }
+      }
+      if (!refusalExpected) await releaseFolder(folder);
+      const outcome = await api.gitSubmoduleRemove(
         repo,
         args.path,
         args.force,
         args.deleteModuleData,
-      ),
+      );
+      if (!outcome.refusedDirty && outcome.refusedUnreadable === null)
+        void forgetFolder(folder).catch(() => undefined);
+      return outcome;
+    },
     {
       // Local submodule write — never park it offline.
       networkMode: "always",

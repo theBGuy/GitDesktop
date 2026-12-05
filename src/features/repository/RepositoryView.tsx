@@ -102,7 +102,7 @@ import {
   useSaveSettings,
   useSettings,
 } from "@/lib/settings/queries";
-import { useTaskRunStore } from "@/lib/stores/taskRun";
+import { runForFolder, useTaskRunStore } from "@/lib/stores/taskRun";
 import {
   type RepoTab,
   type SelectedFinding,
@@ -472,8 +472,11 @@ export function RepositoryView() {
   const hasTasks =
     taskKeysSettled &&
     (scripts.data?.tasks ?? []).some((t) => taskInScope(t, taskRepoKeys));
-  // A running task shows a dot on the "More" trigger when you're on another tab.
-  const taskRunning = useTaskRunStore((s) => s.activeRun?.status === "running");
+  // A task running in the open folder shows a dot on the "More" trigger when
+  // you're on another tab; runs in other folders don't.
+  const taskRunning = useTaskRunStore(
+    (s) => runForFolder(s, repoPath)?.status === "running",
+  );
   // Sidebar collapse: persisted, and only ever flipped by the user (the toggle,
   // the shortcut, or the palette) — the app never collapses it on their behalf.
   const settings = useSettings();

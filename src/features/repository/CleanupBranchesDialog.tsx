@@ -35,6 +35,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
+import { runningTasksUnder } from "@/features/terminal/session-shells";
 import { clipTitleFromText } from "@/lib/clip-title";
 import {
   cleanupRestorableTail,
@@ -73,6 +74,7 @@ import { listWorktrees } from "@/lib/git/worktree";
 import { hasChordModifier } from "@/lib/hotkeys/binding";
 import { useRovingRows } from "@/lib/list-keyboard-nav";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
+import { runningTaskRuns, useTaskRunStore } from "@/lib/stores/taskRun";
 import {
   type CleanupRemovalOutcome,
   isBranchPromoting,
@@ -828,6 +830,25 @@ function NoMatchCopy({
   );
 }
 
+/** One sentence per task running in a worktree the batch removes, which the
+ *  removal stops; read live, so a task that exits meanwhile drops out. */
+function StoppedTaskSentences({
+  worktreePaths,
+}: {
+  worktreePaths: ReadonlyMap<string, string>;
+}) {
+  const running = useTaskRunStore(runningTaskRuns);
+  return [...worktreePaths].flatMap(([branch, path]) =>
+    runningTasksUnder(running, path).map((run) => (
+      <Fragment key={`${branch}:${run.token}`}>
+        {` “${run.task.name}” is still running in the worktree for `}
+        <span className="font-mono">{branch}</span>
+        {". Removing that worktree stops it."}
+      </Fragment>
+    )),
+  );
+}
+
 /** A confirm's body, from the snapshot it opened with. */
 function ConfirmBody({ batch }: { batch: ConfirmBatch }) {
   const branches = pluralBranches(batch.names.length);
@@ -837,6 +858,7 @@ function ConfirmBody({ batch }: { batch: ConfirmBatch }) {
       <>
         {`Removes ${pluralWorktrees(worktrees)}, then archives ${branches}. ${WORKTREE_FOLDER_NOTE} `}
         Archived branches can be unarchived anytime.
+        <StoppedTaskSentences worktreePaths={batch.worktreePaths} />
       </>
     );
   const count = batch.names.length;
@@ -863,6 +885,7 @@ function ConfirmBody({ batch }: { batch: ConfirmBatch }) {
         worktrees > 0 ? worktreeNoun(worktrees) : null,
         DELETED_BRANCHES_CAP,
       )}
+      <StoppedTaskSentences worktreePaths={batch.worktreePaths} />
     </>
   );
 }

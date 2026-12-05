@@ -3,6 +3,11 @@ import { useEffect } from "react";
 import { queryClient } from "@/lib/query-client";
 import { serializedMirror } from "@/lib/serialized-mirror";
 import { useConfirm } from "@/lib/stores/confirm";
+import {
+  type ActiveRun,
+  runningTaskRuns,
+  useTaskRunStore,
+} from "@/lib/stores/taskRun";
 import { invoke } from "@/lib/tauri/invoke";
 import { toastComposedError } from "@/lib/toast";
 
@@ -18,10 +23,16 @@ function hasParkedWrites(): boolean {
   );
 }
 
-type DiscardingAction = "quit" | "update";
+/** Whether a task's process is running; the app ending stops it. Finished runs
+ *  still listed in the dock don't count. */
+function hasRunningTasks(): boolean {
+  return runningTaskRuns(useTaskRunStore.getState()).length > 0;
+}
+
+type ExitAction = "quit" | "update";
 
 const DISCARD_COPY: Record<
-  DiscardingAction,
+  ExitAction,
   { title: string; consequence: string; confirmLabel: string }
 > = {
   quit: {
@@ -36,21 +47,70 @@ const DISCARD_COPY: Record<
   },
 };
 
-/** Whether `action` may go ahead: at once with nothing parked, otherwise once
- *  the user confirms discarding the parked writes. Never held offline, since
- *  being offline is exactly when this asks. `onAsk` runs only when it does ask,
- *  just before the prompt opens. */
-export async function confirmDiscardParkedWrites(
-  action: DiscardingAction,
+const TASK_COPY: Record<
+  ExitAction,
+  { titleLead: string; stopping: string; alsoParked: string }
+> = {
+  quit: {
+    titleLead: "Quit",
+    stopping: "Quitting",
+    alsoParked:
+      "Some changes are also waiting to send once you're back online, and quitting discards them.",
+  },
+  update: {
+    titleLead: "Install the update",
+    stopping: "Restarting to install the update",
+    alsoParked:
+      "Some changes are also waiting to send once you're back online, and restarting discards them.",
+  },
+};
+
+/** The prompt's title and body; `running` is non-empty or `parked` is true. */
+function exitPrompt(
+  action: ExitAction,
+  parked: boolean,
+  running: ActiveRun[],
+): { title: string; body: string } {
+  if (running.length === 0) {
+    const copy = DISCARD_COPY[action];
+    return {
+      title: copy.title,
+      body: `Some changes are waiting to send once you're back online. ${copy.consequence}`,
+    };
+  }
+  const copy = TASK_COPY[action];
+  let title: string;
+  let body: string;
+  if (running.length === 1) {
+    const [run] = running;
+    title = `${copy.titleLead} while a task is running?`;
+    body = `“${run.task.name}” is still running in ${run.repoName}. ${copy.stopping} stops it.`;
+  } else {
+    const named = running.map((run) => `“${run.task.name}” in ${run.repoName}`);
+    title = `${copy.titleLead} while ${running.length} tasks are running?`;
+    body = `Still running: ${named.join(", ")}. ${copy.stopping} stops them.`;
+  }
+  return { title, body: parked ? `${body} ${copy.alsoParked}` : body };
+}
+
+/** Whether `action` may go ahead: at once with nothing parked and no task
+ *  running, otherwise once the user confirms discarding the parked writes and
+ *  stopping the tasks running when it asks (the prompt names that snapshot).
+ *  Never held offline, since being offline is exactly when this asks. `onAsk`
+ *  runs only when it does ask, just before the prompt opens. */
+export async function confirmAppExit(
+  action: ExitAction,
   onAsk?: () => void,
 ): Promise<boolean> {
-  if (!hasParkedWrites()) return true;
+  const parked = hasParkedWrites();
+  const running = runningTaskRuns(useTaskRunStore.getState());
+  if (!parked && running.length === 0) return true;
   onAsk?.();
-  const copy = DISCARD_COPY[action];
+  const { title, body } = exitPrompt(action, parked, running);
   return useConfirm.getState().ask({
-    title: copy.title,
-    body: `Some changes are waiting to send once you're back online. ${copy.consequence}`,
-    confirmLabel: copy.confirmLabel,
+    title,
+    body,
+    confirmLabel: DISCARD_COPY[action].confirmLabel,
     confirmVariant: "destructive",
     scope: "app",
   });
@@ -74,13 +134,25 @@ function mirrorParkedWrites(): () => void {
     .subscribe(() => pushParked(hasParkedWrites()));
 }
 
+// Serialized for the same reason as `pushParked`.
+const pushRunning = serializedMirror((running: boolean) =>
+  invoke<void>("set_running_tasks", { running }),
+);
+
+/** Mirrors whether a task is running into the backend, the same way and for
+ *  the same reason as {@link mirrorParkedWrites}. Returns the unsubscribe. */
+function mirrorRunningTasks(): () => void {
+  pushRunning(hasRunningTasks());
+  return useTaskRunStore.subscribe(() => pushRunning(hasRunningTasks()));
+}
+
 async function onQuitRequested() {
   // The ack, sent before asking, tells the backend this listener ran, so a later
   // quit asks again rather than reading the webview as hung and exiting.
-  if (hasParkedWrites()) {
+  if (hasParkedWrites() || hasRunningTasks()) {
     await invoke<void>("quit_prompt_shown").catch(() => undefined);
   }
-  if (await confirmDiscardParkedWrites("quit")) {
+  if (await confirmAppExit("quit")) {
     try {
       await invoke<void>("quit_app");
     } catch (e) {
@@ -95,10 +167,18 @@ async function onQuitRequested() {
   }
 }
 
-/** The quit guard's frontend half: the parked-writes mirror and the prompt the
- *  backend raises when a quit would discard them. Mounted once, in App. */
+/** The quit guard's frontend half: the parked-writes and running-task mirrors
+ *  and the prompt the backend raises when a quit would discard the writes or
+ *  stop the tasks. Mounted once, in App. */
 export function useQuitGuard() {
-  useEffect(() => mirrorParkedWrites(), []);
+  useEffect(() => {
+    const stopParked = mirrorParkedWrites();
+    const stopRunning = mirrorRunningTasks();
+    return () => {
+      stopParked();
+      stopRunning();
+    };
+  }, []);
 
   useEffect(() => {
     // No prompt survives a reload, so one the backend still counts as open

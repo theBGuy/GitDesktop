@@ -1510,7 +1510,8 @@ context menu carries the worktree actions as their own group: **Open worktree**
 reason in the label — a main-workspace row drops **Lock…**/**Unlock** and **Promote to main
 workspace…** entirely and can't be renamed or removed, a locked worktree has to be unlocked
 before it can be renamed or promoted, and one whose removal is already running turns its
-actions away until it finishes.
+actions away until it finishes. Renaming a worktree stops a task running inside it first,
+and the rename dialog names that task.
 
 The branch's own items read **Rename branch…** and **Delete branch…**, so the two pairs
 can't be confused; a deleted worktree leaves its branch behind, and **Delete branch…**
@@ -4373,6 +4374,12 @@ stronger sandbox — with a built-in **terminal** ({{kbd:agent-toggle-terminal}}
 *inside* the container, where you choose which dev-server port(s) to publish before it
 starts. Set the default in **Settings → AI**.
 
+**The session terminal.** The session's terminal ({{kbd:agent-toggle-terminal}}) is a real
+shell in its worktree, or inside its container. It keeps running, with its output, while you
+hide it or switch to another session, tab or repository, so a dev server you start stays up.
+It ends when you keep, discard or delete the session (or stop a container session's
+terminal).
+
 **Per session.** You don't have to take that default. The composer's **Options** popover
 carries an **Isolation** control (**Worktree** or **Container**) for the session you're
 about to start. It opens on your Settings default, and picking the other one overrides it
@@ -4677,6 +4684,26 @@ tab menu, or from the command palette ({{kbd:command-palette}}).
   terminal, so a script that prompts you — the next version to release, a yes/no — works,
   and output keeps its colour. **Stop** ends a run and the processes it started; **Rerun**
   starts a fresh one with the same arguments.
+- **One run per folder, and it keeps going.** Each repository folder runs one task at a
+  time, and a linked worktree counts as a folder of its own, so a build in one worktree and
+  a test in another run side by side. A run keeps going, with its output, while you switch
+  to another tab or repository; that folder's **Tasks** tab shows it again when you return.
+- **Runs in the Activity dock.** The header's **Activity & notifications** bell lists each
+  running task under **In progress**, with how long it has run, a **Stop** button, and the
+  repository's name when it runs outside the folder you have open. Click the row, or press
+  {{key:enter}} on it, to open its folder on the **Tasks** tab. A run that finishes while
+  its Tasks tab isn't showing stays in the list, marked exited, failed or stopped, until
+  you open that Tasks tab or dismiss the row.
+- **Quitting and updating.** While a task is running, quitting GitDesktop or installing an
+  update asks first and names what is still running. Going ahead stops every running task
+  and terminal.
+- **Deleting or moving a folder stops its task first.** Removing a worktree (also when
+  promoting one or in **Clean up branches**), renaming a worktree, moving a repository
+  folder to the trash, or removing a submodule first stops a task running inside that
+  folder, and the dialog names the task. When git would turn a removal down (uncommitted
+  changes, a lock, a submodule with changes), the task keeps running until you force the
+  removal, which stops it first.{{ai}} Keeping or discarding an agent session does
+  the same for its worktree.{{/ai}}
 - **Which file it runs.** A task pointed at a script in the repo names the **exact file**
   it resolved in this repository, in the confirmation and again in the running task's
   header, and says so when that file isn't there.
@@ -4684,7 +4711,8 @@ tab menu, or from the command palette ({{kbd:command-palette}}).
   turn it off per task once you trust it (it then always runs its saved arguments). Even
   then, a task pointed at a script in the repo confirms its **first** run in each
   repository, so a path that resolves differently from repo to repo gets a look first.
-  Starting a task while another is still running asks before it replaces it: the prompt
+  Starting a task while another is still running in the same folder asks before it
+  replaces it (a run in another folder keeps going): the prompt
   starts on **Cancel**, and {{key:enter}} in its arguments field won't stop the running
   task, so choose **Stop & run** to replace it.`,
   },

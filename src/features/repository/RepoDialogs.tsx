@@ -11,11 +11,17 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
+import {
+  forgetFolder,
+  releaseFolder,
+  runningTasksUnder,
+} from "@/features/terminal/session-shells";
 import { useAppForm } from "@/lib/form";
 import { deleteRepoFolder } from "@/lib/git/api";
 import { isWindows } from "@/lib/hotkeys/binding";
 import { type RecentRepo, repoDisplayName } from "@/lib/settings/api";
 import { useRemoveRecentRepo, useSetRepoAlias } from "@/lib/settings/queries";
+import { runningTaskRuns, useTaskRunStore } from "@/lib/stores/taskRun";
 import { claimWarmRepoShell, useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { useRetained } from "@/lib/use-retained";
@@ -118,6 +124,11 @@ export function RemoveRepoDialog({
   const [busy, setBusy] = useState(false);
   const shownRepo = useRetained(repo);
   const display = shownRepo ? repoDisplayName(shownRepo) : "";
+  // Only a move to the trash stops what runs in the folder; removing it from
+  // GitDesktop alone leaves its tasks running.
+  const running = useTaskRunStore(runningTaskRuns);
+  const stoppedTasks =
+    moveToTrash && shownRepo ? runningTasksUnder(running, shownRepo.path) : [];
 
   async function confirm() {
     if (!repo) return;
@@ -136,7 +147,9 @@ export function RemoveRepoDialog({
         noNewerOpen = repoOpenWatermark();
       }
       if (moveToTrash) {
+        await releaseFolder(repo.path);
         await deleteRepoFolder(repo.path);
+        void forgetFolder(repo.path).catch(() => undefined);
         trashed = true;
       }
       await removeRecent.mutateAsync(repo.path);
@@ -200,6 +213,12 @@ export function RemoveRepoDialog({
           />
           Also move this repository to the {trashName}
         </label>
+        {stoppedTasks.map((run) => (
+          <p key={run.token} className="text-xs text-warning break-words">
+            “{run.task.name}” is still running in this folder. Moving the folder
+            to the {trashName} stops it.
+          </p>
+        ))}
         <DialogFooter>
           <Button variant="outline" onClick={onClose} disabled={busy}>
             Cancel

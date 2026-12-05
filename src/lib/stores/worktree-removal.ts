@@ -1,6 +1,10 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { create } from "zustand";
+import {
+  forgetFolder,
+  releaseFolder,
+} from "@/features/terminal/session-shells";
 import { presentError } from "@/lib/error-summary";
 import {
   gitBranches,
@@ -9,6 +13,7 @@ import {
   gitOpState,
   gitSetBranchArchived,
   gitStashAll,
+  gitStatus,
   validateRepo,
 } from "@/lib/git/api";
 import { normPath } from "@/lib/git/path";
@@ -466,6 +471,23 @@ async function archiveAfterRemoval(repoPath: string, branch: string) {
   }
 }
 
+/** Whether git's unforced `worktree remove` is expected to refuse `path`: a
+ *  lock, or any status entry (git refuses tracked changes and untracked files,
+ *  never ignored ones; measured, git 2.51.1). A failed read predicts nothing, so
+ *  the caller keeps stopping first. A direct IPC read, not `fetchQuery`, which
+ *  joins a fetch already in flight whose answer can predate this call. */
+async function unforcedRemoveRefusalExpected(
+  path: string,
+  locked: boolean,
+): Promise<boolean> {
+  if (locked) return true;
+  try {
+    return (await gitStatus(path)).entries.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Runs one removal to completion. There is deliberately no cancel: the backend
  * removal is uninterruptible past its first steps, and killing it midway strands
@@ -484,11 +506,24 @@ async function run({
   branch: string | null;
   archiveWhenDone: boolean;
 }) {
+  // A removal git is expected to refuse keeps what runs inside alive; git still
+  // answers it, so its refusal offers the force remove. A failed release never
+  // reaches the listener: its classifier reads git's refusal text.
+  if (force || !(await unforcedRemoveRefusalExpected(path, false))) {
+    try {
+      await releaseFolder(path);
+    } catch (error) {
+      settleRemoval(repoPath, path);
+      toastError(error);
+      return;
+    }
+  }
   let failure: { error: unknown } | null = null;
   try {
     // branch=null: removing a worktree leaves its branch intact (deleting a
     // user's branch is a separate, more destructive action).
     await removeWorktree(repoPath, path, null, force);
+    void forgetFolder(path).catch(() => undefined);
     // Best-effort cleanup; a clean remove already drops its own admin entry.
     await pruneWorktrees(repoPath).catch(() => undefined);
   } catch (error) {
@@ -538,14 +573,24 @@ async function removeWorktreeFreeingBranch(
   path: string,
   branch: string | null,
   expectedBranchTip?: string,
+  stopFirst = true,
 ): Promise<WorktreeRemoveOutcome> {
+  // Once, outside the retry: the second attempt finds the folder released. A
+  // caller expecting git to refuse passes `stopFirst` false, keeping it running.
+  if (stopFirst) await releaseFolder(path);
   // The pin rides both attempts; without one, no expectedBranchTip is sent.
   const attempt = () =>
     expectedBranchTip === undefined
       ? removeWorktree(repoPath, path, branch, false)
       : removeWorktree(repoPath, path, branch, false, expectedBranchTip);
+  // A moved tip removed nothing, so only a removal forgets the stopped runs.
+  const forgetIfRemoved = (outcome: WorktreeRemoveOutcome) => {
+    if (outcome.tipMoved === null)
+      void forgetFolder(path).catch(() => undefined);
+    return outcome;
+  };
   try {
-    return await attempt();
+    return forgetIfRemoved(await attempt());
   } catch (e) {
     // Every `invalidArgument` rethrows: the remove path raises that kind only for
     // its own input checks (a malformed or branchless pin), which a retry repeats.
@@ -555,7 +600,7 @@ async function removeWorktreeFreeingBranch(
     const msg = removalErrorText(e, path);
     if (/close any program|in use|being used|invalid argument/i.test(msg)) {
       await new Promise((resolve) => setTimeout(resolve, 300));
-      return await attempt();
+      return forgetIfRemoved(await attempt());
     }
     throw e;
   }
@@ -767,31 +812,34 @@ const OP_IN_PROGRESS_ORDER: [
  *  too). Direct IPC reads, not `fetchQuery`: that joins a fetch already in
  *  flight, whose answer can predate this call. Out of reach: a bisect (op_state
  *  doesn't report it), op_state's quiet answer for an unresolvable git dir, and
- *  anything that changes between these reads and the removal. */
+ *  anything that changes between these reads and the removal. With no refusal
+ *  it reports the fresh entry's lock, which git's unforced remove refuses. */
 async function fireTimeWorktreeRefusal(
   repoPath: string,
   path: string,
   branch: string,
-): Promise<string | null> {
+): Promise<{ reason: string } | { reason: null; locked: boolean }> {
   let worktrees: UserWorktree[];
   try {
     worktrees = await listUserWorktrees(repoPath);
   } catch {
-    return CLEANUP_LIST_UNREADABLE_REASON;
+    return { reason: CLEANUP_LIST_UNREADABLE_REASON };
   }
   const target = normPath(path);
   const entry = worktrees.find((w) => normPath(w.path) === target);
-  if (!entry) return CLEANUP_WORKTREE_GONE_REASON;
+  if (!entry) return { reason: CLEANUP_WORKTREE_GONE_REASON };
   if (entry.isDetached || entry.branch !== branch)
-    return CLEANUP_BRANCH_CHANGED_REASON;
+    return { reason: CLEANUP_BRANCH_CHANGED_REASON };
   let op: RepoOpState;
   try {
     op = await gitOpState(path);
   } catch (e) {
-    return reasonFromError(e);
+    return { reason: reasonFromError(e) };
   }
   const busy = OP_IN_PROGRESS_ORDER.find(([flag]) => op[flag]);
-  return busy ? CLEANUP_OP_IN_PROGRESS_REASON[busy[1]] : null;
+  return busy
+    ? { reason: CLEANUP_OP_IN_PROGRESS_REASON[busy[1]] }
+    : { reason: null, locked: entry.isLocked };
 }
 
 /** The local-PR writes that move a branch inside the worktree holding it:
@@ -937,8 +985,12 @@ export async function removeWorktreeForCleanup(
   try {
     // The first await: every admission read and the mark above ran before it,
     // so a second call for this path in the same tick refuses off the mark.
-    const changed = await fireTimeWorktreeRefusal(repoPath, path, branch);
-    if (changed) return { ok: false, reason: changed };
+    const fresh = await fireTimeWorktreeRefusal(repoPath, path, branch);
+    if (fresh.reason !== null) return { ok: false, reason: fresh.reason };
+    const refusalExpected = await unforcedRemoveRefusalExpected(
+      path,
+      fresh.locked,
+    );
     // Again after the awaits: a write started during them moves the branch too.
     const lateWrite = pendingHolderWriteRefusal(queryClient, branch, path);
     if (lateWrite) return { ok: false, reason: lateWrite };
@@ -948,6 +1000,7 @@ export async function removeWorktreeForCleanup(
       path,
       then === "delete" ? branch : null,
       then === "delete" ? expectedTip : undefined,
+      !refusalExpected,
     );
     // Read before branchCleanup: it rides "sparedMoved", and under it nothing
     // was removed, so there is nothing to prune.

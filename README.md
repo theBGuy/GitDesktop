@@ -1262,8 +1262,9 @@ tested with opencode 2.2.0 to 2.3.2).
   session it runs *inside* the session's container; you pick which
   dev-server ports to publish *before* it starts, and can reconnect to or
   stop one that's still running. For a host session it's a shell in the
-  worktree. A hidden terminal keeps running, so a dev server you start
-  stays up.
+  worktree. The terminal keeps running, with its output, while you hide it
+  or switch to another session, tab or repository, so a dev server you
+  start stays up until you keep, discard or delete the session.
 - **Run a task several ways and keep the best**: fan one task out across 2–5
   arms (best-of-N), **each with its own agent, model, and effort**, so
   different providers (Claude, Codex, Copilot, opencode) attack it
@@ -1475,7 +1476,17 @@ review via its subscription login. The full list is under
   arguments per run**. Runs happen in an **interactive** in-app terminal in
   the repo's folder, so scripts that prompt you (a version to release, a
   yes/no) work and keep their colour; **Stop** kills the run and its child
-  processes, **Rerun** starts a fresh one. Pick the interpreter
+  processes, **Rerun** starts a fresh one. A run **keeps going while you
+  switch tabs or repositories**, one per folder (a linked worktree is a
+  folder of its own), and shows in the **Activity** bell's **In progress**
+  list with **Stop**; a click opens its folder on the **Tasks** tab, and a
+  run that finished while you were elsewhere stays listed until you see it
+  or dismiss it. Quitting or installing an update **asks first** while a
+  task runs, and removing or renaming a worktree, moving a repository folder
+  to the trash, or removing a submodule stops a task running inside it first
+  and names it in the dialog. When git would turn a removal down (uncommitted
+  changes, a lock), the task keeps running until you force the removal.
+  Pick the interpreter
   (**PowerShell**, **cmd**, **Git Bash**, **bash/sh/zsh**, **Node**,
   **Deno**, **Bun**, **Python**, or **Ruby**), with the editor showing
   **which it detected** on your machine (and where). Task definitions live

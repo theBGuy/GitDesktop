@@ -27,7 +27,7 @@ import {
   missingScriptCase,
 } from "@/lib/scripts/script-path";
 import { INTERPRETERS, type TaskDef } from "@/lib/scripts/types";
-import { useTaskRunStore } from "@/lib/stores/taskRun";
+import { runForFolder, useTaskRunStore } from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
 import { useRetained } from "@/lib/use-retained";
 
@@ -59,7 +59,11 @@ const MISSING_SCRIPT_COPY: Record<MissingScriptCase, string> = {
 export function TaskRunConfirm() {
   const repoPath = useUiStore((s) => s.repoPath);
   const pending = useTaskRunStore((s) => s.pending);
-  const activeRun = useTaskRunStore((s) => s.activeRun);
+  // The run a replace stops is the requesting folder's. Held through the fade:
+  // after "Stop & run" that folder's run IS the new task.
+  const stoppedName = useRetained(
+    useTaskRunStore((s) => runForFolder(s, pending?.folder ?? null)?.task.name),
+  );
   const confirmPending = useTaskRunStore((s) => s.confirmPending);
   const cancelPending = useTaskRunStore((s) => s.cancelPending);
   const { keys } = useTaskRepoKeys(repoPath);
@@ -175,8 +179,8 @@ export function TaskRunConfirm() {
           <DialogDescription>
             {replacing ? (
               <>
-                Stops “{activeRun?.task.name}” — still running — and runs “
-                {task?.name}” instead.
+                Stops “{stoppedName}” — still running — and runs “{task?.name}”
+                instead.
               </>
             ) : (
               <>

@@ -5,12 +5,21 @@ import {
 } from "@/features/sessions/persistence";
 import { type AgentSession, useSessionsStore } from "@/features/sessions/store";
 import {
+  endSessionShell,
+  forgetFolder,
+  releaseFolder,
+} from "@/features/terminal/session-shells";
+import {
   type AgentSessionArgs,
   type ReviewEvent,
   runAgentSession,
 } from "@/lib/ai/agent";
 import { cleanupContainerSandbox, stopTestContainer } from "@/lib/ai/sandbox";
-import { removeWorktree, type WorktreeRemoveOutcome } from "@/lib/git/worktree";
+import {
+  removeWorktree,
+  squashWorktree,
+  type WorktreeRemoveOutcome,
+} from "@/lib/git/worktree";
 import { toastError } from "@/lib/toast";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
@@ -47,6 +56,15 @@ vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   listWorktrees: vi.fn(async () => []),
   // "deleted" has no KEPT_BRANCH_NOTES entry, so the discard raises no toast.
   removeWorktree: vi.fn(async () => ({ branchCleanup: "deleted" })),
+  squashWorktree: vi.fn(async () => true),
+}));
+vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/terminal/session-shells")
+  >()),
+  endSessionShell: vi.fn(async () => undefined),
+  releaseFolder: vi.fn(async () => undefined),
+  forgetFolder: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
@@ -58,6 +76,17 @@ vi.mock("@/features/sessions/watching", () => ({
 }));
 
 const REPO = "C:/repo";
+const WT = "C:/wt/wt-1";
+const OUTCOME: WorktreeRemoveOutcome = {
+  branchCleanup: "deleted",
+  branchTip: "base",
+  branchKeptLocal: false,
+  branchUpstream: null,
+  tipMoved: null,
+};
+
+/** The order of the shell end, the folder release, the delete and the forget. */
+let log: string[] = [];
 
 interface Run {
   args: AgentSessionArgs;
@@ -89,6 +118,23 @@ beforeEach(() => {
   vi.mocked(stopTestContainer).mockClear();
   vi.mocked(removeTranscript).mockClear();
   vi.mocked(toastError).mockClear();
+  log = [];
+  vi.mocked(endSessionShell).mockReset();
+  vi.mocked(endSessionShell).mockImplementation(async (id) => {
+    log.push(`end:${id}`);
+  });
+  vi.mocked(releaseFolder).mockReset();
+  vi.mocked(releaseFolder).mockImplementation(async (folder) => {
+    log.push(`release:${folder}`);
+  });
+  vi.mocked(forgetFolder).mockReset();
+  vi.mocked(forgetFolder).mockImplementation(async (folder) => {
+    log.push(`forget:${folder}`);
+  });
+  vi.mocked(removeWorktree).mockImplementation(async () => {
+    log.push("removeWorktree");
+    return OUTCOME;
+  });
   vi.mocked(runAgentSession).mockImplementation(
     (args) =>
       new Promise<ReviewEvent | null>((resolve) => {
@@ -209,6 +255,193 @@ describe("sessions store: container sandbox cleanup", () => {
     await discarding;
     expect(vi.mocked(cleanupContainerSandbox).mock.calls).toEqual([
       [run.args.sessionId],
+    ]);
+  });
+});
+
+/** A finished session record, seeded straight into the store. */
+const seeded = (id: string, extra: Partial<AgentSession> = {}) =>
+  ({
+    id,
+    repoPath: REPO,
+    worktreePath: `C:/wt/${id}`,
+    branch: `gd/session/${id}`,
+    base: "base",
+    headHash: "base",
+    claudeSessionId: `cs-${id}`,
+    model: "",
+    effort: "",
+    isolation: "worktree",
+    agent: "opencode",
+    running: false,
+    kept: false,
+    turns: [],
+    ...extra,
+  }) satisfies AgentSession;
+
+function deferred() {
+  let resolve!: () => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+describe("sessions store: what runs in the worktree stops before it is deleted", () => {
+  it("discard ends the shell and releases the folder before the delete, then forgets", async () => {
+    await startAndFinish("worktree");
+    const gate = deferred();
+    vi.mocked(releaseFolder).mockImplementationOnce(async (folder) => {
+      log.push(`release:${folder}`);
+      await gate.promise;
+    });
+    const discarding = useSessionsStore.getState().discard("wt-1");
+    await tick();
+    expect(removeWorktree).not.toHaveBeenCalled();
+    expect(log).toEqual(["end:wt-1", `release:${WT}`]);
+    gate.resolve();
+    await discarding;
+    expect(log).toEqual([
+      "end:wt-1",
+      `release:${WT}`,
+      "removeWorktree",
+      `forget:${WT}`,
+    ]);
+    expect(find("wt-1")).toBeUndefined();
+  });
+
+  it("a container discard releases after the container stop", async () => {
+    await startAndFinish("container");
+    vi.mocked(stopTestContainer).mockImplementationOnce(async () => {
+      log.push("stopContainer");
+    });
+    await useSessionsStore.getState().discard("wt-1");
+    expect(log).toEqual([
+      "stopContainer",
+      "end:wt-1",
+      `release:${WT}`,
+      "removeWorktree",
+      `forget:${WT}`,
+    ]);
+  });
+
+  it("a rejected removal forgets nothing and keeps the session", async () => {
+    await startAndFinish("worktree");
+    const boom = new Error("the worktree is in use");
+    vi.mocked(removeWorktree).mockImplementationOnce(async () => {
+      log.push("removeWorktree");
+      throw boom;
+    });
+    await useSessionsStore.getState().discard("wt-1");
+    expect(log).toEqual(["end:wt-1", `release:${WT}`, "removeWorktree"]);
+    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(find("wt-1")).toBeDefined();
+    expect(useSessionsStore.getState().busyId).toBeNull();
+    expect(vi.mocked(toastError).mock.calls).toEqual([[boom]]);
+  });
+
+  it("a rejected release never deletes, forgets nothing and keeps the session", async () => {
+    await startAndFinish("worktree");
+    const boom = new Error("the task did not stop");
+    vi.mocked(releaseFolder).mockRejectedValueOnce(boom);
+    await useSessionsStore.getState().discard("wt-1");
+    expect(removeWorktree).not.toHaveBeenCalled();
+    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(find("wt-1")).toBeDefined();
+    expect(useSessionsStore.getState().busyId).toBeNull();
+    expect(vi.mocked(toastError).mock.calls).toEqual([[boom]]);
+  });
+
+  it("keep squashes, then ends the shell and releases before the delete, then forgets", async () => {
+    useSessionsStore.setState({
+      sessions: [seeded("k", { headHash: "head" })],
+    });
+    vi.mocked(squashWorktree).mockImplementationOnce(async () => {
+      log.push("squash");
+      return true;
+    });
+    await useSessionsStore.getState().keep("k", true);
+    expect(log).toEqual([
+      "squash",
+      "end:k",
+      "release:C:/wt/k",
+      "removeWorktree",
+      "forget:C:/wt/k",
+    ]);
+    expect(find("k")?.kept).toBe(true);
+  });
+
+  it("a failed squash leaves the shell running and the folder unreleased", async () => {
+    useSessionsStore.setState({
+      sessions: [seeded("k", { headHash: "head" })],
+    });
+    const boom = new Error("squash failed");
+    vi.mocked(squashWorktree).mockRejectedValueOnce(boom);
+    await useSessionsStore.getState().keep("k", true);
+    expect(log).toEqual([]);
+    expect(find("k")?.kept).toBe(false);
+    expect(vi.mocked(toastError).mock.calls).toEqual([[boom]]);
+  });
+
+  it("a rejected removal on keep forgets nothing", async () => {
+    useSessionsStore.setState({ sessions: [seeded("k")] });
+    vi.mocked(removeWorktree).mockImplementationOnce(async () => {
+      log.push("removeWorktree");
+      throw new Error("in use");
+    });
+    await useSessionsStore.getState().keep("k", false);
+    expect(log).toEqual(["end:k", "release:C:/wt/k", "removeWorktree"]);
+    expect(find("k")?.kept).toBe(false);
+    expect(useSessionsStore.getState().busyId).toBeNull();
+  });
+
+  it("deleting a kept session ends its shell without a release or a forget", () => {
+    useSessionsStore.setState({ sessions: [seeded("k", { kept: true })] });
+    useSessionsStore.getState().deleteSession("k");
+    expect(log).toEqual(["end:k"]);
+    expect(releaseFolder).not.toHaveBeenCalled();
+    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(find("k")).toBeUndefined();
+  });
+
+  it("a rejected shell end never surfaces from deleteSession", async () => {
+    useSessionsStore.setState({ sessions: [seeded("k", { kept: true })] });
+    vi.mocked(endSessionShell).mockRejectedValueOnce(new Error("gone"));
+    useSessionsStore.getState().deleteSession("k");
+    await tick();
+    expect(find("k")).toBeUndefined();
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("keepWinner's sibling discards each release their own worktree", async () => {
+    useSessionsStore.setState({
+      sessions: [
+        seeded("a", { ensembleId: "e" }),
+        seeded("b", { ensembleId: "e" }),
+        seeded("c", { ensembleId: "e" }),
+      ],
+    });
+    await useSessionsStore.getState().keepWinner("a", false);
+    expect(log).toEqual([
+      "end:a",
+      "release:C:/wt/a",
+      "removeWorktree",
+      "forget:C:/wt/a",
+      "end:b",
+      "release:C:/wt/b",
+      "removeWorktree",
+      "forget:C:/wt/b",
+      "end:c",
+      "release:C:/wt/c",
+      "removeWorktree",
+      "forget:C:/wt/c",
+    ]);
+    expect(useSessionsStore.getState().sessions.map((s) => s.id)).toEqual([
+      "a",
     ]);
   });
 });

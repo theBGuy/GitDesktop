@@ -3,10 +3,16 @@ import {
   TerminalWindowIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useLayoutEffect, useState } from "react";
 import { LazyPanelFallback } from "@/components/lazy-panel-fallback";
 import { Button } from "@/components/ui/button";
 import type { AgentSession } from "@/features/sessions/store";
+import {
+  consumeShellFocusRequest,
+  shellPtyId,
+  type TerminalLaunch,
+} from "./session-shells";
+import { requestTerminalFocus } from "./sessions";
 
 // Lazy-load the terminal so xterm.js and its CSS stay off the startup bundle and
 // load only the first time a session actually opens a shell. TerminalDock itself
@@ -21,21 +27,14 @@ let lastHeight = 260;
 const MIN_HEIGHT = 120;
 const MAX_HEIGHT = 640;
 
-/** The launch the dock should render: which ports to publish (container only) and a
- *  `token` that, when bumped, remounts the terminal for a fresh shell / reconnect.
- *  `null` means nothing has been launched yet, so the dock renders nothing. */
-export type TerminalLaunch = { ports: string[]; token: number };
-
 /**
  * The integrated-terminal bottom dock for a session — a resizable, collapsible
- * panel that holds one {@link Terminal}. It's a *controlled* renderer: the parent
- * owns the launch (a host shell launches immediately; a container shell launches
- * from the Terminal button's port popover, so ports are chosen before the
- * container spins up) and the open/collapse state. Once launched the terminal
- * stays **mounted** and is merely collapsed to height 0 when hidden, so a
- * long-running command (a dev server) survives toggling the dock. `onRestart`
- * re-runs the shell (reconnecting into a still-up container); `onStop` tears the
- * container down (container sessions only).
+ * panel that shows the session's shell (session-shells.ts) in one
+ * {@link Terminal}. It's a *controlled* renderer: the parent owns the launch and
+ * the open/collapse state. A collapsed dock keeps its view mounted at height 0,
+ * so closing it never unmounts a focused control. `onRestart` re-runs the shell
+ * (reconnecting into a still-up container); `onStop` tears the container down
+ * (container sessions only).
  */
 export function TerminalDock({
   session,
@@ -53,6 +52,16 @@ export function TerminalDock({
   onStop: () => void;
 }) {
   const [height, setHeight] = useState(lastHeight);
+  const token = launch?.token;
+
+  // Focus only for a gesture's mark (launch, restart, closed→open), after the
+  // commit that opened the dock or mounted the new shell's view; a mount, a
+  // re-key or an `<Activity>` show finds no mark and leaves focus alone.
+  useLayoutEffect(() => {
+    if (token === undefined || !open) return;
+    if (!consumeShellFocusRequest(session.id)) return;
+    requestTerminalFocus(shellPtyId(session.id, token));
+  }, [session.id, token, open]);
 
   // Nothing launched yet → render nothing (the parent's port popover gates a
   // container launch; a host launch is immediate).
@@ -80,7 +89,7 @@ export function TerminalDock({
     window.addEventListener("mouseup", onUp);
   };
 
-  const termKey = `${session.id}:${launch.token}`;
+  const termKey = shellPtyId(session.id, launch.token);
 
   return (
     <div
@@ -151,10 +160,7 @@ export function TerminalDock({
       >
         <Terminal
           key={termKey}
-          ptyId={termKey}
-          kind={isContainer ? "container" : "host"}
-          cwd={session.worktreePath}
-          ports={launch.ports}
+          sessionId={termKey}
           className="min-h-0 flex-1 px-1 pb-1"
         />
       </Suspense>
