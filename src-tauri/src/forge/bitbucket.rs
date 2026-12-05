@@ -36,7 +36,8 @@ use crate::forge::model::{
     ForgeTimelineEventOut, ForgeUserList, ForgeUserRef, Implemented, Provider,
 };
 use crate::forge::my_work::{
-    merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MyWorkPage, MY_WORK_LIMIT,
+    merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MyWorkPage, MyWorkReviewState,
+    MY_WORK_LIMIT,
 };
 use crate::forge::Forge;
 use crate::forge::{
@@ -699,11 +700,47 @@ fn my_work_query(uuid: &str) -> String {
     format!("state=\"OPEN\" AND (author.uuid=\"{uuid}\" OR reviewers.uuid=\"{uuid}\")")
 }
 
+fn my_work_list_path(ws: &str, slug: &str, q_enc: &str) -> String {
+    format!(
+        "repositories/{}/{}/pullrequests?q={q_enc}&sort=-updated_on&pagelen={BB_MY_WORK_PAGELEN}&fields=%2Bvalues.participants",
+        encode_query_value(ws),
+        encode_query_value(slug),
+    )
+}
+
+fn my_work_review_state(raw: &serde_json::Value, uuid: &str) -> MyWorkReviewState {
+    use serde_json::Value;
+    if raw.pointer("/author/uuid").and_then(Value::as_str) == Some(uuid) {
+        return MyWorkReviewState::None;
+    }
+    let Some(participants) = raw["participants"].as_array() else {
+        return MyWorkReviewState::Unknown;
+    };
+    let Some(reviewer) = participants.iter().find(|entry| {
+        entry["role"] == "REVIEWER"
+            && entry.pointer("/user/uuid").and_then(Value::as_str) == Some(uuid)
+    }) else {
+        return MyWorkReviewState::Unknown;
+    };
+    if reviewer["approved"] == true
+        || matches!(
+            reviewer["state"].as_str(),
+            Some("approved" | "changes_requested")
+        )
+    {
+        MyWorkReviewState::Reviewed
+    } else if reviewer.get("state") == Some(&Value::Null) && reviewer["approved"] == false {
+        MyWorkReviewState::Requested
+    } else {
+        MyWorkReviewState::Unknown
+    }
+}
+
 /// Narrow one raw PR element to a wire item, or `None` when it can't address
 /// anything — a record without id, title, web link, or a splittable
 /// `workspace/slug` has no usable link, so it is skipped rather than sinking the
 /// repo's leg.
-fn my_work_item_from_value(raw: &serde_json::Value) -> Option<MyWorkItem> {
+fn my_work_item_from_value(raw: &serde_json::Value, uuid: &str) -> Option<MyWorkItem> {
     use serde_json::Value;
     let number = raw.get("id").and_then(Value::as_u64)?;
     let title = raw
@@ -737,6 +774,7 @@ fn my_work_item_from_value(raw: &serde_json::Value) -> Option<MyWorkItem> {
         // Bitbucket Cloud's native issue tracker is deleted platform-wide, so
         // every item this arm can produce is a pull request.
         is_pull_request: true,
+        review_state: my_work_review_state(raw, uuid),
         is_draft: raw.get("draft").and_then(Value::as_bool).unwrap_or(false),
         repo_full_name,
         repo_owner,
@@ -824,11 +862,7 @@ pub async fn bitbucket_my_work(repo_paths: Vec<String>) -> AppResult<MyWorkPage>
             async move {
                 // `sort=-updated_on` pins the ordering the page cap depends on rather
                 // than trusting the endpoint's default, exactly as `poll_prs` does.
-                let path = format!(
-                    "repositories/{}/{}/pullrequests?q={q_enc}&sort=-updated_on&pagelen={BB_MY_WORK_PAGELEN}",
-                    encode_query_value(ws),
-                    encode_query_value(slug),
-                );
+                let path = my_work_list_path(ws, slug, q_enc);
                 http::bb_get_json::<BbPage<serde_json::Value>>(
                     creds,
                     &path,
@@ -842,7 +876,7 @@ pub async fn bitbucket_my_work(repo_paths: Vec<String>) -> AppResult<MyWorkPage>
         pages.extend(fetched);
     }
 
-    my_work_column(pages)
+    my_work_column(&uuid, pages)
 }
 
 /// Fold the per-repo pages into the column's one answer. Pure, so the branches
@@ -852,7 +886,10 @@ pub async fn bitbucket_my_work(repo_paths: Vec<String>) -> AppResult<MyWorkPage>
 /// the loss: without the `truncated` mark, one 404 beside one empty-but-healthy
 /// repo would render as a confident "nothing involves you". Mirrors the GitLab
 /// arm's host fold — same meaning, one rung down (repo rather than host).
-fn my_work_column(pages: Vec<AppResult<BbPage<serde_json::Value>>>) -> AppResult<MyWorkPage> {
+fn my_work_column(
+    uuid: &str,
+    pages: Vec<AppResult<BbPage<serde_json::Value>>>,
+) -> AppResult<MyWorkPage> {
     let mut legs: Vec<MyWorkLeg> = Vec::new();
     let mut any_ok = false;
     let mut last_err: Option<AppError> = None;
@@ -864,7 +901,7 @@ fn my_work_column(pages: Vec<AppResult<BbPage<serde_json::Value>>>) -> AppResult
                     items: page
                         .values
                         .iter()
-                        .filter_map(my_work_item_from_value)
+                        .filter_map(|row| my_work_item_from_value(row, uuid))
                         .collect(),
                     // One page only, so a `next` is this repo's own truncation.
                     capped: page.next.is_some(),
@@ -7281,11 +7318,91 @@ pub async fn fork_activity(repo_path: &str) -> AppResult<ForgeForkActivity> {
 
 #[cfg(test)]
 mod my_work_tests {
-    use super::{my_work_column, my_work_item_from_value, my_work_query, BbPage};
+    use super::{
+        my_work_column, my_work_item_from_value, my_work_list_path, my_work_query,
+        my_work_review_state, BbPage, MyWorkReviewState,
+    };
     use crate::error::AppError;
     use crate::forge::encode_query_value;
     use crate::forge::model::Provider;
     use serde_json::json;
+
+    const VIEWER: &str = "{1a2b-3c4d}";
+
+    #[test]
+    fn list_path_expands_participants_and_keeps_the_open_pr_query() {
+        let query = encode_query_value(&my_work_query(VIEWER));
+        let path = my_work_list_path("acme", "tools", &query);
+        assert_eq!(path, "repositories/acme/tools/pullrequests?q=state%3D%22OPEN%22%20AND%20%28author.uuid%3D%22%7B1a2b-3c4d%7D%22%20OR%20reviewers.uuid%3D%22%7B1a2b-3c4d%7D%22%29&sort=-updated_on&pagelen=50&fields=%2Bvalues.participants");
+        assert!(!path.contains('+'));
+    }
+
+    fn participant(
+        uuid: &str,
+        role: &str,
+        approved: bool,
+        state: Option<&str>,
+    ) -> serde_json::Value {
+        json!({"type":"participant", "user":{"uuid":uuid}, "role":role,
+               "approved":approved, "state":state, "participated_on":null})
+    }
+
+    #[test]
+    fn own_pull_request_has_no_review_relation_even_with_a_verdict() {
+        let raw = json!({"author":{"uuid":VIEWER}, "participants":[participant(VIEWER, "REVIEWER", true, Some("approved"))]});
+        assert_eq!(my_work_review_state(&raw, VIEWER), MyWorkReviewState::None);
+    }
+
+    #[test]
+    fn missing_or_unusable_participants_leave_the_review_unknown() {
+        for raw in [
+            json!({}),
+            json!({"participants":null}),
+            json!({"participants":{}}),
+            json!({"participants":[]}),
+            json!({"participants":[participant(VIEWER, "PARTICIPANT", true, Some("approved"))]}),
+        ] {
+            assert_eq!(
+                my_work_review_state(&raw, VIEWER),
+                MyWorkReviewState::Unknown,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_viewers_reviewer_verdict_counts_and_a_reset_requests_review_again() {
+        for (approved, state, expected) in [
+            (true, None, MyWorkReviewState::Reviewed),
+            (false, Some("approved"), MyWorkReviewState::Reviewed),
+            (
+                false,
+                Some("changes_requested"),
+                MyWorkReviewState::Reviewed,
+            ),
+            (false, None, MyWorkReviewState::Requested),
+            (false, Some("future_state"), MyWorkReviewState::Unknown),
+        ] {
+            let raw = json!({"participants":[
+                participant("{other}", "REVIEWER", true, Some("approved")),
+                participant(VIEWER, "REVIEWER", approved, state)
+            ]});
+            assert_eq!(my_work_review_state(&raw, VIEWER), expected, "{raw}");
+        }
+        let mut reviewer = json!({"user":{"uuid":VIEWER},"role":"REVIEWER"});
+        let state = |entry: &serde_json::Value| {
+            my_work_review_state(&json!({"participants":[entry]}), VIEWER)
+        };
+        assert_eq!(state(&reviewer), MyWorkReviewState::Unknown);
+        reviewer["state"] = json!(null);
+        assert_eq!(state(&reviewer), MyWorkReviewState::Unknown);
+        reviewer.as_object_mut().unwrap().remove("state");
+        reviewer["approved"] = json!(false);
+        assert_eq!(state(&reviewer), MyWorkReviewState::Unknown);
+        reviewer["state"] = json!(null);
+        reviewer["approved"] = json!("false");
+        assert_eq!(state(&reviewer), MyWorkReviewState::Unknown);
+    }
 
     /// One repo's page carrying `count` addressable PRs, and whether Bitbucket
     /// offered a `next` (this repo's own cap).
@@ -7314,10 +7431,13 @@ mod my_work_tests {
     /// as a confident "nothing involves you" about a repo it never managed to ask.
     #[test]
     fn a_failed_repo_cannot_leave_an_empty_page_claiming_to_be_complete() {
-        let page = my_work_column(vec![
-            Ok(repo_page(0, 0, false)),
-            Err(AppError::Bitbucket("404 repository not found".into())),
-        ])
+        let page = my_work_column(
+            VIEWER,
+            vec![
+                Ok(repo_page(0, 0, false)),
+                Err(AppError::Bitbucket("404 repository not found".into())),
+            ],
+        )
         .expect("one healthy repo still answers");
         assert!(page.items.is_empty());
         assert!(
@@ -7330,20 +7450,26 @@ mod my_work_tests {
     /// loss is now visible.
     #[test]
     fn a_failed_repo_keeps_the_others_and_marks_the_page_truncated() {
-        let page = my_work_column(vec![
-            Ok(repo_page(1, 2, false)),
-            Err(AppError::Bitbucket("boom".into())),
-            Ok(repo_page(10, 1, false)),
-        ])
+        let page = my_work_column(
+            VIEWER,
+            vec![
+                Ok(repo_page(1, 2, false)),
+                Err(AppError::Bitbucket("boom".into())),
+                Ok(repo_page(10, 1, false)),
+            ],
+        )
         .expect("healthy repos still answer");
         assert_eq!(page.items.len(), 3, "one repo failing never sinks the rest");
         assert!(page.truncated);
 
         // Order-independent: the failure arriving first changes nothing.
-        let page = my_work_column(vec![
-            Err(AppError::Bitbucket("boom".into())),
-            Ok(repo_page(1, 2, false)),
-        ])
+        let page = my_work_column(
+            VIEWER,
+            vec![
+                Err(AppError::Bitbucket("boom".into())),
+                Ok(repo_page(1, 2, false)),
+            ],
+        )
         .expect("healthy repo still answers");
         assert_eq!(page.items.len(), 2);
         assert!(page.truncated);
@@ -7353,16 +7479,16 @@ mod my_work_tests {
     /// a repo at its own `next` cap still reports truncation on its own.
     #[test]
     fn all_repos_healthy_leaves_the_page_untruncated() {
-        let clean = my_work_column(vec![
-            Ok(repo_page(1, 2, false)),
-            Ok(repo_page(10, 1, false)),
-        ])
+        let clean = my_work_column(
+            VIEWER,
+            vec![Ok(repo_page(1, 2, false)), Ok(repo_page(10, 1, false))],
+        )
         .expect("healthy");
         assert_eq!(clean.items.len(), 3);
         assert!(!clean.truncated, "nothing was lost and nothing was capped");
 
         // A `next` on any repo is that repo's own cap — unchanged by this fold.
-        let capped = my_work_column(vec![Ok(repo_page(1, 2, true))]).expect("healthy");
+        let capped = my_work_column(VIEWER, vec![Ok(repo_page(1, 2, true))]).expect("healthy");
         assert!(capped.truncated);
     }
 
@@ -7370,10 +7496,13 @@ mod my_work_tests {
     /// the best-effort contract's other half, deliberately untouched.
     #[test]
     fn every_repo_failing_is_still_an_error() {
-        let all_failed = my_work_column(vec![
-            Err(AppError::Bitbucket("first".into())),
-            Err(AppError::Bitbucket("second".into())),
-        ]);
+        let all_failed = my_work_column(
+            VIEWER,
+            vec![
+                Err(AppError::Bitbucket("first".into())),
+                Err(AppError::Bitbucket("second".into())),
+            ],
+        );
         assert!(
             matches!(all_failed, Err(AppError::Bitbucket(ref m)) if m == "second"),
             "no repo answered → surface the failure, got {all_failed:?}",
@@ -7421,7 +7550,8 @@ mod my_work_tests {
                             "repository": {"full_name": "acme/tools"}},
             "links": {"html": {"href": "https://bitbucket.org/acme/tools/pull-requests/17"}}
         });
-        let item = my_work_item_from_value(&raw).expect("maps");
+        let item = my_work_item_from_value(&raw, VIEWER).expect("maps");
+        assert_eq!(item.review_state, MyWorkReviewState::None);
         assert_eq!(item.provider, Provider::Bitbucket);
         assert_eq!(item.number, 17);
         assert!(item.is_pull_request, "Cloud has no native issues left");
@@ -7441,7 +7571,11 @@ mod my_work_tests {
         assert_eq!(item.author_login.as_deref(), Some("octo-cat"));
 
         raw["draft"] = json!(true);
-        assert!(my_work_item_from_value(&raw).expect("maps draft").is_draft);
+        assert!(
+            my_work_item_from_value(&raw, VIEWER)
+                .expect("maps draft")
+                .is_draft
+        );
     }
 
     #[test]
@@ -7457,7 +7591,7 @@ mod my_work_tests {
             }
             v
         };
-        assert!(my_work_item_from_value(&base(json!({}))).is_some());
+        assert!(my_work_item_from_value(&base(json!({})), VIEWER).is_some());
         for bad in [
             base(json!({"id": null})),
             base(json!({"title": ""})),
@@ -7469,13 +7603,13 @@ mod my_work_tests {
             base(json!({"destination": {"repository": {"full_name": "/slug"}}})),
         ] {
             assert!(
-                my_work_item_from_value(&bad).is_none(),
+                my_work_item_from_value(&bad, VIEWER).is_none(),
                 "should have skipped {bad}"
             );
         }
         // A missing author is absence, not a fabricated login.
         assert_eq!(
-            my_work_item_from_value(&base(json!({})))
+            my_work_item_from_value(&base(json!({})), VIEWER)
                 .unwrap()
                 .author_login,
             None
@@ -8316,7 +8450,7 @@ mod tests {
             format!("Couldn't read the pipeline settings from Bitbucket.\ncould not parse Bitbucket pipelines config: {detail}"),
         );
         assert_eq!(
-            my_work_column(vec![]).err().unwrap().to_string(),
+            my_work_column("{viewer}", vec![]).err().unwrap().to_string(),
             "Couldn't read your pull requests from Bitbucket.\ncould not read your Bitbucket pull requests",
         );
     }

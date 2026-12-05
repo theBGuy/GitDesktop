@@ -97,6 +97,20 @@ export interface ForgeProviderFeatures {
   implemented: ForgeImplemented;
 }
 
+/** The signed-in user's review relation to one My work item, as its forge
+ *  reported it. "notRequested" means it is not waiting on you but the forge
+ *  could not say whether you reviewed it; "unknown" means the forge could not
+ *  say at all. Never read either as "none". "pending" means the answer rides
+ *  the separate reviews read (`forge_my_work_reviews`), which has not been
+ *  applied yet. */
+export type MyWorkReviewState =
+  | "none"
+  | "requested"
+  | "reviewed"
+  | "notRequested"
+  | "unknown"
+  | "pending";
+
 /** One row of the cross-repo work inbox: the wire shape of `forge_my_work`.
  *  Items come from the provider, not a local repo, so each carries its own
  *  `host` + `repoFullName` — the only identity a row has to navigate by. */
@@ -117,6 +131,11 @@ export interface MyWorkItem {
    *  list, so the item carries its own provider rather than inheriting the
    *  screen's — it drives the row glyph and the per-row open/link copy. */
   provider: ForgeProvider;
+  /** "none" for an issue, and for a pull request you don't review, your own
+   *  usually included: your own reads "notRequested" when GitHub's reviewed-by
+   *  search failed or was capped, and "unknown" when its review-requested
+   *  search was capped. */
+  reviewState: MyWorkReviewState;
 }
 
 /** One page of the work inbox. `truncated` is true when a search leg hit its
@@ -126,7 +145,48 @@ export interface MyWorkItem {
 export interface MyWorkPage {
   items: MyWorkItem[];
   truncated: boolean;
+  /** What the review overlay needs that no row carries. Optional and
+   *  untrusted: an absent seed, or one that isn't an object, reads as the
+   *  all-empty seed, and `seedOf` (mywork-utils.ts) reads the rest field by
+   *  field. */
+  reviewSeed?: MyWorkReviewSeed | null;
 }
+
+/** Page-level facts the review overlay reads. GitHub fills the first four,
+ *  GitLab the last two; every list is sorted and deduped. */
+export interface MyWorkReviewSeed {
+  /** GitHub's review-requested search capped or held a URL-less hit. */
+  requestedIncomplete: boolean;
+  /** Review-requested URLs with no row on this page. */
+  requestedHiddenUrls: string[];
+  /** `truncated` is true ONLY because of `requestedHiddenUrls`. */
+  requestedHiddenOnlyCause: boolean;
+  /** URLs of required-search rows the page cut dropped. */
+  cutUrls: string[];
+  /** GitLab pending merge requests whose REST reviewer list is readable and
+   *  names someone else only (or no one). */
+  reviewerClearUrls: string[];
+  /** Per GitLab host, in host order, the pending rows that host produced. */
+  pendingHosts: { host: string; urls: string[] }[];
+}
+
+/** The optional review read's answer (`forge_my_work_reviews`), tagged by
+ *  provider. A GitLab host whose read failed carries `states: null`. */
+export type MyWorkReviews =
+  | {
+      provider: "github";
+      urls: string[];
+      incomplete: boolean;
+      rows: MyWorkItem[];
+      limit: number;
+    }
+  | {
+      provider: "gitlab";
+      hosts: {
+        host: string;
+        states: Record<string, MyWorkReviewState> | null;
+      }[];
+    };
 
 /** Which forges the work inbox can fetch from right now — one flag per provider,
  *  so a provider the user isn't signed in to is never asked and never contributes

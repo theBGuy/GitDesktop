@@ -6,7 +6,7 @@
 //! [`MyWorkLeg`]s and [`merge_legs`] folds them into the single wire page. Item
 //! shapes are neutral so the frontend renders one row type whatever answered.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
@@ -15,13 +15,43 @@ use crate::forge::model::Provider;
 
 /// The whole page this surface fetches, after the merge. There is no pagination,
 /// so this is also the point where the inbox truncates — the wire envelope's
-/// `truncated` flag reports that to the frontend, so the number itself is not
-/// mirrored there and can change on its own.
+/// `truncated` flag reports that to the frontend. GitHub sends the limit with its review
+/// facts so the overlay uses the same cut and the number can change on its own.
 ///
 /// Per-leg caps: GitLab reports `capped` when a leg fills its 100-item page,
 /// Bitbucket from its 50-item page's `next` link; GitHub asks for exactly this
 /// number — its argv test pins the two together — and reports `capped` against it.
 pub const MY_WORK_LIMIT: usize = 200;
+
+/// The signed-in user's review relation to one inbox item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MyWorkReviewState {
+    /// An issue or a pull request with no review relation. The user's own GitHub PR
+    /// can carry `NotRequested` if the reviewed-by search failed or capped, or
+    /// `Unknown` if the review-requested search capped, or `Pending` until reviews arrive.
+    None,
+    /// The forge lists the user as a requested reviewer: on GitHub in the
+    /// review-requested search, directly or through a team, a re-request after a
+    /// review included; on GitLab with a review state of unreviewed, review started
+    /// or unapproved; on Bitbucket as a reviewer entry with no verdict.
+    Requested,
+    /// The user reviewed it and no newer request is waiting on them.
+    Reviewed,
+    /// Not awaiting the user's review; whether they reviewed it is unknown.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the frontend resolves this wire state after the GitHub reviews read"
+        )
+    )]
+    NotRequested,
+    /// The forge could not say. Never a default for the other states.
+    Unknown,
+    /// The optional read can still determine this pull or merge request's review state.
+    Pending,
+}
 
 /// One open pull/merge request or issue in the inbox, flattened for the frontend.
 #[derive(Debug, Clone, Serialize)]
@@ -35,6 +65,7 @@ pub struct MyWorkItem {
     pub number: u64,
     pub title: String,
     pub is_pull_request: bool,
+    pub review_state: MyWorkReviewState,
     /// Always false for issues.
     pub is_draft: bool,
     /// The repo's full path as its provider spells it. On GitHub and Bitbucket
@@ -60,6 +91,54 @@ pub struct MyWorkItem {
     pub author_login: Option<String>,
 }
 
+/// Phase-1 facts the review overlay needs and no row carries. Every URL list is sorted and deduped.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyWorkReviewSeed {
+    pub requested_incomplete: bool,
+    pub requested_hidden_urls: Vec<String>,
+    pub requested_hidden_only_cause: bool,
+    pub cut_urls: Vec<String>,
+    pub reviewer_clear_urls: Vec<String>,
+    pub pending_hosts: Vec<MyWorkPendingHost>,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyWorkPendingHost {
+    pub host: String,
+    pub urls: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "provider", rename_all = "lowercase")]
+pub enum MyWorkReviews {
+    Github(GithubMyWorkReviews),
+    Gitlab(GitlabMyWorkReviews),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubMyWorkReviews {
+    pub urls: Vec<String>,
+    pub incomplete: bool,
+    pub rows: Vec<MyWorkItem>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitlabMyWorkReviews {
+    pub hosts: Vec<GitlabHostReviews>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitlabHostReviews {
+    pub host: String,
+    pub states: Option<BTreeMap<String, MyWorkReviewState>>,
+}
+
 /// One page of the inbox, and whether anything was left off it.
 ///
 /// `truncated` means "items may be missing", NOT "the page is full" — so it can
@@ -74,6 +153,7 @@ pub struct MyWorkItem {
 pub struct MyWorkPage {
     pub items: Vec<MyWorkItem>,
     pub truncated: bool,
+    pub review_seed: MyWorkReviewSeed,
 }
 
 /// One producer's parsed result: its wire items, plus whether that producer hit
@@ -93,6 +173,7 @@ impl MyWorkPage {
         Self {
             items: Vec::new(),
             truncated: false,
+            review_seed: MyWorkReviewSeed::default(),
         }
     }
 }
@@ -175,12 +256,49 @@ pub fn merge_legs(legs: Vec<MyWorkLeg>, limit: usize) -> MyWorkPage {
     MyWorkPage {
         items: merged,
         truncated,
+        review_seed: MyWorkReviewSeed::default(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod projections {
+    use super::*;
+    use serde_json::{json, Value};
+
+    pub fn rows(items: &[MyWorkItem]) -> Vec<Value> {
+        items
+            .iter()
+            .map(|i| json!([i.url, i.is_pull_request, i.updated_at, i.review_state]))
+            .collect()
+    }
+
+    pub fn page(page: &MyWorkPage) -> Value {
+        json!({"rows":rows(&page.items), "truncated":page.truncated, "seed":page.review_seed})
+    }
+
+    pub fn final_page(page: &MyWorkPage) -> Value {
+        let rows: Vec<_> = page
+            .items
+            .iter()
+            .map(|i| json!([i.url, i.review_state]))
+            .collect();
+        json!({"rows":rows,"truncated":page.truncated})
+    }
+
+    pub fn check(case: &str, part: &str, actual: Value, literal: &str) {
+        assert_eq!(
+            actual,
+            serde_json::from_str::<Value>(literal).unwrap(),
+            "{case}:{part}"
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MY_WORK_LIMIT};
+    use super::{
+        merge_legs, normalize_updated_at, MyWorkItem, MyWorkLeg, MyWorkReviewState, MY_WORK_LIMIT,
+    };
     use crate::forge::model::Provider;
     use serde_json::json;
 
@@ -190,6 +308,7 @@ mod tests {
             number,
             title: "t".into(),
             is_pull_request: true,
+            review_state: MyWorkReviewState::None,
             is_draft: false,
             repo_full_name: "group/proj".into(),
             repo_owner: "group".into(),
@@ -238,11 +357,27 @@ mod tests {
                 "repoFullName",
                 "repoName",
                 "repoOwner",
+                "reviewState",
                 "title",
                 "updatedAt",
                 "url",
             ]
         );
+        assert!(wire.get("review_state").is_none());
+        assert_eq!(wire["reviewState"], "none");
+        for (state, expected) in [
+            (MyWorkReviewState::None, "none"),
+            (MyWorkReviewState::Requested, "requested"),
+            (MyWorkReviewState::Reviewed, "reviewed"),
+            (MyWorkReviewState::NotRequested, "notRequested"),
+            (MyWorkReviewState::Unknown, "unknown"),
+            (MyWorkReviewState::Pending, "pending"),
+        ] {
+            let tag = serde_json::to_value(state).unwrap();
+            assert_eq!(tag, expected);
+            assert_ne!(tag, "notrequested");
+            assert_ne!(tag, "not_requested");
+        }
         // The provider tag the frontend keys its badge and head-ref dispatch on.
         assert_eq!(wire.get("provider"), Some(&json!("gitlab")));
         assert_eq!(
@@ -252,6 +387,49 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Provider::GitHub).unwrap(),
             json!("github")
+        );
+    }
+
+    #[test]
+    fn review_facts_and_seed_serialize_with_exact_wire_keys() {
+        use super::*;
+        let seed = MyWorkReviewSeed {
+            pending_hosts: vec![MyWorkPendingHost {
+                host: "gl".into(),
+                urls: vec![],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(seed).unwrap(),
+            json!({
+                "requestedIncomplete":false, "requestedHiddenUrls":[], "requestedHiddenOnlyCause":false,
+                "cutUrls":[], "reviewerClearUrls":[], "pendingHosts":[{"host":"gl","urls":[]}]
+            })
+        );
+        let github = MyWorkReviews::Github(GithubMyWorkReviews {
+            urls: vec![],
+            incomplete: false,
+            rows: vec![],
+            limit: MY_WORK_LIMIT,
+        });
+        assert_eq!(
+            serde_json::to_value(github).unwrap(),
+            json!({
+                "provider":"github","urls":[],"incomplete":false,"rows":[],"limit":200
+            })
+        );
+        let gitlab = MyWorkReviews::Gitlab(GitlabMyWorkReviews {
+            hosts: vec![GitlabHostReviews {
+                host: "gl".into(),
+                states: None,
+            }],
+        });
+        assert_eq!(
+            serde_json::to_value(gitlab).unwrap(),
+            json!({
+                "provider":"gitlab","hosts":[{"host":"gl","states":null}]
+            })
         );
     }
 

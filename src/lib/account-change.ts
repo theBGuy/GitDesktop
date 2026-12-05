@@ -2,7 +2,9 @@
  * The account-change reset: forge query caches carry no account axis, so when a
  * forge-status read reports a different signed-in login on a host, every cached
  * forge read is reset before it can repaint the previous account's view
- * (viewer-relative fields, my-work, boards' permissions).
+ * (viewer-relative fields, boards' permissions). The work inbox is the
+ * exception: its page and review keys carry an account generation instead
+ * (below).
  *
  * Import-free at runtime on purpose (types only, erased): query-client.ts wires it
  * at construction, and `scripts/account-change.test.mjs` loads it straight from
@@ -28,7 +30,8 @@ export function loginChange(
 
 /** Top-level key roots whose reads answer as the signed-in forge account. A
  *  POSITIVE scope, so app-global reads that never touch the forge (the update
- *  check's cached handle, pollers, AI model lists, public web reads) stay put. */
+ *  check's cached handle, pollers, AI model lists, public web reads) stay put.
+ *  The work inbox's root is absent: the inbox isolates accounts by generation. */
 export const FORGE_ROOTS: ReadonlySet<string> = new Set([
   "repo",
   "gh-accounts",
@@ -39,7 +42,6 @@ export const FORGE_ROOTS: ReadonlySet<string> = new Set([
   "accounts-health",
   "forge-repos",
   "forge-owned-namespaces",
-  "forge-my-work",
   "forge-starred",
   "forge-search",
   "forge-readme",
@@ -52,6 +54,31 @@ export const FORGE_ROOTS: ReadonlySet<string> = new Set([
   "bot-avatar",
   "commit-author-avatars",
 ]);
+
+let myWorkGen = 0;
+const myWorkGenListeners = new Set<() => void>();
+
+/** The work inbox's account generation. Every inbox page and review key carries
+ *  it (the sources probe's key does not), and a route that changes the
+ *  signed-in account bumps it once that change has succeeded, so a read
+ *  answered for the previous account lands under a key no observer shows. A
+ *  reset cannot stand in for it: a fetch that has already resolved still writes
+ *  its result afterwards. */
+export function myWorkGeneration(): number {
+  return myWorkGen;
+}
+
+export function subscribeMyWorkGeneration(listener: () => void): () => void {
+  myWorkGenListeners.add(listener);
+  return () => {
+    myWorkGenListeners.delete(listener);
+  };
+}
+
+export function bumpMyWorkGeneration(): void {
+  myWorkGen += 1;
+  for (const listener of [...myWorkGenListeners]) listener();
+}
 
 /** The slice of a react-query `Query` the reset predicate reads. */
 export type ResetCandidate = {
@@ -97,8 +124,8 @@ function isForgeStatusKey(key: readonly unknown[]): boolean {
   return key.length === 3 && key[0] === "repo" && key[2] === "forge-status";
 }
 
-/** Watches every forge-status success and resets the forge caches when a host's
- *  login changes. `invalidateKeys` names the account-dependent "always" reads the
+/** Watches every forge-status success and, when a host's login changes, resets
+ *  the forge caches and bumps the inbox's generation. `invalidateKeys` names the account-dependent "always" reads the
  *  predicate skips, refreshed after the reset. */
 export function installAccountChangeReset(
   client: AccountChangeClient,
@@ -123,6 +150,7 @@ export function installAccountChangeReset(
     baseline.set(host, next);
     if (verdict !== "reset") return;
     void client.resetQueries({ predicate: shouldResetOnAccountChange });
+    bumpMyWorkGeneration();
     for (const queryKey of invalidateKeys)
       void client.invalidateQueries({ queryKey });
   });

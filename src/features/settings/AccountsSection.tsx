@@ -19,13 +19,13 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { calendarDaysUntil } from "@/features/accounts/expiry";
+import { bumpMyWorkGeneration } from "@/lib/account-change";
 import { copyText } from "@/lib/clipboard";
 import { presentError } from "@/lib/error-summary";
 import { useAppForm } from "@/lib/form";
 import { forgeBbClearAccount, forgeBbSetAccount } from "@/lib/git/api";
 import {
   MY_WORK_SOURCES_KEY,
-  myWorkPageKey,
   useAccountsHealth,
   useBbAccount,
   useClearGitlabReviewToken,
@@ -718,9 +718,9 @@ function BitbucketAccount() {
   // The set/clear both invalidate the account query AND every repo's forge-status
   // so a connected Bitbucket repo lights up (or goes dark) without a restart. The
   // settings key too, so the stored token-expiry date reflects immediately. And
-  // the work inbox: its sources probe is what gates the Bitbucket leg, on a
-  // 5-minute window, so without it a just-connected account reads as absent (and
-  // a disconnected one keeps fetching against a missing token) until that lapses.
+  // the work inbox's sources probe, which gates the Bitbucket leg on a 5-minute
+  // window, so without it a just-connected account reads as absent (and a
+  // disconnected one keeps fetching against a missing token) until that lapses.
   function invalidateAll() {
     queryClient.invalidateQueries({ queryKey: ["bb-account"] });
     queryClient.invalidateQueries({ queryKey: ["settings"] });
@@ -729,7 +729,6 @@ function BitbucketAccount() {
         q.queryKey[0] === "repo" && q.queryKey[2] === "forge-status",
     });
     queryClient.invalidateQueries({ queryKey: MY_WORK_SOURCES_KEY });
-    queryClient.invalidateQueries({ queryKey: myWorkPageKey("bitbucket") });
   }
 
   const form = useAppForm({
@@ -747,6 +746,9 @@ function BitbucketAccount() {
           value.email.trim(),
           value.token.trim(),
         );
+        // The token write succeeded and may be another account's: the inbox's
+        // generation moves here, before the expiry write, whatever that does.
+        bumpMyWorkGeneration();
         // Persist the optional expiry on the serialized settings chain (empty =
         // clear). Ride it so a concurrent recent-repo write can't clobber it.
         await setBitbucketTokenExpiresAt(value.expiresAt.trim() || null);
@@ -779,6 +781,7 @@ function BitbucketAccount() {
   async function clearAccount() {
     try {
       await forgeBbClearAccount();
+      bumpMyWorkGeneration();
       // The stored expiry can't outlive the token it described.
       await setBitbucketTokenExpiresAt(null);
       setConfirmClear(false);

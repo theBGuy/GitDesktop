@@ -164,6 +164,7 @@ const item = (
   url: `https://github.com/acme/${repoName}/${isPullRequest ? "pull" : "issues"}/${number}`,
   updatedAt,
   provider: "github",
+  reviewState: "none",
 });
 
 const recent = (repoName: string): RecentRepo => ({
