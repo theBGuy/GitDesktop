@@ -287,7 +287,45 @@ describe("counts while a review pick holds the skeleton", () => {
 });
 
 describe("a pending row alone holds the pick", () => {
-  it("holds Reviewed on a pending GitLab merge request", async () => {
+  it("holds nothing under To review on a pending GitHub pull request", async () => {
+    const { user } = await mountWaiting();
+    await user.click(reviewTab("To review0"));
+    expect(screen.queryByText("Loading your work…")).toBeNull();
+    expect(screen.getByText(/match these filters/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Clear filters" })).toBeVisible();
+    // The pending pull request counts under neither pick; the GitLab issue
+    // still counts under Issues.
+    expectTriggers({
+      kinds: ["All0", "Pull requests0", "Issues1"],
+      chips: ["GitHub0", "GitLab0"],
+      picks: ["Any", "To review0", "Reviewed0"],
+    });
+    expect(headerTotal()).toBe("2");
+  });
+
+  it("holds Reviewed on a new pending GitHub pull request after a refresh", async () => {
+    const { user, waiting } = await mountWaiting();
+    await settle(reads.reviews.github?.[0], ghFacts([]));
+    // The refresh holds that answered display, so a row its read adds can't
+    // hold the pick, and its page lists a pull request the held display never
+    // decided.
+    const fresh = item("github", "pending");
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await settle(reads.pages.github?.[1], page([fresh, waiting]));
+    const gitlab = reads.pages.gitlab?.[1];
+    if (gitlab !== undefined) {
+      await settle(gitlab, page([item("gitlab", "none", false)]));
+    }
+    expect(reads.reviews.github).toHaveLength(2);
+    await user.click(reviewTabNamed("Reviewed"));
+    expect(screen.getByText("Loading your work…")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
+  });
+
+  it.each([
+    ["Reviewed", "Reviewed0"],
+    ["To review", "To review0"],
+  ])("holds %s on a pending GitLab merge request", async (_, tab) => {
     const mr = item("gitlab", "pending");
     const { user } = await mountGithub(
       [item("github", "unknown")],
@@ -298,7 +336,7 @@ describe("a pending row alone holds the pick", () => {
         gitlabSeed: { pendingHosts: [{ host: mr.host, urls: [mr.url] }] },
       },
     );
-    await user.click(reviewTab("Reviewed0"));
+    await user.click(reviewTab(tab));
     expect(screen.getByText("Loading your work…")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
     expectTriggers({

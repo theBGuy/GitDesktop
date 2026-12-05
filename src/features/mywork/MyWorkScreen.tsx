@@ -148,6 +148,7 @@ import {
   myWorkRef,
   myWorkSourceKey,
   myWorkSources,
+  pendingRowMayMatch,
   reviewStateOf,
 } from "./mywork-utils";
 
@@ -840,9 +841,10 @@ export function MyWorkScreen() {
   const showSourceChips = !loading && sourceList.length >= 2;
   const showReviewSwitch = !loading && hasPullRequest;
   // Under a review pick, a row still waiting on a running review read could
-  // yet match it, and so could a row that read may still add, so an empty
-  // result is no answer: the body holds a skeleton instead of the
-  // filtered-empty line. A read parked offline doesn't hold.
+  // yet match it when its forge could still give it that badge, and so could
+  // a row that read may still add, so an empty result is no answer: the body
+  // holds a skeleton instead of the filtered-empty line. A read parked offline
+  // doesn't hold.
   const checkingProviders = new Set(
     enabledLegs
       .filter((l) => l.query.reviewsPhase === "checking")
@@ -853,6 +855,7 @@ export function MyWorkScreen() {
       (i) =>
         reviewStateOf(i) === "pending" &&
         checkingProviders.has(i.provider) &&
+        pendingRowMayMatch(i.provider, effectiveReview) &&
         myWorkMatchesKind(i, tab) &&
         myWorkMatchesSource(i, effectiveSources) &&
         myWorkMatchesText(i, filter),

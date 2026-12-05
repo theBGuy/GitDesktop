@@ -324,10 +324,11 @@ will load once you're back online. Until a refresh's own check lands, rows still
 waiting on it keep the badges the list last showed, and the rows the last check
 added stay unless the refreshed list leaves them out; a row the refreshed list
 badges itself shows that badge at once. With **To review** or **Reviewed** picked,
-while the check runs and a pull request still waiting on it passes your other
-filters, the list waits for the check before it says nothing matches. While GitHub's
-first check runs, it also waits if that check could add a pull request with the badge
-you picked, unless you've filtered GitHub out.
+while the check runs and a pull request still waiting for its first review state
+could get the badge you picked and passes your other filters, the list waits for
+the check before it says nothing matches. While GitHub's first check runs, it also
+waits if that check could add a pull request with the badge you picked, unless
+you've filtered GitHub out.
 
 ## Reading the list
 

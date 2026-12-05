@@ -494,6 +494,28 @@ export function lateRowsMayMatch(
   return mayMatch[pick];
 }
 
+/** Which picks each provider's review read can give a row still pending on
+ *  the page, mirroring the appliers' `stateOf`: GitHub's page rows never read
+ *  requested (a hidden url is never a page row, and a row is pending only once
+ *  the requested search was complete), and Bitbucket has no read. */
+const PENDING_ROW_MAY_MATCH: Record<
+  ForgeProvider,
+  Record<MyWorkReviewPick, boolean>
+> = {
+  github: { any: true, requested: false, reviewed: true },
+  gitlab: { any: true, requested: true, reviewed: true },
+  bitbucket: { any: true, requested: false, reviewed: false },
+};
+
+/** Whether a pending row of `provider` could still carry `pick` once its
+ *  review read lands. */
+export function pendingRowMayMatch(
+  provider: ForgeProvider,
+  pick: MyWorkReviewPick,
+): boolean {
+  return PENDING_ROW_MAY_MATCH[provider][pick];
+}
+
 /** GitHub's single-pass review page, rebuilt from phase 1 and the reviewed-by
  *  facts (null = that read failed): requested wins over reviewed, a capped
  *  requested search reads unknown, and reviewed-by-only rows join under the

@@ -4,6 +4,7 @@ import {
   applyMyWorkReviews,
   lateRowsMayMatch,
   type MyWorkOverlay,
+  pendingRowMayMatch,
   shownMyWorkReviews,
 } from "@/features/mywork/mywork-utils";
 import type {
@@ -347,6 +348,48 @@ describe("lateRowsMayMatch over the equivalence table", () => {
       }
     }
     expect(new Set(admitted)).toEqual(new Set(["requested", "reviewed"]));
+  });
+});
+
+describe("pendingRowMayMatch", () => {
+  it.each([
+    ["github", { any: true, requested: false, reviewed: true }],
+    ["gitlab", { any: true, requested: true, reviewed: true }],
+    ["bitbucket", { any: true, requested: false, reviewed: false }],
+  ] as const)("%s", (provider, expected) => {
+    expect({
+      any: pendingRowMayMatch(provider, "any"),
+      requested: pendingRowMayMatch(provider, "requested"),
+      reviewed: pendingRowMayMatch(provider, "reviewed"),
+    }).toEqual(expected);
+  });
+
+  it("admits every badge a case's pending page rows land with", () => {
+    const admitted: string[] = [];
+    for (const name of CASES) {
+      const provider: ForgeProvider = name.startsWith("gh:")
+        ? "github"
+        : "gitlab";
+      const pending = new Set<string>(
+        (literal(`${name}:page`).rows as RowLiteral[])
+          .filter(([, , , state]) => state === "pending")
+          .map(([url]) => url),
+      );
+      const final: [string, MyWorkReviewState][] = literal(
+        `${name}:final`,
+      ).rows;
+      for (const [url, state] of final) {
+        if (!pending.has(url)) continue;
+        if (state !== "requested" && state !== "reviewed") continue;
+        expect(pendingRowMayMatch(provider, state), `${name} ${url}`).toBe(
+          true,
+        );
+        admitted.push(`${provider} ${state}`);
+      }
+    }
+    expect(new Set(admitted)).toEqual(
+      new Set(["github reviewed", "gitlab requested", "gitlab reviewed"]),
+    );
   });
 });
 
