@@ -603,6 +603,12 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
+      "My work filters — narrow the inbox by forge or host, and by what's waiting on your review or already reviewed",
+    ai: false,
+  },
+  {
+    group: "Repository & workspace",
+    label:
       "Update a fork from its upstream — fetch, then fast-forward or merge",
   },
   {

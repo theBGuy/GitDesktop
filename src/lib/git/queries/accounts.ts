@@ -1,5 +1,6 @@
 import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
+import { bumpMyWorkGeneration } from "@/lib/account-change";
 import { useMutation } from "@/lib/started-mutation";
 import { COLD_START_NO_GH } from "@/lib/test-mode";
 import * as api from "../api";
@@ -38,13 +39,27 @@ export function useSwitchAccount() {
       api.ghSwitchAccount(args.host, args.login),
     // Local gh-config write — never park it offline.
     networkMode: "always",
-    // Deliberately app-wide (no key filter beyond a board lens a date-shift chase
-    // holds): the active account changes every gh-derived answer, and switches are
-    // rare enough that the collateral refetch beats the narrow-invalidation policy.
-    // A changed login still resets that lens: the account-change reset
-    // (account-change.ts) is its own route and does not read the hold.
-    onSettled: () =>
-      queryClient.invalidateQueries({ predicate: outsideShiftChase }),
+    // Deliberately app-wide: the active account changes every gh-derived answer,
+    // and switches are rare enough that the collateral refetch beats the
+    // narrow-invalidation policy. A failed switch sweeps everything but a board
+    // lens a date-shift chase holds; a changed login still resets that lens, as
+    // the account-change reset (account-change.ts) does not read the hold.
+    // A successful switch first bumps the work inbox's account generation, as a
+    // reconnect does (useInvalidateAfterReconnect), since that reset fires only
+    // from a forge-status read, which may have no observer. Its sweep then also
+    // skips the inbox root, whose observers still sit on the previous
+    // generation's entries here. The reset's listener bumps again only when a
+    // forge-status read reports a login other than one it recorded for the host.
+    onSettled: (_data, error) => {
+      if (error !== null) {
+        return queryClient.invalidateQueries({ predicate: outsideShiftChase });
+      }
+      bumpMyWorkGeneration();
+      return queryClient.invalidateQueries({
+        predicate: (q) =>
+          outsideShiftChase(q) && q.queryKey[0] !== MY_WORK_PAGES_KEY[0],
+      });
+    },
   });
 }
 
@@ -98,9 +113,9 @@ export function useAccountsHealth() {
  *  as do the six GitHub Projects reads (catalog, memberships, field values, a
  *  board's field definitions, its saved views, and its items): a granted `project`
  *  scope has to light the picker, the rail's field lines, the field editor and the
- *  Projects board up without a restart, and the work inbox's sources probe plus
- *  its pages (a `login` mode reconnect is how a forge becomes a source in the
- *  first place).
+ *  Projects board up without a restart, and the work inbox's sources probe (a
+ *  `login` mode reconnect is how a forge becomes a source in the first place),
+ *  plus a bump of the inbox's account generation.
  *  Call from a reconnect's `finished: ok` handler. */
 export function useInvalidateAfterReconnect() {
   const queryClient = useQueryClient();
@@ -113,8 +128,9 @@ export function useInvalidateAfterReconnect() {
       // Partial keys with a repo path in slot 1, so match on the axis instead.
       // Its charter is SCOPE-GRANT RECOVERY only: every axis listed here is one a
       // newly granted scope can change the answer to. Cache identity across
-      // ACCOUNTS belongs to the account-change reset (src/lib/account-change.ts),
-      // which fires off forge-status's login — never a wider sweep here.
+      // ACCOUNTS belongs to src/lib/account-change.ts: the reset that fires off
+      // forge-status's login, and the inbox generation this callback bumps
+      // below — never a wider sweep here.
       predicate: (q) =>
         q.queryKey[0] === "repo" &&
         (q.queryKey[2] === "forge-status" ||
@@ -135,9 +151,10 @@ export function useInvalidateAfterReconnect() {
     // A `login` here is a real source change for the work inbox — its probe gates
     // each forge's leg on a 5-minute window, so without this a session signed in
     // from the dialog reads as "not connected" until the window lapses. The pages
-    // follow: what a leg returns depends on the session that fetched it.
+    // follow: what a leg returns depends on the session that fetched it, so the
+    // generation bump moves every leg to keys the previous session never wrote.
     queryClient.invalidateQueries({ queryKey: MY_WORK_SOURCES_KEY });
-    queryClient.invalidateQueries({ queryKey: MY_WORK_PAGES_KEY });
+    bumpMyWorkGeneration();
   }, [queryClient]);
 }
 

@@ -1254,12 +1254,13 @@ pub async fn forge_owned_namespaces(provider: Provider) -> AppResult<Vec<String>
 }
 
 /// Every open pull/merge request and issue involving the signed-in user — the "My
-/// work" inbox's single cross-repo read. Account-scoped (no repo path), so it
+/// work" inbox's cross-repo page read. Account-scoped (no repo path), so it
 /// dispatches on an explicit `provider` like the clone browser.
 ///
 /// `repo_paths` serves the Bitbucket arm alone: Bitbucket retired every
 /// account-scoped listing, so its inbox has to name the repos to ask. GitHub and
 /// GitLab answer for the whole account and ignore it.
+/// GitHub PRs found only by reviewed-by join through `forge_my_work_reviews` once the page has returned.
 #[tauri::command]
 pub async fn forge_my_work(
     provider: Provider,
@@ -1269,6 +1270,22 @@ pub async fn forge_my_work(
         Provider::GitHub => crate::github::my_work::my_work().await,
         Provider::GitLab => gitlab::gitlab_my_work().await,
         Provider::Bitbucket => bitbucket::bitbucket_my_work(repo_paths.unwrap_or_default()).await,
+    }
+}
+
+/// Review facts for an already loaded provider page. Bitbucket supplies its review state with its rows.
+#[tauri::command]
+pub async fn forge_my_work_reviews(
+    provider: Provider,
+) -> AppResult<Option<my_work::MyWorkReviews>> {
+    match provider {
+        Provider::GitHub => Ok(Some(my_work::MyWorkReviews::Github(
+            Box::pin(crate::github::my_work::my_work_reviews()).await?,
+        ))),
+        Provider::GitLab => Ok(Some(my_work::MyWorkReviews::Gitlab(
+            Box::pin(gitlab::gitlab_my_work_reviews()).await,
+        ))),
+        Provider::Bitbucket => Ok(None),
     }
 }
 
@@ -7912,6 +7929,25 @@ mod tests {
                 .is_ok(),
             "an explicitly empty repo list is the same benign case",
         );
+    }
+
+    #[tokio::test]
+    async fn my_work_reviews_bitbucket_has_no_optional_read() {
+        assert!(forge_my_work_reviews(Provider::Bitbucket)
+            .await
+            .unwrap()
+            .is_none());
+        let page = forge_my_work(Provider::Bitbucket, None).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(page.review_seed).unwrap(),
+            serde_json::to_value(my_work::MyWorkReviewSeed::default()).unwrap()
+        );
+    }
+
+    #[test]
+    fn my_work_reviews_command_future_stays_small() {
+        let future = forge_my_work_reviews(Provider::GitLab);
+        assert!(std::mem::size_of_val(&future) < 16 * 1024);
     }
 
     /// `futures_join_all`'s ORDER contract. Both `my_work` folds report the LAST
