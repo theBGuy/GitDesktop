@@ -44,7 +44,8 @@ export interface OpenAiCompatiblePreset {
   id: string;
   label: string;
   baseUrl: string;
-  /** Fallback model ids when the live `/models` list is unavailable. */
+  /** Fallback model ids when the live `/models` list is unavailable. Picking the
+   *  preset selects the first, so it must be an id the service still serves. */
   models: string[];
   /** Where to get an API key, shown as a Settings hint. */
   keysUrl?: string;
@@ -56,9 +57,9 @@ export const OPENAI_COMPATIBLE_PRESETS: OpenAiCompatiblePreset[] = [
     label: "Vercel AI Gateway",
     baseUrl: "https://ai-gateway.vercel.sh/v1",
     models: [
-      "anthropic/claude-sonnet-4.5",
-      "openai/gpt-5",
-      "google/gemini-2.5-pro",
+      "anthropic/claude-sonnet-4.6",
+      "openai/gpt-6.2-sol",
+      "google/gemini-3.6-flash",
       "deepseek/deepseek-v3.1",
     ],
     keysUrl: "https://vercel.com/dashboard/ai-gateway",
@@ -67,7 +68,7 @@ export const OPENAI_COMPATIBLE_PRESETS: OpenAiCompatiblePreset[] = [
     id: "deepseek",
     label: "DeepSeek",
     baseUrl: "https://api.deepseek.com",
-    models: ["deepseek-chat", "deepseek-reasoner"],
+    models: ["deepseek-flash", "deepseek-v4-pro"],
     keysUrl: "https://platform.deepseek.com/api_keys",
   },
   {
@@ -126,19 +127,22 @@ export const ALL_PROVIDER_IDS = Object.keys(PROVIDER_LABELS) as AiProviderId[];
  *  `createCliClient`). The Settings generation picker offers this list as-is. */
 export const GENERATION_PROVIDER_IDS = ALL_PROVIDER_IDS;
 
+/** A list's head is what `defaultModelForProvider` picks on a switch to a provider
+ *  with no remembered model (codex/opencode exempt), so it must be an id the
+ *  provider still serves. */
 export const MODEL_SUGGESTIONS: Record<AiProviderId, string[]> = {
   anthropic: ["claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-8"],
-  openai: ["gpt-4.1-mini", "gpt-4.1", "o4-mini"],
+  openai: ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"],
   // Generic fallback only; the picked preset's own models drive the live list.
   "openai-compatible": OPENAI_COMPATIBLE_PRESETS[0].models,
   google: GEMINI_MODELS,
   openrouter: [
     "anthropic/claude-haiku-4.5",
-    "openai/gpt-4.1-mini",
-    "google/gemini-2.5-flash",
+    "openai/gpt-6-luna",
+    "google/gemini-3.6-flash",
   ],
   ollama: ["llama3.1", "qwen2.5-coder", "mistral"],
-  "ollama-cloud": ["gpt-oss:120b", "qwen3-coder:480b", "deepseek-v3.1:671b"],
+  "ollama-cloud": ["gpt-oss:120b", "kimi-k2.7-code", "deepseek-v4.1-flash"],
   // CLI model aliases passed straight to `claude --model`.
   "claude-cli": ["sonnet", "opus", "haiku", "fable"],
   // Codex ids are plan-specific (they depend on the ChatGPT plan), so none is a
