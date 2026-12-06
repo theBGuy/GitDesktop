@@ -146,8 +146,9 @@ export function toggleSessionShell(session: ShellSession): void {
 }
 
 /** Only a closed-to-open change asks for focus, so opening an open dock never
- *  takes focus back; closing drops the request wherever it waits, so a shell
- *  attaching behind a collapsed dock never takes focus. */
+ *  takes focus back. Closing drops any request armed by then, wherever it
+ *  waits; one armed later (a Retry whose load finishes after the collapse) can
+ *  still focus the hidden terminal. */
 export function setSessionShellOpen(sessionId: string, open: boolean): void {
   const shell = shellOf(sessionId);
   if (!shell || shell.open === open) return;

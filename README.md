@@ -1269,7 +1269,8 @@ tested with opencode 2.2.0 to 2.3.2).
   stop one that's still running. For a host session it's a shell in the
   worktree. The terminal keeps running, with its output, while you hide it
   or switch to another session, tab or repository, so a dev server you
-  start stays up until you keep, discard or delete the session.
+  start stays up until you keep, discard or delete the session. Quitting
+  GitDesktop or installing an update ends the terminal too.
 - **Run a task several ways and keep the best**: fan one task out across 2–5
   arms (best-of-N), **each with its own agent, model, and effort**, so
   different providers (Claude, Codex, Copilot, opencode) attack it
@@ -1497,15 +1498,15 @@ review via its subscription login. The full list is under
   running; when the app can't tell, it stops the task first. A forced
   remove, where the dialog offers one, stops it first too. If a task can't
   be stopped, the folder stays as it is and the app says why. Pick the
-  interpreter (**PowerShell**, **cmd**, **Git Bash**,
-  **bash/sh/zsh**, **Node**, **Deno**, **Bun**, **Python**, or **Ruby**),
-  with the editor showing **which it detected** on your machine (and
-  where). Task definitions live in your app data, never read from
-  repository content, so a cloned repo can't plant one; running is
-  **off until you enable it**, and each task can **confirm before it runs**.
-  Each task belongs to the repository you create it in; set **Available in**
-  to **All repositories** for one that should follow you everywhere (tasks
-  saved before this stay available everywhere). Tasks from your other
+  interpreter (**PowerShell**, **cmd**, **Git Bash**, **bash/sh/zsh**,
+  **Node**, **Deno**, **Bun**, **Python**, or **Ruby**), with the editor
+  showing **which it detected** on your machine (and where). Task
+  definitions live in your app data, never read from repository content,
+  so a cloned repo can't plant one; running is **off until you enable
+  it**, and each task can **confirm before it runs**. Each task belongs to
+  the repository you create it in; set **Available in** to **All
+  repositories** for one that should follow you everywhere (tasks saved
+  before this stay available everywhere). Tasks from your other
   repositories stay listed under **Other repositories**, ready to edit or
   delete, and run in the repo they belong to. A run you confirm names the
   **exact script file** it resolved and flags one that isn't there, and the

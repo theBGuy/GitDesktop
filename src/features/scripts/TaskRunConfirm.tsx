@@ -139,8 +139,9 @@ export function TaskRunConfirm() {
     // The re-ask lands on Cancel, as opening over a running task does, so a
     // second press can't answer a question the user hasn't read yet.
     if (outcome === "reasked") cancelRef.current?.focus();
-    // Recorded only once the run starts: a press the store turns into a
-    // Stop & run re-ask ran nothing, and that prompt can still be cancelled.
+    // Recorded once the press goes through as a start, never as a Stop & run
+    // re-ask (that prompt can still be cancelled); a start the store refuses
+    // after that (a held folder, a failed or superseded stop) still counts.
     if (outcome !== "started") return;
     if (task?.source.kind === "file" && !isRunConfirmedIn(task, keys)) {
       // The canonical key is the most-preferred one `useTaskRepoKeys` reports —
@@ -288,7 +289,9 @@ export function TaskRunConfirm() {
           </Button>
           {/* A held Enter that pressed Run never presses the Stop & run that a
               run started meanwhile turns it into, and neither does a
-              double-click's second click (a keyboard press has detail 0). */}
+              double-click's second click (a keyboard press has detail 0); that
+              click's mousedown can focus this button, so focus goes back to
+              Cancel, where the re-ask put it. */}
           <Button
             variant={replacing ? "destructive" : "default"}
             onClick={(e) => {
@@ -296,6 +299,7 @@ export function TaskRunConfirm() {
                 e.detail > 1 &&
                 useTaskRunStore.getState().pending?.reason === "replace"
               ) {
+                cancelRef.current?.focus();
                 return;
               }
               run();

@@ -387,8 +387,8 @@ trait Teardown {
 }
 
 /// How long one close, or [`pty_close_all`] in total, waits for the process
-/// trees to die. Windows' `taskkill
-/// /F /T` walk alone took 1.37-1.82 s (Windows 10 19045, 2026-12-06).
+/// trees to die. Windows' `taskkill /F /T` walk alone took 1.37-1.82 s
+/// (Windows 10 19045, 2026-12-06).
 const PTY_CLOSE_BUDGET: Duration = Duration::from_secs(5);
 /// How long closing every PTY at exit waits, in total.
 const PTY_CLOSE_ALL_BUDGET: Duration = Duration::from_secs(3);
@@ -1580,15 +1580,44 @@ impl std::error::Error for PidReused {}
 
 #[cfg(target_os = "linux")]
 fn os_probe(pid: i32) -> std::io::Result<Option<ProcRow>> {
-    match std::fs::read(format!("/proc/{pid}/stat")) {
+    stat_answer(pid, std::fs::read(format!("/proc/{pid}/stat")), || {
+        // SAFETY: signal 0 delivers nothing; kill(2) only checks the pid.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return Ok(true);
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EPERM) => Ok(true),
+            Some(libc::ESRCH) => Ok(false),
+            _ => Err(e),
+        }
+    })
+}
+
+/// `pid`'s stat read as a probe answer. Under `hidepid` a live process that
+/// turned non-dumpable reads ENOENT, so a missing stat is gone only once
+/// kill(2) (`exists`) finds no such pid, else hidden (EACCES); a reused pid
+/// read as alive only holds the close to its deadline, the safe direction.
+#[cfg(any(target_os = "linux", test))]
+fn stat_answer(
+    pid: i32,
+    read: std::io::Result<Vec<u8>>,
+    exists: impl FnOnce() -> std::io::Result<bool>,
+) -> std::io::Result<Option<ProcRow>> {
+    match read {
         Ok(stat) => parse_stat(pid, &stat).map(Some).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("/proc/{pid}/stat is unreadable"),
             )
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(ESRCH) => {
+            if exists()? {
+                Err(std::io::Error::from_raw_os_error(EACCES))
+            } else {
+                Ok(None)
+            }
+        }
         Err(e) => Err(e),
     }
 }
@@ -4617,6 +4646,9 @@ mod tests {
         live: Vec<ProcRow>,
         table_fails: bool,
         probe_fails: Vec<i32>,
+        /// Pids whose stat reads ENOENT while kill(2) still finds them, a
+        /// `hidepid` process that turned non-dumpable.
+        hidden: Vec<i32>,
         refuses: Vec<i32>,
         sent: Vec<(i32, i32)>,
     }
@@ -4634,6 +4666,10 @@ mod tests {
         fn probe(&mut self, pid: i32) -> std::io::Result<Option<ProcRow>> {
             if self.probe_fails.contains(&pid) {
                 return Err(std::io::Error::other("unknown"));
+            }
+            if self.hidden.contains(&pid) {
+                let enoent = std::io::Error::from(std::io::ErrorKind::NotFound);
+                return stat_answer(pid, Err(enoent), || Ok(true));
             }
             Ok(self.live.iter().find(|r| r.pid == pid).copied())
         }
@@ -4762,6 +4798,32 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_row_stays_awaited_and_unsignalled() {
+        let mut procs = ScriptProcs {
+            live: scripted_tree(),
+            ..Default::default()
+        };
+        let mut tree = TreeRows::default();
+        tree.snapshot(ROOT, &mut procs).unwrap();
+        tree.hangup(&mut procs);
+        procs.sent.clear();
+        // C's stat now reads ENOENT while kill(2) still finds it; the rest died.
+        procs.live.clear();
+        procs.hidden = vec![C];
+        assert_eq!(
+            procs.probe(C).map_err(|e| e.raw_os_error()),
+            Err(Some(EACCES))
+        );
+        tree.hangup(&mut procs);
+        tree.force(&mut procs);
+        assert_eq!(procs.sent, vec![], "a hidden row was signalled");
+        assert!(!tree.gone(&mut procs), "a hidden row read as gone");
+        assert_eq!(tracked(&tree), vec![C]);
+        procs.hidden.clear();
+        assert!(tree.gone(&mut procs));
+    }
+
+    #[test]
     fn an_unreadable_table_fails_the_walk_and_keeps_the_tracked_rows() {
         let mut procs = ScriptProcs {
             live: scripted_tree(),
@@ -4884,6 +4946,49 @@ mod tests {
         // A leader whose own thread exited while two others run.
         let leader = b"9 (x) Z 1 9 9 0 -1 0 0 0 0 0 0 0 0 0 20 0 3 0 5 0 0\n";
         assert_eq!(parse_stat(9, leader).map(|r| r.zombie), Some(false));
+    }
+
+    #[test]
+    fn a_missing_stat_is_gone_only_when_kill_finds_no_pid() {
+        use std::io::{Error, ErrorKind};
+        let missing = || {
+            [
+                Error::from(ErrorKind::NotFound),
+                Error::from_raw_os_error(ESRCH),
+            ]
+        };
+        let raw = |answer: std::io::Result<Option<ProcRow>>| answer.map_err(|e| e.raw_os_error());
+        // Hidden by `hidepid`: still running, so never gone.
+        for read in missing() {
+            assert_eq!(
+                raw(stat_answer(9, Err(read), || Ok(true))),
+                Err(Some(EACCES))
+            );
+        }
+        for read in missing() {
+            assert_eq!(raw(stat_answer(9, Err(read), || Ok(false))), Ok(None));
+        }
+        // kill(2) that can't answer (EINVAL) leaves the answer unknown.
+        let unknown = stat_answer(9, Err(Error::from(ErrorKind::NotFound)), || {
+            Err(Error::from_raw_os_error(22))
+        });
+        assert_eq!(raw(unknown), Err(Some(22)));
+        // Any other read failure is returned as is, kill(2) unasked.
+        let eio = stat_answer(9, Err(Error::from_raw_os_error(5)), || unreachable!());
+        assert_eq!(raw(eio), Err(Some(5)));
+        let stat = b"9 (x) S 77 9 9 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0\n".to_vec();
+        let read = stat_answer(9, Ok(stat), || unreachable!()).unwrap();
+        assert_eq!(
+            read,
+            Some(ProcRow {
+                pid: 9,
+                ppid: 77,
+                start: 5,
+                zombie: false
+            })
+        );
+        let short = stat_answer(9, Ok(b"9 (x) S 1 9".to_vec()), || unreachable!());
+        assert_eq!(short.map_err(|e| e.kind()), Err(ErrorKind::InvalidData));
     }
 
     #[test]
@@ -6223,9 +6328,27 @@ mod tests {
         })
     }
 
-    /// Runs `bash` with `args` in a fresh PTY, types `input` into it, and waits
-    /// for the worker's pid. The reader keeps draining, so the worker never
-    /// blocks on output.
+    /// The prompt an interactive worker's shell draws (bash keeps an inherited
+    /// `PS1` under `--norc`), so its input is typed only once the shell reads.
+    /// An inherited `PROMPT_COMMAND`, or `ENV` in POSIX mode, still runs before
+    /// that first prompt under `--norc`, so the worker drops both.
+    #[cfg(unix)]
+    const WORKER_PROMPT: &str = "gd-worker-ready> ";
+
+    /// The last 2 KiB the worker printed, escaped, for a timeout's message.
+    #[cfg(unix)]
+    fn printed_tail(out: &Mutex<Vec<u8>>) -> String {
+        let out = out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tail = &out[out.len().saturating_sub(2048)..];
+        String::from_utf8_lossy(tail).escape_debug().to_string()
+    }
+
+    /// Runs `bash` with `args` in a fresh PTY, types `input` into it once an
+    /// interactive shell has drawn its prompt, and waits for the worker's
+    /// pid. The reader keeps draining, so the worker never blocks on output;
+    /// a wait that times out panics with what the PTY printed.
     #[cfg(unix)]
     fn pty_worker(args: &[&str], input: Option<&str>, walk: bool) -> PtyWorker {
         let pair = native_pty_system()
@@ -6238,14 +6361,22 @@ mod tests {
             .unwrap();
         let mut cmd = CommandBuilder::new("bash");
         cmd.args(args);
+        if input.is_some() {
+            cmd.env("PS1", WORKER_PROMPT);
+            cmd.env_remove("PROMPT_COMMAND");
+            cmd.env_remove("ENV");
+        }
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
         let mut root = root_of(child);
         root.no_walk = !walk;
         let mut reader = pair.master.try_clone_reader().unwrap();
+        let printed = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = channel();
+        let (ready_tx, ready_rx) = channel();
+        let mut ready_tx = input.map(|_| ready_tx);
+        let out = Arc::clone(&printed);
         std::thread::spawn(move || {
-            let mut out = Vec::new();
             let mut buf = [0u8; 4096];
             let mut tx = Some(tx);
             while let Ok(n) = reader.read(&mut buf) {
@@ -6253,22 +6384,37 @@ mod tests {
                     break;
                 }
                 if tx.is_some() {
+                    let mut out = out.lock().unwrap();
                     out.extend_from_slice(&buf[..n]);
+                    let prompt = WORKER_PROMPT.as_bytes();
+                    if ready_tx.is_some() && out.windows(prompt.len()).any(|w| w == prompt) {
+                        let _ = ready_tx.take().unwrap().send(());
+                    }
                     if let Some(pid) = reported_pid(&out) {
                         let _ = tx.take().unwrap().send(pid);
                     }
                 }
             }
         });
+        let guard = crate::proc_tree::test_support::HANG_GUARD;
         let writer = input.map(|line| {
+            if let Err(e) = ready_rx.recv_timeout(guard) {
+                panic!(
+                    "the shell never drew its prompt ({e:?}); the PTY printed: \"{}\"",
+                    printed_tail(&printed)
+                );
+            }
             let mut w = pair.master.take_writer().unwrap();
             w.write_all(line.as_bytes()).unwrap();
             w.flush().unwrap();
             w
         });
-        let pid = rx
-            .recv_timeout(crate::proc_tree::test_support::HANG_GUARD)
-            .expect("the worker never printed its pid");
+        let pid = rx.recv_timeout(guard).unwrap_or_else(|e| {
+            panic!(
+                "the worker never printed its pid ({e:?}); the PTY printed: \"{}\"",
+                printed_tail(&printed)
+            )
+        });
         PtyWorker {
             root,
             pid,

@@ -4425,9 +4425,10 @@ starts. Set the default in **Settings → AI**.
 shell in its worktree, or inside its container. It keeps running, with its output, while you
 hide it or switch to another session, tab or repository, so a dev server you start stays up.
 It ends when you keep, discard or delete the session (or stop a container session's
-terminal). Discarding a session stops what runs in its worktree first. Keeping one does
-too, unless Keep won't squash (**Squash** unchecked, or no commits yet) and git is certain
-to refuse removing the worktree. If something there can't be stopped, the worktree and its
+terminal), and when you quit GitDesktop or install an update. Discarding a session
+stops what runs in its worktree first. Keeping one does too, unless Keep won't
+squash (**Squash** unchecked, or no commits yet) and git is certain to refuse
+removing the worktree. If something there can't be stopped, the worktree and its
 branch stay as they are and the app says why.
 
 **Per session.** You don't have to take that default. The composer's **Options** popover

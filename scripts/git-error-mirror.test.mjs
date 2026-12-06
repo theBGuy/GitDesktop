@@ -4,9 +4,12 @@
 // `strip_eol_warnings` does (src-tauri/src/git/runner.rs), and `git_message`'s
 // trim and empty fallback (src-tauri/src/error.rs). A predicted refusal is
 // compared byte for byte with the backend's, so a phrase or step changed on one
-// side only must fail here. The Rust is read as text and must keep the exact
-// shape modelled below; the TS function is type-stripped and RUN against shared
-// whitespace-sensitive fixtures, so any step added to or dropped from it fails.
+// side only must fail here: for stderr whose ends hold no character the two
+// trims disagree on (JS `trim` strips U+FEFF and keeps U+0085, Rust's the
+// reverse). The Rust is read as text and must keep the exact shape modelled
+// below; the TS function is type-stripped and RUN against shared
+// whitespace-sensitive fixtures, so a step added or dropped fails wherever it
+// changes a fixture's output against those modelled shapes.
 // Input this reader can't parse fails rather than passing.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

@@ -657,7 +657,12 @@ describe("a failed page-load close", () => {
       );
       h.refusal.mockResolvedValue(DIRTY);
       stack.remove();
-      await vi.waitFor(() => expect(h.refusal).toHaveBeenCalledTimes(1));
+      // The refusal's toast settles the removal, so the checks below see its end.
+      await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(toast.error).mock.calls[0][0]).toContain(
+        "'C:/repos/wt-feat' contains modified or untracked files",
+      );
+      expect(h.refusal).toHaveBeenCalledTimes(1);
       expect(vi.mocked(toast.error).mock.calls.map((c) => c[0])).not.toContain(
         LEFTOVER_REJECTION,
       );
@@ -673,7 +678,11 @@ describe("a failed page-load close", () => {
       const run = await stack.start("build");
       await vi.waitFor(() => expect(pty.ptyOpen).toHaveBeenCalledTimes(1));
       stack.remove();
-      await vi.waitFor(() => expect(h.refusal).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(2));
+      expect(vi.mocked(toast.error).mock.calls[1][0]).toContain(
+        "'C:/repos/wt-feat' contains modified or untracked files",
+      );
+      expect(h.refusal).toHaveBeenCalledTimes(2);
       expect(removeWorktree).not.toHaveBeenCalled();
       expect(pty.ptyClose).not.toHaveBeenCalled();
       expect(h.closeAll).toHaveBeenCalledTimes(2);

@@ -590,8 +590,9 @@ export function requestTerminalFocus(id: string): void {
 }
 
 /** Drops session `id`'s armed focus request: a view hidden before its next
- *  placement (a collapsed dock) never takes focus, and a request that predates
- *  a display failure (LazyTerminal's chunk load) never lands after it. */
+ *  placement (a collapsed dock) doesn't take focus from it (a request armed
+ *  later still can), and a request that predates a display failure
+ *  (LazyTerminal's chunk load) never lands after it. */
 export function cancelTerminalFocus(id: string): void {
   const s = sessions.get(id);
   if (s) s.focusArmed = false;

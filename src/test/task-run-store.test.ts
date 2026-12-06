@@ -1328,6 +1328,17 @@ describe("a start that waited on its folder's previous run", () => {
     expect(runningTaskRuns(store()).map((r) => r.folder)).toEqual([A]);
   });
 
+  it("Settings opened during the wait starts it in the background", async () => {
+    const finish = await waitingRerun("changes");
+    useUiStore.setState({ view: "settings" });
+    await finish();
+    expect(focusRequests()).toEqual([]);
+    expect(useUiStore.getState().repoTab).toBe("changes");
+    useUiStore.setState({ view: "repo" });
+    expect(focusRequests()).toEqual([]);
+    expect(useUiStore.getState().repoTab).toBe("changes");
+  });
+
   it.each(["body", "button"] as const)(
     "focus on the %s, on the tab it was asked from, takes the Tasks tab and focus",
     async (on) => {

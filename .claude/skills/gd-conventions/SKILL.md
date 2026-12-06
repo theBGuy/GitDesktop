@@ -1180,35 +1180,35 @@ one grep away on the named symbol. Grows via Conventions-sync.
   dialog, Clean up branches, a promote, a session's Keep, a submodule) that
   git is CERTAIN to refuse never runs the removal (the read before it does run
   git: rev-parse, ls-files and status, plus a worktree list in Clean up): it
-  stops nothing, releases and holds nothing, and shows git's own refusal (for a
-  submodule, the backend's
-  own) as the route shows a real one, its Force offer included, so a wrong
-  prediction costs a needless prompt, never a deletion while something runs
-  inside. `certainRemoveRefusal` in `src/lib/stores/worktree-removal.ts` reads
-  the backend's refusal axes (`git_worktree_remove_refusal`: git's lock,
-  submodule and status checks; the read skips git's `validate_worktree` check)
-  and walks the axes in git's order, locked, then submodules, then dirty: the
-  first axis that isn't false decides, true giving that refusal and an unread
-  axis giving doubt. `worktreeRemoveRefusalError` (`src/lib/git/worktree.ts`)
-  spells it in git 2.51.1's measured words, a lock's reason (every line of it)
-  as git prints it from the worktree's `locked` file, which the same read
+  stops nothing, releases and holds nothing, and shows git's own refusal
+  (for a submodule, the backend's own) as the route shows a real one, its
+  Force offer included, so a wrong prediction costs a needless prompt,
+  never a deletion while something runs inside. `certainRemoveRefusal` in
+  `src/lib/stores/worktree-removal.ts` reads the backend's refusal axes
+  (`git_worktree_remove_refusal`: git's lock, submodule and status checks;
+  the read skips git's `validate_worktree` check) and walks the axes in
+  git's order, locked, then submodules, then dirty: the first axis that
+  isn't false decides, true giving that refusal and an unread axis giving
+  doubt. `worktreeRemoveRefusalError` (`src/lib/git/worktree.ts`) spells
+  it in git 2.51.1's measured words, a lock's reason (every line of it) as
+  git prints it from the worktree's `locked` file, which the same read
   returns; every route, Clean up included, spells it from that read. A pinned
   Clean up delete that predicts a refusal first answers as the backend's pin
   check, which runs before git's refusal, would (a moved tip or a gone branch;
   a clean row's moved tip still releases first), judged from the fresh
   list's HEAD, which case-twin refs can make differ from the backend's tip
-  read. A submodule remove walks
-  the backend's own check order in `certainSubmoduleRemoveAnswer`
-  (`useRemoveSubmodule`). The refusal read takes the repository the removal
-  runs against and errs for another repository's worktree; a path that isn't
-  the worktree git registered (a subdirectory, a copied folder) reads doubt on
-  every axis. Any doubt (a failed read, an unread axis, a lock whose reason
-  the read can't name, a pin it can't compare with the fresh list's HEAD)
-  releases first and lets git decide, and so does a Keep that will squash,
-  since the squash can leave the tree clean. A forced removal always releases
-  first, but the dialog offers one only for the refusals its classifier reads
-  (dirty, locked), and git's submodule refusal is not among them. Every
-  release first awaits the close of the terminals a previous page load left
+  read. A submodule remove walks the backend's own check order in
+  `certainSubmoduleRemoveAnswer` (`useRemoveSubmodule`). The refusal read
+  takes the repository the removal runs against and errs for another
+  repository's worktree; a path that isn't the worktree git registered (a
+  subdirectory, a copied folder) reads doubt on every axis. Any doubt (a
+  failed read, an unread axis, a lock whose reason the read can't name, a
+  pin it can't compare with the fresh list's HEAD) releases first and lets
+  git decide, and so does a Keep that will squash, since the squash can
+  leave the tree clean. A forced removal always releases first, but the
+  dialog offers one only for the refusals its classifier reads (dirty,
+  locked), and git's submodule refusal is not among them. Every release
+  first awaits the close of the terminals a previous page load left
   running (`closeLeftoverTerminals`, a success-only latch): while it fails, no
   start and no folder write runs. A task run's stop has one owner, `stopRun`
   in `src/lib/stores/taskRun.ts`, which a press, a replacement, a Clear and a

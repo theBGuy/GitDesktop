@@ -14,4 +14,5 @@
   for a forced remove, the task stops first. If a task can't be stopped, the
   folder stays as it is and the app says why. An agent session's terminal keeps
   running, with its output, across session and tab switches until you keep,
-  discard or delete the session.
+  discard or delete the session; quitting GitDesktop or installing an update
+  ends it too.

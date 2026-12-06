@@ -346,8 +346,9 @@ function focusIsHeld(): boolean {
  *  `startRun`, once any previous run's close succeeded; that run's session is
  *  disposed here once the new one started. A start the registry refuses
  *  creates no run record. A start that waited on that close (`requestedTab`
- *  set) takes the tab and focus only while the repository tab is still the
- *  one it was asked from and `focusIsHeld` is false, both read now; otherwise
+ *  set) takes the tab and focus only while its folder is on screen (not under
+ *  Settings), the repository tab is still the one it was asked from and
+ *  `focusIsHeld` is false, all read now; otherwise
  *  it runs in the background, with no focus request armed.
  *
  *  On Windows under `pnpm tauri dev` the in-app PTY can't spawn, so the run is
@@ -425,7 +426,9 @@ function begin(
   if (ui.repoPath === null || taskFolderKey(ui.repoPath) !== key) return;
   if (
     requestedTab !== undefined &&
-    (ui.repoTab !== requestedTab || focusIsHeld())
+    (onScreenFolderKey(ui) !== key ||
+      ui.repoTab !== requestedTab ||
+      focusIsHeld())
   )
     return;
   requestTerminalFocus(id);

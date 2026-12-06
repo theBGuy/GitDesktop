@@ -317,6 +317,21 @@ describe("the Stop & run re-ask in place", () => {
     );
   });
 
+  it("a double-click on Run leaves focus on Cancel, so a fresh Enter cancels and the live run keeps running", async () => {
+    const live = await firstRunPromptThenRunStarts();
+    // The second press's mousedown focuses the button before its detail-2
+    // click, as a browser does.
+    await userEvent.dblClick(screen.getByRole("button", { name: "Run" }));
+    await screen.findByRole("button", { name: "Stop & run" });
+    expect(store().pending).toMatchObject({ reason: "replace" });
+    expect(document.activeElement).toBe(cancel());
+
+    await userEvent.keyboard("{Enter}");
+    expect(store().pending).toBeNull();
+    expect(runForFolder(store(), A)).toBe(live);
+    expect(live.status).toBe("running");
+  });
+
   it("a held Enter landing on Cancel keeps the re-ask; a fresh Enter cancels it", async () => {
     const live = await firstRunPromptThenRunStarts();
     await userEvent.click(screen.getByRole("button", { name: "Run" }));
