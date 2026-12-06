@@ -1,6 +1,10 @@
 import { toast } from "sonner";
 import { create } from "zustand";
 import {
+  endSessionShell,
+  releaseFolder,
+} from "@/features/terminal/session-shells";
+import {
   appendTranscriptNote,
   appendTranscriptText,
   appendTranscriptTool,
@@ -32,6 +36,7 @@ import {
   mcpSupportedFor,
 } from "@/lib/settings/mcp";
 import { repoNameFromPath } from "@/lib/stores/notifications";
+import { certainRemoveRefusal } from "@/lib/stores/worktree-removal";
 import { errorMessage } from "@/lib/tauri/invoke";
 import { toastError } from "@/lib/toast";
 import { bumpNavVersion } from "./navVersion";
@@ -897,19 +902,34 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     if (!s || s.kept || s.running || get().busyId) return;
     set({ busyId: id });
     try {
+      // Free the worktree dir but keep the branch (it holds the work). The
+      // session lingers as a `kept` record you can resume later. Without a
+      // squash, a removal git is certain to refuse answers in git's words,
+      // stopping nothing and running nothing. A squash can make staged-only
+      // changes clean, so a refusal read before it proves nothing: then, as on
+      // any doubt, what runs inside stops first.
+      const willSquash = squash && s.headHash !== s.base;
+      const refusal = willSquash
+        ? null
+        : await certainRemoveRefusal(s.repoPath, s.worktreePath);
+      if (refusal) throw refusal;
       // A running test container bind-mounts this worktree; stop it first so its
       // mount can't block removing the dir and doesn't linger after Keep.
       if (s.isolation === "container")
         await stopTestContainer(s.worktreePath).catch(() => undefined);
-      if (squash && s.headHash !== s.base) {
-        const msg =
-          s.turns[0]?.prompt.split("\n")[0].slice(0, 72).trim() ||
-          "Agent session";
-        await squashWorktree(s.worktreePath, s.base, msg);
+      const release = await releaseFolder(s.worktreePath);
+      try {
+        if (willSquash) {
+          const msg =
+            s.turns[0]?.prompt.split("\n")[0].slice(0, 72).trim() ||
+            "Agent session";
+          await squashWorktree(s.worktreePath, s.base, msg);
+        }
+        await removeWorktree(s.repoPath, s.worktreePath, null, false);
+        await release.forget();
+      } finally {
+        release.done();
       }
-      // Free the worktree dir but keep the branch (it holds the work). The
-      // session lingers as a `kept` record you can resume later.
-      await removeWorktree(s.repoPath, s.worktreePath, null, false);
       toast.success(`Kept on branch ${s.branch}`);
       persist(() => setKept(id, true));
       set({
@@ -971,12 +991,22 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     if (s.isolation === "container")
       await stopTestContainer(s.worktreePath).catch(() => undefined);
     try {
-      const { branchCleanup } = await removeWorktree(
-        s.repoPath,
-        s.worktreePath,
-        s.branch,
-        true,
-      );
+      // What runs inside the worktree, the shell included, stops (and is waited
+      // for) before the delete; a failed stop or removal keeps the session and
+      // its stopped shell.
+      const release = await releaseFolder(s.worktreePath);
+      let branchCleanup: BranchCleanup;
+      try {
+        ({ branchCleanup } = await removeWorktree(
+          s.repoPath,
+          s.worktreePath,
+          s.branch,
+          true,
+        ));
+        await release.forget();
+      } finally {
+        release.done();
+      }
       persist(() => removeTranscript(id));
       // The container home holds the agent's conversation and its sign-in copy, so it goes
       // only once the worktree is gone: a failed removal leaves the session usable. It is
@@ -998,6 +1028,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     if (!s || !s.kept) return;
     persist(() => removeTranscript(id));
     if (s.isolation === "container") cleanUpSandbox(s.claudeSessionId);
+    void endSessionShell(id).catch(toastError);
     removeSession(get, set, id);
   },
 }));

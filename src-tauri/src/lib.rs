@@ -258,6 +258,7 @@ pub fn run() {
             git::worktree::git_worktree_unlock,
             git::worktree::git_worktree_repair,
             git::worktree::git_worktree_remove,
+            git::worktree::git_worktree_remove_refusal,
             git::worktree::git_worktree_prune,
             git::promote_marker::git_promote_begin,
             git::promote_marker::git_promote_touch,
@@ -285,6 +286,7 @@ pub fn run() {
             pty::pty_write,
             pty::pty_resize,
             pty::pty_close,
+            pty::pty_close_all,
             pty::detect_interpreters,
             pty::resolve_task_interpreter,
             pty::resolve_task_script,
@@ -849,6 +851,7 @@ pub fn run() {
             agent::agent_session,
             tray::set_close_to_tray,
             tray::set_parked_writes,
+            tray::set_running_tasks,
             tray::quit_prompt_shown,
             tray::quit_prompt_closed,
             tray::quit_app,
@@ -857,13 +860,18 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {
+            // Every exit route but the Windows update install ends here (that one
+            // awaits `pty_close_all` first). It kills every terminal's live tree,
+            // the kills within the 3 s budget (console disposal can run past it),
+            // and refuses any later open. Blocking is fine: the loop is finishing.
+            if let tauri::RunEvent::Exit = event {
+                pty::close_all(&tauri::Manager::state::<pty::PtyState>(app));
+            }
             // A Dock click (or a Finder relaunch) on a close-to-tray-hidden window must
             // bring it back; show/unminimize/focus is harmless when it's already shown.
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event {
                 tray::show_main_window(app);
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app, &event);
         });
 }

@@ -12,12 +12,14 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
+import { runningTasksUnder } from "@/features/terminal/session-shells";
 import {
   opStateOptions,
   repoStatusOptions,
   useUserWorktrees,
 } from "@/lib/git/queries";
 import type { UserWorktree } from "@/lib/git/worktree";
+import { runningTaskRuns, useTaskRunStore } from "@/lib/stores/taskRun";
 import { useWorktreeRemovalStore } from "@/lib/stores/worktree-removal";
 
 /**
@@ -142,6 +144,9 @@ function PromoteBody({
     mainConflicted ||
     worktree.isLocked ||
     !worktree.branch;
+  // The promote's removal stops these first.
+  const running = useTaskRunStore(runningTaskRuns);
+  const stoppedTasks = runningTasksUnder(running, worktree.path);
 
   function doPromote() {
     if (!mainPath || !worktree.branch || blocked) return;
@@ -185,6 +190,13 @@ function PromoteBody({
           <span className="font-mono">—</span>
         )}
       </div>
+
+      {stoppedTasks.map((run) => (
+        <p key={run.token} className="text-xs text-warning break-words">
+          “{run.task.name}” is still running in this worktree. Promoting removes
+          the worktree, which stops it.
+        </p>
+      ))}
 
       {checking ? (
         <p className="flex items-center gap-2 text-xs text-muted-foreground">

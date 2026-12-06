@@ -7,39 +7,73 @@ import {
   WarningCircleIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { lazy, Suspense } from "react";
-import { LazyPanelFallback } from "@/components/lazy-panel-fallback";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { PathText } from "@/components/path-text";
+import { SizedLabel } from "@/components/sized-label";
 import { Button } from "@/components/ui/button";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
+import { LazyTerminal } from "@/features/terminal/LazyTerminal";
+import {
+  TASK_STOP_LABEL,
+  TASK_STOP_REASON,
+} from "@/features/terminal/task-stop-copy";
 import { clipTitle } from "@/lib/clip-title";
-import { ptyClose } from "@/lib/pty";
 import { useResolvedTaskScript } from "@/lib/scripts/queries";
-import { INTERPRETERS, parseArgs } from "@/lib/scripts/types";
-import { taskPtyId, useTaskRunStore } from "@/lib/stores/taskRun";
+import { INTERPRETERS } from "@/lib/scripts/types";
+import {
+  type ActiveRun,
+  runForFolder,
+  taskPtyId,
+  useTaskRunStore,
+} from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
-
-// Reuse the interactive PTY terminal (xterm + Rust PTY). Lazy so its chunk loads
-// with the first run rather than on boot.
-const Terminal = lazy(() =>
-  import("@/features/terminal/Terminal").then((m) => ({ default: m.Terminal })),
-);
 
 const INTERPRETER_LABELS: Record<string, string> = Object.fromEntries(
   INTERPRETERS.map((i) => [i.id, i.label]),
 );
 
+/** The header's first action: Stop, held while a stop runs, Rerun once exited. */
+type PaneActionKind = "stop" | "stopping" | "rerun";
+
+function paneActionKind(run: ActiveRun): PaneActionKind {
+  switch (true) {
+    case run.status === "exited":
+      return "rerun";
+    case run.stopping === true:
+      return "stopping";
+    default:
+      return "stop";
+  }
+}
+
+const PANE_LABEL: Record<PaneActionKind, string> = {
+  ...TASK_STOP_LABEL,
+  rerun: "Rerun",
+};
+
+/** While stopping the held reason is the hover text, so no title. */
+const PANE_ACTION: Record<
+  PaneActionKind,
+  { Icon: typeof StopIcon; title: string | undefined }
+> = {
+  stop: { Icon: StopIcon, title: "Stop the running task" },
+  stopping: { Icon: StopIcon, title: undefined },
+  rerun: { Icon: ArrowClockwiseIcon, title: "Run this task again" },
+};
+
 export function TaskRunView() {
   const repoPath = useUiStore((s) => s.repoPath);
-  const activeRun = useTaskRunStore((s) => s.activeRun);
+  // Only the open folder's run; runs in other folders keep going unseen here.
+  const run = useTaskRunStore((s) => runForFolder(s, repoPath));
   const rerun = useTaskRunStore((s) => s.rerun);
-  const markExited = useTaskRunStore((s) => s.markExited);
+  const stop = useTaskRunStore((s) => s.stop);
   const clear = useTaskRunStore((s) => s.clear);
   // Above the empty state so the hook order is stable; the query disables itself
   // without a run (and for an inline task).
-  const resolved = useResolvedTaskScript(activeRun?.task ?? null, repoPath);
+  const resolved = useResolvedTaskScript(run?.task ?? null, repoPath);
 
-  if (!activeRun || !repoPath) {
+  if (!run || !repoPath) {
     return (
       <DiffPlaceholder
         icon={PlayCircleIcon}
@@ -48,10 +82,12 @@ export function TaskRunView() {
     );
   }
 
-  const { task, args, status, code, token } = activeRun;
-  const ptyId = taskPtyId(activeRun);
+  const { task, args, status, code } = run;
+  const ptyId = taskPtyId(run);
   const running = status === "running";
   const succeeded = status === "exited" && code === 0;
+  const kind = paneActionKind(run);
+  const action = PANE_ACTION[kind];
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -97,63 +133,49 @@ export function TaskRunView() {
 
         <span className="flex-1" />
 
-        {running ? (
+        {/* ONE element across Stop, Stopping… and Rerun, so focus on Stop
+            survives the stop and lands on Rerun; a held Enter from the Stop
+            press never reruns. */}
+        <DisabledReasonButton
+          size="xs"
+          variant="ghost"
+          onClick={() => {
+            // The token ties a press to the run it was drawn for; the store
+            // refuses it once a newer run holds the folder.
+            if (kind === "stop") stop(run.folder, run.token);
+            else if (kind === "rerun") rerun(run.folder, run.token);
+          }}
+          onKeyDown={ignoreHeldEnter}
+          disabled={kind === "stopping"}
+          reason={TASK_STOP_REASON}
+          title={action.title}
+        >
+          <action.Icon data-icon="inline-start" />
+          <SizedLabel label={PANE_LABEL[kind]} all={PANE_LABEL} />
+        </DisabledReasonButton>
+        {!running && (
           <Button
-            size="xs"
+            size="icon-xs"
             variant="ghost"
-            onClick={() => ptyClose(ptyId).catch(() => undefined)}
-            title="Stop the running task"
+            className="text-muted-foreground"
+            onClick={() => clear(run.folder, run.token)}
+            title="Clear the run"
+            aria-label="Clear the run"
           >
-            <StopIcon data-icon="inline-start" />
-            Stop
+            <XIcon />
           </Button>
-        ) : (
-          <>
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={rerun}
-              title="Run this task again"
-            >
-              <ArrowClockwiseIcon data-icon="inline-start" />
-              Rerun
-            </Button>
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              className="text-muted-foreground"
-              onClick={clear}
-              title="Clear the run"
-              aria-label="Clear the run"
-            >
-              <XIcon />
-            </Button>
-          </>
         )}
       </div>
 
-      <Suspense
-        fallback={
-          <LazyPanelFallback
-            name="the task output"
-            className="min-h-0 flex-1 p-1"
-          />
-        }
-      >
-        <Terminal
-          key={ptyId}
-          ptyId={ptyId}
-          kind="task"
-          cwd={repoPath}
-          ports={[]}
-          interpreter={task.interpreter}
-          body={task.source.kind === "inline" ? task.source.body : undefined}
-          path={task.source.kind === "file" ? task.source.path : undefined}
-          args={parseArgs(args)}
-          onExit={(c) => markExited(token, c)}
-          className="min-h-0 flex-1 px-1 pb-1"
-        />
-      </Suspense>
+      {/* The terminal view only shows the run's session; the store starts and
+          stops it, so hiding this pane or switching folders leaves the run
+          going. Lazy so the view's chunk loads with the first run. */}
+      <LazyTerminal
+        key={ptyId}
+        sessionId={ptyId}
+        className="min-h-0 flex-1 px-1 pb-1"
+        loadingName="the task output"
+      />
     </div>
   );
 }

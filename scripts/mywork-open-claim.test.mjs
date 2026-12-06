@@ -1,7 +1,9 @@
-// Pins the click-time open claim of the five sites that await before calling a
+// Pins the click-time open claim of the six sites that await before calling a
 // ui-store navigator: My work's `openItem`, its review clone's `cloneForReview`
 // and that clone's toast action `openClonedPr` (MyWorkScreen.tsx), the Activity
-// dock's `navigate` (ActivityDock.tsx) and the Projects board's `openInClone`
+// dock's `navigate` and its task row's `openTaskRun` (ActivityDock.tsx, the
+// second below the first, so the first's mutants still hit `navigate`'s text)
+// and the Projects board's `openInClone`
 // (use-card-open.ts), whose file holds no other claim. Each declares
 // `const claimed = claimRepoOpen();` once, as a top-level statement of its body,
 // ahead of its first `await`, `throw` and navigator call, and after its early
@@ -19,7 +21,7 @@
 // An older jump still held on its repo-shell warm-up checks the open claims, so
 // a click that claimed late, or never read its claim, lets an older target land
 // over a newer one, or lets a newer open be retired by an older click. A narrow
-// pin on these five functions, not a src-wide scanner; each check must go red on
+// pin on these six functions, not a src-wide scanner; each check must go red on
 // the in-memory mutants below, so a scan that can't fail on those edits fails
 // here instead.
 //
@@ -66,6 +68,12 @@ const SITES = {
   navigate: {
     file: "src/features/activity/ActivityDock.tsx",
     head: /\bconst navigate = \(n: AppNotification\) => \{/g,
+    params: false,
+    generation: "clickGen",
+  },
+  openTaskRun: {
+    file: "src/features/activity/ActivityDock.tsx",
+    head: /\bconst openTaskRun = \(run: ActiveRun\) => \{/g,
     params: false,
     generation: "clickGen",
   },
@@ -350,6 +358,20 @@ const TOAST_LAND =
 /** Each site's navigator call, below its last await and check. */
 const REVIEW_CALL = "    openPr({\n      ...clonedPrTarget(";
 const TOAST_CALL = "  useUiStore.getState().openPr({\n";
+/** openTaskRun's claim through its validate, the end of the validate's catch
+ *  and the check after it, its stillValid through the call, and the call. Each
+ *  holds a line `navigate` lacks, so a mutant never lands in `navigate`, which
+ *  sits above it. */
+const TASK_HEAD =
+  "    const claimed = claimRepoOpen();\n    const superseded = () =>\n      gen !== clickGen ||\n      useUiStore.getState().interactionEpoch !== startEpoch ||\n      !claimed();\n    const missing = () =>\n      toast.info(\n        `The folder for ${run.repoName} is missing or is no longer a Git repository, so nothing was opened.`,\n      );\n    void (async () => {\n      let info: RepoInfo;\n      try {\n        info = await validateRepo(run.folder);\n";
+const TASK_VALIDATE =
+  "        return;\n      }\n      if (superseded()) return;\n      const key = taskFolderKey(run.folder);\n";
+const TASK_VALID =
+  '      const stillValid = (epochAtRequest: number) =>\n        gen === clickGen &&\n        useUiStore.getState().interactionEpoch === epochAtRequest;\n      openRepoView({\n        ...target,\n        tab: "tasks",\n';
+const TASK_CALL =
+  '      openRepoView({\n        ...target,\n        tab: "tasks",\n';
+const TASK_LAND =
+  '        tab: "tasks",\n        carryHistory: true,\n        stillValid,\n';
 
 /** Each mutant breaks one clause of the contract. */
 const MUTANTS = {
@@ -592,6 +614,63 @@ const MUTANTS = {
       `        const stillValid = () => true;\n${NAV_REPO_CALL}`,
     ),
     [QUALIFIED]: qualified(NAV_REPO_CALL, "        "),
+  },
+  openTaskRun: {
+    "the claim removed": once(
+      TASK_HEAD,
+      TASK_HEAD.replace(CLAIM, () => ""),
+    ),
+    "the claim after the first await": once(
+      TASK_HEAD,
+      TASK_HEAD.replace(CLAIM, () => `    await null;\n${CLAIM}`),
+    ),
+    "a return between the claim and the first await": once(
+      TASK_HEAD,
+      TASK_HEAD.replace(CLAIM, () => `${CLAIM}    if (gen < 0) return;\n`),
+    ),
+    "superseded no longer reads the claim": once(
+      TASK_HEAD,
+      TASK_HEAD.replace(
+        "startEpoch ||\n      !claimed();\n",
+        () => "startEpoch;\n",
+      ),
+    ),
+    "the superseded check after the validate removed": once(
+      TASK_VALIDATE,
+      "        return;\n      }\n      const key = taskFolderKey(run.folder);\n",
+    ),
+    "the openRepoView call drops stillValid": once(
+      TASK_LAND,
+      '        tab: "tasks",\n        carryHistory: true,\n',
+    ),
+    "the openRepoView call's stillValid behind a ternary": ternary(
+      TASK_LAND,
+      "gen > 0",
+    ),
+    "a spread after the openRepoView call's stillValid": below(
+      TASK_LAND,
+      "        ...(opts ?? {}),\n",
+    ),
+    "the claim read inside stillValid": once(
+      TASK_VALID,
+      TASK_VALID.replace(
+        "gen === clickGen &&\n",
+        () => "gen === clickGen &&\n        claimed() &&\n",
+      ),
+    ),
+    "stillValid without the generation": once(
+      TASK_VALID,
+      TASK_VALID.replace("        gen === clickGen &&\n", () => ""),
+    ),
+    "openTaskRun renamed": once(
+      "const openTaskRun = (run: ActiveRun) => {",
+      "const openRow = (run: ActiveRun) => {",
+    ),
+    "a nested const shadow of stillValid": once(
+      TASK_CALL,
+      `      const stillValid = () => true;\n${TASK_CALL}`,
+    ),
+    [QUALIFIED]: qualified(TASK_CALL, "      "),
   },
   openInClone: {
     "the claim removed": once(CLAIM, ""),

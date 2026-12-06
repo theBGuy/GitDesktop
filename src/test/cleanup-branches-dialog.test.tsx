@@ -54,6 +54,12 @@ import {
 import { refuseWhilePushRuns } from "@/lib/git/queries";
 import type { Branch, FileEntry, RepoStatus } from "@/lib/git/types";
 import { listWorktrees } from "@/lib/git/worktree";
+import type { TaskDef } from "@/lib/scripts/types";
+import {
+  type ActiveRun,
+  taskFolderKey,
+  useTaskRunStore,
+} from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
 import {
   CLEANUP_TIP_MOVED_REASON,
@@ -1238,6 +1244,116 @@ describe("confirms", () => {
     expect(
       screen.queryByRole("dialog", { name: "Remove worktree?" }),
     ).toBeNull();
+  });
+});
+
+describe("confirms name each task the batch's removals stop", () => {
+  let seq = 0;
+  function taskRun(
+    name: string,
+    folder: string,
+    status: ActiveRun["status"],
+  ): ActiveRun {
+    seq++;
+    const task: TaskDef = {
+      id: `t${seq}`,
+      name,
+      description: "",
+      interpreter: "bash",
+      source: { kind: "inline", body: "echo hi" },
+      args: "",
+      argDocs: [],
+      confirmBeforeRun: false,
+      scope: "global",
+      runConfirmedIn: [],
+    };
+    return {
+      task,
+      args: "",
+      token: seq,
+      status,
+      code: status === "running" ? null : 0,
+      folder,
+      repoName: "demo",
+      startedAt: 0,
+      seen: true,
+    };
+  }
+  function seedRuns(...runs: ActiveRun[]) {
+    useTaskRunStore.setState({
+      runs: Object.fromEntries(runs.map((r) => [taskFolderKey(r.folder), r])),
+    });
+  }
+  afterEach(() => {
+    useTaskRunStore.setState(useTaskRunStore.getInitialState(), true);
+  });
+
+  it("appends one sentence per running task to the Delete confirm, for the worktree that holds it", async () => {
+    statusByPath.set("C:/wt/r-w1", "clean");
+    statusByPath.set("C:/wt/r-w2", "clean");
+    // Only the second worktree has a running task; the first's run exited.
+    seedRuns(
+      taskRun("serve", "C:/wt/r-w1", "exited"),
+      taskRun("build", "C:/wt/r-w2", "running"),
+    );
+    const { user } = renderDialog({
+      repoPath: "C:/repos/running-tasks",
+      branches: [
+        branch("r-w1", 300),
+        branch("r-w2", 250),
+        branch("r-plain", OLD),
+      ],
+      worktrees: {
+        "r-w1": { path: "C:/wt/r-w1" },
+        "r-w2": { path: "C:/wt/r-w2" },
+      },
+    });
+    await user.click(screen.getByRole("button", { name: /^delete$/i }));
+    await user.click(optIn());
+    await landVerdicts({ "r-plain": "clean" });
+    await waitFor(() =>
+      expect(boxOf("r-w2")).not.toHaveAttribute("aria-disabled"),
+    );
+    await user.click(boxOf("r-w1"));
+    await user.click(boxOf("r-w2"));
+    await waitFor(() => expect(isChecked("r-plain")).toBe(true));
+    await user.click(primary());
+    const confirm = await screen.findByRole("dialog", {
+      name: "Delete branches?",
+    });
+    expect(confirm).toHaveTextContent(
+      "The branches can be restored from Recover lost work; the removed worktrees can't. “build” is still running in the worktree for r-w2. Removing that worktree stops it.",
+    );
+    expect(confirm).not.toHaveTextContent("serve");
+    expect(
+      within(confirm).getByText("r-w2", { selector: ".font-mono" }),
+    ).toBeInTheDocument();
+  });
+
+  it("appends the sentence to the Archive confirm too, and none without a running task", async () => {
+    statusByPath.set("C:/wt/q-w", "clean");
+    seedRuns(taskRun("lint", "C:/wt/q-w/packages/app", "running"));
+    const { user } = renderDialog({
+      repoPath: "C:/repos/running-archive",
+      branches: [branch("q-w", OLD), branch("q-old", OLD)],
+      worktrees: { "q-w": { path: "C:/wt/q-w" } },
+    });
+    await user.click(optIn());
+    await landVerdicts({ "q-old": "clean", "q-w": "clean" });
+    await waitFor(() =>
+      expect(boxOf("q-w")).not.toHaveAttribute("aria-disabled"),
+    );
+    await user.click(boxOf("q-w"));
+    await user.click(primary());
+    const confirm = await screen.findByRole("dialog", {
+      name: "Remove worktree?",
+    });
+    expect(confirm).toHaveTextContent(
+      "Archived branches can be unarchived anytime. “lint” is still running in the worktree for q-w. Removing that worktree stops it.",
+    );
+    // The line reads the store live: a task that exits drops out.
+    act(() => seedRuns());
+    expect(confirm).not.toHaveTextContent("is still running");
   });
 });
 

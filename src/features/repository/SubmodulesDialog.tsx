@@ -11,7 +11,7 @@ import {
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ComponentProps, Ref } from "react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { PathText } from "@/components/path-text";
@@ -39,6 +39,10 @@ import {
   useRetryFocusRescue,
 } from "@/features/conversations/ConversationListPanel";
 import { refreshFailed } from "@/features/conversations/remote-section-state";
+import {
+  runningTasksUnder,
+  submoduleFolder,
+} from "@/features/terminal/session-shells";
 import { nameFromUrl } from "@/features/welcome/clone-utils";
 import { clipTitle } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
@@ -58,6 +62,7 @@ import type { Submodule } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { useConfirm } from "@/lib/stores/confirm";
 import { refuseIfSwitched } from "@/lib/stores/notifications";
+import { runningTaskRuns, useTaskRunStore } from "@/lib/stores/taskRun";
 import { toastError } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
@@ -512,9 +517,27 @@ function SubmoduleList({
     // escalation prompt asks a destructive question about the old repo's path.
     const switchedAway = () =>
       refuseIfSwitched(removeIn, "nothing was removed");
+    const removalNote =
+      "The removal is staged for you to commit. Its cached repository data under .git/modules is kept, so the submodule can be restored, unless you delete it here.";
+    const stopped = runningTasksUnder(
+      runningTaskRuns(useTaskRunStore.getState()),
+      submoduleFolder(removeIn, s.path),
+    );
     const first = await useConfirm.getState().askChecked({
       title: `Remove ${s.path}?`,
-      body: "The removal is staged for you to commit. Its cached repository data under .git/modules is kept, so the submodule can be restored, unless you delete it here.",
+      body:
+        stopped.length === 0 ? (
+          removalNote
+        ) : (
+          <>
+            {removalNote}
+            {stopped.map((run) => (
+              <Fragment key={run.token}>
+                {` “${run.task.name}” is still running in this submodule. Removing the submodule stops it.`}
+              </Fragment>
+            ))}
+          </>
+        ),
       confirmLabel: "Remove",
       confirmVariant: "destructive",
       checkboxLabel: "Also delete cached repository data",
