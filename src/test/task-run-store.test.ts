@@ -1,10 +1,23 @@
 import { toast } from "sonner";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { releaseFolder } from "@/features/terminal/session-shells";
 import {
   attachTerminalSession,
+  closeLeftoverTerminals,
+  disposeTerminalSession,
   disposeTerminalSessionsUnder,
+  holdFolderStarts,
   stopTerminalSession,
 } from "@/features/terminal/sessions";
+import { appAnnouncementSnapshot } from "@/lib/app-announce";
 import type { PtyEvent } from "@/lib/pty";
 import type { TaskDef } from "@/lib/scripts/types";
 import {
@@ -64,13 +77,23 @@ const h = vi.hoisted(() => {
 });
 
 vi.mock("@/lib/pty", () => h.pty);
-// The real registry runs; the stop entry point is only counted.
+vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tauri/invoke")>();
+  return {
+    ...actual,
+    invoke: vi.fn((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "pty_close_all" ? Promise.resolve() : actual.invoke(cmd, args),
+    ),
+  };
+});
+// The real registry runs; the stop and dispose entry points are only counted.
 vi.mock("@/features/terminal/sessions", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/features/terminal/sessions")>();
   return {
     ...actual,
     stopTerminalSession: vi.fn(actual.stopTerminalSession),
+    disposeTerminalSession: vi.fn(actual.disposeTerminalSession),
   };
 });
 vi.mock("@xterm/xterm", () => ({ Terminal: h.FakeTerminal }));
@@ -178,6 +201,10 @@ async function sessionShows(run: ActiveRun): Promise<boolean> {
 }
 
 const closedIds = () => h.pty.ptyClose.mock.calls.map((c) => c[0]);
+
+// The registry's first open waits on the page-load close-all; settle it once
+// so every open below is sent in the step that starts it.
+beforeAll(() => closeLeftoverTerminals());
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -288,7 +315,8 @@ describe("task run slots", () => {
     const a = await startIn(A);
     exitEvent(a, 0);
     open(B, "changes");
-    store().rerun(A);
+    store().rerun(A, a.token);
+    await settle();
     expect(h.pty.ptyOpen.mock.lastCall?.[1].cwd).toBe(A);
     const again = runIn(A);
     expect(again?.token).not.toBe(a.token);
@@ -317,13 +345,26 @@ describe("task run slots", () => {
     expect(store().runs).toBe(runs);
   });
 
-  it("asks once before a file task's first run here", async () => {
-    await store().request(fileTask());
+  it("asks before a file task's first run here, and starts a task already confirmed here directly", async () => {
+    const t = fileTask();
+    await store().request(t);
     expect(store().pending).toMatchObject({
       reason: "confirm",
       firstRun: true,
       folder: A,
     });
+    store().confirmPending("");
+    const first = runIn(A);
+    expect(first?.status).toBe("running");
+    exitEvent(first as ActiveRun, 0);
+    // The run dialog records the confirmation on the task under the folder's
+    // identity; the next request carries it.
+    await store().request({ ...t, runConfirmedIn: [`id:${A}`] });
+    await settle();
+    expect(store().pending).toBeNull();
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(2);
+    expect(runIn(A)).toMatchObject({ status: "running" });
+    expect(runIn(A)?.token).not.toBe(first?.token);
   });
 
   it("a repository switch during the first-run lookup starts nothing", async () => {
@@ -354,6 +395,7 @@ describe("task run slots", () => {
     const first = await startIn(A);
     await store().request(task());
     store().confirmPending("");
+    await settle();
     const second = runIn(A);
     expect(second?.token).not.toBe(first.token);
     store().markExited(A, first.token, 5);
@@ -403,7 +445,7 @@ describe("seen", () => {
     const a = await startIn(A);
     open(B);
     exitEvent(a, 0);
-    store().dismiss("c:\\repos\\a");
+    store().dismiss("c:\\repos\\a", a.token);
     expect(runIn(A)?.seen).toBe(true);
     expect(dockTaskRuns(store())).toEqual([]);
   });
@@ -413,7 +455,7 @@ describe("stop, clear, release and forget", () => {
   it("a Stop the user pressed leaves no dock row", async () => {
     const a = await startIn(A);
     useUiStore.setState({ repoTab: "changes" });
-    await store().stop(A);
+    await store().stop(A, a.token);
     exitEvent(a, null);
     expect(dockTaskRuns(store())).toEqual([]);
     expect(runIn(A)?.seen).toBe(true);
@@ -434,16 +476,22 @@ describe("stop, clear, release and forget", () => {
     const a = await startIn(A);
     expect(runIn(A)?.stopping).toBe(false);
     await settle();
-    const first = store().stop(A);
+    const first = store().stop(A, a.token);
     expect(runIn(A)?.stopping).toBe(true);
-    const second = store().stop(A);
+    const second = store().stop(A, a.token);
     await settle();
     expect(stopTerminalSession).toHaveBeenCalledTimes(1);
     expect(h.pty.ptyClose).toHaveBeenCalledTimes(1);
     expect(closedIds()).toEqual([taskPtyId(a)]);
     close.resolve();
     await Promise.all([first, second]);
-    expect(runIn(A)).toMatchObject({ status: "running", stopping: true });
+    // The close's settle marks the run exited; its later exit changes nothing.
+    expect(runIn(A)).toMatchObject({
+      status: "exited",
+      code: null,
+      stopping: false,
+      seen: true,
+    });
     exitEvent(a, null);
     expect(runIn(A)).toMatchObject({
       status: "exited",
@@ -458,7 +506,7 @@ describe("stop, clear, release and forget", () => {
     h.pty.ptyClose.mockReturnValue(close.promise);
     const a = await startIn(A);
     await startIn(B);
-    const stopped = store().stop(A);
+    const stopped = store().stop(A, a.token);
     expect(runIn(A)?.stopping).toBe(true);
     expect(runIn(B)?.stopping).toBe(false);
     close.resolve();
@@ -471,20 +519,19 @@ describe("stop, clear, release and forget", () => {
     ["before", true],
     ["after", false],
   ])(
-    "an exit landing %s the close resolves ends stopping",
+    "the close's settle ends stopping, the exit landing %s it",
     async (_n, early) => {
       const close = deferred();
       h.pty.ptyClose.mockReturnValue(close.promise);
       const a = await startIn(A);
-      const stopped = store().stop(A);
+      const stopped = store().stop(A, a.token);
       await settle();
       if (early) exitEvent(a, null);
+      expect(runIn(A)).toMatchObject({ status: "running", stopping: true });
       close.resolve();
       await stopped;
-      if (!early) {
-        expect(runIn(A)).toMatchObject({ status: "running", stopping: true });
-        exitEvent(a, null);
-      }
+      expect(runIn(A)).toMatchObject({ status: "exited", stopping: false });
+      if (!early) exitEvent(a, null);
       expect(runIn(A)).toMatchObject({ status: "exited", stopping: false });
     },
   );
@@ -493,40 +540,43 @@ describe("stop, clear, release and forget", () => {
     const error = vi.spyOn(toast, "error");
     h.pty.ptyClose.mockImplementationOnce(() => Promise.reject(CLOSE_FAILED));
     const a = await startIn(A, task({ name: "build" }));
-    await expect(store().stop(A)).resolves.toBeUndefined();
+    await expect(store().stop(A, a.token)).resolves.toBeUndefined();
     expect(runIn(A)).toMatchObject({ status: "running", stopping: false });
     expect(error).toHaveBeenCalledTimes(1);
     expect(error.mock.calls[0][0]).toBe("Couldn't stop “build”");
-    const again = store().stop(A);
+    // The give-back dropped the pressed mark; the second press sets it again.
+    useUiStore.setState({ repoTab: "changes" });
+    const again = store().stop(A, a.token);
     expect(runIn(A)?.stopping).toBe(true);
     await again;
     expect(h.pty.ptyClose).toHaveBeenCalledTimes(2);
     expect(closedIds()).toEqual([taskPtyId(a), taskPtyId(a)]);
     expect(error).toHaveBeenCalledTimes(1);
-    // The give-back dropped the pressed mark; the second press set it again.
-    useUiStore.setState({ repoTab: "changes" });
-    exitEvent(a, null);
-    expect(runIn(A)?.seen).toBe(true);
+    expect(runIn(A)).toMatchObject({ status: "exited", seen: true });
     error.mockRestore();
   });
 
-  it("a failed close after the run exited changes nothing and toasts nothing", async () => {
+  it("a failed close after the exit arrived gives the Stop back and toasts once", async () => {
     const error = vi.spyOn(toast, "error");
     const close = deferred();
-    h.pty.ptyClose.mockReturnValue(close.promise);
-    const a = await startIn(A);
-    const stopped = store().stop(A);
+    h.pty.ptyClose.mockReturnValueOnce(close.promise);
+    const a = await startIn(A, task({ name: "build" }));
+    const stopped = store().stop(A, a.token);
     await settle();
     exitEvent(a, null);
     close.reject(CLOSE_FAILED);
     await stopped;
-    expect(runIn(A)).toMatchObject({ status: "exited", stopping: false });
-    expect(error).not.toHaveBeenCalled();
+    expect(runIn(A)).toMatchObject({ status: "running", stopping: false });
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toBe("Couldn't stop “build”");
+    await store().stop(A, a.token);
+    expect(closedIds()).toEqual([taskPtyId(a), taskPtyId(a)]);
+    expect(runIn(A)).toMatchObject({ status: "exited", code: null });
     error.mockRestore();
   });
 
   it.each([
-    ["a rerun", () => store().rerun(A)],
+    ["a rerun", (a: ActiveRun) => store().rerun(A, a.token)],
     [
       "a confirmed replace",
       async () => {
@@ -535,23 +585,27 @@ describe("stop, clear, release and forget", () => {
       },
     ],
   ])(
-    "%s while stopping starts a fresh run the old close's failure never touches",
+    "%s while stopping waits on that close; its failure keeps the old run and toasts once",
     async (_n, replace) => {
       const error = vi.spyOn(toast, "error");
       const close = deferred();
       h.pty.ptyClose.mockReturnValueOnce(close.promise);
       const a = await startIn(A);
       await settle();
-      const stopped = store().stop(A);
+      const stopped = store().stop(A, a.token);
       expect(runIn(A)?.stopping).toBe(true);
-      await replace();
-      const next = runIn(A);
-      expect(next?.token).not.toBe(a.token);
-      expect(next).toMatchObject({ status: "running", stopping: false });
+      await replace(a);
+      expect(runIn(A)?.token).toBe(a.token);
       close.reject(CLOSE_FAILED);
       await stopped;
-      expect(runIn(A)).toBe(next);
-      expect(error).not.toHaveBeenCalled();
+      await settle();
+      expect(runIn(A)).toMatchObject({
+        token: a.token,
+        status: "running",
+        stopping: false,
+      });
+      expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1);
+      expect(error).toHaveBeenCalledTimes(1);
       error.mockRestore();
     },
   );
@@ -559,17 +613,76 @@ describe("stop, clear, release and forget", () => {
   it("Stop without a running run closes nothing", async () => {
     const a = await startIn(A);
     exitEvent(a, 0);
-    await store().stop(A);
-    await store().stop(B);
+    await store().stop(A, a.token);
+    await store().stop(B, a.token);
     expect(h.pty.ptyClose).not.toHaveBeenCalled();
   });
 
-  it("clear disposes the session and removes the run", async () => {
+  it("clear closes the run, then disposes the session and removes the run", async () => {
     const a = await startIn(A);
     exitEvent(a, 0);
-    store().clear(A);
+    await store().clear(A, a.token);
+    expect(closedIds()).toEqual([taskPtyId(a)]);
     expect(runIn(A)).toBeNull();
     expect(await sessionShows(a)).toBe(false);
+  });
+
+  it.each([
+    ["Run", (t: TaskDef) => store().request(t)],
+    ["Rerun", (_t: TaskDef, a: ActiveRun) => store().rerun(A, a.token)],
+  ] as const)(
+    "a %s pressed while a Clear's close is in flight starts over the cleared run",
+    async (_name, press) => {
+      const t = task();
+      const a = await startIn(A, t);
+      exitEvent(a, 0);
+      const close = deferred();
+      h.pty.ptyClose.mockReturnValueOnce(close.promise);
+      const cleared = store().clear(A, a.token);
+      await press(t, a);
+      expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1);
+      close.resolve();
+      await cleared;
+      await settle();
+      expect(closedIds()).toEqual([taskPtyId(a)]);
+      expect(h.pty.ptyOpen).toHaveBeenCalledTimes(2);
+      const next = runIn(A);
+      expect(next).toMatchObject({ status: "running" });
+      expect(next?.token).not.toBe(a.token);
+      const disposals = vi
+        .mocked(disposeTerminalSession)
+        .mock.calls.filter(([id]) => id === taskPtyId(a));
+      expect(disposals).toHaveLength(1);
+      expect(await sessionShows(a)).toBe(false);
+      if (next) expect(await sessionShows(next)).toBe(true);
+    },
+  );
+
+  it("a Clear whose close fails keeps the run and toasts once; a later Run closes the old PTY before it opens", async () => {
+    const error = vi.spyOn(toast, "error");
+    const t = task({ name: "build" });
+    const a = await startIn(A, t);
+    exitEvent(a, 0);
+    const exited = runIn(A);
+    h.pty.ptyClose.mockRejectedValueOnce(CLOSE_FAILED);
+    await expect(store().clear(A, a.token)).resolves.toBeUndefined();
+    expect(runIn(A)).toBe(exited);
+    expect(await sessionShows(a)).toBe(true);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toBe("Couldn't stop “build”");
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1);
+
+    await store().request(t);
+    await settle();
+    expect(closedIds()).toEqual([taskPtyId(a), taskPtyId(a)]);
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(2);
+    expect(h.pty.ptyClose.mock.invocationCallOrder[1]).toBeLessThan(
+      h.pty.ptyOpen.mock.invocationCallOrder[1],
+    );
+    expect(runIn(A)).toMatchObject({ status: "running" });
+    expect(runIn(A)?.token).not.toBe(a.token);
+    expect(error).toHaveBeenCalledTimes(1);
+    error.mockRestore();
   });
 
   it("a released run stays as a stopped, unseen run", async () => {
@@ -608,14 +721,14 @@ describe("stop, clear, release and forget", () => {
     });
   });
 
-  it("release stops only running runs under the folder, nested worktree included", async () => {
+  it("release closes every run under the folder, an exited one and a nested worktree included", async () => {
     const wt = await startIn(WT);
     exitEvent(wt, 0);
     const wtExited = runIn(WT);
     const a = await startIn(A);
     const sibling = await startIn(A2);
     await releaseTaskRunsUnder(A);
-    expect(closedIds()).toEqual([taskPtyId(a)]);
+    expect(closedIds().sort()).toEqual([taskPtyId(a), taskPtyId(wt)].sort());
     expect(runIn(A)).toMatchObject({ status: "exited", code: null });
     expect(runIn(WT)).toBe(wtExited);
     expect(runIn(A2)).toBe(sibling);
@@ -670,5 +783,316 @@ describe("DEV hand-off", () => {
     expect(h.openTaskInTerminal).toHaveBeenCalledWith(t, A, "--flag");
     expect(store().runs).toEqual({});
     expect(h.pty.ptyOpen).not.toHaveBeenCalled();
+  });
+});
+
+describe("replace, release refusal, start hold and the stopped announcement", () => {
+  it("Stop & run waits for the old run's close, then starts the new one", async () => {
+    const old = await startIn(A);
+    const close = deferred();
+    h.pty.ptyClose.mockImplementationOnce(() => close.promise);
+    store().rerun(A, old.token);
+    expect(runIn(A)?.token).toBe(old.token);
+    expect(runIn(A)?.stopping).toBe(true);
+    await settle();
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1);
+    close.resolve();
+    await settle();
+    expect(runIn(A)?.token).not.toBe(old.token);
+    expect(runIn(A)?.status).toBe("running");
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(2);
+  });
+
+  it("a failed replace keeps the old run running and starts nothing", async () => {
+    const error = vi.spyOn(toast, "error");
+    const old = await startIn(A);
+    const t = task();
+    store().request(t);
+    expect(store().pending?.reason).toBe("replace");
+    h.pty.ptyClose.mockRejectedValueOnce(CLOSE_FAILED);
+    store().confirmPending("");
+    await settle();
+    expect(runIn(A)).toMatchObject({
+      token: old.token,
+      status: "running",
+      stopping: false,
+    });
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toBe(`Couldn't stop “${old.task.name}”`);
+    error.mockRestore();
+  });
+
+  it("a newer request retires one still waiting on the old close", async () => {
+    const old = await startIn(A);
+    const close = deferred();
+    h.pty.ptyClose.mockImplementationOnce(() => close.promise);
+    store().rerun(A, old.token);
+    const second = task();
+    useTaskRunStore.setState({
+      pending: {
+        task: second,
+        reason: "replace",
+        firstRun: false,
+        folder: A,
+        repoName: "a",
+      },
+    });
+    store().confirmPending("");
+    close.resolve();
+    await settle();
+    expect(runIn(A)?.task).toBe(second);
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(2);
+  });
+
+  it("a release whose close fails keeps the run running and every record", async () => {
+    const run = await startIn(A);
+    const other = await startIn(B);
+    h.pty.ptyClose.mockRejectedValueOnce(CLOSE_FAILED);
+    const release = await releaseTaskRunsUnder(A);
+    expect(release.failed).toEqual([{ run, error: CLOSE_FAILED }]);
+    expect(release.runs).toEqual([run]);
+    expect(runIn(A)).toMatchObject({ status: "running", stopping: false });
+    expect(runIn(B)?.token).toBe(other.token);
+    // Stop stays usable: a press issues a fresh close.
+    await store().stop(A, run.token);
+    expect(closedIds()).toEqual([taskPtyId(run), taskPtyId(run)]);
+  });
+
+  it("a release marks exited only the runs whose close succeeded", async () => {
+    const a = await startIn(A);
+    const nested = await startIn(`${A}/sub`);
+    h.pty.ptyClose.mockImplementation(async (id: string) => {
+      if (id === taskPtyId(nested)) throw CLOSE_FAILED;
+    });
+    const release = await releaseTaskRunsUnder(A);
+    expect(release.failed.map((f) => f.run)).toEqual([nested]);
+    expect(runIn(A)?.status).toBe("exited");
+    expect(runIn(`${A}/sub`)?.status).toBe("running");
+    expect(a.token).not.toBe(nested.token);
+  });
+
+  it("refuses a start under a folder being released, then allows it", async () => {
+    const { toast } = await import("sonner");
+    const error = vi.spyOn(toast, "error").mockImplementation(() => 0);
+    const lift = holdFolderStarts(A);
+    const t = task();
+    open(A);
+    await store().request(t);
+    expect(runIn(A)).toBeNull();
+    expect(error).toHaveBeenCalledWith(
+      `Can't run “${t.name}” while its folder is being removed or moved.`,
+    );
+    lift();
+    await store().request(t);
+    expect(runIn(A)?.status).toBe("running");
+    error.mockRestore();
+  });
+
+  it("announces a run the user stopped once, from its close, and no other exit", async () => {
+    const run = await startIn(A);
+    const before = appAnnouncementSnapshot().seq;
+    await store().stop(A, run.token);
+    expect(appAnnouncementSnapshot().seq).toBe(before + 1);
+    exitEvent(run, null);
+    expect(appAnnouncementSnapshot()).toEqual({
+      text: `“${run.task.name}” stopped.`,
+      seq: before + 1,
+    });
+    const other = await startIn(B);
+    exitEvent(other, 0);
+    expect(appAnnouncementSnapshot().seq).toBe(before + 1);
+  });
+});
+
+describe("one owner per run's stop", () => {
+  it("two confirmed replacements sharing a failed close keep the old run, toast once and start nothing; a later Stop closes afresh", async () => {
+    const error = vi.spyOn(toast, "error");
+    const old = await startIn(A, task({ name: "build" }));
+    const close = deferred();
+    h.pty.ptyClose.mockReturnValueOnce(close.promise);
+    await store().request(task());
+    store().confirmPending("");
+    await store().request(task());
+    expect(store().pending?.reason).toBe("replace");
+    store().confirmPending("");
+    await settle();
+    expect(h.pty.ptyClose).toHaveBeenCalledTimes(1);
+    close.reject(CLOSE_FAILED);
+    await settle();
+    expect(runIn(A)).toMatchObject({
+      token: old.token,
+      status: "running",
+      stopping: false,
+    });
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toBe("Couldn't stop “build”");
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1);
+    await store().stop(A, old.token);
+    expect(closedIds()).toEqual([taskPtyId(old), taskPtyId(old)]);
+    error.mockRestore();
+  });
+
+  it("a pressed Stop joined by Stop & run, its close resolving before the exit, is announced once and the new run starts", async () => {
+    const old = await startIn(A);
+    const close = deferred();
+    h.pty.ptyClose.mockReturnValueOnce(close.promise);
+    const before = appAnnouncementSnapshot().seq;
+    const stopped = store().stop(A, old.token);
+    await store().request(task());
+    expect(store().pending?.reason).toBe("replace");
+    store().confirmPending("");
+    close.resolve();
+    await stopped;
+    await settle();
+    const next = runIn(A);
+    expect(next?.token).not.toBe(old.token);
+    expect(next?.status).toBe("running");
+    exitEvent(old, null);
+    expect(runIn(A)).toBe(next);
+    expect(appAnnouncementSnapshot()).toEqual({
+      text: `“${old.task.name}” stopped.`,
+      seq: before + 1,
+    });
+  });
+
+  it("a release joined to a pressed Stop whose close fails after the exit arrived rejects, and the run keeps a usable Stop", async () => {
+    const close = deferred();
+    h.pty.ptyClose.mockReturnValueOnce(close.promise);
+    const a = await startIn(A, task({ name: "build" }));
+    const stopped = store().stop(A, a.token);
+    await settle();
+    exitEvent(a, null);
+    const release = releaseFolder(A);
+    close.reject(CLOSE_FAILED);
+    await expect(release).rejects.toThrow("Couldn't stop “build”");
+    await stopped;
+    expect(runIn(A)).toMatchObject({
+      token: a.token,
+      status: "running",
+      stopping: false,
+    });
+    await store().stop(A, a.token);
+    expect(closedIds()).toEqual([taskPtyId(a), taskPtyId(a)]);
+    expect(runIn(A)).toMatchObject({ status: "exited", code: null });
+  });
+
+  it("stop, rerun, clear and dismiss with a stale token leave the newer run alone", async () => {
+    const old = await startIn(A);
+    exitEvent(old, 0);
+    store().rerun(A, old.token);
+    await settle();
+    const next = runIn(A) as ActiveRun;
+    expect(next.token).not.toBe(old.token);
+    await store().stop(A, old.token);
+    store().rerun(A, old.token);
+    store().clear(A, old.token);
+    await settle();
+    expect(runIn(A)).toBe(next);
+    expect(closedIds()).not.toContain(taskPtyId(next));
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(2);
+    useUiStore.setState({ repoTab: "changes" });
+    exitEvent(next, 1);
+    store().dismiss(A, old.token);
+    expect(runIn(A)).toMatchObject({ token: next.token, seen: false });
+  });
+
+  it("a rerun over a run reading exited over a live PTY closes first: a failed close starts nothing, a resolved one starts the new run", async () => {
+    const error = vi.spyOn(toast, "error");
+    h.pty.ptyClose.mockRejectedValueOnce(CLOSE_FAILED);
+    const a = await startIn(A, task({ name: "build" }));
+    await store().stop(A, a.token);
+    exitEvent(a, 1);
+    expect(runIn(A)).toMatchObject({ status: "exited", code: 1 });
+    expect(error).toHaveBeenCalledTimes(1);
+    h.pty.ptyClose.mockRejectedValueOnce(CLOSE_FAILED);
+    store().rerun(A, a.token);
+    await settle();
+    expect(closedIds()).toEqual([taskPtyId(a), taskPtyId(a)]);
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1);
+    expect(runIn(A)).toMatchObject({ token: a.token, status: "exited" });
+    expect(error).toHaveBeenCalledTimes(2);
+    expect(error.mock.calls[1][0]).toBe("Couldn't stop “build”");
+    store().rerun(A, a.token);
+    await settle();
+    expect(closedIds()).toHaveLength(3);
+    expect(runIn(A)?.token).not.toBe(a.token);
+    expect(runIn(A)?.status).toBe("running");
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(2);
+    error.mockRestore();
+  });
+
+  it("a rerun over a run that exited by itself starts after one resolved close", async () => {
+    const close = deferred();
+    h.pty.ptyClose.mockReturnValueOnce(close.promise);
+    const a = await startIn(A);
+    exitEvent(a, 0);
+    store().rerun(A, a.token);
+    await settle();
+    expect(closedIds()).toEqual([taskPtyId(a)]);
+    expect(runIn(A)?.token).toBe(a.token);
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1);
+    close.resolve();
+    await settle();
+    expect(runIn(A)?.token).not.toBe(a.token);
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(2);
+    expect(closedIds()).toEqual([taskPtyId(a)]);
+  });
+
+  it("a release closes an exited run under the folder, and a failed close of it fails the release", async () => {
+    const a = await startIn(A, task({ name: "build" }));
+    exitEvent(a, 0);
+    const exited = runIn(A);
+    h.pty.ptyClose.mockRejectedValueOnce(CLOSE_FAILED);
+    const release = await releaseTaskRunsUnder(A);
+    expect(closedIds()).toEqual([taskPtyId(a)]);
+    expect(release.failed).toEqual([{ run: exited, error: CLOSE_FAILED }]);
+    expect(runIn(A)).toBe(exited);
+    h.pty.ptyClose.mockRejectedValueOnce(CLOSE_FAILED);
+    await expect(releaseFolder(A)).rejects.toThrow("Couldn't stop “build”");
+    expect(closedIds()).toEqual([taskPtyId(a), taskPtyId(a)]);
+    expect(runIn(A)).toBe(exited);
+  });
+
+  it("a press and a release joined to one failing close toast nothing from the store, and the release lists the run", async () => {
+    const error = vi.spyOn(toast, "error");
+    const close = deferred();
+    h.pty.ptyClose.mockReturnValueOnce(close.promise);
+    const a = await startIn(A);
+    const stopped = store().stop(A, a.token);
+    const released = releaseTaskRunsUnder(A);
+    close.reject(CLOSE_FAILED);
+    await stopped;
+    const release = await released;
+    expect(h.pty.ptyClose).toHaveBeenCalledTimes(1);
+    expect(release.failed.map((f) => [f.run.token, f.error])).toEqual([
+      [a.token, CLOSE_FAILED],
+    ]);
+    expect(error).not.toHaveBeenCalled();
+    expect(runIn(A)).toMatchObject({ status: "running", stopping: false });
+    error.mockRestore();
+  });
+
+  it("an exit during a pressed Stop's close waits for it; then the run reads exited with that code, announced once", async () => {
+    const close = deferred();
+    h.pty.ptyClose.mockReturnValueOnce(close.promise);
+    const a = await startIn(A);
+    const before = appAnnouncementSnapshot().seq;
+    const stopped = store().stop(A, a.token);
+    await settle();
+    exitEvent(a, 0);
+    expect(runIn(A)).toMatchObject({ status: "running", stopping: true });
+    expect(appAnnouncementSnapshot().seq).toBe(before);
+    close.resolve();
+    await stopped;
+    expect(appAnnouncementSnapshot()).toEqual({
+      text: `“${a.task.name}” stopped.`,
+      seq: before + 1,
+    });
+    expect(runIn(A)).toMatchObject({
+      status: "exited",
+      code: 0,
+      stopping: false,
+    });
   });
 });

@@ -41,12 +41,20 @@ pub struct PtyState {
 }
 
 /// The PTY map plus the teardowns in flight. One lock covers both, so a handle
-/// never leaves `live` without its `closing` entry already being visible: a
-/// close that finds no handle can always tell "gone" from "still dying".
+/// never leaves `live` without its `closing` entry already being visible
+/// (except a handle displaced by a same-id re-open, which no close waits on),
+/// and a failed teardown's handle is back in `live` by the time its `closing`
+/// resolves: a close that finds no handle can always tell "gone" from "still
+/// dying", and one after a failure finds the handle again.
 /// Generic so the drain and join logic is testable without a live child.
 struct PtyRegistry<H> {
     live: HashMap<String, H>,
     closing: HashMap<String, Arc<Closing>>,
+    /// Set by the exit path's close: nothing closes a handle registered after
+    /// it, so a later open is refused.
+    sealed: bool,
+    /// Opens between their reservation and its release (see [`Reservation`]).
+    reserved: usize,
 }
 
 impl<H> Default for PtyRegistry<H> {
@@ -54,25 +62,154 @@ impl<H> Default for PtyRegistry<H> {
         Self {
             live: HashMap::new(),
             closing: HashMap::new(),
+            sealed: false,
+            reserved: 0,
         }
     }
 }
 
-/// The teardowns of one id still running. Counted, since a same-id re-open's
-/// handle can be closing while an older one still is; a waiter returns at zero.
+/// An open in flight, taken under the registry lock before its spawn so the
+/// exit path can wait for it. Released when the open registers, or once a
+/// refused or failed open has finished with its process and console.
+struct Reservation<H> {
+    reg: Arc<Mutex<PtyRegistry<H>>>,
+    held: bool,
+}
+
+impl<H> Drop for Reservation<H> {
+    fn drop(&mut self) {
+        if self.held {
+            let mut reg = self.reg.lock().unwrap_or_else(|e| e.into_inner());
+            reg.reserved -= 1;
+        }
+    }
+}
+
+/// A just-spawned handle the sealed registry refused, still holding its
+/// reservation (see [`refuse`]).
+struct Refused<H> {
+    handle: H,
+    reservation: Reservation<H>,
+}
+
+fn quitting() -> AppError {
+    AppError::Command("GitDesktop is quitting, so the terminal didn't start.".into())
+}
+
+/// Reserves an open before its spawn; refused at once once the exit path has
+/// sealed the registry.
+fn reserve<H>(reg: &Arc<Mutex<PtyRegistry<H>>>) -> AppResult<Reservation<H>> {
+    let mut map = reg.lock().unwrap();
+    if map.sealed {
+        return Err(quitting());
+    }
+    map.reserved += 1;
+    Ok(Reservation {
+        reg: reg.clone(),
+        held: true,
+    })
+}
+
+/// Why one teardown failed. Stored in its [`Closing`], so every close that
+/// joins the teardown reports what its owner does.
+#[derive(Clone, Debug, PartialEq)]
+enum CloseFailure {
+    /// The tree or the root was still alive at the deadline of this budget.
+    Deadline(Duration),
+    /// A step panicked; the panic's message.
+    Panicked(String),
+    /// The tree-kill helper failed to start or reported a failure; what it said.
+    TreeKill(String),
+}
+
+impl CloseFailure {
+    fn text(&self) -> String {
+        match self {
+            CloseFailure::Deadline(budget) => {
+                format!(
+                    "The process didn't exit within {} seconds.",
+                    budget.as_secs()
+                )
+            }
+            CloseFailure::Panicked(e) => format!("closing the terminal failed: {e}"),
+            CloseFailure::TreeKill(detail) => {
+                format!("Some processes the terminal started couldn't be stopped ({detail}).")
+            }
+        }
+    }
+}
+
+impl From<CloseFailure> for AppError {
+    fn from(f: CloseFailure) -> Self {
+        AppError::Command(f.text())
+    }
+}
+
+/// The teardowns a close of every PTY couldn't finish: failed, or still
+/// running at its deadline. `first` is the first one's reason.
+#[derive(Debug, PartialEq)]
+struct CloseAllFailure {
+    count: usize,
+    first: CloseFailure,
+}
+
+impl From<CloseAllFailure> for AppError {
+    fn from(f: CloseAllFailure) -> Self {
+        let terminals = if f.count == 1 {
+            "1 terminal".to_string()
+        } else {
+            format!("{} terminals", f.count)
+        };
+        AppError::Command(format!("{terminals} didn't stop. {}", f.first.text()))
+    }
+}
+
+/// How one handle's wait ended badly; [`teardown_all`] names the budget.
+#[derive(Clone, Debug, PartialEq)]
+enum WaitFailure {
+    /// The root or the tree-kill helper was still running at the deadline.
+    Deadline,
+    /// The tree-kill helper failed (see [`CloseFailure::TreeKill`]).
+    TreeKill(String),
+}
+
+/// The teardowns of one id still running, and the first failure among those
+/// that finished. Counted, since a same-id re-open's handle can be closing
+/// while an older one still is; a waiter returns at zero.
 #[derive(Default)]
 struct Closing {
-    pending: Mutex<usize>,
+    state: Mutex<ClosingState>,
     done: Condvar,
+}
+
+#[derive(Default)]
+struct ClosingState {
+    pending: usize,
+    failed: Option<CloseFailure>,
 }
 
 impl Closing {
     /// Blocks until every registered teardown of the id has finished.
-    fn wait(&self) {
-        let mut pending = self.pending.lock().unwrap();
-        while *pending > 0 {
-            pending = self.done.wait(pending).unwrap();
+    fn wait(&self) -> Result<(), CloseFailure> {
+        let mut state = self.state.lock().unwrap();
+        while state.pending > 0 {
+            state = self.done.wait(state).unwrap();
         }
+        state.failed.clone().map_or(Ok(()), Err)
+    }
+
+    /// As [`Closing::wait`], giving up at `deadline`: `None` if a teardown was
+    /// still running then.
+    fn wait_until(&self, deadline: Instant) -> Option<Result<(), CloseFailure>> {
+        let mut state = self.state.lock().unwrap();
+        while state.pending > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            state = self.done.wait_timeout(state, left).unwrap().0;
+        }
+        Some(state.failed.clone().map_or(Ok(()), Err))
     }
 }
 
@@ -91,8 +228,29 @@ impl<H> PtyRegistry<H> {
     /// the handle out of `live`.
     fn begin_closing(&mut self, id: &str) -> Arc<Closing> {
         let closing = self.closing.entry(id.to_string()).or_default().clone();
-        *closing.pending.lock().unwrap() += 1;
+        closing.state.lock().unwrap().pending += 1;
         closing
+    }
+
+    /// Registers `h` under `id`, releasing its reservation in the same step and
+    /// returning the handle it displaced; hands both back once the registry is
+    /// sealed. Bind the result before matching it: a refused reservation's drop
+    /// takes the lock this runs under.
+    fn register(
+        &mut self,
+        id: String,
+        h: H,
+        mut reservation: Reservation<H>,
+    ) -> Result<Option<H>, Refused<H>> {
+        if self.sealed {
+            return Err(Refused {
+                handle: h,
+                reservation,
+            });
+        }
+        reservation.held = false;
+        self.reserved -= 1;
+        Ok(self.live.insert(id, h))
     }
 
     fn take_for_close(&mut self, id: &str) -> Taken<H> {
@@ -118,25 +276,68 @@ impl<H> PtyRegistry<H> {
     }
 }
 
-/// Completes one registered teardown when dropped, so a panicking teardown never
-/// leaves its joiners waiting forever. The entry leaves the map at zero, under
-/// the registry lock, so ids never accumulate.
+/// One registered teardown of a handle taken out of `live`. [`ClosingGuard::settle`]
+/// ends it; a guard dropped unsettled (a panic outside the caught steps) still
+/// completes the teardown as panicked, so no joiner waits forever. The entry
+/// leaves the map at zero, under the registry lock, so ids never accumulate.
 struct ClosingGuard<H> {
     reg: Arc<Mutex<PtyRegistry<H>>>,
     id: String,
     closing: Arc<Closing>,
+    settled: bool,
 }
 
-impl<H> Drop for ClosingGuard<H> {
-    fn drop(&mut self) {
+impl<H> ClosingGuard<H> {
+    fn new(reg: &Arc<Mutex<PtyRegistry<H>>>, id: String, closing: Arc<Closing>) -> Self {
+        Self {
+            reg: reg.clone(),
+            id,
+            closing,
+            settled: false,
+        }
+    }
+
+    /// Ends this teardown with its outcome, recorded for the owner and every
+    /// joiner (the first failure stands). A handle that succeeded is dropped
+    /// first, off the lock, so its console has closed before anyone resolves.
+    /// A failed one goes back to `live` under its id and generation, in the
+    /// same step that resolves the teardown, so the next close takes it again;
+    /// when a newer same-id entry took the slot meanwhile, it is returned for
+    /// the caller to tear down as a displaced one.
+    #[must_use]
+    fn settle(mut self, h: H, outcome: Result<(), CloseFailure>) -> Option<H> {
+        let failed = match outcome {
+            Ok(()) => {
+                drop(h);
+                None
+            }
+            Err(f) => Some((h, f)),
+        };
+        self.settled = true;
         let mut reg = self.reg.lock().unwrap_or_else(|e| e.into_inner());
-        let mut pending = self
-            .closing
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *pending -= 1;
-        if *pending == 0 {
+        let displaced = failed.and_then(|(h, f)| {
+            self.state().failed.get_or_insert(f);
+            match reg.live.entry(self.id.clone()) {
+                std::collections::hash_map::Entry::Occupied(_) => Some(h),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(h);
+                    None
+                }
+            }
+        });
+        self.complete(&mut reg);
+        displaced
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, ClosingState> {
+        self.closing.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Counts this teardown finished; call under the registry lock.
+    fn complete(&self, reg: &mut PtyRegistry<H>) {
+        let mut state = self.state();
+        state.pending -= 1;
+        if state.pending == 0 {
             if reg
                 .closing
                 .get(&self.id)
@@ -149,6 +350,19 @@ impl<H> Drop for ClosingGuard<H> {
     }
 }
 
+impl<H> Drop for ClosingGuard<H> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let mut reg = self.reg.lock().unwrap_or_else(|e| e.into_inner());
+        self.state()
+            .failed
+            .get_or_insert(CloseFailure::Panicked("the teardown panicked".into()));
+        self.complete(&mut reg);
+    }
+}
+
 /// The steps of tearing one PTY down, split so one deadline can span several.
 trait Teardown {
     /// The registration generation (see [`PtyHandle::gen`]).
@@ -157,9 +371,10 @@ trait Teardown {
     fn exit_code(&mut self) -> Option<u32>;
     /// Starts the kill; `tree` also kills the child's descendants.
     fn kill(&mut self, tree: bool);
-    /// Waits for the child and any tree-kill helper until `deadline`; true once
-    /// both are gone.
-    fn wait_until(&mut self, deadline: Instant) -> bool;
+    /// One step of the wait for the child and any tree-kill helper, never
+    /// blocking: `None` while either still runs before `deadline`, else how
+    /// the wait ended.
+    fn poll_wait(&mut self, now: Instant, deadline: Instant) -> Option<Result<(), WaitFailure>>;
     /// Deletes the temp script, if any.
     fn cleanup(&mut self);
 }
@@ -169,47 +384,124 @@ const PTY_CLOSE_BUDGET: Duration = Duration::from_secs(2);
 /// How long closing every PTY at exit waits, in total.
 const PTY_CLOSE_ALL_BUDGET: Duration = Duration::from_secs(3);
 
-/// Tears handles down under ONE deadline: every kill starts first, then the
-/// waits share the deadline, then the temp scripts go (a descendant still
-/// holding one open makes a Windows delete fail silently). Every teardown
-/// tree-kills, shells included: a dev server started in a shell is a grandchild
-/// the PTY hangup may not reach, and on Windows it would hold the folder. A
-/// Windows root dies in the wait phase, after its `taskkill /T` walk.
-fn teardown_all<H: Teardown>(handles: &mut [H], deadline: Instant) {
-    for h in handles.iter_mut() {
-        h.kill(true);
+/// How often a teardown's wait polls the handles still pending.
+const TEARDOWN_POLL: Duration = Duration::from_millis(10);
+
+/// Tears handles down under ONE deadline: every kill starts first, then one
+/// loop polls every pending wait each pass, so each root is forced at its own
+/// time and a slow one never holds another's step back, then the temp scripts
+/// go (a descendant still holding one open makes a Windows delete fail
+/// silently). On Windows every teardown runs `taskkill /F /T`, shells
+/// included, and the root dies in the wait phase after that walk; on unix only
+/// the hangup and the root's kill reach descendants. Each handle's steps are
+/// caught apart, so a panicking handle counts as failed and never skips the
+/// others. Returns each handle's outcome, in order; a wait that hit the
+/// deadline fails as `budget`'s.
+fn teardown_all<H: Teardown>(
+    handles: &mut [H],
+    deadline: Instant,
+    budget: Duration,
+) -> Vec<Result<(), CloseFailure>> {
+    let mut outcomes = vec![Ok(()); handles.len()];
+    for (h, out) in handles.iter_mut().zip(&mut outcomes) {
+        caught(out, || h.kill(true));
     }
-    for h in handles.iter_mut() {
-        h.wait_until(deadline);
+    let mut pending = vec![true; handles.len()];
+    while pending.contains(&true) {
+        for ((h, out), waiting) in handles.iter_mut().zip(&mut outcomes).zip(&mut pending) {
+            if !*waiting {
+                continue;
+            }
+            let step = caught(out, || h.poll_wait(Instant::now(), deadline));
+            match step {
+                Some(None) => {}
+                // A panicked step already counted as the failure.
+                None => *waiting = false,
+                Some(Some(end)) => {
+                    *waiting = false;
+                    if out.is_ok() {
+                        *out = end.map_err(|f| match f {
+                            WaitFailure::Deadline => CloseFailure::Deadline(budget),
+                            WaitFailure::TreeKill(detail) => CloseFailure::TreeKill(detail),
+                        });
+                    }
+                }
+            }
+        }
+        if pending.contains(&true) {
+            std::thread::sleep(TEARDOWN_POLL);
+        }
     }
-    for h in handles.iter_mut() {
-        h.cleanup();
+    for (h, out) in handles.iter_mut().zip(&mut outcomes) {
+        caught(out, || h.cleanup());
+    }
+    outcomes
+}
+
+/// Tears down a handle nothing joins (a displaced one) on its own thread.
+fn teardown_detached<H: Teardown + Send + 'static>(h: H) {
+    std::thread::spawn(move || {
+        teardown_all(
+            &mut [h],
+            Instant::now() + PTY_CLOSE_BUDGET,
+            PTY_CLOSE_BUDGET,
+        )
+    });
+}
+
+/// Runs `teardown_all` on one taken handle and settles its guard.
+fn teardown_settle<H: Teardown + Send + 'static>(
+    guard: ClosingGuard<H>,
+    h: H,
+    deadline: Instant,
+    budget: Duration,
+) {
+    let mut handles = [h];
+    let outcome = teardown_all(&mut handles, deadline, budget).remove(0);
+    let [h] = handles;
+    if let Some(old) = guard.settle(h, outcome) {
+        teardown_detached(old);
+    }
+}
+
+/// Runs one teardown step; a panic becomes the handle's failure (the first one
+/// stands) and the step's result `None`.
+fn caught<T>(out: &mut Result<(), CloseFailure>, step: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
+        Ok(v) => Some(v),
+        Err(panic) => {
+            if out.is_ok() {
+                let text = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "a teardown step panicked".into());
+                *out = Err(CloseFailure::Panicked(text));
+            }
+            None
+        }
     }
 }
 
 /// Blocking second half of a close: tears a taken handle down, then waits out
-/// any other teardown of the same id, or just joins the one in flight.
-fn finish_close<H: Teardown>(
+/// any other teardown of the same id, or just joins the one in flight. Owner
+/// and joiners all report the outcome stored in the id's [`Closing`]; a failed
+/// teardown has put the handle back in `live` by then (see
+/// [`ClosingGuard::settle`]).
+fn finish_close<H: Teardown + Send + 'static>(
     reg: &Arc<Mutex<PtyRegistry<H>>>,
     id: String,
     taken: Taken<H>,
     budget: Duration,
-) {
+) -> Result<(), CloseFailure> {
     match taken {
         Taken::Handle(h, closing) => {
-            let guard = ClosingGuard {
-                reg: reg.clone(),
-                id,
-                closing: closing.clone(),
-            };
-            let mut handles = [h];
-            teardown_all(&mut handles, Instant::now() + budget);
-            drop(handles);
-            drop(guard);
-            closing.wait();
+            let guard = ClosingGuard::new(reg, id, closing.clone());
+            teardown_settle(guard, h, Instant::now() + budget, budget);
+            closing.wait()
         }
         Taken::InFlight(closing) => closing.wait(),
-        Taken::Idle => {}
+        Taken::Idle => Ok(()),
     }
 }
 
@@ -226,51 +518,132 @@ async fn close_pty<H: Teardown + Send + 'static>(
     }
     tauri::async_runtime::spawn_blocking(move || finish_close(&reg, id, taken, budget))
         .await
-        .map_err(|e| AppError::Command(format!("closing the terminal failed: {e}")))
+        .map_err(|e| AppError::Command(format!("closing the terminal failed: {e}")))?
+        .map_err(AppError::from)
 }
 
-/// Drains every handle and tears them all down within one total `budget`.
-fn close_all_with<H: Teardown>(reg: &Arc<Mutex<PtyRegistry<H>>>, budget: Duration) {
-    let drained = reg.lock().unwrap().drain_for_close();
+/// Drains every handle and tears them all down within one total `budget`, then
+/// waits, against the same deadline, for the teardowns already in flight (a
+/// Stop's, a reader's reap). `seal` also refuses every later open and waits,
+/// against that deadline too, for every reserved open to register (drained
+/// here when it did so before the seal) or to finish its refusal (the exit
+/// path). A handle whose teardown fails goes back to `live`. Never waits under
+/// the registry lock. Fails when a drained teardown failed, or a joined one
+/// failed or was still running at the deadline; a reserved open never counts,
+/// since without the seal it is a terminal starting after this close.
+fn close_all_with<H: Teardown + Send + 'static>(
+    reg: &Arc<Mutex<PtyRegistry<H>>>,
+    budget: Duration,
+    seal: bool,
+) -> Result<(), CloseAllFailure> {
+    let (in_flight, drained) = {
+        let mut map = reg.lock().unwrap();
+        map.sealed |= seal;
+        let in_flight: Vec<Arc<Closing>> = map.closing.values().cloned().collect();
+        (in_flight, map.drain_for_close())
+    };
     let deadline = Instant::now() + budget;
     let (mut handles, guards): (Vec<H>, Vec<ClosingGuard<H>>) = drained
         .into_iter()
-        .map(|(id, h, closing)| {
-            let guard = ClosingGuard {
-                reg: reg.clone(),
-                id,
-                closing,
-            };
-            (h, guard)
-        })
+        .map(|(id, h, closing)| (h, ClosingGuard::new(reg, id, closing)))
         .unzip();
-    teardown_all(&mut handles, deadline);
-    drop(handles);
-    drop(guards);
+    let outcomes = teardown_all(&mut handles, deadline, budget);
+    let mut failures: Vec<CloseFailure> = outcomes.iter().filter_map(|o| o.clone().err()).collect();
+    for ((h, guard), outcome) in handles.into_iter().zip(guards).zip(outcomes) {
+        if let Some(old) = guard.settle(h, outcome) {
+            teardown_detached(old);
+        }
+    }
+    for closing in in_flight {
+        match closing.wait_until(deadline) {
+            Some(Ok(())) => {}
+            Some(Err(f)) => failures.push(f),
+            None => failures.push(CloseFailure::Deadline(budget)),
+        }
+    }
+    if seal {
+        while reg.lock().unwrap().reserved > 0 && Instant::now() < deadline {
+            std::thread::sleep(TEARDOWN_POLL);
+        }
+    }
+    let count = failures.len();
+    match failures.into_iter().next() {
+        Some(first) => Err(CloseAllFailure { count, first }),
+        None => Ok(()),
+    }
 }
 
-/// [`pty_close_all`]'s body.
+/// [`pty_close_all`]'s body. Leaves later opens allowed.
 async fn close_all_ptys<H: Teardown + Send + 'static>(
     reg: Arc<Mutex<PtyRegistry<H>>>,
     budget: Duration,
 ) -> AppResult<()> {
-    tauri::async_runtime::spawn_blocking(move || close_all_with(&reg, budget))
+    tauri::async_runtime::spawn_blocking(move || close_all_with(&reg, budget, false))
         .await
-        .map_err(|e| AppError::Command(format!("closing the terminals failed: {e}")))
+        .map_err(|e| AppError::Command(format!("closing the terminals failed: {e}")))?
+        .map_err(AppError::from)
 }
 
-/// Kills every PTY's process tree and waits for them all within one bounded
-/// budget. Runs at app exit (`RunEvent::Exit`), where blocking is fine.
+/// Kills every PTY's process tree and waits for them all, and for every open
+/// in flight, within one bounded budget, then refuses every later open. Runs at
+/// app exit (`RunEvent::Exit`), where blocking is fine and nothing is left to
+/// act on a failure.
 pub fn close_all(state: &PtyState) {
-    close_all_with(&state.ptys, PTY_CLOSE_ALL_BUDGET);
+    let _ = close_all_with(&state.ptys, PTY_CLOSE_ALL_BUDGET, true);
+}
+
+/// Tears a refused open's handle down off the async runtime and answers the
+/// open's refusal. `drain` starts reading the console's output to EOF first:
+/// before Windows 11 24H2, closing a console waits until its final frame fits
+/// in the output pipe. The reservation is released only once the handle, and
+/// with it the console, is gone, so the exit path's wait covers all of it.
+async fn refuse<H: Teardown + Send + 'static>(
+    refused: Refused<H>,
+    drain: impl FnOnce() + Send + 'static,
+) -> AppError {
+    let Refused {
+        handle,
+        reservation,
+    } = refused;
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        drain();
+        let mut handles = [handle];
+        teardown_all(
+            &mut handles,
+            Instant::now() + PTY_CLOSE_BUDGET,
+            PTY_CLOSE_BUDGET,
+        );
+        drop(handles);
+        drop(reservation);
+    })
+    .await;
+    quitting()
+}
+
+/// Reads a console's output to EOF and discards it.
+fn drain_output(mut reader: impl Read) {
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+}
+
+/// Closes the console of an open that failed before registering, on its own
+/// thread with `reader` (when there is one) drained meanwhile, for the reason
+/// [`refuse`] gives. Without a reader the close can still wait on a full pipe;
+/// it then holds only this thread.
+fn discard_console(master: Box<dyn MasterPty + Send>, reader: Option<Box<dyn Read + Send>>) {
+    std::thread::spawn(move || {
+        if let Some(reader) = reader {
+            std::thread::spawn(move || drain_output(reader));
+        }
+        drop(master);
+    });
 }
 
 /// The reader thread's reap after EOF: removes the entry only if it is still
 /// this reader's own (`gen`), registered as closing so a racing `pty_close`
-/// joins it. The lock covers the take alone; every wait runs after it (a
-/// blocking wait under the lock froze the app once). Returns the exit code when
-/// the child exited by itself.
-fn reap_own<H: Teardown>(
+/// joins it. The lock covers the take alone and every wait runs after it: a
+/// blocking wait under the lock would stall every terminal command. Returns the
+/// exit code when the child exited by itself.
+fn reap_own<H: Teardown + Send + 'static>(
     reg: &Arc<Mutex<PtyRegistry<H>>>,
     id: &str,
     gen: u64,
@@ -286,18 +659,16 @@ fn reap_own<H: Teardown>(
             None
         }
     };
-    let (h, closing) = taken?;
-    let guard = ClosingGuard {
-        reg: reg.clone(),
-        id: id.to_string(),
-        closing,
-    };
-    let mut handles = [h];
+    let (mut h, closing) = taken?;
+    let guard = ClosingGuard::new(reg, id.to_string(), closing);
     // EOF often lands a beat before the OS finalizes the exit status — poll
     // briefly so a clean exit reports its real code instead of a false "Stopped".
+    // A poll that panics reads as unknown, so the kill below still runs.
     let mut code = None;
     for _ in 0..50 {
-        code = handles[0].exit_code();
+        code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.exit_code()))
+            .ok()
+            .flatten();
         if code.is_some() {
             break;
         }
@@ -306,12 +677,14 @@ fn reap_own<H: Teardown>(
     if code.is_none() {
         // Still alive after the grace window (the reader stopped early): kill
         // it so it can't orphan.
-        teardown_all(&mut handles, Instant::now() + budget);
+        teardown_settle(guard, h, Instant::now() + budget, budget);
     } else {
-        handles[0].cleanup();
+        let mut outcome = Ok(());
+        caught(&mut outcome, || h.cleanup());
+        if let Some(old) = guard.settle(h, outcome) {
+            teardown_detached(old);
+        }
     }
-    drop(handles);
-    drop(guard);
     code
 }
 
@@ -332,13 +705,12 @@ struct PtyHandle {
     /// Bytes sitting in `input` — added on queue, subtracted once written. Shared
     /// with the writer thread; see [`PTY_INPUT_QUEUE_CAP`].
     queued: Arc<std::sync::atomic::AtomicUsize>,
-    child: Box<dyn Child + Send + Sync>,
+    child: PtyChild,
     /// A temp script file to delete once the process exits (Tasks runs write the
     /// script body to a temp file); `None` for host/container shells.
     cleanup: Option<PathBuf>,
-    /// The `taskkill /T` a teardown started, waited on under its deadline; the
-    /// root's kill is still owed while it is set.
-    killer: Option<std::process::Child>,
+    /// The kill the latest teardown started, stepped under its deadline.
+    kill_run: Option<KillRun<std::process::Child>>,
     /// Registration generation — lets a reader thread prove the map entry under its
     /// id is still ITS OWN before tearing it down. React StrictMode (dev)
     /// double-mounts and fires two `pty_open`s for one id; without this the first
@@ -715,85 +1087,400 @@ fn encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// One PTY's root process: the vendored child plus, on Windows, its pid and
+/// handle read once at spawn. Exit checks and every kill on Windows never call
+/// into the vendored child, whose methods read exit code 259 (STILL_ACTIVE) as
+/// running and unwrap under the child's own mutex: one failed handle duplicate
+/// poisons it, and every later call panics.
+struct PtyChild {
+    /// On Windows only held: it keeps `raw` open.
+    #[cfg_attr(windows, expect(dead_code, reason = "held to keep `raw` open"))]
+    child: Box<dyn Child + Send + Sync>,
+    /// Same access as the child's own handle, CreateProcessW's full-access
+    /// one (portable-pty win/psuedocon.rs), so it may terminate. `None` when
+    /// duplicating failed: exit checks and kills borrow the child's own.
+    #[cfg(windows)]
+    process: Option<std::os::windows::io::OwnedHandle>,
+    /// The child's own process handle, borrowed when there is no duplicate.
+    #[cfg(windows)]
+    raw: Option<RawProcess>,
+    /// The root's pid, for `taskkill`.
+    #[cfg(windows)]
+    pid: Option<u32>,
+    /// The tree kill's program; tests name one that can't start.
+    #[cfg(all(windows, test))]
+    taskkill: &'static str,
+    /// When the hangup went out; a root still alive [`HANGUP_GRACE`] later is
+    /// forced.
+    #[cfg(unix)]
+    hung_up_at: Option<Instant>,
+}
+
+/// The vendored child's own process handle. `WinChild` never replaces or
+/// closes it before it drops (portable-pty win/mod.rs: `proc` is only ever
+/// locked and cloned), and it is read only through a borrow of the
+/// [`PtyChild`] that owns the child, so it names a live handle.
+#[cfg(windows)]
+struct RawProcess(std::os::windows::io::RawHandle);
+
+// SAFETY: a process handle is a kernel object reference, usable from any
+// thread; it is only read through `&PtyChild` borrows.
+#[cfg(windows)]
+unsafe impl Send for RawProcess {}
+#[cfg(windows)]
+unsafe impl Sync for RawProcess {}
+
+/// Wraps a just-spawned root, reading its pid and handle while the vendored
+/// child is fresh (its mutex can't be poisoned yet). A failed handle duplicate
+/// never fails the open: exit checks and kills borrow the child's own handle.
+fn root_of(child: Box<dyn Child + Send + Sync>) -> PtyChild {
+    #[cfg(windows)]
+    let process = own_process_handle(child.as_ref()).ok();
+    #[cfg(windows)]
+    let raw = child.as_raw_handle().map(RawProcess);
+    #[cfg(windows)]
+    let pid = child.process_id();
+    PtyChild {
+        child,
+        #[cfg(windows)]
+        process,
+        #[cfg(windows)]
+        raw,
+        #[cfg(windows)]
+        pid,
+        #[cfg(all(windows, test))]
+        taskkill: "taskkill",
+        #[cfg(unix)]
+        hung_up_at: None,
+    }
+}
+
+/// How long a unix root gets to exit on its hangup before SIGKILL: the vendored
+/// `Child::kill`'s own grace (five polls 50 ms apart, portable-pty lib.rs).
+#[cfg(unix)]
+const HANGUP_GRACE: Duration = Duration::from_millis(200);
+
+impl PtyChild {
+    /// The exit code once the root has exited; `Err` when it can't be polled.
+    fn poll_exit(&mut self) -> std::io::Result<Option<u32>> {
+        #[cfg(windows)]
+        {
+            handle_exit_code(self.handle()?)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(self.child.try_wait()?.map(|s| s.exit_code()))
+        }
+    }
+
+    /// The root's process handle: our duplicate when there is one, else the
+    /// child's own.
+    #[cfg(windows)]
+    fn handle(&self) -> std::io::Result<std::os::windows::io::BorrowedHandle<'_>> {
+        use std::os::windows::io::{AsHandle, BorrowedHandle};
+        if let Some(process) = &self.process {
+            return Ok(process.as_handle());
+        }
+        let raw = self
+            .raw
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("the child has no process handle"))?;
+        // SAFETY: the child keeps `raw` open while `self` lives (see
+        // [`RawProcess`]).
+        Ok(unsafe { BorrowedHandle::borrow_raw(raw.0) })
+    }
+
+    /// Terminates the root through [`PtyChild::handle`], with exit code 1 as
+    /// the vendored kill uses. A root that already exited is no failure:
+    /// TerminateProcess answers ERROR_ACCESS_DENIED once a process has ended.
+    #[cfg(windows)]
+    fn terminate_root(&self) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows_sys::Win32::System::Threading::TerminateProcess;
+        let h = self.handle()?;
+        // SAFETY: `h` is borrowed from `self`, open across the call.
+        if unsafe { TerminateProcess(h.as_raw_handle(), 1) } != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let denied = err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+        if denied && matches!(handle_exit_code(h), Ok(Some(_))) {
+            return Ok(());
+        }
+        Err(err)
+    }
+
+    /// Kills a root no teardown owns yet, an open's failure path.
+    fn abort_root(&mut self) {
+        #[cfg(windows)]
+        {
+            let _ = self.terminate_root();
+        }
+        // The vendored kill: the hangup, its grace, then SIGKILL.
+        #[cfg(unix)]
+        {
+            let _ = self.child.kill();
+        }
+    }
+
+    /// Sends `signal` to the root unless it has been reaped: a reaped pid may
+    /// already name another process.
+    #[cfg(unix)]
+    fn signal_root(&mut self, signal: i32) {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
+        }
+        let pid = self.child.process_id().and_then(|p| i32::try_from(p).ok());
+        if let Some(pid) = pid.filter(|&p| p > 1) {
+            // SAFETY: kill(2) on our own unreaped child's pid.
+            unsafe { libc::kill(pid, signal) };
+        }
+    }
+}
+
+/// Duplicates the child's process handle into one we own, taken while the child
+/// is held: it names that exact process, with no pid lookup that could reach a
+/// reused id, and nothing the vendored child does can poison or close it.
+#[cfg(windows)]
+fn own_process_handle(
+    child: &(dyn Child + Send + Sync),
+) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    let raw = child
+        .as_raw_handle()
+        .ok_or_else(|| std::io::Error::other("the child has no process handle"))?;
+    // SAFETY: `raw` is the child's process handle, open for as long as `child`
+    // is, which outlives this borrow.
+    unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(raw) }.try_clone_to_owned()
+}
+
+/// The pid of the process behind `process`; `None` when GetProcessId answers 0.
+#[cfg(windows)]
+fn process_id_of(process: std::os::windows::io::BorrowedHandle<'_>) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::GetProcessId;
+    // SAFETY: the borrow keeps the handle open across the call.
+    let pid = unsafe { GetProcessId(process.as_raw_handle()) };
+    (pid != 0).then_some(pid)
+}
+
+/// Polls a process handle without waiting. The exit code is read only once the
+/// handle is signaled, so a process that exited with 259 (STILL_ACTIVE) reports
+/// 259 instead of reading as still running.
+#[cfg(windows)]
+fn handle_exit_code(
+    process: std::os::windows::io::BorrowedHandle<'_>,
+) -> std::io::Result<Option<u32>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    let h = process.as_raw_handle();
+    // SAFETY: the borrow keeps `h` open across both calls; a zero timeout never
+    // blocks, and `code` is a valid out-pointer.
+    match unsafe { WaitForSingleObject(h, 0) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => return Ok(None),
+        _ => return Err(std::io::Error::last_os_error()),
+    }
+    let mut code = 0u32;
+    if unsafe { GetExitCodeProcess(h, &mut code) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Some(code))
+}
+
 /// The process operations behind one PTY's kill, a trait so a fake can pin their
 /// ORDER: the real ones race, and a sleep can't prove which ran first.
 trait PtyKill {
     /// A running whole-tree kill helper.
     type Helper;
-    /// Starts the helper; `None` when it failed to start, or there is none.
-    fn spawn_tree_kill(&mut self) -> Option<Self::Helper>;
-    fn helper_exited(&mut self, helper: &mut Self::Helper) -> bool;
+    /// Starts the helper; `Ok(None)` where the platform uses none, `Err` with
+    /// what went wrong when it failed to start.
+    fn spawn_tree_kill(&mut self) -> Result<Option<Self::Helper>, String>;
+    /// `None` while the helper runs, else its outcome.
+    fn helper_status(&mut self, helper: &mut Self::Helper) -> Option<Result<(), String>>;
+    /// Starts the root's kill without waiting on it.
     fn kill_root(&mut self);
+    /// When a root still alive is forced ahead of the deadline; `None`: only at
+    /// the deadline.
+    fn force_at(&self) -> Option<Instant>;
+    /// Forces a root still alive at its force time or the deadline.
+    fn force_root(&mut self);
     /// True once the root has exited (or can no longer be polled).
     fn root_exited(&mut self) -> bool;
 }
 
-impl PtyKill for Box<dyn Child + Send + Sync> {
+impl PtyKill for PtyChild {
     type Helper = std::process::Child;
 
     /// Windows: `taskkill /F /T`. Unix: none; the PTY hangup plus the root's
     /// kill reach its descendants.
-    fn spawn_tree_kill(&mut self) -> Option<std::process::Child> {
+    fn spawn_tree_kill(&mut self) -> Result<Option<std::process::Child>, String> {
         #[cfg(windows)]
-        if let Some(pid) = self.process_id() {
+        {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            return std::process::Command::new("taskkill")
+            // A pid the spawn didn't report is read from our own handle.
+            let pid = self
+                .pid
+                .or_else(|| self.handle().ok().and_then(process_id_of))
+                .ok_or("taskkill didn't start: the process id is unknown")?;
+            #[cfg(test)]
+            let program = self.taskkill;
+            #[cfg(not(test))]
+            let program = "taskkill";
+            std::process::Command::new(program)
                 .args(["/F", "/T", "/PID", &pid.to_string()])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
-                .ok();
+                .map(Some)
+                .map_err(|e| format!("taskkill didn't start: {e}"))
         }
-        None
+        #[cfg(not(windows))]
+        {
+            Ok(None)
+        }
     }
 
-    fn helper_exited(&mut self, helper: &mut std::process::Child) -> bool {
-        // A failed poll can't get better by waiting: count it as gone.
-        !matches!(helper.try_wait(), Ok(None))
+    fn helper_status(&mut self, helper: &mut std::process::Child) -> Option<Result<(), String>> {
+        match helper.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => Some(tree_kill_status(status.code())),
+            // A failed poll can't get better by waiting, and proves nothing.
+            Err(e) => Some(Err(format!("taskkill's result couldn't be read: {e}"))),
+        }
     }
 
+    /// Windows: terminates the root through our own handle, never the vendored
+    /// kill (see [`PtyChild`]). Unix: the hangup alone, so every root's starts
+    /// at once (the vendored kill sleeps through its grace per root);
+    /// [`PtyKill::force_root`] escalates once the grace has passed.
     fn kill_root(&mut self) {
-        let _ = self.kill();
+        #[cfg(windows)]
+        {
+            let _ = self.terminate_root();
+        }
+        #[cfg(unix)]
+        {
+            self.signal_root(libc::SIGHUP);
+            self.hung_up_at.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Unix: [`HANGUP_GRACE`] after the hangup. Windows: never ahead of the
+    /// deadline.
+    fn force_at(&self) -> Option<Instant> {
+        #[cfg(unix)]
+        {
+            self.hung_up_at.map(|t| t + HANGUP_GRACE)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// Unix: SIGKILL. Windows: the terminate again, at the deadline.
+    fn force_root(&mut self) {
+        #[cfg(unix)]
+        self.signal_root(libc::SIGKILL);
+        #[cfg(windows)]
+        {
+            let _ = self.terminate_root();
+        }
     }
 
     fn root_exited(&mut self) -> bool {
-        !matches!(self.try_wait(), Ok(None))
+        !matches!(self.poll_exit(), Ok(None))
     }
 }
 
-/// Starts one PTY's kill. No kill-on-close job holds the tree, because GUI apps
-/// a terminal launches must outlive it; `taskkill /T` reaches the live tree, and
-/// console programs attached to the pseudoconsole end with it. The walk needs a
-/// LIVE root, so the root's kill waits for it in [`await_kill`]; with no helper
-/// the root dies now. Returns the helper still owed a wait.
-fn start_kill<K: PtyKill>(k: &mut K) -> Option<K::Helper> {
-    let helper = k.spawn_tree_kill();
+/// taskkill's exit status as a tree kill's outcome. Measured on Windows 10
+/// 19045: 0 when every process went, 128 when the pid named no process (the
+/// root already exited), 255 when a descendant refused termination while the
+/// root died, 1 for a single refused target or bad arguments. Only 0 and 128
+/// pass.
+fn tree_kill_status(code: Option<i32>) -> Result<(), String> {
+    match code {
+        Some(0 | 128) => Ok(()),
+        Some(code) => Err(format!("taskkill exited with {code}")),
+        None => Err("taskkill ended without an exit code".into()),
+    }
+}
+
+/// One teardown's kill in progress, stepped by [`step_kill`].
+struct KillRun<Hp> {
+    /// The tree-kill helper still owed a wait; the root's kill is owed while
+    /// it is set.
+    helper: Option<Hp>,
+    /// Whether the early force went out.
+    forced: bool,
+    /// The helper's failure, counted once the root is gone.
+    tree: Result<(), String>,
+}
+
+impl<Hp> KillRun<Hp> {
+    fn new(helper: Option<Hp>, tree: Result<(), String>) -> Self {
+        Self {
+            helper,
+            forced: false,
+            tree,
+        }
+    }
+}
+
+/// Starts one PTY's kill. No kill-on-close job holds the tree: `taskkill /T`
+/// kills everything reachable through a live parent chain, so a GUI app started
+/// directly from the shell dies with it, while one whose launcher already
+/// exited is detached and survives. The walk needs a LIVE root, so the root's
+/// kill waits for it in [`step_kill`]; with no helper (none on this platform,
+/// or one that failed to start) the root's kill starts now.
+fn start_kill<K: PtyKill>(k: &mut K) -> KillRun<K::Helper> {
+    let (helper, tree) = match k.spawn_tree_kill() {
+        Ok(helper) => (helper, Ok(())),
+        Err(e) => (None, Err(e)),
+    };
     if helper.is_none() {
         k.kill_root();
     }
-    helper
+    KillRun::new(helper, tree)
 }
 
-/// Waits out a started kill until `deadline`: the helper first, then the root's
-/// kill (once the helper exited, or at the deadline), then the root. True once
-/// both are gone; the root's kill is issued on every path.
-fn await_kill<K: PtyKill>(k: &mut K, helper: &mut Option<K::Helper>, deadline: Instant) -> bool {
-    loop {
-        if helper.as_mut().is_some_and(|h| k.helper_exited(h)) {
-            *helper = None;
+/// One non-blocking step of a started kill, until `deadline`: the helper
+/// first, then the root's kill (once the helper exited, or at the deadline),
+/// then the root. Ends once both are gone, failed when the helper did; the
+/// root's kill is issued on every path. A root still alive at its force time
+/// is forced once, and again at the deadline as the backstop.
+fn step_kill<K: PtyKill>(
+    k: &mut K,
+    run: &mut KillRun<K::Helper>,
+    now: Instant,
+    deadline: Instant,
+) -> Option<Result<(), WaitFailure>> {
+    if let Some(status) = run.helper.as_mut().and_then(|h| k.helper_status(h)) {
+        run.helper = None;
+        if let Err(e) = status {
+            run.tree = Err(e);
+        }
+        kill_root_if_running(k);
+    }
+    if run.helper.is_none() && k.root_exited() {
+        return Some(run.tree.clone().map_err(WaitFailure::TreeKill));
+    }
+    if now >= deadline {
+        if run.helper.take().is_some() {
             kill_root_if_running(k);
         }
-        if helper.is_none() && k.root_exited() {
-            return true;
+        if !k.root_exited() {
+            k.force_root();
         }
-        if Instant::now() >= deadline {
-            if helper.take().is_some() {
-                kill_root_if_running(k);
-            }
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+        return Some(Err(WaitFailure::Deadline));
     }
+    if !run.forced && run.helper.is_none() && k.force_at().is_some_and(|t| now >= t) {
+        run.forced = true;
+        k.force_root();
+    }
+    None
 }
 
 fn kill_root_if_running<K: PtyKill>(k: &mut K) {
@@ -803,13 +1490,13 @@ fn kill_root_if_running<K: PtyKill>(k: &mut K) {
 }
 
 /// Kills a PTY's child, its whole tree when `tree` (teardowns always pass it:
-/// see [`teardown_all`]). Returns the still-running `taskkill` so the caller can
-/// WAIT before deleting the temp script — deleting while a descendant holds it
-/// open fails silently on Windows and leaks the file.
-fn kill_handle(h: &mut PtyHandle, tree: bool) -> Option<std::process::Child> {
+/// see [`teardown_all`]). Returns the kill in progress, so the caller can WAIT
+/// for `taskkill` before deleting the temp script — deleting while a
+/// descendant holds it open fails silently on Windows and leaks the file.
+fn kill_handle(h: &mut PtyHandle, tree: bool) -> KillRun<std::process::Child> {
     if !tree {
         h.child.kill_root();
-        return None;
+        return KillRun::new(None, Ok(()));
     }
     start_kill(&mut h.child)
 }
@@ -827,18 +1514,19 @@ impl Teardown for PtyHandle {
     }
 
     fn exit_code(&mut self) -> Option<u32> {
-        match self.child.try_wait() {
-            Ok(Some(status)) => Some(status.exit_code()),
-            _ => None,
-        }
+        self.child.poll_exit().ok().flatten()
     }
 
     fn kill(&mut self, tree: bool) {
-        self.killer = kill_handle(self, tree);
+        self.kill_run = Some(kill_handle(self, tree));
     }
 
-    fn wait_until(&mut self, deadline: Instant) -> bool {
-        await_kill(&mut self.child, &mut self.killer, deadline)
+    /// With no kill started (its step panicked), waits for the root alone.
+    fn poll_wait(&mut self, now: Instant, deadline: Instant) -> Option<Result<(), WaitFailure>> {
+        let run = self
+            .kill_run
+            .get_or_insert_with(|| KillRun::new(None, Ok(())));
+        step_kill(&mut self.child, run, now, deadline)
     }
 
     fn cleanup(&mut self) {
@@ -846,10 +1534,54 @@ impl Teardown for PtyHandle {
     }
 }
 
-/// Full teardown of a handle nothing joins (a same-id re-open's displaced one).
-/// Blocking — run on a dedicated thread, never the main thread.
-fn teardown_handle(h: PtyHandle) {
-    teardown_all(&mut [h], Instant::now() + PTY_CLOSE_BUDGET);
+/// When a PTY's reader last delivered output, shared with the exit watcher.
+struct OutputClock {
+    opened: Instant,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl OutputClock {
+    fn new() -> Self {
+        Self {
+            opened: Instant::now(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The reader calls this for every chunk it reads.
+    fn mark(&self) {
+        let ms = self.opened.elapsed().as_millis() as u64;
+        self.last_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The open time until the first chunk arrives.
+    #[cfg(any(windows, test))]
+    fn last(&self) -> Instant {
+        self.opened + Duration::from_millis(self.last_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Streams one PTY's output to `send` until EOF, a read error, or a send that
+/// fails, marking `clock` for every chunk: the exit watcher's drain reads it.
+fn stream_output(
+    mut reader: impl Read,
+    clock: &OutputClock,
+    mut send: impl FnMut(PtyEvent) -> bool,
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                clock.mark();
+                if !send(PtyEvent::Output {
+                    data: encode(&buf[..n]),
+                }) {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Windows reports a child's own exit through this watcher: the pseudo-console
@@ -860,7 +1592,6 @@ fn teardown_handle(h: PtyHandle) {
 #[cfg(any(windows, test))]
 mod exit_watch {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// How often the watcher polls the child's exit status.
     pub(super) const EXIT_POLL: Duration = Duration::from_millis(100);
@@ -870,38 +1601,24 @@ mod exit_watch {
     /// The longest the drain waits after the exit, however much output arrives.
     pub(super) const EXIT_DRAIN_BOUND: Duration = Duration::from_secs(1);
 
-    /// When the reader last delivered output, shared with the watcher.
-    pub(super) struct OutputClock {
-        opened: Instant,
-        last_ms: AtomicU64,
-    }
-
-    impl OutputClock {
-        pub(super) fn new() -> Self {
-            Self {
-                opened: Instant::now(),
-                last_ms: AtomicU64::new(0),
-            }
-        }
-
-        /// The reader calls this for every chunk it reads.
-        pub(super) fn mark(&self) {
-            let ms = self.opened.elapsed().as_millis() as u64;
-            self.last_ms.store(ms, Ordering::Relaxed);
-        }
-
-        /// The open time until the first chunk arrives.
-        pub(super) fn last(&self) -> Instant {
-            self.opened + Duration::from_millis(self.last_ms.load(Ordering::Relaxed))
-        }
-    }
-
     /// What one poll of the watched PTY found.
     pub(super) enum ChildState {
         /// The entry left the map or a same-id re-open replaced it.
         Gone,
         Running,
         Exited,
+        /// Taken out for a teardown of its id that is still running: a failed
+        /// one puts the handle back, so the watch goes on.
+        Closing,
+    }
+
+    /// What closing the console found.
+    pub(super) enum Console {
+        Closed,
+        /// The entry is gone; nothing was closed.
+        Gone,
+        /// A teardown of its id is still running; nothing was closed yet.
+        Busy,
     }
 
     /// The watcher's view of one PTY, a trait so its decisions run on fakes.
@@ -910,20 +1627,21 @@ mod exit_watch {
         fn last_output(&self) -> Instant;
         fn now(&self) -> Instant;
         fn sleep(&mut self, d: Duration);
-        /// Closes the console, unless the entry is gone by now.
-        fn close_console(&mut self);
+        /// Closes the console while the entry is still this watcher's.
+        fn close_console(&mut self) -> Console;
     }
 
     /// Waits for the child's exit, then for [`EXIT_DRAIN_QUIET`] of reader quiet
     /// after it (at most [`EXIT_DRAIN_BOUND`]), then closes the console once.
     /// Ends without closing once the entry is gone: whoever took it owns the
-    /// handle, and dropping the handle closes the console. True if it closed.
+    /// handle, and dropping the handle closes the console. A teardown in
+    /// flight pauses the watch until it settles. True if it closed.
     pub(super) fn watch_exit<W: ExitWatch>(w: &mut W) -> bool {
         let exited_at = loop {
             match w.poll() {
                 ChildState::Gone => return false,
                 ChildState::Exited => break w.now(),
-                ChildState::Running => w.sleep(EXIT_POLL),
+                ChildState::Running | ChildState::Closing => w.sleep(EXIT_POLL),
             }
         };
         loop {
@@ -938,8 +1656,13 @@ mod exit_watch {
                 return false;
             }
         }
-        w.close_console();
-        true
+        loop {
+            match w.close_console() {
+                Console::Closed => return true,
+                Console::Gone => return false,
+                Console::Busy => w.sleep(EXIT_POLL),
+            }
+        }
     }
 
     /// A handle whose console can close apart from it.
@@ -968,16 +1691,21 @@ mod exit_watch {
         /// Holds the registry lock for the lookup and a non-blocking exit poll.
         fn poll(&mut self) -> ChildState {
             let mut reg = self.reg.lock().unwrap();
+            let in_teardown = reg.closing.contains_key(&self.id);
             let Some(h) = reg
                 .live
                 .get_mut(&self.id)
                 .filter(|h| h.generation() == self.gen)
             else {
-                return ChildState::Gone;
+                return if in_teardown {
+                    ChildState::Closing
+                } else {
+                    ChildState::Gone
+                };
             };
-            // The vendored poll unwraps a handle duplicate, and a panic under this
-            // lock would poison it for every terminal: a caught one ends the watcher
-            // (no retry), leaving this PTY to its reader and Stop.
+            // A panic under this lock would poison it for every terminal: a caught
+            // one ends the watcher (no retry), leaving this PTY to its reader and
+            // Stop.
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.exit_code())) {
                 Ok(Some(_)) => ChildState::Exited,
                 Ok(None) => ChildState::Running,
@@ -999,16 +1727,18 @@ mod exit_watch {
 
         /// Takes the console out under its own mutex and drops it with no lock
         /// held: closing can block until the host has drained its output.
-        fn close_console(&mut self) {
+        fn close_console(&mut self) -> Console {
             let slot = {
                 let reg = self.reg.lock().unwrap();
                 match reg.live.get(&self.id) {
                     Some(h) if h.generation() == self.gen => h.console().clone(),
-                    _ => return,
+                    _ if reg.closing.contains_key(&self.id) => return Console::Busy,
+                    _ => return Console::Gone,
                 }
             };
             let console = slot.lock().unwrap().take();
             drop(console);
+            Console::Closed
         }
     }
 }
@@ -1079,6 +1809,17 @@ pub async fn pty_open(
     crate::agent::sanitize_child_env(&mut cmd);
     cmd.env("TERM", "xterm-256color");
 
+    // Taken before the spawn, so the exit path waits for this open.
+    let reservation = match reserve(&state.ptys) {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(p) = &cleanup {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
+        }
+    };
+
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
@@ -1094,22 +1835,32 @@ pub async fn pty_open(
             AppError::Command(format!("failed to open a terminal: {e}"))
         })?;
 
-    let mut child = pair.slave.spawn_command(cmd).map_err(|e| {
-        // The temp script file is orphaned if the spawn fails — clean it up.
-        if let Some(p) = &cleanup {
-            let _ = std::fs::remove_file(p);
+    let child = match pair.slave.spawn_command(cmd) {
+        Ok(child) => child,
+        Err(e) => {
+            // The temp script file is orphaned if the spawn fails — clean it up.
+            if let Some(p) = &cleanup {
+                let _ = std::fs::remove_file(p);
+            }
+            drop(pair.slave);
+            let reader = pair.master.try_clone_reader().ok();
+            discard_console(pair.master, reader);
+            return Err(AppError::Command(format!(
+                "failed to start the process: {e}"
+            )));
         }
-        AppError::Command(format!("failed to start the process: {e}"))
-    })?;
+    };
     // Drop the slave so the child owns the only handle to it (else close can hang).
     drop(pair.slave);
+    let mut child = root_of(child);
 
     // From here the child is LIVE: any error return must kill it and remove the
     // temp script, or the process (and file) leak untracked — no PtyHandle
     // exists yet for Stop/pty_close to reach. (A just-spawned interpreter has no
     // descendants yet, so a plain kill suffices on these instant-failure paths.)
+    // A panic in the kill is caught rather than skipping the cleanup.
     let mut fail = |e: String| {
-        let _ = child.kill();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| child.abort_root()));
         if let Some(p) = &cleanup {
             let _ = std::fs::remove_file(p);
         }
@@ -1117,11 +1868,19 @@ pub async fn pty_open(
     };
     let reader = match pair.master.try_clone_reader() {
         Ok(r) => r,
-        Err(e) => return Err(fail(format!("terminal reader: {e}"))),
+        Err(e) => {
+            let e = fail(format!("terminal reader: {e}"));
+            discard_console(pair.master, None);
+            return Err(e);
+        }
     };
     let writer = match pair.master.take_writer() {
         Ok(w) => w,
-        Err(e) => return Err(fail(format!("terminal writer: {e}"))),
+        Err(e) => {
+            let e = fail(format!("terminal writer: {e}"));
+            discard_console(pair.master, Some(reader));
+            return Err(e);
+        }
     };
 
     // Input goes through a channel to a thread that owns the writer — see
@@ -1132,24 +1891,37 @@ pub async fn pty_open(
     std::thread::spawn(move || pump_pty_input(writer, input_rx, pump_queued));
 
     let gen = PTY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let prev = state.ptys.lock().unwrap().live.insert(
-        id.clone(),
-        PtyHandle {
-            master: Arc::new(Mutex::new(Some(pair.master))),
-            input,
-            queued,
-            child,
-            cleanup,
-            killer: None,
-            gen,
-        },
-    );
+    let handle = PtyHandle {
+        master: Arc::new(Mutex::new(Some(pair.master))),
+        input,
+        queued,
+        child,
+        cleanup,
+        kill_run: None,
+        gen,
+    };
+    // Once the exit path sealed the registry nothing would ever close this
+    // handle, so the open is refused and the handle torn down.
+    let registered = state
+        .ptys
+        .lock()
+        .unwrap()
+        .register(id.clone(), handle, reservation);
+    let prev = match registered {
+        Ok(prev) => prev,
+        Err(refused) => {
+            let drain = move || {
+                std::thread::spawn(move || drain_output(reader));
+            };
+            return Err(refuse(refused, drain).await);
+        }
+    };
     // A same-id re-open (React StrictMode double-mount in dev fires two opens
     // whose closes can't catch them) — tear the stale process tree down so it
     // can't orphan. Not registered as closing: the frontend's idempotent start
     // never re-opens a live id, so no close can be waiting on this one.
     if let Some(old) = prev {
-        std::thread::spawn(move || teardown_handle(old));
+        teardown_detached(old);
     }
 
     // A dim first line with the container's reachable URL(s).
@@ -1161,8 +1933,7 @@ pub async fn pty_open(
 
     // Windows: the console outlives its child, so only the watcher's close lets
     // the reader below reach EOF after a self-exit.
-    #[cfg(windows)]
-    let clock = Arc::new(exit_watch::OutputClock::new());
+    let clock = Arc::new(OutputClock::new());
     #[cfg(windows)]
     {
         let mut watch = exit_watch::RegistryWatch {
@@ -1177,26 +1948,7 @@ pub async fn pty_open(
     // Stream output until EOF on a blocking thread, then drop the handle + notify.
     let ptys = state.ptys.clone();
     std::thread::spawn(move || {
-        let mut reader = reader;
-        let mut buf = [0u8; 8192];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Err(_) => break,
-                Ok(n) => {
-                    #[cfg(windows)]
-                    clock.mark();
-                    if on_event
-                        .send(PtyEvent::Output {
-                            data: encode(&buf[..n]),
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-        }
+        stream_output(reader, &clock, |event| on_event.send(event).is_ok());
         // Gen-guarded: if `pty_close` already took us (Stop) or a same-id re-open
         // clobbered us (StrictMode dev), the newer entry stays and we just report.
         let code = reap_own(&ptys, &id, gen, PTY_CLOSE_BUDGET);
@@ -1251,18 +2003,26 @@ pub fn pty_resize(state: State<'_, PtyState>, id: String, cols: u16, rows: u16) 
     Ok(())
 }
 
-/// Kills the process tree and drops the PTY, resolving only once the child has
-/// exited (bounded) and its temp script is gone: a folder delete waits on it,
-/// and Windows refuses to delete a folder a live process sits in. A close of an
-/// id whose teardown is already running (an earlier close, or the reader's own
-/// reap) joins it. Idempotent.
+/// Kills the process tree and drops the PTY. Resolves once the teardown is
+/// waited, or reports a missed deadline, a failed tree kill or a panicked
+/// teardown, leaving the PTY live so the next close kills it again: a folder
+/// delete waits on it, and Windows refuses to delete a folder a live process
+/// sits in. The temp-script delete is best-effort. A close of an id whose
+/// teardown is already running (an earlier close, or the reader's own reap)
+/// joins it and reports the same outcome. Idempotent.
 #[tauri::command]
 pub async fn pty_close(state: State<'_, PtyState>, id: String) -> AppResult<()> {
     close_pty(state.ptys.clone(), id, PTY_CLOSE_BUDGET).await
 }
 
-/// Closes every PTY, as [`close_all`] does at exit. For the exit that never
-/// reaches `RunEvent::Exit`: the Windows update install ends the process itself.
+/// Closes every PTY, as [`close_all`] does at exit, but leaves later opens
+/// allowed (the app keeps running after either call). For the exit that never
+/// reaches `RunEvent::Exit` (the Windows update install ends the process
+/// itself), and at page load, to close terminals a reloaded page can no longer
+/// reach. Rejects when any terminal it closed or joined didn't stop (a missed
+/// deadline, a failed tree kill or a panicked teardown), leaving that PTY live,
+/// so the update install can refuse to exit over a live process; an open
+/// still starting doesn't count.
 #[tauri::command]
 pub async fn pty_close_all(state: State<'_, PtyState>) -> AppResult<()> {
     close_all_ptys(state.ptys.clone(), PTY_CLOSE_ALL_BUDGET).await
@@ -2075,12 +2835,14 @@ mod tests {
         assert!(script.lines().any(|line| line == "cd /d \"C:\\\""));
     }
 
-    /// What the fake teardowns saw, in call order.
+    /// What the fake teardowns saw, in call order. `order` interleaves every
+    /// step as (step, handle), so a test can pin the phase boundaries.
     #[derive(Default)]
     struct TeardownLog {
         kills: Vec<(&'static str, bool)>,
         deadlines: Vec<Instant>,
         cleanups: Vec<&'static str>,
+        order: Vec<(&'static str, &'static str)>,
     }
 
     /// Opened by [`release`].
@@ -2088,19 +2850,27 @@ mod tests {
 
     /// A stand-in PTY handle (a real one needs a live child). `exits` false is a
     /// child that never dies: its wait runs to the deadline, as the real one's
-    /// does. A `hold` gate blocks inside the wait and the cleanup until released.
+    /// does, and so does each of its first `misses` teardowns. A `hold` gate
+    /// blocks inside the wait's first step and the cleanup until released.
     struct FakePty {
         name: &'static str,
         gen: u64,
         exits: bool,
+        misses: usize,
+        /// Teardowns started on this handle.
+        rounds: usize,
+        /// Whether this round's wait has started.
+        waiting: bool,
         code: Option<u32>,
         hold: Option<(Sender<()>, Gate)>,
         log: Arc<Mutex<TeardownLog>>,
         /// Empty unless a test installs a [`FakeConsole`].
         console: Arc<Mutex<Option<FakeConsole>>>,
-        /// `exit_code` panics, as the vendored poll does when it can't duplicate
-        /// the process handle.
+        /// `exit_code` panics.
         poll_panics: bool,
+        /// The teardown step ("kill", "wait" or "cleanup") that panics, after
+        /// its hold.
+        panics_in: Option<&'static str>,
     }
 
     impl FakePty {
@@ -2109,12 +2879,24 @@ mod tests {
                 name,
                 gen: 0,
                 exits: true,
+                misses: 0,
+                rounds: 0,
+                waiting: false,
                 code: None,
                 hold: None,
                 log: log.clone(),
                 console: Arc::default(),
                 poll_panics: false,
+                panics_in: None,
             }
+        }
+
+        /// Panics if `step` is the one set to, else logs it.
+        fn step(&self, step: &'static str) {
+            if self.panics_in == Some(step) {
+                panic!("{} panicked in {step}", self.name);
+            }
+            self.log.lock().unwrap().order.push((step, self.name));
         }
 
         /// Adds a gate; the receiver fires each time a held step is reached.
@@ -2146,19 +2928,34 @@ mod tests {
             self.code
         }
         fn kill(&mut self, tree: bool) {
+            self.rounds += 1;
+            self.waiting = false;
+            self.step("kill");
             self.log.lock().unwrap().kills.push((self.name, tree));
         }
-        fn wait_until(&mut self, deadline: Instant) -> bool {
-            self.log.lock().unwrap().deadlines.push(deadline);
-            self.wait_on_hold();
-            if self.exits {
-                return true;
+        fn poll_wait(
+            &mut self,
+            now: Instant,
+            deadline: Instant,
+        ) -> Option<Result<(), WaitFailure>> {
+            if !self.waiting {
+                self.waiting = true;
+                self.log.lock().unwrap().deadlines.push(deadline);
+                self.wait_on_hold();
             }
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            false
+            let end = if self.exits && self.rounds > self.misses {
+                Ok(())
+            } else if Instant::now().max(now) >= deadline {
+                Err(WaitFailure::Deadline)
+            } else {
+                return None;
+            };
+            self.step("wait");
+            Some(end)
         }
         fn cleanup(&mut self) {
             self.wait_on_hold();
+            self.step("cleanup");
             self.log.lock().unwrap().cleanups.push(self.name);
         }
     }
@@ -2214,6 +3011,16 @@ mod tests {
         assert!(reg.closing.is_empty(), "a closing entry was never removed");
     }
 
+    /// Every teardown finished and each of `ids` is live again, as its failed
+    /// teardown left it.
+    fn assert_returned(reg: &FakeReg, ids: &[&str]) {
+        let reg = reg.lock().unwrap();
+        let mut live: Vec<&str> = reg.live.keys().map(String::as_str).collect();
+        live.sort();
+        assert_eq!(live, ids, "a failed teardown didn't put its handle back");
+        assert!(reg.closing.is_empty(), "a closing entry was never removed");
+    }
+
     #[test]
     fn close_all_drains_and_tree_kills_every_handle_within_one_deadline() {
         let log = Arc::default();
@@ -2225,11 +3032,26 @@ mod tests {
         let budget = Duration::from_millis(300);
 
         let start = Instant::now();
-        close_all_with(&reg, budget);
+        let outcome = close_all_with(&reg, budget, false);
         let elapsed = start.elapsed();
 
-        assert_settled(&reg);
+        assert_eq!(
+            outcome,
+            Err(CloseAllFailure {
+                count: 2,
+                first: CloseFailure::Deadline(budget)
+            })
+        );
+        assert_returned(&reg, &["shell:1", "task:1"]);
         let log = log.lock().unwrap();
+        // Every kill starts before any wait, and every wait ends before any cleanup.
+        let phases: Vec<&str> = log.order.iter().map(|&(step, _)| step).collect();
+        assert_eq!(
+            phases,
+            ["kill", "kill", "wait", "wait", "cleanup", "cleanup"],
+            "{:?}",
+            log.order
+        );
         let mut kills = log.kills.clone();
         kills.sort();
         assert_eq!(kills, vec![("shell", true), ("task", true)]);
@@ -2242,7 +3064,7 @@ mod tests {
             "the deadline sits {offset:?} after close_all began, not one budget"
         );
         assert!(
-            elapsed < budget + budget / 2,
+            elapsed < budget + Duration::from_secs(2),
             "two handles that never exit held close_all for {elapsed:?}"
         );
         let mut cleanups = log.cleanups.clone();
@@ -2253,7 +3075,10 @@ mod tests {
     #[test]
     fn close_all_over_an_empty_map_does_nothing() {
         let reg = registry_with(vec![]);
-        close_all_with(&reg, Duration::from_millis(50));
+        assert_eq!(
+            close_all_with(&reg, Duration::from_millis(50), false),
+            Ok(())
+        );
         assert_settled(&reg);
     }
 
@@ -2270,6 +3095,54 @@ mod tests {
         assert_settled(&reg);
         assert_eq!(log.lock().unwrap().kills.len(), 2);
         assert_eq!(log.lock().unwrap().cleanups.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_close_all_command_rejects_when_a_terminal_misses_its_deadline() {
+        let log = Arc::default();
+        let mut stuck = FakePty::new("stuck", &log);
+        stuck.exits = false;
+        let reg = registry_with(vec![
+            ("task:1", FakePty::new("task", &log)),
+            ("shell:1", stuck),
+        ]);
+        let result = close_all_ptys(reg.clone(), ms(300)).await;
+        assert!(
+            matches!(&result, Err(AppError::Command(m)) if m == "1 terminal didn't stop. The process didn't exit within 0 seconds."),
+            "{result:?}"
+        );
+        assert_returned(&reg, &["shell:1"]);
+        assert_eq!(
+            AppError::from(CloseAllFailure {
+                count: 2,
+                first: CloseFailure::Deadline(PTY_CLOSE_ALL_BUDGET)
+            })
+            .to_string(),
+            "2 terminals didn't stop. The process didn't exit within 3 seconds."
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_close_all_command_rejects_when_a_teardown_it_joined_failed() {
+        let log = Arc::default();
+        let (mut task, entered, gate) = FakePty::new("task", &log).held();
+        task.exits = false;
+        let reg = registry_with(vec![("t", task)]);
+        let stop = tokio::spawn(close_pty(reg.clone(), "t".into(), ms(100)));
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the Stop's teardown should have reached its held step");
+
+        let all = tokio::spawn(close_all_ptys(reg.clone(), Duration::from_secs(10)));
+        tokio::time::sleep(ms(100)).await;
+        release(&gate);
+        assert!(stop.await.unwrap().is_err());
+        let result = all.await.unwrap();
+        assert!(
+            matches!(&result, Err(AppError::Command(m)) if m.starts_with("1 terminal didn't stop.")),
+            "a joined teardown's failure passed as stopped: {result:?}"
+        );
+        assert_returned(&reg, &["t"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2338,10 +3211,10 @@ mod tests {
 
         let all = {
             let reg = reg.clone();
-            std::thread::spawn(move || close_all_with(&reg, PTY_CLOSE_ALL_BUDGET))
+            std::thread::spawn(move || close_all_with(&reg, PTY_CLOSE_ALL_BUDGET, false))
         };
         assert_joins(&reg, &entered, &gate).await;
-        all.join().unwrap();
+        all.join().unwrap().unwrap();
         assert_settled(&reg);
     }
 
@@ -2395,16 +3268,25 @@ mod tests {
         HelperSpawned,
         HelperExited,
         RootKilled,
+        RootForced,
     }
 
     /// A stand-in PTY child that records its kill steps in order. Its helper
-    /// exits after `helper_polls` polls (`None`: never), and starts only when
-    /// `spawns`.
+    /// exits after `helper_polls` polls (`None`: never) with `helper_result`,
+    /// and starts only when `spawns` (`start_error`: it fails to start); a root
+    /// that `ignores_kill` dies only when forced, and never when `force_fails`.
+    /// With a `grace`, it is forced that long after its kill.
     struct FakeKill {
         steps: Vec<KillStep>,
         spawns: bool,
+        start_error: Option<&'static str>,
         helper_polls: Option<usize>,
+        helper_result: Result<(), String>,
         root_alive: bool,
+        ignores_kill: bool,
+        force_fails: bool,
+        grace: Option<Duration>,
+        killed_at: Option<Instant>,
     }
 
     impl FakeKill {
@@ -2412,8 +3294,14 @@ mod tests {
             Self {
                 steps: Vec::new(),
                 spawns,
+                start_error: None,
                 helper_polls,
+                helper_result: Ok(()),
                 root_alive: true,
+                ignores_kill: false,
+                force_fails: false,
+                grace: None,
+                killed_at: None,
             }
         }
     }
@@ -2422,29 +3310,40 @@ mod tests {
         /// Polls left before the helper exits.
         type Helper = Option<usize>;
 
-        fn spawn_tree_kill(&mut self) -> Option<Option<usize>> {
+        fn spawn_tree_kill(&mut self) -> Result<Option<Option<usize>>, String> {
+            if let Some(e) = self.start_error {
+                return Err(e.to_string());
+            }
             if !self.spawns {
-                return None;
+                return Ok(None);
             }
             self.steps.push(KillStep::HelperSpawned);
-            Some(self.helper_polls)
+            Ok(Some(self.helper_polls))
         }
-        fn helper_exited(&mut self, left: &mut Option<usize>) -> bool {
+        fn helper_status(&mut self, left: &mut Option<usize>) -> Option<Result<(), String>> {
             match left {
                 Some(0) => {
                     self.steps.push(KillStep::HelperExited);
-                    true
+                    Some(self.helper_result.clone())
                 }
                 Some(n) => {
                     *n -= 1;
-                    false
+                    None
                 }
-                None => false,
+                None => None,
             }
         }
         fn kill_root(&mut self) {
             self.steps.push(KillStep::RootKilled);
-            self.root_alive = false;
+            self.root_alive = self.ignores_kill;
+            self.killed_at.get_or_insert_with(Instant::now);
+        }
+        fn force_at(&self) -> Option<Instant> {
+            Some(self.killed_at? + self.grace?)
+        }
+        fn force_root(&mut self) {
+            self.steps.push(KillStep::RootForced);
+            self.root_alive = self.force_fails;
         }
         fn root_exited(&mut self) -> bool {
             !self.root_alive
@@ -2455,56 +3354,171 @@ mod tests {
         Instant::now() + Duration::from_secs(60)
     }
 
+    /// Steps one started kill until it ends, as the teardown's loop does.
+    fn await_kill<K: PtyKill>(
+        k: &mut K,
+        run: &mut KillRun<K::Helper>,
+        deadline: Instant,
+    ) -> Result<(), WaitFailure> {
+        loop {
+            if let Some(end) = step_kill(k, run, Instant::now(), deadline) {
+                return end;
+            }
+            std::thread::sleep(TEARDOWN_POLL);
+        }
+    }
+
     #[test]
     fn a_tree_kill_kills_the_root_only_after_the_tree_walk_exits() {
         use KillStep::*;
         let mut k = FakeKill::new(true, Some(2));
-        let mut helper = start_kill(&mut k);
+        let mut run = start_kill(&mut k);
         assert_eq!(
             k.steps,
             vec![HelperSpawned],
             "the root was killed before its tree walk finished"
         );
-        assert!(await_kill(&mut k, &mut helper, far_deadline()));
+        assert_eq!(await_kill(&mut k, &mut run, far_deadline()), Ok(()));
         assert_eq!(k.steps, vec![HelperSpawned, HelperExited, RootKilled]);
-        assert!(helper.is_none());
+        assert!(run.helper.is_none());
     }
 
     #[test]
-    fn a_tree_kill_whose_helper_fails_to_start_kills_the_root_at_once() {
+    fn a_tree_kill_whose_helper_fails_to_start_kills_the_root_at_once_and_fails() {
         use KillStep::*;
-        let mut k = FakeKill::new(false, Some(0));
-        let mut helper = start_kill(&mut k);
-        assert!(helper.is_none());
+        let mut k = FakeKill::new(true, Some(0));
+        k.start_error = Some("taskkill didn't start: denied");
+        let mut run = start_kill(&mut k);
+        assert!(run.helper.is_none());
         assert_eq!(k.steps, vec![RootKilled]);
-        assert!(await_kill(&mut k, &mut helper, far_deadline()));
+        assert_eq!(
+            await_kill(&mut k, &mut run, far_deadline()),
+            Err(WaitFailure::TreeKill(
+                "taskkill didn't start: denied".into()
+            )),
+            "a tree walk that never ran passed as a stopped tree"
+        );
         assert_eq!(k.steps, vec![RootKilled]);
+    }
+
+    #[test]
+    fn a_tree_kill_whose_helper_reports_a_failure_still_kills_the_root_and_fails() {
+        use KillStep::*;
+        let mut k = FakeKill::new(true, Some(1));
+        k.helper_result = Err("taskkill exited with 255".into());
+        let mut run = start_kill(&mut k);
+        assert_eq!(
+            await_kill(&mut k, &mut run, far_deadline()),
+            Err(WaitFailure::TreeKill("taskkill exited with 255".into())),
+            "a failed tree walk passed as a stopped tree"
+        );
+        assert_eq!(k.steps, vec![HelperSpawned, HelperExited, RootKilled]);
+        assert!(k.root_exited(), "the root-kill fallback didn't run");
+    }
+
+    #[test]
+    fn taskkill_passes_only_success_and_a_root_already_gone() {
+        assert_eq!(tree_kill_status(Some(0)), Ok(()));
+        assert_eq!(tree_kill_status(Some(128)), Ok(()));
+        for code in [1, 255, -1] {
+            assert_eq!(
+                tree_kill_status(Some(code)),
+                Err(format!("taskkill exited with {code}"))
+            );
+        }
+        assert!(tree_kill_status(None).is_err());
+        assert_eq!(
+            AppError::from(CloseFailure::TreeKill("taskkill exited with 255".into())).to_string(),
+            "Some processes the terminal started couldn't be stopped (taskkill exited with 255)."
+        );
     }
 
     #[test]
     fn a_tree_kill_kills_the_root_at_the_deadline_when_the_walk_never_ends() {
         use KillStep::*;
         let mut k = FakeKill::new(true, None);
-        let mut helper = start_kill(&mut k);
+        let mut run = start_kill(&mut k);
         assert_eq!(k.steps, vec![HelperSpawned]);
-        // A deadline already passed: one poll, then the root's kill, no wait.
-        assert!(!await_kill(&mut k, &mut helper, Instant::now()));
+        // A deadline already passed: one step, then the root's kill, no wait.
+        assert_eq!(
+            await_kill(&mut k, &mut run, Instant::now()),
+            Err(WaitFailure::Deadline)
+        );
         assert_eq!(k.steps, vec![HelperSpawned, RootKilled]);
-        assert!(helper.is_none(), "the root's kill is still owed");
+        assert!(run.helper.is_none(), "the root's kill is still owed");
     }
 
     #[test]
     fn a_tree_kill_leaves_a_root_that_already_exited_alone() {
         use KillStep::*;
         let mut k = FakeKill::new(true, Some(0));
-        let mut helper = start_kill(&mut k);
+        let mut run = start_kill(&mut k);
         k.root_alive = false;
-        assert!(await_kill(&mut k, &mut helper, far_deadline()));
+        assert_eq!(await_kill(&mut k, &mut run, far_deadline()), Ok(()));
         assert_eq!(k.steps, vec![HelperSpawned, HelperExited]);
     }
 
+    /// A teardown over a [`FakeKill`] through the production kill steps.
+    struct KillPty {
+        k: FakeKill,
+        run: Option<KillRun<Option<usize>>>,
+    }
+
+    impl Teardown for KillPty {
+        fn generation(&self) -> u64 {
+            0
+        }
+        fn exit_code(&mut self) -> Option<u32> {
+            None
+        }
+        fn kill(&mut self, _tree: bool) {
+            self.run = Some(start_kill(&mut self.k));
+        }
+        fn poll_wait(
+            &mut self,
+            now: Instant,
+            deadline: Instant,
+        ) -> Option<Result<(), WaitFailure>> {
+            step_kill(&mut self.k, self.run.as_mut().unwrap(), now, deadline)
+        }
+        fn cleanup(&mut self) {}
+    }
+
+    #[test]
+    fn one_loop_forces_each_root_at_its_own_time() {
+        use KillStep::*;
+        // The first root outlives even its force (stuck in kernel I/O); the
+        // second ignores its kill and dies to its own force one grace later.
+        let mut stuck = FakeKill::new(false, None);
+        stuck.ignores_kill = true;
+        stuck.force_fails = true;
+        stuck.grace = Some(Duration::ZERO);
+        let mut ignorer = FakeKill::new(false, None);
+        ignorer.ignores_kill = true;
+        ignorer.grace = Some(ms(50));
+        let mut handles = [
+            KillPty {
+                k: stuck,
+                run: None,
+            },
+            KillPty {
+                k: ignorer,
+                run: None,
+            },
+        ];
+        let budget = PTY_CLOSE_BUDGET;
+        let outcomes = teardown_all(&mut handles, Instant::now() + budget, budget);
+        assert_eq!(
+            outcomes,
+            vec![Err(CloseFailure::Deadline(budget)), Ok(())],
+            "a root waited behind another's wait and missed its own force"
+        );
+        assert_eq!(handles[1].k.steps, vec![RootKilled, RootForced]);
+        assert_eq!(handles[0].k.steps, vec![RootKilled, RootForced, RootForced]);
+    }
+
     use exit_watch::{
-        watch_exit, ChildState, ExitWatch, OutputClock, RegistryWatch, EXIT_DRAIN_BOUND,
+        watch_exit, ChildState, Console, ExitWatch, RegistryWatch, EXIT_DRAIN_BOUND,
         EXIT_DRAIN_QUIET, EXIT_POLL,
     };
 
@@ -2522,7 +3536,9 @@ mod tests {
         gone_at: Option<Duration>,
         /// When the reader delivered output.
         output: Vec<Duration>,
-        /// When `close_console` ran.
+        /// When a teardown of the id holds the entry, `[from, until)`.
+        teardown: Option<(Duration, Duration)>,
+        /// When `close_console` closed it.
         closed_at: Vec<Duration>,
     }
 
@@ -2534,8 +3550,14 @@ mod tests {
                 exits_at,
                 gone_at: None,
                 output: Vec::new(),
+                teardown: None,
                 closed_at: Vec::new(),
             }
+        }
+
+        fn in_teardown(&self) -> bool {
+            self.teardown
+                .is_some_and(|(from, until)| self.now >= from && self.now < until)
         }
 
         /// Output every 50 ms from `from` through `until`.
@@ -2553,6 +3575,8 @@ mod tests {
         fn poll(&mut self) -> ChildState {
             if self.gone_at.is_some_and(|t| self.now >= t) {
                 ChildState::Gone
+            } else if self.in_teardown() {
+                ChildState::Closing
             } else if self.exits_at.is_some_and(|t| self.now >= t) {
                 ChildState::Exited
             } else {
@@ -2574,9 +3598,36 @@ mod tests {
                 "the watcher never ended"
             );
         }
-        fn close_console(&mut self) {
+        fn close_console(&mut self) -> Console {
+            if self.gone_at.is_some_and(|t| self.now >= t) {
+                return Console::Gone;
+            }
+            if self.in_teardown() {
+                return Console::Busy;
+            }
             self.closed_at.push(self.now);
+            Console::Closed
         }
+    }
+
+    #[test]
+    fn a_teardown_in_flight_pauses_the_watch_and_a_failed_one_lets_it_close() {
+        // Taken for a Stop before the exit, back (failed) at 1 s: the exit is
+        // seen at the first poll after the return.
+        let mut w = FakeWatch::new(Some(ms(300)));
+        w.teardown = Some((ms(250), ms(1_000)));
+        assert!(watch_exit(&mut w), "the watch ended during the teardown");
+        assert_eq!(w.closed_at, vec![ms(1_000) + EXIT_DRAIN_QUIET]);
+
+        // Taken while draining and still out at the close: the close waits for
+        // the return, then runs.
+        let mut w = FakeWatch::new(Some(Duration::ZERO));
+        w.teardown = Some((ms(100), ms(700)));
+        assert!(
+            watch_exit(&mut w),
+            "the close gave up on a teardown in flight"
+        );
+        assert_eq!(w.closed_at, vec![ms(750)]);
     }
 
     #[test]
@@ -2683,7 +3734,7 @@ mod tests {
         let mut stale = registry_watch(&reg, "t", 1);
         assert!(!watch_exit(&mut stale));
         // The entry vanished between the last poll and the close.
-        stale.close_console();
+        assert!(matches!(stale.close_console(), Console::Gone));
         assert!(!watch_exit(&mut registry_watch(&reg, "missing", 2)));
         assert!(closes.lock().unwrap().is_empty());
         assert!(reg.lock().unwrap().live["t"]
@@ -2712,8 +3763,8 @@ mod tests {
         assert!(reg.lock().is_ok());
         assert!(closes.lock().unwrap().is_empty());
 
-        // The PTY keeps today's path: a Stop still tears it down and closes it.
-        close_all_with(&reg, ms(300));
+        // A Stop still tears the PTY down and closes its console.
+        close_all_with(&reg, ms(300), false).unwrap();
         assert_settled(&reg);
         assert_eq!(log.lock().unwrap().kills, vec![("task", true)]);
         assert_eq!(*closes.lock().unwrap(), vec![true]);
@@ -2733,7 +3784,7 @@ mod tests {
         let reg = registry_with(vec![("t", exited(5))]);
         let closes = install_console(&reg, "t");
         assert!(watch_exit(&mut registry_watch(&reg, "t", 5)));
-        close_all_with(&reg, ms(300));
+        close_all_with(&reg, ms(300), false).unwrap();
         assert_settled(&reg);
         assert_eq!(*closes.lock().unwrap(), vec![true]);
 
@@ -2741,9 +3792,909 @@ mod tests {
         // finds the entry gone.
         let reg = registry_with(vec![("t", exited(6))]);
         let closes = install_console(&reg, "t");
-        close_all_with(&reg, ms(300));
+        close_all_with(&reg, ms(300), false).unwrap();
         assert!(!watch_exit(&mut registry_watch(&reg, "t", 6)));
         assert_eq!(*closes.lock().unwrap(), vec![true]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn close_all_waits_for_a_teardown_already_in_flight() {
+        let log = Arc::default();
+        let (task, entered, gate) = FakePty::new("task", &log).held();
+        let reg = registry_with(vec![("t", task)]);
+        let stop = tokio::spawn(close_pty(reg.clone(), "t".into(), PTY_CLOSE_BUDGET));
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the Stop's teardown should have reached its held step");
+
+        let all = {
+            let reg = reg.clone();
+            std::thread::spawn(move || close_all_with(&reg, Duration::from_secs(10), true))
+        };
+        std::thread::sleep(ms(300));
+        assert!(
+            !all.is_finished(),
+            "close_all returned while a Stop's teardown still owned a live process"
+        );
+        release(&gate);
+        all.join().unwrap().unwrap();
+        stop.await.unwrap().unwrap();
+        assert_settled(&reg);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn close_all_stops_waiting_for_an_in_flight_teardown_at_its_deadline() {
+        let log = Arc::default();
+        let (task, entered, gate) = FakePty::new("task", &log).held();
+        let reg = registry_with(vec![("t", task)]);
+        let stop = tokio::spawn(close_pty(reg.clone(), "t".into(), PTY_CLOSE_BUDGET));
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the Stop's teardown should have reached its held step");
+
+        let budget = ms(300);
+        let start = Instant::now();
+        let outcome = close_all_with(&reg, budget, false);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= budget && elapsed < budget + Duration::from_secs(2),
+            "close_all waited {elapsed:?} on a teardown that never ends, not one budget"
+        );
+        assert_eq!(
+            outcome,
+            Err(CloseAllFailure {
+                count: 1,
+                first: CloseFailure::Deadline(budget)
+            }),
+            "a joined teardown still running at the deadline passed as stopped"
+        );
+        release(&gate);
+        stop.await.unwrap().unwrap();
+        assert_settled(&reg);
+    }
+
+    /// Registers `h` under `id` with `reservation`, as `pty_open` does.
+    fn register<H>(
+        reg: &Arc<Mutex<PtyRegistry<H>>>,
+        id: &str,
+        h: H,
+        reservation: Reservation<H>,
+    ) -> Result<Option<H>, Refused<H>> {
+        reg.lock().unwrap().register(id.to_string(), h, reservation)
+    }
+
+    #[test]
+    fn an_open_reserved_after_the_exit_path_is_refused_before_it_spawns() {
+        let reg = registry_with(vec![]);
+        close_all_with(&reg, ms(50), true).unwrap();
+        let refused = reserve(&reg).map(|_| ());
+        assert!(
+            matches!(&refused, Err(AppError::Command(m)) if m.contains("quitting")),
+            "{refused:?}"
+        );
+        assert_eq!(reg.lock().unwrap().reserved, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_reserved_before_the_exit_path_and_landing_after_it_is_torn_down_and_refused() {
+        let log = Arc::default();
+        let reg = registry_with(vec![]);
+        let reservation = reserve(&reg).unwrap();
+        close_all_with(&reg, ms(50), true).unwrap();
+
+        let Err(refused) = register(&reg, "late", FakePty::new("late", &log), reservation) else {
+            panic!("a sealed registry took a handle");
+        };
+        let drained = Arc::new(AtomicBool::new(false));
+        let err = refuse(refused, {
+            let drained = drained.clone();
+            move || drained.store(true, Ordering::SeqCst)
+        })
+        .await;
+        assert!(
+            matches!(&err, AppError::Command(m) if m.contains("quitting")),
+            "{err:?}"
+        );
+        assert!(
+            drained.load(Ordering::SeqCst),
+            "the refused console wasn't drained"
+        );
+        assert_settled(&reg);
+        assert_eq!(reg.lock().unwrap().reserved, 0);
+        assert_eq!(log.lock().unwrap().kills, vec![("late", true)]);
+        assert_eq!(log.lock().unwrap().cleanups, vec!["late"]);
+    }
+
+    #[test]
+    fn the_exit_path_waits_for_an_open_that_lands_after_it_sealed() {
+        let log = Arc::default();
+        let reg = registry_with(vec![]);
+        let reservation = reserve(&reg).unwrap();
+        let all = {
+            let reg = reg.clone();
+            std::thread::spawn(move || close_all_with(&reg, Duration::from_secs(10), true))
+        };
+        let sealed_by = Instant::now() + Duration::from_secs(10);
+        while !reg.lock().unwrap().sealed {
+            assert!(Instant::now() < sealed_by, "close_all never sealed");
+            std::thread::sleep(ms(1));
+        }
+
+        // The open lands now: refused, and its teardown takes a while.
+        let (late, entered, gate) = FakePty::new("late", &log).held();
+        let Err(refused) = register(&reg, "late", late, reservation) else {
+            panic!("a sealed registry took a handle");
+        };
+        let refusing = std::thread::spawn(move || {
+            tauri::async_runtime::block_on(refuse(refused, || {}));
+        });
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the refused open's teardown should have reached its held step");
+        std::thread::sleep(ms(300));
+        assert!(
+            !all.is_finished(),
+            "the exit path returned while an open it let start still had a live process"
+        );
+        release(&gate);
+        all.join().unwrap().unwrap();
+        assert_eq!(reg.lock().unwrap().reserved, 0);
+        assert_eq!(log.lock().unwrap().cleanups, vec!["late"]);
+        refusing.join().unwrap();
+    }
+
+    #[test]
+    fn the_exit_path_stops_waiting_for_an_open_at_its_deadline() {
+        let reg = registry_with(vec![]);
+        let reservation = reserve(&reg).unwrap();
+        let budget = ms(300);
+        let start = Instant::now();
+        // An open still starting is no terminal this close left running.
+        close_all_with(&reg, budget, true).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= budget && elapsed < budget + Duration::from_secs(2),
+            "close_all waited {elapsed:?} on an open that never lands, not one budget"
+        );
+        drop(reservation);
+        assert_eq!(reg.lock().unwrap().reserved, 0);
+    }
+
+    #[test]
+    fn an_open_that_registers_releases_its_reservation() {
+        let log = Arc::default();
+        let reg = registry_with(vec![]);
+        let reservation = reserve(&reg).unwrap();
+        assert_eq!(reg.lock().unwrap().reserved, 1);
+        assert!(register(&reg, "t", FakePty::new("task", &log), reservation)
+            .unwrap_or_else(|_| panic!("the open was refused"))
+            .is_none());
+        assert_eq!(reg.lock().unwrap().reserved, 0);
+
+        // A failed open's reservation goes with it.
+        drop(reserve(&reg).unwrap());
+        assert_eq!(reg.lock().unwrap().reserved, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_close_all_command_leaves_later_opens_allowed() {
+        let log = Arc::default();
+        let reg = registry_with(vec![]);
+        close_all_ptys(reg.clone(), ms(50)).await.unwrap();
+
+        let reservation = reserve(&reg).unwrap();
+        assert!(register(&reg, "t", FakePty::new("task", &log), reservation)
+            .unwrap_or_else(|_| panic!("the open was refused"))
+            .is_none());
+        assert!(reg.lock().unwrap().live.contains_key("t"));
+        assert!(log.lock().unwrap().kills.is_empty());
+    }
+
+    #[test]
+    fn a_missed_deadline_reads_as_plain_copy() {
+        assert_eq!(
+            AppError::from(CloseFailure::Deadline(PTY_CLOSE_BUDGET)).to_string(),
+            "The process didn't exit within 2 seconds."
+        );
+    }
+
+    /// Starts a close of a held "t", joins it with a second close, then
+    /// releases it; returns both results.
+    async fn close_and_join(
+        reg: &FakeReg,
+        entered: &Receiver<()>,
+        gate: &Gate,
+    ) -> [AppResult<()>; 2] {
+        let first = tokio::spawn(close_pty(reg.clone(), "t".into(), ms(300)));
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the teardown should have reached its held step");
+        let joiner = tokio::spawn(close_pty(reg.clone(), "t".into(), ms(300)));
+        tokio::time::sleep(ms(100)).await;
+        assert!(!joiner.is_finished(), "the second close didn't join");
+        release(gate);
+        [first.await.unwrap(), joiner.await.unwrap()]
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missed_deadline_fails_the_close_and_every_joiner() {
+        let log = Arc::default();
+        let (mut task, entered, gate) = FakePty::new("task", &log).held();
+        task.exits = false;
+        let reg = registry_with(vec![("t", task)]);
+
+        for result in close_and_join(&reg, &entered, &gate).await {
+            assert!(
+                matches!(&result, Err(AppError::Command(m)) if m.starts_with("The process didn't exit within")),
+                "{result:?}"
+            );
+        }
+        assert_returned(&reg, &["t"]);
+        assert_eq!(log.lock().unwrap().cleanups, vec!["task"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_close_that_misses_its_deadline_leaves_the_pty_live_and_the_next_close_kills_it_again(
+    ) {
+        let log = Arc::default();
+        let mut task = FakePty::new("task", &log);
+        task.gen = 42;
+        task.misses = 1;
+        let reg = registry_with(vec![("t", task)]);
+
+        let first = close_pty(reg.clone(), "t".into(), ms(100)).await;
+        assert!(
+            matches!(&first, Err(AppError::Command(m)) if m.starts_with("The process didn't exit within")),
+            "{first:?}"
+        );
+        assert_returned(&reg, &["t"]);
+        assert_eq!(
+            reg.lock().unwrap().live["t"].gen,
+            42,
+            "the returned handle isn't the one the close took"
+        );
+
+        close_pty(reg.clone(), "t".into(), ms(100))
+            .await
+            .expect("the retry didn't stop the process");
+        assert_settled(&reg);
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.kills,
+            vec![("task", true), ("task", true)],
+            "the retry didn't kill the same handle again"
+        );
+        assert_eq!(log.cleanups, vec!["task", "task"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_teardown_whose_slot_a_newer_open_took_is_torn_down_apart() {
+        let log = Arc::default();
+        let (mut old, entered, gate) = FakePty::new("old", &log).held();
+        old.gen = 1;
+        old.misses = 1;
+        let reg = registry_with(vec![("t", old)]);
+
+        let close = tokio::spawn(close_pty(reg.clone(), "t".into(), ms(100)));
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the teardown should have reached its held step");
+        let mut newer = FakePty::new("newer", &log);
+        newer.gen = 2;
+        reg.lock().unwrap().live.insert("t".into(), newer);
+        release(&gate);
+        assert!(close.await.unwrap().is_err());
+
+        // The newer entry keeps the slot; the old handle gets its second
+        // teardown on its own thread, which nothing joins.
+        assert_eq!(reg.lock().unwrap().live["t"].gen, 2);
+        assert!(reg.lock().unwrap().closing.is_empty());
+        let killed_by = Instant::now() + Duration::from_secs(10);
+        while log.lock().unwrap().cleanups.len() < 2 {
+            assert!(
+                Instant::now() < killed_by,
+                "the displaced handle was never torn down"
+            );
+            std::thread::sleep(ms(5));
+        }
+        assert_eq!(
+            log.lock().unwrap().kills,
+            vec![("old", true), ("old", true)]
+        );
+    }
+
+    #[test]
+    fn the_exit_watcher_outlives_a_failed_teardown_and_closes_the_returned_console() {
+        let log = Arc::default();
+        let (mut task, entered, gate) = FakePty::new("task", &log).held();
+        task.gen = 5;
+        task.exits = false;
+        let reg = registry_with(vec![("t", task)]);
+        let closes = install_console(&reg, "t");
+        let watcher = {
+            let mut watch = registry_watch(&reg, "t", 5);
+            std::thread::spawn(move || watch_exit(&mut watch))
+        };
+
+        let close = {
+            let reg = reg.clone();
+            std::thread::spawn(move || {
+                let taken = reg.lock().unwrap().take_for_close("t");
+                finish_close(&reg, "t".into(), taken, ms(100))
+            })
+        };
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the teardown should have reached its held step");
+        // The watcher polls while the handle is out.
+        std::thread::sleep(EXIT_POLL * 3);
+        release(&gate);
+        assert!(close.join().unwrap().is_err());
+        assert_returned(&reg, &["t"]);
+
+        // The child exits by itself afterwards: the watcher still sees it.
+        reg.lock().unwrap().live.get_mut("t").unwrap().code = Some(0);
+        assert!(
+            watcher.join().unwrap(),
+            "the watcher ended during the teardown and never closed the console"
+        );
+        assert_eq!(*closes.lock().unwrap(), vec![true]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_panicked_teardown_fails_the_close_and_every_joiner() {
+        let log = Arc::default();
+        let (mut task, entered, gate) = FakePty::new("task", &log).held();
+        task.panics_in = Some("wait");
+        let reg = registry_with(vec![("t", task)]);
+
+        for result in close_and_join(&reg, &entered, &gate).await {
+            assert!(
+                matches!(&result, Err(AppError::Command(m)) if m == "closing the terminal failed: task panicked in wait"),
+                "{result:?}"
+            );
+        }
+        assert_returned(&reg, &["t"]);
+        // The panicking wait still left its cleanup to run.
+        assert_eq!(log.lock().unwrap().cleanups, vec!["task"]);
+    }
+
+    #[test]
+    fn a_handle_that_panics_never_skips_the_others() {
+        for phase in ["kill", "wait", "cleanup"] {
+            let log: Arc<Mutex<TeardownLog>> = Arc::default();
+            let mut middle = FakePty::new("middle", &log);
+            middle.panics_in = Some(phase);
+            let mut handles = [
+                FakePty::new("first", &log),
+                middle,
+                FakePty::new("last", &log),
+            ];
+            let outcomes = teardown_all(&mut handles, Instant::now() + ms(300), ms(300));
+            assert_eq!(
+                outcomes,
+                vec![
+                    Ok(()),
+                    Err(CloseFailure::Panicked(format!(
+                        "middle panicked in {phase}"
+                    ))),
+                    Ok(()),
+                ],
+                "{phase}"
+            );
+            let log = log.lock().unwrap();
+            for step in ["kill", "wait", "cleanup"] {
+                let ran: Vec<&str> = log
+                    .order
+                    .iter()
+                    .filter(|&&(s, _)| s == step)
+                    .map(|&(_, name)| name)
+                    .collect();
+                let expected: &[&str] = if step == phase {
+                    &["first", "last"]
+                } else {
+                    &["first", "middle", "last"]
+                };
+                assert_eq!(ran, expected, "{step} after a panic in {phase}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_root_that_outlives_its_kill_is_forced_at_the_deadline() {
+        use KillStep::*;
+        let mut k = FakeKill::new(false, None);
+        k.ignores_kill = true;
+        let mut run = start_kill(&mut k);
+        assert_eq!(
+            k.steps,
+            vec![RootKilled],
+            "the kill must not wait on the root"
+        );
+        assert_eq!(
+            await_kill(&mut k, &mut run, Instant::now()),
+            Err(WaitFailure::Deadline)
+        );
+        assert_eq!(k.steps, vec![RootKilled, RootForced]);
+        assert!(k.root_exited());
+    }
+
+    #[test]
+    fn a_root_that_outlives_its_kill_is_forced_after_the_grace_and_the_close_is_ok() {
+        use KillStep::*;
+        let mut k = FakeKill::new(false, None);
+        k.ignores_kill = true;
+        k.grace = Some(ms(20));
+        let mut run = start_kill(&mut k);
+        let start = Instant::now();
+        assert_eq!(
+            await_kill(&mut k, &mut run, start + PTY_CLOSE_BUDGET),
+            Ok(()),
+            "a root the grace force killed failed its close"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(k.steps, vec![RootKilled, RootForced]);
+    }
+
+    #[test]
+    fn the_deadline_still_forces_a_root_the_grace_force_left_alive() {
+        use KillStep::*;
+        let mut k = FakeKill::new(false, None);
+        k.ignores_kill = true;
+        k.force_fails = true;
+        k.grace = Some(Duration::ZERO);
+        let mut run = start_kill(&mut k);
+        // One step before the deadline, one at it: the steps' clock is the
+        // test's, so a stall can't merge the two.
+        let deadline = far_deadline();
+        assert_eq!(step_kill(&mut k, &mut run, Instant::now(), deadline), None);
+        assert_eq!(
+            step_kill(&mut k, &mut run, deadline, deadline),
+            Some(Err(WaitFailure::Deadline))
+        );
+        assert_eq!(k.steps, vec![RootKilled, RootForced, RootForced]);
+    }
+
+    /// A real child as a PTY root, the way `pty_open` wraps one.
+    fn pty_child(c: std::process::Child) -> PtyChild {
+        root_of(Box::new(c))
+    }
+
+    /// A real child standing in for a vendored one whose mutex gets poisoned:
+    /// once `poisoned` is set, every call into it panics, as `WinChild`'s
+    /// `lock().unwrap()` does.
+    #[cfg(windows)]
+    #[derive(Debug)]
+    struct Poisoned {
+        child: std::process::Child,
+        poisoned: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[cfg(windows)]
+    impl Poisoned {
+        /// Wraps `child` as a PTY root, then poisons it.
+        fn root(child: std::process::Child) -> PtyChild {
+            let poisoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let root = root_of(Box::new(Poisoned {
+                child,
+                poisoned: poisoned.clone(),
+            }));
+            poisoned.store(true, std::sync::atomic::Ordering::SeqCst);
+            root
+        }
+
+        fn check(&self) {
+            assert!(
+                !self.poisoned.load(std::sync::atomic::Ordering::SeqCst),
+                "a vendored call ran on a poisoned child"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    impl portable_pty::ChildKiller for Poisoned {
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.check();
+            portable_pty::ChildKiller::kill(&mut self.child)
+        }
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            self.check();
+            portable_pty::ChildKiller::clone_killer(&self.child)
+        }
+    }
+
+    #[cfg(windows)]
+    impl Child for Poisoned {
+        fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+            self.check();
+            Child::try_wait(&mut self.child)
+        }
+        fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+            self.check();
+            Child::wait(&mut self.child)
+        }
+        fn process_id(&self) -> Option<u32> {
+            self.check();
+            Child::process_id(&self.child)
+        }
+        fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+            self.check();
+            Child::as_raw_handle(&self.child)
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_poisoned_child_still_gets_taskkill_on_the_pid_read_at_spawn() {
+        let c = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut root = Poisoned::root(c);
+        let mut run = start_kill(&mut root);
+        assert_eq!(run.tree, Ok(()));
+        let mut helper = run.helper.take().expect("taskkill didn't start");
+        let gone_by = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = root.helper_status(&mut helper) {
+                break status;
+            }
+            assert!(Instant::now() < gone_by, "taskkill never ended");
+            std::thread::sleep(ms(10));
+        };
+        assert_eq!(status, Ok(()));
+        // taskkill /F ends its targets with exit code 1; ping would end with 0.
+        let code = loop {
+            if let Some(code) = root.poll_exit().unwrap() {
+                break code;
+            }
+            assert!(Instant::now() < gone_by, "taskkill left the root alive");
+            std::thread::sleep(ms(10));
+        };
+        assert_eq!(code, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_root_without_a_duplicate_reads_259_from_the_childs_own_handle() {
+        let c = std::process::Command::new("cmd")
+            .args(["/c", "exit 259"])
+            .spawn()
+            .unwrap();
+        let mut root = Poisoned::root(c);
+        // As when duplicating the handle failed at spawn.
+        root.process = None;
+        assert!(root.raw.is_some());
+        let gone_by = Instant::now() + Duration::from_secs(10);
+        let code = loop {
+            if let Some(code) = root.poll_exit().unwrap() {
+                break code;
+            }
+            assert!(
+                Instant::now() < gone_by,
+                "an exit with 259 still reads as running"
+            );
+            std::thread::sleep(ms(10));
+        };
+        assert_eq!(code, 259);
+        assert!(root.root_exited());
+    }
+
+    /// Polls `root` until it has exited, then returns its exit code.
+    #[cfg(windows)]
+    fn exit_code_of(root: &mut PtyChild, what: &str) -> u32 {
+        let gone_by = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(code) = root.poll_exit().unwrap() {
+                return code;
+            }
+            assert!(Instant::now() < gone_by, "{what} left the root alive");
+            std::thread::sleep(ms(10));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_poisoned_root_whose_taskkill_cant_start_is_terminated_through_our_handle() {
+        let c = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut root = Poisoned::root(c);
+        root.taskkill = "gd-test-no-such-taskkill";
+        let run = start_kill(&mut root);
+        assert!(run.helper.is_none());
+        assert!(
+            matches!(&run.tree, Err(e) if e.starts_with("taskkill didn't start: ")),
+            "{:?}",
+            run.tree
+        );
+        // The terminate's exit code; ping would end with 0.
+        assert_eq!(exit_code_of(&mut root, "the root kill"), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_root_whose_pid_went_unread_at_spawn_still_gets_taskkill() {
+        let c = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut root = Poisoned::root(c);
+        // As when the spawn reported no pid: our handle still names the process.
+        root.pid = None;
+        let mut run = start_kill(&mut root);
+        assert_eq!(run.tree, Ok(()));
+        let mut helper = run.helper.take().expect("taskkill didn't start");
+        let gone_by = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = root.helper_status(&mut helper) {
+                break status;
+            }
+            assert!(Instant::now() < gone_by, "taskkill never ended");
+            std::thread::sleep(ms(10));
+        };
+        assert_eq!(status, Ok(()));
+        assert_eq!(exit_code_of(&mut root, "taskkill"), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_root_kill_after_taskkill_ended_the_root_reads_success() {
+        let c = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut root = Poisoned::root(c);
+        // The borrowed handle, as when duplicating it failed at spawn.
+        root.process = None;
+        let mut taskkill = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &root.pid.unwrap().to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(taskkill.wait().unwrap().code(), Some(0));
+        assert_eq!(exit_code_of(&mut root, "taskkill"), 1);
+        root.terminate_root().unwrap();
+        root.kill_root();
+        root.force_root();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_hangup_starts_at_once_and_an_ignored_one_is_forced_after_the_grace() {
+        use std::io::BufRead;
+        let spawn = |script: &str| {
+            let mut c = std::process::Command::new("sh")
+                .args(["-c", script])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(c.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line, "ready\n");
+            pty_child(c)
+        };
+        let mut roots = vec![spawn("echo ready; exec sleep 30")];
+        for _ in 0..8 {
+            roots.push(spawn("trap '' HUP; echo ready; exec sleep 30"));
+        }
+
+        let start = Instant::now();
+        let mut runs: Vec<_> = roots.iter_mut().map(start_kill).collect();
+        let killing = start.elapsed();
+        // A grace per root would take at least eight graces over the ignorers.
+        assert!(
+            killing < HANGUP_GRACE * 4,
+            "starting nine kills took {killing:?}: a per-root grace still runs"
+        );
+        // A Stop's budget: every wait must end well inside it, each one Ok,
+        // stepped in one loop as the teardown does.
+        let deadline = start + PTY_CLOSE_BUDGET;
+        let mut waited: Vec<Option<(bool, Duration)>> = vec![None; roots.len()];
+        while waited.iter().any(Option::is_none) {
+            for ((root, run), slot) in roots.iter_mut().zip(&mut runs).zip(&mut waited) {
+                if slot.is_none() {
+                    if let Some(end) = step_kill(root, run, Instant::now(), deadline) {
+                        *slot = Some((end.is_ok(), start.elapsed()));
+                    }
+                }
+            }
+            std::thread::sleep(TEARDOWN_POLL);
+        }
+        let waited: Vec<(bool, Duration)> = waited.into_iter().flatten().collect();
+        assert!(
+            waited.iter().all(|&(gone, _)| gone),
+            "a root outlived its close: {waited:?}"
+        );
+        // The ignoring roots die by the force one grace after their hangup,
+        // never at the deadline.
+        for &(_, at) in &waited[1..] {
+            // Catches a force that fires late, with about 1 s of slack.
+            assert!(
+                at >= HANGUP_GRACE && at < HANGUP_GRACE * 6,
+                "a root that ignores the hangup was gone {at:?} after the kill: {waited:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_exit_check_reads_259_as_an_exit_code() {
+        let c = std::process::Command::new("cmd")
+            .args(["/c", "exit 259"])
+            .spawn()
+            .unwrap();
+        let mut root = pty_child(c);
+        let gone_by = Instant::now() + Duration::from_secs(10);
+        let code = loop {
+            if let Some(code) = root.poll_exit().unwrap() {
+                break code;
+            }
+            assert!(
+                Instant::now() < gone_by,
+                "an exit with 259 still reads as running"
+            );
+            std::thread::sleep(ms(10));
+        };
+        assert_eq!(code, 259);
+        assert!(root.root_exited());
+    }
+
+    /// PTY output the test feeds chunk by chunk; EOF once the feed drops.
+    struct FedReader(Receiver<Vec<u8>>);
+    impl Read for FedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.recv() {
+                Ok(chunk) => {
+                    buf[..chunk.len()].copy_from_slice(&chunk);
+                    Ok(chunk.len())
+                }
+                Err(_) => Ok(0),
+            }
+        }
+    }
+
+    /// A real registry watch the test drives in lockstep once it has seen the
+    /// exit: its first drain sleep waits for `go` (before any close decision),
+    /// and every drain sleep, after sleeping for real, reports on `slept` and
+    /// waits on `fed`. A `true` there (a chunk delivered since the wake) pins
+    /// the next `now()` to the wake, so no stall after the feed can widen the
+    /// quiet window the watcher measures.
+    struct PausedAfterExit {
+        inner: RegistryWatch<FakePty>,
+        exited: bool,
+        paused: Option<(Sender<()>, Gate)>,
+        slept: Sender<()>,
+        fed: Receiver<bool>,
+        woke: std::cell::Cell<Option<Instant>>,
+    }
+
+    impl ExitWatch for PausedAfterExit {
+        fn poll(&mut self) -> ChildState {
+            let state = self.inner.poll();
+            self.exited |= matches!(state, ChildState::Exited);
+            state
+        }
+        fn last_output(&self) -> Instant {
+            self.inner.last_output()
+        }
+        fn now(&self) -> Instant {
+            self.woke.take().unwrap_or_else(|| self.inner.now())
+        }
+        fn sleep(&mut self, d: Duration) {
+            if !self.exited {
+                return self.inner.sleep(d);
+            }
+            if let Some((seen, go)) = self.paused.take() {
+                seen.send(()).unwrap();
+                let (lock, cv) = &*go;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            }
+            self.inner.sleep(d);
+            let woke = Instant::now();
+            // A test that hung up has stopped feeding.
+            if self.slept.send(()).is_ok() && self.fed.recv() == Ok(true) {
+                self.woke.set(Some(woke));
+            }
+        }
+        fn close_console(&mut self) -> Console {
+            self.inner.close_console()
+        }
+    }
+
+    #[test]
+    fn output_the_reader_streams_after_the_exit_postpones_the_close() {
+        let log = Arc::default();
+        let mut task = FakePty::new("task", &log);
+        task.gen = 9;
+        task.code = Some(0);
+        let reg = registry_with(vec![("t", task)]);
+        let closes = install_console(&reg, "t");
+        let inner = registry_watch(&reg, "t", 9);
+        let clock = inner.clock.clone();
+        let (seen_tx, seen) = channel();
+        let go: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (slept_tx, slept) = channel();
+        let (fed, fed_rx) = channel();
+        let mut watch = PausedAfterExit {
+            inner,
+            exited: false,
+            paused: Some((seen_tx, go.clone())),
+            slept: slept_tx,
+            fed: fed_rx,
+            woke: Default::default(),
+        };
+        let (feed, output) = channel();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let reader = {
+            let sent = sent.clone();
+            let clock = clock.clone();
+            std::thread::spawn(move || {
+                stream_output(FedReader(output), &clock, |_| {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    true
+                })
+            })
+        };
+        let watcher = std::thread::spawn(move || watch_exit(&mut watch));
+        let delivered = |n: usize| {
+            let by = Instant::now() + Duration::from_secs(10);
+            while sent.load(Ordering::SeqCst) < n {
+                assert!(Instant::now() < by, "chunk {n} was never delivered");
+                std::thread::sleep(ms(1));
+            }
+        };
+
+        // The watcher has seen the exit and decided nothing yet: a chunk the
+        // reader delivers now must move the clock past the exit. The clock
+        // keeps whole milliseconds, so the chunk lands two of them later.
+        seen.recv_timeout(Duration::from_secs(10))
+            .expect("the watcher never saw the exit");
+        let exit_seen = Instant::now();
+        std::thread::sleep(ms(2));
+        feed.send(b"tail".to_vec()).unwrap();
+        delivered(1);
+        assert!(
+            clock.last() > exit_seen,
+            "a chunk delivered after the exit didn't advance the output clock"
+        );
+        release(&go);
+
+        // A chunk delivered after its first real drain sleep, before it
+        // decides, sends the watcher back to sleep instead of closing. The
+        // drain bound decides this only after ~850 ms of stalls up to here.
+        slept
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the watcher never woke from its first drain sleep");
+        feed.send(b"tail".to_vec()).unwrap();
+        delivered(2);
+        fed.send(true).unwrap();
+        slept
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the console closed while output was still arriving");
+        assert!(
+            closes.lock().unwrap().is_empty(),
+            "the console closed while output was still arriving"
+        );
+
+        // No more output: the watcher closes the console, once.
+        drop((slept, fed));
+        assert!(watcher.join().unwrap());
+        assert_eq!(*closes.lock().unwrap(), vec![true]);
+        drop(feed);
+        reader.join().unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
     }
 
     #[cfg(all(windows, debug_assertions))]

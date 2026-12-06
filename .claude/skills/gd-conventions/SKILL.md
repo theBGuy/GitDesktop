@@ -1094,8 +1094,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   per stretch of one repository under one lens, and `useNavLensSync` re-seeds
   the current segment alone when the live lens differs. A repository change
   empties it, except a navigator landing that passes `carryHistory: true`
-  (the board's card opens, the Activity dock's four jumps and its task row's
-  open, `openTaskRun`): a change of
+  (the board's card opens, the Activity dock's four jumps, and the open from
+  the dock's task row, `openTaskRun`, which opens the run's folder): a change of
   repository or of the same repository's lens then starts a new segment, with
   the departing tab's anchor read at the landing; from under an overlay the
   departing stop is the stored one, its anchor read when the view left. A
@@ -1164,15 +1164,36 @@ one grep away on the named symbol. Grows via Conventions-sync.
   a view only attaches and detaches, so no mount or unmount starts or kills
   one, and `startTerminalSession` callers are pinned by
   `scripts/pty-open-single-caller.test.mjs`. A folder delete or move (a
-  worktree rename) brackets the write with `releaseFolder` before it and
-  `forgetFolder` after it succeeds (`src/features/terminal/session-shells.ts`;
-  the forget drops the agent-shell records under the folder too). A non-forced
-  removal (a worktree, Clean up branches, a submodule) first predicts git's
-  refusal (`unforcedRemoveRefusalExpected` in `src/lib/stores/worktree-removal.ts`,
-  `useRemoveSubmodule`'s twin) and stops nothing when one is expected; git still
-  runs and stays the authority, and the forced retry releases first. Every delete
-  site's release is pinned by `scripts/folder-delete-release.test.mjs`, the
-  forget half by the component and store tests.
+  worktree rename) first awaits `releaseFolder`
+  (`src/features/terminal/session-shells.ts`), which stops what runs under the
+  folder and holds new starts there; a failed stop rejects, and the caller
+  leaves the folder alone and shows why. Its handle brackets the write as
+  `try { <write>; await r.forget(); } finally { r.done(); }`: `forget` drops
+  what the release found (agent-shell records too) once the write succeeded,
+  and `done` lifts the hold either way. A non-forced removal (the worktree
+  dialog, Clean up branches, a promote, a session's Keep, a submodule) leaves
+  what runs inside alone only when git's refusal is CERTAIN:
+  `unforcedRemoveRefusalCertain` (`src/lib/stores/worktree-removal.ts`) reads
+  the backend's `git_worktree_remove_refusal`, which mirrors git's lock,
+  submodule and status checks, and a submodule remove ORs its own three probes
+  in `useRemoveSubmodule`. The refusal read takes the repository the removal
+  runs against and errs for another repository's worktree; a path that isn't
+  the worktree git registered (a subdirectory, a copied folder) reads doubt on
+  every axis. Any doubt (a failed read, no axis true) releases first. A
+  certain refusal still holds starts there through `holdFolder` (the
+  same handle, no stop), and a Keep that will squash always releases first,
+  since the squash can leave the tree clean. Git still runs and stays the
+  authority. A forced retry releases first, but the dialog offers one only for
+  the refusals its classifier reads (dirty, locked), and git's submodule
+  refusal is not among them. Every release and every `holdFolder` first
+  awaits the close of the terminals a previous page load left running
+  (`closeLeftoverTerminals`, a success-only latch): while it fails, no start
+  and no folder write runs. A task run's stop has one owner, `stopRun` in
+  `src/lib/stores/taskRun.ts`, which a press, a replacement, a Clear and a
+  release join; a Clear whose close a newer start joined leaves the run to
+  that start. Every delete site's release or hold and its `done()` in a `finally`
+  are pinned by `scripts/folder-delete-release.test.mjs`, the forget half by
+  the component and store tests.
 - **Forge item in a local clone** — opening a forge issue or pull request in a
   local clone of its repository goes through `src/lib/local-landing`: the
   synchronous candidate check (`openableMatches` in `match.ts`, which
@@ -2162,8 +2183,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   container probe and import clients), and the login-shell probes, which arm
   their `setsid` child and never call `prepare`. Unarmed on purpose: the
   gh/glab sign-in child in forge/session.rs, the two console launchers, and
-  the PTY children (pty.rs `start_kill`), so a GUI app a terminal launches
-  outlives it: a teardown waits for `taskkill /T` before it kills the root.
+  the PTY children (pty.rs `start_kill`): a teardown waits for `taskkill /T`,
+  which kills only the live tree, before it kills the root, so an app whose
+  launcher already exited (a browser a dev server opened) outlives the
+  terminal, while one started directly from the shell does not.
   Not armed yet: mcp.rs `run_client_cli`, agent_sandbox.rs `run_build`,
   hooks.rs `git_run_hook_manager` and agent.rs `run_capture_parts` (the CLI
   version and sign-in probes, the opencode 1.x, codex and copilot model

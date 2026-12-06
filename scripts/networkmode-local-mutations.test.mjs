@@ -197,9 +197,10 @@ const LOCAL_CALLEES = [
   "fundingDelete",
   "persistRepoOwners",
   "relocateRecentRepo",
-  // Stops, then forgets, the terminal processes in a folder around its delete.
+  // Stops (or only holds), then forgets, the terminal processes in a folder
+  // around its delete.
   "releaseFolder",
-  "forgetFolder",
+  "holdFolder",
   // Under a network family, but local: `gh auth switch` rewrites gh's own config,
   // and clearing the review-bot token only drops it from the keychain.
   "ghSwitchAccount",
@@ -240,7 +241,9 @@ const NEUTRAL_CALLEES = [
   "stackLayersMergedWith",
   // A local read beside the writes it gates.
   "gitMergePreview",
+  "gitOpState",
   "gitSubmoduleChanges",
+  "gitSubmodules",
   "isDirtyTreeRefusal",
   "literalPathspec",
   "invalidateRepoAfterWrite",

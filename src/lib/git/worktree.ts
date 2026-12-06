@@ -157,6 +157,24 @@ export const removeWorktree = async (
   };
 };
 
+/** Mirrors `WorktreeRemoveRefusal` in `src-tauri/src/git/worktree.rs`. Each axis
+ *  is one of git's own unforced `worktree remove` refusals; null means that axis
+ *  couldn't be read. A refusal is certain only when some axis is `true`. */
+export interface WorktreeRemoveRefusal {
+  locked: boolean | null;
+  dirty: boolean | null;
+  submodules: boolean | null;
+}
+
+/** Reads whether git's unforced `worktree remove`, run against `repoPath`, would
+ *  refuse the linked worktree at `path` (its own folder). Rejects when `path` is
+ *  no linked worktree, or is one of another repository. */
+export const worktreeRemoveRefusal = (repoPath: string, path: string) =>
+  invoke<WorktreeRemoveRefusal>("git_worktree_remove_refusal", {
+    repoPath,
+    path,
+  });
+
 /** Prunes stale worktree admin entries (e.g. after a crash). */
 export const pruneWorktrees = (repoPath: string) =>
   invoke<void>("git_worktree_prune", { repoPath });

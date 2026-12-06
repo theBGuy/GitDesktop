@@ -265,17 +265,20 @@ afterAll(() => expect(unmockedCommands).toEqual([]));
 describe("a running task row", () => {
   it("names its repository when it runs in another folder, and Stop asks the store", async () => {
     openAlpha();
-    seed(makeRun("build", BETA, "beta"));
+    const run = makeRun("build", BETA, "beta");
+    seed(run);
     const stop = vi.fn(async () => undefined);
     act(() => useTaskRunStore.setState({ stop }));
     await mountDock();
     const row = body("build", "beta");
     expect(metaText(row)).toBe("Task · Running · beta");
     expect(zoneCount()).toBe("1");
-    await userEvent.click(screen.getByRole("button", { name: "Stop “build”" }));
-    expect(stop).toHaveBeenCalledWith(BETA);
+    await userEvent.click(
+      screen.getByRole("button", { name: "Stop “build” in beta" }),
+    );
+    expect(stop).toHaveBeenCalledWith(BETA, run.token);
     expect(stop).toHaveBeenCalledTimes(1);
-    // The dock writes nothing itself: the row waits for the exit event.
+    // The dock writes nothing itself: the row waits for the store.
     expect(metaText(body("build", "beta"))).toBe("Task · Running · beta");
   });
 
@@ -299,8 +302,53 @@ describe("a running task row", () => {
       long,
     );
     expect(
-      screen.getByRole("button", { name: 'Stop “say "hi"”' }),
+      screen.getByRole("button", { name: 'Stop “say "hi"” in gamma' }),
     ).toBeTruthy();
+  });
+});
+
+describe("task rows from same-named folders", () => {
+  const CLIENT_A = "C:/client-a/app";
+  const CLIENT_B = "C:/client-b/app";
+
+  it("label each by the trailing path that tells them apart, in every name", async () => {
+    openAlpha();
+    seed(
+      makeRun("build", CLIENT_A, "app"),
+      makeRun("build", CLIENT_B, "App"),
+      makeRun("lint", GAMMA, "gamma"),
+    );
+    await mountDock();
+    expect(metaText(body("build", "client-a/app"))).toBe(
+      "Task · Running · client-a/app",
+    );
+    expect(metaText(body("build", "client-b/app"))).toBe(
+      "Task · Running · client-b/app",
+    );
+    for (const where of ["client-a/app", "client-b/app"])
+      expect(
+        screen.getByRole("button", { name: `Stop “build” in ${where}` }),
+      ).toBeTruthy();
+    expect(metaText(body("lint", "gamma"))).toBe("Task · Running · gamma");
+  });
+
+  it("leave the label out of the open folder's meta line, never out of its names", async () => {
+    act(() => {
+      st().openRepo({ root: CLIENT_A, name: "app" });
+      st().setRepoTab("history");
+    });
+    seed(
+      makeRun("build", CLIENT_A, "app", exited(1)),
+      makeRun("build", CLIENT_B, "app", exited(0)),
+    );
+    await mountDock();
+    expect(metaText(body("build", "client-a/app"))).toBe("Task · Failed · 1");
+    expect(
+      screen.getByRole("button", { name: "Dismiss “build” in client-a/app" }),
+    ).toBeTruthy();
+    expect(metaText(body("build", "client-b/app"))).toBe(
+      "Task · Exited · 0 · client-b/app",
+    );
   });
 });
 
@@ -324,16 +372,18 @@ describe("a task that finished unseen", () => {
     expect(meta(row).querySelector("svg")?.getAttribute("class")).toContain(
       tone,
     );
-    expect(screen.queryByRole("button", { name: "Stop “build”" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Stop “build” in beta" }),
+    ).toBeNull();
     expect(bellLabel()).toContain("· 1 finished");
     await userEvent.click(
-      screen.getByRole("button", { name: "Dismiss “build”" }),
+      screen.getByRole("button", { name: "Dismiss “build” in beta" }),
     );
     expect(queryBody("build", "beta")).toBeNull();
     expect(bellLabel()).not.toContain("finished");
   });
 
-  it("a Stop the user pressed leaves no row once its exit lands", async () => {
+  it("a Stop the user pressed leaves no row once its close settles", async () => {
     openAlpha();
     const run = makeRun("build", BETA, "beta");
     seed(run);
@@ -360,7 +410,9 @@ describe("a Stop that is still stopping", () => {
           settle = r;
         }),
     );
-    return (r: StopResult) => act(() => settle(r));
+    return async (r: StopResult) => {
+      await act(async () => settle(r));
+    };
   }
 
   it("holds the pressed row's button, keeps its focus, and leaves the other row's Stop", async () => {
@@ -372,14 +424,14 @@ describe("a Stop that is still stopping", () => {
     act(() => useTaskRunStore.setState({ stop }));
     const settle = heldClose();
     await mountDock();
-    const button = screen.getByRole("button", { name: "Stop “build”" });
+    const button = screen.getByRole("button", { name: "Stop “build” in beta" });
     act(() => button.focus());
     await userEvent.keyboard("{Enter}");
     expect(stop).toHaveBeenCalledTimes(1);
 
-    expect(screen.getByRole("button", { name: "Stopping “build”" })).toBe(
-      button,
-    );
+    expect(
+      screen.getByRole("button", { name: "Stopping “build” in beta" }),
+    ).toBe(button);
     expect(document.activeElement).toBe(button);
     expect(button.getAttribute("aria-disabled")).toBe("true");
     const described = button.getAttribute("aria-describedby") ?? "";
@@ -395,7 +447,7 @@ describe("a Stop that is still stopping", () => {
     expect(metaText(body("build", "beta"))).toBe("Task · Running · beta");
     expect(
       screen
-        .getByRole("button", { name: "Stop “test”" })
+        .getByRole("button", { name: "Stop “test” in gamma" })
         .getAttribute("aria-disabled"),
     ).toBeNull();
 
@@ -404,10 +456,11 @@ describe("a Stop that is still stopping", () => {
     expect(stop).toHaveBeenCalledTimes(1);
     expect(stopTerminalSession).toHaveBeenCalledTimes(1);
 
+    // The close's settle marks the pressed run exited and seen; the exit
+    // event that follows changes nothing.
     await settle({ ok: true });
-    expect(document.activeElement).toBe(button);
-    act(() => runs().markExited(BETA, build.token, null));
     expect(queryBody("build", "beta")).toBeNull();
+    act(() => runs().markExited(BETA, build.token, null));
     expect(document.activeElement).toBe(body("test", "gamma"));
   });
 
@@ -417,12 +470,12 @@ describe("a Stop that is still stopping", () => {
     seed(makeRun("build", BETA, "beta"));
     const settle = heldClose();
     await mountDock();
-    const button = screen.getByRole("button", { name: "Stop “build”" });
+    const button = screen.getByRole("button", { name: "Stop “build” in beta" });
     act(() => button.focus());
     await userEvent.keyboard("{Enter}");
-    expect(button.getAttribute("aria-label")).toBe("Stopping “build”");
+    expect(button.getAttribute("aria-label")).toBe("Stopping “build” in beta");
     await settle({ ok: false, error: { kind: "io", message: "close failed" } });
-    expect(button.getAttribute("aria-label")).toBe("Stop “build”");
+    expect(button.getAttribute("aria-label")).toBe("Stop “build” in beta");
     expect(button.getAttribute("aria-disabled")).toBeNull();
     expect(document.activeElement).toBe(button);
     expect(error).toHaveBeenCalledTimes(1);
@@ -450,7 +503,9 @@ describe("the arrows cross review and task rows", () => {
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowUp" });
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowUp" });
     expect(document.activeElement).toBe(reviewRow);
-    const stopFirst = screen.getByRole("button", { name: "Stop “build”" });
+    const stopFirst = screen.getByRole("button", {
+      name: "Stop “build” in beta",
+    });
     act(() => stopFirst.focus());
     fireEvent.keyDown(stopFirst, { key: "ArrowDown" });
     expect(document.activeElement).toBe(second);
@@ -476,7 +531,9 @@ describe("focus never falls to the page while the popover is open", () => {
       makeRun("test", GAMMA, "gamma", exited(0)),
     );
     await mountDock();
-    const dismiss = screen.getByRole("button", { name: "Dismiss “build”" });
+    const dismiss = screen.getByRole("button", {
+      name: "Dismiss “build” in beta",
+    });
     act(() => dismiss.focus());
     await userEvent.keyboard("{Enter}");
     expect(queryBody("build", "beta")).toBeNull();
@@ -496,7 +553,7 @@ describe("focus never falls to the page while the popover is open", () => {
     seed(makeRun("build", BETA, "beta", exited(1)));
     await mountDock();
     await userEvent.click(
-      screen.getByRole("button", { name: "Dismiss “build”" }),
+      screen.getByRole("button", { name: "Dismiss “build” in beta" }),
     );
     expect(queryBody("build", "beta")).toBeNull();
     expect(document.activeElement).not.toBe(document.body);
@@ -508,11 +565,11 @@ describe("focus never falls to the page while the popover is open", () => {
     const run = makeRun("build", BETA, "beta");
     seed(run);
     await mountDock();
-    const button = screen.getByRole("button", { name: "Stop “build”" });
+    const button = screen.getByRole("button", { name: "Stop “build” in beta" });
     act(() => button.focus());
     setRun(BETA, { ...run, ...exited(null) });
     expect(document.activeElement).toBe(button);
-    expect(button.getAttribute("aria-label")).toBe("Dismiss “build”");
+    expect(button.getAttribute("aria-label")).toBe("Dismiss “build” in beta");
     expect(fireEvent.keyDown(button, { key: "Enter", repeat: true })).toBe(
       false,
     );
@@ -521,16 +578,17 @@ describe("focus never falls to the page while the popover is open", () => {
   it.each([
     ["a neighbour", true],
     ["no neighbour", false],
-  ])("after a pressed Stop's exit lands, with %s", async (_n, two) => {
+  ])("after a pressed Stop's close settles, with %s", async (_n, two) => {
     openAlpha();
     const build = makeRun("build", BETA, "beta");
     seed(build, ...(two ? [makeRun("test", GAMMA, "gamma")] : []));
     await mountDock();
-    act(() => screen.getByRole("button", { name: "Stop “build”" }).focus());
+    act(() =>
+      screen.getByRole("button", { name: "Stop “build” in beta" }).focus(),
+    );
     await userEvent.keyboard("{Enter}");
-    // The run pane's exit event, through the real store: a pressed Stop is seen.
-    act(() => runs().markExited(BETA, build.token, null));
-    expect(queryBody("build", "beta")).toBeNull();
+    // The close's settle, through the real store: a pressed Stop is seen.
+    await waitFor(() => expect(queryBody("build", "beta")).toBeNull());
     expect(document.activeElement).toBe(two ? body("test", "gamma") : popup());
     expect(st().activityOpen).toBe(true);
   });
@@ -549,17 +607,19 @@ describe("focus never falls to the page while the popover is open", () => {
     const run = makeRun("build", BETA, "beta", exited(1));
     seed(run);
     await mountDock();
-    const button = screen.getByRole("button", { name: "Dismiss “build”" });
+    const button = screen.getByRole("button", {
+      name: "Dismiss “build” in beta",
+    });
     act(() => button.focus());
     setRun(BETA, makeRun("build", BETA, "beta"));
     expect(document.activeElement).toBe(button);
-    expect(button.getAttribute("aria-label")).toBe("Stop “build”");
+    expect(button.getAttribute("aria-label")).toBe("Stop “build” in beta");
   });
 });
 
 describe("a row click validates the folder before it opens", () => {
   const MISSING =
-    "The folder for beta no longer exists, so nothing was opened.";
+    "The folder for beta is missing or is no longer a Git repository, so nothing was opened.";
 
   async function clickBeta(folder = BETA) {
     openAlpha();
@@ -569,7 +629,11 @@ describe("a row click validates the folder before it opens", () => {
   }
 
   it.each<[string, () => Promise<RepoInfo>]>([
-    ["rejects", async () => Promise.reject(new Error("not a repository"))],
+    [
+      "answers not a repository",
+      async () =>
+        Promise.reject({ kind: "notARepo", message: "not a git repository" }),
+    ],
     [
       "answers an enclosing root",
       async () => ({ root: "C:/repos", name: "repos" }) as RepoInfo,
@@ -585,6 +649,27 @@ describe("a row click validates the folder before it opens", () => {
     expect(body("build", "beta")).toBeTruthy();
     info.mockRestore();
   });
+
+  it.each<[string, unknown]>([
+    ["a git failure", { kind: "git", message: "fatal: unsafe repository" }],
+    ["a thrown non-error", new Error("bridge down")],
+  ])(
+    "says what went wrong when validate fails with %s",
+    async (_n, failure) => {
+      const info = vi.spyOn(toast, "info");
+      const error = vi.spyOn(toast, "error");
+      vi.mocked(validateRepo).mockImplementation(async () =>
+        Promise.reject(failure),
+      );
+      await clickBeta();
+      await waitFor(() => expect(error).toHaveBeenCalledTimes(1));
+      expect(error.mock.calls[0][0]).not.toContain("so nothing was opened");
+      expect(info).not.toHaveBeenCalled();
+      expect(st().repoPath).toBe(ALPHA);
+      info.mockRestore();
+      error.mockRestore();
+    },
+  );
 
   it("lands on validate's root in another spelling", async () => {
     const root = String.raw`C:\Repos\Beta`;

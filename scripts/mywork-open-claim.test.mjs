@@ -358,13 +358,14 @@ const TOAST_LAND =
 /** Each site's navigator call, below its last await and check. */
 const REVIEW_CALL = "    openPr({\n      ...clonedPrTarget(";
 const TOAST_CALL = "  useUiStore.getState().openPr({\n";
-/** openTaskRun's claim through its validate, its validate and check, its
- *  stillValid through the call, and the call. Each holds a line `navigate`
- *  lacks, so a mutant never lands in `navigate`, which sits above it. */
+/** openTaskRun's claim through its validate, the end of the validate's catch
+ *  and the check after it, its stillValid through the call, and the call. Each
+ *  holds a line `navigate` lacks, so a mutant never lands in `navigate`, which
+ *  sits above it. */
 const TASK_HEAD =
-  "    const claimed = claimRepoOpen();\n    const superseded = () =>\n      gen !== clickGen ||\n      useUiStore.getState().interactionEpoch !== startEpoch ||\n      !claimed();\n    void (async () => {\n      const info = await validateRepo(run.folder).catch(() => null);\n";
+  "    const claimed = claimRepoOpen();\n    const superseded = () =>\n      gen !== clickGen ||\n      useUiStore.getState().interactionEpoch !== startEpoch ||\n      !claimed();\n    const missing = () =>\n      toast.info(\n        `The folder for ${run.repoName} is missing or is no longer a Git repository, so nothing was opened.`,\n      );\n    void (async () => {\n      let info: RepoInfo;\n      try {\n        info = await validateRepo(run.folder);\n";
 const TASK_VALIDATE =
-  "      const info = await validateRepo(run.folder).catch(() => null);\n      if (superseded()) return;\n";
+  "        return;\n      }\n      if (superseded()) return;\n      const key = taskFolderKey(run.folder);\n";
 const TASK_VALID =
   '      const stillValid = (epochAtRequest: number) =>\n        gen === clickGen &&\n        useUiStore.getState().interactionEpoch === epochAtRequest;\n      openRepoView({\n        ...target,\n        tab: "tasks",\n';
 const TASK_CALL =
@@ -636,7 +637,7 @@ const MUTANTS = {
     ),
     "the superseded check after the validate removed": once(
       TASK_VALIDATE,
-      "      const info = await validateRepo(run.folder).catch(() => null);\n",
+      "        return;\n      }\n      const key = taskFolderKey(run.folder);\n",
     ),
     "the openRepoView call drops stillValid": once(
       TASK_LAND,

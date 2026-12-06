@@ -6,7 +6,6 @@ import {
 import { type AgentSession, useSessionsStore } from "@/features/sessions/store";
 import {
   endSessionShell,
-  forgetFolder,
   releaseFolder,
 } from "@/features/terminal/session-shells";
 import {
@@ -21,6 +20,12 @@ import {
   type WorktreeRemoveOutcome,
 } from "@/lib/git/worktree";
 import { toastError } from "@/lib/toast";
+import {
+  forgetSpy,
+  holdHandle,
+  releaseHandle,
+  releaseHandles,
+} from "./folder-release-handle";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/agent")>()),
@@ -64,7 +69,10 @@ vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
   >()),
   endSessionShell: vi.fn(async () => undefined),
   releaseFolder: vi.fn(async () => undefined),
-  forgetFolder: vi.fn(async () => undefined),
+  holdFolder: vi.fn(async (f: string) => holdHandle(f)),
+}));
+vi.mock("@/lib/stores/worktree-removal", () => ({
+  unforcedRemoveRefusalCertain: vi.fn(async () => false),
 }));
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
@@ -85,7 +93,8 @@ const OUTCOME: WorktreeRemoveOutcome = {
   tipMoved: null,
 };
 
-/** The order of the shell end, the folder release, the delete and the forget. */
+/** The order of the shell end, the folder release, the squash, the delete and
+ *  the forget. */
 let log: string[] = [];
 
 interface Run {
@@ -126,9 +135,10 @@ beforeEach(() => {
   vi.mocked(releaseFolder).mockReset();
   vi.mocked(releaseFolder).mockImplementation(async (folder) => {
     log.push(`release:${folder}`);
+    return releaseHandle(folder);
   });
-  vi.mocked(forgetFolder).mockReset();
-  vi.mocked(forgetFolder).mockImplementation(async (folder) => {
+  forgetSpy.mockReset();
+  forgetSpy.mockImplementation(async (folder) => {
     log.push(`forget:${folder}`);
   });
   vi.mocked(removeWorktree).mockImplementation(async () => {
@@ -292,25 +302,21 @@ function deferred() {
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 describe("sessions store: what runs in the worktree stops before it is deleted", () => {
-  it("discard ends the shell and releases the folder before the delete, then forgets", async () => {
+  it("discard releases the folder, its shell included, before the delete, then forgets", async () => {
     await startAndFinish("worktree");
     const gate = deferred();
     vi.mocked(releaseFolder).mockImplementationOnce(async (folder) => {
       log.push(`release:${folder}`);
       await gate.promise;
+      return releaseHandle(folder);
     });
     const discarding = useSessionsStore.getState().discard("wt-1");
     await tick();
     expect(removeWorktree).not.toHaveBeenCalled();
-    expect(log).toEqual(["end:wt-1", `release:${WT}`]);
+    expect(log).toEqual([`release:${WT}`]);
     gate.resolve();
     await discarding;
-    expect(log).toEqual([
-      "end:wt-1",
-      `release:${WT}`,
-      "removeWorktree",
-      `forget:${WT}`,
-    ]);
+    expect(log).toEqual([`release:${WT}`, "removeWorktree", `forget:${WT}`]);
     expect(find("wt-1")).toBeUndefined();
   });
 
@@ -322,7 +328,6 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
     await useSessionsStore.getState().discard("wt-1");
     expect(log).toEqual([
       "stopContainer",
-      "end:wt-1",
       `release:${WT}`,
       "removeWorktree",
       `forget:${WT}`,
@@ -337,8 +342,8 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
       throw boom;
     });
     await useSessionsStore.getState().discard("wt-1");
-    expect(log).toEqual(["end:wt-1", `release:${WT}`, "removeWorktree"]);
-    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(log).toEqual([`release:${WT}`, "removeWorktree"]);
+    expect(forgetSpy).not.toHaveBeenCalled();
     expect(find("wt-1")).toBeDefined();
     expect(useSessionsStore.getState().busyId).toBeNull();
     expect(vi.mocked(toastError).mock.calls).toEqual([[boom]]);
@@ -350,13 +355,13 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
     vi.mocked(releaseFolder).mockRejectedValueOnce(boom);
     await useSessionsStore.getState().discard("wt-1");
     expect(removeWorktree).not.toHaveBeenCalled();
-    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(forgetSpy).not.toHaveBeenCalled();
     expect(find("wt-1")).toBeDefined();
     expect(useSessionsStore.getState().busyId).toBeNull();
     expect(vi.mocked(toastError).mock.calls).toEqual([[boom]]);
   });
 
-  it("keep squashes, then ends the shell and releases before the delete, then forgets", async () => {
+  it("keep with a squash releases first, then squashes and deletes, then forgets", async () => {
     useSessionsStore.setState({
       sessions: [seeded("k", { headHash: "head" })],
     });
@@ -366,23 +371,25 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
     });
     await useSessionsStore.getState().keep("k", true);
     expect(log).toEqual([
-      "squash",
-      "end:k",
       "release:C:/wt/k",
+      "squash",
       "removeWorktree",
       "forget:C:/wt/k",
     ]);
     expect(find("k")?.kept).toBe(true);
   });
 
-  it("a failed squash leaves the shell running and the folder unreleased", async () => {
+  it("a failed squash after the release deletes nothing, forgets nothing and lifts the hold", async () => {
     useSessionsStore.setState({
       sessions: [seeded("k", { headHash: "head" })],
     });
     const boom = new Error("squash failed");
     vi.mocked(squashWorktree).mockRejectedValueOnce(boom);
     await useSessionsStore.getState().keep("k", true);
-    expect(log).toEqual([]);
+    expect(log).toEqual(["release:C:/wt/k"]);
+    expect(forgetSpy).not.toHaveBeenCalled();
+    expect(releaseHandles.at(-1)?.done).toHaveBeenCalledTimes(1);
+    expect(endSessionShell).not.toHaveBeenCalled();
     expect(find("k")?.kept).toBe(false);
     expect(vi.mocked(toastError).mock.calls).toEqual([[boom]]);
   });
@@ -394,7 +401,7 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
       throw new Error("in use");
     });
     await useSessionsStore.getState().keep("k", false);
-    expect(log).toEqual(["end:k", "release:C:/wt/k", "removeWorktree"]);
+    expect(log).toEqual(["release:C:/wt/k", "removeWorktree"]);
     expect(find("k")?.kept).toBe(false);
     expect(useSessionsStore.getState().busyId).toBeNull();
   });
@@ -404,7 +411,7 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
     useSessionsStore.getState().deleteSession("k");
     expect(log).toEqual(["end:k"]);
     expect(releaseFolder).not.toHaveBeenCalled();
-    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(forgetSpy).not.toHaveBeenCalled();
     expect(find("k")).toBeUndefined();
   });
 
@@ -427,15 +434,12 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
     });
     await useSessionsStore.getState().keepWinner("a", false);
     expect(log).toEqual([
-      "end:a",
       "release:C:/wt/a",
       "removeWorktree",
       "forget:C:/wt/a",
-      "end:b",
       "release:C:/wt/b",
       "removeWorktree",
       "forget:C:/wt/b",
-      "end:c",
       "release:C:/wt/c",
       "removeWorktree",
       "forget:C:/wt/c",

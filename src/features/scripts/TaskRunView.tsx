@@ -148,8 +148,10 @@ export function TaskRunView() {
           size="xs"
           variant="ghost"
           onClick={() => {
-            if (kind === "stop") stop(run.folder);
-            else if (kind === "rerun") rerun(run.folder);
+            // The token ties a press to the run it was drawn for; the store
+            // refuses it once a newer run holds the folder.
+            if (kind === "stop") stop(run.folder, run.token);
+            else if (kind === "rerun") rerun(run.folder, run.token);
           }}
           onKeyDown={ignoreHeldEnter}
           disabled={kind === "stopping"}
@@ -164,7 +166,7 @@ export function TaskRunView() {
             size="icon-xs"
             variant="ghost"
             className="text-muted-foreground"
-            onClick={() => clear(run.folder)}
+            onClick={() => clear(run.folder, run.token)}
             title="Clear the run"
             aria-label="Clear the run"
           >

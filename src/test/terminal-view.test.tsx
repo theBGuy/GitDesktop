@@ -1,7 +1,16 @@
 import { cleanup, render } from "@testing-library/react";
 import { Activity, createElement, StrictMode } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import {
+  closeLeftoverTerminals as closeLeftoverTerminalsForTests,
   disposeTerminalSessionsUnder,
   startTerminalSession,
   type TerminalStartOpts,
@@ -63,6 +72,15 @@ const h = vi.hoisted(() => {
   };
 });
 
+vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tauri/invoke")>();
+  return {
+    ...actual,
+    invoke: vi.fn((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "pty_close_all" ? Promise.resolve() : actual.invoke(cmd, args),
+    ),
+  };
+});
 vi.mock("@/lib/pty", () => h.pty);
 vi.mock("@xterm/xterm", () => ({ Terminal: h.FakeTerminal }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: h.FakeFit }));
@@ -127,6 +145,10 @@ afterEach(async () => {
   document.body.replaceChildren();
   expect(unmockedCommands).toEqual([]);
 });
+
+// The registry's first open waits on the page-load close-all; settle it once
+// so every open below is sent in the step that starts it.
+beforeAll(() => closeLeftoverTerminalsForTests());
 
 describe("Terminal view", () => {
   it("hiding or unmounting a view never closes its process", async () => {

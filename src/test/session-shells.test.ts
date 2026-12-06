@@ -1,8 +1,9 @@
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   consumeShellFocusRequest,
   endSessionShell,
-  forgetFolder,
+  holdFolder,
   launchSessionShell,
   releaseFolder,
   restartSessionShell,
@@ -15,9 +16,12 @@ import {
   useSessionShellsStore,
 } from "@/features/terminal/session-shells";
 import {
+  closeLeftoverTerminals,
   disposeTerminalSession,
   disposeTerminalSessionsUnder,
+  refuseHeldStart,
   requestTerminalFocus,
+  type StopResult,
   startTerminalSession,
   stopTerminalSession,
 } from "@/features/terminal/sessions";
@@ -25,24 +29,51 @@ import { stopTestContainer } from "@/lib/ai/sandbox";
 import type { TaskDef } from "@/lib/scripts/types";
 import {
   type ActiveRun,
+  forgetTaskRuns,
   forgetTaskRunsUnder,
   releaseTaskRunsUnder,
 } from "@/lib/stores/taskRun";
 import { toastError } from "@/lib/toast";
 
-vi.mock("@/features/terminal/sessions", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/features/terminal/sessions")>()),
-  startTerminalSession: vi.fn(() => true),
-  attachTerminalSession: vi.fn(() => () => undefined),
-  stopTerminalSession: vi.fn(async () => ({ ok: true as const })),
-  disposeTerminalSession: vi.fn(async () => undefined),
-  disposeTerminalSessionsUnder: vi.fn(async () => undefined),
-  requestTerminalFocus: vi.fn(),
+// The page-load close-all is the one invoke this module reaches.
+vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tauri/invoke")>();
+  return {
+    ...actual,
+    invoke: vi.fn((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "pty_close_all" ? Promise.resolve() : actual.invoke(cmd, args),
+    ),
+  };
+});
+// `isWindows` is read once at import, and jsdom's empty platform reads as
+// neither: these cases spell Windows folders with backslashes.
+vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
+  get isWindows() {
+    return true;
+  },
 }));
+// The page-load latch is real (it latches in the first beforeEach); a case
+// stubs one answer to reach its pending or failed arm.
+vi.mock("@/features/terminal/sessions", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/features/terminal/sessions")>();
+  return {
+    ...actual,
+    closeLeftoverTerminals: vi.fn(actual.closeLeftoverTerminals),
+    startTerminalSession: vi.fn(() => true),
+    attachTerminalSession: vi.fn(() => () => undefined),
+    stopTerminalSession: vi.fn(async () => ({ ok: true as const })),
+    disposeTerminalSession: vi.fn(async () => undefined),
+    disposeTerminalSessionsUnder: vi.fn(async () => undefined),
+    requestTerminalFocus: vi.fn(),
+  };
+});
 vi.mock("@/lib/stores/taskRun", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/stores/taskRun")>()),
-  releaseTaskRunsUnder: vi.fn(async () => undefined),
+  releaseTaskRunsUnder: vi.fn(async () => ({ runs: [], failed: [] })),
   forgetTaskRunsUnder: vi.fn(async () => undefined),
+  forgetTaskRuns: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/ai/sandbox", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/sandbox")>()),
@@ -115,7 +146,13 @@ function run(folder: string, name: string, token: number): ActiveRun {
   };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  // A stubbed answer a failing case left unspent never reaches the next case.
+  vi.mocked(closeLeftoverTerminals).mockReset();
+  // A release's snapshot outlives its test until a forget consumes it.
+  const held = await holdFolder("C:/wt/feat");
+  await held.forget();
+  held.done();
   vi.clearAllMocks();
   useSessionShellsStore.setState({ shells: {} });
 });
@@ -320,7 +357,7 @@ describe("setSessionShellOpen and the focus mark", () => {
 });
 
 describe("endSessionShell", () => {
-  it("drops the record at once and resolves after the dispose", async () => {
+  it("drops the record at once, stops, then resolves after the dispose", async () => {
     const s = host();
     launchSessionShell(s, []);
     const id = shellPtyId(s.id, tokenOf(s.id));
@@ -329,10 +366,26 @@ describe("endSessionShell", () => {
     const ended = endSessionShell(s.id);
     expect(shellOf(s.id)).toBeUndefined();
     expect(consumeShellFocusRequest(s.id)).toBe(false);
-    expect(disposeTerminalSession).toHaveBeenCalledWith(id);
+    expect(stopTerminalSession).toHaveBeenCalledWith(id);
     expect(await state(ended)).toBe("pending");
+    expect(disposeTerminalSession).toHaveBeenCalledWith(id);
     dispose.resolve();
     expect(await state(ended)).toBe("resolved");
+  });
+
+  it("gives the record back and rejects when the close fails", async () => {
+    const s = host();
+    launchSessionShell(s, []);
+    const record = shellOf(s.id);
+    vi.mocked(stopTerminalSession).mockResolvedValueOnce({
+      ok: false,
+      error: new Error("The process didn't exit within 2 seconds."),
+    });
+    await expect(endSessionShell(s.id)).rejects.toThrow(
+      "Couldn't stop the terminal: The process didn't exit within 2 seconds.",
+    );
+    expect(shellOf(s.id)).toBe(record);
+    expect(disposeTerminalSession).not.toHaveBeenCalled();
   });
 
   it("resolves without a record", async () => {
@@ -372,77 +425,120 @@ describe("submoduleFolder", () => {
 });
 
 describe("releaseFolder", () => {
-  it("drops exactly the shells under the folder before the first await", async () => {
+  it("stops exactly the shells under the folder and keeps every record", async () => {
     const inside = host("C:/wt/feat");
     const variant = host("c:\\WT\\Feat\\sub");
     const sibling = host("C:/wt/feat-2");
     for (const s of [inside, variant, sibling]) launchSessionShell(s, []);
     const ids = [inside, variant].map((s) => shellPtyId(s.id, tokenOf(s.id)));
-    const siblingRecord = shellOf(sibling.id);
+    const before = useSessionShellsStore.getState().shells;
 
-    const released = releaseFolder("C:/wt/feat");
-    expect(shellOf(inside.id)).toBeUndefined();
-    expect(shellOf(variant.id)).toBeUndefined();
-    expect(shellOf(sibling.id)).toBe(siblingRecord);
-    expect(consumeShellFocusRequest(inside.id)).toBe(false);
-    await released;
+    (await releaseFolder("C:/wt/feat")).done();
 
+    expect(useSessionShellsStore.getState().shells).toBe(before);
     expect(releaseTaskRunsUnder).toHaveBeenCalledTimes(1);
     expect(releaseTaskRunsUnder).toHaveBeenCalledWith("C:/wt/feat");
-    expect(vi.mocked(disposeTerminalSession).mock.calls).toEqual(
+    expect(vi.mocked(stopTerminalSession).mock.calls).toEqual(
       ids.map((id) => [id]),
     );
+    expect(disposeTerminalSession).not.toHaveBeenCalled();
     expect(disposeTerminalSessionsUnder).not.toHaveBeenCalled();
-    expect(forgetTaskRunsUnder).not.toHaveBeenCalled();
   });
 
-  it("stays pending until every shell disposal resolves", async () => {
+  it("stays pending until every shell stop and the task release settle", async () => {
     const s = host("C:/wt/feat");
     launchSessionShell(s, []);
-    const dispose = deferred();
-    vi.mocked(disposeTerminalSession).mockReturnValueOnce(dispose.promise);
-    const released = releaseFolder("C:/wt/feat");
-    expect(await state(released)).toBe("pending");
-    dispose.resolve();
-    expect(await state(released)).toBe("resolved");
-  });
-
-  it("stays pending until the task release resolves", async () => {
-    const release = deferred();
+    const stop = deferred<{ ok: true }>();
+    vi.mocked(stopTerminalSession).mockReturnValueOnce(stop.promise);
+    const release = deferred<{ runs: ActiveRun[]; failed: [] }>();
     vi.mocked(releaseTaskRunsUnder).mockReturnValueOnce(release.promise);
     const released = releaseFolder("C:/wt/feat");
     expect(await state(released)).toBe("pending");
-    release.resolve();
+    stop.resolve({ ok: true });
+    expect(await state(released)).toBe("pending");
+    release.resolve({ runs: [], failed: [] });
     expect(await state(released)).toBe("resolved");
+    (await released).done();
   });
 
-  it("rejects when the task release or a disposal rejects", async () => {
-    const error = new Error("still running");
-    vi.mocked(releaseTaskRunsUnder).mockRejectedValueOnce(error);
-    await expect(releaseFolder("C:/wt/feat")).rejects.toBe(error);
-
+  it("rejects naming what kept running, with the first failure's text", async () => {
+    const build = run("C:/wt/feat", "build", 1);
+    const lint = run("C:/wt/feat/sub", "lint", 2);
+    vi.mocked(releaseTaskRunsUnder).mockResolvedValueOnce({
+      runs: [build, lint],
+      failed: [
+        {
+          run: build,
+          error: new Error("The process didn't exit within 2 seconds."),
+        },
+        { run: lint, error: new Error("second") },
+      ],
+    });
     const s = host("C:/wt/feat");
     launchSessionShell(s, []);
-    vi.mocked(disposeTerminalSession).mockRejectedValueOnce(error);
-    await expect(releaseFolder("C:/wt/feat")).rejects.toBe(error);
+    vi.mocked(stopTerminalSession).mockResolvedValueOnce({
+      ok: false,
+      error: new Error("third"),
+    });
+    await expect(releaseFolder("C:/wt/feat")).rejects.toThrow(
+      "Couldn't stop “build”, “lint”, the terminal: The process didn't exit within 2 seconds.",
+    );
+    expect(shellOf(s.id)).toBeDefined();
+    // A failed release hands out no handle, so its hold lifts with the reject.
+    const fresh = host("C:/wt/feat/nested");
+    launchSessionShell(fresh, []);
+    expect(shellOf(fresh.id)).toBeDefined();
+  });
+
+  it("holds launches and restarts under the folder until the handle's done", async () => {
+    const running = host("C:/wt/feat");
+    launchSessionShell(running, []);
+    const fresh = host("C:/wt/feat/nested");
+    const elsewhere = host("C:/wt/other");
+    const release = deferred<{ runs: ActiveRun[]; failed: [] }>();
+    vi.mocked(releaseTaskRunsUnder).mockReturnValueOnce(release.promise);
+    vi.mocked(startTerminalSession).mockClear();
+    const released = releaseFolder("C:/wt/feat");
+
+    launchSessionShell(fresh, []);
+    restartSessionShell(running);
+    launchSessionShell(elsewhere, []);
+    expect(shellOf(fresh.id)).toBeUndefined();
+    expect(vi.mocked(startTerminalSession).mock.calls).toHaveLength(1);
+    expect(vi.mocked(startTerminalSession).mock.calls[0][1].cwd).toBe(
+      "C:/wt/other",
+    );
+
+    release.resolve({ runs: [], failed: [] });
+    const handle = await released;
+    // Still held while the caller's delete or move runs.
+    launchSessionShell(fresh, []);
+    expect(shellOf(fresh.id)).toBeUndefined();
+    handle.done();
+    handle.done();
+    launchSessionShell(fresh, []);
+    expect(shellOf(fresh.id)).toBeDefined();
   });
 });
 
-describe("forgetFolder", () => {
-  it("forgets the task runs, then sweeps the folder's terminals", async () => {
+describe("holdFolder's forget", () => {
+  it("held, not released: forgets the task runs, then sweeps the folder's terminals", async () => {
     const forget = deferred();
     vi.mocked(forgetTaskRunsUnder).mockReturnValueOnce(forget.promise);
-    const forgotten = forgetFolder("C:/wt/feat");
+    const handle = await holdFolder("C:/wt/feat");
+    const forgotten = handle.forget();
     expect(forgetTaskRunsUnder).toHaveBeenCalledWith("C:/wt/feat");
     await state(forgotten);
     expect(disposeTerminalSessionsUnder).not.toHaveBeenCalled();
     forget.resolve();
     await forgotten;
+    handle.done();
     expect(disposeTerminalSessionsUnder).toHaveBeenCalledWith("C:/wt/feat");
     expect(releaseTaskRunsUnder).not.toHaveBeenCalled();
+    expect(stopTerminalSession).not.toHaveBeenCalled();
   });
 
-  it("drops the shell records under the folder before the sweep, late launches included", async () => {
+  it("held, not released: drops the shell records under the folder before the sweep, late launches included", async () => {
     const inside = host("C:/wt/feat");
     const variant = host("c:\\WT\\Feat\\sub");
     const sibling = host("C:/wt/feat-2");
@@ -455,7 +551,10 @@ describe("forgetFolder", () => {
     vi.mocked(disposeTerminalSessionsUnder).mockImplementationOnce(async () => {
       atSweep = Object.keys(useSessionShellsStore.getState().shells);
     });
-    const forgotten = forgetFolder("C:/wt/feat");
+    // Lifted first, so the late launch below isn't refused by the hold.
+    const handle = await holdFolder("C:/wt/feat");
+    handle.done();
+    const forgotten = handle.forget();
     // Launched while the task runs are being forgotten; its focus mark is pending.
     const late = host("C:/wt/feat/nested");
     launchSessionShell(late, []);
@@ -474,5 +573,120 @@ describe("forgetFolder", () => {
     expect(consumeShellFocusRequest(sibling.id)).toBe(true);
     expect(disposeTerminalSession).not.toHaveBeenCalled();
     expect(disposeTerminalSessionsUnder).toHaveBeenCalledTimes(1);
+  });
+
+  it("a release handle's forget drops what it covered and never a shell launched since", async () => {
+    const inside = host("C:/wt/feat");
+    launchSessionShell(inside, []);
+    const insideId = shellPtyId(inside.id, tokenOf(inside.id));
+    const build = run("C:/wt/feat", "build", 7);
+    vi.mocked(releaseTaskRunsUnder).mockResolvedValueOnce({
+      runs: [build],
+      failed: [],
+    });
+    const handle = await releaseFolder("C:/wt/feat");
+    handle.done();
+    const late = host("C:/wt/feat/nested");
+    launchSessionShell(late, []);
+
+    await handle.forget();
+    expect(forgetTaskRuns).toHaveBeenCalledWith([build]);
+    expect(forgetTaskRunsUnder).not.toHaveBeenCalled();
+    expect(disposeTerminalSessionsUnder).not.toHaveBeenCalled();
+    expect(vi.mocked(disposeTerminalSession).mock.calls).toEqual([[insideId]]);
+    expect(shellOf(inside.id)).toBeUndefined();
+    expect(shellOf(late.id)).toBeDefined();
+  });
+});
+
+describe("the page-load close", () => {
+  const LEFTOVER = { kind: "command", message: "pty table busy" };
+  const REJECTION =
+    "Couldn't stop terminals left running from before the app reloaded: pty table busy";
+  const failed = { ok: false as const, error: LEFTOVER };
+
+  it("a failed one rejects the release, lifts its hold and stops nothing; the next release retries", async () => {
+    launchSessionShell(host("C:/wt/feat"), []);
+    vi.mocked(closeLeftoverTerminals).mockResolvedValueOnce(failed);
+    const refused = releaseFolder("C:/wt/feat");
+    // A handle handed out anyway is lifted, so its hold never reaches a later case.
+    refused.then(
+      (h) => h.done(),
+      () => undefined,
+    );
+    await expect(refused).rejects.toThrow(REJECTION);
+    expect(refuseHeldStart("C:/wt/feat", "the terminal")).toBe(false);
+    expect(releaseTaskRunsUnder).not.toHaveBeenCalled();
+    expect(stopTerminalSession).not.toHaveBeenCalled();
+
+    const handle = await releaseFolder("C:/wt/feat");
+    expect(closeLeftoverTerminals).toHaveBeenCalledTimes(2);
+    expect(releaseTaskRunsUnder).toHaveBeenCalledWith("C:/wt/feat");
+    expect(stopTerminalSession).toHaveBeenCalledTimes(1);
+    handle.done();
+  });
+
+  it("holdFolder holds nothing while it runs, and holds once it succeeded", async () => {
+    const attempt = deferred<StopResult>();
+    vi.mocked(closeLeftoverTerminals).mockReturnValueOnce(attempt.promise);
+    const held = holdFolder("C:/wt/feat");
+    expect(await state(held)).toBe("pending");
+    expect(refuseHeldStart("C:/wt/feat/sub", "the terminal")).toBe(false);
+    attempt.resolve({ ok: true });
+    const handle = await held;
+    expect(refuseHeldStart("C:/wt/feat/sub", "the terminal")).toBe(true);
+    handle.done();
+    expect(refuseHeldStart("C:/wt/feat/sub", "the terminal")).toBe(false);
+    expect(releaseTaskRunsUnder).not.toHaveBeenCalled();
+    expect(stopTerminalSession).not.toHaveBeenCalled();
+  });
+
+  it("holdFolder rejects without a hold when it fails, and a later hold retries it", async () => {
+    vi.mocked(closeLeftoverTerminals).mockResolvedValueOnce(failed);
+    await expect(holdFolder("C:/wt/feat")).rejects.toThrow(REJECTION);
+    expect(refuseHeldStart("C:/wt/feat", "the terminal")).toBe(false);
+    const handle = await holdFolder("C:/wt/feat");
+    expect(closeLeftoverTerminals).toHaveBeenCalledTimes(2);
+    expect(refuseHeldStart("C:/wt/feat", "the terminal")).toBe(true);
+    handle.done();
+  });
+});
+
+describe("a shell start under a held folder", () => {
+  const HELD =
+    "Can't open the terminal while its folder is being removed or moved.";
+
+  it("a launch toasts the open refusal and starts nothing", async () => {
+    const error = vi.spyOn(toast, "error").mockImplementation(() => 0);
+    const handle = await holdFolder("C:/wt/feat");
+    try {
+      const s = host("C:/wt/feat/sub");
+      launchSessionShell(s, []);
+      expect(error.mock.calls).toEqual([[HELD]]);
+      expect(startTerminalSession).not.toHaveBeenCalled();
+      expect(shellOf(s.id)).toBeUndefined();
+    } finally {
+      handle.done();
+      error.mockRestore();
+    }
+  });
+
+  it("a restart toasts the open refusal, starts nothing and keeps the shell", async () => {
+    const s = host("C:/wt/feat/sub");
+    launchSessionShell(s, []);
+    const record = shellOf(s.id);
+    vi.clearAllMocks();
+    const error = vi.spyOn(toast, "error").mockImplementation(() => 0);
+    const handle = await holdFolder("C:/wt/feat");
+    try {
+      restartSessionShell(s);
+      expect(error.mock.calls).toEqual([[HELD]]);
+      expect(startTerminalSession).not.toHaveBeenCalled();
+      expect(disposeTerminalSession).not.toHaveBeenCalled();
+      expect(shellOf(s.id)).toBe(record);
+    } finally {
+      handle.done();
+      error.mockRestore();
+    }
   });
 });

@@ -9,6 +9,7 @@ import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ErrorDialog } from "@/features/errors/ErrorDialog";
+import { closeLeftoverTerminals } from "@/features/terminal/sessions";
 import { initAnalytics, trackCaughtError } from "@/lib/analytics";
 import { calmTransition } from "@/lib/motion";
 import { queryClient } from "@/lib/query-client";
@@ -77,6 +78,10 @@ function AppToaster() {
     />
   );
 }
+
+// Starts at app start so every terminal start and folder release waits on one
+// attempt already under way; a failure is retried by the next of them.
+void closeLeftoverTerminals();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

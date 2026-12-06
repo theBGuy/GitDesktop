@@ -12,7 +12,6 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import {
-  forgetFolder,
   releaseFolder,
   runningTasksUnder,
 } from "@/features/terminal/session-shells";
@@ -147,10 +146,14 @@ export function RemoveRepoDialog({
         noNewerOpen = repoOpenWatermark();
       }
       if (moveToTrash) {
-        await releaseFolder(repo.path);
-        await deleteRepoFolder(repo.path);
-        void forgetFolder(repo.path).catch(() => undefined);
-        trashed = true;
+        const release = await releaseFolder(repo.path);
+        try {
+          await deleteRepoFolder(repo.path);
+          trashed = true;
+          await release.forget();
+        } finally {
+          release.done();
+        }
       }
       await removeRecent.mutateAsync(repo.path);
       toast.success(

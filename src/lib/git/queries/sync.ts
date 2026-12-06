@@ -10,7 +10,7 @@ import { useCallback, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { sameRepoRoot } from "@/features/repository/submodule-row";
 import {
-  forgetFolder,
+  holdFolder,
   releaseFolder,
   submoduleFolder,
 } from "@/features/terminal/session-shells";
@@ -611,34 +611,55 @@ export function useRemoveSubmodule(repo: string) {
       force: boolean;
       deleteModuleData: boolean;
     }) => {
-      // What runs in the submodule's folder stops before the delete, unless an
-      // unforced remove is expected to refuse; the predicate mirrors the gate in
-      // `git_submodule_remove_core` (manage.rs: an unreadable checkout, a HEAD
-      // off the index gitlink, any inner status row). A failed read predicts
-      // nothing. A refusal deleted nothing, so its stopped runs stay listed.
+      // What runs in the submodule's folder stops before the delete. A forced
+      // remove always stops first, even where the backend then refuses (a
+      // needless stop). An unforced one skips the stop only when the remove is
+      // certain to refuse (then starts there are held), mirroring
+      // `git_submodule_remove_core` (manage.rs), each probe judged alone: an
+      // operation in progress (merge, rebase, cherry-pick, revert), a path the
+      // list doesn't hold, or a readable checkout whose HEAD is off the index
+      // gitlink or with any inner status row. A failed probe or an unreadable
+      // checkout is doubt and stops first, as do the unpredicted unmerged-paths
+      // and unsettled-.gitmodules refusals. A refusal deleted nothing, so its
+      // stopped runs stay listed.
       const folder = submoduleFolder(repo, args.path);
-      let refusalExpected = false;
-      if (!args.force) {
-        try {
-          const c = await api.gitSubmoduleChanges(repo, args.path, false);
-          refusalExpected =
-            c.checkout === "unreadable" ||
-            (c.checkout === "ok" &&
-              (c.fromSha !== c.toSha || c.filesTotal > 0));
-        } catch {
-          refusalExpected = false;
-        }
+      const certain =
+        !args.force &&
+        (
+          await Promise.all([
+            api.gitOpState(repo).then(
+              (op) =>
+                op.merging || op.rebasing || op.cherryPicking || op.reverting,
+              () => false,
+            ),
+            api.gitSubmodules(repo).then(
+              (subs) => !subs.some((sub) => sub.path === args.path),
+              () => false,
+            ),
+            api.gitSubmoduleChanges(repo, args.path, false).then(
+              (c) =>
+                c.checkout === "ok" &&
+                (c.fromSha !== c.toSha || c.filesTotal > 0),
+              () => false,
+            ),
+          ])
+        ).some(Boolean);
+      const release = certain
+        ? await holdFolder(folder)
+        : await releaseFolder(folder);
+      try {
+        const outcome = await api.gitSubmoduleRemove(
+          repo,
+          args.path,
+          args.force,
+          args.deleteModuleData,
+        );
+        if (!outcome.refusedDirty && outcome.refusedUnreadable === null)
+          await release.forget();
+        return outcome;
+      } finally {
+        release.done();
       }
-      if (!refusalExpected) await releaseFolder(folder);
-      const outcome = await api.gitSubmoduleRemove(
-        repo,
-        args.path,
-        args.force,
-        args.deleteModuleData,
-      );
-      if (!outcome.refusedDirty && outcome.refusedUnreadable === null)
-        void forgetFolder(folder).catch(() => undefined);
-      return outcome;
     },
     {
       // Local submodule write — never park it offline.

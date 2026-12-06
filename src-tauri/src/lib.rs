@@ -258,6 +258,7 @@ pub fn run() {
             git::worktree::git_worktree_unlock,
             git::worktree::git_worktree_repair,
             git::worktree::git_worktree_remove,
+            git::worktree::git_worktree_remove_refusal,
             git::worktree::git_worktree_prune,
             git::promote_marker::git_promote_begin,
             git::promote_marker::git_promote_touch,
@@ -859,8 +860,9 @@ pub fn run() {
         .expect("error while running tauri application")
         .run(|app, event| {
             // Every exit route but the Windows update install ends here (that one
-            // awaits `pty_close_all` first), so no terminal's process tree outlives
-            // the app. Blocking is fine: the event loop is finishing.
+            // awaits `pty_close_all` first). It kills every terminal's root and, on
+            // Windows, its live tree, within the 3 s budget, and refuses any later
+            // open. Blocking is fine: the event loop is finishing.
             if let tauri::RunEvent::Exit = event {
                 pty::close_all(&tauri::Manager::state::<pty::PtyState>(app));
             }

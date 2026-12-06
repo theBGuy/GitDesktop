@@ -1,6 +1,9 @@
 import { toast } from "sonner";
+import {
+  closeAllTerminals,
+  holdTerminalOpens,
+} from "@/features/terminal/sessions";
 import { confirmAppExit } from "@/lib/parked-writes";
-import { invoke } from "@/lib/tauri/invoke";
 import { toastComposedError, toastError } from "@/lib/toast";
 import { installUpdate, type Update } from "@/lib/updater";
 
@@ -15,7 +18,10 @@ let installing = false;
  * download is done and the exit confirm (asked only when writes are parked or a
  * task is running) has passed, so a failed download or a declined confirm keeps
  * the caller's offer up. Every terminal process is then closed before the
- * install, since Windows exits inside it without the backend's exit hook.
+ * install, since Windows exits inside it without the backend's exit hook: new
+ * opens are held and the ones in flight awaited first, so none lands after the
+ * close, and a failed close skips the install (the download is kept) and lifts
+ * the hold, as any failed install does.
  */
 export async function installUpdateWithToast(
   update: Update,
@@ -24,8 +30,12 @@ export async function installUpdateWithToast(
   if (installing) return;
   installing = true;
   const id = toast.loading(`Downloading v${update.version}…`);
-  // Set once the close-all succeeded: a later failure must say what it stopped.
+  // Set once a close-all stopped something: a later failure must say so.
   let terminalsClosed = false;
+  // Written inside the install hook, so typed by assertion: a plain null
+  // initializer would narrow them to null for the reads after it.
+  let closeFailure = null as { error: unknown } | null;
+  let releaseOpens = null as (() => void) | null;
   try {
     const installed = await installUpdate(
       update,
@@ -49,20 +59,26 @@ export async function installUpdateWithToast(
         );
         if (!proceed) return false;
         toast.loading(`Installing v${update.version}…`, { id });
-        onProceed?.();
-        // The user already chose to install, so a failed close-all is reported
-        // and the install goes on.
-        try {
-          await invoke<void>("pty_close_all");
-          terminalsClosed = true;
-        } catch (e) {
-          toastError(e);
+        releaseOpens = await holdTerminalOpens();
+        const closed = await closeAllTerminals();
+        if (!closed.ok) {
+          // Windows would exit inside the install with a process still alive.
+          closeFailure = { error: closed.error };
+          return false;
         }
+        terminalsClosed = closed.wasRunning;
+        onProceed?.();
         return true;
       },
     );
     if (!installed) {
       toast.dismiss(id);
+      if (closeFailure) {
+        toastComposedError({
+          title: `Couldn't stop running tasks and terminals, so v${update.version} wasn't installed.`,
+          errors: [closeFailure.error],
+        });
+      }
       return;
     }
     // relaunch() restarts the app, so this rarely shows.
@@ -79,6 +95,7 @@ export async function installUpdateWithToast(
       toastError(e);
     }
   } finally {
+    releaseOpens?.();
     installing = false;
   }
 }

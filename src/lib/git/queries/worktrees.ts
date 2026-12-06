@@ -1,8 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import {
-  forgetFolder,
-  releaseFolder,
-} from "@/features/terminal/session-shells";
+import { releaseFolder } from "@/features/terminal/session-shells";
 import { REPO_SHELL_GC_TIME } from "@/lib/query-cache-times";
 import {
   addUserWorktree,
@@ -160,9 +157,13 @@ export function useMoveUserWorktree(repo: string) {
   return useRepoMutation(
     repo,
     async (args: { from: string; to: string }) => {
-      await releaseFolder(args.from);
-      await moveUserWorktree(repo, args.from, args.to);
-      void forgetFolder(args.from).catch(() => undefined);
+      const release = await releaseFolder(args.from);
+      try {
+        await moveUserWorktree(repo, args.from, args.to);
+        await release.forget();
+      } finally {
+        release.done();
+      }
     },
     {
       invalidate: [worktreeKey(repo)],

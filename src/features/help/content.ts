@@ -1511,7 +1511,8 @@ reason in the label — a main-workspace row drops **Lock…**/**Unlock** and **
 workspace…** entirely and can't be renamed or removed, a locked worktree has to be unlocked
 before it can be renamed or promoted, and one whose removal is already running turns its
 actions away until it finishes. Renaming a worktree stops a task running inside it first,
-and the rename dialog names that task.
+and the rename dialog names that task; if the task can't be stopped, the worktree keeps its
+name and the app says why.
 
 The branch's own items read **Rename branch…** and **Delete branch…**, so the two pairs
 can't be confused; a deleted worktree leaves its branch behind, and **Delete branch…**
@@ -4378,7 +4379,10 @@ starts. Set the default in **Settings → AI**.
 shell in its worktree, or inside its container. It keeps running, with its output, while you
 hide it or switch to another session, tab or repository, so a dev server you start stays up.
 It ends when you keep, discard or delete the session (or stop a container session's
-terminal).
+terminal). Discarding a session stops what runs in its worktree first. Keeping one does
+too, unless Keep won't squash (**Squash** unchecked, or no commits yet) and git is certain
+to refuse removing the worktree. If something there can't be stopped, the worktree and its
+branch stay as they are and the app says why.
 
 **Per session.** You don't have to take that default. The composer's **Options** popover
 carries an **Isolation** control (**Worktree** or **Container**) for the session you're
@@ -4689,21 +4693,26 @@ tab menu, or from the command palette ({{kbd:command-palette}}).
   a test in another run side by side. A run keeps going, with its output, while you switch
   to another tab or repository; that folder's **Tasks** tab shows it again when you return.
 - **Runs in the Activity dock.** The header's **Activity & notifications** bell lists each
-  running task under **In progress**, with how long it has run, a **Stop** button, and the
-  repository's name when it runs outside the folder you have open. Click the row, or press
-  {{key:enter}} on it, to open its folder on the **Tasks** tab. A run that finishes while
-  its Tasks tab isn't showing stays in the list, marked exited, failed or stopped, until
-  you open that Tasks tab or dismiss the row.
+  running task under **In progress**, with how long it has run, a **Stop** button (it reads
+  **Stopping…** while the task stops), and the repository's name when it runs outside the
+  folder you have open; two folders with the same name show enough of their paths to tell
+  them apart. Click the row, or press {{key:enter}} on it, to open its folder on the
+  **Tasks** tab. A run that finishes while its Tasks tab isn't showing stays in the list,
+  marked exited, failed or stopped, until you open that Tasks tab or dismiss the row.
 - **Quitting and updating.** While a task is running, quitting GitDesktop or installing an
   update asks first and names what is still running. Going ahead stops every running task
   and terminal.
 - **Deleting or moving a folder stops its task first.** Removing a worktree (also when
   promoting one or in **Clean up branches**), renaming a worktree, moving a repository
   folder to the trash, or removing a submodule first stops a task running inside that
-  folder, and the dialog names the task. When git would turn a removal down (uncommitted
-  changes, a lock, a submodule with changes), the task keeps running until you force the
-  removal, which stops it first.{{ai}} Keeping or discarding an agent session does
-  the same for its worktree.{{/ai}}
+  folder, and the dialog names the task. If the task can't be stopped, the folder
+  stays as it is and the app says why. When git is certain to refuse a removal
+  (uncommitted changes, a lock, a submodule inside, or for a submodule a merge or
+  rebase in progress), the task keeps running; when the app can't tell, it stops the
+  task first. A forced remove, where the dialog offers one, stops it first too.{{ai}}
+  Keeping or discarding an agent session stops a task running in its worktree first,
+  except that a **Keep** that won't squash (**Squash** unchecked, or no commits yet)
+  leaves it running when git is certain to refuse removing the worktree.{{/ai}}
 - **Which file it runs.** A task pointed at a script in the repo names the **exact file**
   it resolved in this repository, in the confirmation and again in the running task's
   header, and says so when that file isn't there.
@@ -4711,10 +4720,11 @@ tab menu, or from the command palette ({{kbd:command-palette}}).
   turn it off per task once you trust it (it then always runs its saved arguments). Even
   then, a task pointed at a script in the repo confirms its **first** run in each
   repository, so a path that resolves differently from repo to repo gets a look first.
-  Starting a task while another is still running in the same folder asks before it
-  replaces it (a run in another folder keeps going): the prompt
-  starts on **Cancel**, and {{key:enter}} in its arguments field won't stop the running
-  task, so choose **Stop & run** to replace it.`,
+  Starting a task while another is still running in the same folder asks before it replaces
+  it (a run in another folder keeps going): the prompt starts on **Cancel**, and
+  {{key:enter}} in its arguments field won't stop the running task, so choose
+  **Stop & run** to replace it. The new run starts once the old one has stopped; if it
+  can't be stopped, it keeps running and the new one doesn't start.`,
   },
   {
     id: "keyboard",

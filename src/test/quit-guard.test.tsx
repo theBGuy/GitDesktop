@@ -1,15 +1,18 @@
 import { onlineManager, QueryClientProvider } from "@tanstack/react-query";
+import { relaunch } from "@tauri-apps/plugin-process";
 import { cleanup, render, waitFor } from "@testing-library/react";
 import { act, useEffect } from "react";
 import {
   afterAll,
   afterEach,
+  beforeAll,
   beforeEach,
   describe,
   expect,
   it,
   vi,
 } from "vitest";
+import { holdTerminalOpens } from "@/features/terminal/sessions";
 import { installUpdateWithToast } from "@/features/updates/install";
 import * as api from "@/lib/git/api";
 import { confirmAppExit, useQuitGuard } from "@/lib/parked-writes";
@@ -25,6 +28,7 @@ import {
 import { invoke } from "@/lib/tauri/invoke";
 import { toastComposedError, toastError } from "@/lib/toast";
 import { installUpdate, type Update } from "@/lib/updater";
+import { pty } from "./pty-boundary";
 import { unmockedCommands } from "./setup";
 
 const h = vi.hoisted(() => ({
@@ -53,8 +57,13 @@ vi.mock("@/lib/tauri/invoke", async (importOriginal) => ({
 vi.mock("@/lib/updater", () => ({
   installUpdate: vi.fn(),
 }));
-// The task store imports the registry; no test here starts a process, and these
-// stay inert so a stray call can't reach the PTY commands.
+// The real installer, which one install test runs, relaunches after it.
+vi.mock("@tauri-apps/plugin-process", () => ({
+  relaunch: vi.fn(async () => undefined),
+}));
+// The task store imports the registry and its seeded runs start no process, so
+// these stay inert; the install's close-all and open hold are the real
+// registry's, and the install tests start sessions through `registry` below.
 vi.mock("@/features/terminal/sessions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/terminal/sessions")>()),
   startTerminalSession: vi.fn(() => true),
@@ -64,6 +73,17 @@ vi.mock("@/features/terminal/sessions", async (importOriginal) => ({
   disposeTerminalSessionsUnder: vi.fn(async () => undefined),
   requestTerminalFocus: vi.fn(),
 }));
+vi.mock("@/lib/pty", async () => (await import("./pty-boundary")).pty);
+vi.mock("@xterm/xterm", async () => ({
+  Terminal: (await import("./pty-boundary")).FakeTerminal,
+}));
+vi.mock("@xterm/addon-fit", async () => ({
+  FitAddon: (await import("./pty-boundary")).FakeFit,
+}));
+
+const registry = await vi.importActual<
+  typeof import("@/features/terminal/sessions")
+>("@/features/terminal/sessions");
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
   toastError: vi.fn(),
@@ -401,7 +421,100 @@ describe("update prompt", () => {
   });
 });
 
+describe("prompt folder names follow the dock rows", () => {
+  const STOPS = {
+    quit: "Quitting",
+    update: "Restarting to install the update",
+  } as const;
+  const finished = (r: ActiveRun, seen: boolean): ActiveRun => ({
+    ...r,
+    status: "exited",
+    code: 0,
+    seen,
+  });
+
+  async function body(action: "quit" | "update") {
+    const answer = confirmAppExit(action);
+    await waitFor(() => expect(request()).not.toBeNull());
+    const text = request()?.body;
+    act(() => useConfirm.getState().answer(false));
+    await answer;
+    return text;
+  }
+
+  it.each(["quit", "update"] as const)(
+    "names two checkouts of one repository by their dock labels (%s)",
+    async (action) => {
+      seed(
+        run("dev", "C:/ProjectRepos/Misc/GitDesktop", "GitDesktop"),
+        run(
+          "dev",
+          "C:/ProjectRepos/worktrees/GitDesktop/v017-terminal-sessions",
+          "GitDesktop",
+        ),
+      );
+      expect(await body(action)).toBe(
+        `Still running: “dev” in GitDesktop, “dev” in v017-terminal-sessions. ${STOPS[action]} stops them.`,
+      );
+    },
+  );
+
+  it.each(["quit", "update"] as const)(
+    "names same-named leaf folders by their trailing paths (%s)",
+    async (action) => {
+      seed(run("test", "C:/a/app", "app"), run("test", "C:/b/app", "app"));
+      expect(await body(action)).toBe(
+        `Still running: “test” in a/app, “test” in b/app. ${STOPS[action]} stops them.`,
+      );
+    },
+  );
+
+  it("labels one running task against a finished-unseen dock row", async () => {
+    seed(
+      run("test", "C:/a/app", "app"),
+      finished(run("test", "C:/b/app", "app"), false),
+    );
+    expect(await body("quit")).toBe(
+      "“test” is still running in a/app. Quitting stops it.",
+    );
+  });
+
+  it("ignores a seen finished run, which the dock no longer lists", async () => {
+    seed(
+      run("test", "C:/a/app", "app"),
+      finished(run("test", "C:/b/app", "app"), true),
+    );
+    expect(await body("update")).toBe(
+      "“test” is still running in app. Restarting to install the update stops it.",
+    );
+  });
+});
+
 describe("terminals close before the install", () => {
+  const started: string[] = [];
+
+  /** A real registry session whose open was sent and settled. */
+  async function runningSession(id: string) {
+    registry.startTerminalSession(id, {
+      kind: "task",
+      cwd: "C:/repos/GitDesktop",
+      ports: [],
+      interpreter: "bash",
+      body: "echo hi",
+    });
+    started.push(id);
+    await waitFor(() =>
+      expect(pty.ptyOpen.mock.calls.map((c) => c[0])).toContain(id),
+    );
+  }
+
+  // The page-load close settles here, so the counts below are the install's.
+  beforeAll(() => registry.closeLeftoverTerminals());
+
+  afterEach(async () => {
+    await Promise.all(started.splice(0).map(registry.disposeTerminalSession));
+  });
+
   it("closes them only after the confirm, and waits for it", async () => {
     seed(BUILD());
     const close = deferred<void>();
@@ -443,17 +556,86 @@ describe("terminals close before the install", () => {
     await expect(h.before).resolves.toBe(true);
   });
 
-  it("reports a failed close-all and installs anyway", async () => {
+  it("skips the install on a failed close-all, lifting the open hold, and the retry installs the kept download", async () => {
+    // The real installer over a fake update: its download retention is what
+    // the retry rides.
+    const actual =
+      await vi.importActual<typeof import("@/lib/updater")>("@/lib/updater");
+    vi.mocked(installUpdate).mockImplementation(actual.installUpdate);
+    const download = vi.fn(async () => undefined);
+    const install = vi.fn(async () => undefined);
+    const update = { version: "9.9.9", download, install } as unknown as Update;
     const error = new Error("close-all failed");
     h.closeAll = Promise.reject(error);
     h.closeAll.catch(() => undefined);
-    await installUpdateWithToast(UPDATE);
-    await expect(h.before).resolves.toBe(true);
-    expect(toastError).toHaveBeenCalledTimes(1);
-    expect(toastError).toHaveBeenCalledWith(error);
+    const proceed = vi.fn();
+    await installUpdateWithToast(update, proceed);
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(install).not.toHaveBeenCalled();
+    expect(calls("pty_close_all")).toHaveLength(1);
+    expect(proceed).not.toHaveBeenCalled();
+    expect(toastComposedError).toHaveBeenCalledWith({
+      title:
+        "Couldn't stop running tasks and terminals, so v9.9.9 wasn't installed.",
+      errors: [error],
+    });
+    expect(toastError).not.toHaveBeenCalled();
+    pty.ptyOpen.mockClear();
+    await runningSession("after-failed-install");
+    expect(pty.ptyOpen).toHaveBeenCalledTimes(1);
+
+    h.closeAll = null;
+    await installUpdateWithToast(update, proceed);
+    expect(calls("pty_close_all")).toHaveLength(2);
+    expect(proceed).toHaveBeenCalledTimes(1);
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(install).toHaveBeenCalledTimes(1);
+    expect(relaunch).toHaveBeenCalledTimes(1);
+    expect(toastError).not.toHaveBeenCalled();
   });
 
-  it("says the terminals were stopped when the install fails after closing them", async () => {
+  it("keeps the plain install failure toast when only a held terminal was running", async () => {
+    const release = await holdTerminalOpens();
+    registry.startTerminalSession("held-shell", {
+      kind: "host",
+      cwd: "C:/repos/GitDesktop",
+      ports: [],
+    });
+    started.push("held-shell");
+    const error = new Error("install failed");
+    vi.mocked(installUpdate).mockImplementation(
+      async (_u, _p, beforeInstall) => {
+        if (beforeInstall && !(await beforeInstall())) return false;
+        throw error;
+      },
+    );
+    try {
+      await installUpdateWithToast(UPDATE);
+    } finally {
+      release();
+    }
+    expect(calls("pty_close_all")).toHaveLength(1);
+    expect(pty.ptyOpen.mock.calls.map((c) => c[0])).not.toContain("held-shell");
+    expect(toastError).toHaveBeenCalledWith(error);
+    expect(toastComposedError).not.toHaveBeenCalled();
+  });
+
+  it("keeps the plain install failure toast when nothing was running", async () => {
+    const error = new Error("install failed");
+    vi.mocked(installUpdate).mockImplementation(
+      async (_u, _p, beforeInstall) => {
+        if (beforeInstall && !(await beforeInstall())) return false;
+        throw error;
+      },
+    );
+    await installUpdateWithToast(UPDATE);
+    expect(calls("pty_close_all")).toHaveLength(1);
+    expect(toastError).toHaveBeenCalledWith(error);
+    expect(toastComposedError).not.toHaveBeenCalled();
+  });
+
+  it("says the terminals were stopped when the install fails after closing a running one", async () => {
+    await runningSession("running-task");
     const error = new Error("install failed");
     vi.mocked(installUpdate).mockImplementation(
       async (_u, _p, beforeInstall) => {

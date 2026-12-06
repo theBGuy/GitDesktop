@@ -7,10 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DeleteWorktreeDialog } from "@/features/repository/DeleteWorktreeDialog";
 import { PromoteWorktreeDialog } from "@/features/repository/PromoteWorktreeDialog";
 import { RemoveRepoDialog } from "@/features/repository/RepoDialogs";
-import {
-  forgetFolder,
-  releaseFolder,
-} from "@/features/terminal/session-shells";
+import type { FolderRelease } from "@/features/terminal/session-shells";
+import { releaseFolder } from "@/features/terminal/session-shells";
 import {
   deleteRepoFolder,
   gitBranches,
@@ -24,6 +22,7 @@ import {
   pruneWorktrees,
   removeWorktree,
   type UserWorktree,
+  type WorktreeRemoveRefusal,
 } from "@/lib/git/worktree";
 import { isWindows } from "@/lib/hotkeys/binding";
 import type { TaskDef } from "@/lib/scripts/types";
@@ -33,10 +32,41 @@ import {
   taskFolderKey,
   useTaskRunStore,
 } from "@/lib/stores/taskRun";
+import { forgetSpy, holdHandle, releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
 const h = vi.hoisted(() => ({
   removeRecent: null as null | ((path: string) => Promise<unknown>),
+  // The removal's refusal read: nothing certain unless a case says so.
+  refusal: vi.fn(
+    async (
+      _args?: Record<string, unknown>,
+    ): Promise<WorktreeRemoveRefusal> => ({
+      locked: false,
+      dirty: false,
+      submodules: false,
+    }),
+  ),
+}));
+vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tauri/invoke")>();
+  return {
+    ...actual,
+    invoke: vi.fn((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "git_worktree_remove_refusal"
+        ? h.refusal(args)
+        : actual.invoke(cmd, args),
+    ),
+  };
+});
+// `isWindows` is read once at import, and jsdom's empty platform reads as
+// neither: a getter lets a case pick the platform the folder spellings need.
+const platformIs = vi.hoisted(() => ({ windows: true }));
+vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
+  get isWindows() {
+    return platformIs.windows;
+  },
 }));
 
 vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
@@ -44,7 +74,7 @@ vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
     typeof import("@/features/terminal/session-shells")
   >()),
   releaseFolder: vi.fn(async () => undefined),
-  forgetFolder: vi.fn(async () => undefined),
+  holdFolder: vi.fn(async (f: string) => holdHandle(f)),
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -176,6 +206,7 @@ const ANY_LINE = /is still running in this (worktree|folder)/;
 
 beforeEach(() => {
   unmockedCommands.length = 0;
+  platformIs.windows = true;
   vi.mocked(gitBranches).mockResolvedValue([]);
   vi.mocked(gitDefaultBranch).mockResolvedValue("main");
   vi.mocked(gitOpState).mockResolvedValue(QUIET_OP_STATE);
@@ -188,8 +219,8 @@ beforeEach(() => {
     worktree(WT),
   ]);
   vi.mocked(deleteRepoFolder).mockResolvedValue(undefined);
-  vi.mocked(releaseFolder).mockImplementation(async () => undefined);
-  vi.mocked(forgetFolder).mockImplementation(async () => undefined);
+  vi.mocked(releaseFolder).mockImplementation(async (f) => releaseHandle(f));
+  forgetSpy.mockImplementation(async () => undefined);
   h.removeRecent = async () => undefined;
 });
 
@@ -220,6 +251,14 @@ describe("DeleteWorktreeDialog names each task the removal stops", () => {
     seed(run("build", "c:\\WT\\Feat"));
     renderDelete();
     expect(await screen.findByText(deleteLine("build"))).toBeInTheDocument();
+  });
+
+  it("off Windows, reads a backslash as part of a folder name", async () => {
+    platformIs.windows = false;
+    seed(run("build", "C:/wt\\feat"));
+    renderDelete();
+    await screen.findByText("Delete this worktree?");
+    expect(screen.queryByText(ANY_LINE)).toBeNull();
   });
 
   it("shows nothing for a prefix-sibling folder", async () => {
@@ -253,13 +292,15 @@ describe("DeleteWorktreeDialog names each task the removal stops", () => {
   it("a removal git refuses on a dirty worktree leaves the task running, and Force remove stops it first", async () => {
     const user = userEvent.setup();
     seed(run("build", WT));
-    vi.mocked(gitStatus).mockResolvedValue({
-      entries: [{ path: "a.txt", staged: null, unstaged: "modified" }],
-      branch: { name: "feat" },
-    } as unknown as Awaited<ReturnType<typeof gitStatus>>);
+    h.refusal.mockResolvedValueOnce({
+      locked: false,
+      dirty: true,
+      submodules: false,
+    });
     const order: string[] = [];
     vi.mocked(releaseFolder).mockImplementation(async (f) => {
       order.push(`release:${f}`);
+      return releaseHandle(f);
     });
     vi.mocked(removeWorktree)
       .mockImplementationOnce(async (_r, _p, _b, force) => {
@@ -303,6 +344,11 @@ describe("DeleteWorktreeDialog names each task the removal stops", () => {
     await user.click(screen.getByRole("button", { name: "Force remove" }));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(order).toEqual(["remove:false", `release:${WT}`, "remove:true"]);
+    // The forced retry stops first without reading the refusal.
+    expect(h.refusal).toHaveBeenCalledExactlyOnceWith({
+      repoPath: MAIN,
+      path: WT,
+    });
   });
 });
 
@@ -343,7 +389,7 @@ describe("RemoveRepoDialog stops tasks only on a move to the trash", () => {
 
   it("releases before the move to the trash and forgets once it landed", async () => {
     const user = userEvent.setup();
-    const release = deferred<void>();
+    const release = deferred<FolderRelease>();
     const trash = deferred<void>();
     vi.mocked(releaseFolder).mockReturnValueOnce(release.promise);
     vi.mocked(deleteRepoFolder).mockReturnValueOnce(trash.promise);
@@ -354,13 +400,13 @@ describe("RemoveRepoDialog stops tasks only on a move to the trash", () => {
     // The release is pending: nothing has moved yet.
     expect(deleteRepoFolder).not.toHaveBeenCalled();
     expect(releaseFolder).toHaveBeenCalledWith(REPO);
-    release.resolve();
+    release.resolve(releaseHandle(REPO));
     await waitFor(() => expect(deleteRepoFolder).toHaveBeenCalledWith(REPO));
-    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(forgetSpy).not.toHaveBeenCalled();
     trash.resolve();
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-    expect(forgetFolder).toHaveBeenCalledTimes(1);
-    expect(forgetFolder).toHaveBeenCalledWith(REPO);
+    expect(forgetSpy).toHaveBeenCalledTimes(1);
+    expect(forgetSpy).toHaveBeenCalledWith(REPO);
   });
 
   it("moves nothing and forgets nothing when the release rejects", async () => {
@@ -374,7 +420,7 @@ describe("RemoveRepoDialog stops tasks only on a move to the trash", () => {
     await user.click(screen.getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
     expect(deleteRepoFolder).not.toHaveBeenCalled();
-    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(forgetSpy).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
   });
 
@@ -388,7 +434,7 @@ describe("RemoveRepoDialog stops tasks only on a move to the trash", () => {
     await user.click(screen.getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
     expect(releaseFolder).toHaveBeenCalledWith(REPO);
-    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(forgetSpy).not.toHaveBeenCalled();
   });
 
   it("releases nothing when the folder stays", async () => {
@@ -400,6 +446,6 @@ describe("RemoveRepoDialog stops tasks only on a move to the trash", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(releaseFolder).not.toHaveBeenCalled();
     expect(deleteRepoFolder).not.toHaveBeenCalled();
-    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(forgetSpy).not.toHaveBeenCalled();
   });
 });

@@ -3,15 +3,25 @@ import type { AgentSession } from "@/features/sessions/store";
 import { stopTestContainer } from "@/lib/ai/sandbox";
 import {
   type ActiveRun,
+  forgetTaskRuns,
   forgetTaskRunsUnder,
   releaseTaskRunsUnder,
+  type TaskRelease,
+  taskPtyId,
+  useTaskRunStore,
 } from "@/lib/stores/taskRun";
+import { errorMessage } from "@/lib/tauri/invoke";
 import { toastError } from "@/lib/toast";
 import {
+  closeLeftoverTerminals,
   disposeTerminalSession,
   disposeTerminalSessionsUnder,
+  holdFolderStarts,
   isPathUnderFolder,
+  refuseHeldStart,
   startTerminalSession,
+  stopTerminalSession,
+  terminalSessionsUnder,
 } from "./sessions";
 
 /**
@@ -70,15 +80,22 @@ function dropShells(sessionIds: string[]) {
   });
 }
 
-/** Starts a fresh shell for `session` and returns the launch naming it. */
-function startShell(session: ShellSession, ports: string[]): TerminalLaunch {
+/** What a refusal or a failed stop calls a shell. */
+const SHELL_LABEL = "the terminal";
+
+/** Starts a fresh shell for `session` and returns the launch naming it, or
+ *  null when the registry refused the start (a held folder). */
+function startShell(
+  session: ShellSession,
+  ports: string[],
+): TerminalLaunch | null {
   const token = nextToken++;
-  startTerminalSession(shellPtyId(session.id, token), {
+  const started = startTerminalSession(shellPtyId(session.id, token), {
     kind: session.isolation === "container" ? "container" : "host",
     cwd: session.worktreePath,
     ports,
   });
-  return { ports, token };
+  return started ? { ports, token } : null;
 }
 
 /** One shell per session: a launch over an existing record only opens its dock. */
@@ -90,20 +107,24 @@ export function launchSessionShell(
     setSessionShellOpen(session.id, true);
     return;
   }
+  if (refuseHeldStart(session.worktreePath, SHELL_LABEL, "open")) return;
   // The record lands in the same step as the start, so a second press finds
   // it and only opens the dock.
   const launch = startShell(session, ports);
+  if (!launch) return;
   putShell(session.id, { launch, open: true, cwd: session.worktreePath });
   focusMarks.add(session.id);
 }
 
 /** The old shell's close is not awaited: the new token names a different PTY,
- *  so the two never share an id. */
+ *  so the two never share an id. A refused start keeps the old shell. */
 export function restartSessionShell(session: ShellSession): void {
   const shell = shellOf(session.id);
-  if (!shell) return;
-  void disposeTerminalSession(shellPtyId(session.id, shell.launch.token));
+  if (!shell || refuseHeldStart(session.worktreePath, SHELL_LABEL, "open"))
+    return;
   const launch = startShell(session, shell.launch.ports);
+  if (!launch) return;
+  void disposeTerminalSession(shellPtyId(session.id, shell.launch.token));
   putShell(session.id, { ...shell, launch, cwd: session.worktreePath });
   focusMarks.add(session.id);
 }
@@ -141,12 +162,28 @@ export function consumeShellFocusRequest(sessionId: string): boolean {
 }
 
 /** The record goes before the first await, so the dock stops rendering a shell
- *  that is closing; resolves once its process is gone. */
-export function endSessionShell(sessionId: string): Promise<void> {
+ *  that is closing; resolves once its process is gone. A failed close gives the
+ *  record back (unless a newer shell took its place) and rejects. No folder
+ *  write follows it: a Keep or Discard stops the shell through its release. */
+export async function endSessionShell(sessionId: string): Promise<void> {
   const shell = shellOf(sessionId);
-  if (!shell) return Promise.resolve();
+  if (!shell) return;
   dropShells([sessionId]);
-  return disposeTerminalSession(shellPtyId(sessionId, shell.launch.token));
+  const id = shellPtyId(sessionId, shell.launch.token);
+  const result = await stopTerminalSession(id);
+  if (!result.ok) {
+    if (!shellOf(sessionId)) putShell(sessionId, shell);
+    throw stopFailure([SHELL_LABEL], result.error);
+  }
+  await disposeTerminalSession(id);
+}
+
+/** `Couldn't stop “build”, the terminal: <the first failure's text>`. */
+function stopFailure(names: string[], error: unknown): Error {
+  const unique = [...new Set(names)];
+  return new Error(
+    `Couldn't stop ${unique.join(", ")}: ${errorMessage(error)}`,
+  );
 }
 
 /** Of the running tasks `runs`, those a delete or move of `folder` would stop. */
@@ -163,34 +200,130 @@ export function submoduleFolder(repoPath: string, subPath: string): string {
   return `${repoPath.replace(/[/\\]+$/, "")}/${subPath}`;
 }
 
-function dropShellsUnder(folder: string): [string, SessionShell][] {
-  const dropped = Object.entries(
-    useSessionShellsStore.getState().shells,
-  ).filter(([, shell]) => isPathUnderFolder(shell.cwd, folder));
+function shellsUnder(folder: string): [string, SessionShell][] {
+  return Object.entries(useSessionShellsStore.getState().shells).filter(
+    ([, shell]) => isPathUnderFolder(shell.cwd, folder),
+  );
+}
+
+function dropShellsUnder(folder: string) {
+  const dropped = shellsUnder(folder);
   if (dropped.length > 0) dropShells(dropped.map(([id]) => id));
-  return dropped;
 }
 
-/** Called before a delete or move of `folder`: resolves once every process under
- *  it is gone and rejects if a stop fails. Task run records stay, so a delete
- *  that then fails still shows its runs stopped. */
-export async function releaseFolder(folder: string): Promise<void> {
-  const dropped = dropShellsUnder(folder);
-  // Shells are disposed by their own ids, never by cwd: a sweep by cwd would
-  // also dispose the stopped task terminals a failed delete must leave visible.
+/** A release or hold of one folder, held by the delete or move it precedes:
+ *  `const r = certain ? await holdFolder(f) : await releaseFolder(f);
+ *  try { <write>; await r.forget(); } finally { r.done(); }`. */
+export interface FolderRelease {
+  /** Called only after the write succeeded: forgets what was under the folder
+   *  (task runs, exited ones included, shell records and every terminal
+   *  session); a release's forget skips a run or shell started since. Never
+   *  rejects. */
+  forget(): Promise<void>;
+  /** Lifts the start hold, whatever the write did. Idempotent. */
+  done(): void;
+}
+
+/** `Couldn't stop terminals left running from before the app reloaded: <error>`. */
+function leftoverFailure(error: unknown): Error {
+  return new Error(
+    `Couldn't stop terminals left running from before the app reloaded: ${errorMessage(error)}`,
+  );
+}
+
+/** Called before a delete or move of `folder`: once the page-load close has
+ *  succeeded, STOPS every process under it, whatever its status (task runs,
+ *  agent shells, and any other session the registry remembers there, such as
+ *  one a failed dispose left), and resolves once every close succeeded, with
+ *  starts there held from the call until the handle's `done`. It never drops a
+ *  record or disposes a terminal, so a write that then fails still shows them
+ *  stopped. A failed page-load close or any failed close lifts the hold and
+ *  rejects, naming what kept running (what did stop stays stopped); the caller
+ *  must leave the folder alone. */
+export async function releaseFolder(folder: string): Promise<FolderRelease> {
+  const lift = holdFolderStarts(folder);
+  try {
+    const leftovers = await closeLeftoverTerminals();
+    if (!leftovers.ok) throw leftoverFailure(leftovers.error);
+    const shells = shellsUnder(folder);
+    const taskIds = new Set(
+      Object.values(useTaskRunStore.getState().runs)
+        .filter((run) => isPathUnderFolder(run.folder, folder))
+        .map(taskPtyId),
+    );
+    // Task sessions stop through the task store, which keeps their records'
+    // stopping and exited state; every other session is stopped here.
+    const ids = [
+      ...new Set([
+        ...shells.map(([id, shell]) => shellPtyId(id, shell.launch.token)),
+        ...terminalSessionsUnder(folder),
+      ]),
+    ];
+    const others = ids.filter((id) => !taskIds.has(id));
+    const [tasks, results] = await Promise.all([
+      releaseTaskRunsUnder(folder),
+      Promise.all(others.map((id) => stopTerminalSession(id))),
+    ]);
+    const failures = [
+      ...tasks.failed.map(({ run, error }) => ({
+        name: `“${run.task.name}”`,
+        error,
+      })),
+      ...results.flatMap((result) =>
+        result.ok ? [] : [{ name: SHELL_LABEL, error: result.error }],
+      ),
+    ];
+    if (failures.length > 0) {
+      throw stopFailure(
+        failures.map((f) => f.name),
+        failures[0].error,
+      );
+    }
+    return {
+      forget: () => forgetReleased(tasks.runs, shells, ids),
+      done: lift,
+    };
+  } catch (error) {
+    lift();
+    throw error;
+  }
+}
+
+/** A shell record goes only while it still names the launch the release
+ *  stopped, so a shell relaunched since keeps its record and process. */
+async function forgetReleased(
+  runs: TaskRelease["runs"],
+  shells: [string, SessionShell][],
+  ids: string[],
+): Promise<void> {
+  dropShells(
+    shells
+      .filter(([id, shell]) => shellOf(id)?.launch.token === shell.launch.token)
+      .map(([id]) => id),
+  );
   await Promise.all([
-    releaseTaskRunsUnder(folder),
-    ...dropped.map(([id, shell]) =>
-      disposeTerminalSession(shellPtyId(id, shell.launch.token)),
-    ),
-  ]);
+    forgetTaskRuns(runs),
+    ...ids.map((id) => disposeTerminalSession(id)),
+  ]).catch(() => undefined);
 }
 
-/** Called only after a delete or move of `folder` succeeded. The shell records
- *  go in the same synchronous step as the terminal sweep, so a shell launched
- *  while the task runs were forgotten leaves no record over a disposed process. */
-export async function forgetFolder(folder: string): Promise<void> {
-  await forgetTaskRunsUnder(folder);
+/** Called before a delete of `folder` that git is certain to refuse: holds
+ *  starts there, stopping nothing, so what runs inside keeps running through the
+ *  refusal. The hold is taken only once the page-load close has succeeded
+ *  (synchronously after that await); a failed one rejects with no hold, so no
+ *  folder operation runs while leftovers may live. */
+export async function holdFolder(folder: string): Promise<FolderRelease> {
+  const leftovers = await closeLeftoverTerminals();
+  if (!leftovers.ok) throw leftoverFailure(leftovers.error);
+  return { forget: () => forgetFolder(folder), done: holdFolderStarts(folder) };
+}
+
+/** A hold's forget, after a removal git was expected to refuse went through
+ *  anyway: forgets everything under the folder. The shell records go in the
+ *  same synchronous step as the terminal sweep picks its sessions, so a shell
+ *  launched meanwhile leaves no record over a disposed process. Never rejects. */
+async function forgetFolder(folder: string): Promise<void> {
+  await forgetTaskRunsUnder(folder).catch(() => undefined);
   dropShellsUnder(folder);
-  await disposeTerminalSessionsUnder(folder);
+  await disposeTerminalSessionsUnder(folder).catch(() => undefined);
 }

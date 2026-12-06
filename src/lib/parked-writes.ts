@@ -1,10 +1,12 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect } from "react";
+import { taskRowLabels } from "@/features/activity/task-row-labels";
 import { queryClient } from "@/lib/query-client";
 import { serializedMirror } from "@/lib/serialized-mirror";
 import { useConfirm } from "@/lib/stores/confirm";
 import {
   type ActiveRun,
+  dockTaskRuns,
   runningTaskRuns,
   useTaskRunStore,
 } from "@/lib/stores/taskRun";
@@ -65,11 +67,20 @@ const TASK_COPY: Record<
   },
 };
 
-/** The prompt's title and body; `running` is non-empty or `parked` is true. */
+/** Each run's folder label by token, as its Activity dock row writes it: the
+ *  labels come from the dock's whole row set, finished-unseen rows included. */
+function dockRowLabels(dock: readonly ActiveRun[]): Map<number, string> {
+  const labels = taskRowLabels(dock);
+  return new Map(dock.map((run, i) => [run.token, labels[i]]));
+}
+
+/** The prompt's title and body; `running` is non-empty or `parked` is true.
+ *  `folderOf` names a running run's folder as its dock row does. */
 function exitPrompt(
   action: ExitAction,
   parked: boolean,
   running: ActiveRun[],
+  folderOf: (run: ActiveRun) => string,
 ): { title: string; body: string } {
   if (running.length === 0) {
     const copy = DISCARD_COPY[action];
@@ -84,9 +95,11 @@ function exitPrompt(
   if (running.length === 1) {
     const [run] = running;
     title = `${copy.titleLead} while a task is running?`;
-    body = `“${run.task.name}” is still running in ${run.repoName}. ${copy.stopping} stops it.`;
+    body = `“${run.task.name}” is still running in ${folderOf(run)}. ${copy.stopping} stops it.`;
   } else {
-    const named = running.map((run) => `“${run.task.name}” in ${run.repoName}`);
+    const named = running.map(
+      (run) => `“${run.task.name}” in ${folderOf(run)}`,
+    );
     title = `${copy.titleLead} while ${running.length} tasks are running?`;
     body = `Still running: ${named.join(", ")}. ${copy.stopping} stops them.`;
   }
@@ -103,10 +116,18 @@ export async function confirmAppExit(
   onAsk?: () => void,
 ): Promise<boolean> {
   const parked = hasParkedWrites();
-  const running = runningTaskRuns(useTaskRunStore.getState());
+  const state = useTaskRunStore.getState();
+  const running = runningTaskRuns(state);
   if (!parked && running.length === 0) return true;
   onAsk?.();
-  const { title, body } = exitPrompt(action, parked, running);
+  // Every running run is a dock row, so the lookup always answers.
+  const labels = dockRowLabels(dockTaskRuns(state));
+  const { title, body } = exitPrompt(
+    action,
+    parked,
+    running,
+    (run) => labels.get(run.token) ?? run.repoName,
+  );
   return useConfirm.getState().ask({
     title,
     body,

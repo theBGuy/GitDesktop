@@ -2,7 +2,7 @@ import { toast } from "sonner";
 import { create } from "zustand";
 import {
   endSessionShell,
-  forgetFolder,
+  holdFolder,
   releaseFolder,
 } from "@/features/terminal/session-shells";
 import {
@@ -37,6 +37,7 @@ import {
   mcpSupportedFor,
 } from "@/lib/settings/mcp";
 import { repoNameFromPath } from "@/lib/stores/notifications";
+import { unforcedRemoveRefusalCertain } from "@/lib/stores/worktree-removal";
 import { errorMessage } from "@/lib/tauri/invoke";
 import { toastError } from "@/lib/toast";
 import { bumpNavVersion } from "./navVersion";
@@ -906,19 +907,31 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
       // mount can't block removing the dir and doesn't linger after Keep.
       if (s.isolation === "container")
         await stopTestContainer(s.worktreePath).catch(() => undefined);
-      if (squash && s.headHash !== s.base) {
-        const msg =
-          s.turns[0]?.prompt.split("\n")[0].slice(0, 72).trim() ||
-          "Agent session";
-        await squashWorktree(s.worktreePath, s.base, msg);
-      }
       // Free the worktree dir but keep the branch (it holds the work). The
-      // session lingers as a `kept` record you can resume later. What runs inside
-      // stops first, after the squash, so a failed squash leaves the shell running.
-      await endSessionShell(id);
-      await releaseFolder(s.worktreePath);
-      await removeWorktree(s.repoPath, s.worktreePath, null, false);
-      void forgetFolder(s.worktreePath).catch(() => undefined);
+      // session lingers as a `kept` record you can resume later. What runs
+      // inside stops first, before the squash, which can make staged-only
+      // changes clean and so turn a refusal read before it into a removal; only
+      // without a squash does a removal git is certain to refuse keep it
+      // running (held, and git's refusal shows). Any doubt stops first.
+      const willSquash = squash && s.headHash !== s.base;
+      const certain =
+        !willSquash &&
+        (await unforcedRemoveRefusalCertain(s.repoPath, s.worktreePath));
+      const release = certain
+        ? await holdFolder(s.worktreePath)
+        : await releaseFolder(s.worktreePath);
+      try {
+        if (willSquash) {
+          const msg =
+            s.turns[0]?.prompt.split("\n")[0].slice(0, 72).trim() ||
+            "Agent session";
+          await squashWorktree(s.worktreePath, s.base, msg);
+        }
+        await removeWorktree(s.repoPath, s.worktreePath, null, false);
+        await release.forget();
+      } finally {
+        release.done();
+      }
       toast.success(`Kept on branch ${s.branch}`);
       persist(() => setKept(id, true));
       set({
@@ -980,17 +993,22 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     if (s.isolation === "container")
       await stopTestContainer(s.worktreePath).catch(() => undefined);
     try {
-      // What runs inside the worktree stops (and is waited for) before the delete;
-      // a failed release or removal keeps the session.
-      await endSessionShell(id);
-      await releaseFolder(s.worktreePath);
-      const { branchCleanup } = await removeWorktree(
-        s.repoPath,
-        s.worktreePath,
-        s.branch,
-        true,
-      );
-      void forgetFolder(s.worktreePath).catch(() => undefined);
+      // What runs inside the worktree, the shell included, stops (and is waited
+      // for) before the delete; a failed stop or removal keeps the session and
+      // its stopped shell.
+      const release = await releaseFolder(s.worktreePath);
+      let branchCleanup: BranchCleanup;
+      try {
+        ({ branchCleanup } = await removeWorktree(
+          s.repoPath,
+          s.worktreePath,
+          s.branch,
+          true,
+        ));
+        await release.forget();
+      } finally {
+        release.done();
+      }
       persist(() => removeTranscript(id));
       // The container home holds the agent's conversation and its sign-in copy, so it goes
       // only once the worktree is gone: a failed removal leaves the session usable. It is

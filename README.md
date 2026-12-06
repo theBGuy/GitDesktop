@@ -1482,25 +1482,27 @@ review via its subscription login. The full list is under
   list with **Stop**; a click opens its folder on the **Tasks** tab, and a
   run that finished while you were elsewhere stays listed until you see it
   or dismiss it. Quitting or installing an update **asks first** while a
-  task runs, and removing or renaming a worktree, moving a repository folder
-  to the trash, or removing a submodule stops a task running inside it first
-  and names it in the dialog. When git would turn a removal down (uncommitted
-  changes, a lock), the task keeps running until you force the removal.
-  Pick the interpreter
-  (**PowerShell**, **cmd**, **Git Bash**, **bash/sh/zsh**, **Node**,
-  **Deno**, **Bun**, **Python**, or **Ruby**), with the editor showing
-  **which it detected** on your machine (and where). Task definitions live
-  in your app data, never read from repository content, so a cloned repo
-  can't plant one; running is **off until you enable it**, and each task
-  can **confirm before it runs**. Each task belongs to the repository you
-  create it in; set **Available in** to **All repositories** for one that
-  should follow you everywhere (tasks saved before this stay available
-  everywhere). Tasks from your other repositories stay listed under
-  **Other repositories**, ready to edit or delete, and run in the repo
-  they belong to. A run you confirm names the **exact script file** it
-  resolved and flags one that isn't there, and the run header shows that
-  path while it runs; a file task's first run in a repository always
-  confirms.
+  task runs, and removing or renaming a worktree, moving a repository
+  folder to the trash, or removing a submodule stops a task running
+  inside it first and names it in the dialog. When git is certain to
+  refuse a removal (uncommitted changes, a lock, a submodule inside),
+  the task keeps running; when the app can't tell, it stops the task
+  first. A forced remove, where the dialog offers one, stops it first
+  too. If a task can't be stopped, the folder stays as it is and
+  the app says why. Pick the interpreter (**PowerShell**, **cmd**,
+  **Git Bash**, **bash/sh/zsh**, **Node**, **Deno**, **Bun**, **Python**, or
+  **Ruby**), with the editor showing **which it detected** on your machine
+  (and where). Task definitions live in your app data, never read from
+  repository content, so a cloned repo can't plant one; running is
+  **off until you enable it**, and each task can **confirm before it runs**.
+  Each task belongs to the repository you create it in; set **Available in**
+  to **All repositories** for one that should follow you everywhere (tasks
+  saved before this stay available everywhere). Tasks from your other
+  repositories stay listed under **Other repositories**, ready to edit or
+  delete, and run in the repo they belong to. A run you confirm names the
+  **exact script file** it resolved and flags one that isn't there, and the
+  run header shows that path while it runs; a file task's first run in a
+  repository always confirms.
 - **Automations**: a lifecycle grid (on commit / on PR opened / on new
   commits to a reviewed PR) that runs AI review or security audit
   automatically, with per-action branch conditions, Save/Discard drafts,

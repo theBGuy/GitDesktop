@@ -5,7 +5,7 @@
 //! settings, while a menu shortcut is static and intercepts the chord before
 //! the webview, so it would both lie about and steal a rebound binding. The one
 //! exception is Quit's Cmd+Q: it is the system's Quit chord, not an app hotkey,
-//! and no app binding uses `mod+q`.
+//! and no default app binding uses `mod+q`.
 // Off macOS only the command twin is live; the id table and its classifier stay
 // compiled (and unit-tested) on every host so the wire strings can't drift.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]

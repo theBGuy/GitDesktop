@@ -70,6 +70,15 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitSubmoduleRemove: vi.fn(),
   gitSubmoduleChanges: vi.fn(),
   gitSubmoduleUpdate: vi.fn(),
+  // The remove's refusal prediction reads the operation state: none in progress.
+  gitOpState: vi.fn(async () => ({
+    merging: false,
+    rebasing: false,
+    cherryPicking: false,
+    reverting: false,
+    editPaused: false,
+    rebaseStop: null,
+  })),
 }));
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
@@ -85,6 +94,16 @@ vi.mock("@/features/repository/useOpenRepoByPath", async (importOriginal) => ({
   useOpenRepoByPath: () => vi.fn(async () => true),
 }));
 vi.mock("@/lib/use-online", () => ({ useOnline: vi.fn(() => true) }));
+// The remove's real folder release waits on the page-load close-all.
+vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tauri/invoke")>();
+  return {
+    ...actual,
+    invoke: vi.fn((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "pty_close_all" ? Promise.resolve() : actual.invoke(cmd, args),
+    ),
+  };
+});
 
 // jsdom has no layout: listKeyboardNav scrolls the row it focuses.
 Element.prototype.scrollIntoView = vi.fn();

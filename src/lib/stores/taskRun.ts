@@ -4,10 +4,13 @@ import {
   disposeTerminalSession,
   folderKey,
   isPathUnderFolder,
+  refuseHeldStart,
   requestTerminalFocus,
+  type StopResult,
   startTerminalSession,
   stopTerminalSession,
 } from "@/features/terminal/sessions";
+import { announceApp } from "@/lib/app-announce";
 import { repoIdentity } from "@/lib/git/repo-identity";
 import { splitPath } from "@/lib/git/worktree-default-path";
 import {
@@ -48,8 +51,9 @@ export interface ActiveRun {
   /** False only while a run that exited with its folder's Tasks tab NOT showing has not
    *  been seen (that folder's Tasks tab shown) or dismissed since. */
   seen: boolean;
-  /** True from a Stop press (or a folder release) until the run exits or its close
-   *  fails; the process still runs meanwhile. Absent reads as false. */
+  /** True while a close of this running run is in flight (a Stop press, a
+   *  replacement or a folder release) until that close settles; the process
+   *  may still run meanwhile. Absent reads as false. */
   stopping?: boolean;
 }
 
@@ -74,28 +78,32 @@ export interface TaskRunState {
    *  dialog (its own confirm-before-run, replacing a task still running in this
    *  folder, or a file task's first run in this repository). Always the entry
    *  point — panel Run, Enter, and the palette picker all funnel through here.
-   *  Async only for the first-run gate's identity lookup; the immediate cases
-   *  settle before it awaits anything. */
+   *  Its first-run gate awaits an identity lookup; a start over a previous run
+   *  in the folder settles only after that run's close (see `startRun`). */
   request: (task: TaskDef) => Promise<void>;
   /** The user confirmed the pending run → start it with `args` (the dialog's
    *  possibly-adjusted argument string; the saved task is untouched) in the
    *  folder it was requested from. */
   confirmPending: (args: string) => void;
   cancelPending: () => void;
-  /** Re-run `folder`'s task with the same args (no confirm — explicit, same
-   *  task, same arguments), replacing its run. */
-  rerun: (folder: string) => void;
-  /** Stops `folder`'s running task, marking it stopping before the close is
-   *  awaited; a press while stopping does nothing. The exit event marks it
-   *  exited, and seen: a Stop the user pressed never leaves a dock row behind. A
-   *  failed close clears stopping and toasts; it still resolves. */
-  stop: (folder: string) => Promise<void>;
-  /** Disposes `folder`'s run session and removes the run. */
-  clear: (folder: string) => void;
-  /** Marks `folder`'s run seen. */
-  dismiss: (folder: string) => void;
-  /** Mark `folder`'s run for `token` exited. Guards on the token so a replaced
-   *  run's late exit can't clobber a newer run. */
+  /** Re-run `folder`'s run `token` with the same args (no confirm — explicit,
+   *  same task, same arguments), replacing it once its close succeeded. */
+  rerun: (folder: string, token: number) => void;
+  /** Stops `folder`'s running run `token` (`stopRun`); a press on a run not
+   *  running, already stopping, or no longer in the slot does nothing. A Stop the
+   *  user pressed never leaves a dock row behind; a failed close gives the Stop
+   *  back and toasts. Never rejects. */
+  stop: (folder: string, token: number) => Promise<void>;
+  /** Closes `folder`'s run `token` (`stopRun`), then disposes its session and
+   *  removes the run, unless a start for `folder` was asked meanwhile (that start
+   *  replaces the run). A failed close keeps the run as it was, Clear included,
+   *  and toasts. Never rejects. */
+  clear: (folder: string, token: number) => Promise<void>;
+  /** Marks `folder`'s run `token` seen. */
+  dismiss: (folder: string, token: number) => void;
+  /** The Exit event of `folder`'s run `token`: marks it exited, or, while a
+   *  close of it is in flight, only records `code` for that close's settle.
+   *  Guards on the token so a replaced run's late exit can't clobber a newer run. */
   markExited: (folder: string, token: number, code: number | null) => void;
 }
 
@@ -103,9 +111,25 @@ type SetRuns = (fn: (s: TaskRunState) => Partial<TaskRunState>) => void;
 
 /** Start order across every folder; never reset, so a PTY id is never reused. */
 let lastToken = 0;
-/** Tokens of runs whose Stop the user pressed: their exit reads seen. Written
- *  before the close is awaited, since the exit event can land during it. */
-const stopPressed = new Set<number>();
+
+/** Who asked for a run's close: a Stop press, a start replacing the run, a
+ *  Clear, or a folder release (whose route reports its own failure). */
+type StopOrigin = "press" | "replace" | "clear" | "release";
+
+/** One run's close in flight, shared by every asker until it settles. */
+interface StopFlight {
+  result: Promise<StopResult>;
+  /** A Stop press joined: an ok settle announces the stop and reads seen. */
+  pressed: boolean;
+  /** A release joined: a failed settle toasts nothing. */
+  quiet: boolean;
+  /** The code the Exit event delivered while the close was in flight. */
+  exit: { code: number | null } | null;
+}
+
+/** Keyed by run token; an entry lives from the first asker until the close
+ *  settles, so a later ask after a failure issues a fresh close. */
+const stopFlights = new Map<number, StopFlight>();
 
 /** The key of the folder whose Tasks tab is on screen, else null. Settings over
  *  a repository is another view, so it counts as not showing. */
@@ -124,10 +148,109 @@ function withoutKeys(
   );
 }
 
+/** Per folder key: bumped by every start request, so a request still waiting on
+ *  the close of the run it replaces is retired by any newer one. */
+const startRequests = new Map<string, number>();
+
+/** The one owner of a run's close: the first asker marks a running run stopping
+ *  and issues the close, later askers join it, and one continuation settles it.
+ *  Ok: a run still running reads exited with the code its Exit event delivered
+ *  meanwhile, else null, and a pressed Stop is announced. Failed: a run that was
+ *  running reads running with Stop usable, even if its Exit event arrived
+ *  meanwhile (its PTY is still live), and one toast shows unless a release
+ *  joined. Never rejects. */
+function stopRun(run: ActiveRun, origin: StopOrigin): Promise<StopResult> {
+  let flight = stopFlights.get(run.token);
+  if (!flight) {
+    setStopping(run, true);
+    const own: StopFlight = {
+      result: stopTerminalSession(taskPtyId(run)).then((result) => {
+        stopFlights.delete(run.token);
+        settleStop(run, own, result);
+        return result;
+      }),
+      pressed: false,
+      quiet: false,
+      exit: null,
+    };
+    stopFlights.set(run.token, own);
+    flight = own;
+  }
+  if (origin === "press") flight.pressed = true;
+  if (origin === "release") flight.quiet = true;
+  return flight.result;
+}
+
+function settleStop(run: ActiveRun, flight: StopFlight, result: StopResult) {
+  const key = taskFolderKey(run.folder);
+  const cur = useTaskRunStore.getState().runs[key];
+  const live = cur?.token === run.token && cur.status === "running";
+  if (!result.ok) {
+    if (live) setStopping(cur, false);
+    if (!flight.quiet) {
+      toastComposedError({
+        title: `Couldn't stop “${run.task.name}”`,
+        errors: [result.error],
+      });
+    }
+    return;
+  }
+  if (!live) return;
+  const seen = flight.pressed || showingKey(useUiStore.getState()) === key;
+  useTaskRunStore.setState((s) => ({
+    runs: {
+      ...s.runs,
+      [key]: {
+        ...cur,
+        status: "exited",
+        code: flight.exit?.code ?? null,
+        seen,
+        stopping: false,
+      },
+    },
+  }));
+  // The dock row a Stop press removes can't say so itself.
+  if (flight.pressed) announceApp(`“${run.task.name}” stopped.`);
+}
+
+/** The entry point of every start (`request`, `confirmPending`, `rerun`). Any
+ *  previous run in `folder`, exited ones included (an exit can precede a failed
+ *  teardown), is closed first through `stopRun`, and the new one starts only
+ *  once that close succeeded and no newer request, other run or folder hold
+ *  arrived meanwhile, so the two never overlap. A failed close keeps the old
+ *  run and starts nothing. With no previous run it starts synchronously. */
+function startRun(
+  set: SetRuns,
+  get: () => TaskRunState,
+  task: TaskDef,
+  args: string,
+  folder: string,
+  repoName: string,
+) {
+  set(() => ({ pending: null }));
+  if (refuseHeldStart(folder, `“${task.name}”`)) return;
+  const key = taskFolderKey(folder);
+  const request = (startRequests.get(key) ?? 0) + 1;
+  startRequests.set(key, request);
+  const prev = get().runs[key];
+  if (!prev) {
+    begin(set, get, task, args, folder, repoName);
+    return;
+  }
+  void stopRun(prev, "replace").then((result) => {
+    if (startRequests.get(key) !== request || !result.ok) return;
+    if (get().runs[key]?.token !== prev.token) return;
+    if (refuseHeldStart(folder, `“${task.name}”`)) return;
+    begin(set, get, task, args, folder, repoName);
+  });
+}
+
 /** Start (or restart) a run in `folder`, never the ambient repoPath; when that
- *  folder is the open one, also switch to its Tasks tab and ask for the new
- *  terminal's focus. Kept internal so every caller goes through `request`,
- *  `confirmPending` or `rerun`.
+ *  folder is the open one, also switch to its Tasks tab (by the open folder at
+ *  that moment) and ask for the new terminal's focus. Called only through
+ *  `startRun`, once any previous run's close succeeded; that run's session is
+ *  disposed here once the new one started. A start the registry refuses
+ *  creates no run record.
  *
  *  On Windows under `pnpm tauri dev` the in-app PTY can't spawn, so the run is
  *  handed to an external terminal instead (see {@link TASKS_USE_EXTERNAL_TERMINAL})
@@ -140,7 +263,6 @@ function begin(
   folder: string,
   repoName: string,
 ) {
-  set(() => ({ pending: null }));
   // The literal `import.meta.env.DEV` guard (not just the imported flag) is what
   // lets a production build statically drop this whole branch — and with it every
   // reference to the dev-only external-terminal fallback (verified by grepping
@@ -170,10 +292,6 @@ function begin(
   }
   const key = taskFolderKey(folder);
   const prev = get().runs[key];
-  if (prev) {
-    stopPressed.delete(prev.token);
-    disposeTerminalSession(taskPtyId(prev));
-  }
   lastToken += 1;
   const run: ActiveRun = {
     task,
@@ -188,7 +306,7 @@ function begin(
     stopping: false,
   };
   const id = taskPtyId(run);
-  startTerminalSession(
+  const started = startTerminalSession(
     id,
     {
       kind: "task",
@@ -201,6 +319,8 @@ function begin(
     },
     (code) => get().markExited(folder, run.token, code),
   );
+  if (!started) return;
+  if (prev) void disposeTerminalSession(taskPtyId(prev));
   set((s) => ({ runs: { ...s.runs, [key]: run } }));
   const ui = useUiStore.getState();
   if (ui.repoPath !== null && taskFolderKey(ui.repoPath) === key) {
@@ -252,59 +372,58 @@ export const useTaskRunStore = create<TaskRunState>((set, get) => ({
       }
     }
     // No dialog → the saved arguments run as-is.
-    begin(set, get, task, task.args, repoPath, name);
+    startRun(set, get, task, task.args, repoPath, name);
   },
   confirmPending: (args) => {
     const p = get().pending;
-    if (p) begin(set, get, p.task, args, p.folder, p.repoName);
+    if (p) startRun(set, get, p.task, args, p.folder, p.repoName);
   },
   cancelPending: () => set(() => ({ pending: null })),
-  rerun: (folder) => {
+  rerun: (folder, token) => {
     const cur = runForFolder(get(), folder);
-    if (cur) begin(set, get, cur.task, cur.args, cur.folder, cur.repoName);
+    if (cur?.token !== token) return;
+    startRun(set, get, cur.task, cur.args, cur.folder, cur.repoName);
   },
-  stop: async (folder) => {
+  stop: async (folder, token) => {
     const run = runForFolder(get(), folder);
-    if (run?.status !== "running" || run.stopping) return;
-    stopPressed.add(run.token);
-    setStopping(run, true);
-    const result = await stopTerminalSession(taskPtyId(run));
-    if (result.ok) return;
-    // A failed close gives the Stop back, unless the run already exited or was
-    // replaced meanwhile; a later Stop then issues a fresh close.
-    const cur = get().runs[taskFolderKey(run.folder)];
-    if (cur?.token !== run.token || cur.status !== "running" || !cur.stopping)
+    if (run?.token !== token || run.status !== "running" || run.stopping)
       return;
-    stopPressed.delete(run.token);
-    setStopping(run, false);
-    toastComposedError({
-      title: `Couldn't stop “${run.task.name}”`,
-      errors: [result.error],
-    });
+    await stopRun(run, "press");
   },
-  clear: (folder) => {
+  clear: async (folder, token) => {
     const key = taskFolderKey(folder);
     const run = get().runs[key];
-    if (!run) return;
-    stopPressed.delete(run.token);
-    disposeTerminalSession(taskPtyId(run));
+    if (run?.token !== token) return;
+    // A start asked meanwhile joined this close and replaces the run itself, so
+    // the Clear stands down rather than remove the run that start waits on.
+    const request = startRequests.get(key);
+    if (!(await stopRun(run, "clear")).ok) return;
+    if (startRequests.get(key) !== request) return;
+    if (get().runs[key]?.token !== token) return;
+    void disposeTerminalSession(taskPtyId(run));
     set((s) => ({ runs: withoutKeys(s.runs, [key]) }));
   },
-  dismiss: (folder) => markSeen(taskFolderKey(folder)),
+  dismiss: (folder, token) => {
+    const key = taskFolderKey(folder);
+    if (get().runs[key]?.token === token) markSeen(key);
+  },
   markExited: (folder, token, code) => {
     const key = taskFolderKey(folder);
-    set((s) => {
-      const run = s.runs[key];
-      if (!run || run.token !== token || run.status !== "running") return s;
-      const seen =
-        stopPressed.delete(token) || showingKey(useUiStore.getState()) === key;
-      return {
-        runs: {
-          ...s.runs,
-          [key]: { ...run, status: "exited", code, seen, stopping: false },
-        },
-      };
-    });
+    const run = get().runs[key];
+    if (!run || run.token !== token || run.status !== "running") return;
+    // A close in flight settles the run itself, from its own answer.
+    const flight = stopFlights.get(token);
+    if (flight) {
+      flight.exit = { code };
+      return;
+    }
+    const seen = showingKey(useUiStore.getState()) === key;
+    set((s) => ({
+      runs: {
+        ...s.runs,
+        [key]: { ...run, status: "exited", code, seen, stopping: false },
+      },
+    }));
   },
 }));
 
@@ -375,28 +494,56 @@ export function dockTaskRuns(s: TaskRunState): ActiveRun[] {
   return dockList(s.runs);
 }
 
-/** STOPS every running run whose folder is `folder` or inside it and resolves
- *  once every process is gone, each released record already reading exited
- *  (code null). KEEPS the records, so a delete that then fails still shows a
- *  stopped run; `seen` follows the ordinary rule. Called before a folder delete. */
-export async function releaseTaskRunsUnder(folder: string): Promise<void> {
-  const released = Object.values(useTaskRunStore.getState().runs).filter(
-    (run) => run.status === "running" && isPathUnderFolder(run.folder, folder),
+/** What `releaseTaskRunsUnder` covered: every run under the folder when it was
+ *  called (the ones a later forget may drop), and the closes that failed. */
+export interface TaskRelease {
+  runs: ActiveRun[];
+  failed: { run: ActiveRun; error: unknown }[];
+}
+
+/** CLOSES every run whose folder is `folder` or inside it, whatever its status
+ *  (an exit can precede a failed teardown), through `stopRun`, and resolves,
+ *  never rejecting, once every close settled. A running run reads Stopping…
+ *  meanwhile; once its close succeeded it reads exited, and once it failed it
+ *  reads running with its Stop usable and is listed in `failed`, untoasted (the
+ *  route reports it). Every record is kept, so a delete or move that then fails
+ *  or is refused still shows them; `seen` follows the ordinary rule. Called by
+ *  `releaseFolder`. */
+export async function releaseTaskRunsUnder(
+  folder: string,
+): Promise<TaskRelease> {
+  const runs = Object.values(useTaskRunStore.getState().runs).filter((run) =>
+    isPathUnderFolder(run.folder, folder),
   );
-  for (const run of released) setStopping(run, true);
-  await Promise.all(released.map((run) => stopTerminalSession(taskPtyId(run))));
-  const { markExited } = useTaskRunStore.getState();
-  for (const run of released) markExited(run.folder, run.token, null);
+  const results = await Promise.all(runs.map((run) => stopRun(run, "release")));
+  const failed: TaskRelease["failed"] = [];
+  runs.forEach((run, i) => {
+    const result = results[i];
+    if (!result.ok) failed.push({ run, error: result.error });
+  });
+  return { runs, failed };
 }
 
 /** Disposes the sessions of, and removes, every run under `folder`. Called only
- *  after a folder delete succeeded. */
-export async function forgetTaskRunsUnder(folder: string): Promise<void> {
-  const gone = Object.values(useTaskRunStore.getState().runs).filter((run) =>
-    isPathUnderFolder(run.folder, folder),
+ *  after a folder delete succeeded that no release preceded. */
+export function forgetTaskRunsUnder(folder: string): Promise<void> {
+  return forgetTaskRuns(
+    Object.values(useTaskRunStore.getState().runs).filter((run) =>
+      isPathUnderFolder(run.folder, folder),
+    ),
+  );
+}
+
+/** Disposes the sessions of, and removes, the given runs whose folder slot still
+ *  holds them (a run started since keeps its slot). Called only after a folder
+ *  delete or move succeeded, with the runs its release covered, or every run
+ *  under the folder when no release preceded it. */
+export async function forgetTaskRuns(runs: ActiveRun[]): Promise<void> {
+  const current = useTaskRunStore.getState().runs;
+  const gone = runs.filter(
+    (run) => current[taskFolderKey(run.folder)]?.token === run.token,
   );
   if (gone.length === 0) return;
-  for (const run of gone) stopPressed.delete(run.token);
   const disposed = Promise.all(
     gone.map((run) => disposeTerminalSession(taskPtyId(run))),
   );

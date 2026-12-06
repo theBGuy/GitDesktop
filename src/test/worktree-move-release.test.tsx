@@ -13,10 +13,8 @@ import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RenameWorktreeDialog } from "@/features/repository/WorktreesDialog";
-import {
-  forgetFolder,
-  releaseFolder,
-} from "@/features/terminal/session-shells";
+import type { FolderRelease } from "@/features/terminal/session-shells";
+import { releaseFolder } from "@/features/terminal/session-shells";
 import { useMoveUserWorktree } from "@/lib/git/queries";
 import { moveUserWorktree, type UserWorktree } from "@/lib/git/worktree";
 import type { TaskDef } from "@/lib/scripts/types";
@@ -29,14 +27,23 @@ import {
   isWorktreePromoting,
   WORKTREE_PROMOTING_MESSAGE,
 } from "@/lib/stores/worktree-removal";
+import { forgetSpy, holdHandle, releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
+// `isWindows` is read once at import, and jsdom's empty platform reads as
+// neither: these cases spell Windows folders with backslashes.
+vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
+  get isWindows() {
+    return true;
+  },
+}));
 vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
   ...(await importOriginal<
     typeof import("@/features/terminal/session-shells")
   >()),
   releaseFolder: vi.fn(async () => undefined),
-  forgetFolder: vi.fn(async () => undefined),
+  holdFolder: vi.fn(async (f: string) => holdHandle(f)),
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
@@ -139,8 +146,8 @@ const ANY_LINE = /is still running in this worktree/;
 
 beforeEach(() => {
   unmockedCommands.length = 0;
-  vi.mocked(releaseFolder).mockImplementation(async () => undefined);
-  vi.mocked(forgetFolder).mockImplementation(async () => undefined);
+  vi.mocked(releaseFolder).mockImplementation(async (f) => releaseHandle(f));
+  forgetSpy.mockImplementation(async () => undefined);
   vi.mocked(moveUserWorktree).mockImplementation(async () => undefined);
   vi.mocked(isWorktreePromoting).mockImplementation(() => false);
 });
@@ -162,7 +169,7 @@ describe("useMoveUserWorktree stops what runs inside before the move", () => {
   };
 
   it("awaits the release, then moves, then forgets the OLD folder once", async () => {
-    const release = deferred<void>();
+    const release = deferred<FolderRelease>();
     const move = deferred<void>();
     vi.mocked(releaseFolder).mockImplementation(() => release.promise);
     vi.mocked(moveUserWorktree).mockImplementation(() => move.promise);
@@ -175,19 +182,19 @@ describe("useMoveUserWorktree stops what runs inside before the move", () => {
     await waitFor(() => expect(releaseFolder).toHaveBeenCalledWith(WT));
     expect(moveUserWorktree).not.toHaveBeenCalled();
 
-    await act(async () => release.resolve());
+    await act(async () => release.resolve(releaseHandle(WT)));
     await waitFor(() =>
       expect(moveUserWorktree).toHaveBeenCalledWith(REPO, WT, NEW_WT),
     );
-    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(forgetSpy).not.toHaveBeenCalled();
 
     await act(async () => {
       move.resolve();
       await done;
     });
-    expect(forgetFolder).toHaveBeenCalledTimes(1);
-    expect(forgetFolder).toHaveBeenCalledWith(WT);
-    expect(forgetFolder).not.toHaveBeenCalledWith(NEW_WT);
+    expect(forgetSpy).toHaveBeenCalledTimes(1);
+    expect(forgetSpy).toHaveBeenCalledWith(WT);
+    expect(forgetSpy).not.toHaveBeenCalledWith(NEW_WT);
     expect(releaseFolder).toHaveBeenCalledTimes(1);
   });
 
@@ -201,7 +208,7 @@ describe("useMoveUserWorktree stops what runs inside before the move", () => {
       ).rejects.toBe(boom);
     });
     expect(moveUserWorktree).not.toHaveBeenCalled();
-    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(forgetSpy).not.toHaveBeenCalled();
   });
 
   it("a rejected move forgets nothing", async () => {
@@ -214,7 +221,7 @@ describe("useMoveUserWorktree stops what runs inside before the move", () => {
       ).rejects.toBe(refused);
     });
     expect(releaseFolder).toHaveBeenCalledTimes(1);
-    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(forgetSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -267,7 +274,7 @@ describe("RenameWorktreeDialog names each task the rename stops", () => {
     const user = userEvent.setup();
     seed(run("build", WT));
     const order: string[] = [];
-    const release = deferred<void>();
+    const release = deferred<FolderRelease>();
     const move = deferred<void>();
     vi.mocked(releaseFolder).mockImplementation((f) => {
       order.push(`release:${f}`);
@@ -286,7 +293,7 @@ describe("RenameWorktreeDialog names each task the rename stops", () => {
     await waitFor(() => expect(order).toEqual([`release:${WT}`]));
     expect(screen.getByRole("button", { name: /Rename$/ })).toBeDisabled();
 
-    await act(async () => release.resolve());
+    await act(async () => release.resolve(releaseHandle(WT)));
     await waitFor(() =>
       expect(order).toEqual([`release:${WT}`, `move:${WT}->${NEW_WT}`]),
     );
@@ -296,13 +303,13 @@ describe("RenameWorktreeDialog names each task the rename stops", () => {
     await act(async () => move.resolve());
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(toast.success).toHaveBeenCalledWith("Renamed to feat-new");
-    expect(forgetFolder).toHaveBeenCalledWith(WT);
+    expect(forgetSpy).toHaveBeenCalledWith(WT);
   });
 
   it("a second Enter while the release runs starts no second rename", async () => {
     const user = userEvent.setup();
     seed(run("build", WT));
-    const release = deferred<void>();
+    const release = deferred<FolderRelease>();
     vi.mocked(releaseFolder).mockImplementation(() => release.promise);
     renderRename();
     const input = await screen.findByLabelText("Folder name");
@@ -314,7 +321,7 @@ describe("RenameWorktreeDialog names each task the rename stops", () => {
     expect(releaseFolder).toHaveBeenCalledTimes(1);
     expect(moveUserWorktree).not.toHaveBeenCalled();
 
-    await act(async () => release.resolve());
+    await act(async () => release.resolve(releaseHandle(WT)));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(releaseFolder).toHaveBeenCalledTimes(1);
     expect(moveUserWorktree).toHaveBeenCalledTimes(1);
@@ -323,7 +330,7 @@ describe("RenameWorktreeDialog names each task the rename stops", () => {
 
   it("two submits in one task, before the pending render lands, start one rename", async () => {
     const user = userEvent.setup();
-    const release = deferred<void>();
+    const release = deferred<FolderRelease>();
     vi.mocked(releaseFolder).mockImplementation(() => release.promise);
     renderRename();
     const input = await screen.findByLabelText("Folder name");
@@ -336,7 +343,7 @@ describe("RenameWorktreeDialog names each task the rename stops", () => {
       fireEvent.submit(form);
     });
 
-    await act(async () => release.resolve());
+    await act(async () => release.resolve(releaseHandle(WT)));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(releaseFolder).toHaveBeenCalledTimes(1);
     expect(moveUserWorktree).toHaveBeenCalledTimes(1);
@@ -353,7 +360,7 @@ describe("RenameWorktreeDialog names each task the rename stops", () => {
 
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
     expect(moveUserWorktree).not.toHaveBeenCalled();
-    expect(forgetFolder).not.toHaveBeenCalled();
+    expect(forgetSpy).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.getByText("Rename worktree")).toBeInTheDocument();
     expect(screen.getByText(moveLine("build"))).toBeInTheDocument();

@@ -4,23 +4,35 @@
 // a session starts only from the registry, the task store, or the agent-shell
 // module (allowed, not required). A view that opened a PTY, or started a
 // session, from an effect would re-run a process in whatever folder it mounted
-// in; this scan fails it.
+// in; this scan fails it. The backend's close of every PTY has one frontend
+// home too, the registry, so no other module bypasses its page-load latch or
+// its read of what was running. A task run's close has one owner too: the
+// task store calls the registry's stop in exactly one place (its `stopRun`),
+// so no second path restores the run or toasts its failure.
 //
 // CONTRACT. It reads masked source (comments and string text blanked) under
 // src/, src/test/ excluded, and runs nothing. It keys on the identifier
 // `ptyOpen`, so an aliased import or a bare reference outside the two files
-// fails too; it matches the backend command only as a quoted literal, so a
-// command name assembled at run time, or a call reached through a computed
-// property or re-export under another name, is out of its sight. A session
-// start is matched in call form (`startTerminalSession(`), so a start passed
-// around by reference is out of its sight too.
+// fails too. It matches the backend command against every string-literal chunk
+// the mask yields, a quoted string or a static chunk of a template literal, so
+// `pty_open${x}` is reported, while a comment or JSX text citing it passes. A
+// name assembled from pieces none of which is the whole name, or a call
+// reached through a computed property or re-export under another name, is out
+// of its sight. A session start is matched in call form
+// (`startTerminalSession(`), so a start passed around by reference is out of
+// its sight too. The `pty_close_all` command is matched the same way as
+// `pty_open`, as a whole string literal anywhere but the registry, with the
+// same blind spots. The task store's stop is counted in
+// call form (`stopTerminalSession(`) through the same mask and must appear
+// exactly once there; a stop passed around by reference, or reached under
+// another name, is out of its sight.
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { maskNonCode } from "./lib/ts-mask.mjs";
+import { literalStrings, maskNonCode } from "./lib/ts-mask.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -34,8 +46,11 @@ const START_FILES = new Set([
 ]);
 
 const OPEN_IDENT = /(?<![\w$])ptyOpen(?![\w$])/;
-const OPEN_COMMAND = /(["'`])pty_open\1/;
+const OPEN_COMMAND = "pty_open";
+const CLOSE_ALL_COMMAND = "pty_close_all";
 const START_CALL = /(?<![\w$])startTerminalSession\s*\(/;
+const TASK_STORE = "src/lib/stores/taskRun.ts";
+const STOP_CALL = /(?<![\w$])stopTerminalSession\s*\(/g;
 
 /** Every .ts / .tsx file under src/ but src/test/, repo-relative with "/". */
 function corpus() {
@@ -54,7 +69,7 @@ function scan(files) {
   const paths = Object.keys(files).sort();
   if (paths.length === 0) return ["no source files scanned"];
   const out = [];
-  for (const rel of OPEN_FILES) {
+  for (const rel of [...OPEN_FILES, TASK_STORE]) {
     if (!(rel in files)) out.push(`${rel}: missing from the scan`);
   }
   for (const rel of paths) {
@@ -66,11 +81,21 @@ function scan(files) {
     } else if (!OPEN_FILES.has(rel) && namesOpen) {
       out.push(`${rel}: names ptyOpen`);
     }
-    if (rel !== OPEN_DECL && OPEN_COMMAND.test(text)) {
+    const literals = literalStrings(text, masked);
+    if (rel !== OPEN_DECL && literals.includes(OPEN_COMMAND)) {
       out.push(`${rel}: names the pty_open command`);
+    }
+    if (rel !== OPEN_CALLER && literals.includes(CLOSE_ALL_COMMAND)) {
+      out.push(`${rel}: names the pty_close_all command`);
     }
     if (!START_FILES.has(rel) && START_CALL.test(masked)) {
       out.push(`${rel}: calls startTerminalSession`);
+    }
+    if (rel === TASK_STORE) {
+      const stops = masked.match(STOP_CALL)?.length ?? 0;
+      if (stops !== 1) {
+        out.push(`${rel}: calls stopTerminalSession ${stops} times, not once`);
+      }
     }
   }
   return out;
@@ -79,7 +104,7 @@ function scan(files) {
 const files = corpus();
 const VIEW = "src/features/scripts/TaskRunView.tsx";
 
-test("only the session registry opens a PTY, and only the store starts a session", () => {
+test("only the session registry opens a PTY or closes them all; only the registry, task store and agent-shell module start a session", () => {
   assert.ok(Object.keys(files).length > 100, "the scan read src/");
   assert.ok(VIEW in files, `${VIEW} is in the scan`);
   assert.deepEqual(scan(files), []);
@@ -102,14 +127,55 @@ test("a startTerminalSession call appended to a view is reported (in-memory muta
 });
 
 test("the command literal outside pty.ts is reported, a comment citing it is not", () => {
-  const quoted = {
+  for (const call of [
+    `invoke("pty_open", { id: "x" });`,
+    "invoke('pty_open', { id: 'x' });",
+    "invoke(`pty_open`, { id: `x` });",
+    // A static chunk of an interpolated template counts: the guard fails closed.
+    "invoke(`pty_open${suffix}`, { id: `x` });",
+  ]) {
+    const quoted = { ...files, [VIEW]: `${files[VIEW]}\n${call}\n` };
+    assert.deepEqual(scan(quoted), [`${VIEW}: names the pty_open command`]);
+  }
+  for (const comment of [
+    `// "pty_open" is the backend's open`,
+    `/* invoke("pty_open") lives in pty.ts */`,
+  ]) {
+    const cited = { ...files, [VIEW]: `${files[VIEW]}\n${comment}\n` };
+    assert.deepEqual(scan(cited), []);
+  }
+});
+
+const INSTALL = "src/features/updates/install.ts";
+
+test("the close-all command literal outside the registry is reported, a comment citing it is not (in-memory mutation)", () => {
+  assert.ok(INSTALL in files, `${INSTALL} is in the scan`);
+  const mutated = {
     ...files,
-    [VIEW]: `${files[VIEW]}\nconst cmd = "pty_open";\n`,
+    [INSTALL]: `${files[INSTALL]}\nawait invoke<void>("pty_close_all");\n`,
   };
-  assert.deepEqual(scan(quoted), [`${VIEW}: names the pty_open command`]);
+  assert.deepEqual(scan(mutated), [
+    `${INSTALL}: names the pty_close_all command`,
+  ]);
   const cited = {
     ...files,
-    [VIEW]: `${files[VIEW]}\n// pty_open is the backend's open\n`,
+    [INSTALL]: `${files[INSTALL]}\n// "pty_close_all" lives in the registry\n`,
+  };
+  assert.deepEqual(scan(cited), []);
+});
+
+test("a second stopTerminalSession call in the task store is reported, a comment citing it is not (in-memory mutation)", () => {
+  assert.ok(TASK_STORE in files, `${TASK_STORE} is in the scan`);
+  const mutated = {
+    ...files,
+    [TASK_STORE]: `${files[TASK_STORE]}\nvoid stopTerminalSession(taskPtyId(run));\n`,
+  };
+  assert.deepEqual(scan(mutated), [
+    `${TASK_STORE}: calls stopTerminalSession 2 times, not once`,
+  ]);
+  const cited = {
+    ...files,
+    [TASK_STORE]: `${files[TASK_STORE]}\n// stopTerminalSession(id) belongs to stopRun\n`,
   };
   assert.deepEqual(scan(cited), []);
 });
@@ -118,4 +184,6 @@ test("fails closed on an empty corpus or a missing expected file", () => {
   assert.deepEqual(scan({}), ["no source files scanned"]);
   const { [OPEN_CALLER]: _gone, ...rest } = files;
   assert.deepEqual(scan(rest), [`${OPEN_CALLER}: missing from the scan`]);
+  const { [TASK_STORE]: _store, ...noStore } = files;
+  assert.deepEqual(scan(noStore), [`${TASK_STORE}: missing from the scan`]);
 });

@@ -9,16 +9,28 @@ import {
 import userEvent from "@testing-library/user-event";
 import { Activity, createElement, StrictMode } from "react";
 import { toast } from "sonner";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { TaskRunConfirm } from "@/features/scripts/TaskRunConfirm";
 import { TaskRunView } from "@/features/scripts/TaskRunView";
-import { disposeTerminalSessionsUnder } from "@/features/terminal/sessions";
+import {
+  closeLeftoverTerminals as closeLeftoverTerminalsForTests,
+  disposeTerminalSessionsUnder,
+} from "@/features/terminal/sessions";
 import type { PtyEvent } from "@/lib/pty";
 import type { TaskDef } from "@/lib/scripts/types";
 import {
   type ActiveRun,
   forgetTaskRunsUnder,
   runForFolder,
+  taskFolderKey,
   taskPtyId,
   useTaskRunStore,
 } from "@/lib/stores/taskRun";
@@ -73,6 +85,15 @@ const h = vi.hoisted(() => {
   };
 });
 
+vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tauri/invoke")>();
+  return {
+    ...actual,
+    invoke: vi.fn((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "pty_close_all" ? Promise.resolve() : actual.invoke(cmd, args),
+    ),
+  };
+});
 vi.mock("@/lib/pty", () => h.pty);
 vi.mock("@xterm/xterm", () => ({ Terminal: h.FakeTerminal }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: h.FakeFit }));
@@ -172,6 +193,10 @@ afterEach(async () => {
   expect(unmockedCommands).toEqual([]);
 });
 
+// The registry's first open waits on the page-load close-all; settle it once
+// so every open below is sent in the step that starts it.
+beforeAll(() => closeLeftoverTerminalsForTests());
+
 describe("TaskRunView", () => {
   it("shows the open folder's run, and its controls act on that run", async () => {
     const { container } = render(pane());
@@ -182,12 +207,19 @@ describe("TaskRunView", () => {
     await waitFor(() =>
       expect(h.pty.ptyClose).toHaveBeenCalledWith(taskPtyId(run)),
     );
+    // The close's settle reads Stopped; the exit that follows changes nothing.
+    await waitFor(() => expect(screen.getByText("Stopped")).toBeTruthy());
     exitEvent(run, null);
     expect(screen.getByText("Stopped")).toBeTruthy();
 
+    // A rerun starts once the previous run's close settled.
     fireEvent.click(screen.getByRole("button", { name: "Rerun" }));
+    await waitFor(() =>
+      expect(runForFolder(useTaskRunStore.getState(), A)?.token).not.toBe(
+        run.token,
+      ),
+    );
     const again = runForFolder(useTaskRunStore.getState(), A);
-    expect(again?.token).not.toBe(run.token);
     expect(h.pty.ptyOpen.mock.lastCall?.[1].cwd).toBe(A);
     await waitFor(() =>
       expect(container.querySelectorAll(".xterm")).toHaveLength(1),
@@ -195,8 +227,27 @@ describe("TaskRunView", () => {
 
     exitEvent(again as ActiveRun, 0);
     fireEvent.click(screen.getByRole("button", { name: "Clear the run" }));
-    expect(screen.getByText(EMPTY)).toBeTruthy();
+    // Clear removes the run once its close settled.
+    await waitFor(() => expect(screen.getByText(EMPTY)).toBeTruthy());
     expect(runForFolder(useTaskRunStore.getState(), A)).toBeNull();
+  });
+
+  it("a Clear whose close fails keeps the run on screen with Clear usable", async () => {
+    const error = vi.spyOn(toast, "error");
+    const { container } = render(pane());
+    const run = await startIn(A, task("build"));
+    await shownTerminal(container);
+    exitEvent(run, 0);
+    h.pty.ptyClose.mockRejectedValueOnce({ kind: "io", message: "no" });
+    fireEvent.click(screen.getByRole("button", { name: "Clear the run" }));
+    await waitFor(() => expect(error).toHaveBeenCalledTimes(1));
+    expect(error.mock.calls[0][0]).toBe("Couldn't stop “build”");
+    expect(runForFolder(useTaskRunStore.getState(), A)?.token).toBe(run.token);
+    expect(container.querySelector(".xterm")).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear the run" }));
+    await waitFor(() => expect(screen.getByText(EMPTY)).toBeTruthy());
+    expect(h.pty.ptyClose).toHaveBeenCalledTimes(2);
+    error.mockRestore();
   });
 
   it("a run keeps going across a repository switch and a close to Welcome", async () => {
@@ -259,6 +310,68 @@ describe("TaskRunView", () => {
     await waitFor(() => expect(next.focus).toHaveBeenCalledTimes(1));
     expect(term.focus).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    ["Stop", null],
+    ["Rerun", 0],
+  ])(
+    "%s drawn for one run never acts on a newer run in its folder",
+    async (label, code) => {
+      const { container } = render(pane());
+      const run = await startIn(A);
+      await shownTerminal(container);
+      if (code !== null) exitEvent(run, code);
+      const button = screen.getByRole("button", { name: label });
+      const shown = runForFolder(useTaskRunStore.getState(), A) as ActiveRun;
+      const newer: ActiveRun = { ...shown, token: shown.token + 1000 };
+      const opens = h.pty.ptyOpen.mock.calls.length;
+      // One step: the store moves on and the press lands before the pane re-renders.
+      act(() => {
+        useTaskRunStore.setState((s) => ({
+          runs: { ...s.runs, [taskFolderKey(A)]: newer },
+        }));
+        fireEvent.click(button);
+      });
+      expect(runForFolder(useTaskRunStore.getState(), A)).toBe(newer);
+      expect(h.pty.ptyOpen).toHaveBeenCalledTimes(opens);
+      expect(h.pty.ptyClose).not.toHaveBeenCalled();
+      // Drawn for the newer run, the same control acts once its close settled.
+      if (code !== null) {
+        fireEvent.click(screen.getByRole("button", { name: label }));
+        await waitFor(() =>
+          expect(runForFolder(useTaskRunStore.getState(), A)?.token).not.toBe(
+            newer.token,
+          ),
+        );
+        expect(h.pty.ptyOpen).toHaveBeenCalledTimes(opens + 1);
+      }
+    },
+  );
+
+  it("Clear drawn for one run never clears a newer run in its folder", async () => {
+    const { container } = render(pane());
+    const run = await startIn(A);
+    await shownTerminal(container);
+    exitEvent(run, 0);
+    const button = screen.getByRole("button", { name: "Clear the run" });
+    const shown = runForFolder(useTaskRunStore.getState(), A) as ActiveRun;
+    const newer: ActiveRun = { ...shown, token: shown.token + 1000 };
+    const closes = h.pty.ptyClose.mock.calls.length;
+    // One step: the store moves on and the press lands before the pane re-renders.
+    act(() => {
+      useTaskRunStore.setState((s) => ({
+        runs: { ...s.runs, [taskFolderKey(A)]: newer },
+      }));
+      fireEvent.click(button);
+    });
+    expect(runForFolder(useTaskRunStore.getState(), A)).toBe(newer);
+    expect(h.pty.ptyClose).toHaveBeenCalledTimes(closes);
+    // Drawn for the newer run, the same control clears it.
+    fireEvent.click(screen.getByRole("button", { name: "Clear the run" }));
+    await waitFor(() =>
+      expect(runForFolder(useTaskRunStore.getState(), A)).toBeNull(),
+    );
+  });
 });
 
 describe("TaskRunView's Stop while it stops", () => {
@@ -297,7 +410,7 @@ describe("TaskRunView's Stop while it stops", () => {
     ["before", true],
     ["after", false],
   ])(
-    "holds Stop as Stopping…, then the same element reads Rerun with focus (exit %s the close resolves)",
+    "holds Stop as Stopping… until the close resolves, then the same element reads Rerun with focus (exit %s it)",
     async (_n, early) => {
       const { container } = render(pane());
       const run = await startIn(A);
@@ -323,12 +436,13 @@ describe("TaskRunView's Stop while it stops", () => {
       await userEvent.click(stop);
       await waitFor(() => expect(h.pty.ptyClose).toHaveBeenCalledTimes(1));
 
-      if (early) exitEvent(run, null);
-      await close.resolve();
-      if (!early) {
-        expect(action("Stopping…")).toBe(stop);
+      if (early) {
         exitEvent(run, null);
+        expect(action("Stopping…")).toBe(stop);
       }
+      await close.resolve();
+      expect(action("Rerun")).toBe(stop);
+      if (!early) exitEvent(run, null);
 
       expect(action("Rerun")).toBe(stop);
       expect(document.activeElement).toBe(stop);
@@ -352,12 +466,12 @@ describe("TaskRunView's Stop while it stops", () => {
 
   it("shows a Stop pressed in the dock as Stopping…", async () => {
     const { container } = render(pane());
-    await startIn(A);
+    const run = await startIn(A);
     await shownTerminal(container);
     const close = heldPtyClose();
     const stop = action("Stop");
     act(() => {
-      void useTaskRunStore.getState().stop(A);
+      void useTaskRunStore.getState().stop(A, run.token);
     });
     expect(action("Stopping…")).toBe(stop);
     await close.resolve();
@@ -392,6 +506,8 @@ describe("TaskRunConfirm", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Stop & run" }));
     expect(screen.queryByText(/Stops “Gamma”/)).toBeNull();
+    // The new run starts once the replaced run's close has resolved.
+    await act(() => new Promise((r) => setTimeout(r, 0)));
     const state = useTaskRunStore.getState();
     expect(runForFolder(state, B)?.task.name).toBe("Gamma");
     expect(runForFolder(state, A)?.task.name).toBe("Alpha");

@@ -1,6 +1,8 @@
 import type { FitAddon } from "@xterm/addon-fit";
 import type { ITerminalOptions, Terminal as XTerm } from "@xterm/xterm";
+import { toast } from "sonner";
 import { folderKey } from "@/lib/git/worktree-default-path";
+import { isWindows } from "@/lib/hotkeys/binding";
 import {
   type PtyEvent,
   type PtyOpts,
@@ -9,7 +11,7 @@ import {
   ptyResize,
   ptyWrite,
 } from "@/lib/pty";
-import { errorMessage } from "@/lib/tauri/invoke";
+import { errorMessage, invoke } from "@/lib/tauri/invoke";
 
 /**
  * The terminal session registry: each process, its output channel, its xterm
@@ -22,10 +24,12 @@ import { errorMessage } from "@/lib/tauri/invoke";
 /** What a session runs, minus the grid size (the registry supplies it). */
 export type TerminalStartOpts = Omit<PtyOpts, "cols" | "rows">;
 
-/** How a stop ended: `ok` once the backend tore the process down or there was
- *  nothing to close; otherwise the close's rejection, which every caller joined
- *  to that close receives. The exit event can land after an `ok`, so "still
- *  running" is never read as a failure. */
+/** How a stop ended: `ok` once the backend's teardown finished in time (its
+ *  close resolved) or the session's open was never sent; otherwise the close's
+ *  rejection, a missed deadline included, which every caller joined to that
+ *  close receives. A resolved close is the only witness that the process is
+ *  gone: the exit event can land before a teardown that then fails, or after an
+ *  `ok`, so neither "exited" nor "still running" is read as a result. */
 export type StopResult = { ok: true } | { ok: false; error: unknown };
 
 const STOPPED: StopResult = { ok: true };
@@ -49,12 +53,18 @@ interface Session {
   onExit?: (code: number | null) => void;
   /** The grid sent in the open; the xterm instance starts at it too. */
   grid: Grid;
+  /** Display state: "exited" can sit over a live process whose teardown
+   *  failed after its reader ended, so no close is gated on it. */
   status: "running" | "exited";
   disposing: boolean;
-  /** Settles (never rejects) once `ptyOpen` has settled. */
+  /** Set once `ptyOpen` is sent; a session never sent has nothing to close. */
+  sent: boolean;
+  /** Settles (never rejects) once `ptyOpen` has settled, or once the open
+   *  gate decided it is never sent. */
   opened: Promise<void>;
-  /** The one close: in flight, or resolved (kept, so later closes issue
-   *  nothing). A rejected close is cleared so the next one may try again. */
+  /** The one close, whatever the status: in flight, or resolved (kept, so
+   *  later closes issue nothing). A rejected close is cleared so the next one
+   *  sends `ptyClose` again. */
   close: Promise<StopResult> | null;
   /** Resolves once a dispose's close settled and the id is forgotten. */
   disposed: Promise<void> | null;
@@ -136,14 +146,86 @@ function onEvent(s: Session, e: PtyEvent): void {
   if (e.type === "output") {
     write(s, decodeBase64(e.data));
   } else {
-    const code = e.code != null ? ` (code ${e.code})` : "";
-    finish(s, `\r\n\x1b[2m[process exited${code}]\x1b[0m\r\n`, e.code);
+    finish(s, exitLine(e.code), e.code);
   }
 }
 
-/** The registry's only call to the backend's open. */
+/** The backend's close of every PTY it holds; this module is its one caller. */
+const closeAllPtys = () => invoke<void>("pty_close_all");
+
+let leftoversClosed = false;
+let leftoversClose: Promise<StopResult> | null = null;
+
+/** Closes every PTY the backend still holds, latched only on success: a
+ *  reloaded page can neither show nor stop the processes an earlier page
+ *  started (their output channels went with it). Callers during an attempt
+ *  join it; a failed attempt logs, is cleared, and the next caller retries.
+ *  No open of this page is sent before a success, so a retry can only reach
+ *  leftovers. Never rejects. */
+export function closeLeftoverTerminals(): Promise<StopResult> {
+  if (leftoversClosed) return Promise.resolve(STOPPED);
+  if (leftoversClose) return leftoversClose;
+  const attempt: Promise<StopResult> = closeAllPtys().then(
+    () => {
+      leftoversClosed = true;
+      return STOPPED;
+    },
+    (error: unknown) => {
+      if (leftoversClose === attempt) leftoversClose = null;
+      console.warn(
+        `Couldn't close terminals left from before the app reloaded: ${errorMessage(error)}`,
+      );
+      return { ok: false, error };
+    },
+  );
+  leftoversClose = attempt;
+  return attempt;
+}
+
+/** Set while an update install holds new opens; see `holdTerminalOpens`. */
+let openHold: Promise<void> | null = null;
+/** Opens sent to the backend and not settled yet. */
+const opensInFlight = new Set<Promise<void>>();
+
+/** Resolves once nothing holds a new open back (with the page-load close's
+ *  failure when its one attempt for this caller failed), or null when nothing
+ *  does. */
+function openGate(): Promise<StopResult> | null {
+  if (!leftoversClosed)
+    return closeLeftoverTerminals().then((r) =>
+      r.ok ? (openGate() ?? STOPPED) : r,
+    );
+  return openHold ? openHold.then(() => openGate() ?? STOPPED) : null;
+}
+
+/** The registry's only call path to the backend's open: waits on the gate,
+ *  and a session stopped or disposed while it waited, or whose page-load close
+ *  failed, never opens. */
 function openProcess(s: Session): void {
-  s.opened = ptyOpen(s.id, { ...s.opts, ...s.grid }, (e) => onEvent(s, e)).then(
+  const gate = openGate();
+  s.opened = gate
+    ? gate.then((r) => {
+        if (s.close || s.disposing) finish(s, exitLine(null), null);
+        else if (!r.ok) finish(s, startBlockedLine(r.error), null);
+        else return sendOpen(s);
+      })
+    : sendOpen(s);
+}
+
+function exitLine(code: number | null): string {
+  const shown = code != null ? ` (code ${code})` : "";
+  return `\r\n\x1b[2m[process exited${shown}]\x1b[0m\r\n`;
+}
+
+function startBlockedLine(error: unknown): string {
+  return `\r\n\x1b[31mCouldn't start: terminals from before the app reloaded are still running and didn't stop. Start again to retry, or quit the app to stop them. ${errorMessage(error)}\x1b[0m\r\n`;
+}
+
+function sendOpen(s: Session): Promise<void> {
+  s.sent = true;
+  const opened = ptyOpen(s.id, { ...s.opts, ...s.grid }, (e) =>
+    onEvent(s, e),
+  ).then(
     () => {
       // `pty_resize` ignores an id it doesn't know yet, so a view that
       // measured before the open settled is caught up here.
@@ -159,6 +241,44 @@ function openProcess(s: Session): void {
       finish(s, `\r\n\x1b[31m${errorMessage(err)}\x1b[0m\r\n`, null);
     },
   );
+  opensInFlight.add(opened);
+  void opened.then(() => opensInFlight.delete(opened));
+  return opened;
+}
+
+/** Holds back every open not sent yet and resolves, once the opens already
+ *  sent have settled, with the release that lets the held ones go. An update
+ *  install takes it before closing every PTY, so no open lands after the close;
+ *  one install runs at a time, so holds never nest. */
+export async function holdTerminalOpens(): Promise<() => void> {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  openHold = held;
+  await Promise.all(opensInFlight);
+  return () => {
+    if (openHold === held) openHold = null;
+    release();
+  };
+}
+
+/** Closes every PTY the backend holds, independent of the page-load latch (an
+ *  update install's close before it exits). `wasRunning` is read before the
+ *  close: whether a session whose open was sent still read running. Never
+ *  rejects. */
+export async function closeAllTerminals(): Promise<
+  { ok: true; wasRunning: boolean } | { ok: false; error: unknown }
+> {
+  const wasRunning = [...sessions.values()].some(
+    (s) => s.sent && s.status === "running",
+  );
+  try {
+    await closeAllPtys();
+  } catch (error) {
+    return { ok: false, error };
+  }
+  return { ok: true, wasRunning };
 }
 
 function loadTerminal(s: Session): void {
@@ -223,14 +343,16 @@ function place(s: Session, a: Attach): void {
 
 /** Starts the process for `id` and keeps it, its channel and its output outside React.
  *  Idempotent: an id that was ever started is never started again while the registry
- *  remembers it (returns false, does nothing). `onExit` fires once (null = killed or
- *  failed to spawn). */
+ *  remembers it (returns false, does nothing). A `cwd` under a folder a release holds
+ *  is refused the same way, remembering nothing (callers toast via `refuseHeldStart`).
+ *  `onExit` fires at most once, never after a dispose began (null = killed, failed to
+ *  spawn, stopped before its open went, or blocked by a failed page-load close). */
 export function startTerminalSession(
   id: string,
   opts: TerminalStartOpts,
   onExit?: (code: number | null) => void,
 ): boolean {
-  if (sessions.has(id)) return false;
+  if (sessions.has(id) || folderHeld(opts.cwd)) return false;
   const s: Session = {
     id,
     opts,
@@ -238,6 +360,7 @@ export function startTerminalSession(
     grid: { ...(lastGrid[opts.kind] ?? DEFAULT_GRID) },
     status: "running",
     disposing: false,
+    sent: false,
     opened: Promise.resolve(),
     close: null,
     disposed: null,
@@ -277,14 +400,17 @@ export function attachTerminalSession(
 }
 
 /** Issues the session's one close after its open settled, or joins the close
- *  already issued; an exited session with none issued has nothing to close. */
+ *  already issued, whatever the session's status: only a session whose open
+ *  was never sent resolves without `ptyClose`. */
 function closeOnce(s: Session): Promise<StopResult> {
   if (s.close) return s.close;
-  if (s.status !== "running") return Promise.resolve(STOPPED);
   const close: Promise<StopResult> = s.opened
-    .then(() => ptyClose(s.id))
+    .then(() => (s.sent ? ptyClose(s.id) : undefined))
     .then(
-      () => STOPPED,
+      () => {
+        if (s.disposing) forget(s);
+        return STOPPED;
+      },
       (error: unknown) => {
         if (s.close === close) s.close = null;
         return { ok: false, error };
@@ -295,14 +421,24 @@ function closeOnce(s: Session): Promise<StopResult> {
 }
 
 /** Kills the process and resolves once the backend has torn it down (`ptyClose`);
- *  the output stays for a later attach. No-op when not running. A stop or dispose
- *  arriving while a close is in flight joins it: one `ptyClose` per close. */
+ *  the output stays for a later attach. An exited session is closed too (its exit
+ *  can precede a failed teardown); a resolved close is kept, so later stops issue
+ *  nothing. A stop or dispose arriving while a close is in flight joins it: one
+ *  `ptyClose` per close. */
 export function stopTerminalSession(id: string): Promise<StopResult> {
   const s = sessions.get(id);
   return s ? closeOnce(s) : Promise.resolve(STOPPED);
 }
 
-/** Stops it if running, disposes the terminal, and forgets `id`. */
+function forget(s: Session): void {
+  if (sessions.get(s.id) === s) sessions.delete(s.id);
+}
+
+/** Disposes the terminal at once (no attach, output or exit lands after), closes
+ *  the process whatever its status (`closeOnce`), and forgets `id` once that close
+ *  succeeds. A failed close keeps the id remembered with its process and no
+ *  view, so a later stop, dispose or folder release retries the close and
+ *  forgets it then. */
 export function disposeTerminalSession(id: string): Promise<void> {
   const s = sessions.get(id);
   if (!s) return Promise.resolve();
@@ -320,15 +456,59 @@ export function disposeTerminalSession(id: string): Promise<void> {
     s.term = null;
     s.fit = null;
   }
-  const disposed = closeOnce(s).then(() => {
-    if (sessions.get(id) === s) sessions.delete(id);
+  const disposed: Promise<void> = closeOnce(s).then((result) => {
+    if (result.ok) forget(s);
+    else if (s.disposed === disposed) s.disposed = null;
   });
   s.disposed = disposed;
   return disposed;
 }
 
-/** Disposes every session whose cwd is `folder` or inside it (`isPathUnderFolder`), resolving
- *  once every process is gone. */
+/** Ids of every remembered session whose cwd is `folder` or inside it. */
+export function terminalSessionsUnder(folder: string): string[] {
+  return [...sessions.values()]
+    .filter((s) => isPathUnderFolder(s.opts.cwd, folder))
+    .map((s) => s.id);
+}
+
+/** Folders a removal or move is releasing, each held once per release. */
+const heldFolders: string[] = [];
+
+/** Holds starts under `folder` until the returned release runs (idempotent). */
+export function holdFolderStarts(folder: string): () => void {
+  heldFolders.push(folder);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    heldFolders.splice(heldFolders.indexOf(folder), 1);
+  };
+}
+
+/** Whether a release holds starts in `cwd`: a process started there could hold
+ *  the folder or run on through its removal. */
+function folderHeld(cwd: string): boolean {
+  return heldFolders.some((folder) => isPathUnderFolder(cwd, folder));
+}
+
+/** Refuses, with a toast naming `label` (quoted already, or a phrase such as
+ *  "the terminal") after `verb`, a start in `cwd` while a release covers it;
+ *  the registry's own start refuses the same cwd silently. */
+export function refuseHeldStart(
+  cwd: string,
+  label: string,
+  verb = "run",
+): boolean {
+  if (!folderHeld(cwd)) return false;
+  toast.error(
+    `Can't ${verb} ${label} while its folder is being removed or moved.`,
+  );
+  return true;
+}
+
+/** Disposes every session whose cwd is `folder` or inside it (`isPathUnderFolder`), picked
+ *  when called; resolves once every close settled, a failed one leaving its id remembered
+ *  (`disposeTerminalSession`). */
 export function disposeTerminalSessionsUnder(folder: string): Promise<void> {
   const ids = [...sessions.values()]
     .filter((s) => isPathUnderFolder(s.opts.cwd, folder))
@@ -346,17 +526,22 @@ export function requestTerminalFocus(id: string): void {
 }
 
 /** Comparison key for a checkout folder: `normPath` with trailing separators dropped,
- *  the worktree dialogs' one folder key. Never shown, stored or handed to git.
- *  `isPathUnderFolder` compares two of these: equal, or the path's key starts with the
- *  folder's key plus "/". */
+ *  the worktree dialogs' one folder key. Never shown, stored or handed to git. */
 export { folderKey };
 
-/** THE containment predicate (single definition; every "inside this folder" check imports
- *  it): true when `path` is `folder` or inside it, compared through the repo's `normPath`
- *  (which lower-cases on every platform: two folders differing only in case share a slot on
- *  a case-sensitive filesystem, an accepted edge). */
+/** A containment key: `\` separates only on Windows (elsewhere it is part of a name),
+ *  and case folds on every platform, so two folders differing only in case share a
+ *  slot on a case-sensitive filesystem (an accepted edge). */
+function containmentKey(p: string): string {
+  return (isWindows ? p.replace(/\\/g, "/") : p)
+    .toLowerCase()
+    .replace(/\/+$/, "");
+}
+
+/** The one containment predicate for task-run and terminal folder checks: true when
+ *  `path` is `folder` or inside it, by `containmentKey`. */
 export function isPathUnderFolder(path: string, folder: string): boolean {
-  const p = folderKey(path);
-  const f = folderKey(folder);
+  const p = containmentKey(path);
+  const f = containmentKey(folder);
   return p === f || p.startsWith(`${f}/`);
 }

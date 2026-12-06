@@ -41,6 +41,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Spinner } from "@/components/ui/spinner";
+import { taskRowLabels } from "@/features/activity/task-row-labels";
 import { useAutomationHistoryDialog } from "@/features/automations/AutomationHistoryDialog";
 import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import {
@@ -55,7 +56,7 @@ import { validateRepo } from "@/lib/git/api";
 import { displayLogin } from "@/lib/git/bot-login";
 import { normPath } from "@/lib/git/path";
 import { repoIdentity } from "@/lib/git/repo-identity";
-import type { RemoteLens } from "@/lib/git/types";
+import type { RemoteLens, RepoInfo } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import { applyRepoLens } from "@/lib/repo-lens/queries";
@@ -89,6 +90,7 @@ import {
   useTaskRunStore,
 } from "@/lib/stores/taskRun";
 import { isRepoTab, useUiStore } from "@/lib/stores/ui";
+import { isAppError } from "@/lib/tauri/invoke";
 import { formatDuration, validEpochMs } from "@/lib/time";
 import { toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -410,6 +412,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
 
   const live = liveTasks(tasks);
   const openKey = repoPath === null ? null : taskFolderKey(repoPath);
+  const runLabels = taskRowLabels(dockRuns);
   // Reviews keep their own order; task rows follow, oldest first.
   const rows: LiveRow[] = [
     ...live.map(
@@ -420,10 +423,11 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
       }),
     ),
     ...dockRuns.map(
-      (run): LiveRow => ({
+      (run, i): LiveRow => ({
         kind: "task",
         key: `task-${taskFolderKey(run.folder)}`,
         run,
+        label: runLabels[i],
       }),
     ),
   ];
@@ -595,15 +599,27 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
       gen !== clickGen ||
       useUiStore.getState().interactionEpoch !== startEpoch ||
       !claimed();
+    const missing = () =>
+      toast.info(
+        `The folder for ${run.repoName} is missing or is no longer a Git repository, so nothing was opened.`,
+      );
     void (async () => {
-      const info = await validateRepo(run.folder).catch(() => null);
+      let info: RepoInfo;
+      try {
+        info = await validateRepo(run.folder);
+      } catch (e) {
+        if (superseded()) return;
+        // Only a folder the backend answered is no repository is gone; any
+        // other failure says what went wrong instead.
+        if (isAppError(e) && e.kind === "notARepo") missing();
+        else toastError(e);
+        return;
+      }
       if (superseded()) return;
       const key = taskFolderKey(run.folder);
       // A walk-up to an enclosing repository is not the run's folder either.
-      if (info === null || taskFolderKey(info.root) !== key) {
-        toast.info(
-          `The folder for ${run.repoName} no longer exists, so nothing was opened.`,
-        );
+      if (taskFolderKey(info.root) !== key) {
+        missing();
         return;
       }
       // The folder on screen keeps the store's own spelling, so the navigator's
@@ -763,6 +779,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
                   key={row.key}
                   rowKey={row.key}
                   run={row.run}
+                  label={row.label}
                   onScreen={taskFolderKey(row.run.folder) === openKey}
                   onOpen={openTaskRun}
                 />
@@ -872,7 +889,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
 /** One row of the In progress list: a live review or a task run. */
 type LiveRow =
   | { kind: "review"; key: string; task: ReviewTask }
-  | { kind: "task"; key: string; run: ActiveRun };
+  | { kind: "task"; key: string; run: ActiveRun; label: string };
 
 function LiveTaskRow({
   rowKey,
@@ -991,21 +1008,22 @@ function runActionKind(run: ActiveRun): RunActionKind {
   }
 }
 
-/** The row's one action button per kind; `press` is null while it is held. */
+/** The row's one action button per kind; `press` is null while it is held. Its
+ *  name carries the folder label, so same-named tasks in two folders differ. */
 const RUN_ACTION: Record<
   RunActionKind,
   {
     size: "xs" | "icon-xs";
     className?: string;
-    label: (name: string) => string;
+    label: (name: string, where: string) => string;
     reason: string | null;
     content: ReactNode;
-    press: ((folder: string) => void) | null;
+    press: ((folder: string, token: number) => void) | null;
   }
 > = {
   stop: {
     size: "xs",
-    label: (name) => `Stop “${name}”`,
+    label: (name, where) => `Stop “${name}” in ${where}`,
     reason: null,
     content: (
       <>
@@ -1013,13 +1031,13 @@ const RUN_ACTION: Record<
         <SizedLabel label={TASK_STOP_LABEL.stop} all={TASK_STOP_LABEL} />
       </>
     ),
-    press: (folder) => {
-      useTaskRunStore.getState().stop(folder).catch(toastError);
+    press: (folder, token) => {
+      useTaskRunStore.getState().stop(folder, token).catch(toastError);
     },
   },
   stopping: {
     size: "xs",
-    label: (name) => `Stopping “${name}”`,
+    label: (name, where) => `Stopping “${name}” in ${where}`,
     reason: TASK_STOP_REASON,
     content: (
       <>
@@ -1032,10 +1050,10 @@ const RUN_ACTION: Record<
   dismiss: {
     size: "icon-xs",
     className: "text-muted-foreground",
-    label: (name) => `Dismiss “${name}”`,
+    label: (name, where) => `Dismiss “${name}” in ${where}`,
     reason: null,
     content: <XIcon />,
-    press: (folder) => useTaskRunStore.getState().dismiss(folder),
+    press: (folder, token) => useTaskRunStore.getState().dismiss(folder, token),
   },
 };
 
@@ -1046,11 +1064,15 @@ const RUN_ACTION: Record<
 function TaskRunRow({
   rowKey,
   run,
+  label,
   onScreen,
   onOpen,
 }: {
   rowKey: string;
   run: ActiveRun;
+  /** The folder's label (`taskRowLabels`): every name carries it; the meta line
+   *  leaves it out while the folder is on screen. */
+  label: string;
   /** The run's folder is the repository on screen. */
   onScreen: boolean;
   onOpen: (run: ActiveRun) => void;
@@ -1067,7 +1089,7 @@ function TaskRunRow({
         <button
           type="button"
           data-row={rowKey}
-          aria-label={`Open “${name}” in ${run.repoName} on the Tasks tab`}
+          aria-label={`Open “${name}” in ${label} on the Tasks tab`}
           aria-describedby={metaId}
           onClick={() => onOpen(run)}
           onKeyDown={ignoreHeldEnter}
@@ -1093,7 +1115,7 @@ function TaskRunRow({
                 )}
                 <span className="truncate">
                   Task · {result ? result.text(run.code) : "Running"}
-                  {onScreen ? "" : ` · ${run.repoName}`}
+                  {onScreen ? "" : ` · ${label}`}
                 </span>
               </span>
               {running && (
@@ -1111,11 +1133,11 @@ function TaskRunRow({
           size={action.size}
           wrapperClassName="my-1.5 mr-1 self-start"
           className={action.className}
-          aria-label={action.label(name)}
+          aria-label={action.label(name, label)}
           disabled={action.press === null}
           reason={action.reason}
           onKeyDown={ignoreHeldEnter}
-          onClick={() => action.press?.(run.folder)}
+          onClick={() => action.press?.(run.folder, run.token)}
         >
           {action.content}
         </DisabledReasonButton>

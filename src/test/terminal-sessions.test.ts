@@ -77,6 +77,10 @@ const h = vi.hoisted(() => {
       ptyWrite: vi.fn(),
       ptyResize: vi.fn(),
     },
+    /** The page-load close-all; resolves unless a test swaps it. */
+    closeAll: vi.fn((): Promise<void> => Promise.resolve()),
+    /** The platform `isWindows` answers; jsdom's empty platform reads as neither. */
+    windows: true,
     FakeTerminal,
     FakeFit,
   };
@@ -84,7 +88,22 @@ const h = vi.hoisted(() => {
 });
 
 vi.mock("@/lib/pty", () => h.pty);
+vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tauri/invoke")>();
+  return {
+    ...actual,
+    invoke: vi.fn((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "pty_close_all" ? h.closeAll() : actual.invoke(cmd, args),
+    ),
+  };
+});
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: h.FakeFit }));
+vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
+  get isWindows() {
+    return h.windows;
+  },
+}));
 
 /** Re-registered per test: a factory's result outlives `vi.resetModules`, so
  *  only a fresh registration makes each test's first load wait on its gate. */
@@ -103,7 +122,14 @@ function mockXtermChunk() {
 type FakeTerm = InstanceType<typeof h.FakeTerminal>;
 type OnEvent = (e: PtyEvent) => void;
 
+/** A registry whose page-load close-all already settled, so an open is sent
+ *  in the step that starts it. */
 const fresh = async () => {
+  const reg = await unsettled();
+  await reg.closeLeftoverTerminals();
+  return reg;
+};
+const unsettled = async () => {
   vi.resetModules();
   return import("@/features/terminal/sessions");
 };
@@ -247,7 +273,7 @@ describe("startTerminalSession", () => {
     );
   });
 
-  it("an exited or disposing id stays remembered until its dispose settles", async () => {
+  it("an exited id stays remembered, and a disposing one until its close succeeds", async () => {
     reg.startTerminalSession("t1", opts());
     handlerOf("t1")({ type: "exit", code: 0 });
     expect(reg.startTerminalSession("t1", opts())).toBe(false);
@@ -692,11 +718,53 @@ describe("stopTerminalSession", () => {
     expect(onExit).toHaveBeenCalledWith(null);
   });
 
-  it("resolves ok without a close for an unknown or exited id", async () => {
+  it("resolves ok without a close for an unknown id", async () => {
     expect(await reg.stopTerminalSession("missing")).toEqual({ ok: true });
+    expect(h.pty.ptyClose).not.toHaveBeenCalled();
+  });
+
+  it("closes a session that exited by itself once; a later stop sends nothing", async () => {
     reg.startTerminalSession("t1", opts());
     handlerOf("t1")({ type: "exit", code: 0 });
     expect(await reg.stopTerminalSession("t1")).toEqual({ ok: true });
+    expect(h.pty.ptyClose).toHaveBeenCalledTimes(1);
+    expect(h.pty.ptyClose).toHaveBeenCalledWith("t1");
+    expect(await reg.stopTerminalSession("t1")).toEqual({ ok: true });
+    expect(h.pty.ptyClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("a close that fails after the exit event reports it, and the next stop closes again", async () => {
+    const error = { kind: "io", message: "close failed" };
+    const close = deferred();
+    h.pty.ptyClose.mockImplementationOnce(() => close.promise);
+    const onExit = vi.fn();
+    reg.startTerminalSession("t1", opts(), onExit);
+    const first = tracked(reg.stopTerminalSession("t1"));
+    await vi.waitFor(() => expect(h.pty.ptyClose).toHaveBeenCalledTimes(1));
+    handlerOf("t1")({ type: "exit", code: null });
+    expect(onExit).toHaveBeenCalledWith(null);
+    close.reject(error);
+    await vi.waitFor(() => expect(first.done).toBe(true));
+    expect(first.value).toEqual({ ok: false, error });
+    expect(await reg.stopTerminalSession("t1")).toEqual({ ok: true });
+    expect(h.pty.ptyClose).toHaveBeenCalledTimes(2);
+    expect(h.pty.ptyClose.mock.calls.map((c) => c[0])).toEqual(["t1", "t1"]);
+  });
+
+  it("a session stopped while its open is held never opens and sends no close", async () => {
+    const pageLoad = deferred();
+    h.closeAll.mockImplementationOnce(() => pageLoad.promise);
+    const reg = await unsettled();
+    const onExit = vi.fn();
+    reg.startTerminalSession("t1", opts(), onExit);
+    const stopped = tracked(reg.stopTerminalSession("t1"));
+    await settle();
+    expect(stopped.done).toBe(false);
+    pageLoad.resolve();
+    await vi.waitFor(() => expect(stopped.done).toBe(true));
+    expect(stopped.value).toEqual({ ok: true });
+    expect(onExit).toHaveBeenCalledWith(null);
+    expect(h.pty.ptyOpen).not.toHaveBeenCalled();
     expect(h.pty.ptyClose).not.toHaveBeenCalled();
   });
 
@@ -729,7 +797,7 @@ describe("stopTerminalSession", () => {
 });
 
 describe("disposeTerminalSession", () => {
-  it("tears the view down at once and forgets the id after the close", async () => {
+  it("tears the view down at once and forgets the id once its close succeeds", async () => {
     const open = deferred();
     const close = deferred();
     h.pty.ptyOpen.mockImplementationOnce(() => open.promise);
@@ -763,14 +831,16 @@ describe("disposeTerminalSession", () => {
     );
     reg.startTerminalSession("t1", opts());
     await expect(reg.disposeTerminalSession("t1")).resolves.toBeUndefined();
-    expect(reg.startTerminalSession("t1", opts())).toBe(true);
+    // A failed close keeps the id remembered, so a later stop can retry it.
+    expect(reg.startTerminalSession("t1", opts())).toBe(false);
   });
 
-  it("disposes an exited session without a close", async () => {
+  it("disposes an exited session after one close", async () => {
     reg.startTerminalSession("t1", opts());
     handlerOf("t1")({ type: "exit", code: 1 });
     await reg.disposeTerminalSession("t1");
-    expect(h.pty.ptyClose).not.toHaveBeenCalled();
+    expect(h.pty.ptyClose).toHaveBeenCalledTimes(1);
+    expect(h.pty.ptyClose).toHaveBeenCalledWith("t1");
     expect(reg.startTerminalSession("t1", opts())).toBe(true);
   });
 });
@@ -826,6 +896,30 @@ describe("folderKey and isPathUnderFolder", () => {
     expect(reg.isPathUnderFolder(app, "C:/Repos/App/.worktrees/wt1")).toBe(
       false,
     );
+  });
+
+  it("splits on a backslash only on Windows, and folds case everywhere", () => {
+    try {
+      h.windows = false;
+      expect(
+        reg.isPathUnderFolder(String.raw`/home/u/app\wt`, "/home/u/app"),
+      ).toBe(false);
+      expect(reg.isPathUnderFolder("/home/u/app/wt", "/home/u/app\\")).toBe(
+        false,
+      );
+      expect(reg.isPathUnderFolder("/home/u/App/wt", "/home/u/app/")).toBe(
+        true,
+      );
+      h.windows = true;
+      expect(
+        reg.isPathUnderFolder(String.raw`/home/u/app\wt`, "/home/u/app"),
+      ).toBe(true);
+      expect(reg.isPathUnderFolder("/home/u/App/wt", "/home/u/app/")).toBe(
+        true,
+      );
+    } finally {
+      h.windows = true;
+    }
   });
 });
 
@@ -898,5 +992,183 @@ describe("requestTerminalFocus", () => {
     reg.requestTerminalFocus("t1");
     reg.attachTerminalSession("t1", host(800, 480));
     expect(term.focus).not.toHaveBeenCalled();
+  });
+});
+
+describe("page-load close, open hold and failed disposals", () => {
+  it("holds every open until the page-load close-all succeeds, then never sends it again", async () => {
+    const close = deferred();
+    h.closeAll.mockImplementationOnce(() => close.promise);
+    const before = h.closeAll.mock.calls.length;
+    const reg = await unsettled();
+    reg.startTerminalSession("p1", opts());
+    reg.startTerminalSession("p2", opts());
+    await settle();
+    expect(h.pty.ptyOpen).not.toHaveBeenCalled();
+    close.resolve();
+    await settle();
+    expect(h.pty.ptyOpen.mock.calls.map((c) => c[0])).toEqual(["p1", "p2"]);
+    reg.startTerminalSession("p3", opts());
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(3);
+    expect(h.closeAll.mock.calls.length - before).toBe(1);
+  });
+
+  it("a failed close-all logs, blocks the start with its error line, and the next start retries", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    h.closeAll.mockImplementationOnce(() =>
+      Promise.reject({ kind: "io", message: "nope" }),
+    );
+    const before = h.closeAll.mock.calls.length;
+    const reg = await unsettled();
+    const onExit = vi.fn();
+    reg.startTerminalSession("p1", opts(), onExit);
+    const term = await loadedTerm();
+    await vi.waitFor(() => expect(onExit).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(onExit).toHaveBeenCalledWith(null);
+    expect(h.pty.ptyOpen).not.toHaveBeenCalled();
+    expect(screen(term)).toBe(
+      "\r\n\x1b[31mCouldn't start: terminals from before the app reloaded are still running and didn't stop. Start again to retry, or quit the app to stop them. nope\x1b[0m\r\n",
+    );
+    expect(warn).toHaveBeenCalledWith(
+      "Couldn't close terminals left from before the app reloaded: nope",
+    );
+    expect(h.closeAll.mock.calls.length - before).toBe(1);
+
+    const retry = deferred();
+    h.closeAll.mockImplementationOnce(() => retry.promise);
+    reg.startTerminalSession("p2", opts());
+    reg.startTerminalSession("p3", opts());
+    await settle();
+    expect(h.closeAll.mock.calls.length - before).toBe(2);
+    expect(h.pty.ptyOpen).not.toHaveBeenCalled();
+    retry.resolve();
+    await vi.waitFor(() =>
+      expect(h.pty.ptyOpen.mock.calls.map((c) => c[0])).toEqual(["p2", "p3"]),
+    );
+    expect(h.closeAll.mock.calls.length - before).toBe(2);
+    expect(await reg.stopTerminalSession("p1")).toEqual({ ok: true });
+    expect(h.pty.ptyClose).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("closeLeftoverTerminals reports a failure without rejecting, and sends nothing after a success", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const error = { kind: "io", message: "nope" };
+    h.closeAll.mockImplementationOnce(() => Promise.reject(error));
+    const before = h.closeAll.mock.calls.length;
+    const reg = await unsettled();
+    await expect(reg.closeLeftoverTerminals()).resolves.toEqual({
+      ok: false,
+      error,
+    });
+    await expect(reg.closeLeftoverTerminals()).resolves.toEqual({ ok: true });
+    await expect(reg.closeLeftoverTerminals()).resolves.toEqual({ ok: true });
+    reg.startTerminalSession("p1", opts());
+    await vi.waitFor(() => expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1));
+    expect(h.closeAll.mock.calls.length - before).toBe(2);
+    warn.mockRestore();
+  });
+
+  it("closeAllTerminals reports a sent running session only, and a failure", async () => {
+    const reg = await fresh();
+    const release = await reg.holdTerminalOpens();
+    reg.startTerminalSession("held", opts());
+    await expect(reg.closeAllTerminals()).resolves.toEqual({
+      ok: true,
+      wasRunning: false,
+    });
+    release();
+    await vi.waitFor(() => expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1));
+    await expect(reg.closeAllTerminals()).resolves.toEqual({
+      ok: true,
+      wasRunning: true,
+    });
+    handlerOf("held")({ type: "exit", code: 0 });
+    await expect(reg.closeAllTerminals()).resolves.toEqual({
+      ok: true,
+      wasRunning: false,
+    });
+    const error = { kind: "io", message: "close-all failed" };
+    h.closeAll.mockImplementationOnce(() => Promise.reject(error));
+    await expect(reg.closeAllTerminals()).resolves.toEqual({
+      ok: false,
+      error,
+    });
+  });
+
+  it("a hold waits for opens in flight and keeps new ones back until released", async () => {
+    const reg = await fresh();
+    const open = deferred();
+    h.pty.ptyOpen.mockImplementationOnce(() => open.promise);
+    reg.startTerminalSession("p1", opts());
+    const holding = tracked(reg.holdTerminalOpens());
+    await settle();
+    expect(holding.done).toBe(false);
+    open.resolve();
+    await settle();
+    expect(holding.done).toBe(true);
+
+    reg.startTerminalSession("p2", opts());
+    reg.startTerminalSession("p3", opts());
+    const stopped = reg.stopTerminalSession("p3");
+    await settle();
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1);
+    holding.value?.();
+    await settle();
+    // A session stopped while held never opens.
+    expect(h.pty.ptyOpen.mock.calls.map((c) => c[0])).toEqual(["p1", "p2"]);
+    await expect(stopped).resolves.toEqual({ ok: true });
+  });
+
+  it("a dispose whose close fails stays remembered until a retry closes it", async () => {
+    const reg = await fresh();
+    reg.startTerminalSession("p1", opts());
+    h.pty.ptyClose.mockRejectedValueOnce({ kind: "io", message: "slow" });
+    await reg.disposeTerminalSession("p1");
+    expect(reg.terminalSessionsUnder(ROOT)).toEqual(["p1"]);
+    h.pty.ptyClose.mockResolvedValueOnce(undefined);
+    await expect(reg.stopTerminalSession("p1")).resolves.toEqual({ ok: true });
+    expect(reg.terminalSessionsUnder(ROOT)).toEqual([]);
+    expect(h.pty.ptyClose).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses a start under a held folder until the hold lifts", async () => {
+    const reg = await fresh();
+    const { toast } = await import("sonner");
+    const error = vi.spyOn(toast, "error").mockImplementation(() => 0);
+    const lift = reg.holdFolderStarts(ROOT);
+    expect(reg.refuseHeldStart(`${ROOT}/sub`, "“build”")).toBe(true);
+    expect(error).toHaveBeenCalledWith(
+      "Can't run “build” while its folder is being removed or moved.",
+    );
+    expect(reg.refuseHeldStart(`${ROOT}/sub`, "the terminal", "open")).toBe(
+      true,
+    );
+    expect(error).toHaveBeenLastCalledWith(
+      "Can't open the terminal while its folder is being removed or moved.",
+    );
+    expect(reg.refuseHeldStart("C:/Repos/AB", "the terminal")).toBe(false);
+    lift();
+    lift();
+    expect(reg.refuseHeldStart(ROOT, "the terminal")).toBe(false);
+    error.mockRestore();
+  });
+
+  it("the registry's own start refuses a cwd under a held folder, silently, until the hold lifts", async () => {
+    const reg = await fresh();
+    const { toast } = await import("sonner");
+    const error = vi.spyOn(toast, "error").mockImplementation(() => 0);
+    const lift = reg.holdFolderStarts(ROOT);
+    expect(reg.startTerminalSession("t1", opts(`${ROOT}/sub`))).toBe(false);
+    expect(reg.startTerminalSession("t2", opts("C:/Repos/AB"))).toBe(true);
+    await settle();
+    expect(h.pty.ptyOpen.mock.calls.map((c) => c[0])).toEqual(["t2"]);
+    expect(reg.terminalSessionsUnder(ROOT)).toEqual([]);
+    expect(error).not.toHaveBeenCalled();
+    lift();
+    expect(reg.startTerminalSession("t1", opts(`${ROOT}/sub`))).toBe(true);
+    expect(h.pty.ptyOpen.mock.calls.map((c) => c[0])).toEqual(["t2", "t1"]);
+    error.mockRestore();
   });
 });
