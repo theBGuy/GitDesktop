@@ -58,6 +58,7 @@ const ADOPTED = new Set([
   "src/lib/pulls/review-drafts.ts",
   "src/lib/pulls/reviews-history.ts",
   "src/lib/repo-lens/store.ts",
+  "src/lib/repo-tabs/store.ts",
   "src/lib/scripts/store.ts",
   "src/lib/settings/api.ts",
 ]);

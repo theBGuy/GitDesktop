@@ -119,6 +119,7 @@ import { RepoHeader } from "./RepoHeader";
 import { secondaryTabRows } from "./secondary-tabs";
 import { TabPanel } from "./TabPanel";
 import { useNavLensSync } from "./use-nav-lens-sync";
+import { useRepoDeferred } from "./use-repo-deferred";
 import { usePrNotifications } from "./usePrNotifications";
 import { useRepoVisibilityProbe } from "./useRepoVisibilityProbe";
 import { WorktreeRemovalBanner } from "./WorktreeRemovalBanner";
@@ -389,16 +390,18 @@ export function RepositoryView() {
   // With nothing on screen yet the lag buys nothing and would paint the empty
   // state for a frame, so a null deferred value falls back to the live one; the
   // lag stays whenever a previous item is shown (reveal guards and holds read it).
-  const deferredCommitHash =
-    useDeferredValue(selectedCommitHash) ?? selectedCommitHash;
-  const deferredCompareCommitHash =
-    useDeferredValue(compareCommitHash) ?? compareCommitHash;
-  const deferredPr = useDeferredValue(selectedPr) ?? selectedPr;
-  const deferredIssue = useDeferredValue(selectedIssue) ?? selectedIssue;
-  const deferredDiscussion =
-    useDeferredValue(selectedDiscussion) ?? selectedDiscussion;
-  const deferredTag = useDeferredValue(selectedTag) ?? selectedTag;
-  const deferredTodo = useDeferredValue(selectedTodo) ?? selectedTodo;
+  // A repo switch's first render still holds the old repo's deferred values, so
+  // that render reads the live ones, which the store sets with their repo.
+  const deferredCommitHash = useRepoDeferred(selectedCommitHash, repoPath);
+  const deferredCompareCommitHash = useRepoDeferred(
+    compareCommitHash,
+    repoPath,
+  );
+  const deferredPr = useRepoDeferred(selectedPr, repoPath);
+  const deferredIssue = useRepoDeferred(selectedIssue, repoPath);
+  const deferredDiscussion = useRepoDeferred(selectedDiscussion, repoPath);
+  const deferredTag = useRepoDeferred(selectedTag, repoPath);
+  const deferredTodo = useRepoDeferred(selectedTodo, repoPath);
   const deferredRunId = useDeferredValue(selectedRunId);
   // A repo switch renders once with the new repo before the deferred run id
   // catches up; that render shows no run, so the old id never fetches against

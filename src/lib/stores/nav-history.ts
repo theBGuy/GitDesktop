@@ -37,6 +37,25 @@ export const NAV_SELECTION_FIELDS: Record<RepoTab, readonly NavSelectionKey[]> =
     agent: [],
   };
 
+/** Total over NavSelectionKey: a new key stops compiling until it is listed. */
+const NAV_SELECTION_KEY_SET: Record<NavSelectionKey, true> = {
+  selectedFile: true,
+  selectedCommitHash: true,
+  compareBranch: true,
+  compareCommitHash: true,
+  selectedPr: true,
+  selectedIssue: true,
+  selectedDiscussion: true,
+  selectedRunId: true,
+  selectedFinding: true,
+  selectedTag: true,
+  selectedTodo: true,
+};
+/** Every selection field, each once, whatever tab lists it. */
+export const NAV_SELECTION_KEYS = Object.keys(
+  NAV_SELECTION_KEY_SET,
+) as readonly NavSelectionKey[];
+
 export type NavSelection = Partial<Pick<UiState, NavSelectionKey>>;
 
 /** Where on the Projects tab the user was. `itemId` is the card that opened the item, or
@@ -157,7 +176,7 @@ type NavState = Pick<
   | "navHiddenTabs"
 >;
 type NavLocation = Pick<NavEntry, "tab" | "selection">;
-type AnchorReader = (tab: RepoTab) => BoardAnchor | null | undefined;
+export type AnchorReader = (tab: RepoTab) => BoardAnchor | null | undefined;
 
 export function currentSegment(h: NavHistory): NavSegment | null {
   return h.segment < 0 ? null : (h.segments[h.segment] ?? null);
@@ -391,6 +410,25 @@ function departingEntry(
     selection: selectionOf(entry.tab, live),
     anchor: answer === undefined ? entry.anchor : answer,
   };
+}
+
+/** `s.navHistory` with its current entry rewritten from live state by departingEntry's
+ *  rule, normalized against `s.navHiddenTabs`; `seedHistory(s)` when the current segment
+ *  does not name `s.repoPath`; EMPTY_NAV_HISTORY when no repository is open. */
+export function departingTrail(
+  s: NavState,
+  anchorFor: AnchorReader,
+): NavHistory {
+  if (s.repoPath === null) return EMPTY_NAV_HISTORY;
+  const history = s.navHistory;
+  const seg = currentSegment(history);
+  if (seg === null || seg.repoPath !== s.repoPath) return seedHistory(s);
+  const entries = [...seg.entries];
+  entries[history.index] = departingEntry(entries[history.index], s, anchorFor);
+  return normalize(
+    withCurrentEntries(history, entries, history.index, false),
+    s.navHiddenTabs,
+  );
 }
 
 /** The history with the current entry's anchor re-read as the same repo's view leaves
@@ -782,6 +820,29 @@ export function pruneHiddenTabs(
   return normalize(history, hidden);
 }
 
+/** The history with its current stop replaced in place by a stop on `tab` (`source`'s
+ *  fields for it, anchor null), normalized against `hidden`; `history` itself when it has
+ *  no current stop. */
+export function replaceCurrentStop(
+  history: NavHistory,
+  hidden: readonly RepoTab[],
+  tab: RepoTab,
+  source: Pick<UiState, NavSelectionKey>,
+): NavHistory {
+  const seg = currentSegment(history);
+  if (seg === null) return history;
+  const entries = [...seg.entries];
+  entries[history.index] = {
+    tab,
+    selection: selectionOf(tab, source),
+    anchor: null,
+  };
+  return normalize(
+    withCurrentEntries(history, entries, history.index, false),
+    hidden,
+  );
+}
+
 /** Every segment of `repoPath` removed, whatever its lens and wherever it sits; never the
  *  current segment, so `history` itself when the current segment names `repoPath` or no
  *  segment does. Segments the removal makes adjacent merge when equal. */
@@ -796,6 +857,39 @@ export function dropRepository(
   const segments = history.segments.filter((x) => x.repoPath !== repoPath);
   return normalize(
     { segments, segment: segments.indexOf(seg), index: history.index },
+    hidden,
+  );
+}
+
+/** Whether two spellings name one folder: equal once every `\` is `/`, and, only when
+ *  `foldCase` (a platform whose paths compare case-insensitively), once lower-cased. */
+export function sameFolder(a: string, b: string, foldCase: boolean): boolean {
+  const spell = (p: string) => {
+    const slashed = p.replaceAll("\\", "/");
+    return foldCase ? slashed.toLowerCase() : slashed;
+  };
+  return spell(a) === spell(b);
+}
+
+/** `history` with `repoPath` set to `path` on every segment of the same folder
+ *  (`sameFolder`) spelled otherwise, normalized so neighbours the change makes equal
+ *  merge; `history` itself when no segment changes. Another folder is never renamed. */
+export function respellTrail(
+  history: NavHistory,
+  path: string,
+  hidden: readonly RepoTab[],
+  foldCase: boolean,
+): NavHistory {
+  let changed = false;
+  const segments = history.segments.map((seg) => {
+    if (seg.repoPath === path || !sameFolder(seg.repoPath, path, foldCase))
+      return seg;
+    changed = true;
+    return { ...seg, repoPath: path };
+  });
+  if (!changed) return history;
+  return normalize(
+    { segments, segment: history.segment, index: history.index },
     hidden,
   );
 }
@@ -824,6 +918,17 @@ export function readNavAnchor(tab: RepoTab): BoardAnchor | null | undefined {
   return anchorProviders.get(tab)?.read();
 }
 
+/** A reader that asks each tab's provider at most once and then repeats that answer,
+ *  `undefined` included: a provider read spends the board's opener, and every consumer
+ *  of one landing must see the same anchor. */
+export function onceAnchorReader(): AnchorReader {
+  const answers = new Map<RepoTab, BoardAnchor | null | undefined>();
+  return (tab) => {
+    if (!answers.has(tab)) answers.set(tab, readNavAnchor(tab));
+    return answers.get(tab);
+  };
+}
+
 // The lens lives in react-query, which this module and ui.ts cannot import; the app
 // registers one reader. A wrapper per registration, as for the anchor providers.
 let lensReader: { read: (repoPath: string) => RemoteLens | null } | null = null;
@@ -845,10 +950,36 @@ export function readNavLens(repoPath: string): RemoteLens | null {
   return lensReader?.read(repoPath) ?? null;
 }
 
-// Each mark describes exactly the next ui-store change: the recorder takes both on every
+/** What a tab return needs from the lens cache, which only the app can reach. */
+export interface NavLensHooks {
+  /** Applies `lens` to `repoPath` session-only, clearing the remote selections. */
+  apply: (repoPath: string, lens: RemoteLens) => void;
+  /** True only on positive evidence that `lens`'s remote is gone. */
+  gone: (repoPath: string, lens: RemoteLens) => boolean;
+}
+
+let lensHooks: { hooks: NavLensHooks } | null = null;
+
+/** The one set of lens hooks. Returns its unregister, which removes only this
+ *  registration. */
+export function registerNavLensHooks(hooks: NavLensHooks): () => void {
+  const registration = { hooks };
+  lensHooks = registration;
+  return () => {
+    if (lensHooks === registration) lensHooks = null;
+  };
+}
+
+/** The registered hooks; null when none are registered. */
+export function navLensHooks(): NavLensHooks | null {
+  return lensHooks?.hooks ?? null;
+}
+
+// Each mark describes exactly the next ui-store change: the recorder takes them on every
 // change, and the microtask retires a mark (by identity) if no change came in that task.
 let linkHopMark: object | null = null;
 let carryMark: { carry: NavCarry } | null = null;
+let anchorReaderMark: { reader: AnchorReader } | null = null;
 
 export function armLinkHop(): void {
   const mark = {};
@@ -878,10 +1009,30 @@ export function takeCarry(): NavCarry | null {
   return carry;
 }
 
-/** Test-only: drops both marks, every anchor provider and the lens reader. */
+/** Hands `reader` to the recorder for the next ui-store change, so a landing's own
+ *  anchor reads and the recorder's share one answer per tab. */
+export function armAnchorReader(reader: AnchorReader): void {
+  const mark = { reader };
+  anchorReaderMark = mark;
+  queueMicrotask(() => {
+    if (anchorReaderMark === mark) anchorReaderMark = null;
+  });
+}
+
+/** The armed reader, else `readNavAnchor`; clears the mark. */
+export function takeAnchorReader(): AnchorReader {
+  const reader = anchorReaderMark?.reader ?? readNavAnchor;
+  anchorReaderMark = null;
+  return reader;
+}
+
+/** Test-only: drops every mark, every anchor provider, the lens reader and the lens
+ *  hooks. */
 export function __resetNavHistoryForTests(): void {
   linkHopMark = null;
   carryMark = null;
+  anchorReaderMark = null;
   anchorProviders.clear();
   lensReader = null;
+  lensHooks = null;
 }

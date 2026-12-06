@@ -4,6 +4,7 @@ import { repoIdentity } from "@/lib/git/repo-identity";
 import { storeLoadOptions } from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { norm } from "@/lib/repo-key";
+import { rehomeRepoTabs } from "@/lib/repo-tabs/store";
 import { rehomeTaskScopes } from "@/lib/scripts/store";
 import { storeName } from "@/lib/test-mode";
 
@@ -36,7 +37,8 @@ import { storeName } from "@/lib/test-mode";
 // plans.json / research.json are handled separately: their items carry a RAW
 // checkout `repoPath`, rewritten in place. scripts.json likewise: its tasks are one
 // flat list carrying a per-repo `scope` plus per-repo run confirmations, re-homed
-// by `rehomeTaskScopes`.
+// by `rehomeTaskScopes`. repo-tabs.json too: each tab holds its main folder's path
+// beside the identity, re-homed by `rehomeRepoTabs` on the tab store's own queue.
 //
 // Deliberately excluded: settings.json (already moved — its MCP per-repo keys too, re-homed
 // by `relocateRecentRepo` in settings/api.ts), sessions/*.jsonl (Rust-owned
@@ -323,6 +325,11 @@ export async function migrateRepoData(
     try {
       // Task scopes are identity keys, so they re-home onto newKey, not newPath.
       await rehomeTaskScopes(oldPath, newKey);
+    } catch {
+      // Unreadable/corrupt store — skip it, migrate the rest.
+    }
+    try {
+      await rehomeRepoTabs(oldPath, newPath, newKey);
     } catch {
       // Unreadable/corrupt store — skip it, migrate the rest.
     }
