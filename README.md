@@ -1267,8 +1267,10 @@ tested with opencode 2.2.0 to 2.3.2).
   session it runs *inside* the session's container; you pick which
   dev-server ports to publish *before* it starts, and can reconnect to or
   stop one that's still running. For a host session it's a shell in the
-  worktree. A hidden terminal keeps running, so a dev server you start
-  stays up.
+  worktree. The terminal keeps running, with its output, while you hide it
+  or switch to another session, tab or repository, so a dev server you
+  start stays up until you keep, discard or delete the session. Quitting
+  GitDesktop or installing an update ends the terminal too.
 - **Run a task several ways and keep the best**: fan one task out across 2–5
   arms (best-of-N), **each with its own agent, model, and effort**, so
   different providers (Claude, Codex, Copilot, opencode) attack it
@@ -1480,21 +1482,36 @@ review via its subscription login. The full list is under
   arguments per run**. Runs happen in an **interactive** in-app terminal in
   the repo's folder, so scripts that prompt you (a version to release, a
   yes/no) work and keep their colour; **Stop** kills the run and its child
-  processes, **Rerun** starts a fresh one. Pick the interpreter
-  (**PowerShell**, **cmd**, **Git Bash**, **bash/sh/zsh**, **Node**,
-  **Deno**, **Bun**, **Python**, or **Ruby**), with the editor showing
-  **which it detected** on your machine (and where). Task definitions live
-  in your app data, never read from repository content, so a cloned repo
-  can't plant one; running is **off until you enable it**, and each task
-  can **confirm before it runs**. Each task belongs to the repository you
-  create it in; set **Available in** to **All repositories** for one that
-  should follow you everywhere (tasks saved before this stay available
-  everywhere). Tasks from your other repositories stay listed under
-  **Other repositories**, ready to edit or delete, and run in the repo
-  they belong to. A run you confirm names the **exact script file** it
-  resolved and flags one that isn't there, and the run header shows that
-  path while it runs; a file task's first run in a repository always
-  confirms.
+  processes, **Rerun** starts a fresh one. A run **keeps going while you
+  switch tabs or repositories**, one per folder (a linked worktree is a
+  folder of its own), and shows in the **Activity** bell's **In progress**
+  list with **Stop**; a click opens its folder on the **Tasks** tab, and a
+  run that finished while you were elsewhere stays listed until you see it
+  or dismiss it. Quitting from GitDesktop (its menu or Cmd+Q on macOS, the
+  tray, or the window's close button with the tray option off) or
+  installing an update **asks first** while a task runs; quitting from the
+  macOS Dock or logging out stops running tasks without asking, and
+  removing or renaming a worktree, moving a repository folder to the trash,
+  or removing a submodule stops a task running inside it first and names it
+  in the dialog. When git is certain to refuse a removal (such as
+  uncommitted changes, a lock or a submodule inside), the task keeps
+  running; when the app can't tell, it stops the task first. A forced
+  remove, where the dialog offers one, stops it first too. If a task can't
+  be stopped, the folder stays as it is and the app says why. Pick the
+  interpreter (**PowerShell**, **cmd**, **Git Bash**, **bash/sh/zsh**,
+  **Node**, **Deno**, **Bun**, **Python**, or **Ruby**), with the editor
+  showing **which it detected** on your machine (and where). Task
+  definitions live in your app data, never read from repository content,
+  so a cloned repo can't plant one; running is **off until you enable
+  it**, and each task can **confirm before it runs**. Each task belongs to
+  the repository you create it in; set **Available in** to **All
+  repositories** for one that should follow you everywhere (tasks saved
+  before this stay available everywhere). Tasks from your other
+  repositories stay listed under **Other repositories**, ready to edit or
+  delete, and run in the repo they belong to. A run you confirm names the
+  **exact script file** it resolved and flags one that isn't there, and the
+  run header shows that path while it runs; a file task's first run in a
+  repository always confirms.
 - **Automations**: a lifecycle grid (on commit / on PR opened / on new
   commits to a reviewed PR) that runs AI review or security audit
   automatically, with per-action branch conditions, Save/Discard drafts,

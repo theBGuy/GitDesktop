@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { releaseFolder } from "@/features/terminal/session-shells";
 import { REPO_SHELL_GC_TIME } from "@/lib/query-cache-times";
 import {
   addUserWorktree,
@@ -149,12 +150,21 @@ export function useAddUserWorktree(repo: string) {
   );
 }
 
-/** Renames (moves) a user worktree to a new path. */
+/** Renames (moves) a user worktree to a new path. Whatever runs inside stops
+ *  first, since a live process holds the folder; a refused move still leaves it
+ *  stopped. The forget keys on the OLD path, where those runs were recorded. */
 export function useMoveUserWorktree(repo: string) {
   return useRepoMutation(
     repo,
-    (args: { from: string; to: string }) =>
-      moveUserWorktree(repo, args.from, args.to),
+    async (args: { from: string; to: string }) => {
+      const release = await releaseFolder(args.from);
+      try {
+        await moveUserWorktree(repo, args.from, args.to);
+        await release.forget();
+      } finally {
+        release.done();
+      }
+    },
     {
       invalidate: [worktreeKey(repo)],
       // Local worktree write — never park it offline.

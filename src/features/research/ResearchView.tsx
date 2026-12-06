@@ -12,6 +12,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
 import { PathText } from "@/components/path-text";
+import { SizedLabel } from "@/components/sized-label";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -50,7 +51,6 @@ import {
 import {
   assembleSessionReport,
   clearResearchFollowUpDraft,
-  type DistillPhase,
   distillPhase,
   type ResearchDepth,
   type ResearchHistoryTurn,
@@ -785,29 +785,4 @@ function sendHold(run: ResearchRun): SendHold | null {
   const phase = distillPhase(run);
   if (phase !== "idle") return phase;
   return null;
-}
-
-/** A label that sizes its button to the widest of `all`, so a label swap never
- *  moves the row; the sizers are invisible and out of the accessible name. */
-function SizedLabel({
-  label,
-  all,
-}: {
-  label: string;
-  all: Record<DistillPhase, string>;
-}) {
-  return (
-    <span className="grid justify-items-center">
-      <span className="col-start-1 row-start-1">{label}</span>
-      {[...new Set(Object.values(all))].map((sizer) => (
-        <span
-          key={sizer}
-          aria-hidden
-          className="invisible col-start-1 row-start-1"
-        >
-          {sizer}
-        </span>
-      ))}
-    </span>
-  );
 }

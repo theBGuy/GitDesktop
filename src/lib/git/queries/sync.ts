@@ -9,10 +9,14 @@ import {
 import { useCallback, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { sameRepoRoot } from "@/features/repository/submodule-row";
+import {
+  releaseFolder,
+  submoduleFolder,
+} from "@/features/terminal/session-shells";
 import { isDirtyTreeRefusal } from "@/lib/error-summary";
 import { shouldRetryQuery } from "@/lib/forge-backoff";
 import { isWindows } from "@/lib/hotkeys/binding";
-import { isAppError } from "@/lib/tauri/invoke";
+import { type AppError, isAppError } from "@/lib/tauri/invoke";
 import * as api from "../api";
 import { peekRepoIdentity } from "../repo-identity";
 import {
@@ -596,18 +600,113 @@ export function useAddSubmodule(repo: string) {
   );
 }
 
+type SubmoduleRemoveAnswer =
+  | { outcome: Awaited<ReturnType<typeof api.gitSubmoduleRemove>> }
+  | { error: AppError };
+
+/** The answer `git_submodule_remove_core` (manage.rs) is certain to give an
+ *  unforced remove of `path`, in its own words, from four reads run together
+ *  and judged in its check order: unmerged paths, an operation in progress
+ *  (merge, rebase, cherry-pick, revert), a `.gitmodules` with unstaged changes
+ *  or untracked, a path the list doesn't hold, then a readable checkout whose
+ *  HEAD is off the index gitlink or with any inner status row (its
+ *  `refusedDirty` outcome).
+ *  Null on doubt: a failed read, or an unreadable checkout, decides nothing
+ *  from there on. Never rejects. */
+async function certainSubmoduleRemoveAnswer(
+  repo: string,
+  path: string,
+): Promise<SubmoduleRemoveAnswer | null> {
+  const read = async <T>(probe: () => Promise<T>) => {
+    try {
+      return { value: await probe() };
+    } catch {
+      return null;
+    }
+  };
+  const refused = (why: string): SubmoduleRemoveAnswer => ({
+    error: { kind: "invalidArgument", message: `invalid argument: ${why}` },
+  });
+  const [status, op, subs, changes] = await Promise.all([
+    read(() => api.gitStatus(repo)),
+    read(() => api.gitOpState(repo)),
+    read(() => api.gitSubmodules(repo)),
+    read(() => api.gitSubmoduleChanges(repo, path, false)),
+  ]);
+  if (!status) return null;
+  if (status.value.entries.some((e) => e.unstaged === "conflicted"))
+    return refused(
+      "Can't remove the submodule while a conflict is in progress — resolve the conflicts first.",
+    );
+  if (!op) return null;
+  const { merging, rebasing, cherryPicking, reverting } = op.value;
+  if (merging || rebasing || cherryPicking || reverting)
+    return refused(
+      "Can't remove the submodule while a merge, rebase, cherry-pick or revert is in progress — finish or abort it first.",
+    );
+  const gitmodules = status.value.entries.find(
+    (e) => e.path === ".gitmodules" && e.unstaged !== null,
+  );
+  if (gitmodules)
+    return refused(
+      gitmodules.unstaged === "untracked"
+        ? ".gitmodules isn't tracked yet — stage it or remove it first."
+        : "Unstaged changes to .gitmodules — stage or discard them first.",
+    );
+  if (!subs) return null;
+  if (!subs.value.some((sub) => sub.path === path))
+    return refused(`not a submodule: ${path}`);
+  if (changes?.value.checkout !== "ok") return null;
+  const c = changes.value;
+  return c.fromSha !== c.toSha || c.filesTotal > 0
+    ? {
+        outcome: {
+          refusedDirty: true,
+          refusedUnreadable: null,
+          moduleDataDeleted: false,
+          moduleDataError: null,
+        },
+      }
+    : null;
+}
+
 /** Resolves to the removal's outcome — callers must read it: a `refusedDirty`
  *  or `refusedUnreadable` result mutated nothing and is not an error. */
 export function useRemoveSubmodule(repo: string) {
   return useRepoMutation(
     repo,
-    (args: { path: string; force: boolean; deleteModuleData: boolean }) =>
-      api.gitSubmoduleRemove(
-        repo,
-        args.path,
-        args.force,
-        args.deleteModuleData,
-      ),
+    async (args: {
+      path: string;
+      force: boolean;
+      deleteModuleData: boolean;
+    }) => {
+      // An unforced remove the backend is certain to refuse never runs and
+      // stops nothing: the predicted refusal answers it in the backend's words,
+      // so a wrong prediction costs a prompt, never a deletion while something
+      // runs in the folder. A forced remove, or any doubt, stops what runs there
+      // first, even where the backend then refuses (a needless stop); a refusal
+      // deleted nothing, so its stopped runs stay listed.
+      if (!args.force) {
+        const answer = await certainSubmoduleRemoveAnswer(repo, args.path);
+        if (answer && "error" in answer) throw answer.error;
+        if (answer) return answer.outcome;
+      }
+      const folder = submoduleFolder(repo, args.path);
+      const release = await releaseFolder(folder);
+      try {
+        const outcome = await api.gitSubmoduleRemove(
+          repo,
+          args.path,
+          args.force,
+          args.deleteModuleData,
+        );
+        if (!outcome.refusedDirty && outcome.refusedUnreadable === null)
+          await release.forget();
+        return outcome;
+      } finally {
+        release.done();
+      }
+    },
     {
       // Local submodule write — never park it offline.
       networkMode: "always",

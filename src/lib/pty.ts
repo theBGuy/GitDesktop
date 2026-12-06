@@ -30,8 +30,10 @@ export type PtyEvent =
   | { type: "output"; data: string }
   | { type: "exit"; code: number | null };
 
-/** Opens a PTY identified by `id`, streaming its output to `onEvent`. The shell is
- *  killed when `ptyClose(id)` runs (or it exits on its own → an `exit` event). */
+/** Opens a PTY identified by `id`, streaming its output to `onEvent`. Its one caller
+ *  is the terminal session registry (src/features/terminal/sessions.ts): a process
+ *  opens only from an explicit action, never from a view's mount. It ends on its own
+ *  (an `exit` event) or when `ptyClose(id)` tears it down. */
 export function ptyOpen(
   id: string,
   opts: PtyOpts,
@@ -50,5 +52,6 @@ export const ptyWrite = (id: string, data: string) =>
 export const ptyResize = (id: string, cols: number, rows: number) =>
   invoke<void>("pty_resize", { id, cols, rows });
 
-/** Kills the shell and drops the PTY. Idempotent. */
+/** Kills the process tree and drops the PTY, resolving once the backend has torn it
+ *  down; a close of an `id` already being torn down joins that teardown. Idempotent. */
 export const ptyClose = (id: string) => invoke<void>("pty_close", { id });

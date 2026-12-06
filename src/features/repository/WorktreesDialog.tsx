@@ -13,7 +13,7 @@ import {
   WrenchIcon,
 } from "@phosphor-icons/react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { PathText } from "@/components/path-text";
@@ -46,6 +46,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { runningTasksUnder } from "@/features/terminal/session-shells";
 import { branchNamePlaceholder } from "@/lib/ai/branch-prefixes";
 import { clipTitle, clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
@@ -69,6 +70,7 @@ import {
   worktreeLeaf,
 } from "@/lib/git/worktree-default-path";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { runningTaskRuns, useTaskRunStore } from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
 import {
   isWorktreePromoting,
@@ -605,6 +607,11 @@ export function RenameWorktreeDialog({
 }) {
   const move = useMoveUserWorktree(repoPath);
   const removing = useIsRemovingWorktree(repoPath, worktree?.path);
+  // The rename stops these first; the dialog is modal, so a line can only go.
+  const running = useTaskRunStore(runningTaskRuns);
+  const stoppedTasks = worktree
+    ? runningTasksUnder(running, worktree.path)
+    : [];
   const { parent, name: currentName } = splitPath(worktree?.path ?? "");
   const [name, setName] = useState(currentName);
 
@@ -616,18 +623,25 @@ export function RenameWorktreeDialog({
   // A rename keeps the worktree in place, so block path separators (that'd be a
   // move into another folder) — keep this a simple in-place rename.
   const invalid = /[\\/]/.test(trimmed);
+  // Set at the press, since `move.isPending` lands a notify batch and a render
+  // later: a second Enter in that gap would release and move a second time.
+  const renaming = useRef(false);
 
   // Awaited: this dialog is remounted by a `key` flip and unmounts on close, and
   // per-call mutation callbacks don't survive that — the outcome would be lost.
   async function handleRename() {
+    if (renaming.current || move.isPending) return;
     if (!worktree || !trimmed || unchanged || invalid) return;
     if (refuseWhileLeaving(worktree.path, removing)) return;
+    renaming.current = true;
     try {
       await move.mutateAsync({ from: worktree.path, to: newPath });
       toast.success(`Renamed to ${trimmed}`);
       onClose();
     } catch (e) {
       toastError(e);
+    } finally {
+      renaming.current = false;
     }
   }
 
@@ -681,6 +695,13 @@ export function RenameWorktreeDialog({
             />
           )}
         </form>
+
+        {stoppedTasks.map((run) => (
+          <p key={run.token} className="text-xs text-warning break-words">
+            “{run.task.name}” is still running in this worktree. Renaming the
+            worktree stops it.
+          </p>
+        ))}
 
         {/* A disabled button can't carry a tooltip; the reason goes on screen. */}
         {removing && (

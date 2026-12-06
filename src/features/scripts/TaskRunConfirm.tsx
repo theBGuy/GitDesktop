@@ -1,5 +1,6 @@
 import { FileCodeIcon, WarningIcon } from "@phosphor-icons/react";
 import { Fragment, useEffect, useRef, useState } from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
 import {
@@ -27,7 +28,7 @@ import {
   missingScriptCase,
 } from "@/lib/scripts/script-path";
 import { INTERPRETERS, type TaskDef } from "@/lib/scripts/types";
-import { useTaskRunStore } from "@/lib/stores/taskRun";
+import { runForFolder, useTaskRunStore } from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
 import { useRetained } from "@/lib/use-retained";
 
@@ -59,7 +60,11 @@ const MISSING_SCRIPT_COPY: Record<MissingScriptCase, string> = {
 export function TaskRunConfirm() {
   const repoPath = useUiStore((s) => s.repoPath);
   const pending = useTaskRunStore((s) => s.pending);
-  const activeRun = useTaskRunStore((s) => s.activeRun);
+  // The run a replace stops is the requesting folder's. Held through the fade:
+  // after "Stop & run" that folder's run IS the new task.
+  const stoppedName = useRetained(
+    useTaskRunStore((s) => runForFolder(s, pending?.folder ?? null)?.task.name),
+  );
   const confirmPending = useTaskRunStore((s) => s.confirmPending);
   const cancelPending = useTaskRunStore((s) => s.cancelPending);
   const { keys } = useTaskRepoKeys(repoPath);
@@ -67,7 +72,8 @@ export function TaskRunConfirm() {
 
   const [args, setArgs] = useState("");
   // Seed the args field from the task's saved string each time a run is
-  // requested (a new pending), discarding the previous request's edits.
+  // requested (a new pending), discarding the previous request's edits; a
+  // re-ask as a replace carries the edits it was confirmed with.
   const seededFor = useRef<string | null>(null);
   useEffect(() => {
     if (!pending) {
@@ -77,7 +83,7 @@ export function TaskRunConfirm() {
     const key = `${pending.task.id}:${pending.reason}`;
     if (seededFor.current === key) return;
     seededFor.current = key;
-    setArgs(pending.task.args);
+    setArgs(pending.args ?? pending.task.args);
   }, [pending]);
 
   // The seeding effect above stays on live `pending`.
@@ -129,13 +135,21 @@ export function TaskRunConfirm() {
     // the repo switch already cleared would record the NEW repo's key while
     // `confirmPending` no-ops, skipping that repo's genuine first run.
     if (!useTaskRunStore.getState().pending) return;
+    const outcome = confirmPending(args);
+    // The re-ask lands on Cancel, as opening over a running task does, so a
+    // second press can't answer a question the user hasn't read yet.
+    if (outcome === "reasked") cancelRef.current?.focus();
+    // Recorded once the press goes through as a start, never as a Stop & run
+    // re-ask (that prompt can still be cancelled); a start the store refuses
+    // after that (a held folder, a failed or superseded stop) still counts.
+    if (outcome !== "started") return;
     if (task?.source.kind === "file" && !isRunConfirmedIn(task, keys)) {
       // The canonical key is the most-preferred one `useTaskRepoKeys` reports —
       // the worktree-stable identity once resolved, the raw checkout path until
       // then (the store folds a raw one onto the identity on the next write).
       const key = keys.at(-1);
-      // Fire-and-forget: the run starts either way and nothing downstream reads
-      // the result, so this takes no continuation to lose.
+      // Fire-and-forget: the run has started and nothing downstream reads the
+      // result, so this takes no continuation to lose.
       if (key) {
         updateTask
           .mutateAsync({
@@ -145,7 +159,6 @@ export function TaskRunConfirm() {
           .catch(() => undefined);
       }
     }
-    confirmPending(args);
   };
   // Keys precomputed outside the JSX: `arg` alone isn't guaranteed unique (the
   // editor doesn't forbid documenting the same flag twice), and the list is
@@ -168,15 +181,17 @@ export function TaskRunConfirm() {
         className="max-h-[85vh] overflow-y-auto sm:max-w-md"
         initialFocus={replacing ? () => cancelRef.current : undefined}
       >
-        <DialogHeader>
+        {/* Polite and atomic, so a re-ask replacing the question in place is
+            read whole; a region inside the modal, which VoiceOver still hears. */}
+        <DialogHeader aria-live="polite" aria-atomic="true">
           <DialogTitle className="pr-8">
             {replacing ? "A task is already running" : `Run “${task?.name}”?`}
           </DialogTitle>
           <DialogDescription>
             {replacing ? (
               <>
-                Stops “{activeRun?.task.name}” — still running — and runs “
-                {task?.name}” instead.
+                Stops “{stoppedName}” — still running — and runs “{task?.name}”
+                instead.
               </>
             ) : (
               <>
@@ -233,8 +248,8 @@ export function TaskRunConfirm() {
             value={args}
             onChange={(e) => setArgs(e.target.value)}
             onKeyDown={(e) => {
-              // Read live: a replace arriving while open disarms Enter
-              // without moving focus, so it never stops the running task.
+              // Disarmed while the prompt asks to stop a run: only its
+              // buttons answer that question.
               if (e.key === "Enter") {
                 e.preventDefault();
                 if (!replacing) run();
@@ -262,10 +277,35 @@ export function TaskRunConfirm() {
         </div>
 
         <DialogFooter>
-          <Button ref={cancelRef} variant="outline" onClick={cancelPending}>
+          {/* A re-ask moves focus here, so an Enter still held from Run must
+              not cancel it. */}
+          <Button
+            ref={cancelRef}
+            variant="outline"
+            onClick={cancelPending}
+            onKeyDown={ignoreHeldEnter}
+          >
             Cancel
           </Button>
-          <Button variant={replacing ? "destructive" : "default"} onClick={run}>
+          {/* A held Enter that pressed Run never presses the Stop & run that a
+              run started meanwhile turns it into, and neither does a
+              double-click's second click (a keyboard press has detail 0); that
+              click's mousedown can focus this button, so focus goes back to
+              Cancel, where the re-ask put it. */}
+          <Button
+            variant={replacing ? "destructive" : "default"}
+            onClick={(e) => {
+              if (
+                e.detail > 1 &&
+                useTaskRunStore.getState().pending?.reason === "replace"
+              ) {
+                cancelRef.current?.focus();
+                return;
+              }
+              run();
+            }}
+            onKeyDown={ignoreHeldEnter}
+          >
             {replacing ? "Stop & run" : "Run"}
           </Button>
         </DialogFooter>
