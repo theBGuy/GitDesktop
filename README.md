@@ -1486,18 +1486,21 @@ review via its subscription login. The full list is under
   folder of its own), and shows in the **Activity** bell's **In progress**
   list with **Stop**; a click opens its folder on the **Tasks** tab, and a
   run that finished while you were elsewhere stays listed until you see it
-  or dismiss it. Quitting or installing an update **asks first** while a
-  task runs, and removing or renaming a worktree, moving a repository
-  folder to the trash, or removing a submodule stops a task running
-  inside it first and names it in the dialog. When git is certain to
-  refuse a removal (uncommitted changes, a lock, a submodule inside),
-  the task keeps running; when the app can't tell, it stops the task
-  first. A forced remove, where the dialog offers one, stops it first
-  too. If a task can't be stopped, the folder stays as it is and
-  the app says why. Pick the interpreter (**PowerShell**, **cmd**,
-  **Git Bash**, **bash/sh/zsh**, **Node**, **Deno**, **Bun**, **Python**, or
-  **Ruby**), with the editor showing **which it detected** on your machine
-  (and where). Task definitions live in your app data, never read from
+  or dismiss it. Quitting from GitDesktop (its menu or Cmd+Q on macOS, the
+  tray, or the window's close button with the tray option off) or
+  installing an update **asks first** while a task runs; quitting from the
+  macOS Dock or logging out stops running tasks without asking, and
+  removing or renaming a worktree, moving a repository folder to the trash,
+  or removing a submodule stops a task running inside it first and names it
+  in the dialog. When git is certain to refuse a removal (such as
+  uncommitted changes, a lock or a submodule inside), the task keeps
+  running; when the app can't tell, it stops the task first. A forced
+  remove, where the dialog offers one, stops it first too. If a task can't
+  be stopped, the folder stays as it is and the app says why. Pick the
+  interpreter (**PowerShell**, **cmd**, **Git Bash**,
+  **bash/sh/zsh**, **Node**, **Deno**, **Bun**, **Python**, or **Ruby**),
+  with the editor showing **which it detected** on your machine (and
+  where). Task definitions live in your app data, never read from
   repository content, so a cloned repo can't plant one; running is
   **off until you enable it**, and each task can **confirm before it runs**.
   Each task belongs to the repository you create it in; set **Available in**

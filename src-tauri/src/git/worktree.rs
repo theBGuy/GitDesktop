@@ -791,6 +791,9 @@ pub(crate) async fn remove_worktree(
 pub struct WorktreeRemoveRefusal {
     /// The worktree's admin dir holds a `locked` file.
     pub locked: Option<bool>,
+    /// What git prints after "lock reason: " ("" for a lock without one); `None` when
+    /// unlocked, or when the reason couldn't be read or git's words for it named.
+    pub lock_reason: Option<String>,
     /// `git status --porcelain --ignore-submodules=none` printed anything.
     pub dirty: Option<bool>,
     /// The admin dir holds a `modules` directory, or an index gitlink's checkout has a
@@ -843,16 +846,21 @@ pub(crate) async fn worktree_remove_refusal(
         _ => {
             return Ok(WorktreeRemoveRefusal {
                 locked: None,
+                lock_reason: None,
                 dirty: None,
                 submodules: None,
             })
         }
     };
-    // git's `file_exists` is an lstat.
-    let locked = match std::fs::symlink_metadata(admin.join("locked")) {
-        Ok(_) => Some(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
-        Err(_) => None,
+    // git's `file_exists` is an lstat; its reason read follows a symlink.
+    let lock_file = admin.join("locked");
+    let (locked, lock_reason) = match std::fs::symlink_metadata(&lock_file) {
+        Ok(_) => (
+            Some(true),
+            read_lock_file(&lock_file).and_then(|raw| printed_lock_reason(&raw)),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Some(false), None),
+        Err(_) => (None, None),
     };
     // `check_clean_worktree` (builtin/worktree.c, v2.51.1) runs its status child with
     // GIT_DIR=<wt>/.git and GIT_WORK_TREE=<wt>, in <wt>, in git's own environment.
@@ -872,9 +880,72 @@ pub(crate) async fn worktree_remove_refusal(
     .await;
     Ok(WorktreeRemoveRefusal {
         locked,
+        lock_reason,
         dirty: dirty_axis(&status),
         submodules,
     })
+}
+
+/// The longest reason git 2.51.1 prints whole: `vreportf` (usage.c) formats into a
+/// 4096-byte buffer, and "fatal: ", the refusal's other 97 bytes and its newline fill
+/// the rest.
+const MAX_PRINTED_LOCK_REASON: usize = 3991;
+
+/// The longest `locked` file the reason read takes: the longest printed reason plus
+/// the newline `worktree lock --reason` appends.
+const MAX_LOCK_FILE: u64 = MAX_PRINTED_LOCK_REASON as u64 + 1;
+
+/// The `locked` file's bytes, or `None` (doubt) unless the opened handle is a regular
+/// file of at most [`MAX_LOCK_FILE`] bytes; the read stops one byte past it. Unix opens
+/// with `O_NONBLOCK`, because a FIFO's open otherwise waits for a writer (it doesn't
+/// change regular-file reads).
+fn read_lock_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags: libc::c_int = libc::O_NONBLOCK;
+        options.custom_flags(flags);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_LOCK_FILE {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCK_FILE + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_LOCK_FILE).then_some(bytes)
+}
+
+/// What git 2.51.1's refusal prints after "lock reason: " for a `locked` file holding
+/// `raw`: `worktree_lock_reason` trims space, tab, CR and LF from both ends and the
+/// message stops at a NUL; `vreportf` prints every other control byte but tab and LF
+/// as `?`. `None` when git would cut the message, or the bytes aren't UTF-8.
+fn printed_lock_reason(raw: &[u8]) -> Option<String> {
+    let is_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let start = raw.iter().position(|b| !is_space(b)).unwrap_or(raw.len());
+    let end = raw
+        .iter()
+        .rposition(|b| !is_space(b))
+        .map_or(start, |i| i + 1);
+    let reason = raw[start..end]
+        .split(|b| *b == 0)
+        .next()
+        .unwrap_or_default();
+    if reason.len() > MAX_PRINTED_LOCK_REASON {
+        return None;
+    }
+    let printed = reason
+        .iter()
+        .map(|&b| match b {
+            b'\t' | b'\n' => b,
+            0..=0x1f | 0x7f => b'?',
+            _ => b,
+        })
+        .collect();
+    String::from_utf8(printed).ok()
 }
 
 /// A worktree's own admin dir and its repository's common dir, absolute.
@@ -6596,8 +6667,17 @@ detached
     ) -> WorktreeRemoveRefusal {
         WorktreeRemoveRefusal {
             locked,
+            lock_reason: None,
             dirty,
             submodules,
+        }
+    }
+
+    /// A lock read with `reason` and both index axes clean.
+    fn locked_with(reason: &str) -> WorktreeRemoveRefusal {
+        WorktreeRemoveRefusal {
+            lock_reason: Some(reason.to_owned()),
+            ..refusal(T, F, F)
         }
     }
 
@@ -6675,9 +6755,132 @@ detached
     async fn refusal_lock_reads_locked_and_unlock_clears_it() {
         let (_base, repo, wt) = refusal_fixture("refusal-lock").await;
         run(&repo, &["worktree", "lock", &wt]).await;
-        assert_refusal(&repo, &wt, refusal(T, F, F)).await;
+        assert_refusal(&repo, &wt, locked_with("")).await;
         run(&repo, &["worktree", "unlock", &wt]).await;
         assert_refusal(&repo, &wt, refusal(F, F, F)).await;
+    }
+
+    /// git's own unforced refusal of a locked worktree: the text the frontend
+    /// rebuilds from `lock_reason`, with git's `;` form for an empty reason. The runner
+    /// hands stderr over without git's final newline.
+    async fn assert_lock_refusal_text(repo: &str, wt: &str, reason: &str) {
+        let out = run_git_raw(Some(repo), &["worktree", "remove", wt], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(out.code, 0, "git removed a locked worktree");
+        let advice = "use 'remove -f -f' to override or unlock first";
+        let want = if reason.is_empty() {
+            format!("fatal: cannot remove a locked working tree;\n{advice}")
+        } else {
+            format!("fatal: cannot remove a locked working tree, lock reason: {reason}\n{advice}")
+        };
+        assert_eq!(out.stderr, want, "git's refusal for {reason:?}");
+    }
+
+    /// The read's reason, per shape `worktree lock --reason` writes, is exactly what
+    /// git's refusal prints after "lock reason: ".
+    #[tokio::test]
+    async fn refusal_lock_reason_is_what_git_prints_for_each_reason_shape() {
+        let (_base, repo, wt) = refusal_fixture("refusal-lock-reasons").await;
+        for (given, read) in [
+            ("on a usb drive", "on a usb drive"),
+            ("line one\nline two", "line one\nline two"),
+            ("trailing newline\n", "trailing newline"),
+            ("", ""),
+        ] {
+            run(&repo, &["worktree", "lock", "--reason", given, &wt]).await;
+            let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
+            assert_eq!(got, locked_with(read), "read for {given:?}");
+            assert_lock_refusal_text(&repo, &wt, read).await;
+            run(&repo, &["worktree", "unlock", &wt]).await;
+        }
+    }
+
+    /// A `locked` file written by hand: git trims, stops at a NUL and prints control
+    /// bytes as `?`, and the read names the same text; where git's words can't be
+    /// named (a cut message, bytes that aren't UTF-8, a file git can't read) the
+    /// reason is doubt while the lock stays certain.
+    #[tokio::test]
+    async fn refusal_lock_reason_follows_git_for_hand_written_lock_files() {
+        let (_base, repo, wt) = refusal_fixture("refusal-lock-raw").await;
+        let lock_file = admin_dir(&wt).await.join("locked");
+        let longest = "x".repeat(MAX_PRINTED_LOCK_REASON);
+        let printed: [(&[u8], &str); 5] = [
+            (b"  padded \t\r\n\n", "padded"),
+            (b"crlf\r\nlines\r\n", "crlf?\nlines"),
+            (b"\x0bvt\x0c tab\tdel\x7f", "?vt? tab\tdel?"),
+            (b"ab \0cd  ", "ab "),
+            (longest.as_bytes(), &longest),
+        ];
+        for (raw, read) in printed {
+            std::fs::write(&lock_file, raw).unwrap();
+            let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
+            assert_eq!(got, locked_with(read), "read for {raw:?}");
+            assert_lock_refusal_text(&repo, &wt, read).await;
+        }
+        let too_long = "x".repeat(MAX_PRINTED_LOCK_REASON + 1);
+        for raw in [too_long.as_bytes(), b"f\xffg"] {
+            std::fs::write(&lock_file, raw).unwrap();
+            let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
+            assert_eq!(got, refusal(T, F, F), "doubt for {:?}", &raw[..3]);
+            assert_ne!(git_remove_exit(&repo, &wt).await, 0);
+        }
+        std::fs::remove_file(&lock_file).unwrap();
+        std::fs::create_dir(&lock_file).unwrap();
+        let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
+        assert_eq!(got, refusal(T, F, F), "a `locked` folder");
+        assert_ne!(git_remove_exit(&repo, &wt).await, 0);
+    }
+
+    /// The reason read stops one byte past what `worktree lock --reason` writes for the
+    /// longest reason git prints whole: past it the reason is doubt, even where git
+    /// would trim the rest away.
+    #[tokio::test]
+    async fn refusal_lock_reason_read_is_bounded() {
+        let (_base, repo, wt) = refusal_fixture("refusal-lock-bounded").await;
+        let lock_file = admin_dir(&wt).await.join("locked");
+        let longest = "x".repeat(MAX_PRINTED_LOCK_REASON);
+        std::fs::write(&lock_file, format!("{longest}\n")).unwrap();
+        let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
+        assert_eq!(got, locked_with(&longest), "the longest `--reason` file");
+        assert_lock_refusal_text(&repo, &wt, &longest).await;
+        for raw in [
+            format!("{longest}\n\n"),
+            format!("short{}", " ".repeat(1 << 20)),
+        ] {
+            std::fs::write(&lock_file, &raw).unwrap();
+            let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
+            assert_eq!(got, refusal(T, F, F), "doubt for {} bytes", raw.len());
+            assert_ne!(git_remove_exit(&repo, &wt).await, 0);
+        }
+    }
+
+    /// A `locked` FIFO with no writer: the read never opens it to wait, and the reason
+    /// is doubt. It runs on its own thread and runtime, failed past a bound, since a
+    /// blocking open would stall the runtime any timer would need. git's own refusal
+    /// blocks on the same file, so no oracle runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refusal_lock_reason_never_waits_on_a_fifo() {
+        let (_base, repo, wt) = refusal_fixture("refusal-lock-fifo").await;
+        let lock_file = admin_dir(&wt).await.join("locked");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&lock_file)
+            .status();
+        assert!(made.is_ok_and(|s| s.success()), "mkfifo");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = tx.send(rt.block_on(worktree_remove_refusal(&repo, &wt)));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the read must not wait on a FIFO")
+            .unwrap();
+        assert_eq!(got, refusal(T, F, F));
     }
 
     #[tokio::test]
@@ -6989,11 +7192,23 @@ detached
     }
 
     /// The exact JSON `worktreeRemoveRefusal` reads in `src/lib/git/worktree.ts`: a
-    /// `None` axis is a present `null` key, and no key carries a snake_case spelling.
+    /// `None` field is a present `null` key, and no key carries a snake_case spelling.
     #[test]
     fn worktree_remove_refusal_serializes_to_the_ts_wire_shape() {
-        let json = serde_json::to_string(&refusal(Some(true), None, Some(false))).unwrap();
-        assert_eq!(json, r#"{"locked":true,"dirty":null,"submodules":false}"#);
-        assert!(!json.contains('_'), "{json}");
+        let read = WorktreeRemoveRefusal {
+            lock_reason: Some("usb".to_owned()),
+            ..refusal(Some(true), None, Some(false))
+        };
+        let json = serde_json::to_string(&read).unwrap();
+        assert_eq!(
+            json,
+            r#"{"locked":true,"lockReason":"usb","dirty":null,"submodules":false}"#
+        );
+        let json = serde_json::to_string(&refusal(None, None, None)).unwrap();
+        assert_eq!(
+            json,
+            r#"{"locked":null,"lockReason":null,"dirty":null,"submodules":null}"#
+        );
+        assert!(!json.contains("lock_reason"), "{json}");
     }
 }

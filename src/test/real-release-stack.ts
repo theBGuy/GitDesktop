@@ -40,8 +40,8 @@ export const closesOf = (run: ActiveRun) =>
   pty.ptyClose.mock.calls.filter(([id]) => id === taskPtyId(run)).length;
 
 /** Starts task `name` in `folder` through the store's confirmed-run path and
- *  waits until its record landed (after the previous run's close, when there
- *  was one) and its open reached the PTY seam. */
+ *  waits until its record landed and its open reached the PTY seam. A run still
+ *  running there turns the confirm into a re-ask, so the wait fails. */
 export async function startTask(
   name: string,
   folder: string,

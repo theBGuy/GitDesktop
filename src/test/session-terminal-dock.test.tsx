@@ -14,6 +14,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { TabPanel } from "@/features/repository/TabPanel";
 import type { AgentSession } from "@/features/sessions/store";
 import { useSessionTerminal } from "@/features/sessions/useSessionTerminal";
@@ -261,12 +262,16 @@ describe("agent session shell lifetime", () => {
 
     // (s6) Unmount (repository switch, close, takeover) and mount again.
     view.unmount();
+    const attachesBefore = vi.mocked(attachTerminalSession).mock.calls.length;
     const again = render(<Harness session={a} />);
     expect(shellText()).toBe(`open:${tokenOf(a)}`);
     await waitFor(() =>
       expect(
-        vi.mocked(attachTerminalSession).mock.calls.length,
-      ).toBeGreaterThan(1),
+        vi
+          .mocked(attachTerminalSession)
+          .mock.calls.slice(attachesBefore)
+          .map(([id]) => id),
+      ).toContain(idA),
     );
     expect(startTerminalSession).toHaveBeenCalledTimes(1);
     expect(stopsAndDisposes()).toBe(0);
@@ -303,6 +308,31 @@ describe("agent session shell lifetime", () => {
     expect(shellText()).toBe(`open:${tokenOf(a)}`);
     expect(requestTerminalFocus).toHaveBeenCalledTimes(3);
     expect(requestTerminalFocus).toHaveBeenLastCalledWith(restarted);
+  });
+
+  it("a dock collapsed before its shell attaches never takes focus", async () => {
+    h.real = true;
+    const c = session();
+    render(<Harness session={c} />);
+    const outside = outsideButton();
+    // Open and collapse in one step: the gesture's request is armed in the
+    // registry, and the view attaches only once xterm's chunk has loaded.
+    fireEvent.click(screen.getByRole("button", { name: "Toggle terminal" }));
+    expect(requestTerminalFocus).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Hide terminal" }));
+    outside.focus();
+    expect(shellText()).toBe(`closed:${tokenOf(c)}`);
+    await waitFor(() =>
+      expect(document.querySelector(".xterm")).not.toBeNull(),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(document.activeElement).toBe(outside);
+
+    // Opening it again is a gesture, and focuses the shell.
+    fireEvent.click(screen.getByRole("button", { name: "Toggle terminal" }));
+    await waitFor(() =>
+      expect(document.activeElement?.closest(".xterm")).not.toBeNull(),
+    );
   });
 
   it("runs the same sequence on the real registry: two opens, one close", async () => {
@@ -351,5 +381,87 @@ describe("agent session shell lifetime", () => {
       expect.anything(),
       expect.anything(),
     );
+  });
+});
+
+// Last: the view's chunk stays mocked from here on, and this case runs on
+// fresh copies of the dock, the shell store and the registry.
+describe("the dock when the terminal view's chunk fails to load", () => {
+  it("shows the failure in the dock, and Retry mounts the shell's terminal", async () => {
+    h.real = true;
+    let failures = 2;
+    vi.doMock("@/features/terminal/Terminal", async (importOriginal) => {
+      if (failures > 0) {
+        failures--;
+        throw new Error("chunk failed to load");
+      }
+      return importOriginal();
+    });
+    vi.resetModules();
+    const { TerminalDock: FreshDock } = await import(
+      "@/features/terminal/TerminalDock"
+    );
+    const { useSessionTerminal: useFreshTerminal } = await import(
+      "@/features/sessions/useSessionTerminal"
+    );
+    const shells = await import("@/features/terminal/session-shells");
+    const reg = await import("@/features/terminal/sessions");
+    await reg.closeLeftoverTerminals();
+    const s = session();
+
+    function FreshCanvas() {
+      const t = useFreshTerminal(s);
+      return (
+        <div>
+          <button type="button" onClick={t.toggleTerminal}>
+            Toggle terminal
+          </button>
+          <FreshDock
+            session={s}
+            open={t.terminalOpen}
+            onOpenChange={t.setTerminalOpen}
+            launch={t.launch}
+            onRestart={t.restartTerminal}
+            onStop={t.stopTerminal}
+          />
+        </div>
+      );
+    }
+
+    render(
+      <ErrorBoundary>
+        <FreshCanvas />
+      </ErrorBoundary>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Toggle terminal" }));
+
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "The terminal display didn't load. What's running here is still running.",
+    );
+    // The dock's own chrome stays; the app's error screen never shows.
+    expect(screen.getByRole("button", { name: "Hide terminal" })).toBeTruthy();
+    expect(screen.queryByText("Something went wrong")).toBeNull();
+
+    retry.focus();
+    fireEvent.click(retry);
+    expect(screen.getByRole("button", { name: "Retrying…" })).toBe(retry);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Retry" })).toBe(retry),
+    );
+    expect(retry).not.toHaveAttribute("aria-disabled");
+    expect(document.activeElement).toBe(retry);
+
+    // Success hands the Retry's focus to the revealed terminal.
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(document.activeElement?.closest(".xterm")).not.toBeNull(),
+    );
+    expect(screen.queryByRole("button", { name: /Retry/ })).toBeNull();
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1);
+    expect(h.pty.ptyClose).not.toHaveBeenCalled();
+
+    cleanup();
+    await shells.endSessionShell(s.id);
   });
 });

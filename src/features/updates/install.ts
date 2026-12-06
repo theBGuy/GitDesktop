@@ -4,6 +4,7 @@ import {
   holdTerminalOpens,
 } from "@/features/terminal/sessions";
 import { confirmAppExit } from "@/lib/parked-writes";
+import { holdExitAnnouncements } from "@/lib/stores/taskRun";
 import { toastComposedError, toastError } from "@/lib/toast";
 import { installUpdate, type Update } from "@/lib/updater";
 
@@ -36,6 +37,7 @@ export async function installUpdateWithToast(
   // initializer would narrow them to null for the reads after it.
   let closeFailure = null as { error: unknown } | null;
   let releaseOpens = null as (() => void) | null;
+  let releaseAnnouncements = null as (() => void) | null;
   try {
     const installed = await installUpdate(
       update,
@@ -59,6 +61,9 @@ export async function installUpdateWithToast(
         );
         if (!proceed) return false;
         toast.loading(`Installing v${update.version}…`, { id });
+        // Held to the end of the install, since the close's Exit events can
+        // land after it answers.
+        releaseAnnouncements = holdExitAnnouncements();
         releaseOpens = await holdTerminalOpens();
         const closed = await closeAllTerminals();
         if (!closed.ok) {
@@ -96,6 +101,7 @@ export async function installUpdateWithToast(
     }
   } finally {
     releaseOpens?.();
+    releaseAnnouncements?.();
     installing = false;
   }
 }

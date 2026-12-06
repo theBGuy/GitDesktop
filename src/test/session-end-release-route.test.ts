@@ -35,6 +35,7 @@ const h = vi.hoisted(() => ({
       _args?: Record<string, unknown>,
     ): Promise<WorktreeRemoveRefusal> => ({
       locked: false,
+      lockReason: null,
       dirty: false,
       submodules: false,
     }),
@@ -120,11 +121,20 @@ const find = () =>
 /** Keep's refusal read: nothing certain. */
 const NONE: WorktreeRemoveRefusal = {
   locked: false,
+  lockReason: null,
   dirty: false,
   submodules: false,
 };
 /** A certain refusal: git refuses a dirty tree. */
 const DIRTY: WorktreeRemoveRefusal = { ...NONE, dirty: true };
+/** A lock read with `lockReason`: the user worktree list leaves an agent
+ *  session's worktree out, so only the read itself can name it. */
+const locked = (lockReason: string | null): WorktreeRemoveRefusal => ({
+  ...NONE,
+  locked: true,
+  lockReason,
+});
+const LOCK_ADVICE = "use 'remove -f -f' to override or unlock first";
 
 /** What the store held for the worktree's run when git was asked to remove it. */
 let atRemove: string[] = [];
@@ -279,10 +289,15 @@ describe("Keep with a squash stops first", () => {
     // The shell's own close succeeded; remembered, not disposed, its output
     // stays for the dock to attach.
     expect(closed(shellId)).toBe(true);
-    expect(useSessionShellsStore.getState().shells[ID]).toBeDefined();
-    expect(terminalSessionsUnder(WT)).toContain(shellId);
-    expect(await attachedOutput(shellId)).toContain("shell said this");
+    // The dock attaches what the surviving shell record names.
+    const kept = useSessionShellsStore.getState().shells[ID];
+    if (!kept) throw new Error("the shell's record didn't survive");
+    const keptId = shellPtyId(ID, kept.launch.token);
+    expect(terminalSessionsUnder(WT)).toContain(keptId);
+    expect(await attachedOutput(keptId)).toContain("shell said this");
+    // The hold lifted: the task's Stop works, and a start then goes.
     pty.failingCloses.clear();
+    await expectStillRunningWithStop(run);
     await expectStartsAgain(WT);
   });
 
@@ -316,35 +331,69 @@ describe("Keep with a squash stops first", () => {
 });
 
 describe("Keep without a squash and a certain refusal", () => {
-  it("stops nothing and holds starts under the worktree until the removal settles", async () => {
+  it("shows git's refusal, stopping nothing and running no git", async () => {
     h.refusal.mockResolvedValue(DIRTY);
     const run = await startTask("build", WT);
-    let closesAtRemove = -1;
-    const remove = vi.mocked(removeWorktree).getMockImplementation();
-    vi.mocked(removeWorktree).mockImplementationOnce(async (...args) => {
-      closesAtRemove = pty.ptyClose.mock.calls.length;
-      return remove ? remove(...args) : OUTCOME;
-    });
     await useSessionsStore.getState().keep(ID, false);
     expect(h.refusal).toHaveBeenCalledExactlyOnceWith({
       repoPath: REPO,
       path: WT,
     });
-    expect(closesAtRemove).toBe(0);
-    // git removed it anyway: what ran there is forgotten (its dispose closes it).
-    expect(closed(taskPtyId(run))).toBe(true);
+    expect(removeWorktree).not.toHaveBeenCalled();
     expect(squashWorktree).not.toHaveBeenCalled();
-    expect(atRemove).toEqual(["running"]);
-    expect(heldAtRemove).toEqual([true]);
+    expect(pty.ptyClose).not.toHaveBeenCalled();
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(errorText()).toBe(
+      `fatal: '${WT}' contains modified or untracked files, use --force to delete it`,
+    );
     expect(refuseHeldStart(`${WT}/sub`, "the terminal")).toBe(false);
-    expect(liveRun(WT)).toBeNull();
-    expect(find()?.kept).toBe(true);
+    expect(liveRun(WT)?.token).toBe(run.token);
+    expect(liveRun(WT)?.status).toBe("running");
+    expect(find()?.kept).toBe(false);
+    expect(useSessionsStore.getState().busyId).toBeNull();
   });
+
+  it.each([
+    [
+      "a two-line reason",
+      "on a usb drive\nsecond line",
+      `fatal: cannot remove a locked working tree, lock reason: on a usb drive\nsecond line\n${LOCK_ADVICE}`,
+    ],
+    [
+      "no reason",
+      "",
+      `fatal: cannot remove a locked working tree;\n${LOCK_ADVICE}`,
+    ],
+  ])(
+    "a lock with %s shows git's lock refusal, stopping neither the task nor the shell",
+    async (_name, reason, text) => {
+      h.refusal.mockResolvedValue(locked(reason));
+      const shellId = await launchShell();
+      const run = await startTask("build", WT);
+      await useSessionsStore.getState().keep(ID, false);
+      expect(h.refusal).toHaveBeenCalledExactlyOnceWith({
+        repoPath: REPO,
+        path: WT,
+      });
+      expect(removeWorktree).not.toHaveBeenCalled();
+      expect(pty.ptyClose).not.toHaveBeenCalled();
+      expect(closed(shellId)).toBe(false);
+      expect(errorText()).toBe(text);
+      expect(liveRun(WT)?.token).toBe(run.token);
+      expect(liveRun(WT)?.status).toBe("running");
+      expect(useSessionShellsStore.getState().shells[ID]).toBeDefined();
+      expect(find()?.kept).toBe(false);
+    },
+  );
 
   it.each<[string, () => void]>([
     [
       "an unreadable axis",
       () => h.refusal.mockResolvedValue({ ...NONE, dirty: null }),
+    ],
+    [
+      "a lock whose reason couldn't be named",
+      () => h.refusal.mockResolvedValue(locked(null)),
     ],
     [
       "a failed read",
@@ -374,14 +423,17 @@ describe("Discard stops the shell through its release", () => {
     const unsubscribe = useSessionShellsStore.subscribe((s) => {
       if (!s.shells[ID]) dropped = true;
     });
+    let discarding: Promise<void> | undefined;
     try {
-      const discarding = useSessionsStore.getState().discard(ID);
+      discarding = useSessionsStore.getState().discard(ID);
       await vi.waitFor(() => expect(pty.ptyClose).toHaveBeenCalledTimes(1));
       expect(useSessionShellsStore.getState().shells[ID]?.open).toBe(true);
       expect(dropped).toBe(false);
+    } finally {
+      // Settled on every path, so a failed wait never leaves the close pending
+      // into the next case's reset.
       close.reject(STOP_DEADLINE);
       await discarding;
-    } finally {
       unsubscribe();
     }
     expect(dropped).toBe(false);

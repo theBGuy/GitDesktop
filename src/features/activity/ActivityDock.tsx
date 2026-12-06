@@ -49,7 +49,7 @@ import {
   TASK_STOP_REASON,
 } from "@/features/terminal/task-stop-copy";
 import { openAutomationResult } from "@/lib/automations/results";
-import { clipTitle } from "@/lib/clip-title";
+import { clipTitle, clipTitleFromText } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
 import { focusIsLost } from "@/lib/focus-lost";
 import { validateRepo } from "@/lib/git/api";
@@ -85,6 +85,7 @@ import {
 import {
   type ActiveRun,
   dockTaskRuns,
+  onScreenFolderKey,
   runningTaskRuns,
   taskFolderKey,
   useTaskRunStore,
@@ -411,7 +412,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
   const prevLiveKeys = useRef<string[]>([]);
 
   const live = liveTasks(tasks);
-  const openKey = repoPath === null ? null : taskFolderKey(repoPath);
+  const openKey = useUiStore(onScreenFolderKey);
   const runLabels = taskRowLabels(dockRuns);
   // Reviews keep their own order; task rows follow, oldest first.
   const rows: LiveRow[] = [
@@ -1073,7 +1074,8 @@ function TaskRunRow({
   /** The folder's label (`taskRowLabels`): every name carries it; the meta line
    *  leaves it out while the folder is on screen. */
   label: string;
-  /** The run's folder is the repository on screen. */
+  /** The repository view shows the run's folder (`onScreenFolderKey`, the
+   *  rule its exit announcement names the folder by). */
   onScreen: boolean;
   onOpen: (run: ActiveRun) => void;
 }) {
@@ -1113,7 +1115,7 @@ function TaskRunRow({
                 ) : (
                   <Spinner className="size-3 shrink-0" />
                 )}
-                <span className="truncate">
+                <span className="truncate" onMouseEnter={clipTitleFromText}>
                   Task · {result ? result.text(run.code) : "Running"}
                   {onScreen ? "" : ` · ${label}`}
                 </span>

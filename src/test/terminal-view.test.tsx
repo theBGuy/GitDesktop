@@ -1,4 +1,10 @@
-import { cleanup, render } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import { Activity, createElement, StrictMode } from "react";
 import {
   afterEach,
@@ -16,6 +22,7 @@ import {
   type TerminalStartOpts,
 } from "@/features/terminal/sessions";
 import { Terminal } from "@/features/terminal/Terminal";
+import type { PtyEvent } from "@/lib/pty";
 import { unmockedCommands } from "./setup";
 
 const h = vi.hoisted(() => {
@@ -267,5 +274,192 @@ describe("Terminal view", () => {
     unmount();
     expect(h.pty.ptyOpen).not.toHaveBeenCalled();
     expect(h.pty.ptyClose).not.toHaveBeenCalled();
+  });
+});
+
+describe("display load failure", () => {
+  // xterm loads once per registry, so this case loads a fresh registry and
+  // view whose chunk fails twice before it loads.
+  it("shows the failure with a Retry that reloads only the display", async () => {
+    let failures = 2;
+    vi.doMock("@xterm/xterm", async () => {
+      if (failures > 0) {
+        failures--;
+        throw new Error("chunk failed to load");
+      }
+      return { Terminal: h.FakeTerminal };
+    });
+    vi.resetModules();
+    const reg = await import("@/features/terminal/sessions");
+    const { Terminal: FreshTerminal } = await import(
+      "@/features/terminal/Terminal"
+    );
+    await reg.closeLeftoverTerminals();
+    const id = nextId();
+    reg.startTerminalSession(id, start());
+    const outside = outsideButton();
+    const { container } = render(
+      <FreshTerminal sessionId={id} className="term-host" />,
+    );
+    const host = hostOf(container);
+
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(host).toHaveTextContent(
+      "The terminal display didn't load. What's running here is still running.",
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "The terminal display didn't load. What's running here is still running.",
+    );
+    expect(document.activeElement).toBe(outside);
+
+    // A second failure shows the block again, focus still on its Retry.
+    retry.focus();
+    fireEvent.click(retry);
+    const held = screen.getByRole("button", { name: "Retrying…" });
+    expect(held).toBe(retry);
+    expect(held).toHaveAttribute("aria-disabled", "true");
+    expect(held).toHaveAccessibleDescription("Loading the terminal display");
+    expect(await screen.findByRole("button", { name: "Retry" })).toBe(retry);
+    expect(document.activeElement).toBe(retry);
+
+    // Success shows the terminal, which takes the Retry's focus.
+    fireEvent.click(retry);
+    const el = await placed(host);
+    expect(screen.queryByRole("button", { name: /Retry/ })).toBeNull();
+    expect([...host.children]).toEqual([el]);
+    expect(document.activeElement?.closest(".xterm")).toBe(el);
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1);
+    expect(h.pty.ptyClose).not.toHaveBeenCalled();
+    await reg.disposeTerminalSessionsUnder(CWD);
+  });
+
+  it("a successful Retry leaves focus where the user moved it, the start's focus request retired", async () => {
+    let failures = 1;
+    vi.doMock("@xterm/xterm", async () => {
+      if (failures > 0) {
+        failures--;
+        throw new Error("chunk failed to load");
+      }
+      return { Terminal: h.FakeTerminal };
+    });
+    vi.resetModules();
+    const reg = await import("@/features/terminal/sessions");
+    const { Terminal: FreshTerminal } = await import(
+      "@/features/terminal/Terminal"
+    );
+    await reg.closeLeftoverTerminals();
+    const id = nextId();
+    reg.startTerminalSession(id, start());
+    // A launch's own focus request, armed before anything is attached.
+    reg.requestTerminalFocus(id);
+    const { container } = render(
+      <FreshTerminal sessionId={id} className="term-host" />,
+    );
+    const host = hostOf(container);
+    const retry = await screen.findByRole("button", { name: "Retry" });
+
+    retry.focus();
+    fireEvent.click(retry);
+    const elsewhere = outsideButton();
+    const el = await placed(host);
+    expect(termOf(el).focus).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(elsewhere);
+    await reg.disposeTerminalSessionsUnder(CWD);
+  });
+
+  it("a focused Retry of the view's chunk hands focus to the terminal when xterm failed too", async () => {
+    let xtermFailures = 1;
+    vi.doMock("@xterm/xterm", async () => {
+      if (xtermFailures > 0) {
+        xtermFailures--;
+        throw new Error("chunk failed to load");
+      }
+      return { Terminal: h.FakeTerminal };
+    });
+    let viewFailures = 1;
+    vi.doMock("@/features/terminal/Terminal", async (importOriginal) => {
+      if (viewFailures > 0) {
+        viewFailures--;
+        throw new Error("chunk failed to load");
+      }
+      return importOriginal();
+    });
+    try {
+      vi.resetModules();
+      const reg = await import("@/features/terminal/sessions");
+      const { LazyTerminal } = await import("@/features/terminal/LazyTerminal");
+      await reg.closeLeftoverTerminals();
+      const id = nextId();
+      reg.startTerminalSession(id, start());
+      const { container } = render(
+        <LazyTerminal
+          sessionId={id}
+          className="term-host"
+          loadingName="the terminal"
+        />,
+      );
+      const retry = await screen.findByRole("button", { name: "Retry" });
+      await vi.waitFor(() => expect(reg.terminalDisplay(id)).toBe("failed"));
+
+      retry.focus();
+      fireEvent.click(retry);
+      // The chunk's failure block wears the host's class too: find the host
+      // once the view replaced it.
+      await vi.waitFor(() =>
+        expect(screen.queryByRole("button", { name: /Retry/ })).toBeNull(),
+      );
+      const el = await placed(hostOf(container));
+      await vi.waitFor(() =>
+        expect(document.activeElement?.closest(".xterm")).toBe(el),
+      );
+      await reg.disposeTerminalSessionsUnder(CWD);
+    } finally {
+      vi.doUnmock("@/features/terminal/Terminal");
+    }
+  });
+
+  it("says the process still runs only while it does", async () => {
+    vi.doMock("@xterm/xterm", async () => {
+      throw new Error("chunk failed to load");
+    });
+    vi.resetModules();
+    const reg = await import("@/features/terminal/sessions");
+    const { Terminal: FreshTerminal } = await import(
+      "@/features/terminal/Terminal"
+    );
+    await reg.closeLeftoverTerminals();
+    const exited = nextId();
+    const stopped = nextId();
+    reg.startTerminalSession(exited, start());
+    reg.startTerminalSession(stopped, start());
+    const { rerender } = render(
+      <FreshTerminal sessionId={exited} className="term-host" />,
+    );
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent(
+      "The terminal display didn't load. What's running here is still running.",
+    );
+
+    // An exit while the block shows drops the second sentence.
+    const call = h.pty.ptyOpen.mock.calls.find((c) => c[0] === exited);
+    if (!call) throw new Error(`no ptyOpen for ${exited}`);
+    act(() => (call[2] as (e: PtyEvent) => void)({ type: "exit", code: 0 }));
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /^The terminal display didn't load\.$/,
+    );
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+
+    // So does a resolved close with no exit event yet.
+    rerender(<FreshTerminal sessionId={stopped} className="term-host" />);
+    await vi.waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "What's running here is still running.",
+      ),
+    );
+    await act(() => reg.stopTerminalSession(stopped));
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /^The terminal display didn't load\.$/,
+    );
+    await reg.disposeTerminalSessionsUnder(CWD);
   });
 });

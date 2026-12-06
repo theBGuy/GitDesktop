@@ -7,14 +7,13 @@ import {
   WarningCircleIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { lazy, Suspense } from "react";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
-import { LazyPanelFallback } from "@/components/lazy-panel-fallback";
 import { PathText } from "@/components/path-text";
 import { SizedLabel } from "@/components/sized-label";
 import { Button } from "@/components/ui/button";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
+import { LazyTerminal } from "@/features/terminal/LazyTerminal";
 import {
   TASK_STOP_LABEL,
   TASK_STOP_REASON,
@@ -29,13 +28,6 @@ import {
   useTaskRunStore,
 } from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
-
-// The terminal view only shows the run's session; the store starts and stops
-// it, so hiding this pane or switching folders leaves the run going. Lazy so
-// the view's chunk loads with the first run rather than on boot.
-const Terminal = lazy(() =>
-  import("@/features/terminal/Terminal").then((m) => ({ default: m.Terminal })),
-);
 
 const INTERPRETER_LABELS: Record<string, string> = Object.fromEntries(
   INTERPRETERS.map((i) => [i.id, i.label]),
@@ -175,20 +167,15 @@ export function TaskRunView() {
         )}
       </div>
 
-      <Suspense
-        fallback={
-          <LazyPanelFallback
-            name="the task output"
-            className="min-h-0 flex-1 p-1"
-          />
-        }
-      >
-        <Terminal
-          key={ptyId}
-          sessionId={ptyId}
-          className="min-h-0 flex-1 px-1 pb-1"
-        />
-      </Suspense>
+      {/* The terminal view only shows the run's session; the store starts and
+          stops it, so hiding this pane or switching folders leaves the run
+          going. Lazy so the view's chunk loads with the first run. */}
+      <LazyTerminal
+        key={ptyId}
+        sessionId={ptyId}
+        className="min-h-0 flex-1 px-1 pb-1"
+        loadingName="the task output"
+      />
     </div>
   );
 }

@@ -27,7 +27,7 @@ import {
   isWorktreePromoting,
   WORKTREE_PROMOTING_MESSAGE,
 } from "@/lib/stores/worktree-removal";
-import { forgetSpy, holdHandle, releaseHandle } from "./folder-release-handle";
+import { forgetSpy, releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
 // `isWindows` is read once at import, and jsdom's empty platform reads as
@@ -43,7 +43,6 @@ vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
     typeof import("@/features/terminal/session-shells")
   >()),
   releaseFolder: vi.fn(async () => undefined),
-  holdFolder: vi.fn(async (f: string) => holdHandle(f)),
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),

@@ -3,7 +3,7 @@ import { renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FolderRelease } from "@/features/terminal/session-shells";
-import { holdFolder, releaseFolder } from "@/features/terminal/session-shells";
+import { releaseFolder } from "@/features/terminal/session-shells";
 import {
   gitOpState,
   gitSubmoduleChanges,
@@ -12,12 +12,7 @@ import {
 } from "@/lib/git/api";
 import { useRemoveSubmodule } from "@/lib/git/queries";
 import type { SubmoduleChanges, SubmoduleRemoveOutcome } from "@/lib/git/types";
-import {
-  forgetSpy,
-  holdHandle,
-  holdHandles,
-  releaseHandle,
-} from "./folder-release-handle";
+import { forgetSpy, releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
 // `isWindows` is read once at import, and jsdom's empty platform reads as
@@ -33,7 +28,6 @@ vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
     typeof import("@/features/terminal/session-shells")
   >()),
   releaseFolder: vi.fn(async () => undefined),
-  holdFolder: vi.fn(async (f: string) => holdHandle(f)),
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -50,6 +44,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
     rebaseStop: null,
   })),
   gitSubmodules: vi.fn(async () => [{ path: SUB, status: "ok" }]),
+  // No unmerged path, and a settled .gitmodules.
+  gitStatus: vi.fn(async () => ({ entries: [] })),
 }));
 
 // The repository path ends in a separator and the submodule sits at a nested
@@ -116,11 +112,11 @@ function renderRemove() {
 const ARGS = { path: SUB, force: false, deleteModuleData: true };
 
 beforeEach(() => {
+  vi.mocked(releaseFolder).mockImplementation(async (f) => releaseHandle(f));
   vi.mocked(gitSubmoduleChanges).mockResolvedValue(changes());
 });
 
 afterEach(() => {
-  vi.mocked(releaseFolder).mockImplementation(async (f) => releaseHandle(f));
   forgetSpy.mockImplementation(async () => undefined);
   vi.mocked(gitSubmoduleRemove).mockReset();
   vi.mocked(gitSubmoduleChanges).mockReset();
@@ -220,13 +216,11 @@ describe("an unforced remove the gate is certain to refuse keeps the submodule's
   ];
 
   it.each(refusedCases)(
-    "%s: held, not released, the unforced remove still runs",
+    "%s: answered with the backend's dirty refusal; nothing stops and the remove never runs",
     async (_name, over) => {
       vi.mocked(gitSubmoduleChanges).mockResolvedValue(changes(over));
-      const refused = outcome({ refusedDirty: true });
-      vi.mocked(gitSubmoduleRemove).mockResolvedValue(refused);
       await expect(renderRemove().current.mutateAsync(ARGS)).resolves.toEqual(
-        refused,
+        outcome({ refusedDirty: true }),
       );
       expect(gitSubmoduleChanges).toHaveBeenCalledExactlyOnceWith(
         REPO,
@@ -234,14 +228,7 @@ describe("an unforced remove the gate is certain to refuse keeps the submodule's
         false,
       );
       expect(releaseFolder).not.toHaveBeenCalled();
-      expect(holdFolder).toHaveBeenCalledExactlyOnceWith(FOLDER);
-      expect(holdHandles.at(-1)?.done).toHaveBeenCalledOnce();
-      expect(gitSubmoduleRemove).toHaveBeenCalledExactlyOnceWith(
-        REPO,
-        SUB,
-        false,
-        true,
-      );
+      expect(gitSubmoduleRemove).not.toHaveBeenCalled();
       expect(forgetSpy).not.toHaveBeenCalled();
     },
   );
@@ -344,7 +331,7 @@ describe("an unforced remove the gate is certain to refuse keeps the submodule's
     expect(order).toEqual([`release:${FOLDER}`, "remove"]);
   });
 
-  it("a dirty refusal, then the forced retry: one release, then the remove, then one forget", async () => {
+  it("a predicted dirty refusal, then the forced retry: one release, then the remove, then one forget", async () => {
     vi.mocked(gitSubmoduleChanges).mockResolvedValue(
       changes({
         files: [{ path: "new.txt", staged: null, unstaged: "untracked" }],
@@ -367,10 +354,9 @@ describe("an unforced remove the gate is certain to refuse keeps the submodule's
     await expect(result.current.mutateAsync(ARGS)).resolves.toEqual(
       outcome({ refusedDirty: true }),
     );
-    expect(order).toEqual(["remove:false"]);
+    expect(order).toEqual([]);
     await result.current.mutateAsync({ ...ARGS, force: true });
     expect(order).toEqual([
-      "remove:false",
       `release:${FOLDER}`,
       "remove:true",
       `forget:${FOLDER}`,
@@ -378,15 +364,12 @@ describe("an unforced remove the gate is certain to refuse keeps the submodule's
     expect(gitSubmoduleChanges).toHaveBeenCalledOnce();
   });
 
-  it("a predicted refusal the remove does not make still forgets the folder, held, not released", async () => {
+  it("a predicted refusal releases nothing, so it leaves nothing to lift", async () => {
     vi.mocked(gitSubmoduleChanges).mockResolvedValue(
       changes({ toSha: OTHER_SHA }),
     );
-    vi.mocked(gitSubmoduleRemove).mockResolvedValue(outcome());
     await renderRemove().current.mutateAsync(ARGS);
     expect(releaseFolder).not.toHaveBeenCalled();
-    expect(holdFolder).toHaveBeenCalledExactlyOnceWith(FOLDER);
-    expect(holdHandles.at(-1)?.done).toHaveBeenCalledOnce();
-    expect(forgetSpy).toHaveBeenCalledExactlyOnceWith(FOLDER);
+    expect(forgetSpy).not.toHaveBeenCalled();
   });
 });

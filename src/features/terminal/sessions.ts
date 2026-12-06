@@ -36,6 +36,16 @@ const STOPPED: StopResult = { ok: true };
 
 type Grid = { cols: number; rows: number };
 
+/** What a view shows for its session: the terminal, or the display-load
+ *  failure with its Retry ("retrying" while that Retry's load runs). */
+export type TerminalDisplay = "ok" | "failed" | "retrying";
+
+/** Output kept while xterm isn't loaded, oldest dropped first: 1 MiB is far
+ *  more than xterm's default 1000-line scrollback would show of it. It counts
+ *  `chunk.length` (bytes for output, UTF-16 units for status lines), and a cut
+ *  can split an escape or UTF-8 sequence, garbling the first kept line. */
+export const QUEUED_OUTPUT_CAP = 1024 * 1024;
+
 // xterm's JS loads on demand, so importers of this module (the boot-path task
 // store) keep it out of the startup bundle; its stylesheet stays with the view
 // (Terminal.tsx), the one place an element reaches the screen.
@@ -66,12 +76,20 @@ interface Session {
    *  later closes issue nothing). A rejected close is cleared so the next one
    *  sends `ptyClose` again. */
   close: Promise<StopResult> | null;
+  /** Set once a close resolved: the process is gone, its exit line or not. */
+  closed: boolean;
   /** Resolves once a dispose's close settled and the id is forgotten. */
   disposed: Promise<void> | null;
   term: XTerm | null;
   fit: FitAddon | null;
-  /** Output and status lines that arrived before xterm loaded, in order. */
+  /** Output and status lines that arrived before xterm loaded, in order,
+   *  newest kept up to `QUEUED_OUTPUT_CAP`. */
   queued: (Uint8Array | string)[];
+  /** The summed length of `queued`. */
+  queuedSize: number;
+  /** Whether xterm's chunk failed to load for this session and nothing has
+   *  loaded it since; "retrying" while a Retry's load runs. */
+  display: TerminalDisplay;
   /** The latest attach not yet detached; a chunk load places only this one. */
   attach: Attach | null;
   /** One-shot focus request, consumed by the next placement in a host. */
@@ -100,8 +118,8 @@ const TERMINAL_OPTIONS: ITerminalOptions = {
 
 let xtermLoad: Promise<XtermModules> | null = null;
 
-/** Memoized only on success: a failed chunk load is retried by the next start
- *  or attach. */
+/** Memoized only on success: a failed chunk load is retried by the next start,
+ *  attach or Retry. */
 function loadXterm(): Promise<XtermModules> {
   if (!xtermLoad) {
     const load = Promise.all([
@@ -129,14 +147,42 @@ function decodeBase64(b64: string): Uint8Array {
 }
 
 function write(s: Session, chunk: Uint8Array | string): void {
-  if (s.term) s.term.write(chunk);
-  else s.queued.push(chunk);
+  if (s.term) {
+    s.term.write(chunk);
+    return;
+  }
+  s.queued.push(chunk);
+  s.queuedSize += chunk.length;
+  while (s.queuedSize > QUEUED_OUTPUT_CAP) {
+    const head = s.queued[0];
+    const over = s.queuedSize - QUEUED_OUTPUT_CAP;
+    if (head.length <= over) {
+      s.queued.shift();
+      s.queuedSize -= head.length;
+    } else {
+      s.queued[0] = head.slice(over);
+      s.queuedSize -= over;
+    }
+  }
+}
+
+const displayListeners = new Set<() => void>();
+
+function notifyDisplay(): void {
+  for (const listener of displayListeners) listener();
+}
+
+function setDisplay(s: Session, display: TerminalDisplay): void {
+  if (s.display === display) return;
+  s.display = display;
+  notifyDisplay();
 }
 
 /** Marks the session exited once: its status line, then `onExit`. */
 function finish(s: Session, line: string, code: number | null): void {
   if (s.disposing || s.status === "exited") return;
   s.status = "exited";
+  notifyDisplay();
   write(s, line);
   s.onExit?.(code);
 }
@@ -284,7 +330,14 @@ export async function closeAllTerminals(): Promise<
 function loadTerminal(s: Session): void {
   loadXterm().then(
     (x) => materialize(s, x),
-    () => undefined,
+    () => {
+      if (s.term || s.disposing) return;
+      // The failure first showing retires a focus request armed before it (a
+      // launch's): a later load lands after the user may have moved on. One
+      // armed while it shows (a Retry's handoff, a dock gesture) is kept.
+      if (s.display === "ok") s.focusArmed = false;
+      setDisplay(s, "failed");
+    },
   );
 }
 
@@ -302,7 +355,9 @@ function materialize(s: Session, x: XtermModules): void {
   s.fit = fit;
   for (const chunk of s.queued) term.write(chunk);
   s.queued = [];
+  s.queuedSize = 0;
   if (s.attach) place(s, s.attach);
+  setDisplay(s, "ok");
 }
 
 /** Fits the terminal to `host` when the host has a size; reports whether it
@@ -363,10 +418,13 @@ export function startTerminalSession(
     sent: false,
     opened: Promise.resolve(),
     close: null,
+    closed: false,
     disposed: null,
     term: null,
     fit: null,
     queued: [],
+    queuedSize: 0,
+    display: "ok",
     attach: null,
     focusArmed: false,
   };
@@ -409,6 +467,10 @@ function closeOnce(s: Session): Promise<StopResult> {
     .then(
       () => {
         if (s.disposing) forget(s);
+        else if (!s.closed) {
+          s.closed = true;
+          notifyDisplay();
+        }
         return STOPPED;
       },
       (error: unknown) => {
@@ -446,6 +508,8 @@ export function disposeTerminalSession(id: string): Promise<void> {
   s.disposing = true;
   s.focusArmed = false;
   s.queued = [];
+  s.queuedSize = 0;
+  setDisplay(s, "ok");
   if (s.attach) {
     s.attach.ro?.disconnect();
     s.attach = null;
@@ -508,7 +572,7 @@ export function refuseHeldStart(
 
 /** Disposes every session whose cwd is `folder` or inside it (`isPathUnderFolder`), picked
  *  when called; resolves once every close settled, a failed one leaving its id remembered
- *  (`disposeTerminalSession`). */
+ *  (`disposeTerminalSession`). No app route calls it: tests tear their sessions down with it. */
 export function disposeTerminalSessionsUnder(folder: string): Promise<void> {
   const ids = [...sessions.values()]
     .filter((s) => isPathUnderFolder(s.opts.cwd, folder))
@@ -523,6 +587,45 @@ export function requestTerminalFocus(id: string): void {
   if (!s || s.disposing) return;
   if (s.term?.element?.parentElement) s.term.focus();
   else s.focusArmed = true;
+}
+
+/** Drops session `id`'s armed focus request: a view hidden before its next
+ *  placement (a collapsed dock) never takes focus, and a request that predates
+ *  a display failure (LazyTerminal's chunk load) never lands after it. */
+export function cancelTerminalFocus(id: string): void {
+  const s = sessions.get(id);
+  if (s) s.focusArmed = false;
+}
+
+/** Calls `listener` whenever any session's `terminalDisplay` or
+ *  `terminalProcessLive` answer changes. */
+export function subscribeTerminalDisplay(listener: () => void): () => void {
+  displayListeners.add(listener);
+  return () => {
+    displayListeners.delete(listener);
+  };
+}
+
+/** What a view of session `id` shows; "ok" for an unknown or disposing id. */
+export function terminalDisplay(id: string): TerminalDisplay {
+  const s = sessions.get(id);
+  return s && !s.disposing ? s.display : "ok";
+}
+
+/** Whether session `id`'s process may still be running: neither exited nor
+ *  closed (a resolved close). False for an unknown or disposing id. */
+export function terminalProcessLive(id: string): boolean {
+  const s = sessions.get(id);
+  return !!s && !s.disposing && s.status === "running" && !s.closed;
+}
+
+/** Loads xterm again for a session whose load failed. The process is left
+ *  alone: only its display reloads, showing the kept output once it loads. */
+export function retryTerminalDisplay(id: string): void {
+  const s = sessions.get(id);
+  if (!s || s.disposing || s.term || s.display !== "failed") return;
+  setDisplay(s, "retrying");
+  loadTerminal(s);
 }
 
 /** Comparison key for a checkout folder: `normPath` with trailing separators dropped,

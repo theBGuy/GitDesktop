@@ -19,10 +19,10 @@ import {
   squashWorktree,
   type WorktreeRemoveOutcome,
 } from "@/lib/git/worktree";
+import { certainRemoveRefusal } from "@/lib/stores/worktree-removal";
 import { toastError } from "@/lib/toast";
 import {
   forgetSpy,
-  holdHandle,
   releaseHandle,
   releaseHandles,
 } from "./folder-release-handle";
@@ -69,10 +69,9 @@ vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
   >()),
   endSessionShell: vi.fn(async () => undefined),
   releaseFolder: vi.fn(async () => undefined),
-  holdFolder: vi.fn(async (f: string) => holdHandle(f)),
 }));
 vi.mock("@/lib/stores/worktree-removal", () => ({
-  unforcedRemoveRefusalCertain: vi.fn(async () => false),
+  certainRemoveRefusal: vi.fn(async () => null),
 }));
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
@@ -415,13 +414,26 @@ describe("sessions store: what runs in the worktree stops before it is deleted",
     expect(find("k")).toBeUndefined();
   });
 
-  it("a rejected shell end never surfaces from deleteSession", async () => {
+  it("a rejected shell end is toasted, and the record still goes", async () => {
     useSessionsStore.setState({ sessions: [seeded("k", { kept: true })] });
-    vi.mocked(endSessionShell).mockRejectedValueOnce(new Error("gone"));
+    const gone = new Error("gone");
+    vi.mocked(endSessionShell).mockRejectedValueOnce(gone);
     useSessionsStore.getState().deleteSession("k");
     await tick();
     expect(find("k")).toBeUndefined();
-    expect(toastError).not.toHaveBeenCalled();
+    expect(toastError).toHaveBeenCalledExactlyOnceWith(gone);
+  });
+
+  it("a keep git is certain to refuse shows that refusal, stopping nothing and running no git", async () => {
+    useSessionsStore.setState({ sessions: [seeded("k")] });
+    const refusal = { kind: "git", message: "fatal: refused", code: 128 };
+    vi.mocked(certainRemoveRefusal).mockResolvedValueOnce(refusal as never);
+    await useSessionsStore.getState().keep("k", false);
+    expect(toastError).toHaveBeenCalledExactlyOnceWith(refusal);
+    expect(log).toEqual([]);
+    expect(removeWorktree).not.toHaveBeenCalled();
+    expect(find("k")?.kept).toBe(false);
+    expect(useSessionsStore.getState().busyId).toBeNull();
   });
 
   it("keepWinner's sibling discards each release their own worktree", async () => {

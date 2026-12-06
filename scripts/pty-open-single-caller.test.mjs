@@ -24,15 +24,17 @@
 // `pty_open`, as a whole string literal anywhere but the registry, with the
 // same blind spots. The task store's stop is counted in
 // call form (`stopTerminalSession(`) through the same mask and must appear
-// exactly once there; a stop passed around by reference, or reached under
-// another name, is out of its sight.
+// exactly once there, inside the body of its one `function stopRun` declaration
+// (the first `{` after its parameter list to its matching `}`); a stop passed
+// around by reference or reached under another name is out of its sight, and a
+// `stopRun` written as an arrow or a method fails it (no declaration found).
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { literalStrings, maskNonCode } from "./lib/ts-mask.mjs";
+import { literalStrings, maskNonCode, matchBrace } from "./lib/ts-mask.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -51,6 +53,22 @@ const CLOSE_ALL_COMMAND = "pty_close_all";
 const START_CALL = /(?<![\w$])startTerminalSession\s*\(/;
 const TASK_STORE = "src/lib/stores/taskRun.ts";
 const STOP_CALL = /(?<![\w$])stopTerminalSession\s*\(/g;
+const STOP_RUN_DECL = /(?<![\w$.])function\s+stopRun\s*\(/g;
+
+/** The [start, end] of `function stopRun`'s body in masked text, or a
+ *  violation string when there is not exactly one such declaration. */
+function stopRunBody(masked) {
+  const decls = [...masked.matchAll(STOP_RUN_DECL)];
+  if (decls.length !== 1) {
+    return `declares function stopRun ${decls.length} times, not once`;
+  }
+  const params = decls[0].index + decls[0][0].length - 1;
+  const paramsEnd = matchBrace(masked, params);
+  const open = paramsEnd < 0 ? -1 : masked.indexOf("{", paramsEnd);
+  const close = open < 0 ? -1 : matchBrace(masked, open);
+  if (close < 0) return "has a stopRun whose body could not be read";
+  return [open, close];
+}
 
 /** Every .ts / .tsx file under src/ but src/test/, repo-relative with "/". */
 function corpus() {
@@ -92,9 +110,16 @@ function scan(files) {
       out.push(`${rel}: calls startTerminalSession`);
     }
     if (rel === TASK_STORE) {
-      const stops = masked.match(STOP_CALL)?.length ?? 0;
-      if (stops !== 1) {
-        out.push(`${rel}: calls stopTerminalSession ${stops} times, not once`);
+      const stops = [...masked.matchAll(STOP_CALL)];
+      const body = stopRunBody(masked);
+      if (stops.length !== 1) {
+        out.push(
+          `${rel}: calls stopTerminalSession ${stops.length} times, not once`,
+        );
+      } else if (typeof body === "string") {
+        out.push(`${rel}: ${body}`);
+      } else if (stops[0].index < body[0] || stops[0].index > body[1]) {
+        out.push(`${rel}: calls stopTerminalSession outside stopRun`);
       }
     }
   }
@@ -178,6 +203,26 @@ test("a second stopTerminalSession call in the task store is reported, a comment
     [TASK_STORE]: `${files[TASK_STORE]}\n// stopTerminalSession(id) belongs to stopRun\n`,
   };
   assert.deepEqual(scan(cited), []);
+});
+
+test("the one stopTerminalSession call moved out of stopRun is reported (in-memory mutation)", () => {
+  const CALL = "stopTerminalSession(taskPtyId(run))";
+  const text = files[TASK_STORE];
+  assert.equal(text.split(CALL).length, 2, "stopRun's call is spelled once");
+  const mutated = {
+    ...files,
+    [TASK_STORE]: `${text.replace(CALL, () => "stopOutside(run)")}\nfunction stopOutside(run: ActiveRun) {\n  return ${CALL};\n}\n`,
+  };
+  assert.deepEqual(scan(mutated), [
+    `${TASK_STORE}: calls stopTerminalSession outside stopRun`,
+  ]);
+  const renamed = {
+    ...files,
+    [TASK_STORE]: text.replace(/function stopRun\(/, () => "function haltRun("),
+  };
+  assert.deepEqual(scan(renamed), [
+    `${TASK_STORE}: declares function stopRun 0 times, not once`,
+  ]);
 });
 
 test("fails closed on an empty corpus or a missing expected file", () => {

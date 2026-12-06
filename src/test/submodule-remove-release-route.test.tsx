@@ -6,6 +6,7 @@ import { submoduleFolder } from "@/features/terminal/session-shells";
 import { refuseHeldStart } from "@/features/terminal/sessions";
 import {
   gitOpState,
+  gitStatus,
   gitSubmoduleChanges,
   gitSubmoduleRemove,
   gitSubmodules,
@@ -13,6 +14,7 @@ import {
 import { useRemoveSubmodule } from "@/lib/git/queries";
 import type {
   RepoOpState,
+  RepoStatus,
   Submodule,
   SubmoduleChanges,
   SubmoduleRemoveOutcome,
@@ -49,6 +51,7 @@ vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitOpState: vi.fn(),
+  gitStatus: vi.fn(),
   gitSubmodules: vi.fn(),
   gitSubmoduleChanges: vi.fn(),
   gitSubmoduleRemove: vi.fn(),
@@ -64,7 +67,9 @@ const REMOVED = {
   refusedUnreadable: null,
 } as unknown as SubmoduleRemoveOutcome;
 
-// No operation, a listed path, a clean checkout: no refusal is predicted.
+// No unmerged path or unsettled .gitmodules, no operation, a listed path, a
+// clean checkout: no refusal is predicted.
+const QUIET_STATUS = { entries: [] } as unknown as RepoStatus;
 const QUIET_OP = {
   merging: false,
   rebasing: false,
@@ -88,6 +93,8 @@ beforeEach(() => {
   unmockedCommands.length = 0;
   atRemove = [];
   // A queued answer a case left unspent never reaches the next case.
+  vi.mocked(gitStatus).mockReset();
+  vi.mocked(gitStatus).mockResolvedValue(QUIET_STATUS);
   vi.mocked(gitOpState).mockReset();
   vi.mocked(gitOpState).mockResolvedValue(QUIET_OP);
   vi.mocked(gitSubmodules).mockReset();
@@ -138,14 +145,38 @@ describe("the submodule remove over the real task store", () => {
   });
 });
 
-const REFUSED = {
-  refusedDirty: true,
-  refusedUnreadable: null,
-} as unknown as SubmoduleRemoveOutcome;
 const PROBE_FAILED = new Error("probe failed");
 
-describe("each refusal probe is judged on its own", () => {
-  it.each<[string, () => void]>([
+/** The backend's own words for each refusal it answers before any removal. */
+const BACKEND = {
+  conflict:
+    "invalid argument: Can't remove the submodule while a conflict is in progress — resolve the conflicts first.",
+  op: "invalid argument: Can't remove the submodule while a merge, rebase, cherry-pick or revert is in progress — finish or abort it first.",
+  untracked:
+    "invalid argument: .gitmodules isn't tracked yet — stage it or remove it first.",
+  unstaged:
+    "invalid argument: Unstaged changes to .gitmodules — stage or discard them first.",
+  notListed: `invalid argument: not a submodule: ${SUB}`,
+};
+const statusWith = (...entries: object[]) =>
+  ({ entries }) as unknown as RepoStatus;
+
+describe("the refusal is predicted in the backend's own check order", () => {
+  it.each<[string, () => void, string | SubmoduleRemoveOutcome]>([
+    [
+      "unmerged paths during a merge, with the path unlisted",
+      () => {
+        vi.mocked(gitStatus).mockResolvedValueOnce(
+          statusWith({ path: "a.txt", staged: null, unstaged: "conflicted" }),
+        );
+        vi.mocked(gitOpState).mockResolvedValueOnce({
+          ...QUIET_OP,
+          merging: true,
+        });
+        vi.mocked(gitSubmodules).mockResolvedValueOnce([]);
+      },
+      BACKEND.conflict,
+    ],
     [
       "an operation in progress while the list read rejects",
       () => {
@@ -155,10 +186,38 @@ describe("each refusal probe is judged on its own", () => {
         });
         vi.mocked(gitSubmodules).mockRejectedValueOnce(PROBE_FAILED);
       },
+      BACKEND.op,
+    ],
+    [
+      "an untracked .gitmodules, with the path unlisted",
+      () => {
+        vi.mocked(gitStatus).mockResolvedValueOnce(
+          statusWith({
+            path: ".gitmodules",
+            staged: null,
+            unstaged: "untracked",
+          }),
+        );
+        vi.mocked(gitSubmodules).mockResolvedValueOnce([]);
+      },
+      BACKEND.untracked,
+    ],
+    [
+      "unstaged .gitmodules changes",
+      () =>
+        vi.mocked(gitStatus).mockResolvedValueOnce(
+          statusWith({
+            path: ".gitmodules",
+            staged: "modified",
+            unstaged: "modified",
+          }),
+        ),
+      BACKEND.unstaged,
     ],
     [
       "a list read without the path",
       () => vi.mocked(gitSubmodules).mockResolvedValueOnce([]),
+      BACKEND.notListed,
     ],
     [
       "a readable checkout with files changed inside",
@@ -166,25 +225,70 @@ describe("each refusal probe is judged on its own", () => {
         vi
           .mocked(gitSubmoduleChanges)
           .mockResolvedValueOnce({ ...CLEAN_CHANGES, filesTotal: 1 }),
+      {
+        refusedDirty: true,
+        refusedUnreadable: null,
+        moduleDataDeleted: false,
+        moduleDataError: null,
+      },
     ],
   ])(
-    "%s is certain: nothing stops and starts there are held",
-    async (_name, arrange) => {
+    "%s is certain: the backend's answer, nothing stops, no remove runs",
+    async (_name, arrange, answer) => {
       arrange();
       const run = await startTask("build", FOLDER);
-      const held: boolean[] = [];
-      vi.mocked(gitSubmoduleRemove).mockImplementationOnce(async () => {
-        atRemove.push(liveRun(FOLDER)?.status ?? "none");
-        held.push(refuseHeldStart(FOLDER, "the terminal"));
-        return REFUSED;
-      });
-      await expect(removeSubmodule()).resolves.toBe(REFUSED);
-      expect(atRemove).toEqual(["running"]);
-      expect(held).toEqual([true]);
+      const removal = removeSubmodule();
+      if (typeof answer === "string")
+        await expect(removal).rejects.toEqual({
+          kind: "invalidArgument",
+          message: answer,
+        });
+      else await expect(removal).resolves.toEqual(answer);
+      expect(gitSubmoduleRemove).not.toHaveBeenCalled();
+      expect(refuseHeldStart(FOLDER, "the terminal")).toBe(false);
       expect(closesOf(run)).toBe(0);
       await expectStillRunningWithStop(run);
     },
   );
+
+  // The real answer rendered through the same rejection: what the backend's
+  // refusal and the prediction hand the dialog is one value.
+  it("a not-listed path: the predicted refusal equals the backend's", async () => {
+    vi.mocked(gitSubmodules).mockResolvedValueOnce([]);
+    const predicted = await removeSubmodule().catch((e: unknown) => e);
+    vi.mocked(gitSubmoduleRemove).mockRejectedValueOnce({
+      kind: "invalidArgument",
+      message: BACKEND.notListed,
+    });
+    const real = await removeSubmodule(true).catch((e: unknown) => e);
+    expect(predicted).toEqual(real);
+  });
+
+  it.each<[string, () => void]>([
+    [
+      "a failed status read before an unlisted path",
+      () => {
+        vi.mocked(gitStatus).mockRejectedValueOnce(PROBE_FAILED);
+        vi.mocked(gitSubmodules).mockResolvedValueOnce([]);
+      },
+    ],
+    [
+      "a failed operation read before files changed inside",
+      () => {
+        vi.mocked(gitOpState).mockRejectedValueOnce(PROBE_FAILED);
+        vi.mocked(gitSubmoduleChanges).mockResolvedValueOnce({
+          ...CLEAN_CHANGES,
+          filesTotal: 1,
+        });
+      },
+    ],
+  ])("%s is doubt: the task stops first", async (_name, arrange) => {
+    arrange();
+    const run = await startTask("build", FOLDER);
+    await expect(removeSubmodule()).resolves.toBe(REMOVED);
+    expect(atRemove).toEqual(["exited"]);
+    expect(closesOf(run)).toBe(1);
+  });
 
   it.each<[string, boolean, () => void]>([
     [

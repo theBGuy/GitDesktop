@@ -2,7 +2,6 @@ import { toast } from "sonner";
 import { create } from "zustand";
 import {
   endSessionShell,
-  holdFolder,
   releaseFolder,
 } from "@/features/terminal/session-shells";
 import {
@@ -37,7 +36,7 @@ import {
   mcpSupportedFor,
 } from "@/lib/settings/mcp";
 import { repoNameFromPath } from "@/lib/stores/notifications";
-import { unforcedRemoveRefusalCertain } from "@/lib/stores/worktree-removal";
+import { certainRemoveRefusal } from "@/lib/stores/worktree-removal";
 import { errorMessage } from "@/lib/tauri/invoke";
 import { toastError } from "@/lib/toast";
 import { bumpNavVersion } from "./navVersion";
@@ -903,23 +902,22 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     if (!s || s.kept || s.running || get().busyId) return;
     set({ busyId: id });
     try {
+      // Free the worktree dir but keep the branch (it holds the work). The
+      // session lingers as a `kept` record you can resume later. Without a
+      // squash, a removal git is certain to refuse answers in git's words,
+      // stopping nothing and running nothing. A squash can make staged-only
+      // changes clean, so a refusal read before it proves nothing: then, as on
+      // any doubt, what runs inside stops first.
+      const willSquash = squash && s.headHash !== s.base;
+      const refusal = willSquash
+        ? null
+        : await certainRemoveRefusal(s.repoPath, s.worktreePath);
+      if (refusal) throw refusal;
       // A running test container bind-mounts this worktree; stop it first so its
       // mount can't block removing the dir and doesn't linger after Keep.
       if (s.isolation === "container")
         await stopTestContainer(s.worktreePath).catch(() => undefined);
-      // Free the worktree dir but keep the branch (it holds the work). The
-      // session lingers as a `kept` record you can resume later. What runs
-      // inside stops first, before the squash, which can make staged-only
-      // changes clean and so turn a refusal read before it into a removal; only
-      // without a squash does a removal git is certain to refuse keep it
-      // running (held, and git's refusal shows). Any doubt stops first.
-      const willSquash = squash && s.headHash !== s.base;
-      const certain =
-        !willSquash &&
-        (await unforcedRemoveRefusalCertain(s.repoPath, s.worktreePath));
-      const release = certain
-        ? await holdFolder(s.worktreePath)
-        : await releaseFolder(s.worktreePath);
+      const release = await releaseFolder(s.worktreePath);
       try {
         if (willSquash) {
           const msg =
@@ -1030,7 +1028,7 @@ export const useSessionsStore = create<SessionsState>((set, get) => ({
     if (!s || !s.kept) return;
     persist(() => removeTranscript(id));
     if (s.isolation === "container") cleanUpSandbox(s.claudeSessionId);
-    void endSessionShell(id).catch(() => undefined);
+    void endSessionShell(id).catch(toastError);
     removeSession(get, set, id);
   },
 }));

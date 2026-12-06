@@ -26,10 +26,11 @@
 // does not lead to the call (it compares offsets, not control flow); whether the
 // released folder is the one deleted; or the forget half (forget only after a
 // successful delete or move), which the component and store tests pin. A
-// check-first site's hold-only arm (`c ? await holdFolder(f) : await
-// releaseFolder(f)`) reads the same as an unconditional release, so which arm
-// runs is pinned by the store and hook tests, not here. Rule C sees a `done()`
-// in a `finally`, not that it is the release's own handle or that every path
+// check-first site's certain-refusal arm returns, throws or skips the block
+// holding both the release and the delete, writing nothing, so the rules pass
+// it as they pass any early exit; that it releases nothing and deletes nothing
+// is pinned by the store and hook tests, not here. Rule C sees a `done()` in a
+// `finally`, not that it is the release's own handle or that every path
 // reaches that block.
 //
 // Runs in CI's installless `guards` job, so node built-ins and the repo's own
@@ -308,7 +309,7 @@ const DISCARD_RELEASE =
   "      const release = await releaseFolder(s.worktreePath);\n";
 const DISCARD_CALL_END = "          true,\n        ));\n";
 const SUBMODULE_RELEASE =
-  "      const release = certain\n        ? await holdFolder(folder)\n        : await releaseFolder(folder);\n";
+  "      const release = await releaseFolder(folder);\n";
 const SUBMODULE_CALL_END = "          args.deleteModuleData,\n        );\n";
 
 /** In-memory edits that must each produce exactly the listed problems. */
@@ -345,7 +346,7 @@ const MUTANTS = {
     edit: inBody(WRAPPER, (body) =>
       once(body, "removeWorktreeFreeingBranch(", "removeWorktree("),
     ),
-    // The respelled call's own line (968 when written), then the wrapper problem.
+    // The respelled call's own line, then the wrapper problem.
     expected: (files) => {
       const text = files.get(REMOVAL);
       const at = text.indexOf(
@@ -358,10 +359,10 @@ const MUTANTS = {
       ];
     },
   },
-  "m5: removeWorktreeFreeingBranch's release arm made a hold": {
+  "m5: removeWorktreeFreeingBranch's release made a start hold only": {
     file: REMOVAL,
     edit: inBody(site("removeWorktreeFreeingBranch"), (body) =>
-      once(body, ": await releaseFolder(path);", ": await holdFolder(path);"),
+      once(body, "await releaseFolder(path);", "holdFolderStarts(path);"),
     ),
     expected: [
       "src/lib/stores/worktree-removal.ts · removeWorktreeFreeingBranch · removeWorktree",
@@ -389,6 +390,15 @@ const MUTANTS = {
       "src/lib/git/queries/worktrees.ts · useMoveUserWorktree · moveUserWorktree",
     ],
   },
+  "m8: a new moveUserWorktree call outside the roster": {
+    file: WORKTREES,
+    edit: (text) =>
+      `${text}\nexport async function moveElsewhere() {\n  await moveUserWorktree("r", "a", "b");\n}\n`,
+    expected: (files) => {
+      const line = files.get(WORKTREES).split("\n").length + 2;
+      return [`${WORKTREES}:${line} · moveUserWorktree · not in the roster`];
+    },
+  },
   "m9: run's done() dropped from its finally": {
     file: REMOVAL,
     edit: inBody(site("run"), (body) => once(body, "release.done();", "")),
@@ -408,15 +418,6 @@ const MUTANTS = {
     expected: [
       "src/lib/git/queries/worktrees.ts · useMoveUserWorktree · done() not in a finally",
     ],
-  },
-  "m8: a new moveUserWorktree call outside the roster": {
-    file: WORKTREES,
-    edit: (text) =>
-      `${text}\nexport async function moveElsewhere() {\n  await moveUserWorktree("r", "a", "b");\n}\n`,
-    expected: (files) => {
-      const line = files.get(WORKTREES).split("\n").length + 2;
-      return [`${WORKTREES}:${line} · moveUserWorktree · not in the roster`];
-    },
   },
 };
 

@@ -41,9 +41,12 @@ const FORCE_NOTE: Record<ForceNeed["kind"], (lockReason: string) => ReactNode> =
       "This worktree has uncommitted changes. Force-removing discards them.",
   };
 
-// git's lock refusal, and the reason it quotes on that refusal's first line.
+// git's lock refusal, and the reason it quotes there, which runs over as many
+// lines as the reason holds, up to git's closing "use 'remove -f -f'" line: the
+// last one, since a reason can hold that line too.
 const LOCK_REFUSAL = /locked working tree/i;
-const LOCK_REASON = /lock reason: ([^\r\n]*)/i;
+const LOCK_REASON =
+  /lock reason: ([\s\S]*?)(?:\r?\nuse 'remove -f -f' to override or unlock first)?\s*$/i;
 
 /**
  * Confirms removing a worktree's folder while keeping its branch. Escalates to a

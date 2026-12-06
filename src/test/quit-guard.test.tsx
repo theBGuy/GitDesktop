@@ -14,6 +14,7 @@ import {
 } from "vitest";
 import { holdTerminalOpens } from "@/features/terminal/sessions";
 import { installUpdateWithToast } from "@/features/updates/install";
+import { appAnnouncementSnapshot } from "@/lib/app-announce";
 import * as api from "@/lib/git/api";
 import { confirmAppExit, useQuitGuard } from "@/lib/parked-writes";
 import { queryClient } from "@/lib/query-client";
@@ -36,6 +37,7 @@ const h = vi.hoisted(() => ({
   /** Commands in call order, with "request" logged when a prompt opens. */
   log: [] as string[],
   closeAll: null as Promise<void> | null,
+  quitApp: null as Promise<void> | null,
   /** The latest `beforeInstall` answer the mocked installer awaited. */
   before: null as Promise<boolean> | null,
 }));
@@ -51,6 +53,7 @@ vi.mock("@/lib/tauri/invoke", async (importOriginal) => ({
   invoke: vi.fn(async (cmd: string) => {
     h.log.push(cmd);
     if (cmd === "pty_close_all" && h.closeAll) return h.closeAll;
+    if (cmd === "quit_app" && h.quitApp) return h.quitApp;
     return undefined;
   }),
 }));
@@ -202,6 +205,7 @@ let unlog: () => void = () => undefined;
 
 beforeEach(() => {
   h.closeAll = null;
+  h.quitApp = null;
   h.before = null;
   h.log.length = 0;
   vi.mocked(invoke).mockClear();
@@ -479,6 +483,17 @@ describe("prompt folder names follow the dock rows", () => {
     );
   });
 
+  it.each(["quit", "update"] as const)(
+    "labels a running task by its own dock row when an older finished-unseen row precedes it (%s)",
+    async (action) => {
+      const older = finished(run("test", "C:/b/app", "app"), false);
+      seed(older, run("test", "C:/a/app", "app"));
+      expect(await body(action)).toBe(
+        `“test” is still running in a/app. ${STOPS[action]} stops it.`,
+      );
+    },
+  );
+
   it("ignores a seen finished run, which the dock no longer lists", async () => {
     seed(
       run("test", "C:/a/app", "app"),
@@ -663,5 +678,84 @@ describe("terminals close before the install", () => {
     expect(calls("pty_close_all")).toHaveLength(0);
     expect(toastError).toHaveBeenCalledWith(error);
     expect(toastComposedError).not.toHaveBeenCalled();
+  });
+});
+
+describe("own-exit announcements around a quit or an update", () => {
+  const seq = () => appAnnouncementSnapshot().seq;
+  const exit = (r: ActiveRun) =>
+    act(() => useTaskRunStore.getState().markExited(r.folder, r.token, 0));
+  const status = (r: ActiveRun) =>
+    useTaskRunStore.getState().runs[taskFolderKey(r.folder)]?.status;
+
+  it("an exit during the update's close is not announced", async () => {
+    const r = BUILD();
+    seed(r);
+    const close = deferred<void>();
+    h.closeAll = close.promise;
+    const done = installUpdateWithToast(UPDATE);
+    await waitFor(() => expect(request()).not.toBeNull());
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() => expect(calls("pty_close_all")).toHaveLength(1));
+    const before = seq();
+    exit(r);
+    expect(status(r)).toBe("exited");
+    close.resolve();
+    await done;
+    expect(seq()).toBe(before);
+  });
+
+  it("after an install the close aborted, a later exit is announced", async () => {
+    const r = BUILD();
+    seed(r);
+    const error = new Error("close-all failed");
+    h.closeAll = Promise.reject(error);
+    h.closeAll.catch(() => undefined);
+    const done = installUpdateWithToast(UPDATE);
+    await waitFor(() => expect(request()).not.toBeNull());
+    act(() => useConfirm.getState().answer(true));
+    await done;
+    await expect(h.before).resolves.toBe(false);
+    const before = seq();
+    exit(r);
+    expect(seq()).toBe(before + 1);
+    expect(appAnnouncementSnapshot().text).toContain("“build”");
+  });
+
+  it("an exit after a cancelled quit prompt is announced", async () => {
+    const r = BUILD();
+    seed(r);
+    await mountGuard();
+    vi.mocked(invoke).mockClear();
+    quit();
+    await waitFor(() => expect(request()).not.toBeNull());
+    act(() => useConfirm.getState().answer(false));
+    await waitFor(() => expect(calls("quit_prompt_closed")).toHaveLength(1));
+    const before = seq();
+    exit(r);
+    expect(seq()).toBe(before + 1);
+  });
+
+  it("an exit while a confirmed quit runs is not announced; after a failed quit one is", async () => {
+    const a = BUILD();
+    const b = run("test", "C:/repos/site", "site");
+    seed(a, b);
+    const quitting = deferred<void>();
+    h.quitApp = quitting.promise;
+    await mountGuard();
+    vi.mocked(invoke).mockClear();
+    quit();
+    await waitFor(() => expect(request()).not.toBeNull());
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() => expect(calls("quit_app")).toHaveLength(1));
+    const before = seq();
+    exit(a);
+    expect(status(a)).toBe("exited");
+    expect(seq()).toBe(before);
+    quitting.reject(new Error("quit failed"));
+    await waitFor(() => expect(calls("quit_prompt_closed")).toHaveLength(1));
+    await settle();
+    exit(b);
+    expect(seq()).toBe(before + 1);
   });
 });

@@ -18,8 +18,10 @@ import {
   it,
   vi,
 } from "vitest";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { TaskRunConfirm } from "@/features/scripts/TaskRunConfirm";
 import { TaskRunView } from "@/features/scripts/TaskRunView";
+import type { AgentSession } from "@/features/sessions/store";
 import {
   closeLeftoverTerminals as closeLeftoverTerminalsForTests,
   disposeTerminalSessionsUnder,
@@ -28,7 +30,7 @@ import type { PtyEvent } from "@/lib/pty";
 import type { TaskDef } from "@/lib/scripts/types";
 import {
   type ActiveRun,
-  forgetTaskRunsUnder,
+  forgetTaskRuns,
   runForFolder,
   taskFolderKey,
   taskPtyId,
@@ -186,7 +188,7 @@ beforeEach(() => {
 afterEach(async () => {
   cleanup();
   await act(async () => {
-    await forgetTaskRunsUnder(ROOT);
+    await forgetTaskRuns(Object.values(useTaskRunStore.getState().runs));
     await disposeTerminalSessionsUnder(ROOT);
   });
   document.body.replaceChildren();
@@ -304,7 +306,8 @@ describe("TaskRunView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Rerun" }));
     await waitFor(() => {
       const el = container.querySelector(".xterm");
-      expect(el && termOf(el)).not.toBe(term);
+      expect(el).not.toBeNull();
+      expect(termOf(el as Element)).not.toBe(term);
     });
     const next = termOf(await shownTerminal(container));
     await waitFor(() => expect(next.focus).toHaveBeenCalledTimes(1));
@@ -332,6 +335,9 @@ describe("TaskRunView", () => {
         }));
         fireEvent.click(button);
       });
+      // Settled on its own first: a stale press that acted would have closed
+      // and replaced the newer run by now.
+      await act(() => new Promise((r) => setTimeout(r, 0)));
       expect(runForFolder(useTaskRunStore.getState(), A)).toBe(newer);
       expect(h.pty.ptyOpen).toHaveBeenCalledTimes(opens);
       expect(h.pty.ptyClose).not.toHaveBeenCalled();
@@ -364,6 +370,9 @@ describe("TaskRunView", () => {
       }));
       fireEvent.click(button);
     });
+    // Settled on its own first: a stale press that acted would have removed
+    // the newer run by now.
+    await act(() => new Promise((r) => setTimeout(r, 0)));
     expect(runForFolder(useTaskRunStore.getState(), A)).toBe(newer);
     expect(h.pty.ptyClose).toHaveBeenCalledTimes(closes);
     // Drawn for the newer run, the same control clears it.
@@ -495,6 +504,293 @@ describe("TaskRunView's Stop while it stops", () => {
   });
 });
 
+// After the other view cases: the view's chunk stays mocked from here on, and
+// this case runs on fresh copies of the stores and the registry.
+describe("TaskRunView when the terminal view's chunk fails to load", () => {
+  it("shows the failure in the pane, and Retry mounts the terminal", async () => {
+    let failures = 2;
+    vi.doMock("@/features/terminal/Terminal", async (importOriginal) => {
+      if (failures > 0) {
+        failures--;
+        throw new Error("chunk failed to load");
+      }
+      return importOriginal();
+    });
+    vi.resetModules();
+    const { TaskRunView: FreshView } = await import(
+      "@/features/scripts/TaskRunView"
+    );
+    const store = await import("@/lib/stores/taskRun");
+    const ui = await import("@/lib/stores/ui");
+    const reg = await import("@/features/terminal/sessions");
+    await reg.closeLeftoverTerminals();
+    act(() => {
+      ui.useUiStore.setState({
+        view: "repo",
+        repoPath: A,
+        repoName: A,
+        repoTab: "tasks",
+      });
+    });
+    await act(() => store.useTaskRunStore.getState().request(task("build")));
+    const run = store.runForFolder(store.useTaskRunStore.getState(), A);
+    if (!run) throw new Error("no run");
+    const outside = document.createElement("button");
+    document.body.appendChild(outside);
+    outside.focus();
+
+    const { container } = render(
+      <ErrorBoundary>
+        <p>The rest of the app</p>
+        <FreshView />
+      </ErrorBoundary>,
+    );
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "The terminal display didn't load. What's running here is still running.",
+    );
+    expect(screen.getByText("The rest of the app")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+    expect(document.activeElement).toBe(outside);
+
+    // A second failure keeps the same Retry, enabled again and focused.
+    retry.focus();
+    fireEvent.click(retry);
+    expect(screen.getByRole("button", { name: "Retrying…" })).toBe(retry);
+    expect(retry).toHaveAttribute("aria-disabled", "true");
+    expect(retry).toHaveAccessibleDescription("Loading the terminal display");
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Retry" })).toBe(retry),
+    );
+    expect(retry).not.toHaveAttribute("aria-disabled");
+    expect(document.activeElement).toBe(retry);
+
+    // An exit while the block shows drops the second sentence.
+    exitEvent(run, 0);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /^The terminal display didn't load\.$/,
+    );
+
+    // Success mounts the terminal, which takes the Retry's focus.
+    fireEvent.click(retry);
+    const el = await shownTerminal(container);
+    expect(screen.queryByRole("button", { name: /Retry/ })).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement?.closest(".xterm")).toBe(el),
+    );
+    expect(screen.getByText("The rest of the app")).toBeTruthy();
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1);
+    expect(h.pty.ptyClose).not.toHaveBeenCalled();
+
+    cleanup();
+    await act(async () => {
+      await store.forgetTaskRuns(
+        Object.values(store.useTaskRunStore.getState().runs),
+      );
+      await reg.disposeTerminalSessionsUnder(ROOT);
+    });
+  });
+
+  /** Fresh copies of the pane, the dock and their stores, over a view chunk
+   *  whose first `failures` imports fail and whose next waits on `hold`. */
+  async function freshHosts(failures: number, hold?: Promise<void>) {
+    let left = failures;
+    vi.doMock("@/features/terminal/Terminal", async (importOriginal) => {
+      if (left > 0) {
+        left--;
+        throw new Error("chunk failed to load");
+      }
+      await hold;
+      return importOriginal();
+    });
+    vi.resetModules();
+    const { TaskRunView: FreshView } = await import(
+      "@/features/scripts/TaskRunView"
+    );
+    const { TerminalDock: FreshDock } = await import(
+      "@/features/terminal/TerminalDock"
+    );
+    const { useSessionTerminal } = await import(
+      "@/features/sessions/useSessionTerminal"
+    );
+    const store = await import("@/lib/stores/taskRun");
+    const ui = await import("@/lib/stores/ui");
+    const shells = await import("@/features/terminal/session-shells");
+    const reg = await import("@/features/terminal/sessions");
+    await reg.closeLeftoverTerminals();
+    act(() => {
+      ui.useUiStore.setState({
+        view: "repo",
+        repoPath: A,
+        repoName: A,
+        repoTab: "tasks",
+      });
+    });
+    const startTask = async () => {
+      await act(() => store.useTaskRunStore.getState().request(task("build")));
+      const run = store.runForFolder(store.useTaskRunStore.getState(), A);
+      if (!run) throw new Error("no run");
+      return store.taskPtyId(run);
+    };
+    const s = {
+      id: "dock-shared",
+      worktreePath: `${ROOT}/dock-shared`,
+      isolation: "worktree",
+    } as AgentSession;
+    function Dock() {
+      const t = useSessionTerminal(s);
+      return (
+        <div data-testid="dock">
+          <button type="button" onClick={t.toggleTerminal}>
+            Toggle terminal
+          </button>
+          <FreshDock
+            session={s}
+            open={t.terminalOpen}
+            onOpenChange={t.setTerminalOpen}
+            launch={t.launch}
+            onRestart={t.restartTerminal}
+            onStop={t.stopTerminal}
+          />
+        </div>
+      );
+    }
+    const teardown = async () => {
+      cleanup();
+      await act(async () => {
+        await store.forgetTaskRuns(
+          Object.values(store.useTaskRunStore.getState().runs),
+        );
+        await shells.endSessionShell(s.id);
+        await reg.disposeTerminalSessionsUnder(ROOT);
+      });
+    };
+    /** Drops every armed focus request, so only a Retry's handoff can move
+     *  focus after it. */
+    const cancelAllFocus = () => {
+      for (const id of reg.terminalSessionsUnder(ROOT))
+        reg.cancelTerminalFocus(id);
+    };
+    return { FreshView, Dock, ui, reg, startTask, cancelAllFocus, teardown };
+  }
+
+  it("a focused Retry in the pane hands its focus to the terminal", async () => {
+    const { FreshView, startTask, cancelAllFocus, teardown } =
+      await freshHosts(1);
+    await startTask();
+    const { container } = render(<FreshView />);
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    cancelAllFocus();
+
+    retry.focus();
+    fireEvent.click(retry);
+    const el = await shownTerminal(container);
+    await waitFor(() =>
+      expect(document.activeElement?.closest(".xterm")).toBe(el),
+    );
+    await teardown();
+  });
+
+  it("a focused Retry in the dock hands its focus to the terminal", async () => {
+    const { Dock, cancelAllFocus, teardown } = await freshHosts(1);
+    render(<Dock />);
+    fireEvent.click(screen.getByRole("button", { name: "Toggle terminal" }));
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    cancelAllFocus();
+
+    retry.focus();
+    fireEvent.click(retry);
+    const dock = screen.getByTestId("dock");
+    await waitFor(() => expect(dock.querySelector(".xterm")).not.toBeNull());
+    await waitFor(() =>
+      expect(document.activeElement?.closest(".xterm")).toBe(
+        dock.querySelector(".xterm"),
+      ),
+    );
+    await teardown();
+  });
+
+  it("a Retry that recovers while its pane is away never takes focus when the pane returns", async () => {
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { FreshView, ui, startTask, teardown } = await freshHosts(1, hold);
+    await startTask();
+    const { container } = render(<FreshView />);
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    retry.focus();
+    fireEvent.click(retry);
+
+    // Switch away while the import is pending, then let it succeed.
+    act(() => {
+      ui.useUiStore.setState({ repoPath: B, repoName: B });
+    });
+    expect(screen.queryByRole("button", { name: /Retry/ })).toBeNull();
+    await act(async () => {
+      release();
+      await hold;
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const outside = document.createElement("button");
+    document.body.appendChild(outside);
+    outside.focus();
+
+    act(() => {
+      ui.useUiStore.setState({ repoPath: A, repoName: A });
+    });
+    const el = await shownTerminal(container);
+    expect(termOf(el).focus).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(outside);
+    await teardown();
+  });
+
+  it("a successful Retry leaves focus where the user moved it, the run's own focus request retired", async () => {
+    const { FreshView, startTask, teardown } = await freshHosts(1);
+    await startTask();
+    const { container } = render(<FreshView />);
+    const retry = await screen.findByRole("button", { name: "Retry" });
+
+    retry.focus();
+    fireEvent.click(retry);
+    const elsewhere = document.createElement("button");
+    document.body.appendChild(elsewhere);
+    elsewhere.focus();
+    const el = await shownTerminal(container);
+    expect(termOf(el).focus).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(elsewhere);
+    await teardown();
+  });
+
+  it("a Retry in one host mounts the terminal in every host showing the failure", async () => {
+    const { FreshView, Dock, startTask, teardown } = await freshHosts(1);
+    await startTask();
+    const { container } = render(
+      <>
+        <FreshView />
+        <Dock />
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Toggle terminal" }));
+    await waitFor(() =>
+      expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(2),
+    );
+    const dock = screen.getByTestId("dock");
+    const [paneRetry] = screen
+      .getAllByRole("button", { name: "Retry" })
+      .filter((b) => !dock.contains(b));
+    if (!paneRetry) throw new Error("no Retry in the pane");
+
+    fireEvent.click(paneRetry);
+    await waitFor(() =>
+      expect(container.querySelectorAll(".xterm")).toHaveLength(2),
+    );
+    expect(dock.querySelector(".xterm")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: /Retry/ })).toBeNull();
+    await teardown();
+  });
+});
+
 describe("TaskRunConfirm", () => {
   it("names the open folder's running task when asking to replace it", async () => {
     await startIn(A, task("Alpha"));
@@ -512,5 +808,51 @@ describe("TaskRunConfirm", () => {
     expect(runForFolder(state, B)?.task.name).toBe("Gamma");
     expect(runForFolder(state, A)?.task.name).toBe("Alpha");
     expect(runForFolder(state, A)?.status).toBe("running");
+  });
+
+  it("keeps the entered arguments when a run started meanwhile turns Run into Stop & run, which alone stops it", async () => {
+    const old = await startIn(A);
+    exitEvent(old, 0);
+    let release!: () => void;
+    h.pty.ptyClose.mockImplementationOnce(
+      () => new Promise<void>((r) => (release = r)),
+    );
+    act(() => useTaskRunStore.getState().rerun(A, old.token));
+    render(<TaskRunConfirm />);
+    const t: TaskDef = { ...task("Gamma"), confirmBeforeRun: true };
+    await act(() => useTaskRunStore.getState().request(t));
+    const field = screen.getByLabelText("Arguments") as HTMLInputElement;
+    fireEvent.change(field, { target: { value: "--fast" } });
+    await act(async () => {
+      release();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const live = runForFolder(useTaskRunStore.getState(), A) as ActiveRun;
+    expect(live.token).not.toBe(old.token);
+    const closes = h.pty.ptyClose.mock.calls.length;
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    const stopAndRun = await screen.findByRole("button", {
+      name: "Stop & run",
+    });
+    expect(field.value).toBe("--fast");
+    // A held Enter never presses the button it turned into.
+    expect(fireEvent.keyDown(stopAndRun, { key: "Enter", repeat: true })).toBe(
+      false,
+    );
+    fireEvent.keyDown(field, { key: "Enter" });
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+    expect(runForFolder(useTaskRunStore.getState(), A)).toBe(live);
+    expect(h.pty.ptyClose).toHaveBeenCalledTimes(closes);
+
+    fireEvent.click(stopAndRun);
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+    expect(h.pty.ptyClose.mock.calls.map((c) => c[0])).toContain(
+      taskPtyId(live),
+    );
+    expect(runForFolder(useTaskRunStore.getState(), A)).toMatchObject({
+      task: t,
+      args: "--fast",
+    });
   });
 });

@@ -1,5 +1,6 @@
 import { toast } from "sonner";
 import { create } from "zustand";
+import { taskRowLabels } from "@/features/activity/task-row-labels";
 import {
   disposeTerminalSession,
   folderKey,
@@ -13,6 +14,7 @@ import {
 import { announceApp } from "@/lib/app-announce";
 import { repoIdentity } from "@/lib/git/repo-identity";
 import { splitPath } from "@/lib/git/worktree-default-path";
+import { isEditableTarget } from "@/lib/hotkeys/binding";
 import {
   openTaskInTerminal,
   TASKS_USE_EXTERNAL_TERMINAL,
@@ -68,6 +70,11 @@ export interface PendingRun {
   /** The folder + name the request was made from. */
   folder: string;
   repoName: string;
+  /** `replace` only: the token of the running run this prompt stops. */
+  stopToken?: number;
+  /** The arguments the dialog seeds from in place of the task's saved ones: a
+   *  re-ask carries what the user already entered. */
+  args?: string;
 }
 
 export interface TaskRunState {
@@ -83,8 +90,11 @@ export interface TaskRunState {
   request: (task: TaskDef) => Promise<void>;
   /** The user confirmed the pending run → start it with `args` (the dialog's
    *  possibly-adjusted argument string; the saved task is untouched) in the
-   *  folder it was requested from. */
-  confirmPending: (args: string) => void;
+   *  folder it was requested from. A run now running there that this prompt
+   *  doesn't stop by token is never stopped: the prompt asks again as a replace
+   *  of that run, keeping `args`. Answers which of the two happened (`null`
+   *  with nothing pending), so a caller records a confirmation only for a start. */
+  confirmPending: (args: string) => "started" | "reasked" | null;
   cancelPending: () => void;
   /** Re-run `folder`'s run `token` with the same args (no confirm — explicit,
    *  same task, same arguments), replacing it once its close succeeded. */
@@ -101,9 +111,10 @@ export interface TaskRunState {
   clear: (folder: string, token: number) => Promise<void>;
   /** Marks `folder`'s run `token` seen. */
   dismiss: (folder: string, token: number) => void;
-  /** The Exit event of `folder`'s run `token`: marks it exited, or, while a
-   *  close of it is in flight, only records `code` for that close's settle.
-   *  Guards on the token so a replaced run's late exit can't clobber a newer run. */
+  /** The Exit event of `folder`'s run `token`: marks it exited and announces
+   *  how it ended, or, while a close of it is in flight, only records `code`
+   *  for that close's settle. Guards on the token so a replaced run's late exit
+   *  can't clobber a newer run. */
   markExited: (folder: string, token: number, code: number | null) => void;
 }
 
@@ -131,12 +142,74 @@ interface StopFlight {
  *  settles, so a later ask after a failure issues a fresh close. */
 const stopFlights = new Map<number, StopFlight>();
 
-/** The key of the folder whose Tasks tab is on screen, else null. Settings over
- *  a repository is another view, so it counts as not showing. */
-function showingKey(ui: UiState): string | null {
-  return ui.view === "repo" && ui.repoTab === "tasks" && ui.repoPath !== null
+/** Open holds on exit announcements, one per app-wide stop under way. */
+let exitAnnouncementHolds = 0;
+
+/** Holds the own-exit announcement while the app stops every process (a quit
+ *  or an update install the user confirmed): exits landing meanwhile are still
+ *  marked exited, silently. The returned release is idempotent and belongs in a
+ *  `finally`. Not `stopRun`: that closes one run per call and toasts its own
+ *  failure, where the app's stop is one backend close of every terminal, whose
+ *  late Exit events can land after that close answers. */
+export function holdExitAnnouncements(): () => void {
+  exitAnnouncementHolds++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    exitAnnouncementHolds--;
+  };
+}
+
+/** The key of the folder the repository view shows, on any tab, else null:
+ *  Settings over a repository is another view, so its folder is off screen. */
+export function onScreenFolderKey(
+  ui: Pick<UiState, "view" | "repoPath">,
+): string | null {
+  return ui.view === "repo" && ui.repoPath !== null
     ? taskFolderKey(ui.repoPath)
     : null;
+}
+
+/** The key of the folder whose Tasks tab is on screen, else null. */
+function showingKey(ui: UiState): string | null {
+  return ui.repoTab === "tasks" ? onScreenFolderKey(ui) : null;
+}
+
+type ExitKind = "finished" | "failed" | "ended";
+
+function exitKind(code: number | null): ExitKind {
+  switch (true) {
+    case code === null:
+      return "ended";
+    case code === 0:
+      return "finished";
+    default:
+      return "failed";
+  }
+}
+
+/** How a run that ended on its own is announced, by its exit code. */
+const EXIT_WORDS: Record<ExitKind, (code: number | null) => string> = {
+  finished: () => "finished.",
+  failed: (code) => `failed with exit code ${code}.`,
+  ended: () => "ended.",
+};
+
+/** Announces `run`'s own exit, naming its folder by its dock row's label
+ *  when the folder is off screen, as that row does. */
+function announceExit(run: ActiveRun) {
+  const key = taskFolderKey(run.folder);
+  let where = "";
+  if (onScreenFolderKey(useUiStore.getState()) !== key) {
+    const dock = dockTaskRuns(useTaskRunStore.getState());
+    const label =
+      taskRowLabels(dock)[dock.findIndex((r) => r.token === run.token)];
+    where = ` in ${label ?? run.repoName}`;
+  }
+  announceApp(
+    `“${run.task.name}”${where} ${EXIT_WORDS[exitKind(run.code)](run.code)}`,
+  );
 }
 
 function withoutKeys(
@@ -237,12 +310,34 @@ function startRun(
     begin(set, get, task, args, folder, repoName);
     return;
   }
+  const requestedTab = useUiStore.getState().repoTab;
   void stopRun(prev, "replace").then((result) => {
     if (startRequests.get(key) !== request || !result.ok) return;
     if (get().runs[key]?.token !== prev.token) return;
     if (refuseHeldStart(folder, `“${task.name}”`)) return;
-    begin(set, get, task, args, folder, repoName);
+    begin(set, get, task, args, folder, repoName, requestedTab);
   });
+}
+
+/** Modal content parts, read by slot as `open-modal.ts` reads them: a
+ *  popover's popup also carries role="dialog". */
+const MODAL_CONTENT =
+  '[data-slot="dialog-content"],[data-slot="sheet-content"],[data-slot="drawer-content"]';
+
+/** Whether the user holds focus where a late start must not take it: inside an
+ *  open modal, or in a text field outside one. A modal playing its exit holds
+ *  it only on the way out, whatever it sits on: Base UI swaps `data-open` for
+ *  `data-closed` as the close starts (utils/popupStateMapping.js). */
+function focusIsHeld(): boolean {
+  const el = document.activeElement;
+  if (!(el instanceof Element)) return false;
+  const modal = el.closest(MODAL_CONTENT);
+  if (modal)
+    return (
+      modal.hasAttribute("data-open") ||
+      modal.getAttribute("data-state") === "open"
+    );
+  return isEditableTarget(el);
 }
 
 /** Start (or restart) a run in `folder`, never the ambient repoPath; when that
@@ -250,7 +345,10 @@ function startRun(
  *  that moment) and ask for the new terminal's focus. Called only through
  *  `startRun`, once any previous run's close succeeded; that run's session is
  *  disposed here once the new one started. A start the registry refuses
- *  creates no run record.
+ *  creates no run record. A start that waited on that close (`requestedTab`
+ *  set) takes the tab and focus only while the repository tab is still the
+ *  one it was asked from and `focusIsHeld` is false, both read now; otherwise
+ *  it runs in the background, with no focus request armed.
  *
  *  On Windows under `pnpm tauri dev` the in-app PTY can't spawn, so the run is
  *  handed to an external terminal instead (see {@link TASKS_USE_EXTERNAL_TERMINAL})
@@ -262,6 +360,7 @@ function begin(
   args: string,
   folder: string,
   repoName: string,
+  requestedTab?: UiState["repoTab"],
 ) {
   // The literal `import.meta.env.DEV` guard (not just the imported flag) is what
   // lets a production build statically drop this whole branch — and with it every
@@ -323,10 +422,14 @@ function begin(
   if (prev) void disposeTerminalSession(taskPtyId(prev));
   set((s) => ({ runs: { ...s.runs, [key]: run } }));
   const ui = useUiStore.getState();
-  if (ui.repoPath !== null && taskFolderKey(ui.repoPath) === key) {
-    requestTerminalFocus(id);
-    ui.setRepoTab("tasks");
-  }
+  if (ui.repoPath === null || taskFolderKey(ui.repoPath) !== key) return;
+  if (
+    requestedTab !== undefined &&
+    (ui.repoTab !== requestedTab || focusIsHeld())
+  )
+    return;
+  requestTerminalFocus(id);
+  ui.setRepoTab("tasks");
 }
 
 export const useTaskRunStore = create<TaskRunState>((set, get) => ({
@@ -338,13 +441,29 @@ export const useTaskRunStore = create<TaskRunState>((set, get) => ({
     const { repoPath, repoName } = useUiStore.getState();
     if (!repoPath) return;
     const name = repoName ?? splitPath(repoPath).name;
-    const ask = (reason: PendingRun["reason"], firstRun: boolean) =>
+    const ask = (
+      reason: PendingRun["reason"],
+      firstRun: boolean,
+      stopToken?: number,
+    ) =>
       set(() => ({
-        pending: { task, reason, firstRun, folder: repoPath, repoName: name },
+        pending: {
+          task,
+          reason,
+          firstRun,
+          folder: repoPath,
+          repoName: name,
+          stopToken,
+        },
       }));
+    const running = () => {
+      const run = runForFolder(get(), repoPath);
+      return run?.status === "running" ? run : null;
+    };
     // Only this folder's run is replaced; a run in another folder keeps going.
-    if (runForFolder(get(), repoPath)?.status === "running") {
-      ask("replace", false);
+    const live = running();
+    if (live) {
+      ask("replace", false, live.token);
       return;
     }
     if (task.confirmBeforeRun) {
@@ -362,8 +481,9 @@ export const useTaskRunStore = create<TaskRunState>((set, get) => ({
       if (useUiStore.getState().repoPath !== repoPath) return;
       // A run may have started here during the lookup; starting over it without
       // asking would kill a live process.
-      if (runForFolder(get(), repoPath)?.status === "running") {
-        ask("replace", false);
+      const started = running();
+      if (started) {
+        ask("replace", false, started.token);
         return;
       }
       if (!isRunConfirmedIn(task, [repoPath, identity])) {
@@ -376,7 +496,25 @@ export const useTaskRunStore = create<TaskRunState>((set, get) => ({
   },
   confirmPending: (args) => {
     const p = get().pending;
-    if (p) startRun(set, get, p.task, args, p.folder, p.repoName);
+    if (!p) return null;
+    const live = runForFolder(get(), p.folder);
+    if (
+      live?.status === "running" &&
+      !(p.reason === "replace" && p.stopToken === live.token)
+    ) {
+      set(() => ({
+        pending: {
+          ...p,
+          reason: "replace",
+          firstRun: false,
+          stopToken: live.token,
+          args,
+        },
+      }));
+      return "reasked";
+    }
+    startRun(set, get, p.task, args, p.folder, p.repoName);
+    return "started";
   },
   cancelPending: () => set(() => ({ pending: null })),
   rerun: (folder, token) => {
@@ -418,12 +556,15 @@ export const useTaskRunStore = create<TaskRunState>((set, get) => ({
       return;
     }
     const seen = showingKey(useUiStore.getState()) === key;
-    set((s) => ({
-      runs: {
-        ...s.runs,
-        [key]: { ...run, status: "exited", code, seen, stopping: false },
-      },
-    }));
+    const exited: ActiveRun = {
+      ...run,
+      status: "exited",
+      code,
+      seen,
+      stopping: false,
+    };
+    set((s) => ({ runs: { ...s.runs, [key]: exited } }));
+    if (exitAnnouncementHolds === 0) announceExit(exited);
   },
 }));
 
@@ -524,20 +665,9 @@ export async function releaseTaskRunsUnder(
   return { runs, failed };
 }
 
-/** Disposes the sessions of, and removes, every run under `folder`. Called only
- *  after a folder delete succeeded that no release preceded. */
-export function forgetTaskRunsUnder(folder: string): Promise<void> {
-  return forgetTaskRuns(
-    Object.values(useTaskRunStore.getState().runs).filter((run) =>
-      isPathUnderFolder(run.folder, folder),
-    ),
-  );
-}
-
 /** Disposes the sessions of, and removes, the given runs whose folder slot still
  *  holds them (a run started since keeps its slot). Called only after a folder
- *  delete or move succeeded, with the runs its release covered, or every run
- *  under the folder when no release preceded it. */
+ *  delete or move succeeded, with the runs its release covered. */
 export async function forgetTaskRuns(runs: ActiveRun[]): Promise<void> {
   const current = useTaskRunStore.getState().runs;
   const gone = runs.filter(

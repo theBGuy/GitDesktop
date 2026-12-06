@@ -3,10 +3,10 @@ import {
   TerminalWindowIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { lazy, Suspense, useLayoutEffect, useState } from "react";
-import { LazyPanelFallback } from "@/components/lazy-panel-fallback";
+import { useLayoutEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { AgentSession } from "@/features/sessions/store";
+import { LazyTerminal } from "./LazyTerminal";
 import {
   consumeShellFocusRequest,
   shellPtyId,
@@ -14,13 +14,10 @@ import {
 } from "./session-shells";
 import { requestTerminalFocus } from "./sessions";
 
-// Lazy-load the terminal so xterm.js and its CSS stay off the startup bundle and
-// load only the first time a session actually opens a shell. TerminalDock itself
-// (and its cheap `if (!launch) return null` gate) stays eager so sessions that
-// never launch a terminal pull in none of that graph.
-const Terminal = lazy(() =>
-  import("./Terminal").then((m) => ({ default: m.Terminal })),
-);
+// The view loads lazily (LazyTerminal) so xterm.js and its CSS stay off the
+// startup bundle and load only the first time a session opens a shell.
+// TerminalDock itself (and its cheap `if (!launch) return null` gate) stays
+// eager so sessions that never launch a terminal pull in none of that graph.
 
 // Persist the dock height across open/close within a session (not across restart).
 let lastHeight = 260;
@@ -30,7 +27,7 @@ const MAX_HEIGHT = 640;
 /**
  * The integrated-terminal bottom dock for a session — a resizable, collapsible
  * panel that shows the session's shell (session-shells.ts) in one
- * {@link Terminal}. It's a *controlled* renderer: the parent owns the launch and
+ * {@link LazyTerminal}. It's a *controlled* renderer: the parent owns the launch and
  * the open/collapse state. A collapsed dock keeps its view mounted at height 0,
  * so closing it never unmounts a focused control. `onRestart` re-runs the shell
  * (reconnecting into a still-up container); `onStop` tears the container down
@@ -150,20 +147,12 @@ export function TerminalDock({
           <XIcon />
         </Button>
       </div>
-      <Suspense
-        fallback={
-          <LazyPanelFallback
-            name="the terminal"
-            className="min-h-0 flex-1 p-1"
-          />
-        }
-      >
-        <Terminal
-          key={termKey}
-          sessionId={termKey}
-          className="min-h-0 flex-1 px-1 pb-1"
-        />
-      </Suspense>
+      <LazyTerminal
+        key={termKey}
+        sessionId={termKey}
+        className="min-h-0 flex-1 px-1 pb-1"
+        loadingName="the terminal"
+      />
     </div>
   );
 }

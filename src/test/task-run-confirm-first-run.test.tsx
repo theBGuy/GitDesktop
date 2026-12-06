@@ -1,5 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   afterEach,
@@ -20,7 +27,7 @@ import type { PtyEvent } from "@/lib/pty";
 import type { TaskDef } from "@/lib/scripts/types";
 import {
   type ActiveRun,
-  forgetTaskRunsUnder,
+  forgetTaskRuns,
   runForFolder,
   taskPtyId,
   useTaskRunStore,
@@ -89,7 +96,59 @@ function fileTask(): TaskDef {
   };
 }
 
+function inlineTask(): TaskDef {
+  return {
+    ...fileTask(),
+    id: "inline-task",
+    name: "Build",
+    source: { kind: "inline", body: "echo hi" },
+  };
+}
+
 const store = () => useTaskRunStore.getState();
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+/** Opens the file task's first-run prompt while a re-run of an exited run in
+ *  the folder waits on its close, then lets that close land: a run is live in
+ *  the folder that the open prompt doesn't stop. */
+async function firstRunPromptThenRunStarts() {
+  render(
+    <QueryClientProvider client={client}>
+      <TaskRunConfirm />
+    </QueryClientProvider>,
+  );
+  await act(() => store().request(inlineTask()));
+  const old = runForFolder(store(), A) as ActiveRun;
+  exitEvent(old, 0);
+  const close = deferred();
+  h.pty.ptyClose.mockImplementationOnce(() => close.promise);
+  act(() => store().rerun(A, old.token));
+  await act(() => store().request(fileTask()));
+  expect(store().pending).toMatchObject({ reason: "confirm", firstRun: true });
+  await screen.findByRole("dialog");
+  await waitFor(() =>
+    expect(client.getQueryData(repoIdentityQueryOptions(A).queryKey)).toBe(
+      `id:${A}`,
+    ),
+  );
+  await act(async () => close.resolve());
+  await waitFor(() =>
+    expect(runForFolder(store(), A)).toMatchObject({
+      task: { id: "inline-task" },
+      status: "running",
+    }),
+  );
+  const live = runForFolder(store(), A) as ActiveRun;
+  expect(live.token).not.toBe(old.token);
+  return live;
+}
 
 function exitEvent(run: ActiveRun, code: number | null) {
   const call = h.pty.ptyOpen.mock.calls.find((c) => c[0] === taskPtyId(run));
@@ -121,7 +180,7 @@ beforeEach(() => {
 afterEach(async () => {
   cleanup();
   await act(async () => {
-    await forgetTaskRunsUnder(ROOT);
+    await forgetTaskRuns(Object.values(useTaskRunStore.getState().runs));
     await disposeTerminalSessionsUnder(ROOT);
   });
   document.body.replaceChildren();
@@ -168,5 +227,151 @@ describe("a file task's first run through the run dialog", () => {
     expect(second?.status).toBe("running");
     expect(second?.token).not.toBe(first?.token);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("a Run the store turns into a Stop & run re-ask records nothing, and cancelling that re-ask records nothing", async () => {
+    const live = await firstRunPromptThenRunStarts();
+
+    await userEvent.click(screen.getByRole("button", { name: "Run" }));
+    expect(store().pending).toMatchObject({
+      reason: "replace",
+      stopToken: live.token,
+    });
+    await screen.findByRole("button", { name: "Stop & run" });
+    expect(h.saveTask).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(store().pending).toBeNull();
+    expect(runForFolder(store(), A)).toBe(live);
+    // Give a stray fire-and-forget write every chance to land.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(h.saveTask).not.toHaveBeenCalled();
+  });
+
+  it("a confirmed Stop & run after the re-ask records the folder's key once and starts the task", async () => {
+    const live = await firstRunPromptThenRunStarts();
+
+    await userEvent.click(screen.getByRole("button", { name: "Run" }));
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Stop & run" }),
+    );
+
+    await waitFor(() => expect(h.saveTask).toHaveBeenCalledTimes(1));
+    expect(h.saveTask.mock.calls[0][0]).toMatchObject({
+      id: "file-task",
+      runConfirmedIn: [`id:${A}`],
+    });
+    await waitFor(() =>
+      expect(runForFolder(store(), A)).toMatchObject({
+        task: { id: "file-task" },
+        status: "running",
+      }),
+    );
+    expect(runForFolder(store(), A)?.token).not.toBe(live.token);
+    expect(h.saveTask).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the Stop & run re-ask in place", () => {
+  const cancel = () => screen.getByRole("button", { name: "Cancel" });
+
+  it("moves focus to Cancel when Run turns into the re-ask", async () => {
+    await firstRunPromptThenRunStarts();
+    await userEvent.click(screen.getByRole("button", { name: "Run" }));
+    await screen.findByRole("button", { name: "Stop & run" });
+    expect(document.activeElement).toBe(cancel());
+  });
+
+  it("moves focus to Cancel when the Arguments field's Enter turns into the re-ask", async () => {
+    await firstRunPromptThenRunStarts();
+    const field = screen.getByLabelText("Arguments");
+    act(() => field.focus());
+    await userEvent.keyboard("{Enter}");
+    expect(store().pending).toMatchObject({ reason: "replace" });
+    await screen.findByRole("button", { name: "Stop & run" });
+    expect(document.activeElement).toBe(cancel());
+  });
+
+  it("a double-click's second click never presses Stop & run; a single click still does", async () => {
+    const live = await firstRunPromptThenRunStarts();
+    await userEvent.click(screen.getByRole("button", { name: "Run" }));
+    const stopRun = await screen.findByRole("button", { name: "Stop & run" });
+
+    fireEvent.click(stopRun, { detail: 2 });
+    expect(store().pending).toMatchObject({
+      reason: "replace",
+      stopToken: live.token,
+    });
+    expect(runForFolder(store(), A)).toBe(live);
+    expect(screen.getByRole("dialog")).toBeTruthy();
+
+    fireEvent.click(stopRun, { detail: 1 });
+    expect(store().pending).toBeNull();
+    await waitFor(() =>
+      expect(runForFolder(store(), A)).toMatchObject({
+        task: { id: "file-task" },
+        status: "running",
+      }),
+    );
+  });
+
+  it("a held Enter landing on Cancel keeps the re-ask; a fresh Enter cancels it", async () => {
+    const live = await firstRunPromptThenRunStarts();
+    await userEvent.click(screen.getByRole("button", { name: "Run" }));
+    await screen.findByRole("button", { name: "Stop & run" });
+    expect(document.activeElement).toBe(cancel());
+
+    // A browser activates a focused button on an Enter keydown nobody prevented.
+    if (fireEvent.keyDown(cancel(), { key: "Enter", repeat: true })) {
+      fireEvent.click(cancel(), { detail: 0 });
+    }
+    expect(store().pending).toMatchObject({ reason: "replace" });
+
+    await userEvent.keyboard("{Enter}");
+    expect(store().pending).toBeNull();
+    expect(runForFolder(store(), A)).toBe(live);
+  });
+
+  it("the header is a polite, atomic live region", async () => {
+    await firstRunPromptThenRunStarts();
+    const header = screen
+      .getByRole("dialog")
+      .querySelector('[data-slot="dialog-header"]');
+    expect(header?.getAttribute("aria-live")).toBe("polite");
+    expect(header?.getAttribute("aria-atomic")).toBe("true");
+  });
+});
+
+describe("where the run prompt opens", () => {
+  const renderPrompt = () =>
+    render(
+      <QueryClientProvider client={client}>
+        <TaskRunConfirm />
+      </QueryClientProvider>,
+    );
+
+  it("starts on Arguments on a plain open", async () => {
+    renderPrompt();
+    await act(() => store().request(fileTask()));
+    await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByLabelText("Arguments")),
+    );
+  });
+
+  it("starts on Cancel when it opens over a running task", async () => {
+    renderPrompt();
+    await act(() => store().request(inlineTask()));
+    expect(runForFolder(store(), A)?.status).toBe("running");
+    await act(() => store().request(fileTask()));
+    expect(store().pending).toMatchObject({ reason: "replace" });
+    await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: "Cancel" }),
+      ),
+    );
   });
 });

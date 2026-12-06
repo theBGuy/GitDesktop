@@ -4,7 +4,6 @@ import { stopTestContainer } from "@/lib/ai/sandbox";
 import {
   type ActiveRun,
   forgetTaskRuns,
-  forgetTaskRunsUnder,
   releaseTaskRunsUnder,
   type TaskRelease,
   taskPtyId,
@@ -13,9 +12,9 @@ import {
 import { errorMessage } from "@/lib/tauri/invoke";
 import { toastError } from "@/lib/toast";
 import {
+  cancelTerminalFocus,
   closeLeftoverTerminals,
   disposeTerminalSession,
-  disposeTerminalSessionsUnder,
   holdFolderStarts,
   isPathUnderFolder,
   refuseHeldStart,
@@ -147,12 +146,16 @@ export function toggleSessionShell(session: ShellSession): void {
 }
 
 /** Only a closed-to-open change asks for focus, so opening an open dock never
- *  takes focus back. */
+ *  takes focus back; closing drops the request wherever it waits, so a shell
+ *  attaching behind a collapsed dock never takes focus. */
 export function setSessionShellOpen(sessionId: string, open: boolean): void {
   const shell = shellOf(sessionId);
   if (!shell || shell.open === open) return;
   if (open) focusMarks.add(sessionId);
-  else focusMarks.delete(sessionId);
+  else {
+    focusMarks.delete(sessionId);
+    cancelTerminalFocus(shellPtyId(sessionId, shell.launch.token));
+  }
   putShell(sessionId, { ...shell, open });
 }
 
@@ -162,9 +165,11 @@ export function consumeShellFocusRequest(sessionId: string): boolean {
 }
 
 /** The record goes before the first await, so the dock stops rendering a shell
- *  that is closing; resolves once its process is gone. A failed close gives the
- *  record back (unless a newer shell took its place) and rejects. No folder
- *  write follows it: a Keep or Discard stops the shell through its release. */
+ *  that is closing. The call that dropped it resolves once its process is
+ *  gone; an overlapping call finds no record and returns at once. A failed
+ *  close gives the record back (unless a newer shell took its place) and
+ *  rejects. No folder write follows it: a Keep or Discard stops the shell
+ *  through its release. */
 export async function endSessionShell(sessionId: string): Promise<void> {
   const shell = shellOf(sessionId);
   if (!shell) return;
@@ -206,19 +211,13 @@ function shellsUnder(folder: string): [string, SessionShell][] {
   );
 }
 
-function dropShellsUnder(folder: string) {
-  const dropped = shellsUnder(folder);
-  if (dropped.length > 0) dropShells(dropped.map(([id]) => id));
-}
-
-/** A release or hold of one folder, held by the delete or move it precedes:
- *  `const r = certain ? await holdFolder(f) : await releaseFolder(f);
+/** A release of one folder, held by the delete or move it precedes:
+ *  `const r = await releaseFolder(f);
  *  try { <write>; await r.forget(); } finally { r.done(); }`. */
 export interface FolderRelease {
   /** Called only after the write succeeded: forgets what was under the folder
    *  (task runs, exited ones included, shell records and every terminal
-   *  session); a release's forget skips a run or shell started since. Never
-   *  rejects. */
+   *  session), skipping a run or shell started since. Never rejects. */
   forget(): Promise<void>;
   /** Lifts the start hold, whatever the write did. Idempotent. */
   done(): void;
@@ -305,25 +304,4 @@ async function forgetReleased(
     forgetTaskRuns(runs),
     ...ids.map((id) => disposeTerminalSession(id)),
   ]).catch(() => undefined);
-}
-
-/** Called before a delete of `folder` that git is certain to refuse: holds
- *  starts there, stopping nothing, so what runs inside keeps running through the
- *  refusal. The hold is taken only once the page-load close has succeeded
- *  (synchronously after that await); a failed one rejects with no hold, so no
- *  folder operation runs while leftovers may live. */
-export async function holdFolder(folder: string): Promise<FolderRelease> {
-  const leftovers = await closeLeftoverTerminals();
-  if (!leftovers.ok) throw leftoverFailure(leftovers.error);
-  return { forget: () => forgetFolder(folder), done: holdFolderStarts(folder) };
-}
-
-/** A hold's forget, after a removal git was expected to refuse went through
- *  anyway: forgets everything under the folder. The shell records go in the
- *  same synchronous step as the terminal sweep picks its sessions, so a shell
- *  launched meanwhile leaves no record over a disposed process. Never rejects. */
-async function forgetFolder(folder: string): Promise<void> {
-  await forgetTaskRunsUnder(folder).catch(() => undefined);
-  dropShellsUnder(folder);
-  await disposeTerminalSessionsUnder(folder).catch(() => undefined);
 }

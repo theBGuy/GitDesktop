@@ -7,6 +7,7 @@ import { useConfirm } from "@/lib/stores/confirm";
 import {
   type ActiveRun,
   dockTaskRuns,
+  holdExitAnnouncements,
   runningTaskRuns,
   useTaskRunStore,
 } from "@/lib/stores/taskRun";
@@ -174,12 +175,16 @@ async function onQuitRequested() {
     await invoke<void>("quit_prompt_shown").catch(() => undefined);
   }
   if (await confirmAppExit("quit")) {
+    // The tasks the quit stops ended at the user's word, so they go unannounced.
+    const releaseAnnouncements = holdExitAnnouncements();
     try {
       await invoke<void>("quit_app");
     } catch (e) {
       // Still running, so the prompt is over: clear its stamp and say why.
       toastComposedError({ title: "Couldn't quit — try again", errors: [e] });
       await invoke<void>("quit_prompt_closed");
+    } finally {
+      releaseAnnouncements();
     }
   } else {
     // A re-emitted prompt replaces this one, whose `false` lands here and clears

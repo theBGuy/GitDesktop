@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FolderRelease } from "@/features/terminal/session-shells";
-import { holdFolder, releaseFolder } from "@/features/terminal/session-shells";
+import { releaseFolder } from "@/features/terminal/session-shells";
 import { presentError } from "@/lib/error-summary";
 import {
   gitAbortLocalPrMerge,
@@ -47,12 +47,7 @@ import {
   useWorktreeRemovalStore,
   type WorktreeRemoval,
 } from "@/lib/stores/worktree-removal";
-import {
-  forgetSpy,
-  holdHandle,
-  holdHandles,
-  releaseHandle,
-} from "./folder-release-handle";
+import { forgetSpy, releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
 const h = vi.hoisted(() => ({
@@ -62,6 +57,7 @@ const h = vi.hoisted(() => ({
       _args?: Record<string, unknown>,
     ): Promise<WorktreeRemoveRefusal> => ({
       locked: false,
+      lockReason: null,
       dirty: false,
       submodules: false,
     }),
@@ -115,7 +111,6 @@ vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
     typeof import("@/features/terminal/session-shells")
   >()),
   releaseFolder: vi.fn(async (f: string) => releaseHandle(f)),
-  holdFolder: vi.fn(async (f: string) => holdHandle(f)),
 }));
 // The cleanup path must stay silent, so every toast method is a spy.
 vi.mock("sonner", () => ({
@@ -233,6 +228,7 @@ const QUIET_OP_STATE: RepoOpState = {
 /** A refusal read with nothing git's unforced remove refuses on. */
 const NO_REFUSAL: WorktreeRemoveRefusal = {
   locked: false,
+  lockReason: null,
   dirty: false,
   submodules: false,
 };
@@ -1743,20 +1739,62 @@ describe("a removal releases its folder first and forgets it only once deleted",
   });
 });
 
-describe("an unforced removal git is certain to refuse keeps what runs inside", () => {
-  const DIRTY_REFUSAL =
-    "fatal: contains modified or untracked files, use --force to delete it";
-  const LOCKED_REFUSAL =
+describe("an unforced removal git is certain to refuse never runs git and stops nothing", () => {
+  // git 2.51.1's own refusals (measured in throwaway repos), as the backend
+  // serializes `AppError::Git` for them: the runner's stderr, without git's
+  // final newline (worktree.rs `assert_lock_refusal_text`), and `git_message`'s
+  // trim of it as the message.
+  const gitRefusal = (stderr: string) => ({
+    kind: "git",
+    message: stderr.trim(),
+    code: 128,
+    stderr,
+  });
+  const DIRTY_TEXT = (path: string) =>
+    `fatal: '${path}' contains modified or untracked files, use --force to delete it`;
+  const LOCKED_TEXT =
     "fatal: cannot remove a locked working tree;\nuse 'remove -f -f' to override or unlock first";
+  const LOCKED_REASON_TEXT =
+    "fatal: cannot remove a locked working tree, lock reason: on a usb drive\nsecond line\nuse 'remove -f -f' to override or unlock first";
+  const SUBMODULES_TEXT =
+    "fatal: working trees containing submodules cannot be moved or removed";
   const DIRTY: WorktreeRemoveRefusal = { ...NO_REFUSAL, dirty: true };
-  /** Each certain read: one axis true, whatever the others read. */
-  const CERTAIN: [string, WorktreeRemoveRefusal][] = [
-    ["a dirty tree", DIRTY],
-    ["a lock", { ...NO_REFUSAL, locked: true }],
-    ["a submodule inside", { ...NO_REFUSAL, submodules: true }],
+  const LOCKED: WorktreeRemoveRefusal = {
+    ...NO_REFUSAL,
+    locked: true,
+    lockReason: "",
+  };
+  /** Each certain read, in git's check order (locked, submodules, dirty), with
+   *  the refusal git answers it with. */
+  const CERTAIN: [string, WorktreeRemoveRefusal, (path: string) => string][] = [
+    ["a dirty tree", DIRTY, DIRTY_TEXT],
+    ["a lock without a reason", LOCKED, () => LOCKED_TEXT],
     [
-      "a dirty tree beside unreadable axes",
-      { locked: null, dirty: true, submodules: null },
+      "a lock with a two-line reason",
+      { ...LOCKED, lockReason: "on a usb drive\nsecond line" },
+      () => LOCKED_REASON_TEXT,
+    ],
+    // The runner drops every line naming a line-ending conversion
+    // (`strip_eol_warnings`), git's refusal line included.
+    [
+      "a lock whose reason names a line-ending conversion",
+      { ...LOCKED, lockReason: "LF will be replaced by CRLF" },
+      () => "use 'remove -f -f' to override or unlock first",
+    ],
+    [
+      "a submodule inside",
+      { ...NO_REFUSAL, submodules: true },
+      () => SUBMODULES_TEXT,
+    ],
+    [
+      "a lock before unread axes",
+      { locked: true, lockReason: "", dirty: null, submodules: null },
+      () => LOCKED_TEXT,
+    ],
+    [
+      "a submodule before a dirty tree",
+      { locked: false, lockReason: null, dirty: true, submodules: true },
+      () => SUBMODULES_TEXT,
     ],
   ];
   const listen = (path: string) => {
@@ -1799,39 +1837,79 @@ describe("an unforced removal git is certain to refuse keeps what runs inside", 
   });
 
   it.each(CERTAIN)(
-    "the delete dialog's route with %s: held, not released, git's refusal reaches the listener",
-    async (_name, refusal) => {
+    "the delete dialog's route with %s: git's own refusal reaches the listener, as a real refusal does, with nothing stopped and git never run",
+    async (_name, refusal, text) => {
       const path = "C:/repos/wt/dirty-run";
       h.refusal.mockResolvedValueOnce(refusal);
-      const refused = new Error(DIRTY_REFUSAL);
-      vi.mocked(removeWorktree).mockRejectedValueOnce(refused);
       let settledFirst = false;
       const listener = listen(path);
       listener.onError.mockImplementation(() => {
         settledFirst = Object.keys(removals()).length === 0;
       });
       expect(startRemoval(path, false)).toBeNull();
-      await waitFor(() =>
-        expect(listener.onError).toHaveBeenCalledWith(refused, false),
-      );
-      expect(h.refusal).toHaveBeenCalledExactlyOnceWith({
-        repoPath: REPO,
-        path,
-      });
-      expect(releaseFolder).not.toHaveBeenCalled();
-      expect(holdFolder).toHaveBeenCalledExactlyOnceWith(path);
-      expect(holdHandles.at(-1)?.done).toHaveBeenCalledOnce();
-      expect(removeWorktree).toHaveBeenCalledExactlyOnceWith(
-        REPO,
-        path,
-        null,
+      await waitFor(() => expect(listener.onError).toHaveBeenCalledOnce());
+      expect(listener.onError).toHaveBeenCalledWith(
+        gitRefusal(text(path)),
         false,
       );
+      expect(releaseFolder).not.toHaveBeenCalled();
+      expect(removeWorktree).not.toHaveBeenCalled();
       expect(forgetSpy).not.toHaveBeenCalled();
       expect(settledFirst).toBe(true);
+      // git's real refusal of the same worktree hands the listener the same.
+      h.refusal.mockResolvedValueOnce(NO_REFUSAL);
+      vi.mocked(removeWorktree).mockRejectedValueOnce(gitRefusal(text(path)));
+      expect(startRemoval(path, false)).toBeNull();
+      await waitFor(() => expect(listener.onError).toHaveBeenCalledTimes(2));
+      expect(listener.onError.mock.calls[1]).toEqual(
+        listener.onError.mock.calls[0],
+      );
       listener.unregister();
     },
   );
+
+  it("a promote: git's own refusal toasts as a real refusal does, with nothing stopped and git never run", async () => {
+    const mainPath = "C:/repos/main-for-refusal";
+    const path = "C:/repos/wt/promoted-refused";
+    const promote = () => {
+      vi.mocked(validateRepo).mockResolvedValueOnce({
+        root: mainPath,
+      } as Awaited<ReturnType<typeof validateRepo>>);
+      vi.mocked(beginPromoteWindow).mockResolvedValueOnce(null);
+      expect(
+        useWorktreeRemovalStore.getState().startPromote({
+          mainPath,
+          worktreePath: path,
+          branch: BRANCH,
+          willStash: false,
+        }),
+      ).toBeNull();
+    };
+    h.refusal.mockResolvedValueOnce(DIRTY);
+    promote();
+    await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+    await waitFor(() => expect(isWorktreePromoting(path)).toBe(false));
+    expect(JSON.stringify(vi.mocked(toast.error).mock.calls[0])).toContain(
+      "contains modified or untracked files",
+    );
+    expect(releaseFolder).not.toHaveBeenCalled();
+    expect(removeWorktree).not.toHaveBeenCalled();
+    expect(gitCheckoutBranch).not.toHaveBeenCalled();
+    expect(forgetSpy).not.toHaveBeenCalled();
+    // git's real refusal of the same worktree toasts the same.
+    h.refusal.mockResolvedValueOnce(NO_REFUSAL);
+    vi.mocked(removeWorktree).mockRejectedValueOnce(
+      gitRefusal(DIRTY_TEXT(path)),
+    );
+    promote();
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(isWorktreePromoting(path)).toBe(false));
+    expect(removeWorktree).toHaveBeenCalledOnce();
+    // Its action handlers are fresh closures per toast; what it shows matches.
+    const shown = (i: number) =>
+      JSON.stringify(vi.mocked(toast.error).mock.calls[i]);
+    expect(shown(1)).toBe(shown(0));
+  });
 
   it.each<[string, () => void]>([
     [
@@ -1843,9 +1921,24 @@ describe("an unforced removal git is certain to refuse keeps what runs inside", 
       () =>
         h.refusal.mockResolvedValueOnce({
           locked: false,
+          lockReason: null,
           dirty: null,
           submodules: false,
         }),
+    ],
+    [
+      "a dirty tree behind an unread lock",
+      () =>
+        h.refusal.mockResolvedValueOnce({
+          locked: null,
+          lockReason: null,
+          dirty: true,
+          submodules: false,
+        }),
+    ],
+    [
+      "a lock whose reason couldn't be named",
+      () => h.refusal.mockResolvedValueOnce({ ...LOCKED, lockReason: null }),
     ],
   ])(
     "%s predicts nothing: the release still precedes the delete, and nothing reports the read",
@@ -1882,96 +1975,76 @@ describe("an unforced removal git is certain to refuse keeps what runs inside", 
     listener.unregister();
   });
 
-  it("the dialog's Force remove after a refusal releases first", async () => {
+  it("the dialog's Force remove after a predicted refusal releases first, and is git's only run", async () => {
     const path = "C:/repos/wt/refused-then-forced";
     const log = logCalls();
     h.refusal.mockResolvedValueOnce(DIRTY);
-    const refusal = new Error(DIRTY_REFUSAL);
-    vi.mocked(removeWorktree)
-      .mockImplementationOnce(async (_r, _p, _b, f) => {
-        log.push(`remove:${f}`);
-        throw refusal;
-      })
-      .mockImplementationOnce(async (_r, _p, _b, f) => {
-        log.push(`remove:${f}`);
-        return outcome("deleted");
-      });
+    vi.mocked(removeWorktree).mockImplementationOnce(async (_r, _p, _b, f) => {
+      log.push(`remove:${f}`);
+      return outcome("deleted");
+    });
     const listener = listen(path);
     expect(startRemoval(path, false)).toBeNull();
     await waitFor(() =>
-      expect(listener.onError).toHaveBeenCalledWith(refusal, false),
+      expect(listener.onError).toHaveBeenCalledWith(
+        gitRefusal(DIRTY_TEXT(path)),
+        false,
+      ),
     );
     // The entry settled before the listener ran, so the retry starts at once.
     expect(startRemoval(path, true)).toBeNull();
     await waitFor(() => expect(listener.onSuccess).toHaveBeenCalledTimes(1));
-    expect(log).toEqual([
-      "remove:false",
-      `release:${path}`,
-      "remove:true",
-      `forget:${path}`,
-    ]);
+    expect(log).toEqual([`release:${path}`, "remove:true", `forget:${path}`]);
     expect(h.refusal).toHaveBeenCalledOnce();
     listener.unregister();
   });
 
-  it("a predicted refusal git doesn't make still forgets the folder, held, not released", async () => {
-    const path = "C:/repos/wt/cleaned-in-between";
-    h.refusal.mockResolvedValueOnce(DIRTY);
-    const listener = listen(path);
-    expect(startRemoval(path, false)).toBeNull();
-    await waitFor(() => expect(listener.onSuccess).toHaveBeenCalledTimes(1));
-    expect(releaseFolder).not.toHaveBeenCalled();
-    expect(holdFolder).toHaveBeenCalledExactlyOnceWith(path);
-    expect(holdHandles.at(-1)?.done).toHaveBeenCalledOnce();
-    expect(forgetSpy).toHaveBeenCalledExactlyOnceWith(path);
-    listener.unregister();
-  });
-
-  it("Clean up: a worktree the fresh list shows locked is certain unread, and is held, not released", async () => {
-    const path = "C:/repos/wt/cleanup-locked";
-    vi.mocked(listUserWorktrees).mockResolvedValueOnce([
-      {
-        ...worktree(path, BRANCH),
-        isLocked: true,
-        lockReason: "on a usb drive",
+  it.each<[string, (path: string) => void, (path: string) => void]>([
+    [
+      "a lock the read shows",
+      () => h.refusal.mockResolvedValueOnce({ ...LOCKED, lockReason: "usb" }),
+      () => {
+        h.refusal.mockResolvedValueOnce(NO_REFUSAL);
+        vi.mocked(removeWorktree).mockRejectedValueOnce(
+          gitRefusal(LOCKED_TEXT.replace(";", `, lock reason: usb`)),
+        );
       },
-    ]);
-    vi.mocked(removeWorktree).mockRejectedValueOnce(new Error(LOCKED_REFUSAL));
-    expect(await cleanup(path)).toEqual({
-      ok: false,
-      reason: "the worktree is locked",
-    });
-    expect(h.refusal).not.toHaveBeenCalled();
-    expect(releaseFolder).not.toHaveBeenCalled();
-    expect(holdFolder).toHaveBeenCalledExactlyOnceWith(path);
-    expect(holdHandles.at(-1)?.done).toHaveBeenCalledOnce();
-    expect(removeWorktree).toHaveBeenCalledExactlyOnceWith(
-      REPO,
-      path,
-      BRANCH,
-      false,
-    );
-    expect(forgetSpy).not.toHaveBeenCalled();
-    expectSilent();
-  });
-
-  it.each<[string, WorktreeRemoveRefusal]>([
-    ["a lock the list row lacks", { ...NO_REFUSAL, locked: true }],
-    ["a submodule inside", { ...NO_REFUSAL, submodules: true }],
+    ],
+    [
+      "a dirty read",
+      () => h.refusal.mockResolvedValueOnce(DIRTY),
+      (p) => {
+        h.refusal.mockResolvedValueOnce(NO_REFUSAL);
+        vi.mocked(removeWorktree).mockRejectedValueOnce(
+          gitRefusal(DIRTY_TEXT(p)),
+        );
+      },
+    ],
+    [
+      "a submodule inside",
+      () =>
+        h.refusal.mockResolvedValueOnce({ ...NO_REFUSAL, submodules: true }),
+      () => {
+        h.refusal.mockResolvedValueOnce(NO_REFUSAL);
+        vi.mocked(removeWorktree).mockRejectedValueOnce(
+          gitRefusal(SUBMODULES_TEXT),
+        );
+      },
+    ],
   ])(
-    "Clean up: an unlocked row follows the refusal read: %s is held, not released",
-    async (_name, refusal) => {
-      const path = "C:/repos/wt/cleanup-read";
-      h.refusal.mockResolvedValueOnce(refusal);
-      vi.mocked(removeWorktree).mockRejectedValueOnce(new Error("git refused"));
-      expect(await cleanup(path)).toEqual({ ok: false, reason: "git refused" });
-      expect(h.refusal).toHaveBeenCalledExactlyOnceWith({
-        repoPath: REPO,
-        path,
-      });
+    "Clean up with %s: the row reads as git's real refusal would, with nothing stopped and git never run",
+    async (_name, predict, refuse) => {
+      const path = "C:/repos/wt/cleanup-certain";
+      predict(path);
+      const predicted = await cleanup(path);
+      expect(predicted.ok).toBe(false);
       expect(releaseFolder).not.toHaveBeenCalled();
-      expect(holdFolder).toHaveBeenCalledExactlyOnceWith(path);
-      expect(holdHandles.at(-1)?.done).toHaveBeenCalledOnce();
+      expect(removeWorktree).not.toHaveBeenCalled();
+      expect(forgetSpy).not.toHaveBeenCalled();
+      refuse(path);
+      expect(await cleanup(path)).toEqual(predicted);
+      expect(removeWorktree).toHaveBeenCalledOnce();
+      expectSilent();
     },
   );
 
@@ -1980,6 +2053,7 @@ describe("an unforced removal git is certain to refuse keeps what runs inside", 
     const log = logCalls();
     h.refusal.mockResolvedValueOnce({
       locked: null,
+      lockReason: null,
       dirty: null,
       submodules: null,
     });
@@ -1988,27 +2062,152 @@ describe("an unforced removal git is certain to refuse keeps what runs inside", 
       branch: "deleted",
       deleted: null,
     });
-    expect(holdFolder).not.toHaveBeenCalled();
     expect(log).toEqual([`release:${path}`, `forget:${path}`]);
   });
 
-  it("Clean up: a dirty read is held, not released, and git's refusal reads as uncommitted changes", async () => {
-    const path = "C:/repos/wt/cleanup-dirty";
-    h.refusal.mockResolvedValueOnce(DIRTY);
-    vi.mocked(removeWorktree).mockRejectedValueOnce(new Error(DIRTY_REFUSAL));
+  it("Clean up: a lock the fresh list shows is doubt when the read can't name it, and released first", async () => {
+    const path = "C:/repos/wt/cleanup-list-locked";
+    const log = logCalls();
+    vi.mocked(listUserWorktrees).mockResolvedValueOnce([
+      { ...worktree(path, BRANCH), isLocked: true, lockReason: "usb" },
+    ]);
+    h.refusal.mockResolvedValueOnce({ ...LOCKED, lockReason: null });
     expect(await cleanup(path)).toEqual({
-      ok: false,
-      reason: "the worktree has uncommitted changes",
+      ok: true,
+      branch: "deleted",
+      deleted: null,
     });
-    expect(h.refusal).toHaveBeenCalledExactlyOnceWith({
-      repoPath: REPO,
-      path,
+    expect(log).toEqual([`release:${path}`, `forget:${path}`]);
+    expect(removeWorktree).toHaveBeenCalledOnce();
+  });
+
+  describe("a pinned delete's predicted refusal answers as the backend's pin check first", () => {
+    const TIP = "1".repeat(40);
+    const MOVED = "2".repeat(40);
+    const pinned = (path: string) =>
+      removeWorktreeForCleanup(qc, {
+        repoPath: REPO,
+        path,
+        name: BRANCH,
+        branch: BRANCH,
+        then: "delete",
+        expectedTip: TIP,
+      });
+    const listHead = (path: string, head: string) =>
+      vi
+        .mocked(listUserWorktrees)
+        .mockResolvedValueOnce([{ ...worktree(path, BRANCH), head }]);
+
+    it.each([
+      ["a dirty", DIRTY],
+      ["a locked", { ...LOCKED, lockReason: "usb" }],
+    ])(
+      "%s row whose tip moved reads as the backend's moved answer, with nothing stopped and git never run",
+      async (_name, read) => {
+        const path = "C:/repos/wt/pinned-moved-refused";
+        listHead(path, MOVED);
+        h.refusal.mockResolvedValueOnce(read);
+        const predicted = await pinned(path);
+        expect(predicted).toEqual({
+          ok: false,
+          reason: CLEANUP_TIP_MOVED_REASON,
+          movedTo: MOVED,
+        });
+        expect(releaseFolder).not.toHaveBeenCalled();
+        expect(removeWorktree).not.toHaveBeenCalled();
+        expect(pruneWorktrees).not.toHaveBeenCalled();
+        // The backend's pin check, run before git's refusal, answers the same.
+        h.refusal.mockResolvedValueOnce(NO_REFUSAL);
+        vi.mocked(removeWorktree).mockResolvedValueOnce({
+          ...outcome("sparedMoved"),
+          tipMoved: { expected: TIP, actual: MOVED },
+        });
+        expect(await pinned(path)).toEqual(predicted);
+        expectSilent();
+      },
+    );
+
+    it("a row whose branch is gone (git lists its HEAD as the null id) reads as the backend's answer", async () => {
+      const path = "C:/repos/wt/pinned-gone-refused";
+      listHead(path, "0".repeat(64));
+      h.refusal.mockResolvedValueOnce(DIRTY);
+      const predicted = await pinned(path);
+      expect(predicted).toEqual({
+        ok: false,
+        reason: `${BRANCH} no longer exists, so nothing was removed`,
+      });
+      expect(releaseFolder).not.toHaveBeenCalled();
+      expect(removeWorktree).not.toHaveBeenCalled();
+      h.refusal.mockResolvedValueOnce(NO_REFUSAL);
+      vi.mocked(removeWorktree).mockRejectedValueOnce({
+        kind: "command",
+        message: `${BRANCH} no longer exists, so nothing was removed.`,
+      });
+      expect(await pinned(path)).toEqual(predicted);
     });
-    expect(releaseFolder).not.toHaveBeenCalled();
-    expect(holdFolder).toHaveBeenCalledExactlyOnceWith(path);
-    expect(holdHandles.at(-1)?.done).toHaveBeenCalledOnce();
-    expect(forgetSpy).not.toHaveBeenCalled();
-    expectSilent();
+
+    it("a row still at its pin keeps git's refusal, in any letter case", async () => {
+      const path = "C:/repos/wt/pinned-unmoved-refused";
+      listHead(path, TIP);
+      h.refusal.mockResolvedValueOnce({ ...LOCKED, lockReason: "usb" });
+      expect(await pinned(path)).toEqual({
+        ok: false,
+        reason: "the worktree is locked",
+      });
+      const hex = "abcdef0123".repeat(4);
+      listHead(path, hex);
+      h.refusal.mockResolvedValueOnce(DIRTY);
+      expect(
+        await removeWorktreeForCleanup(qc, {
+          repoPath: REPO,
+          path,
+          name: BRANCH,
+          branch: BRANCH,
+          then: "delete",
+          expectedTip: hex.toUpperCase(),
+        }),
+      ).toEqual({ ok: false, reason: "the worktree has uncommitted changes" });
+      expect(releaseFolder).not.toHaveBeenCalled();
+      expect(removeWorktree).not.toHaveBeenCalled();
+    });
+
+    it("an archive carries no pin: a moved head keeps git's refusal", async () => {
+      const path = "C:/repos/wt/archive-moved-refused";
+      listHead(path, MOVED);
+      h.refusal.mockResolvedValueOnce(DIRTY);
+      expect(
+        await removeWorktreeForCleanup(qc, {
+          repoPath: REPO,
+          path,
+          name: BRANCH,
+          branch: BRANCH,
+          then: "archive",
+          expectedTip: TIP,
+        }),
+      ).toEqual({ ok: false, reason: "the worktree has uncommitted changes" });
+      expect(removeWorktree).not.toHaveBeenCalled();
+    });
+
+    it("a head that names no commit is doubt: released first, and the backend decides", async () => {
+      const path = "C:/repos/wt/pinned-head-unnamed";
+      const log = logCalls();
+      listHead(path, "");
+      h.refusal.mockResolvedValueOnce(DIRTY);
+      vi.mocked(removeWorktree).mockImplementationOnce(async () => {
+        log.push("remove");
+        return {
+          ...outcome("deleted"),
+          branchTip: TIP,
+          branchKeptLocal: false,
+        };
+      });
+      expect(await pinned(path)).toEqual({
+        ok: true,
+        branch: "deleted",
+        deleted: { tip: TIP, keptLocal: false, upstream: null },
+      });
+      expect(log).toEqual([`release:${path}`, "remove", `forget:${path}`]);
+    });
   });
 
   it.each([

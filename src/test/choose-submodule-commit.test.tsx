@@ -70,7 +70,9 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitSubmoduleRemove: vi.fn(),
   gitSubmoduleChanges: vi.fn(),
   gitSubmoduleUpdate: vi.fn(),
-  // The remove's refusal prediction reads the operation state: none in progress.
+  // The remove's refusal prediction reads the status and the operation state:
+  // a clean tree with none in progress.
+  gitStatus: vi.fn(async () => ({ entries: [] })),
   gitOpState: vi.fn(async () => ({
     merging: false,
     rebasing: false,

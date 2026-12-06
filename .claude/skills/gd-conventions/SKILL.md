@@ -1177,29 +1177,46 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `try { <write>; await r.forget(); } finally { r.done(); }`: `forget` drops
   what the release found (agent-shell records too) once the write succeeded,
   and `done` lifts the hold either way. A non-forced removal (the worktree
-  dialog, Clean up branches, a promote, a session's Keep, a submodule) leaves
-  what runs inside alone only when git's refusal is CERTAIN:
-  `unforcedRemoveRefusalCertain` (`src/lib/stores/worktree-removal.ts`) reads
-  the backend's `git_worktree_remove_refusal`, which mirrors git's lock,
-  submodule and status checks, and a submodule remove ORs its own three probes
-  in `useRemoveSubmodule`. The refusal read takes the repository the removal
+  dialog, Clean up branches, a promote, a session's Keep, a submodule) that
+  git is CERTAIN to refuse never runs the removal (the read before it does run
+  git: rev-parse, ls-files and status, plus a worktree list in Clean up): it
+  stops nothing, releases and holds nothing, and shows git's own refusal (for a
+  submodule, the backend's
+  own) as the route shows a real one, its Force offer included, so a wrong
+  prediction costs a needless prompt, never a deletion while something runs
+  inside. `certainRemoveRefusal` in `src/lib/stores/worktree-removal.ts` reads
+  the backend's refusal axes (`git_worktree_remove_refusal`: git's lock,
+  submodule and status checks; the read skips git's `validate_worktree` check)
+  and walks the axes in git's order, locked, then submodules, then dirty: the
+  first axis that isn't false decides, true giving that refusal and an unread
+  axis giving doubt. `worktreeRemoveRefusalError` (`src/lib/git/worktree.ts`)
+  spells it in git 2.51.1's measured words, a lock's reason (every line of it)
+  as git prints it from the worktree's `locked` file, which the same read
+  returns; every route, Clean up included, spells it from that read. A pinned
+  Clean up delete that predicts a refusal first answers as the backend's pin
+  check, which runs before git's refusal, would (a moved tip or a gone branch;
+  a clean row's moved tip still releases first), judged from the fresh
+  list's HEAD, which case-twin refs can make differ from the backend's tip
+  read. A submodule remove walks
+  the backend's own check order in `certainSubmoduleRemoveAnswer`
+  (`useRemoveSubmodule`). The refusal read takes the repository the removal
   runs against and errs for another repository's worktree; a path that isn't
   the worktree git registered (a subdirectory, a copied folder) reads doubt on
-  every axis. Any doubt (a failed read, no axis true) releases first. A
-  certain refusal still holds starts there through `holdFolder` (the
-  same handle, no stop), and a Keep that will squash always releases first,
-  since the squash can leave the tree clean. Git still runs and stays the
-  authority. A forced retry releases first, but the dialog offers one only for
-  the refusals its classifier reads (dirty, locked), and git's submodule
-  refusal is not among them. Every release and every `holdFolder` first
-  awaits the close of the terminals a previous page load left running
-  (`closeLeftoverTerminals`, a success-only latch): while it fails, no start
-  and no folder write runs. A task run's stop has one owner, `stopRun` in
-  `src/lib/stores/taskRun.ts`, which a press, a replacement, a Clear and a
+  every axis. Any doubt (a failed read, an unread axis, a lock whose reason
+  the read can't name, a pin it can't compare with the fresh list's HEAD)
+  releases first and lets git decide, and so does a Keep that will squash,
+  since the squash can leave the tree clean. A forced removal always releases
+  first, but the dialog offers one only for the refusals its classifier reads
+  (dirty, locked), and git's submodule refusal is not among them. Every
+  release first awaits the close of the terminals a previous page load left
+  running (`closeLeftoverTerminals`, a success-only latch): while it fails, no
+  start and no folder write runs. A task run's stop has one owner, `stopRun`
+  in `src/lib/stores/taskRun.ts`, which a press, a replacement, a Clear and a
   release join; a Clear whose close a newer start joined leaves the run to
-  that start. Every delete site's release or hold and its `done()` in a `finally`
-  are pinned by `scripts/folder-delete-release.test.mjs`, the forget half by
-  the component and store tests.
+  that start. Every delete site's release and its `done()` in a `finally` are
+  pinned by `scripts/folder-delete-release.test.mjs` (a certain-refusal arm
+  that writes nothing passes it as any early exit does), the forget half and
+  the certain arms by the component and store tests.
 - **Forge item in a local clone** — opening a forge issue or pull request in a
   local clone of its repository goes through `src/lib/local-landing`: the
   synchronous candidate check (`openableMatches` in `match.ts`, which
@@ -2189,10 +2206,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   container probe and import clients), and the login-shell probes, which arm
   their `setsid` child and never call `prepare`. Unarmed on purpose: the
   gh/glab sign-in child in forge/session.rs, the two console launchers, and
-  the PTY children (pty.rs `start_kill`): a teardown waits for `taskkill /T`,
-  which kills only the live tree, before it kills the root, so an app whose
-  launcher already exited (a browser a dev server opened) outlives the
-  terminal, while one started directly from the shell does not.
+  the PTY children (pty.rs `start_kill`): a teardown kills only the live tree,
+  reached before the root's kill (Windows: a waited `taskkill /T`; macOS and
+  Linux: a parent-pid walk snapshotted before the first signal, hung up, then
+  forced), so an app whose launcher already exited (a browser a dev server
+  opened) outlives the terminal, while one started directly from the shell
+  does not.
   Not armed yet: mcp.rs `run_client_cli`, agent_sandbox.rs `run_build`,
   hooks.rs `git_run_hook_manager` and agent.rs `run_capture_parts` (the CLI
   version and sign-in probes, the opencode 1.x, codex and copilot model

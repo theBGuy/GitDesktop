@@ -15,6 +15,7 @@ import {
   disposeTerminalSession,
   disposeTerminalSessionsUnder,
   holdFolderStarts,
+  requestTerminalFocus,
   stopTerminalSession,
 } from "@/features/terminal/sessions";
 import { appAnnouncementSnapshot } from "@/lib/app-announce";
@@ -23,7 +24,8 @@ import type { TaskDef } from "@/lib/scripts/types";
 import {
   type ActiveRun,
   dockTaskRuns,
-  forgetTaskRunsUnder,
+  forgetTaskRuns,
+  holdExitAnnouncements,
   releaseTaskRunsUnder,
   runForFolder,
   runningTaskRuns,
@@ -86,7 +88,8 @@ vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
     ),
   };
 });
-// The real registry runs; the stop and dispose entry points are only counted.
+// The real registry runs; the stop, dispose and focus entry points are only
+// counted.
 vi.mock("@/features/terminal/sessions", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/features/terminal/sessions")>();
@@ -94,6 +97,7 @@ vi.mock("@/features/terminal/sessions", async (importOriginal) => {
     ...actual,
     stopTerminalSession: vi.fn(actual.stopTerminalSession),
     disposeTerminalSession: vi.fn(actual.disposeTerminalSession),
+    requestTerminalFocus: vi.fn(actual.requestTerminalFocus),
   };
 });
 vi.mock("@xterm/xterm", () => ({ Terminal: h.FakeTerminal }));
@@ -220,7 +224,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await forgetTaskRunsUnder(ROOT);
+  await forgetTaskRuns(Object.values(useTaskRunStore.getState().runs));
   await disposeTerminalSessionsUnder(ROOT);
   document.body.replaceChildren();
   expect(unmockedCommands).toEqual([]);
@@ -739,7 +743,7 @@ describe("stop, clear, release and forget", () => {
     const a = await startIn(A);
     const wt = await startIn(WT);
     const sibling = await startIn(A2);
-    await forgetTaskRunsUnder(A);
+    await forgetTaskRuns([a, wt]);
     expect(runIn(A)).toBeNull();
     expect(runIn(WT)).toBeNull();
     expect(runIn(A2)).toBe(sibling);
@@ -752,8 +756,8 @@ describe("stop, clear, release and forget", () => {
     await startIn(A);
     await startIn(WT);
     const sibling = await startIn(A2);
-    await releaseTaskRunsUnder(A);
-    await forgetTaskRunsUnder(A);
+    const { runs } = await releaseTaskRunsUnder(A);
+    await forgetTaskRuns(runs);
     expect(Object.values(store().runs)).toEqual([sibling]);
     expect(h.pty.ptyClose).toHaveBeenCalledTimes(2);
   });
@@ -836,6 +840,7 @@ describe("replace, release refusal, start hold and the stopped announcement", ()
         firstRun: false,
         folder: A,
         repoName: "a",
+        stopToken: old.token,
       },
     });
     store().confirmPending("");
@@ -889,7 +894,7 @@ describe("replace, release refusal, start hold and the stopped announcement", ()
     error.mockRestore();
   });
 
-  it("announces a run the user stopped once, from its close, and no other exit", async () => {
+  it("announces a run the user stopped once, from its close, and not its exit", async () => {
     const run = await startIn(A);
     const before = appAnnouncementSnapshot().seq;
     await store().stop(A, run.token);
@@ -899,9 +904,159 @@ describe("replace, release refusal, start hold and the stopped announcement", ()
       text: `“${run.task.name}” stopped.`,
       seq: before + 1,
     });
-    const other = await startIn(B);
-    exitEvent(other, 0);
-    expect(appAnnouncementSnapshot().seq).toBe(before + 1);
+  });
+});
+
+describe("a run that ends on its own is announced", () => {
+  /** Opens `folder` under the repository name `name` and runs `t` there. */
+  async function startNamed(folder: string, name: string, t: TaskDef) {
+    open(folder);
+    useUiStore.setState({ repoName: name });
+    await store().request(t);
+    const run = runIn(folder);
+    if (!run) throw new Error(`no run in ${folder}`);
+    return run;
+  }
+
+  it.each<[number | null, string]>([
+    [0, "finished."],
+    [3, "failed with exit code 3."],
+    [null, "ended."],
+  ])("exit code %s while its folder is on screen", async (code, words) => {
+    const run = await startIn(A, task({ name: "build" }));
+    useUiStore.setState({ repoTab: "changes" });
+    const before = appAnnouncementSnapshot().seq;
+    exitEvent(run, code);
+    expect(appAnnouncementSnapshot()).toEqual({
+      text: `“build” ${words}`,
+      seq: before + 1,
+    });
+  });
+
+  it.each<[number | null, string]>([
+    [0, "finished."],
+    [3, "failed with exit code 3."],
+    [null, "ended."],
+  ])(
+    "exit code %s off screen names the folder by its dock label",
+    async (code, words) => {
+      const run = await startNamed(A, "app", task({ name: "build" }));
+      await startNamed(A2, "app", task({ name: "build" }));
+      open(B);
+      exitEvent(run, code);
+      expect(appAnnouncementSnapshot().text).toBe(`“build” in A ${words}`);
+    },
+  );
+
+  it("Settings over its folder counts as off screen", async () => {
+    const run = await startNamed(A, "alpha", task({ name: "build" }));
+    useUiStore.setState({ view: "settings" });
+    exitEvent(run, 0);
+    expect(appAnnouncementSnapshot().text).toBe("“build” in alpha finished.");
+  });
+
+  it("an exit while a release or a replace closes the run is not announced", async () => {
+    const run = await startIn(A);
+    const before = appAnnouncementSnapshot().seq;
+    const close = deferred();
+    h.pty.ptyClose.mockImplementationOnce(() => close.promise);
+    const release = releaseTaskRunsUnder(A);
+    exitEvent(run, 0);
+    close.resolve();
+    await release;
+    expect(runIn(A)?.status).toBe("exited");
+    const next = await startIn(B);
+    store().rerun(B, next.token);
+    exitEvent(next, 0);
+    await settle();
+    expect(runIn(B)?.token).not.toBe(next.token);
+    expect(appAnnouncementSnapshot().seq).toBe(before);
+  });
+});
+
+describe("an app-wide stop holds own-exit announcements", () => {
+  it("an exit under a hold is marked exited silently, and one after the last release is announced", async () => {
+    const a = await startIn(A, task({ name: "build" }));
+    const b = await startIn(B, task({ name: "lint" }));
+    const before = appAnnouncementSnapshot().seq;
+    const first = holdExitAnnouncements();
+    const second = holdExitAnnouncements();
+    first();
+    first();
+    exitEvent(a, 0);
+    expect(runIn(A)?.status).toBe("exited");
+    expect(appAnnouncementSnapshot().seq).toBe(before);
+    second();
+    exitEvent(b, 0);
+    expect(appAnnouncementSnapshot()).toEqual({
+      text: "“lint” finished.",
+      seq: before + 1,
+    });
+  });
+});
+
+describe("a confirm whose folder started a run meanwhile", () => {
+  it("asks again to stop that run, with the arguments entered, and stops it only on that answer", async () => {
+    const old = await startIn(A);
+    exitEvent(old, 0);
+    const close = deferred();
+    h.pty.ptyClose.mockImplementationOnce(() => close.promise);
+    store().rerun(A, old.token);
+    const t = task({ confirmBeforeRun: true });
+    await store().request(t);
+    expect(store().pending).toMatchObject({ reason: "confirm" });
+    close.resolve();
+    await settle();
+    const live = runIn(A) as ActiveRun;
+    expect(live.token).not.toBe(old.token);
+    expect(live.status).toBe("running");
+    const closes = closedIds().length;
+
+    store().confirmPending("--fast");
+    expect(store().pending).toMatchObject({
+      task: t,
+      reason: "replace",
+      stopToken: live.token,
+      args: "--fast",
+    });
+    await settle();
+    expect(runIn(A)).toBe(live);
+    expect(closedIds()).toHaveLength(closes);
+
+    store().confirmPending("--fast");
+    await settle();
+    expect(closedIds()).toContain(taskPtyId(live));
+    expect(runIn(A)).toMatchObject({ task: t, args: "--fast" });
+  });
+
+  it("a replace prompt for a run since replaced asks again for the newer run", async () => {
+    const old = await startIn(A);
+    const first = task();
+    await store().request(first);
+    const close = deferred();
+    h.pty.ptyClose.mockImplementationOnce(() => close.promise);
+    store().confirmPending("");
+    const second = task();
+    await store().request(second);
+    expect(store().pending).toMatchObject({
+      reason: "replace",
+      stopToken: old.token,
+    });
+    close.resolve();
+    await settle();
+    const live = runIn(A) as ActiveRun;
+    expect(live.task).toBe(first);
+    const closes = closedIds().length;
+
+    store().confirmPending("");
+    expect(store().pending).toMatchObject({
+      task: second,
+      reason: "replace",
+      stopToken: live.token,
+    });
+    await settle();
+    expect(runIn(A)).toBe(live);
+    expect(closedIds()).toHaveLength(closes);
   });
 });
 
@@ -1094,5 +1249,111 @@ describe("one owner per run's stop", () => {
       code: 0,
       stopping: false,
     });
+  });
+});
+
+describe("a start that waited on its folder's previous run", () => {
+  const focusRequests = () =>
+    vi.mocked(requestTerminalFocus).mock.calls.map(([id]) => id);
+
+  /** Runs a task in A, then asks a rerun from `tab` whose start waits on the old
+   *  run's close; the returned step resolves that close and gives the new run. */
+  async function waitingRerun(tab: "tasks" | "changes") {
+    const old = await startIn(A);
+    useUiStore.setState({ repoTab: tab });
+    const close = deferred();
+    h.pty.ptyClose.mockImplementationOnce(() => close.promise);
+    vi.mocked(requestTerminalFocus).mockClear();
+    store().rerun(A, old.token);
+    await settle();
+    expect(runIn(A)?.token).toBe(old.token);
+    return async () => {
+      close.resolve();
+      await settle();
+      const next = runIn(A);
+      expect(next?.token).not.toBe(old.token);
+      expect(next?.status).toBe("running");
+      return next as ActiveRun;
+    };
+  }
+
+  /** A Base UI dialog popup as the vendored DialogContent renders it: open, or
+   *  playing its exit (`data-open` swapped for `data-closed`). */
+  function dialog(state: "open" | "closing"): HTMLElement {
+    const el = document.createElement("div");
+    el.setAttribute("data-slot", "dialog-content");
+    el.setAttribute(state === "open" ? "data-open" : "data-closed", "");
+    document.body.appendChild(el);
+    return el;
+  }
+
+  function focusNew(
+    tag: "input" | "button" | "textarea",
+    into: HTMLElement = document.body,
+  ): HTMLElement {
+    const el = document.createElement(tag);
+    into.appendChild(el);
+    el.focus();
+    expect(document.activeElement).toBe(el);
+    return el;
+  }
+
+  it.each(["input", "button"] as const)(
+    "focus on an open dialog's %s keeps it: no focus request, no tab switch",
+    async (tag) => {
+      const finish = await waitingRerun("changes");
+      const held = focusNew(tag, dialog("open"));
+      await finish();
+      expect(focusRequests()).toEqual([]);
+      expect(useUiStore.getState().repoTab).toBe("changes");
+      expect(document.activeElement).toBe(held);
+    },
+  );
+
+  it("focus in a text field outside a dialog (another terminal's input) keeps it", async () => {
+    const finish = await waitingRerun("changes");
+    const held = focusNew("textarea");
+    held.setAttribute("aria-label", "Terminal input");
+    await finish();
+    expect(focusRequests()).toEqual([]);
+    expect(useUiStore.getState().repoTab).toBe("changes");
+  });
+
+  it("a tab change during the wait starts it in the background", async () => {
+    const finish = await waitingRerun("tasks");
+    useUiStore.getState().setRepoTab("changes");
+    await finish();
+    expect(focusRequests()).toEqual([]);
+    expect(useUiStore.getState().repoTab).toBe("changes");
+    expect(runningTaskRuns(store()).map((r) => r.folder)).toEqual([A]);
+  });
+
+  it.each(["body", "button"] as const)(
+    "focus on the %s, on the tab it was asked from, takes the Tasks tab and focus",
+    async (on) => {
+      const finish = await waitingRerun("changes");
+      if (on === "button") focusNew("button");
+      const next = await finish();
+      expect(focusRequests()).toEqual([taskPtyId(next)]);
+      expect(useUiStore.getState().repoTab).toBe("tasks");
+    },
+  );
+
+  it("a closing dialog holding focus in its field does not keep it", async () => {
+    const finish = await waitingRerun("changes");
+    focusNew("input", dialog("closing"));
+    const next = await finish();
+    expect(focusRequests()).toEqual([taskPtyId(next)]);
+    expect(useUiStore.getState().repoTab).toBe("tasks");
+  });
+
+  it("an immediate start still takes the Tasks tab and focus", async () => {
+    open(A, "changes");
+    focusNew("input", dialog("open"));
+    await store().request(task());
+    const run = runIn(A);
+    expect(run?.status).toBe("running");
+    expect(focusRequests()).toEqual([taskPtyId(run as ActiveRun)]);
+    expect(useUiStore.getState().repoTab).toBe("tasks");
   });
 });

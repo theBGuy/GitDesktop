@@ -32,7 +32,7 @@ import {
   taskFolderKey,
   useTaskRunStore,
 } from "@/lib/stores/taskRun";
-import { forgetSpy, holdHandle, releaseHandle } from "./folder-release-handle";
+import { forgetSpy, releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
 const h = vi.hoisted(() => ({
@@ -43,6 +43,7 @@ const h = vi.hoisted(() => ({
       _args?: Record<string, unknown>,
     ): Promise<WorktreeRemoveRefusal> => ({
       locked: false,
+      lockReason: null,
       dirty: false,
       submodules: false,
     }),
@@ -74,7 +75,6 @@ vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
     typeof import("@/features/terminal/session-shells")
   >()),
   releaseFolder: vi.fn(async () => undefined),
-  holdFolder: vi.fn(async (f: string) => holdHandle(f)),
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -289,11 +289,12 @@ describe("DeleteWorktreeDialog names each task the removal stops", () => {
     );
   });
 
-  it("a removal git refuses on a dirty worktree leaves the task running, and Force remove stops it first", async () => {
+  it("a removal git is certain to refuse on a dirty worktree leaves the task running, never runs git, and Force remove stops it first", async () => {
     const user = userEvent.setup();
     seed(run("build", WT));
     h.refusal.mockResolvedValueOnce({
       locked: false,
+      lockReason: null,
       dirty: true,
       submodules: false,
     });
@@ -302,14 +303,8 @@ describe("DeleteWorktreeDialog names each task the removal stops", () => {
       order.push(`release:${f}`);
       return releaseHandle(f);
     });
-    vi.mocked(removeWorktree)
-      .mockImplementationOnce(async (_r, _p, _b, force) => {
-        order.push(`remove:${force}`);
-        throw new Error(
-          `fatal: '${WT}' contains modified or untracked files, use --force to delete it`,
-        );
-      })
-      .mockImplementationOnce(async (_r, _p, _b, force) => {
+    vi.mocked(removeWorktree).mockImplementationOnce(
+      async (_r, _p, _b, force) => {
         order.push(`remove:${force}`);
         return {
           branchCleanup: "notRequested",
@@ -318,7 +313,8 @@ describe("DeleteWorktreeDialog names each task the removal stops", () => {
           branchUpstream: null,
           tipMoved: null,
         };
-      });
+      },
+    );
     vi.mocked(pruneWorktrees).mockResolvedValue(undefined);
     const onClose = vi.fn();
     renderWithClient(
@@ -339,11 +335,11 @@ describe("DeleteWorktreeDialog names each task the removal stops", () => {
     ).toBeInTheDocument();
     expect(screen.getByText(deleteLine("build"))).toBeInTheDocument();
     expect(releaseFolder).not.toHaveBeenCalled();
-    expect(order).toEqual(["remove:false"]);
+    expect(order).toEqual([]);
 
     await user.click(screen.getByRole("button", { name: "Force remove" }));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-    expect(order).toEqual(["remove:false", `release:${WT}`, "remove:true"]);
+    expect(order).toEqual([`release:${WT}`, "remove:true"]);
     // The forced retry stops first without reading the refusal.
     expect(h.refusal).toHaveBeenCalledExactlyOnceWith({
       repoPath: MAIN,
@@ -372,6 +368,28 @@ describe("DeleteWorktreeDialog names the refusal git gave", () => {
       "a lock with git's reason",
       WT,
       lockRefusal("on a USB drive"),
+      LOCKED_LINE("on a USB drive"),
+    ],
+    // The reason runs on to git's "use" line; the dialog's text collapses it.
+    [
+      "a lock with a two-line reason",
+      WT,
+      lockRefusal("on a USB drive\nuntil Friday"),
+      LOCKED_LINE("on a USB drive until Friday"),
+    ],
+    // Only git's LAST "use" line closes the reason.
+    [
+      "a lock whose reason holds git's advice line",
+      WT,
+      lockRefusal(
+        "kept\nuse 'remove -f -f' to override or unlock first\nby ci",
+      ),
+      LOCKED_LINE("kept use 'remove -f -f' to override or unlock first by ci"),
+    ],
+    [
+      "a lock refusal ending in a newline",
+      WT,
+      `${lockRefusal("on a USB drive")}\n`,
       LOCKED_LINE("on a USB drive"),
     ],
     ["a lock naming no reason", WT, lockRefusal(null), LOCKED_LINE("")],

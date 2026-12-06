@@ -1,5 +1,5 @@
 import { deleteFactsOf } from "@/lib/git/api/branches";
-import { invoke } from "@/lib/tauri/invoke";
+import { type AppError, invoke } from "@/lib/tauri/invoke";
 
 /** A git worktree: an isolated branch checkout (used for agent sessions). */
 export interface WorktreeInfo {
@@ -159,9 +159,13 @@ export const removeWorktree = async (
 
 /** Mirrors `WorktreeRemoveRefusal` in `src-tauri/src/git/worktree.rs`. Each axis
  *  is one of git's own unforced `worktree remove` refusals; null means that axis
- *  couldn't be read. A refusal is certain only when some axis is `true`. */
+ *  couldn't be read. A refusal is certain only when some axis is `true`. git's
+ *  `validate_worktree` check, between the lock and submodules, has no axis. */
 export interface WorktreeRemoveRefusal {
   locked: boolean | null;
+  /** What git prints after "lock reason: " ("" for a lock without one); null
+   *  when unlocked, or when git's words for the reason couldn't be named. */
+  lockReason: string | null;
   dirty: boolean | null;
   submodules: boolean | null;
 }
@@ -174,6 +178,67 @@ export const worktreeRemoveRefusal = (repoPath: string, path: string) =>
     repoPath,
     path,
   });
+
+const LOCK_OVERRIDE = "use 'remove -f -f' to override or unlock first";
+
+/** `is_eol_warning` in src-tauri/src/git/runner.rs. */
+const EOL_WARNING =
+  /will be replaced by CRLF|will be replaced by LF|original line endings in your working directory/;
+
+/** The backend's `AppError::Git` for a failed run whose stderr was `raw`:
+ *  `strip_eol_warnings` (git/runner.rs: line-ending advisories dropped, lines
+ *  rejoined without the final newline), then `git_message` (error.rs) as the
+ *  message. */
+function gitError(raw: string, code: number): AppError {
+  const lines = raw.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  const stderr = lines
+    .map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line))
+    .filter((line) => !EOL_WARNING.test(line))
+    .join("\n");
+  const trimmed = stderr.trim();
+  return {
+    kind: "git",
+    message: trimmed || `git exited with code ${code}`,
+    code,
+    stderr,
+  };
+}
+
+/** What the backend rejects with when git 2.51.1 refuses `worktree remove <path>`
+ *  for the first axis git checks (locked, then submodules, then dirty; git's
+ *  `validate_worktree` between the lock and submodules isn't mirrored) that
+ *  `refusal` reads true: git's stderr as `gitError` serializes it. Null when no
+ *  axis refuses, or when an axis git checks first couldn't be read, since git may
+ *  refuse there in other words. A locked axis also needs the read's `lockReason`
+ *  (never the list's, which before git 2.36 is the plain listing's quoted text);
+ *  without it the refusal is null. */
+export function worktreeRemoveRefusalError(
+  path: string,
+  refusal: WorktreeRemoveRefusal,
+): AppError | null {
+  const { lockReason } = refusal;
+  const refused = (text: string): AppError => gitError(`${text}\n`, 128);
+  if (refusal.locked !== false)
+    return refusal.locked === true && lockReason !== null
+      ? refused(
+          lockReason
+            ? `fatal: cannot remove a locked working tree, lock reason: ${lockReason}\n${LOCK_OVERRIDE}`
+            : `fatal: cannot remove a locked working tree;\n${LOCK_OVERRIDE}`,
+        )
+      : null;
+  if (refusal.submodules !== false)
+    return refusal.submodules === true
+      ? refused(
+          "fatal: working trees containing submodules cannot be moved or removed",
+        )
+      : null;
+  return refusal.dirty === true
+    ? refused(
+        `fatal: '${path}' contains modified or untracked files, use --force to delete it`,
+      )
+    : null;
+}
 
 /** Prunes stale worktree admin entries (e.g. after a crash). */
 export const pruneWorktrees = (repoPath: string) =>

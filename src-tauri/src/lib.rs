@@ -861,9 +861,9 @@ pub fn run() {
         .expect("error while running tauri application")
         .run(|app, event| {
             // Every exit route but the Windows update install ends here (that one
-            // awaits `pty_close_all` first). It kills every terminal's root and, on
-            // Windows, its live tree, within the 3 s budget, and refuses any later
-            // open. Blocking is fine: the event loop is finishing.
+            // awaits `pty_close_all` first). It kills every terminal's live tree,
+            // the kills within the 3 s budget (console disposal can run past it),
+            // and refuses any later open. Blocking is fine: the loop is finishing.
             if let tauri::RunEvent::Exit = event {
                 pty::close_all(&tauri::Manager::state::<pty::PtyState>(app));
             }

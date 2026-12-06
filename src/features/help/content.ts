@@ -4745,17 +4745,20 @@ tab menu, or from the command palette ({{kbd:command-palette}}).
   them apart. Click the row, or press {{key:enter}} on it, to open its folder on the
   **Tasks** tab. A run that finishes while its Tasks tab isn't showing stays in the list,
   marked exited, failed or stopped, until you open that Tasks tab or dismiss the row.
-- **Quitting and updating.** While a task is running, quitting GitDesktop or installing an
-  update asks first and names what is still running. Going ahead stops every running task
-  and terminal.
+- **Quitting and updating.** While a task is running, quitting from GitDesktop's tray, its
+  macOS menu, or its window with the tray option off, or installing an update, asks first
+  and names what is still running. Going ahead stops every running task and terminal. With
+  the tray option on, closing the window only hides GitDesktop, and everything keeps
+  running. Quitting from the macOS Dock or logging out stops running tasks without asking.
 - **Deleting or moving a folder stops its task first.** Removing a worktree (also when
   promoting one or in **Clean up branches**), renaming a worktree, moving a repository
   folder to the trash, or removing a submodule first stops a task running inside that
   folder, and the dialog names the task. If the task can't be stopped, the folder
   stays as it is and the app says why. When git is certain to refuse a removal
-  (uncommitted changes, a lock, a submodule inside, or for a submodule a merge or
-  rebase in progress), the task keeps running; when the app can't tell, it stops the
-  task first. A forced remove, where the dialog offers one, stops it first too.{{ai}}
+  (such as uncommitted changes, a lock, a submodule inside, or, for a submodule, a merge
+  or rebase in progress in the repository holding it), the task keeps running; when the
+  app can't tell, it stops the task first. A forced remove, where the dialog offers one,
+  stops it first too.{{ai}}
   Keeping or discarding an agent session stops a task running in its worktree first,
   except that a **Keep** that won't squash (**Squash** unchecked, or no commits yet)
   leaves it running when git is certain to refuse removing the worktree.{{/ai}}

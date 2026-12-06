@@ -350,6 +350,34 @@ describe("task rows from same-named folders", () => {
       "Task · Exited · 0 · client-b/app",
     );
   });
+
+  it("keep the label in the open folder's meta line while Settings covers it", async () => {
+    act(() => {
+      st().openRepo({ root: CLIENT_A, name: "app" });
+      st().setRepoTab("history");
+    });
+    seed(makeRun("build", CLIENT_A, "app"), makeRun("build", CLIENT_B, "app"));
+    act(() => useUiStore.setState({ view: "settings" }));
+    await mountDock();
+    expect(metaText(body("build", "client-a/app"))).toBe(
+      "Task · Running · client-a/app",
+    );
+  });
+
+  it("title a clipped meta line with its text, label included, and only then", async () => {
+    openAlpha();
+    seed(makeRun("build", CLIENT_A, "app"), makeRun("build", CLIENT_B, "app"));
+    await mountDock();
+    const line = meta(body("build", "client-b/app")).querySelector(
+      ".truncate > .truncate",
+    ) as HTMLElement;
+    fireEvent.mouseEnter(line);
+    expect(line.hasAttribute("title")).toBe(false);
+    Object.defineProperty(line, "scrollWidth", { value: 300 });
+    Object.defineProperty(line, "clientWidth", { value: 120 });
+    fireEvent.mouseEnter(line);
+    expect(line.getAttribute("title")).toBe("Task · Running · client-b/app");
+  });
 });
 
 describe("a task that finished unseen", () => {

@@ -68,6 +68,8 @@ const h = vi.hoisted(() => {
     terms: [] as FakeTerminal[],
     /** Holds the xterm chunk load open until it settles. */
     gate: null as Promise<void> | null,
+    /** Lets every held chunk load go at the end of a test. */
+    drain: Promise.resolve() as Promise<void>,
     /** Chunk loads still to fail. */
     failLoads: 0,
     loadAttempts: 0,
@@ -110,7 +112,7 @@ vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
 function mockXtermChunk() {
   vi.doMock("@xterm/xterm", async () => {
     h.loadAttempts++;
-    await h.gate;
+    await Promise.race([h.gate, h.drain]);
     if (h.failLoads > 0) {
       h.failLoads--;
       throw new Error("chunk failed to load");
@@ -129,9 +131,21 @@ const fresh = async () => {
   await reg.closeLeftoverTerminals();
   return reg;
 };
+/** Each test's starts, disposed in its cleanup so no session or chunk load of
+ *  one test lands in the next. */
+let disposals: (() => Promise<void>)[] = [];
 const unsettled = async () => {
   vi.resetModules();
-  return import("@/features/terminal/sessions");
+  const mod = await import("@/features/terminal/sessions");
+  return {
+    ...mod,
+    startTerminalSession: (
+      ...a: Parameters<typeof mod.startTerminalSession>
+    ) => {
+      disposals.push(() => mod.disposeTerminalSession(a[0]));
+      return mod.startTerminalSession(...a);
+    },
+  };
 };
 type Registry = Awaited<ReturnType<typeof fresh>>;
 
@@ -236,9 +250,15 @@ class CapturingResizeObserver {
 
 let reg: Registry;
 
+let releaseDrain: () => void = () => undefined;
+
 beforeEach(async () => {
   h.terms.length = 0;
   h.gate = null;
+  const drain = deferred();
+  h.drain = drain.promise;
+  releaseDrain = drain.resolve;
+  disposals = [];
   h.failLoads = 0;
   h.loadAttempts = 0;
   h.pty.ptyOpen.mockImplementation(async () => undefined);
@@ -251,7 +271,13 @@ beforeEach(async () => {
   reg = await fresh();
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // A dispose tears its view down at once; a close it waits on may never
+  // settle here, so the cleanup awaits only the held chunk loads it releases.
+  h.pty.ptyClose.mockImplementation(async () => undefined);
+  for (const dispose of disposals) void dispose();
+  releaseDrain();
+  await settle();
   vi.unstubAllGlobals();
   document.body.replaceChildren();
   expect(unmockedCommands).toEqual([]);
@@ -346,6 +372,76 @@ describe("startTerminalSession", () => {
     expect(h.loadAttempts).toBe(2);
     expect(screen(term)).toBe("kept");
     expect(el.firstChild).toBe(term.element);
+  });
+
+  it("keeps only the newest output while xterm isn't loaded, in order", async () => {
+    const gate = deferred();
+    h.gate = gate.promise;
+    const cap = reg.QUEUED_OUTPUT_CAP;
+    const half = cap / 2;
+    reg.startTerminalSession("t1", opts());
+    const send = handlerOf("t1");
+    send(output("a".repeat(half)));
+    send(output("b".repeat(half)));
+    send(output("c".repeat(half)));
+    send(output("xyz"));
+    gate.resolve();
+    const term = await loadedTerm();
+    const shown = screen(term);
+    expect(shown.length).toBe(cap);
+    expect(shown).toBe(`${"b".repeat(half - 3)}${"c".repeat(half)}xyz`);
+  });
+
+  it("reports a failed display load, and a Retry reloads only the display", async () => {
+    h.failLoads = 2;
+    const seen: string[] = [];
+    const unsubscribe = reg.subscribeTerminalDisplay(() =>
+      seen.push(reg.terminalDisplay("t1")),
+    );
+    reg.startTerminalSession("t1", opts());
+    const el = host(800, 480);
+    reg.attachTerminalSession("t1", el);
+    await vi.waitFor(() => expect(reg.terminalDisplay("t1")).toBe("failed"));
+    handlerOf("t1")(output("kept"));
+    expect(h.loadAttempts).toBe(1);
+
+    reg.retryTerminalDisplay("t1");
+    expect(reg.terminalDisplay("t1")).toBe("retrying");
+    await vi.waitFor(() => expect(reg.terminalDisplay("t1")).toBe("failed"));
+    expect(h.loadAttempts).toBe(2);
+    expect(h.terms).toHaveLength(0);
+
+    reg.retryTerminalDisplay("t1");
+    const term = await loadedTerm();
+    expect(reg.terminalDisplay("t1")).toBe("ok");
+    expect(h.loadAttempts).toBe(3);
+    expect(screen(term)).toBe("kept");
+    expect(el.firstChild).toBe(term.element);
+    expect(seen).toEqual(["failed", "retrying", "failed", "retrying", "ok"]);
+    expect(h.pty.ptyOpen).toHaveBeenCalledTimes(1);
+    expect(h.pty.ptyClose).not.toHaveBeenCalled();
+    unsubscribe();
+  });
+
+  it("a Retry does nothing for a loaded, unknown or disposed session", async () => {
+    expect(reg.terminalDisplay("missing")).toBe("ok");
+    reg.retryTerminalDisplay("missing");
+    reg.startTerminalSession("t1", opts());
+    await loadedTerm();
+    reg.retryTerminalDisplay("t1");
+    expect(reg.terminalDisplay("t1")).toBe("ok");
+    expect(h.loadAttempts).toBe(1);
+
+    h.failLoads = 1;
+    mockXtermChunk();
+    const next = await fresh();
+    next.startTerminalSession("t2", opts());
+    await vi.waitFor(() => expect(next.terminalDisplay("t2")).toBe("failed"));
+    void next.disposeTerminalSession("t2");
+    expect(next.terminalDisplay("t2")).toBe("ok");
+    next.retryTerminalDisplay("t2");
+    await settle();
+    expect(h.loadAttempts).toBe(2);
   });
 
   it("retries a failed chunk load at the next start", async () => {
@@ -980,6 +1076,18 @@ describe("requestTerminalFocus", () => {
     reg.requestTerminalFocus("t1");
     gate.resolve();
     const term = await loadedTerm();
+    expect(term.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it("a cancel drops the armed request before the next placement", async () => {
+    reg.startTerminalSession("t1", opts());
+    const term = await loadedTerm();
+    reg.requestTerminalFocus("t1");
+    reg.cancelTerminalFocus("t1");
+    reg.cancelTerminalFocus("missing");
+    reg.attachTerminalSession("t1", host(800, 480));
+    expect(term.focus).not.toHaveBeenCalled();
+    reg.requestTerminalFocus("t1");
     expect(term.focus).toHaveBeenCalledTimes(1);
   });
 

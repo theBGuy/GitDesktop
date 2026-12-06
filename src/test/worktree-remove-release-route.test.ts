@@ -47,6 +47,7 @@ const h = vi.hoisted(() => ({
       _args?: Record<string, unknown>,
     ): Promise<WorktreeRemoveRefusal> => ({
       locked: false,
+      lockReason: null,
       dirty: false,
       submodules: false,
     }),
@@ -136,6 +137,7 @@ const worktree: UserWorktree = {
 /** The refusal read with nothing certain. */
 const NONE: WorktreeRemoveRefusal = {
   locked: false,
+  lockReason: null,
   dirty: false,
   submodules: false,
 };
@@ -144,6 +146,13 @@ const DIRTY: WorktreeRemoveRefusal = { ...NONE, dirty: true };
 const DIRTY_REFUSAL = new Error(
   "fatal: 'C:/repos/wt-feat' contains modified or untracked files, use --force to delete it",
 );
+/** git 2.51.1's dirty refusal of `WT`, as the backend rejects with it. */
+const GIT_DIRTY = {
+  kind: "git",
+  message: DIRTY_REFUSAL.message,
+  code: 128,
+  stderr: DIRTY_REFUSAL.message,
+};
 const LEFTOVER = { kind: "command", message: "pty table busy" };
 const LEFTOVER_REJECTION =
   "Couldn't stop terminals left running from before the app reloaded: pty table busy";
@@ -227,6 +236,7 @@ describe("the delete dialog over a stop that fails", () => {
   afterEach(() => unmountRendered());
 
   it("toasts once, never asks git, and offers Remove again beside the still-running task", async () => {
+    const onClose = vi.fn();
     const user = userEvent.setup();
     const run = await startTask("long", WT);
     pty.closeFails = true;
@@ -241,7 +251,7 @@ describe("the delete dialog over a stop that fails", () => {
         createElement(DeleteWorktreeDialog, {
           repoPath: REPO,
           worktree,
-          onClose: () => undefined,
+          onClose,
         }),
       ),
     );
@@ -265,6 +275,7 @@ describe("the delete dialog over a stop that fails", () => {
       ),
     ).toBeInTheDocument();
     expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
     await expectStillRunningWithStop(run);
   });
 });
@@ -290,42 +301,32 @@ describe("Clean up branches' removal over the real task store", () => {
   });
 });
 
-describe("a predicted refusal holds, stopping nothing", () => {
-  it("git refuses: the task keeps running, and starts under the path are refused until it settles", async () => {
+describe("a predicted refusal stops nothing and never runs git", () => {
+  it("the task keeps running, nothing is held, and the toast is git's real refusal's", async () => {
     h.refusal.mockResolvedValue(DIRTY);
     const run = await startTask("build", WT);
-    const held: boolean[] = [];
-    vi.mocked(removeWorktree).mockImplementationOnce(async () => {
-      held.push(refuseHeldStart(`${WT}/sub`, "the terminal"));
-      throw DIRTY_REFUSAL;
-    });
     startRemove();
-    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(2));
-    expect(held).toEqual([true]);
-    expect(removeWorktree).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalled());
+    await vi.waitFor(() =>
+      expect(useWorktreeRemovalStore.getState().byRepo).toEqual({}),
+    );
+    const predicted = vi.mocked(toast.error).mock.calls;
+    const predictedCalls = [...predicted];
+    expect(removeWorktree).not.toHaveBeenCalled();
     expect(refuseHeldStart(`${WT}/sub`, "the terminal")).toBe(false);
     expect(pty.ptyClose).not.toHaveBeenCalled();
     await expectStillRunningWithStop(run);
-  });
-
-  it("git removes anyway: starts are refused until it settles, then what ran there is forgotten", async () => {
-    h.refusal.mockResolvedValue(DIRTY);
-    await startTask("build", WT);
-    const held: boolean[] = [];
-    vi.mocked(removeWorktree).mockImplementationOnce(async () => {
-      held.push(refuseHeldStart(`${WT}/sub`, "the terminal"));
-      atRemove.push(liveRun(WT)?.status ?? "none");
-      return OUTCOME;
-    });
+    // git's real refusal, reached with nothing predicted, toasts the same.
+    vi.mocked(toast.error).mockClear();
+    h.refusal.mockResolvedValue(NONE);
+    vi.mocked(removeWorktree).mockRejectedValueOnce(GIT_DIRTY);
     startRemove();
+    await vi.waitFor(() => expect(removeWorktree).toHaveBeenCalledOnce());
     await vi.waitFor(() =>
-      expect(toast.success).toHaveBeenCalledWith("Worktree removed"),
+      expect(vi.mocked(toast.error).mock.calls.map((c) => c[0])).toEqual(
+        predictedCalls.map((c) => c[0]),
+      ),
     );
-    expect(held).toEqual([true]);
-    expect(atRemove).toEqual(["running"]);
-    expect(liveRun(WT)).toBeNull();
-    expect(terminalSessionsUnder(WT)).toEqual([]);
-    await expectStartsAgain(WT);
   });
 });
 
@@ -382,6 +383,12 @@ const READS: [string, boolean, () => void][] = [
   [
     "a lock",
     true,
+    () =>
+      h.refusal.mockResolvedValue({ ...NONE, locked: true, lockReason: "" }),
+  ],
+  [
+    "a lock whose reason couldn't be named",
+    false,
     () => h.refusal.mockResolvedValue({ ...NONE, locked: true }),
   ],
   [
@@ -396,6 +403,7 @@ const READS: [string, boolean, () => void][] = [
     () =>
       h.refusal.mockResolvedValue({
         locked: null,
+        lockReason: null,
         dirty: null,
         submodules: null,
       }),
@@ -426,17 +434,26 @@ describe("the dialog removal reads git's refusal at the IPC", () => {
     });
     startRemove();
     await vi.waitFor(() =>
-      expect(toast.success).toHaveBeenCalledWith("Worktree removed"),
+      expect(useWorktreeRemovalStore.getState().byRepo).toEqual({}),
     );
     expect(h.refusal).toHaveBeenCalledExactlyOnceWith({
       repoPath: REPO,
       path: WT,
     });
-    expect(listUserWorktrees).not.toHaveBeenCalled();
+    if (certain) {
+      expect(removeWorktree).not.toHaveBeenCalled();
+      expect(toast.success).not.toHaveBeenCalled();
+      expect(closesOf(run)).toBe(0);
+      await expectStillRunningWithStop(run);
+      return;
+    }
+    await vi.waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith("Worktree removed"),
+    );
     expect(removeWorktree).toHaveBeenCalledTimes(1);
     expect(held).toEqual([true]);
-    expect(atRemove).toEqual([certain ? "running" : "exited"]);
-    expect(closesAtRemove).toBe(certain ? 0 : 1);
+    expect(atRemove).toEqual(["exited"]);
+    expect(closesAtRemove).toBe(1);
   });
 
   it("a forced removal never reads it and stops first", async () => {
@@ -501,18 +518,23 @@ describe("a promote reads git's refusal at fire time", () => {
     });
     expect(promote()).toBeNull();
     await vi.waitFor(() => expect(isWorktreePromoting(WT)).toBe(false));
-    expect(steps).toEqual(["validate", "refusal", "remove"]);
+    expect(steps).toEqual(
+      certain ? ["validate", "refusal"] : ["validate", "refusal", "remove"],
+    );
     expect(h.refusal).toHaveBeenCalledExactlyOnceWith({
       repoPath: MAIN,
       path: WT,
     });
-    expect(held).toEqual([true]);
-    expect(atRemove).toEqual([certain ? "running" : "exited"]);
-    expect(closesAtRemove).toBe(certain ? 0 : 1);
     if (certain) {
+      expect(removeWorktree).not.toHaveBeenCalled();
+      expect(closesOf(run)).toBe(0);
       expect(gitCheckoutBranch).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledOnce();
       await expectStillRunningWithStop(run);
     } else {
+      expect(held).toEqual([true]);
+      expect(atRemove).toEqual(["exited"]);
+      expect(closesAtRemove).toBe(1);
       expect(gitCheckoutBranch).toHaveBeenCalledWith(MAIN, BRANCH);
       expect(liveRun(WT)).toBeNull();
     }
@@ -621,10 +643,9 @@ describe("a failed page-load close", () => {
     }
   });
 
-  it("rejects a predicted refusal's hold too: no hold is left and git is never asked until it succeeds", async () => {
+  it("a predicted refusal needs no close: git's refusal shows, and nothing opens, closes or runs git", async () => {
     const stack = await unlatched();
     try {
-      h.closeAll.mockRejectedValueOnce(LEFTOVER);
       h.closeAll.mockRejectedValueOnce(LEFTOVER);
       // Its open waits on the page-load close, so it never goes out.
       await stack.start("blocked");
@@ -636,28 +657,26 @@ describe("a failed page-load close", () => {
       );
       h.refusal.mockResolvedValue(DIRTY);
       stack.remove();
-      await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
-      expect(vi.mocked(toast.error).mock.calls[0][0]).toBe(LEFTOVER_REJECTION);
+      await vi.waitFor(() => expect(h.refusal).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(toast.error).mock.calls.map((c) => c[0])).not.toContain(
+        LEFTOVER_REJECTION,
+      );
       expect(removeWorktree).not.toHaveBeenCalled();
       expect(stack.registry.refuseHeldStart(WT, "the terminal")).toBe(false);
       expect(pty.ptyOpen).not.toHaveBeenCalled();
       expect(pty.ptyClose).not.toHaveBeenCalled();
+      // Only the blocked open asked for the page-load close.
+      expect(h.closeAll).toHaveBeenCalledTimes(1);
 
-      // The answer resolves: the next start's open goes, and the removal holds.
+      // A run started later (its open retries the page-load close, which now
+      // succeeds) keeps running through another predicted refusal.
       const run = await stack.start("build");
       await vi.waitFor(() => expect(pty.ptyOpen).toHaveBeenCalledTimes(1));
-      const held: boolean[] = [];
-      vi.mocked(removeWorktree).mockImplementationOnce(async () => {
-        held.push(stack.registry.refuseHeldStart(WT, "the terminal"));
-        throw DIRTY_REFUSAL;
-      });
       stack.remove();
-      await vi.waitFor(() => expect(removeWorktree).toHaveBeenCalledTimes(1));
-      await vi.waitFor(() =>
-        expect(stack.registry.refuseHeldStart(WT, "the terminal")).toBe(false),
-      );
-      expect(held).toEqual([true]);
+      await vi.waitFor(() => expect(h.refusal).toHaveBeenCalledTimes(2));
+      expect(removeWorktree).not.toHaveBeenCalled();
       expect(pty.ptyClose).not.toHaveBeenCalled();
+      expect(h.closeAll).toHaveBeenCalledTimes(2);
       const cur = stack.tasks.runForFolder(
         stack.tasks.useTaskRunStore.getState(),
         WT,
