@@ -1,36 +1,802 @@
 {
+  "clean": {
+    "libs/dep": {
+      "reads": {
+        "gitOpState": {
+          "ok": {
+            "cherryPicking": false,
+            "editPaused": false,
+            "merging": false,
+            "rebaseStop": null,
+            "rebasing": false,
+            "reverting": false
+          }
+        },
+        "gitStatus": {
+          "ok": {
+            "branch": {
+              "ahead": 0,
+              "behind": 0,
+              "detached": false,
+              "name": "main",
+              "oid": "<sha-1>",
+              "pushBranch": null,
+              "pushNameMismatch": false,
+              "pushRemote": null,
+              "upstream": null,
+              "upstreamBranch": null,
+              "upstreamGone": false,
+              "upstreamIsRemoteDefault": null,
+              "upstreamRemote": null
+            },
+            "entries": []
+          }
+        },
+        "gitSubmoduleChanges": {
+          "ok": {
+            "ahead": [],
+            "aheadCount": 0,
+            "behind": [],
+            "behindCount": 0,
+            "branch": "main",
+            "checkout": "ok",
+            "detached": false,
+            "files": [],
+            "filesTotal": 0,
+            "fromSha": "<sha-2>",
+            "head": "<sha-2>",
+            "path": "libs/dep",
+            "rangeKnown": true,
+            "reason": null,
+            "staged": false,
+            "toSha": "<sha-2>"
+          }
+        },
+        "gitSubmodules": {
+          "ok": [
+            {
+              "branch": "main",
+              "describe": "heads/main",
+              "name": "libs/dep",
+              "path": "libs/dep",
+              "sha": "<sha-2>",
+              "status": "ok",
+              "unreadableReason": null,
+              "url": "../dep"
+            }
+          ]
+        }
+      },
+      "refusal": null
+    }
+  },
   "conflict": {
     "libs/dep": {
-      "kind": "invalidArgument",
-      "message": "invalid argument: Can't remove the submodule while a conflict is in progress — resolve the conflicts first."
+      "reads": {
+        "gitOpState": {
+          "ok": {
+            "cherryPicking": false,
+            "editPaused": false,
+            "merging": true,
+            "rebaseStop": null,
+            "rebasing": false,
+            "reverting": false
+          }
+        },
+        "gitStatus": {
+          "ok": {
+            "branch": {
+              "ahead": 0,
+              "behind": 0,
+              "detached": false,
+              "name": "main",
+              "oid": "<sha-1>",
+              "pushBranch": null,
+              "pushNameMismatch": false,
+              "pushRemote": null,
+              "upstream": null,
+              "upstreamBranch": null,
+              "upstreamGone": false,
+              "upstreamIsRemoteDefault": null,
+              "upstreamRemote": null
+            },
+            "entries": [
+              {
+                "path": "host.txt",
+                "staged": null,
+                "unstaged": "conflicted"
+              }
+            ]
+          }
+        },
+        "gitSubmoduleChanges": {
+          "ok": {
+            "ahead": [],
+            "aheadCount": 0,
+            "behind": [],
+            "behindCount": 0,
+            "branch": "main",
+            "checkout": "ok",
+            "detached": false,
+            "files": [],
+            "filesTotal": 0,
+            "fromSha": "<sha-2>",
+            "head": "<sha-2>",
+            "path": "libs/dep",
+            "rangeKnown": true,
+            "reason": null,
+            "staged": false,
+            "toSha": "<sha-2>"
+          }
+        },
+        "gitSubmodules": {
+          "ok": [
+            {
+              "branch": "main",
+              "describe": "heads/main",
+              "name": "libs/dep",
+              "path": "libs/dep",
+              "sha": "<sha-2>",
+              "status": "ok",
+              "unreadableReason": null,
+              "url": "../dep"
+            }
+          ]
+        }
+      },
+      "refusal": {
+        "kind": "invalidArgument",
+        "message": "invalid argument: Can't remove the submodule while a conflict is in progress — resolve the conflicts first."
+      }
+    }
+  },
+  "mergeAndGitmodules": {
+    "libs/dep": {
+      "reads": {
+        "gitOpState": {
+          "ok": {
+            "cherryPicking": false,
+            "editPaused": false,
+            "merging": true,
+            "rebaseStop": null,
+            "rebasing": false,
+            "reverting": false
+          }
+        },
+        "gitStatus": {
+          "ok": {
+            "branch": {
+              "ahead": 0,
+              "behind": 0,
+              "detached": false,
+              "name": "main",
+              "oid": "<sha-1>",
+              "pushBranch": null,
+              "pushNameMismatch": false,
+              "pushRemote": null,
+              "upstream": null,
+              "upstreamBranch": null,
+              "upstreamGone": false,
+              "upstreamIsRemoteDefault": null,
+              "upstreamRemote": null
+            },
+            "entries": [
+              {
+                "path": ".gitmodules",
+                "staged": null,
+                "unstaged": "modified"
+              }
+            ]
+          }
+        },
+        "gitSubmoduleChanges": {
+          "ok": {
+            "ahead": [],
+            "aheadCount": 0,
+            "behind": [],
+            "behindCount": 0,
+            "branch": "main",
+            "checkout": "ok",
+            "detached": false,
+            "files": [],
+            "filesTotal": 0,
+            "fromSha": "<sha-2>",
+            "head": "<sha-2>",
+            "path": "libs/dep",
+            "rangeKnown": true,
+            "reason": null,
+            "staged": false,
+            "toSha": "<sha-2>"
+          }
+        },
+        "gitSubmodules": {
+          "ok": [
+            {
+              "branch": "main",
+              "describe": "heads/main",
+              "name": "libs/dep",
+              "path": "libs/dep",
+              "sha": "<sha-2>",
+              "status": "ok",
+              "unreadableReason": null,
+              "url": "../dep"
+            }
+          ]
+        }
+      },
+      "refusal": {
+        "kind": "invalidArgument",
+        "message": "invalid argument: Can't remove the submodule while a merge, rebase, cherry-pick or revert is in progress — finish or abort it first."
+      }
     }
   },
   "midOp": {
     "libs/dep": {
-      "kind": "invalidArgument",
-      "message": "invalid argument: Can't remove the submodule while a merge, rebase, cherry-pick or revert is in progress — finish or abort it first."
+      "reads": {
+        "gitOpState": {
+          "ok": {
+            "cherryPicking": false,
+            "editPaused": false,
+            "merging": true,
+            "rebaseStop": null,
+            "rebasing": false,
+            "reverting": false
+          }
+        },
+        "gitStatus": {
+          "ok": {
+            "branch": {
+              "ahead": 0,
+              "behind": 0,
+              "detached": false,
+              "name": "main",
+              "oid": "<sha-1>",
+              "pushBranch": null,
+              "pushNameMismatch": false,
+              "pushRemote": null,
+              "upstream": null,
+              "upstreamBranch": null,
+              "upstreamGone": false,
+              "upstreamIsRemoteDefault": null,
+              "upstreamRemote": null
+            },
+            "entries": []
+          }
+        },
+        "gitSubmoduleChanges": {
+          "ok": {
+            "ahead": [],
+            "aheadCount": 0,
+            "behind": [],
+            "behindCount": 0,
+            "branch": "main",
+            "checkout": "ok",
+            "detached": false,
+            "files": [],
+            "filesTotal": 0,
+            "fromSha": "<sha-2>",
+            "head": "<sha-2>",
+            "path": "libs/dep",
+            "rangeKnown": true,
+            "reason": null,
+            "staged": false,
+            "toSha": "<sha-2>"
+          }
+        },
+        "gitSubmodules": {
+          "ok": [
+            {
+              "branch": "main",
+              "describe": "heads/main",
+              "name": "libs/dep",
+              "path": "libs/dep",
+              "sha": "<sha-2>",
+              "status": "ok",
+              "unreadableReason": null,
+              "url": "../dep"
+            }
+          ]
+        }
+      },
+      "refusal": {
+        "kind": "invalidArgument",
+        "message": "invalid argument: Can't remove the submodule while a merge, rebase, cherry-pick or revert is in progress — finish or abort it first."
+      }
+    }
+  },
+  "midOpCherryPick": {
+    "libs/dep": {
+      "reads": {
+        "gitOpState": {
+          "ok": {
+            "cherryPicking": true,
+            "editPaused": false,
+            "merging": false,
+            "rebaseStop": null,
+            "rebasing": false,
+            "reverting": false
+          }
+        },
+        "gitStatus": {
+          "ok": {
+            "branch": {
+              "ahead": 0,
+              "behind": 0,
+              "detached": false,
+              "name": "main",
+              "oid": "<sha-1>",
+              "pushBranch": null,
+              "pushNameMismatch": false,
+              "pushRemote": null,
+              "upstream": null,
+              "upstreamBranch": null,
+              "upstreamGone": false,
+              "upstreamIsRemoteDefault": null,
+              "upstreamRemote": null
+            },
+            "entries": []
+          }
+        },
+        "gitSubmoduleChanges": {
+          "ok": {
+            "ahead": [],
+            "aheadCount": 0,
+            "behind": [],
+            "behindCount": 0,
+            "branch": "main",
+            "checkout": "ok",
+            "detached": false,
+            "files": [],
+            "filesTotal": 0,
+            "fromSha": "<sha-2>",
+            "head": "<sha-2>",
+            "path": "libs/dep",
+            "rangeKnown": true,
+            "reason": null,
+            "staged": false,
+            "toSha": "<sha-2>"
+          }
+        },
+        "gitSubmodules": {
+          "ok": [
+            {
+              "branch": "main",
+              "describe": "heads/main",
+              "name": "libs/dep",
+              "path": "libs/dep",
+              "sha": "<sha-2>",
+              "status": "ok",
+              "unreadableReason": null,
+              "url": "../dep"
+            }
+          ]
+        }
+      },
+      "refusal": {
+        "kind": "invalidArgument",
+        "message": "invalid argument: Can't remove the submodule while a merge, rebase, cherry-pick or revert is in progress — finish or abort it first."
+      }
+    }
+  },
+  "midOpRebase": {
+    "libs/dep": {
+      "reads": {
+        "gitOpState": {
+          "ok": {
+            "cherryPicking": false,
+            "editPaused": false,
+            "merging": false,
+            "rebaseStop": "other",
+            "rebasing": true,
+            "reverting": false
+          }
+        },
+        "gitStatus": {
+          "ok": {
+            "branch": {
+              "ahead": 0,
+              "behind": 0,
+              "detached": false,
+              "name": "main",
+              "oid": "<sha-1>",
+              "pushBranch": null,
+              "pushNameMismatch": false,
+              "pushRemote": null,
+              "upstream": null,
+              "upstreamBranch": null,
+              "upstreamGone": false,
+              "upstreamIsRemoteDefault": null,
+              "upstreamRemote": null
+            },
+            "entries": []
+          }
+        },
+        "gitSubmoduleChanges": {
+          "ok": {
+            "ahead": [],
+            "aheadCount": 0,
+            "behind": [],
+            "behindCount": 0,
+            "branch": "main",
+            "checkout": "ok",
+            "detached": false,
+            "files": [],
+            "filesTotal": 0,
+            "fromSha": "<sha-2>",
+            "head": "<sha-2>",
+            "path": "libs/dep",
+            "rangeKnown": true,
+            "reason": null,
+            "staged": false,
+            "toSha": "<sha-2>"
+          }
+        },
+        "gitSubmodules": {
+          "ok": [
+            {
+              "branch": "main",
+              "describe": "heads/main",
+              "name": "libs/dep",
+              "path": "libs/dep",
+              "sha": "<sha-2>",
+              "status": "ok",
+              "unreadableReason": null,
+              "url": "../dep"
+            }
+          ]
+        }
+      },
+      "refusal": {
+        "kind": "invalidArgument",
+        "message": "invalid argument: Can't remove the submodule while a merge, rebase, cherry-pick or revert is in progress — finish or abort it first."
+      }
+    }
+  },
+  "midOpRevert": {
+    "libs/dep": {
+      "reads": {
+        "gitOpState": {
+          "ok": {
+            "cherryPicking": false,
+            "editPaused": false,
+            "merging": false,
+            "rebaseStop": null,
+            "rebasing": false,
+            "reverting": true
+          }
+        },
+        "gitStatus": {
+          "ok": {
+            "branch": {
+              "ahead": 0,
+              "behind": 0,
+              "detached": false,
+              "name": "main",
+              "oid": "<sha-1>",
+              "pushBranch": null,
+              "pushNameMismatch": false,
+              "pushRemote": null,
+              "upstream": null,
+              "upstreamBranch": null,
+              "upstreamGone": false,
+              "upstreamIsRemoteDefault": null,
+              "upstreamRemote": null
+            },
+            "entries": []
+          }
+        },
+        "gitSubmoduleChanges": {
+          "ok": {
+            "ahead": [],
+            "aheadCount": 0,
+            "behind": [],
+            "behindCount": 0,
+            "branch": "main",
+            "checkout": "ok",
+            "detached": false,
+            "files": [],
+            "filesTotal": 0,
+            "fromSha": "<sha-2>",
+            "head": "<sha-2>",
+            "path": "libs/dep",
+            "rangeKnown": true,
+            "reason": null,
+            "staged": false,
+            "toSha": "<sha-2>"
+          }
+        },
+        "gitSubmodules": {
+          "ok": [
+            {
+              "branch": "main",
+              "describe": "heads/main",
+              "name": "libs/dep",
+              "path": "libs/dep",
+              "sha": "<sha-2>",
+              "status": "ok",
+              "unreadableReason": null,
+              "url": "../dep"
+            }
+          ]
+        }
+      },
+      "refusal": {
+        "kind": "invalidArgument",
+        "message": "invalid argument: Can't remove the submodule while a merge, rebase, cherry-pick or revert is in progress — finish or abort it first."
+      }
     }
   },
   "notSubmodule": {
     "libs/dep": {
-      "kind": "invalidArgument",
-      "message": "invalid argument: not a submodule: libs/dep"
+      "reads": {
+        "gitOpState": {
+          "ok": {
+            "cherryPicking": false,
+            "editPaused": false,
+            "merging": false,
+            "rebaseStop": null,
+            "rebasing": false,
+            "reverting": false
+          }
+        },
+        "gitStatus": {
+          "ok": {
+            "branch": {
+              "ahead": 0,
+              "behind": 0,
+              "detached": false,
+              "name": "main",
+              "oid": "<sha-1>",
+              "pushBranch": null,
+              "pushNameMismatch": false,
+              "pushRemote": null,
+              "upstream": null,
+              "upstreamBranch": null,
+              "upstreamGone": false,
+              "upstreamIsRemoteDefault": null,
+              "upstreamRemote": null
+            },
+            "entries": []
+          }
+        },
+        "gitSubmoduleChanges": {
+          "ok": {
+            "ahead": [],
+            "aheadCount": 0,
+            "behind": [],
+            "behindCount": 0,
+            "branch": null,
+            "checkout": "missing",
+            "detached": false,
+            "files": [],
+            "filesTotal": 0,
+            "fromSha": null,
+            "head": null,
+            "path": "libs/dep",
+            "rangeKnown": true,
+            "reason": null,
+            "staged": false,
+            "toSha": null
+          }
+        },
+        "gitSubmodules": {
+          "ok": []
+        }
+      },
+      "refusal": {
+        "kind": "invalidArgument",
+        "message": "invalid argument: not a submodule: libs/dep"
+      }
     },
     "vendor/sdk": {
-      "kind": "invalidArgument",
-      "message": "invalid argument: not a submodule: vendor/sdk"
+      "reads": {
+        "gitOpState": {
+          "ok": {
+            "cherryPicking": false,
+            "editPaused": false,
+            "merging": false,
+            "rebaseStop": null,
+            "rebasing": false,
+            "reverting": false
+          }
+        },
+        "gitStatus": {
+          "ok": {
+            "branch": {
+              "ahead": 0,
+              "behind": 0,
+              "detached": false,
+              "name": "main",
+              "oid": "<sha-1>",
+              "pushBranch": null,
+              "pushNameMismatch": false,
+              "pushRemote": null,
+              "upstream": null,
+              "upstreamBranch": null,
+              "upstreamGone": false,
+              "upstreamIsRemoteDefault": null,
+              "upstreamRemote": null
+            },
+            "entries": []
+          }
+        },
+        "gitSubmoduleChanges": {
+          "ok": {
+            "ahead": [],
+            "aheadCount": 0,
+            "behind": [],
+            "behindCount": 0,
+            "branch": null,
+            "checkout": "missing",
+            "detached": false,
+            "files": [],
+            "filesTotal": 0,
+            "fromSha": null,
+            "head": null,
+            "path": "vendor/sdk",
+            "rangeKnown": true,
+            "reason": null,
+            "staged": false,
+            "toSha": null
+          }
+        },
+        "gitSubmodules": {
+          "ok": []
+        }
+      },
+      "refusal": {
+        "kind": "invalidArgument",
+        "message": "invalid argument: not a submodule: vendor/sdk"
+      }
     }
   },
   "unstaged": {
     "libs/dep": {
-      "kind": "invalidArgument",
-      "message": "invalid argument: Unstaged changes to .gitmodules — stage or discard them first."
+      "reads": {
+        "gitOpState": {
+          "ok": {
+            "cherryPicking": false,
+            "editPaused": false,
+            "merging": false,
+            "rebaseStop": null,
+            "rebasing": false,
+            "reverting": false
+          }
+        },
+        "gitStatus": {
+          "ok": {
+            "branch": {
+              "ahead": 0,
+              "behind": 0,
+              "detached": false,
+              "name": "main",
+              "oid": "<sha-1>",
+              "pushBranch": null,
+              "pushNameMismatch": false,
+              "pushRemote": null,
+              "upstream": null,
+              "upstreamBranch": null,
+              "upstreamGone": false,
+              "upstreamIsRemoteDefault": null,
+              "upstreamRemote": null
+            },
+            "entries": [
+              {
+                "path": ".gitmodules",
+                "staged": null,
+                "unstaged": "modified"
+              }
+            ]
+          }
+        },
+        "gitSubmoduleChanges": {
+          "ok": {
+            "ahead": [],
+            "aheadCount": 0,
+            "behind": [],
+            "behindCount": 0,
+            "branch": "main",
+            "checkout": "ok",
+            "detached": false,
+            "files": [],
+            "filesTotal": 0,
+            "fromSha": "<sha-2>",
+            "head": "<sha-2>",
+            "path": "libs/dep",
+            "rangeKnown": true,
+            "reason": null,
+            "staged": false,
+            "toSha": "<sha-2>"
+          }
+        },
+        "gitSubmodules": {
+          "ok": [
+            {
+              "branch": "main",
+              "describe": "heads/main",
+              "name": "libs/dep",
+              "path": "libs/dep",
+              "sha": "<sha-2>",
+              "status": "ok",
+              "unreadableReason": null,
+              "url": "../dep"
+            }
+          ]
+        }
+      },
+      "refusal": {
+        "kind": "invalidArgument",
+        "message": "invalid argument: Unstaged changes to .gitmodules — stage or discard them first."
+      }
     }
   },
   "untracked": {
     "libs/dep": {
-      "kind": "invalidArgument",
-      "message": "invalid argument: .gitmodules isn't tracked yet — stage it or remove it first."
+      "reads": {
+        "gitOpState": {
+          "ok": {
+            "cherryPicking": false,
+            "editPaused": false,
+            "merging": false,
+            "rebaseStop": null,
+            "rebasing": false,
+            "reverting": false
+          }
+        },
+        "gitStatus": {
+          "ok": {
+            "branch": {
+              "ahead": 0,
+              "behind": 0,
+              "detached": false,
+              "name": "main",
+              "oid": "<sha-1>",
+              "pushBranch": null,
+              "pushNameMismatch": false,
+              "pushRemote": null,
+              "upstream": null,
+              "upstreamBranch": null,
+              "upstreamGone": false,
+              "upstreamIsRemoteDefault": null,
+              "upstreamRemote": null
+            },
+            "entries": [
+              {
+                "path": ".gitmodules",
+                "staged": null,
+                "unstaged": "untracked"
+              }
+            ]
+          }
+        },
+        "gitSubmoduleChanges": {
+          "ok": {
+            "ahead": [],
+            "aheadCount": 0,
+            "behind": [],
+            "behindCount": 0,
+            "branch": null,
+            "checkout": "missing",
+            "detached": false,
+            "files": [],
+            "filesTotal": 0,
+            "fromSha": null,
+            "head": null,
+            "path": "libs/dep",
+            "rangeKnown": true,
+            "reason": null,
+            "staged": false,
+            "toSha": null
+          }
+        },
+        "gitSubmodules": {
+          "ok": []
+        }
+      },
+      "refusal": {
+        "kind": "invalidArgument",
+        "message": "invalid argument: .gitmodules isn't tracked yet — stage it or remove it first."
+      }
     }
   }
 }

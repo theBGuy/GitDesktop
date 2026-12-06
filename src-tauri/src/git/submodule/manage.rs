@@ -872,28 +872,63 @@ mod tests {
         assert_eq!(git(&host, &["status", "--porcelain"]).await, "");
     }
 
-    /// The wire form of each refusal `certainSubmoduleRemoveAnswer` (sync.ts)
-    /// predicts, produced by the real remove path from real repositories and keyed
-    /// by case, then path. scripts/submodule-refusal-mirror.test.mjs runs the
-    /// frontend's prediction against the same fixture, so neither side drifts alone.
+    /// Each mirror case's four reads, through the cores of the commands
+    /// `certainSubmoduleRemoveAnswer` (sync.ts) calls, with its arguments, then the
+    /// real remove's answer, from real repositories, keyed by case, then path, and
+    /// normalized by [`mirror_normalized`]. scripts/submodule-refusal-mirror.test.mjs
+    /// replays the reads into the frontend's prediction and expects the same answer.
     #[tokio::test]
-    async fn remove_refusals_match_the_frontend_mirror_fixture() {
-        async fn refusal(host: &str, path: &str) -> serde_json::Value {
-            let err = git_submodule_remove_core(
+    async fn remove_reads_and_refusals_match_the_mirror_fixture() {
+        use serde_json::{json, Value};
+
+        fn wire<T: Serialize>(read: AppResult<T>) -> Value {
+            match read {
+                Ok(value) => json!({ "ok": serde_json::to_value(value).expect("serialize") }),
+                Err(err) => json!({ "err": serde_json::to_value(err).expect("serialize") }),
+            }
+        }
+        async fn row(root: &Path, host: &str, path: &str) -> Value {
+            let reads = json!({
+                "gitStatus": wire(crate::git::status::status_core(host).await),
+                "gitOpState": wire(crate::git::ops::op_state(host).await),
+                "gitSubmodules": wire(list_submodules(host).await),
+                "gitSubmoduleChanges":
+                    wire(git_submodule_changes_core(host, path, false, None).await),
+            });
+            let removed = git_submodule_remove_core(
                 &AppState::default(),
                 host.to_string(),
                 path.to_string(),
                 false,
                 false,
             )
-            .await
-            .expect_err("the remove must be refused");
-            serde_json::to_value(&err).expect("serialize the AppError")
+            .await;
+            let refusal = match removed {
+                // Null means removed: a refusal returned as data would need its own row.
+                Ok(outcome) => {
+                    assert!(
+                        !outcome.refused_dirty && outcome.refused_unreadable.is_none(),
+                        "{outcome:?}"
+                    );
+                    Value::Null
+                }
+                Err(err) => serde_json::to_value(&err).expect("serialize the AppError"),
+            };
+            mirror_normalized(json!({ "reads": reads, "refusal": refusal }), root)
+        }
+        async fn marker(host: &str, name: &str) {
+            let head = git(host, &["rev-parse", "HEAD"]).await;
+            std::fs::write(Path::new(host).join(".git").join(name), head).unwrap();
+        }
+        fn edit_gitmodules(host: &str) {
+            let gitmodules = Path::new(host).join(".gitmodules");
+            let original = std::fs::read_to_string(&gitmodules).unwrap();
+            std::fs::write(&gitmodules, format!("{original}\n[core]\n\tjunk = 1\n")).unwrap();
         }
 
         // A real conflicted merge: unmerged entries AND a MERGE_HEAD, so the conflict
         // text must win over the mid-op one.
-        let (_conflict_dir, conflict, _) = host_with_submodule("mirror-conflict").await;
+        let (conflict_dir, conflict, _) = host_with_submodule("mirror-conflict").await;
         let host_txt = Path::new(&conflict).join("host.txt");
         git(&conflict, &["checkout", "-q", "-b", "side"]).await;
         std::fs::write(&host_txt, "side\n").unwrap();
@@ -907,17 +942,19 @@ mod tests {
         assert_ne!(merge.code, 0, "the merge must stop on its conflict");
         assert!(!git(&conflict, &["ls-files", "--unmerged"]).await.is_empty());
 
-        // A bare MERGE_HEAD is what `op_state` reads; nothing is unmerged.
-        let (_mid_op_dir, mid_op, _) = host_with_submodule("mirror-midop").await;
-        let head = git(&mid_op, &["rev-parse", "HEAD"])
-            .await
-            .trim()
-            .to_string();
-        std::fs::write(
-            Path::new(&mid_op).join(".git/MERGE_HEAD"),
-            format!("{head}\n"),
-        )
-        .unwrap();
+        // Each operation by the marker `op_state_at` reads; nothing unmerged.
+        let (merge_dir, merging, _) = host_with_submodule("mirror-merge").await;
+        marker(&merging, "MERGE_HEAD").await;
+        let (rebase_dir, rebasing, _) = host_with_submodule("mirror-rebase").await;
+        std::fs::create_dir(Path::new(&rebasing).join(".git/rebase-merge")).unwrap();
+        let (pick_dir, picking, _) = host_with_submodule("mirror-pick").await;
+        marker(&picking, "CHERRY_PICK_HEAD").await;
+        let (revert_dir, reverting, _) = host_with_submodule("mirror-revert").await;
+        marker(&reverting, "REVERT_HEAD").await;
+        // The operation check comes before the `.gitmodules` one.
+        let (both_dir, both, _) = host_with_submodule("mirror-both").await;
+        marker(&both, "MERGE_HEAD").await;
+        edit_gitmodules(&both);
 
         let untracked_dir = temp("mirror-untracked");
         let untracked = seed_repo(untracked_dir.path(), "host").await;
@@ -926,35 +963,101 @@ mod tests {
             "[core]\n\tjunk = 1\n",
         )
         .unwrap();
-
-        let (_unstaged_dir, unstaged, _) = host_with_submodule("mirror-unstaged").await;
-        let gitmodules = Path::new(&unstaged).join(".gitmodules");
-        let original = std::fs::read_to_string(&gitmodules).unwrap();
-        std::fs::write(&gitmodules, format!("{original}\n[core]\n\tjunk = 1\n")).unwrap();
+        let (unstaged_dir, unstaged, _) = host_with_submodule("mirror-unstaged").await;
+        edit_gitmodules(&unstaged);
 
         // Two paths, so a refusal that spells a fixed path instead of `{path}` fails.
         let plain_dir = temp("mirror-notsub");
         let plain = seed_repo(plain_dir.path(), "host").await;
+        // Refuses nothing, so the remove really runs.
+        let (clean_dir, clean, _) = host_with_submodule("mirror-clean").await;
 
-        let actual = serde_json::json!({
-            "conflict": { "libs/dep": refusal(&conflict, "libs/dep").await },
-            "midOp": { "libs/dep": refusal(&mid_op, "libs/dep").await },
-            "untracked": { "libs/dep": refusal(&untracked, "libs/dep").await },
-            "unstaged": { "libs/dep": refusal(&unstaged, "libs/dep").await },
+        let sub = "libs/dep";
+        let actual = json!({
+            "conflict": { sub: row(conflict_dir.path(), &conflict, sub).await },
+            "midOp": { sub: row(merge_dir.path(), &merging, sub).await },
+            "midOpRebase": { sub: row(rebase_dir.path(), &rebasing, sub).await },
+            "midOpCherryPick": { sub: row(pick_dir.path(), &picking, sub).await },
+            "midOpRevert": { sub: row(revert_dir.path(), &reverting, sub).await },
+            "mergeAndGitmodules": { sub: row(both_dir.path(), &both, sub).await },
+            "untracked": { sub: row(untracked_dir.path(), &untracked, sub).await },
+            "unstaged": { sub: row(unstaged_dir.path(), &unstaged, sub).await },
             "notSubmodule": {
-                "libs/dep": refusal(&plain, "libs/dep").await,
-                "vendor/sdk": refusal(&plain, "vendor/sdk").await,
+                sub: row(plain_dir.path(), &plain, sub).await,
+                "vendor/sdk": row(plain_dir.path(), &plain, "vendor/sdk").await,
             },
+            "clean": { sub: row(clean_dir.path(), &clean, sub).await },
         });
-        let expected: serde_json::Value =
-            serde_json::from_str(include_str!("remove-refusal-cases.json"))
-                .expect("remove-refusal-cases.json parses");
+        assert!(!exists(&clean, "libs/dep/dep.txt"), "the clean remove ran");
+        let expected: Value = serde_json::from_str(include_str!("remove-refusal-cases.json"))
+            .expect("remove-refusal-cases.json parses");
         assert!(
             actual == expected,
-            "the remove refusals differ from remove-refusal-cases.json; if the backend \
-             change is intended, replace the file with:\n{}",
+            "the remove reads or refusals differ from remove-refusal-cases.json; if the \
+             backend change is intended, replace the file with:\n{}",
             serde_json::to_string_pretty(&actual).unwrap()
         );
+    }
+
+    /// The mirror fixture's only rewrites, per row so each row's tokens start over:
+    /// `root`, the row's temp directory, becomes `<root>` in either slash spelling,
+    /// and each full commit id (a 40- or 64-hex run) becomes `<sha-N>` in first-seen
+    /// order, so equal ids stay equal. A temp-dir name left after that fails: it would
+    /// make the fixture machine-specific.
+    fn mirror_normalized(value: serde_json::Value, root: &Path) -> serde_json::Value {
+        use serde_json::Value;
+
+        fn shas(text: &str, seen: &mut Vec<String>) -> String {
+            let mut out = String::new();
+            let mut rest = text;
+            while let Some(start) = rest.find(|c: char| c.is_ascii_hexdigit()) {
+                let len = rest[start..]
+                    .find(|c: char| !c.is_ascii_hexdigit())
+                    .unwrap_or(rest.len() - start);
+                let run = &rest[start..start + len];
+                let bounded = !rest[..start].ends_with(|c: char| c.is_ascii_alphanumeric())
+                    && !rest[start + len..].starts_with(|c: char| c.is_ascii_alphanumeric());
+                out.push_str(&rest[..start]);
+                if bounded && matches!(len, 40 | 64) {
+                    let at = seen.iter().position(|s| s == run).unwrap_or_else(|| {
+                        seen.push(run.to_string());
+                        seen.len() - 1
+                    });
+                    out.push_str(&format!("<sha-{}>", at + 1));
+                } else {
+                    out.push_str(run);
+                }
+                rest = &rest[start + len..];
+            }
+            out.push_str(rest);
+            out
+        }
+        fn walk(value: Value, roots: &[String], seen: &mut Vec<String>) -> Value {
+            match value {
+                Value::String(text) => {
+                    let text = roots
+                        .iter()
+                        .fold(text, |text, root| text.replace(root.as_str(), "<root>"));
+                    assert!(
+                        !text.contains("gd-submodule-"),
+                        "a temp path survived: {text}"
+                    );
+                    Value::String(shas(&text, seen))
+                }
+                Value::Array(items) => {
+                    Value::Array(items.into_iter().map(|v| walk(v, roots, seen)).collect())
+                }
+                Value::Object(map) => Value::Object(
+                    map.into_iter()
+                        .map(|(key, v)| (key, walk(v, roots, seen)))
+                        .collect(),
+                ),
+                other => other,
+            }
+        }
+        let root = root.to_string_lossy();
+        let roots = [root.replace('\\', "/"), root.replace('/', "\\")];
+        walk(value, &roots, &mut Vec::new())
     }
 
     #[tokio::test]

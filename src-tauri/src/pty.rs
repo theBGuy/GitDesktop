@@ -6331,9 +6331,10 @@ mod tests {
     /// The prompt an interactive worker's shell draws (bash keeps an inherited
     /// `PS1` under `--norc`), so its input is typed only once the shell reads.
     /// An inherited `PROMPT_COMMAND` runs before that prompt under `--norc`, as
-    /// can `ENV` on a bash that reads it there (5 in POSIX mode; Apple's 3.2
-    /// skips it), so the worker drops both, and points `INPUTRC` at /dev/null
-    /// since readline opens it first and a FIFO or slow file would block there.
+    /// can `ENV` on a bash that reads it there (bash 5 in POSIX mode; Apple's
+    /// bash 3.2 skips it), so the worker drops both, and points `INPUTRC` at
+    /// /dev/null since readline opens it first and a FIFO or slow file would
+    /// block there.
     #[cfg(unix)]
     const WORKER_PROMPT: &str = "gd-worker-ready> ";
 

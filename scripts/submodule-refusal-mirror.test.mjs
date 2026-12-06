@@ -1,9 +1,9 @@
-// Runs src/lib/git/queries/sync.ts's `certainSubmoduleRemoveAnswer`, the
-// frontend's prediction of a submodule removal's refusals, over fake reads of
-// the repository each case of the Rust test
-// `remove_refusals_match_the_frontend_mirror_fixture` (manage.rs) builds, and
-// checks it against that test's pinned wire output, remove-refusal-cases.json.
-// A fixture lacking a case, a path or a field fails rather than passing.
+// Feeds sync.ts's `certainSubmoduleRemoveAnswer` the backend's own recorded
+// answers to its four reads (commit ids and temp paths normalized), and expects
+// the real remove's refusal or null, for exactly the repositories manage.rs's
+// `remove_reads_and_refusals_match_the_mirror_fixture` records: a conflict; a
+// merge, rebase, cherry-pick or revert; a merge plus an unstaged .gitmodules; an
+// untracked or unstaged .gitmodules; two non-submodule paths; a clean submodule.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
@@ -39,136 +39,110 @@ function loadAnswer(sync, api) {
 }
 
 const REPO = "/repo";
-const clean = {
-  merging: false,
-  rebasing: false,
-  cherryPicking: false,
-  reverting: false,
+/** The fixture's cases and each one's paths, in the order rows are checked. */
+const ROWS = {
+  conflict: ["libs/dep"],
+  midOp: ["libs/dep"],
+  midOpRebase: ["libs/dep"],
+  midOpCherryPick: ["libs/dep"],
+  midOpRevert: ["libs/dep"],
+  mergeAndGitmodules: ["libs/dep"],
+  untracked: ["libs/dep"],
+  unstaged: ["libs/dep"],
+  notSubmodule: ["libs/dep", "vendor/sdk"],
+  clean: ["libs/dep"],
 };
-const merging = { ...clean, merging: true };
-const listed = [{ path: "libs/dep" }];
-const SHA = "0123456789abcdef0123456789abcdef01234567";
-const cleanCheckout = {
-  checkout: "ok",
-  fromSha: SHA,
-  toSha: SHA,
-  filesTotal: 0,
-};
-const noCheckout = { checkout: "unreadable", reason: "not a submodule" };
+const PROBES = [
+  "gitOpState",
+  "gitStatus",
+  "gitSubmoduleChanges",
+  "gitSubmodules",
+];
 
-/** Each case's reads, describing the repository the Rust test builds for it. */
-const CASES = {
-  // host_with_submodule, then a conflicted merge of host.txt: unmerged AND
-  // MERGE_HEAD.
-  conflict: {
-    entries: [{ path: "host.txt", unstaged: "conflicted" }],
-    op: merging,
-    subs: listed,
-    changes: cleanCheckout,
-  },
-  // host_with_submodule, then a bare MERGE_HEAD: a merge, nothing unmerged.
-  midOp: { entries: [], op: merging, subs: listed, changes: cleanCheckout },
-  // A plain seed_repo with an untracked `.gitmodules`: no submodule listed.
-  untracked: {
-    entries: [{ path: ".gitmodules", unstaged: "untracked" }],
-    op: clean,
-    subs: [],
-    changes: noCheckout,
-  },
-  // host_with_submodule, then an unstaged `.gitmodules` edit.
-  unstaged: {
-    entries: [{ path: ".gitmodules", unstaged: "modified" }],
-    op: clean,
-    subs: listed,
-    changes: cleanCheckout,
-  },
-  // A plain seed_repo: nothing changed, no submodule listed.
-  notSubmodule: { entries: [], op: clean, subs: [], changes: noCheckout },
-};
+const sameKeys = (object, keys) =>
+  isDeepStrictEqual(Object.keys(object).sort(), [...keys].sort());
 
-/** A settled host whose submodule checkout is readable and clean. */
-const CLEAN_HOST = {
-  entries: [],
-  op: clean,
-  subs: listed,
-  changes: cleanCheckout,
-};
-
-/** The fake api over `reads`, recording each probe's arguments. */
-function fakeApi({ entries, op, subs, changes }) {
-  const calls = [];
-  const probe =
-    (name, value) =>
-    async (...args) => {
-      calls.push([name, ...args]);
-      return structuredClone(value);
-    };
-  return {
-    calls,
-    api: {
-      gitStatus: probe("gitStatus", { entries }),
-      gitOpState: probe("gitOpState", op),
-      gitSubmodules: probe("gitSubmodules", subs),
-      gitSubmoduleChanges: probe("gitSubmoduleChanges", changes),
-    },
-  };
-}
-
-/** The predictor's answer for `path` over `reads`, plus a note when its probes
- *  weren't each called once on this repository (checked after it returns, so
- *  its own read-error handling can't hide a wrong argument). */
-async function predict(sync, reads, path) {
-  const { calls, api } = fakeApi(reads);
-  const answer = await loadAnswer(sync, api)(REPO, path);
-  const got = [...calls].sort((a, b) => a[0].localeCompare(b[0]));
-  const want = [
-    ["gitOpState", REPO],
-    ["gitStatus", REPO],
-    ["gitSubmoduleChanges", REPO, path, false],
-    ["gitSubmodules", REPO],
-  ];
-  const probes = isDeepStrictEqual(got, want)
-    ? null
-    : `probes ${JSON.stringify(got)}`;
-  return { answer, probes };
-}
-
-/** The fixture's refusals as `{ name, path, wire }` rows: exactly the cases in
- *  CASES, notSubmodule under exactly two paths (so a fixed path can't pass)
- *  and every other case under exactly one, each wire a string `kind` and
+/** The fixture as `{ name, path, reads, refusal }` rows. Exact keys at every
+ *  level (the cases and paths in ROWS, `reads` and `refusal`, the four probes,
+ *  one of `ok` / `err` per read), and each refusal null or a string `kind` and
  *  `message`; anything else throws. */
 function expectations(fixture) {
-  const extra = Object.keys(fixture).filter((k) => !Object.hasOwn(CASES, k));
-  if (extra.length) throw new Error(`fixture case not driven here: ${extra}`);
+  if (!sameKeys(fixture, Object.keys(ROWS)))
+    throw new Error(`fixture cases ${Object.keys(fixture)}`);
   const rows = [];
-  for (const name of Object.keys(CASES)) {
+  for (const [name, paths] of Object.entries(ROWS)) {
     const byPath = fixture[name];
-    if (typeof byPath !== "object" || byPath === null)
-      throw new Error(`fixture lacks case ${name}`);
-    const paths = Object.keys(byPath);
-    const want = name === "notSubmodule" ? 2 : 1;
-    if (paths.length !== want)
+    if (
+      typeof byPath !== "object" ||
+      byPath === null ||
+      !sameKeys(byPath, paths)
+    )
       throw new Error(
-        `fixture case ${name} has ${paths.length} path(s), not ${want}`,
+        `fixture case ${name} paths ${Object.keys(byPath ?? {})}`,
       );
     for (const path of paths) {
-      const wire = byPath[path];
-      if (typeof wire?.kind !== "string" || typeof wire?.message !== "string")
-        throw new Error(`fixture ${name} ${path} lacks a kind or message`);
-      rows.push({ name, path, wire });
+      const row = byPath[path];
+      const what = `fixture ${name} ${path}`;
+      if (!sameKeys(row ?? {}, ["reads", "refusal"]))
+        throw new Error(`${what} lacks reads or refusal`);
+      if (!sameKeys(row.reads ?? {}, PROBES))
+        throw new Error(`${what} reads ${Object.keys(row.reads ?? {})}`);
+      for (const probe of PROBES) {
+        const answer = row.reads[probe];
+        if (
+          typeof answer !== "object" ||
+          answer === null ||
+          !(sameKeys(answer, ["ok"]) || sameKeys(answer, ["err"]))
+        )
+          throw new Error(`${what} ${probe} is not one ok or err`);
+      }
+      const { refusal } = row;
+      if (
+        refusal !== null &&
+        (typeof refusal?.kind !== "string" ||
+          typeof refusal?.message !== "string")
+      )
+        throw new Error(`${what} refusal lacks a kind or message`);
+      rows.push({ name, path, reads: row.reads, refusal });
     }
   }
   return rows;
 }
 
-/** The first row whose TS answer isn't exactly the backend's wire error, or
- *  whose probes were wrong; null when every one matches. */
+/** The fake api answering each probe from its recorded read, recording each
+ *  call's arguments. */
+function fakeApi(reads) {
+  const calls = [];
+  const api = {};
+  for (const probe of PROBES)
+    api[probe] = async (...args) => {
+      calls.push([probe, ...args]);
+      if ("err" in reads[probe]) throw structuredClone(reads[probe].err);
+      return structuredClone(reads[probe].ok);
+    };
+  return { calls, api };
+}
+
+/** The first row whose TS answer isn't the backend's, or whose probes weren't
+ *  each called once on this repository (checked after the predictor returns,
+ *  so its own read-error handling can't hide a wrong argument); null when every
+ *  one matches. */
 async function mismatch(sync, fixture) {
-  for (const { name, path, wire } of expectations(fixture)) {
-    const { answer, probes } = await predict(sync, CASES[name], path);
-    if (probes) return `${name} ${path}: ${probes}`;
-    if (!isDeepStrictEqual(answer, { error: wire }))
-      return `${name} ${path}: backend ${JSON.stringify(wire)}, ts ${JSON.stringify(answer)}`;
+  for (const { name, path, reads, refusal } of expectations(fixture)) {
+    const { calls, api } = fakeApi(reads);
+    const answer = await loadAnswer(sync, api)(REPO, path);
+    const got = [...calls].sort((a, b) => a[0].localeCompare(b[0]));
+    const want = [
+      ["gitOpState", REPO],
+      ["gitStatus", REPO],
+      ["gitSubmoduleChanges", REPO, path, false],
+      ["gitSubmodules", REPO],
+    ];
+    if (!isDeepStrictEqual(got, want))
+      return `${name} ${path}: probes ${JSON.stringify(got)}`;
+    const expected = refusal === null ? null : { error: refusal };
+    if (!isDeepStrictEqual(answer, expected))
+      return `${name} ${path}: backend ${JSON.stringify(expected)}, ts ${JSON.stringify(answer)}`;
   }
   return null;
 }
@@ -198,38 +172,28 @@ const replaced = (from, to) => {
   return sync;
 };
 
-const withMessage = (name, path, message) => {
-  const fixture = structuredClone(FIXTURE);
-  fixture[name][path].message = message;
-  return fixture;
-};
-
-test("certainSubmoduleRemoveAnswer's refusals match the backend's", async () => {
+test("certainSubmoduleRemoveAnswer's answers match the backend's", async () => {
   assert.equal(await mismatch(SYNC, FIXTURE), null);
 });
 
-test("every case reaches its own refusal, and a clean host refuses nothing", async () => {
+test("the 11 rows hold one removal and six distinct refusals", () => {
   const rows = expectations(FIXTURE);
-  assert.equal(rows.length, 6);
-  assert.equal(new Set(rows.map((r) => r.wire.message)).size, rows.length);
-  assert.deepEqual(await predict(SYNC, CLEAN_HOST, "libs/dep"), {
-    answer: null,
-    probes: null,
-  });
-});
-
-test("a clean checkout read as dirty fails (in-memory mutation)", async () => {
-  const sync = replaced("c.filesTotal > 0", "c.filesTotal >= 0");
-  const { answer } = await predict(sync, CLEAN_HOST, "libs/dep");
-  assert.equal(answer?.outcome?.refusedDirty, true);
+  assert.equal(rows.length, 11);
+  assert.deepEqual(
+    rows.filter((r) => r.refusal === null).map((r) => r.name),
+    ["clean"],
+  );
+  // The four operation rows share the mid-op refusal; mergeAndGitmodules too.
+  assert.equal(
+    new Set(rows.map((r) => r.refusal?.message ?? null)).size,
+    rows.length - 5 + 1,
+  );
 });
 
 test("a fixture message changed on its own fails (in-memory mutation)", async () => {
-  const fixture = withMessage(
-    "unstaged",
-    "libs/dep",
-    "invalid argument: Unstaged changes to .gitmodules — stage or drop them first.",
-  );
+  const fixture = structuredClone(FIXTURE);
+  fixture.unstaged["libs/dep"].refusal.message =
+    "invalid argument: Unstaged changes to .gitmodules — stage or drop them first.";
   assert.match((await mismatch(SYNC, fixture)) ?? "", /^unstaged libs\/dep: /);
 });
 
@@ -244,11 +208,17 @@ test("a TS change on its own fails (in-memory mutation)", async () => {
     "  if (!op) return null;\n",
     'finish or abort it first.",\n    );\n',
   );
+  const gitmodulesCheck = block(
+    SYNC,
+    "  const gitmodules = status.value.entries.find(\n",
+    'stage or discard them first.",\n    );\n',
+  );
   const listCheck = block(
     SYNC,
     "  if (!subs) return null;\n",
     "return refused(`not a submodule: ${path}`);\n",
   );
+  const flags = "if (merging || rebasing || cherryPicking || reverting)";
   for (const [what, sync, want] of [
     [
       "midOp text",
@@ -276,14 +246,55 @@ test("a TS change on its own fails (in-memory mutation)", async () => {
       "conflict libs/dep: backend",
     ],
     [
-      "merging dropped",
-      replaced("if (merging || rebasing", "if (rebasing"),
-      "midOp libs/dep: backend",
+      ".gitmodules checked before the operation",
+      moveBefore(SYNC, gitmodulesCheck, opCheck),
+      "mergeAndGitmodules libs/dep: backend",
     ],
     [
       "gitlink checked before .gitmodules",
-      moveBefore(SYNC, listCheck, "  const gitmodules = "),
+      moveBefore(SYNC, listCheck, gitmodulesCheck),
       "untracked libs/dep: backend",
+    ],
+    [
+      "merging dropped",
+      replaced(flags, "if (rebasing || cherryPicking || reverting)"),
+      "midOp libs/dep: backend",
+    ],
+    [
+      "rebasing dropped",
+      replaced(flags, "if (merging || cherryPicking || reverting)"),
+      "midOpRebase libs/dep: backend",
+    ],
+    [
+      "cherryPicking dropped",
+      replaced(flags, "if (merging || rebasing || reverting)"),
+      "midOpCherryPick libs/dep: backend",
+    ],
+    [
+      "reverting dropped",
+      replaced(flags, "if (merging || rebasing || cherryPicking)"),
+      "midOpRevert libs/dep: backend",
+    ],
+    [
+      "a missing checkout answered early",
+      replaced(
+        "  if (!status) return null;\n",
+        '  if (!status) return null;\n  if (changes?.value.checkout === "missing") return null;\n',
+      ),
+      "untracked libs/dep: backend",
+    ],
+    [
+      "a staged side required of .gitmodules",
+      replaced(
+        '(e) => e.path === ".gitmodules" && e.unstaged !== null',
+        '(e) => e.path === ".gitmodules" && e.unstaged !== null && e.staged !== null',
+      ),
+      "untracked libs/dep: backend",
+    ],
+    [
+      "a clean checkout read as dirty",
+      replaced("c.filesTotal > 0", "c.filesTotal >= 0"),
+      "clean libs/dep: backend",
     ],
     [
       "submodules read from the path",
@@ -299,31 +310,43 @@ test("a TS change on its own fails (in-memory mutation)", async () => {
   }
 });
 
-test("a fixture missing a case, a path or a field fails closed (in-memory mutation)", async () => {
-  const noCase = structuredClone(FIXTURE);
-  delete noCase.midOp;
-  await assert.rejects(mismatch(SYNC, noCase), /fixture lacks case midOp/);
-  const onePath = structuredClone(FIXTURE);
-  delete onePath.notSubmodule["vendor/sdk"];
-  await assert.rejects(
-    mismatch(SYNC, onePath),
-    /fixture case notSubmodule has 1 path\(s\), not 2/,
-  );
-  const threePaths = structuredClone(FIXTURE);
-  threePaths.notSubmodule["third/one"] = {
-    kind: "invalidArgument",
-    message: "invalid argument: not a submodule: third/one",
-  };
-  await assert.rejects(
-    mismatch(SYNC, threePaths),
-    /fixture case notSubmodule has 3 path\(s\), not 2/,
-  );
-  const noField = structuredClone(FIXTURE);
-  delete noField.conflict["libs/dep"].message;
-  await assert.rejects(
-    mismatch(SYNC, noField),
-    /fixture conflict libs\/dep lacks a kind or message/,
-  );
-  const extra = { ...structuredClone(FIXTURE), renamed: {} };
-  await assert.rejects(mismatch(SYNC, extra), /fixture case not driven here/);
+test("a fixture off its shape fails closed (in-memory mutation)", async () => {
+  for (const [what, edit, error] of [
+    ["a missing case", (f) => delete f.midOpRevert, /fixture cases /],
+    ["an extra case", (f) => (f.renamed = {}), /fixture cases /],
+    [
+      "a missing path",
+      (f) => delete f.notSubmodule["vendor/sdk"],
+      /fixture case notSubmodule paths libs\/dep$/,
+    ],
+    [
+      "an extra path",
+      (f) => (f.notSubmodule["third/one"] = f.notSubmodule["libs/dep"]),
+      /fixture case notSubmodule paths /,
+    ],
+    [
+      "a missing refusal",
+      (f) => delete f.conflict["libs/dep"].refusal,
+      /fixture conflict libs\/dep lacks reads or refusal/,
+    ],
+    [
+      "a missing read",
+      (f) => delete f.clean["libs/dep"].reads.gitOpState,
+      /fixture clean libs\/dep reads /,
+    ],
+    [
+      "a read neither ok nor err",
+      (f) => (f.clean["libs/dep"].reads.gitStatus = { value: {} }),
+      /fixture clean libs\/dep gitStatus is not one ok or err/,
+    ],
+    [
+      "a refusal without its message",
+      (f) => delete f.conflict["libs/dep"].refusal.message,
+      /fixture conflict libs\/dep refusal lacks a kind or message/,
+    ],
+  ]) {
+    const fixture = structuredClone(FIXTURE);
+    edit(fixture);
+    await assert.rejects(mismatch(SYNC, fixture), error, what);
+  }
 });
