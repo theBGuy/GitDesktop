@@ -14,6 +14,7 @@ import {
   type NavRestoreOptions,
   type NavSegmentTarget,
   type NavTargetCheck,
+  registerNavLensHooks,
   registerNavLensReader,
 } from "@/lib/stores/nav-history";
 import { repoNameFromPath } from "@/lib/stores/notifications";
@@ -130,8 +131,9 @@ function restoreOptions(queryClient: QueryClient): NavRestoreOptions {
  *  consumed rather than reaching the webview's native back. Under an open modal
  *  both are inert through dispatchShortcut, focus on <body> included. Also
  *  registers the history's lens reader (a lens only once no missing input could
- *  change it), here because App mounts this in every view, so a landing made
- *  under an overlay still has one. */
+ *  change it) and the lens hooks a tab's place return applies with (Back's own
+ *  `applyLens` and `lensGone`), here because App mounts this in every view, so a
+ *  landing made under an overlay still has them. */
 export function useNavHistoryActions(): void {
   const queryClient = useQueryClient();
   // Only a lens no missing input could change: a provisional one would read as real
@@ -144,6 +146,11 @@ export function useNavHistoryActions(): void {
       ),
     [queryClient],
   );
+  useEffect(() => {
+    const { applyLens, lensGone } = restoreOptions(queryClient);
+    if (!applyLens || !lensGone) return;
+    return registerNavLensHooks({ apply: applyLens, gone: lensGone });
+  }, [queryClient]);
   const canBack = useUiStore(canGoBack);
   const canForward = useUiStore(canGoForward);
   useHotkeyAction(

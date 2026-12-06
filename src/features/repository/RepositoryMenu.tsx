@@ -67,6 +67,7 @@ import type {
   RepoSettingsDialog as RepoSettingsDialogComponent,
   SectionId,
 } from "@/features/repo-settings/RepoSettingsDialog";
+import { RepoTabMenuItem } from "@/features/repo-tabs/RepoTabMenuItem";
 import { useAutomations } from "@/lib/automations/queries";
 import { runAutomationNow } from "@/lib/automations/runner";
 import {
@@ -856,6 +857,7 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
             Remove upstream remote…
           </DropdownMenuItem>
         )}
+        <RepoTabMenuItem />
         <DropdownMenuItem onClick={() => setAliasTarget(repoEntry)}>
           <TagSimpleIcon />
           {repoEntry.alias ? "Change alias…" : "Create alias…"}

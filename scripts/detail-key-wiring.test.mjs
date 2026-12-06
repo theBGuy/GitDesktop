@@ -4,7 +4,7 @@
 // `detailKey={detailKeyOf(deferredIssue)}`, once each; both panels forward
 // `detailKey={detailKey}` to their one `<ConversationListPanel`; and
 // RepositoryView derives `deferredPr` and `deferredIssue` through
-// `useDeferredValue`, so the lists key on the selection the panes show rather
+// `useRepoDeferred`, so the lists key on the selection the panes show rather
 // than the live one. RepositoryView can't render under jsdom with its whole
 // shell, so the wiring is read from source; what the list does with the key is
 // pinned in src/test/list-landing-focus.test.tsx.
@@ -50,12 +50,11 @@ const PANELS = {
 const VIEW_WIRING = {
   PullRequestsPanel: {
     value: "detailKeyOf(deferredPr)",
-    deferral: "const deferredPr = useDeferredValue(selectedPr) ?? selectedPr;",
+    deferral: "const deferredPr = useRepoDeferred(selectedPr, repoPath);",
   },
   IssuesPanel: {
     value: "detailKeyOf(deferredIssue)",
-    deferral:
-      "const deferredIssue = useDeferredValue(selectedIssue) ?? selectedIssue;",
+    deferral: "const deferredIssue = useRepoDeferred(selectedIssue, repoPath);",
   },
 };
 
@@ -172,7 +171,7 @@ function oneTag(text, name, where) {
 }
 
 /** D1 + D3: RepositoryView hands each panel the deferred selection's key, and
- *  derives that selection through useDeferredValue. */
+ *  derives that selection through useRepoDeferred. */
 function checkView(view) {
   const errors = [];
   for (const [panel, { value, deferral }] of Object.entries(VIEW_WIRING)) {
@@ -261,7 +260,7 @@ test("D1/D3: RepositoryView hands each list the deferred selection's key", () =>
         "const deferredPr = selectedPr;",
       ),
     ),
-    /declares `const deferredPr = useDeferredValue/,
+    /declares `const deferredPr = useRepoDeferred/,
   );
   redWith(
     checkView(
@@ -271,7 +270,7 @@ test("D1/D3: RepositoryView hands each list the deferred selection's key", () =>
         "const deferredIssue = selectedIssue;",
       ),
     ),
-    /declares `const deferredIssue = useDeferredValue/,
+    /declares `const deferredIssue = useRepoDeferred/,
   );
   for (const [panel, { value }] of Object.entries(VIEW_WIRING)) {
     const real = `\n                detailKey={${value}}`;

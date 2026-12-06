@@ -1,0 +1,185 @@
+import { describe, expect, it } from "vitest";
+import {
+  closeOtherTabs,
+  closeTab,
+  folderName,
+  insertOrHeal,
+  moveTab,
+  parseTabs,
+  type RepoTabEntry,
+  sameTabs,
+  tabWithIdentity,
+} from "@/lib/repo-tabs/list";
+
+const tab = (n: number): RepoTabEntry => ({
+  identity: `C:/repos/r${n}/.git`,
+  path: `C:/repos/r${n}`,
+  name: `r${n}`,
+});
+const SIXTEEN = Array.from({ length: 16 }, (_, i) => tab(i));
+const ids = (tabs: readonly RepoTabEntry[]) => tabs.map((t) => t.name);
+
+describe("parseTabs", () => {
+  it.each([
+    ["absent", undefined],
+    ["a string", "C:/repos/demo"],
+    ["a number", 7],
+    ["an object", { identity: "x", path: "x", name: "x" }],
+    ["null", null],
+  ])("reads %s as no tabs", (_name, value) => {
+    expect(parseTabs(value)).toEqual([]);
+  });
+
+  it("skips bad entries one by one and keeps the rest in order", () => {
+    const good1 = tab(1);
+    const good2 = tab(2);
+    expect(
+      parseTabs([
+        null,
+        good1,
+        7,
+        {},
+        { identity: "C:/repos/x/.git", path: "C:/repos/x" },
+        { identity: "C:/repos/y/.git", path: "", name: "y" },
+        { identity: 3, path: "C:/repos/z", name: "z" },
+        // The same identity as good1 under normPath.
+        { identity: "c:\\Repos\\R1\\.git", path: "C:/elsewhere", name: "dup" },
+        good2,
+      ]),
+    ).toEqual([good1, good2]);
+  });
+
+  it("keeps only the three fields", () => {
+    expect(parseTabs([{ ...tab(1), place: "history", at: 5 }])).toEqual([
+      tab(1),
+    ]);
+  });
+
+  it("keeps two repositories with the same folder name as two tabs", () => {
+    const a = {
+      identity: "C:/work/app/.git",
+      path: "C:/work/app",
+      name: "app",
+    };
+    const b = { identity: "D:/oss/app/.git", path: "D:/oss/app", name: "app" };
+    expect(parseTabs([a, b])).toEqual([a, b]);
+  });
+
+  it("round-trips a long non-ASCII name unchanged", () => {
+    const name = "Überprüfungsrepository für Ärztekammer-Schnittstellen ŽŠČ";
+    const entry = { identity: "C:/repos/ü/.git", path: "C:/repos/ü", name };
+    expect(name.length).toBeGreaterThanOrEqual(40);
+    expect(parseTabs(JSON.parse(JSON.stringify([entry])))).toEqual([entry]);
+  });
+});
+
+describe("matching and naming", () => {
+  it("matches identities under normPath", () => {
+    const t = {
+      identity: "C:/repos/demo/.git",
+      path: "C:/repos/demo",
+      name: "d",
+    };
+    expect(tabWithIdentity([t], "c:\\Repos\\Demo\\.git")).toBe(t);
+    expect(tabWithIdentity([t], "C:/repos/demo")).toBeUndefined();
+  });
+
+  it.each([
+    ["C:/repos/demo", "demo"],
+    ["C:\\repos\\demo", "demo"],
+    ["C:/repos/demo/", "demo"],
+    ["/home/u/app", "app"],
+  ])("names %s by its last segment", (path, name) => {
+    expect(folderName(path)).toBe(name);
+  });
+});
+
+describe("insertOrHeal", () => {
+  it("appends a new repository", () => {
+    expect(insertOrHeal(tab(3))([tab(1), tab(2)])).toEqual([
+      tab(1),
+      tab(2),
+      tab(3),
+    ]);
+  });
+
+  it("returns the list itself when the identity already has a tab", () => {
+    const list = [tab(1)];
+    const again = { ...tab(1), identity: "c:/REPOS/r1/.git", path: "C:/x" };
+    expect(insertOrHeal(again)(list)).toBe(list);
+  });
+
+  it("heals a tab at the same main path under another identity in place", () => {
+    const stale = {
+      identity: "C:/old/r1/.git",
+      path: "C:\\repos\\r1",
+      name: "r1",
+    };
+    expect(insertOrHeal(tab(1))([tab(0), stale, tab(2)])).toEqual([
+      tab(0),
+      { identity: tab(1).identity, path: "C:\\repos\\r1", name: "r1" },
+      tab(2),
+    ]);
+  });
+});
+
+describe("closeTab and closeOtherTabs", () => {
+  it("closes by identity under normPath", () => {
+    expect(closeTab("c:\\repos\\R1\\.git")([tab(0), tab(1), tab(2)])).toEqual([
+      tab(0),
+      tab(2),
+    ]);
+  });
+
+  it("returns the list itself for an unknown identity", () => {
+    const list = [tab(0)];
+    expect(closeTab("C:/nope/.git")(list)).toBe(list);
+    expect(closeOtherTabs("C:/nope/.git")(list)).toBe(list);
+  });
+
+  it("keeps only the named tab", () => {
+    expect(closeOtherTabs(tab(1).identity)([tab(0), tab(1), tab(2)])).toEqual([
+      tab(1),
+    ]);
+  });
+});
+
+describe("moveTab", () => {
+  const move = (identity: string, to: number) => moveTab(identity, to)(SIXTEEN);
+
+  it("moves the first tab to the end and the last to the front", () => {
+    expect(ids(move(tab(0).identity, 15))).toEqual([
+      ...ids(SIXTEEN.slice(1)),
+      "r0",
+    ]);
+    expect(ids(move(tab(15).identity, 0))).toEqual([
+      "r15",
+      ...ids(SIXTEEN.slice(0, 15)),
+    ]);
+  });
+
+  it("clamps and truncates the target index", () => {
+    expect(ids(move(tab(3).identity, -5))[0]).toBe("r3");
+    expect(ids(move(tab(3).identity, 99))[15]).toBe("r3");
+    expect(ids(move(tab(3).identity, 2.7))[2]).toBe("r3");
+  });
+
+  it.each([
+    ["its own index", tab(4).identity, 4],
+    ["NaN", tab(4).identity, Number.NaN],
+    ["an unknown identity", "C:/nope/.git", 0],
+  ])("returns the list itself for %s", (_n, identity, to) => {
+    expect(move(identity, to)).toBe(SIXTEEN);
+  });
+
+  it("keeps every tab", () => {
+    const moved = move(tab(7).identity, 1);
+    expect(moved).toHaveLength(16);
+    expect(sameTabs([...moved].sort(byName), [...SIXTEEN].sort(byName))).toBe(
+      true,
+    );
+  });
+});
+
+const byName = (a: RepoTabEntry, b: RepoTabEntry) =>
+  a.name.localeCompare(b.name);

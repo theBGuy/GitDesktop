@@ -252,6 +252,72 @@ export const ACTIONS = [
     defaultBinding: "alt+right",
   },
   {
+    id: "next-repo-tab",
+    label: "Next repository tab",
+    category: "Navigation",
+    defaultBinding: "mod+alt+right",
+  },
+  {
+    id: "previous-repo-tab",
+    label: "Previous repository tab",
+    category: "Navigation",
+    defaultBinding: "mod+alt+left",
+  },
+  {
+    id: "go-to-repo-tab-1",
+    label: "Go to repository tab 1",
+    category: "Navigation",
+    defaultBinding: null,
+  },
+  {
+    id: "go-to-repo-tab-2",
+    label: "Go to repository tab 2",
+    category: "Navigation",
+    defaultBinding: null,
+  },
+  {
+    id: "go-to-repo-tab-3",
+    label: "Go to repository tab 3",
+    category: "Navigation",
+    defaultBinding: null,
+  },
+  {
+    id: "go-to-repo-tab-4",
+    label: "Go to repository tab 4",
+    category: "Navigation",
+    defaultBinding: null,
+  },
+  {
+    id: "go-to-repo-tab-5",
+    label: "Go to repository tab 5",
+    category: "Navigation",
+    defaultBinding: null,
+  },
+  {
+    id: "go-to-repo-tab-6",
+    label: "Go to repository tab 6",
+    category: "Navigation",
+    defaultBinding: null,
+  },
+  {
+    id: "go-to-repo-tab-7",
+    label: "Go to repository tab 7",
+    category: "Navigation",
+    defaultBinding: null,
+  },
+  {
+    id: "go-to-repo-tab-8",
+    label: "Go to repository tab 8",
+    category: "Navigation",
+    defaultBinding: null,
+  },
+  {
+    id: "go-to-repo-tab-9",
+    label: "Go to repository tab 9",
+    category: "Navigation",
+    defaultBinding: null,
+  },
+  {
     id: "focus-filter",
     label: "Focus the filter",
     category: "Navigation",
@@ -304,6 +370,18 @@ export const ACTIONS = [
   },
 
   // Repository
+  {
+    id: "add-repo-tab",
+    label: "Add repository to tabs",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "close-repo-tab",
+    label: "Close repository tab",
+    category: "Repository",
+    defaultBinding: null,
+  },
   {
     id: "push",
     label: "Push",

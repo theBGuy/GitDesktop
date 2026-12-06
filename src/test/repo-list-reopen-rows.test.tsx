@@ -370,8 +370,9 @@ describe("main-workspace escapes", () => {
     const menu = await rightClick(user, optionOf(MY_SPACE));
     const items = within(menu).getAllByRole("menuitem");
     expect(items[0].textContent).toBe("Open in main workspace");
-    expect(items[0].nextElementSibling).toHaveAttribute("role", "separator");
-    expect(items[1].textContent).toBe("Create alias…");
+    expect(items[1].textContent).toBe("Open in new tab");
+    expect(items[1].nextElementSibling).toHaveAttribute("role", "separator");
+    expect(items[2].textContent).toBe("Create alias…");
     // Control for the in-flight-open test's held item: with no open in flight
     // it is enabled.
     expect(items[0]).not.toHaveAttribute("aria-disabled", "true");
@@ -399,7 +400,8 @@ describe("main-workspace escapes", () => {
       .getAllByRole("menuitem")
       .map((el) => el.textContent);
     expect(labels).not.toContain("Open in main workspace");
-    expect(labels[0]).toBe("Create alias…");
+    expect(labels[0]).toBe("Open in new tab");
+    expect(labels[1]).toBe("Create alias…");
   });
 
   it("keeps the escape item while its menu is open when the hint turns null, until close", async () => {
@@ -424,7 +426,8 @@ describe("main-workspace escapes", () => {
     rerenderList();
     const items = within(screen.getByRole("menu")).getAllByRole("menuitem");
     expect(items[0].textContent).toBe("Open in main workspace");
-    expect(items[1].textContent).toBe("Create alias…");
+    expect(items[1].textContent).toBe("Open in new tab");
+    expect(items[2].textContent).toBe("Create alias…");
 
     // Closing drops the hold: the menu's call is live again.
     await user.keyboard("{Escape}");
@@ -461,7 +464,11 @@ describe("main-workspace escapes", () => {
     rerenderList();
     expect(item).toBeInTheDocument();
     expect(item.textContent).toBe("Open in main workspace");
-    expect(item.nextElementSibling).toHaveAttribute("role", "separator");
+    expect(item.nextElementSibling?.textContent).toBe("Open in new tab");
+    expect(item.nextElementSibling?.nextElementSibling).toHaveAttribute(
+      "role",
+      "separator",
+    );
     // Once the close completes the hold drops and the call is live again.
     await waitFor(() => expect(menu).not.toBeInTheDocument());
     const from = vi.mocked(useReopenHint).mock.calls.length;

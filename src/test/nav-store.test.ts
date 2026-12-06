@@ -1041,27 +1041,31 @@ describe("hidden tabs", () => {
     expect(st()).toBe(before);
   });
 
-  it("keeps a hidden current entry until a tab change leaves it", () => {
+  it("hiding the current tab replaces its stop with Changes; a tab change pushes after it", () => {
     enterRepo();
     st().setRepoTab("issues");
     st().setRepoTab("agent");
     st().setNavHiddenTabs(["agent"]);
-    expect(tabs()).toEqual(["changes", "issues", "agent"]);
+    expect(st().repoTab).toBe("changes");
+    expect(tabs()).toEqual(["changes", "issues", "changes"]);
     expect(canGoBack(st())).toBe(true);
     st().setRepoTab("history");
-    expect(tabs()).toEqual(["changes", "issues", "history"]);
+    expect(tabs()).toEqual(["changes", "issues", "changes", "history"]);
     st().goBack();
-    expect(st().repoTab).toBe("issues");
+    expect(st().repoTab).toBe("changes");
   });
 
-  it("drops a hidden current entry on a restore, so Forward cannot reach it", () => {
+  it("Back from a hidden-tab move reaches the stop before it, and Forward the Changes stop", () => {
     enterRepo();
     st().setRepoTab("issues");
     st().setRepoTab("agent");
     st().setNavHiddenTabs(["agent"]);
     st().goBack();
-    expect(tabs()).toEqual(["changes", "issues"]);
-    expect(canGoForward(st())).toBe(false);
+    expect(st().repoTab).toBe("issues");
+    expect(tabs()).toEqual(["changes", "issues", "changes"]);
+    expect(canGoForward(st())).toBe(true);
+    st().goForward();
+    expect(st().repoTab).toBe("changes");
   });
 
   it("an agent landing while hidden is current until left; un-hiding prunes nothing", () => {

@@ -2000,12 +2000,15 @@ export function ProjectsBoardPanel({
     canRead && projectId !== null,
   );
 
-  // The user's Go back and Go forward chords, which a board card and a table row
-  // let through after their own chords (a null binding matches nothing).
+  // The user's Go back, Go forward and repository tab chords, which a board card
+  // and a table row let through after their own chords (a null binding matches
+  // nothing).
   const navBindings = useEffectiveBindings();
   const isNavChord = (chord: string) =>
     chord === navBindings.get("go-back") ||
-    chord === navBindings.get("go-forward");
+    chord === navBindings.get("go-forward") ||
+    chord === navBindings.get("next-repo-tab") ||
+    chord === navBindings.get("previous-repo-tab");
 
   // The card an in-app open left the tab from, so Back returns to it rather than
   // to the cursor. Set only by an open whose tab change follows at once, spent by
@@ -2291,9 +2294,9 @@ export function ProjectsBoardPanel({
       reorderCard(from, direction);
       return;
     }
-    // The user's Go back or Go forward chord passes to the window listener, ahead
-    // of the swallow and of the switch below, which tests `e.key` alone and would
-    // take Ctrl or Cmd with an arrow as a plain move.
+    // A nav chord (as `isNavChord` defines them) passes to the window listener,
+    // ahead of the swallow and of the switch below, which tests `e.key` alone and
+    // would take Ctrl or Cmd with an arrow as a plain move.
     if (chord !== null && hasChordModifier(e) && isNavChord(chord)) return;
     // Any other Alt-modified key the board owns is swallowed: Alt+Shift+Arrow
     // would otherwise fall to the switch below and both move the cursor and extend
