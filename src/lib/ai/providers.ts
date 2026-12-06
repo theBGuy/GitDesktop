@@ -126,9 +126,9 @@ export const ALL_PROVIDER_IDS = Object.keys(PROVIDER_LABELS) as AiProviderId[];
  *  `createCliClient`). The Settings generation picker offers this list as-is. */
 export const GENERATION_PROVIDER_IDS = ALL_PROVIDER_IDS;
 
-/** Each list's head (and each preset's first model) is stamped on a provider
- *  switch by `defaultModelForProvider`, so it must be an id the provider still
- *  serves; check its deprecations page when touching these. */
+/** A list's head is what `defaultModelForProvider` picks on a switch to a provider
+ *  with no remembered model (codex/opencode exempt), as a preset's first model is
+ *  when that preset is picked, so each must be an id the provider still serves. */
 export const MODEL_SUGGESTIONS: Record<AiProviderId, string[]> = {
   anthropic: ["claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-8"],
   openai: ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"],

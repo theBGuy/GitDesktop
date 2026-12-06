@@ -1,4 +1,4 @@
-- Choosing **OpenAI**, **OpenRouter**, **Ollama Cloud**, or the **DeepSeek** or
-  **Vercel AI Gateway** preset in AI settings now starts you on a model the provider
-  currently serves (OpenAI defaults to GPT-6 Luna), and the suggested model lists
-  offer current models.
+- Switching to **OpenAI**, or picking the **DeepSeek** or **Vercel AI Gateway**
+  preset, now starts you on a model the provider still serves (OpenAI defaults to
+  GPT-6 Luna). The suggested models for OpenRouter and Ollama Cloud list current
+  models too.
