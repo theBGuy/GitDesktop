@@ -1,6 +1,14 @@
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  render,
+  screen,
+  cleanup as unmountRendered,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { createElement } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DeleteWorktreeDialog } from "@/features/repository/DeleteWorktreeDialog";
 import {
   refuseHeldStart,
   startTerminalSession,
@@ -69,6 +77,9 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitCheckoutBranch: vi.fn(async () => undefined),
   gitStashAll: vi.fn(async () => undefined),
+  // The delete dialog's archive offer reads these.
+  gitBranches: vi.fn(async () => []),
+  gitDefaultBranch: vi.fn(async () => "main"),
   validateRepo: vi.fn(),
   // No operation in progress: Clean up's fire-time re-check passes.
   gitOpState: vi.fn(async () => ({
@@ -209,6 +220,52 @@ describe("the worktree removal over the real task store", () => {
     expect(liveRun(WT)).toBeNull();
     expect(pruneWorktrees).toHaveBeenCalled();
     await expectStartsAgain(WT);
+  });
+});
+
+describe("the delete dialog over a stop that fails", () => {
+  afterEach(() => unmountRendered());
+
+  it("toasts once, never asks git, and offers Remove again beside the still-running task", async () => {
+    const user = userEvent.setup();
+    const run = await startTask("long", WT);
+    pty.closeFails = true;
+    render(
+      createElement(
+        QueryClientProvider,
+        {
+          client: new QueryClient({
+            defaultOptions: { queries: { retry: false } },
+          }),
+        },
+        createElement(DeleteWorktreeDialog, {
+          repoPath: REPO,
+          worktree,
+          onClose: () => undefined,
+        }),
+      ),
+    );
+    await user.click(await screen.findByRole("button", { name: "Remove" }));
+    // The removal's entry lives from the press until it settles.
+    await vi.waitFor(() =>
+      expect(useWorktreeRemovalStore.getState().byRepo).toEqual({}),
+    );
+    expect(removeWorktree).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(toast.error).mock.calls[0][0]).toContain(
+      "Couldn't stop “long”",
+    );
+    expect(screen.getByRole("button", { name: "Remove" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Force remove" })).toBeNull();
+    expect(screen.queryByText(/Removing a worktree can take/)).toBeNull();
+    expect(screen.queryByRole("status", { name: "Loading" })).toBeNull();
+    expect(
+      screen.getByText(
+        "“long” is still running in this worktree. Removing the worktree stops it.",
+      ),
+    ).toBeInTheDocument();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    await expectStillRunningWithStop(run);
   });
 });
 

@@ -4,7 +4,7 @@ import { vi } from "vitest";
  *  `CloseFailure::Deadline`). */
 export const STOP_DEADLINE = {
   kind: "command",
-  message: "The process didn't exit within 2 seconds.",
+  message: "The process didn't exit within 5 seconds.",
 } as const;
 
 /** The PTY seam under the REAL session registry, task store and agent-shell

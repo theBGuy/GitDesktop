@@ -379,10 +379,10 @@ describe("endSessionShell", () => {
     const record = shellOf(s.id);
     vi.mocked(stopTerminalSession).mockResolvedValueOnce({
       ok: false,
-      error: new Error("The process didn't exit within 2 seconds."),
+      error: new Error("The process didn't exit within 5 seconds."),
     });
     await expect(endSessionShell(s.id)).rejects.toThrow(
-      "Couldn't stop the terminal: The process didn't exit within 2 seconds.",
+      "Couldn't stop the terminal: The process didn't exit within 5 seconds.",
     );
     expect(shellOf(s.id)).toBe(record);
     expect(disposeTerminalSession).not.toHaveBeenCalled();
@@ -469,7 +469,7 @@ describe("releaseFolder", () => {
       failed: [
         {
           run: build,
-          error: new Error("The process didn't exit within 2 seconds."),
+          error: new Error("The process didn't exit within 5 seconds."),
         },
         { run: lint, error: new Error("second") },
       ],
@@ -481,7 +481,7 @@ describe("releaseFolder", () => {
       error: new Error("third"),
     });
     await expect(releaseFolder("C:/wt/feat")).rejects.toThrow(
-      "Couldn't stop “build”, “lint”, the terminal: The process didn't exit within 2 seconds.",
+      "Couldn't stop “build”, “lint”, the terminal: The process didn't exit within 5 seconds.",
     );
     expect(shellOf(s.id)).toBeDefined();
     // A failed release hands out no handle, so its hold lifts with the reject.

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
@@ -26,6 +26,25 @@ import { toastError } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
 
+/** Why the dialog offers a force remove: a lock, or uncommitted changes. */
+type ForceNeed = { kind: "locked" | "changes"; lockReason: string };
+
+const FORCE_NOTE: Record<ForceNeed["kind"], (lockReason: string) => ReactNode> =
+  {
+    locked: (lockReason) => (
+      <>
+        This worktree is locked{lockReason ? ` (${lockReason})` : ""}. Removing
+        it forces it.
+      </>
+    ),
+    changes: () =>
+      "This worktree has uncommitted changes. Force-removing discards them.",
+  };
+
+// git's lock refusal, and the reason it quotes on that refusal's first line.
+const LOCK_REFUSAL = /locked working tree/i;
+const LOCK_REASON = /lock reason: ([^\r\n]*)/i;
+
 /**
  * Confirms removing a worktree's folder while keeping its branch. Escalates to a
  * force remove when git refuses a dirty or locked worktree. Shared by the
@@ -50,9 +69,16 @@ export function DeleteWorktreeDialog({
   // Both reset per target only because every mount site keys this dialog by the
   // target's path (WorktreesDialog, BranchSwitcher); an unkeyed third mount
   // would carry one worktree's force escalation and archive intent to the next.
-  // A locked worktree always needs --force; a dirty one reveals it on first try.
-  const [forceNeeded, setForceNeeded] = useState(worktree?.isLocked ?? false);
+  // A listed lock always needs --force; git's refusal reveals anything else, and
+  // once it has answered, its refusal names the reason (a lock added elsewhere
+  // reads locked, not dirty).
+  const [refused, setRefused] = useState<ForceNeed | null>(null);
   const [archiveAfter, setArchiveAfter] = useState(false);
+  const forceNeed: ForceNeed | null =
+    refused ??
+    (worktree?.isLocked
+      ? { kind: "locked", lockReason: worktree.lockReason }
+      : null);
   // The intent the running removal actually recorded, so a dialog re-opened
   // over one shows what it will do rather than this mount's fresh `false`.
   const inFlightArchive = useWorktreeRemovalStore((s) =>
@@ -76,7 +102,8 @@ export function DeleteWorktreeDialog({
   const branches = useBranches(repoPath);
   const alreadyArchived =
     branches.data?.find((b) => b.name === worktree?.branch)?.archived === true;
-  // The removal stops these first; the dialog is modal, so a line can only go.
+  // Read live: a stop that lands drops its line, and one that fails leaves the
+  // run running, so its line stays beside the Remove offered again.
   const running = useTaskRunStore(runningTaskRuns);
   const stoppedTasks = worktree
     ? runningTasksUnder(running, worktree.path)
@@ -94,10 +121,19 @@ export function DeleteWorktreeDialog({
       // git refuses a non-force remove of a dirty/locked worktree; surface
       // the escalation rather than failing silently. The path is stripped
       // first so a folder NAMED e.g. "locked-tools" can't turn every
-      // refusal into a force offer.
+      // refusal into a force offer. The lock reason is read from the unstripped
+      // message, since a reason may name the path.
       const reason = msg.replaceAll(worktree.path, "");
       if (!force && /force|modified|untracked|locked/i.test(reason)) {
-        setForceNeeded(true);
+        setRefused(
+          LOCK_REFUSAL.test(reason)
+            ? {
+                kind: "locked",
+                lockReason:
+                  LOCK_REASON.exec(msg)?.[1]?.trim() || worktree.lockReason,
+              }
+            : { kind: "changes", lockReason: "" },
+        );
       } else {
         toastError(e);
       }
@@ -188,16 +224,9 @@ export function DeleteWorktreeDialog({
             </label>
           ))}
 
-        {worktree?.isLocked && (
+        {forceNeed && (
           <p className="text-xs text-warning">
-            This worktree is locked
-            {worktree.lockReason ? ` (${worktree.lockReason})` : ""}. Removing
-            it forces it.
-          </p>
-        )}
-        {forceNeeded && !worktree?.isLocked && (
-          <p className="text-xs text-warning">
-            This worktree has uncommitted changes. Force-removing discards them.
+            {FORCE_NOTE[forceNeed.kind](forceNeed.lockReason)}
           </p>
         )}
         {removing && (
@@ -217,10 +246,10 @@ export function DeleteWorktreeDialog({
           <Button
             variant="destructive"
             disabled={removing}
-            onClick={() => doRemove(forceNeeded)}
+            onClick={() => doRemove(forceNeed !== null)}
           >
             {removing && <Spinner data-icon="inline-start" />}
-            {forceNeeded ? "Force remove" : "Remove"}
+            {forceNeed ? "Force remove" : "Remove"}
           </Button>
         </DialogFooter>
       </DialogContent>

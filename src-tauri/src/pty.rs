@@ -379,8 +379,9 @@ trait Teardown {
     fn cleanup(&mut self);
 }
 
-/// How long one close waits for its process tree to die.
-const PTY_CLOSE_BUDGET: Duration = Duration::from_secs(2);
+/// How long one close waits for its process tree to die. Windows' `taskkill
+/// /F /T` walk alone took 1.37-1.82 s (Windows 10 19045, 2026-12-06).
+const PTY_CLOSE_BUDGET: Duration = Duration::from_secs(5);
 /// How long closing every PTY at exit waits, in total.
 const PTY_CLOSE_ALL_BUDGET: Duration = Duration::from_secs(3);
 
@@ -3506,7 +3507,9 @@ mod tests {
                 run: None,
             },
         ];
-        let budget = PTY_CLOSE_BUDGET;
+        // The stuck root runs to the deadline, so the test's own budget bounds
+        // its run time.
+        let budget = Duration::from_secs(2);
         let outcomes = teardown_all(&mut handles, Instant::now() + budget, budget);
         assert_eq!(
             outcomes,
@@ -3994,7 +3997,7 @@ mod tests {
     fn a_missed_deadline_reads_as_plain_copy() {
         assert_eq!(
             AppError::from(CloseFailure::Deadline(PTY_CLOSE_BUDGET)).to_string(),
-            "The process didn't exit within 2 seconds."
+            "The process didn't exit within 5 seconds."
         );
     }
 

@@ -352,6 +352,77 @@ describe("DeleteWorktreeDialog names each task the removal stops", () => {
   });
 });
 
+describe("DeleteWorktreeDialog names the refusal git gave", () => {
+  const LOCKED_LINE = (reason: string) =>
+    `This worktree is locked${reason ? ` (${reason})` : ""}. Removing it forces it.`;
+  const DIRTY_LINE =
+    "This worktree has uncommitted changes. Force-removing discards them.";
+  // A folder whose name alone reads as git's lock refusal: the path strip
+  // keeps it from deciding the line.
+  const LOCK_NAMED = "C:/wt/locked working tree";
+  const lockRefusal = (reason: string | null) =>
+    reason === null
+      ? "fatal: cannot remove a locked working tree;\nuse 'remove -f -f' to override or unlock first"
+      : `fatal: cannot remove a locked working tree, lock reason: ${reason}\nuse 'remove -f -f' to override or unlock first`;
+  const dirtyRefusal = (path: string) =>
+    `fatal: '${path}' contains modified or untracked files, use --force to delete it`;
+
+  const CASES: [string, string, string, string][] = [
+    [
+      "a lock with git's reason",
+      WT,
+      lockRefusal("on a USB drive"),
+      LOCKED_LINE("on a USB drive"),
+    ],
+    ["a lock naming no reason", WT, lockRefusal(null), LOCKED_LINE("")],
+    ["a dirty tree", WT, dirtyRefusal(WT), DIRTY_LINE],
+    [
+      "a dirty tree in a folder named for a lock",
+      LOCK_NAMED,
+      dirtyRefusal(LOCK_NAMED),
+      DIRTY_LINE,
+    ],
+  ];
+
+  it.each(CASES)(
+    "%s on a worktree listed unlocked shows that refusal's line alone",
+    async (_name, path, refusal, line) => {
+      const user = userEvent.setup();
+      vi.mocked(removeWorktree).mockRejectedValueOnce(new Error(refusal));
+      renderWithClient(
+        <DeleteWorktreeDialog
+          repoPath={MAIN}
+          worktree={worktree(path)}
+          onClose={() => undefined}
+        />,
+      );
+      await user.click(await screen.findByRole("button", { name: "Remove" }));
+      expect(
+        await screen.findByRole("button", { name: "Force remove" }),
+      ).toBeInTheDocument();
+      expect(screen.getByText(line)).toBeInTheDocument();
+      const other = line === DIRTY_LINE ? /is locked/ : DIRTY_LINE;
+      expect(screen.queryByText(other)).toBeNull();
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
+
+  it("a worktree listed locked opens on the locked line and Force remove", async () => {
+    renderWithClient(
+      <DeleteWorktreeDialog
+        repoPath={MAIN}
+        worktree={{ ...worktree(WT), isLocked: true, lockReason: "in use" }}
+        onClose={() => undefined}
+      />,
+    );
+    expect(
+      await screen.findByRole("button", { name: "Force remove" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(LOCKED_LINE("in use"))).toBeInTheDocument();
+    expect(screen.queryByText(DIRTY_LINE)).toBeNull();
+  });
+});
+
 describe("PromoteWorktreeDialog names each task the promote stops", () => {
   it("shows its own sentence for a running task in the worktree", async () => {
     seed(run("build", WT), run("lint", `${WT}-2`));
