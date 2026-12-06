@@ -44,7 +44,8 @@ export interface OpenAiCompatiblePreset {
   id: string;
   label: string;
   baseUrl: string;
-  /** Fallback model ids when the live `/models` list is unavailable. */
+  /** Fallback model ids when the live `/models` list is unavailable. Picking the
+   *  preset selects the first, so it must be an id the service still serves. */
   models: string[];
   /** Where to get an API key, shown as a Settings hint. */
   keysUrl?: string;
@@ -127,8 +128,8 @@ export const ALL_PROVIDER_IDS = Object.keys(PROVIDER_LABELS) as AiProviderId[];
 export const GENERATION_PROVIDER_IDS = ALL_PROVIDER_IDS;
 
 /** A list's head is what `defaultModelForProvider` picks on a switch to a provider
- *  with no remembered model (codex/opencode exempt), as a preset's first model is
- *  when that preset is picked, so each must be an id the provider still serves. */
+ *  with no remembered model (codex/opencode exempt), so it must be an id the
+ *  provider still serves. */
 export const MODEL_SUGGESTIONS: Record<AiProviderId, string[]> = {
   anthropic: ["claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-8"],
   openai: ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"],
