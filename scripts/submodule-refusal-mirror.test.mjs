@@ -62,10 +62,10 @@ const PROBES = [
 const sameKeys = (object, keys) =>
   isDeepStrictEqual(Object.keys(object).sort(), [...keys].sort());
 
-/** The fixture as `{ name, path, reads, refusal }` rows. Exact keys at every
- *  level (the cases and paths in ROWS, `reads` and `refusal`, the four probes,
- *  one of `ok` / `err` per read), and each refusal null or a string `kind` and
- *  `message`; anything else throws. */
+/** The fixture as `{ name, path, reads, refusal }` rows. Exact keys for the
+ *  cases and paths in ROWS, `reads` and `refusal`, the four probes and one of
+ *  `ok` / `err` per read; a refusal is null or has a string `kind` and
+ *  `message` (its other keys meet the answer comparison); anything else throws. */
 function expectations(fixture) {
   if (!sameKeys(fixture, Object.keys(ROWS)))
     throw new Error(`fixture cases ${Object.keys(fixture)}`);

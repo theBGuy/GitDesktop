@@ -1001,9 +1001,10 @@ mod tests {
 
     /// The mirror fixture's only rewrites, per row so each row's tokens start over:
     /// `root`, the row's temp directory, becomes `<root>` in either slash spelling,
-    /// and each full commit id (a 40- or 64-hex run) becomes `<sha-N>` in first-seen
-    /// order, so equal ids stay equal. A temp-dir name left after that fails: it would
-    /// make the fixture machine-specific.
+    /// and each full commit id (a 40- or 64-hex run with no ASCII letter or digit on
+    /// either side) becomes `<sha-N>` in first-seen order, so equal ids stay equal.
+    /// A temp-dir name left after that fails: it would make the fixture
+    /// machine-specific.
     fn mirror_normalized(value: serde_json::Value, root: &Path) -> serde_json::Value {
         use serde_json::Value;
 
