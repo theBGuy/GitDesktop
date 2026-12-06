@@ -1033,7 +1033,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Integrated terminal in each session (host & container), kept running with its output across session and tab switches until the session ends",
+      "Integrated terminal in each session (host & container), kept running with its output across session, tab and repository switches until the session ends or GitDesktop quits or updates",
   },
   {
     group: "AI · agents & sessions",

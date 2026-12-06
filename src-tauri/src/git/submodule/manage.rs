@@ -872,6 +872,91 @@ mod tests {
         assert_eq!(git(&host, &["status", "--porcelain"]).await, "");
     }
 
+    /// The wire form of each refusal `certainSubmoduleRemoveAnswer` (sync.ts)
+    /// predicts, produced by the real remove path from real repositories and keyed
+    /// by case, then path. scripts/submodule-refusal-mirror.test.mjs runs the
+    /// frontend's prediction against the same fixture, so neither side drifts alone.
+    #[tokio::test]
+    async fn remove_refusals_match_the_frontend_mirror_fixture() {
+        async fn refusal(host: &str, path: &str) -> serde_json::Value {
+            let err = git_submodule_remove_core(
+                &AppState::default(),
+                host.to_string(),
+                path.to_string(),
+                false,
+                false,
+            )
+            .await
+            .expect_err("the remove must be refused");
+            serde_json::to_value(&err).expect("serialize the AppError")
+        }
+
+        // A real conflicted merge: unmerged entries AND a MERGE_HEAD, so the conflict
+        // text must win over the mid-op one.
+        let (_conflict_dir, conflict, _) = host_with_submodule("mirror-conflict").await;
+        let host_txt = Path::new(&conflict).join("host.txt");
+        git(&conflict, &["checkout", "-q", "-b", "side"]).await;
+        std::fs::write(&host_txt, "side\n").unwrap();
+        git(&conflict, &["commit", "-qam", "side"]).await;
+        git(&conflict, &["checkout", "-q", "main"]).await;
+        std::fs::write(&host_txt, "main\n").unwrap();
+        git(&conflict, &["commit", "-qam", "main"]).await;
+        let merge = run_git_raw(Some(&conflict), &["merge", "side"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(merge.code, 0, "the merge must stop on its conflict");
+        assert!(!git(&conflict, &["ls-files", "--unmerged"]).await.is_empty());
+
+        // A bare MERGE_HEAD is what `op_state` reads; nothing is unmerged.
+        let (_mid_op_dir, mid_op, _) = host_with_submodule("mirror-midop").await;
+        let head = git(&mid_op, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        std::fs::write(
+            Path::new(&mid_op).join(".git/MERGE_HEAD"),
+            format!("{head}\n"),
+        )
+        .unwrap();
+
+        let untracked_dir = temp("mirror-untracked");
+        let untracked = seed_repo(untracked_dir.path(), "host").await;
+        std::fs::write(
+            Path::new(&untracked).join(".gitmodules"),
+            "[core]\n\tjunk = 1\n",
+        )
+        .unwrap();
+
+        let (_unstaged_dir, unstaged, _) = host_with_submodule("mirror-unstaged").await;
+        let gitmodules = Path::new(&unstaged).join(".gitmodules");
+        let original = std::fs::read_to_string(&gitmodules).unwrap();
+        std::fs::write(&gitmodules, format!("{original}\n[core]\n\tjunk = 1\n")).unwrap();
+
+        // Two paths, so a refusal that spells a fixed path instead of `{path}` fails.
+        let plain_dir = temp("mirror-notsub");
+        let plain = seed_repo(plain_dir.path(), "host").await;
+
+        let actual = serde_json::json!({
+            "conflict": { "libs/dep": refusal(&conflict, "libs/dep").await },
+            "midOp": { "libs/dep": refusal(&mid_op, "libs/dep").await },
+            "untracked": { "libs/dep": refusal(&untracked, "libs/dep").await },
+            "unstaged": { "libs/dep": refusal(&unstaged, "libs/dep").await },
+            "notSubmodule": {
+                "libs/dep": refusal(&plain, "libs/dep").await,
+                "vendor/sdk": refusal(&plain, "vendor/sdk").await,
+            },
+        });
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("remove-refusal-cases.json"))
+                .expect("remove-refusal-cases.json parses");
+        assert!(
+            actual == expected,
+            "the remove refusals differ from remove-refusal-cases.json; if the backend \
+             change is intended, replace the file with:\n{}",
+            serde_json::to_string_pretty(&actual).unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn remove_deletes_module_data_when_requested() {
         let (_dir, host, _dep) = host_with_submodule("rm-data").await;

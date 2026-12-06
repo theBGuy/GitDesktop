@@ -6330,8 +6330,10 @@ mod tests {
 
     /// The prompt an interactive worker's shell draws (bash keeps an inherited
     /// `PS1` under `--norc`), so its input is typed only once the shell reads.
-    /// An inherited `PROMPT_COMMAND`, or `ENV` in POSIX mode, still runs before
-    /// that first prompt under `--norc`, so the worker drops both.
+    /// An inherited `PROMPT_COMMAND` runs before that prompt under `--norc`, as
+    /// can `ENV` on a bash that reads it there (5 in POSIX mode; Apple's 3.2
+    /// skips it), so the worker drops both, and points `INPUTRC` at /dev/null
+    /// since readline opens it first and a FIFO or slow file would block there.
     #[cfg(unix)]
     const WORKER_PROMPT: &str = "gd-worker-ready> ";
 
@@ -6345,10 +6347,12 @@ mod tests {
         String::from_utf8_lossy(tail).escape_debug().to_string()
     }
 
-    /// Runs `bash` with `args` in a fresh PTY, types `input` into it once an
-    /// interactive shell has drawn its prompt, and waits for the worker's
-    /// pid. The reader keeps draining, so the worker never blocks on output;
-    /// a wait that times out panics with what the PTY printed.
+    /// Runs `bash` with `args` in a fresh PTY, types `input` once an interactive
+    /// shell has drawn its prompt, and waits for the worker's pid. History
+    /// expansion is on by default there and bash 3.2 expands the `!"` the tests
+    /// type, so the worker starts with `+H` and drops `SHELLOPTS`, which could
+    /// switch it back on. The reader keeps draining, so the worker never blocks
+    /// on output; a wait that times out panics with what the PTY printed.
     #[cfg(unix)]
     fn pty_worker(args: &[&str], input: Option<&str>, walk: bool) -> PtyWorker {
         let pair = native_pty_system()
@@ -6362,9 +6366,12 @@ mod tests {
         let mut cmd = CommandBuilder::new("bash");
         cmd.args(args);
         if input.is_some() {
+            cmd.arg("+H");
             cmd.env("PS1", WORKER_PROMPT);
             cmd.env_remove("PROMPT_COMMAND");
             cmd.env_remove("ENV");
+            cmd.env_remove("SHELLOPTS");
+            cmd.env("INPUTRC", "/dev/null");
         }
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);

@@ -1203,9 +1203,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   repository's worktree; a path that isn't the worktree git registered (a
   subdirectory, a copied folder) reads doubt on every axis. Any doubt (a
   failed read, an unread axis, a lock whose reason the read can't name, a
-  pin it can't compare with the fresh list's HEAD) releases first and lets
-  git decide, and so does a Keep that will squash, since the squash can
-  leave the tree clean. A forced removal always releases first, but the
+  pin it can't compare with the fresh list's HEAD) releases first and runs
+  the removal, and so does a Keep that will squash, since the squash can
+  leave the tree clean. Git decides for a registered worktree (an unreadable
+  list counts as one); for a path git doesn't list, or lists only as
+  prunable, `remove_worktree`'s fallback deletes the folder itself
+  once git refuses. A forced removal always releases first, but the
   dialog offers one only for the refusals its classifier reads (dirty,
   locked), and git's submodule refusal is not among them. Every release
   first awaits the close of the terminals a previous page load left

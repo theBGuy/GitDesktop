@@ -1,0 +1,36 @@
+{
+  "conflict": {
+    "libs/dep": {
+      "kind": "invalidArgument",
+      "message": "invalid argument: Can't remove the submodule while a conflict is in progress — resolve the conflicts first."
+    }
+  },
+  "midOp": {
+    "libs/dep": {
+      "kind": "invalidArgument",
+      "message": "invalid argument: Can't remove the submodule while a merge, rebase, cherry-pick or revert is in progress — finish or abort it first."
+    }
+  },
+  "notSubmodule": {
+    "libs/dep": {
+      "kind": "invalidArgument",
+      "message": "invalid argument: not a submodule: libs/dep"
+    },
+    "vendor/sdk": {
+      "kind": "invalidArgument",
+      "message": "invalid argument: not a submodule: vendor/sdk"
+    }
+  },
+  "unstaged": {
+    "libs/dep": {
+      "kind": "invalidArgument",
+      "message": "invalid argument: Unstaged changes to .gitmodules — stage or discard them first."
+    }
+  },
+  "untracked": {
+    "libs/dep": {
+      "kind": "invalidArgument",
+      "message": "invalid argument: .gitmodules isn't tracked yet — stage it or remove it first."
+    }
+  }
+}

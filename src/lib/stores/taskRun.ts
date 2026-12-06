@@ -348,8 +348,8 @@ function focusIsHeld(): boolean {
  *  creates no run record. A start that waited on that close (`requestedTab`
  *  set) takes the tab and focus only while its folder is on screen (not under
  *  Settings), the repository tab is still the one it was asked from and
- *  `focusIsHeld` is false, all read now; otherwise
- *  it runs in the background, with no focus request armed.
+ *  `focusIsHeld` is false, all read now; otherwise it runs in the background,
+ *  with no focus request armed.
  *
  *  On Windows under `pnpm tauri dev` the in-app PTY can't spawn, so the run is
  *  handed to an external terminal instead (see {@link TASKS_USE_EXTERNAL_TERMINAL})
