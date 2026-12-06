@@ -3,7 +3,9 @@
 //! `set_recent_repos_menu` IPC contract is macOS-only.
 //! Our items carry no keyboard shortcuts: the app's hotkeys are rebindable in
 //! settings, while a menu shortcut is static and intercepts the chord before
-//! the webview, so it would both lie about and steal a rebound binding.
+//! the webview, so it would both lie about and steal a rebound binding. The one
+//! exception is Quit's Cmd+Q: it is the system's Quit chord, not an app hotkey,
+//! and no default app binding uses `mod+q`.
 // Off macOS only the command twin is live; the id table and its classifier stay
 // compiled (and unit-tested) on every host so the wire strings can't drift.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -35,6 +37,9 @@ const ID_NEW_REPO: &str = "gd-menu-new-repo";
 const ID_OPEN_REPO: &str = "gd-menu-open-repo";
 const ID_CLONE_REPO: &str = "gd-menu-clone-repo";
 const ID_SETTINGS: &str = "gd-menu-settings";
+/// Our own Quit, in place of the predefined one: that maps to `terminate:`,
+/// which tao gives no way to cancel, so it could never ask first.
+const ID_QUIT: &str = "gd-menu-quit";
 /// Recents items encode their repo path in the id, so a click needs no lookup
 /// table and can't read a stale row after a concurrent submenu rebuild.
 const ID_RECENT_PREFIX: &str = "gd-menu-recent:";
@@ -47,6 +52,8 @@ enum MenuTarget<'a> {
     OpenRecent(&'a str),
     /// Dispatch this frontend action id.
     Action(&'static str),
+    /// Quit through the tray's guarded request.
+    Quit,
     /// Not ours — leave it alone.
     Ignore,
 }
@@ -68,6 +75,7 @@ fn classify_menu_id(id: &str) -> MenuTarget<'_> {
         ID_OPEN_REPO => MenuTarget::Action("add-local-repository"),
         ID_CLONE_REPO => MenuTarget::Action("clone-repository"),
         ID_SETTINGS => MenuTarget::Action("open-settings"),
+        ID_QUIT => MenuTarget::Quit,
         _ => MenuTarget::Ignore,
     }
 }
@@ -121,7 +129,13 @@ fn build_menu(app: &AppHandle, recent: &Submenu<Wry>) -> tauri::Result<Menu<Wry>
             &PredefinedMenuItem::hide_others(app, None)?,
             &PredefinedMenuItem::show_all(app, None)?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::quit(app, None)?,
+            &MenuItem::with_id(
+                app,
+                ID_QUIT,
+                format!("Quit {}", pkg_info.name),
+                true,
+                Some("CmdOrCtrl+Q"),
+            )?,
         ],
     )?;
 
@@ -213,6 +227,10 @@ fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
     let (name, payload) = match classify_menu_id(event.id.as_ref()) {
         MenuTarget::OpenRecent(path) => ("app-menu-open-recent", path),
         MenuTarget::Action(action) => ("app-menu-action", action),
+        MenuTarget::Quit => {
+            crate::tray::request_quit(app);
+            return;
+        }
         MenuTarget::Ignore => return,
     };
     // Close-to-tray can leave the window hidden while the menu bar stays
@@ -308,6 +326,7 @@ mod tests {
         ] {
             assert_eq!(classify_menu_id(id), MenuTarget::Action(action), "id: {id}");
         }
+        assert_eq!(classify_menu_id("gd-menu-quit"), MenuTarget::Quit);
     }
 
     #[test]

@@ -17,7 +17,9 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { SubmodulesDialog } from "@/features/repository/SubmodulesDialog";
+import { submoduleFolder } from "@/features/terminal/session-shells";
 import {
+  gitSubmoduleChanges,
   gitSubmoduleCommits,
   gitSubmoduleFetch,
   gitSubmodulePickPlan,
@@ -41,6 +43,11 @@ import type {
 } from "@/lib/git/types";
 import { OFFLINE_WRITE_REASON } from "@/lib/offline-writes";
 import { useConfirm } from "@/lib/stores/confirm";
+import {
+  type ActiveRun,
+  taskFolderKey,
+  useTaskRunStore,
+} from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { useOnline } from "@/lib/use-online";
@@ -61,7 +68,19 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitSubmoduleSetCommit: vi.fn(),
   gitSubmoduleFetch: vi.fn(),
   gitSubmoduleRemove: vi.fn(),
+  gitSubmoduleChanges: vi.fn(),
   gitSubmoduleUpdate: vi.fn(),
+  // The remove's refusal prediction reads the status and the operation state:
+  // a clean tree with none in progress.
+  gitStatus: vi.fn(async () => ({ entries: [] })),
+  gitOpState: vi.fn(async () => ({
+    merging: false,
+    rebasing: false,
+    cherryPicking: false,
+    reverting: false,
+    editPaused: false,
+    rebaseStop: null,
+  })),
 }));
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
@@ -77,6 +96,16 @@ vi.mock("@/features/repository/useOpenRepoByPath", async (importOriginal) => ({
   useOpenRepoByPath: () => vi.fn(async () => true),
 }));
 vi.mock("@/lib/use-online", () => ({ useOnline: vi.fn(() => true) }));
+// The remove's real folder release waits on the page-load close-all.
+vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tauri/invoke")>();
+  return {
+    ...actual,
+    invoke: vi.fn((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "pty_close_all" ? Promise.resolve() : actual.invoke(cmd, args),
+    ),
+  };
+});
 
 // jsdom has no layout: listKeyboardNav scrolls the row it focuses.
 Element.prototype.scrollIntoView = vi.fn();
@@ -4137,6 +4166,28 @@ describe("removing", () => {
     ...over,
   });
 
+  // The remove's check-first read: a clean checkout, so the release runs.
+  beforeEach(() => {
+    vi.mocked(gitSubmoduleChanges).mockResolvedValue({
+      path: SUB,
+      staged: false,
+      checkout: "ok",
+      reason: null,
+      branch: "main",
+      detached: false,
+      head: "a".repeat(40),
+      fromSha: "a".repeat(40),
+      toSha: "a".repeat(40),
+      rangeKnown: true,
+      ahead: [],
+      aheadCount: 0,
+      behind: [],
+      behindCount: 0,
+      files: [],
+      filesTotal: 0,
+    });
+  });
+
   /** Opens Remove from the row's kebab, confirms the first prompt, and waits
    *  for the escalation prompt the refusal raises. */
   async function refusedAsUnreadable(list?: Submodule[]) {
@@ -4208,6 +4259,69 @@ describe("removing", () => {
     act(() => useConfirm.getState().answer(true));
     await waitFor(() => expect(gitSubmoduleRemove).toHaveBeenCalledTimes(2));
     expect(gitSubmoduleRemove).toHaveBeenLastCalledWith(REPO, SUB, true, false);
+  });
+
+  it("R5 the first prompt names each task running in the submodule, and only then", async () => {
+    const note =
+      "The removal is staged for you to commit. Its cached repository data under .git/modules is kept, so the submodule can be restored, unless you delete it here.";
+    const runIn = (folder: string): ActiveRun => ({
+      task: {
+        id: "t-build",
+        name: "build",
+        description: "",
+        interpreter: "bash",
+        source: { kind: "inline", body: "echo hi" },
+        args: "",
+        argDocs: [],
+        confirmBeforeRun: false,
+        scope: "global",
+        runConfirmedIn: [],
+      },
+      args: "",
+      token: 1,
+      status: "running",
+      code: null,
+      folder,
+      repoName: "sub",
+      startedAt: 0,
+      seen: true,
+    });
+    const firstPromptBody = async () => {
+      useConfirm.setState({ request: null, requestHold: null });
+      renderHarness();
+      const user = userEvent.setup();
+      await user.click(
+        await screen.findByRole("button", { name: `Actions for ${SUB}` }),
+      );
+      await user.click(
+        await screen.findByRole("menuitem", { name: "Remove…" }),
+      );
+      await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
+      const body = useConfirm.getState().request?.body;
+      const { container, unmount } = render(<p>{body}</p>);
+      const text = container.textContent;
+      unmount();
+      act(() => useConfirm.getState().answer(false));
+      await waitFor(() => expect(useConfirm.getState().request).toBeNull());
+      cleanup();
+      // With no task the body stays the plain sentence, not a fragment of it.
+      if (text === note) expect(body).toBe(note);
+      return text;
+    };
+    try {
+      const folder = submoduleFolder(REPO, SUB);
+      useTaskRunStore.setState({
+        runs: { [taskFolderKey(folder)]: runIn(folder) },
+      });
+      expect(await firstPromptBody()).toBe(
+        `${note} “build” is still running in this submodule. Removing the submodule stops it.`,
+      );
+      useTaskRunStore.setState(useTaskRunStore.getInitialState(), true);
+      expect(await firstPromptBody()).toBe(note);
+      expect(gitSubmoduleRemove).not.toHaveBeenCalled();
+    } finally {
+      useTaskRunStore.setState(useTaskRunStore.getInitialState(), true);
+    }
   });
 });
 

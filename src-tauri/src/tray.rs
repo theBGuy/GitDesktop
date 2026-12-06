@@ -138,11 +138,11 @@ fn exit_now(app: &AppHandle) {
     app.exit(0);
 }
 
-/// Quits, unless the frontend holds writes parked offline: those live only in
-/// the webview's memory, so the request shows the window and asks there instead
-/// (the rule is [`crate::state::quit_decision`]). Returns whether the app is
-/// exiting.
-fn request_quit(app: &AppHandle) -> bool {
+/// Quits, unless the frontend holds writes parked offline (they live only in the
+/// webview's memory) or a running task (a quit kills it): then the request shows
+/// the window and asks there instead (the rule is
+/// [`crate::state::quit_decision`]). Returns whether the app is exiting.
+pub(crate) fn request_quit(app: &AppHandle) -> bool {
     match app.state::<AppState>().begin_quit(monotonic_ms()) {
         QuitDecision::Exit => {
             exit_now(app);
@@ -217,6 +217,14 @@ pub fn set_close_to_tray(state: State<AppState>, enabled: bool) {
 #[tauri::command]
 pub async fn set_parked_writes(state: State<'_, AppState>, parked: bool) -> AppResult<()> {
     state.set_parked_writes(parked);
+    Ok(())
+}
+
+/// Mirrors whether the frontend has a task run still running, which the quit
+/// paths read before exiting.
+#[tauri::command]
+pub async fn set_running_tasks(state: State<'_, AppState>, running: bool) -> AppResult<()> {
+    state.set_running_tasks(running);
     Ok(())
 }
 

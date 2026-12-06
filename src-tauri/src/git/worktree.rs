@@ -15,8 +15,9 @@ use crate::git::branches::{
 };
 use crate::git::runner::{
     acquire_repo_lock, acquire_repo_lock_unbounded, config_lock_busy, is_config_lock_contention,
-    run_git, run_git_raw, run_git_raw_input, run_git_worktree_admin, try_acquire_repo_lock,
-    with_config_write_lock, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    run_git, run_git_raw, run_git_raw_env, run_git_raw_input, run_git_worktree_admin,
+    try_acquire_repo_lock, with_config_write_lock, GitOutput, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT,
+    WORKTREE_OP_TIMEOUT,
 };
 use crate::state::AppState;
 
@@ -780,6 +781,382 @@ pub(crate) async fn remove_worktree(
         branch_upstream,
         tip_moved: None,
     })
+}
+
+/// Which of git's own unforced `git worktree remove` refusals hold for a linked
+/// worktree, one axis each. `None` means that axis couldn't be read, which callers
+/// treat as doubt: a refusal is certain only when some axis is `Some(true)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeRemoveRefusal {
+    /// The worktree's admin dir holds a `locked` file.
+    pub locked: Option<bool>,
+    /// What git prints after "lock reason: " ("" for a lock without one); `None` when
+    /// unlocked, or when the reason couldn't be read or git's words for it named.
+    pub lock_reason: Option<String>,
+    /// `git status --porcelain --ignore-submodules=none` printed anything.
+    pub dirty: Option<bool>,
+    /// The admin dir holds a `modules` directory, or an index gitlink's checkout has a
+    /// `.git` that resolves.
+    pub submodules: Option<bool>,
+}
+
+/// Reads [`WorktreeRemoveRefusal`] for the linked worktree at `path`, which must be a
+/// worktree of the repository at `repo_path`.
+#[tauri::command]
+pub async fn git_worktree_remove_refusal(
+    repo_path: String,
+    path: String,
+) -> AppResult<WorktreeRemoveRefusal> {
+    worktree_remove_refusal(&repo_path, &path).await
+}
+
+/// The body of `git_worktree_remove_refusal`: git 2.51.1's `remove_worktree` checks
+/// (builtin/worktree.c) except `validate_worktree`, whose refusal reads here as doubt.
+/// Lock-free reads only (no repo lock, no prune; the runner's GIT_OPTIONAL_LOCKS=0
+/// keeps status from writing the index), run one after another so the command's future
+/// stays small. Errs when `path` is not inside a linked worktree, or is one of another
+/// repository than `repo_path`'s: the removal would run against that repository. A
+/// `path` that isn't the registered worktree itself reads doubt on every axis.
+pub(crate) async fn worktree_remove_refusal(
+    repo_path: &str,
+    path: &str,
+) -> AppResult<WorktreeRemoveRefusal> {
+    let dirs = read_worktree_dirs(path).await?;
+    // A main worktree, or a submodule checkout: git dies on the main one too.
+    if normalize_wt_path(&dirs.admin) == normalize_wt_path(&dirs.common) {
+        return Err(AppError::InvalidArgument(format!(
+            "not a linked worktree: {path}"
+        )));
+    }
+    let repo_common = read_common_dir(repo_path).await?;
+    if normalize_wt_path(&dirs.common) != normalize_wt_path(&repo_common) {
+        return Err(AppError::InvalidArgument(format!(
+            "{path} is not a worktree of {repo_path}"
+        )));
+    }
+    let admin = Path::new(&dirs.admin);
+    // git removes only the worktree `gitdir` registers, and reads both index axes there,
+    // never at a per-worktree `core.worktree`. Any other `path` (a subdirectory, or a copy
+    // whose `.git` names this admin dir) is doubt on every axis: git refuses it as no
+    // worktree, and `remove_worktree`'s fallback, comparing paths as this does
+    // (`worktree_is_registered`), then deletes the folder.
+    let wt = match registered_path(admin) {
+        Some(wt) if canonical_wt_path(&wt) == canonical_wt_path(path) => wt,
+        _ => {
+            return Ok(WorktreeRemoveRefusal {
+                locked: None,
+                lock_reason: None,
+                dirty: None,
+                submodules: None,
+            })
+        }
+    };
+    // git's `file_exists` is an lstat; its reason read follows a symlink.
+    let lock_file = admin.join("locked");
+    let (locked, lock_reason) = match std::fs::symlink_metadata(&lock_file) {
+        Ok(_) => (
+            Some(true),
+            read_lock_file(&lock_file).and_then(|raw| printed_lock_reason(&raw)),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Some(false), None),
+        Err(_) => (None, None),
+    };
+    // `check_clean_worktree` (builtin/worktree.c, v2.51.1) runs its status child with
+    // GIT_DIR=<wt>/.git and GIT_WORK_TREE=<wt>, in <wt>, in git's own environment.
+    let git_dir = format!("{wt}/.git");
+    let env = [
+        ("GIT_DIR", git_dir.as_str()),
+        ("GIT_WORK_TREE", wt.as_str()),
+    ];
+    let submodules = submodules_axis(admin, &wt, &env).await;
+    // No `--untracked-files`: git's own check honors `status.showUntrackedFiles`.
+    let status = run_git_raw_env(
+        Some(&wt),
+        &["status", "--porcelain", "--ignore-submodules=none"],
+        &env,
+        DEFAULT_TIMEOUT,
+    )
+    .await;
+    Ok(WorktreeRemoveRefusal {
+        locked,
+        lock_reason,
+        dirty: dirty_axis(&status),
+        submodules,
+    })
+}
+
+/// The longest reason git 2.51.1 prints whole: `vreportf` (usage.c) formats into a
+/// 4096-byte buffer, and "fatal: ", the refusal's other 97 bytes and its newline fill
+/// the rest.
+const MAX_PRINTED_LOCK_REASON: usize = 3991;
+
+/// The longest `locked` file the reason read takes: the longest printed reason plus
+/// the newline `worktree lock --reason` appends.
+const MAX_LOCK_FILE: u64 = MAX_PRINTED_LOCK_REASON as u64 + 1;
+
+/// The `locked` file's bytes, or `None` (doubt) unless the opened handle is a regular
+/// file of at most [`MAX_LOCK_FILE`] bytes; the read stops one byte past it. Unix opens
+/// with `O_NONBLOCK`, because a FIFO's open otherwise waits for a writer (it doesn't
+/// change regular-file reads).
+fn read_lock_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags: libc::c_int = libc::O_NONBLOCK;
+        options.custom_flags(flags);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_LOCK_FILE {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCK_FILE + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_LOCK_FILE).then_some(bytes)
+}
+
+/// What git 2.51.1's refusal prints after "lock reason: " for a `locked` file holding
+/// `raw`: `worktree_lock_reason` trims space, tab, CR and LF from both ends and the
+/// message stops at a NUL; `vreportf` prints every other control byte but tab and LF
+/// as `?`. `None` when git would cut the message, or the bytes aren't UTF-8.
+fn printed_lock_reason(raw: &[u8]) -> Option<String> {
+    let is_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let start = raw.iter().position(|b| !is_space(b)).unwrap_or(raw.len());
+    let end = raw
+        .iter()
+        .rposition(|b| !is_space(b))
+        .map_or(start, |i| i + 1);
+    let reason = raw[start..end]
+        .split(|b| *b == 0)
+        .next()
+        .unwrap_or_default();
+    if reason.len() > MAX_PRINTED_LOCK_REASON {
+        return None;
+    }
+    let printed = reason
+        .iter()
+        .map(|&b| match b {
+            b'\t' | b'\n' => b,
+            0..=0x1f | 0x7f => b'?',
+            _ => b,
+        })
+        .collect();
+    String::from_utf8(printed).ok()
+}
+
+/// A worktree's own admin dir and its repository's common dir, absolute.
+#[derive(Debug, PartialEq, Eq)]
+struct WorktreeDirs {
+    admin: String,
+    common: String,
+}
+
+/// [`WorktreeDirs`] from one `rev-parse` in `path`.
+async fn read_worktree_dirs(path: &str) -> AppResult<WorktreeDirs> {
+    let out = run_git(
+        Some(path),
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    std::str::from_utf8(&out.stdout)
+        .ok()
+        .and_then(parse_worktree_dirs)
+        .ok_or_else(|| {
+            AppError::InvalidArgument(format!("couldn't read the worktree's git folders: {path}"))
+        })
+}
+
+/// The absolute common dir of the repository at `repo_path`.
+async fn read_common_dir(repo_path: &str) -> AppResult<String> {
+    let out = run_git(
+        Some(repo_path),
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    std::str::from_utf8(&out.stdout)
+        .ok()
+        .and_then(|text| match parse_git_lines(text).as_slice() {
+            [common] if !common.is_empty() => Some(common.to_string()),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            AppError::InvalidArgument(format!(
+                "couldn't read the repository's git folder: {repo_path}"
+            ))
+        })
+}
+
+/// `rev-parse` output split into lines, line endings only trimmed: a trailing space
+/// can be part of a folder name.
+fn parse_git_lines(text: &str) -> Vec<&str> {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect()
+}
+
+/// [`read_worktree_dirs`]'s two lines, in argument order; an empty, missing or extra
+/// line is `None` (git prints a path's newline unescaped).
+fn parse_worktree_dirs(text: &str) -> Option<WorktreeDirs> {
+    match parse_git_lines(text).as_slice() {
+        [admin, common] if !admin.is_empty() && !common.is_empty() => Some(WorktreeDirs {
+            admin: admin.to_string(),
+            common: common.to_string(),
+        }),
+        _ => None,
+    }
+}
+
+/// The worktree path git itself removes, read from `<admin>/gitdir` the way
+/// `get_linked_worktree` (worktree.c, v2.51.1) does: trailing whitespace trimmed, one
+/// `/.git` suffix stripped, a relative path resolved against the admin dir. `None` when
+/// the file can't be read or names nothing, where git finds no worktree to remove.
+fn registered_path(admin: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(admin.join("gitdir")).ok()?;
+    let recorded = registered_path_text(&text)?;
+    if git_path_is_absolute(recorded) {
+        return Some(recorded.to_string());
+    }
+    let joined = format!("{}/{recorded}", admin.to_string_lossy());
+    let resolved = dunce::canonicalize(joined).ok()?;
+    Some(strip_verbatim(&resolved.to_string_lossy()))
+}
+
+/// [`registered_path`]'s text step: `strbuf_rtrim` (git's `isspace`: space, tab,
+/// LF, CR) then `strbuf_strip_suffix("/.git")`. `None` when nothing is left.
+fn registered_path_text(text: &str) -> Option<&str> {
+    let trimmed = text.trim_end_matches([' ', '\t', '\n', '\r']);
+    let path = trimmed.strip_suffix("/.git").unwrap_or(trimmed);
+    (!path.is_empty()).then_some(path)
+}
+
+/// git's `is_absolute_path`: a leading separator, or on Windows a drive letter and colon.
+fn git_path_is_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let dos_drive =
+        cfg!(windows) && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    path.starts_with('/') || (cfg!(windows) && path.starts_with('\\')) || dos_drive
+}
+
+/// The dirty axis from git's own status argv. git's check refuses on the first byte
+/// its child prints, before it reads the exit status, so any output is a refusal
+/// whatever the exit; silence is clean only from a run that exited 0.
+fn dirty_axis(out: &AppResult<GitOutput>) -> Option<bool> {
+    match out {
+        Ok(out) if !out.stdout.is_empty() => Some(true),
+        Ok(out) if out.code == 0 => Some(false),
+        _ => None,
+    }
+}
+
+/// git's `validate_no_submodules`: a `modules` directory under the admin dir, else an
+/// index gitlink whose checkout's `.git` resolves (`is_submodule_populated_gently`).
+/// Only a resolved `.git` establishes this refusal; one that is there but resolves
+/// nothing is doubt, never `Some(false)`, since this read can't tell what git's later
+/// checks make of it. `wt` is the registered worktree and `env` the status child's; the
+/// listing adds GIT_INDEX_FILE, since git reads `<admin>/index` whatever the environment
+/// names.
+async fn submodules_axis(admin: &Path, wt: &str, env: &[(&str, &str)]) -> Option<bool> {
+    let mut doubt = false;
+    // `metadata` follows links, as git's `is_directory` does.
+    match std::fs::metadata(admin.join("modules")) {
+        Ok(meta) if meta.is_dir() => return Some(true),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => doubt = true,
+    }
+    let index = admin.join("index").to_string_lossy().into_owned();
+    let mut list_env = env.to_vec();
+    list_env.push(("GIT_INDEX_FILE", index.as_str()));
+    let listed = run_git_raw_env(
+        Some(wt),
+        &["ls-files", "--stage", "-z"],
+        &list_env,
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()
+    .filter(|out| out.code == 0)?;
+    for name in gitlink_names(&listed.stdout)? {
+        // A name with no `&str` spelling can't be probed through the runner.
+        let Ok(name) = std::str::from_utf8(name) else {
+            doubt = true;
+            continue;
+        };
+        let folder = format!("{wt}/{name}");
+        match std::fs::symlink_metadata(Path::new(&folder).join(".git")) {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue
+            }
+            Err(_) => {
+                doubt = true;
+                continue;
+            }
+        }
+        if gitlink_checkout_resolves(&folder).await {
+            return Some(true);
+        }
+        doubt = true;
+    }
+    (!doubt).then_some(false)
+}
+
+/// The gitlink names in `ls-files --stage -z` output (mode `160000`, any stage; a
+/// conflicted gitlink's stages collapse to one name). `None` for a record that isn't
+/// `<meta>\t<name>`.
+fn gitlink_names(listing: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut names: Vec<&[u8]> = Vec::new();
+    for record in listing.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let tab = record.iter().position(|&b| b == b'\t')?;
+        let (meta, name) = (&record[..tab], &record[tab + 1..]);
+        if meta.starts_with(b"160000 ") && names.last() != Some(&name) {
+            names.push(name);
+        }
+    }
+    Some(names)
+}
+
+/// Whether the gitlink checkout at `folder` has a `.git` that resolves to a git dir.
+/// The ceiling at the folder's parent keeps discovery from walking up to a repository
+/// above it, which leaves `.git`'s own answer plus the folder itself read as a git
+/// dir, and comparing the printed dir with the folder excludes the latter.
+async fn gitlink_checkout_resolves(folder: &str) -> bool {
+    let ceiling = Path::new(folder)
+        .parent()
+        .map(|parent| parent.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let env = [("GIT_CEILING_DIRECTORIES", ceiling.as_str())];
+    let args = ["rev-parse", "--absolute-git-dir"];
+    match run_git_raw_env(Some(folder), &args, &env, DEFAULT_TIMEOUT).await {
+        Ok(out) if out.code == 0 => {
+            let Ok(text) = std::str::from_utf8(&out.stdout) else {
+                return false;
+            };
+            let dir = text.strip_suffix('\n').unwrap_or(text);
+            let dir = dir.strip_suffix('\r').unwrap_or(dir);
+            !dir.is_empty()
+                && !dir.contains('\n')
+                && normalize_wt_path(dir) != normalize_wt_path(folder)
+        }
+        _ => false,
+    }
 }
 
 /// What [`delete_branch_if_unmoved`] removed: the tip it deleted at, with the Keep local
@@ -6281,5 +6658,557 @@ detached
             ),
             "Couldn't check whether a branch named mine already exists — try again."
         );
+    }
+
+    fn refusal(
+        locked: Option<bool>,
+        dirty: Option<bool>,
+        submodules: Option<bool>,
+    ) -> WorktreeRemoveRefusal {
+        WorktreeRemoveRefusal {
+            locked,
+            lock_reason: None,
+            dirty,
+            submodules,
+        }
+    }
+
+    /// A lock read with `reason` and both index axes clean.
+    fn locked_with(reason: &str) -> WorktreeRemoveRefusal {
+        WorktreeRemoveRefusal {
+            lock_reason: Some(reason.to_owned()),
+            ..refusal(T, F, F)
+        }
+    }
+
+    /// A repo with a linked worktree on branch `marker`, in a folder whose name holds a
+    /// space. Returns (guard, repo, worktree path).
+    async fn refusal_fixture(marker: &str) -> (tempfile::TempDir, String, String) {
+        let (base, repo) = setup_repo(marker).await;
+        let wt = base.path().join("wt dir").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "-b", marker, &wt, "HEAD"]).await;
+        (base, repo, wt)
+    }
+
+    /// The oracle: git's own unforced removal, never the app's `remove_worktree`, whose
+    /// fallback finishes a removal git left half-done. Returns git's exit code.
+    async fn git_remove_exit(repo: &str, wt: &str) -> i32 {
+        run_git_raw(Some(repo), &["worktree", "remove", wt], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap()
+            .code
+    }
+
+    /// Reads the refusal, asserts all three axes, then runs the oracle: a `Some(true)`
+    /// axis must be a refusal and all-`Some(false)` a removal. Returns the oracle's code.
+    async fn assert_refusal(repo: &str, wt: &str, want: WorktreeRemoveRefusal) -> i32 {
+        let got = worktree_remove_refusal(repo, wt)
+            .await
+            .expect("a linked worktree");
+        assert_eq!(got, want, "axes for {wt}");
+        let code = git_remove_exit(repo, wt).await;
+        let axes = [want.locked, want.dirty, want.submodules];
+        if axes.contains(&Some(true)) {
+            assert_ne!(code, 0, "git removed a worktree read as refused");
+        } else if axes.iter().all(|a| *a == Some(false)) {
+            assert_eq!(code, 0, "git refused a worktree read as removable");
+        }
+        code
+    }
+
+    async fn admin_dir(wt: &str) -> PathBuf {
+        let out = run(wt, &["rev-parse", "--absolute-git-dir"]).await;
+        PathBuf::from(out.trim_end_matches(['\r', '\n']))
+    }
+
+    /// Commits a gitlink at `name` in the worktree, pointing at the repo's seed commit.
+    async fn commit_gitlink(repo: &str, wt: &str, name: &str) {
+        let sha = run(repo, &["rev-parse", "HEAD"]).await;
+        let sha = sha.trim_end_matches(['\r', '\n']);
+        let cacheinfo = format!("160000,{sha},{name}");
+        run(wt, &["update-index", "--add", "--cacheinfo", &cacheinfo]).await;
+        run(wt, &["commit", "-qm", "gitlink"]).await;
+    }
+
+    /// A repository with one commit at `dir`, never added to anything.
+    async fn nested_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+        run(&dir_s, &["init", "-q", "-b", "main"]).await;
+        run(&dir_s, &["config", "user.email", "t@t.local"]).await;
+        run(&dir_s, &["config", "user.name", "T"]).await;
+        std::fs::write(dir.join("s.txt"), "s\n").unwrap();
+        run(&dir_s, &["add", "-A"]).await;
+        run(&dir_s, &["commit", "-qm", "nested"]).await;
+    }
+
+    const F: Option<bool> = Some(false);
+    const T: Option<bool> = Some(true);
+
+    #[tokio::test]
+    async fn refusal_clean_worktree_reads_removable() {
+        let (_base, repo, wt) = refusal_fixture("refusal-clean").await;
+        assert_refusal(&repo, &wt, refusal(F, F, F)).await;
+    }
+
+    #[tokio::test]
+    async fn refusal_lock_reads_locked_and_unlock_clears_it() {
+        let (_base, repo, wt) = refusal_fixture("refusal-lock").await;
+        run(&repo, &["worktree", "lock", &wt]).await;
+        assert_refusal(&repo, &wt, locked_with("")).await;
+        run(&repo, &["worktree", "unlock", &wt]).await;
+        assert_refusal(&repo, &wt, refusal(F, F, F)).await;
+    }
+
+    /// git's own unforced refusal of a locked worktree: the text the frontend
+    /// rebuilds from `lock_reason`, with git's `;` form for an empty reason. The runner
+    /// hands stderr over without git's final newline.
+    async fn assert_lock_refusal_text(repo: &str, wt: &str, reason: &str) {
+        let out = run_git_raw(Some(repo), &["worktree", "remove", wt], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_ne!(out.code, 0, "git removed a locked worktree");
+        let advice = "use 'remove -f -f' to override or unlock first";
+        let want = if reason.is_empty() {
+            format!("fatal: cannot remove a locked working tree;\n{advice}")
+        } else {
+            format!("fatal: cannot remove a locked working tree, lock reason: {reason}\n{advice}")
+        };
+        assert_eq!(out.stderr, want, "git's refusal for {reason:?}");
+    }
+
+    /// The read's reason, per shape `worktree lock --reason` writes, is exactly what
+    /// git's refusal prints after "lock reason: ".
+    #[tokio::test]
+    async fn refusal_lock_reason_is_what_git_prints_for_each_reason_shape() {
+        let (_base, repo, wt) = refusal_fixture("refusal-lock-reasons").await;
+        for (given, read) in [
+            ("on a usb drive", "on a usb drive"),
+            ("line one\nline two", "line one\nline two"),
+            ("trailing newline\n", "trailing newline"),
+            ("", ""),
+        ] {
+            run(&repo, &["worktree", "lock", "--reason", given, &wt]).await;
+            let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
+            assert_eq!(got, locked_with(read), "read for {given:?}");
+            assert_lock_refusal_text(&repo, &wt, read).await;
+            run(&repo, &["worktree", "unlock", &wt]).await;
+        }
+    }
+
+    /// A `locked` file written by hand: git trims, stops at a NUL and prints control
+    /// bytes as `?`, and the read names the same text; where git's words can't be
+    /// named (a cut message, bytes that aren't UTF-8, a file git can't read) the
+    /// reason is doubt while the lock stays certain.
+    #[tokio::test]
+    async fn refusal_lock_reason_follows_git_for_hand_written_lock_files() {
+        let (_base, repo, wt) = refusal_fixture("refusal-lock-raw").await;
+        let lock_file = admin_dir(&wt).await.join("locked");
+        let longest = "x".repeat(MAX_PRINTED_LOCK_REASON);
+        let printed: [(&[u8], &str); 5] = [
+            (b"  padded \t\r\n\n", "padded"),
+            (b"crlf\r\nlines\r\n", "crlf?\nlines"),
+            (b"\x0bvt\x0c tab\tdel\x7f", "?vt? tab\tdel?"),
+            (b"ab \0cd  ", "ab "),
+            (longest.as_bytes(), &longest),
+        ];
+        for (raw, read) in printed {
+            std::fs::write(&lock_file, raw).unwrap();
+            let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
+            assert_eq!(got, locked_with(read), "read for {raw:?}");
+            assert_lock_refusal_text(&repo, &wt, read).await;
+        }
+        let too_long = "x".repeat(MAX_PRINTED_LOCK_REASON + 1);
+        for raw in [too_long.as_bytes(), b"f\xffg"] {
+            std::fs::write(&lock_file, raw).unwrap();
+            let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
+            assert_eq!(got, refusal(T, F, F), "doubt for {:?}", &raw[..3]);
+            assert_ne!(git_remove_exit(&repo, &wt).await, 0);
+        }
+        std::fs::remove_file(&lock_file).unwrap();
+        std::fs::create_dir(&lock_file).unwrap();
+        let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
+        assert_eq!(got, refusal(T, F, F), "a `locked` folder");
+        assert_ne!(git_remove_exit(&repo, &wt).await, 0);
+    }
+
+    /// The reason read stops one byte past what `worktree lock --reason` writes for the
+    /// longest reason git prints whole: past it the reason is doubt, even where git
+    /// would trim the rest away.
+    #[tokio::test]
+    async fn refusal_lock_reason_read_is_bounded() {
+        let (_base, repo, wt) = refusal_fixture("refusal-lock-bounded").await;
+        let lock_file = admin_dir(&wt).await.join("locked");
+        let longest = "x".repeat(MAX_PRINTED_LOCK_REASON);
+        std::fs::write(&lock_file, format!("{longest}\n")).unwrap();
+        let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
+        assert_eq!(got, locked_with(&longest), "the longest `--reason` file");
+        assert_lock_refusal_text(&repo, &wt, &longest).await;
+        for raw in [
+            format!("{longest}\n\n"),
+            format!("short{}", " ".repeat(1 << 20)),
+        ] {
+            std::fs::write(&lock_file, &raw).unwrap();
+            let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
+            assert_eq!(got, refusal(T, F, F), "doubt for {} bytes", raw.len());
+            assert_ne!(git_remove_exit(&repo, &wt).await, 0);
+        }
+    }
+
+    /// A `locked` FIFO with no writer: the read never opens it to wait, and the reason
+    /// is doubt. It runs on its own thread and runtime, failed past a bound, since a
+    /// blocking open would stall the runtime any timer would need. git's own refusal
+    /// blocks on the same file, so no oracle runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refusal_lock_reason_never_waits_on_a_fifo() {
+        let (_base, repo, wt) = refusal_fixture("refusal-lock-fifo").await;
+        let lock_file = admin_dir(&wt).await.join("locked");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&lock_file)
+            .status();
+        assert!(made.is_ok_and(|s| s.success()), "mkfifo");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = tx.send(rt.block_on(worktree_remove_refusal(&repo, &wt)));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the read must not wait on a FIFO")
+            .unwrap();
+        assert_eq!(got, refusal(T, F, F));
+    }
+
+    #[tokio::test]
+    async fn refusal_tracked_modification_reads_dirty() {
+        let (_base, repo, wt) = refusal_fixture("refusal-modified").await;
+        std::fs::write(Path::new(&wt).join("a.txt"), "changed\n").unwrap();
+        assert_refusal(&repo, &wt, refusal(F, T, F)).await;
+    }
+
+    #[tokio::test]
+    async fn refusal_staged_only_change_reads_dirty() {
+        let (_base, repo, wt) = refusal_fixture("refusal-staged").await;
+        std::fs::write(Path::new(&wt).join("a.txt"), "staged\n").unwrap();
+        run(&wt, &["add", "a.txt"]).await;
+        let status = run(&wt, &["status", "--porcelain"]).await;
+        assert_eq!(status, "M  a.txt\n", "the change is staged only");
+        assert_refusal(&repo, &wt, refusal(F, T, F)).await;
+    }
+
+    #[tokio::test]
+    async fn refusal_untracked_file_reads_dirty_by_default() {
+        let (_base, repo, wt) = refusal_fixture("refusal-untracked").await;
+        std::fs::write(Path::new(&wt).join("new.txt"), "new\n").unwrap();
+        assert_refusal(&repo, &wt, refusal(F, T, F)).await;
+    }
+
+    /// git's check honors `status.showUntrackedFiles`, so neither may this read.
+    #[tokio::test]
+    async fn refusal_untracked_file_follows_show_untracked_files_config() {
+        let (_base, repo, wt) = refusal_fixture("refusal-untracked-no").await;
+        run(&repo, &["config", "status.showUntrackedFiles", "no"]).await;
+        std::fs::write(Path::new(&wt).join("new.txt"), "new\n").unwrap();
+        assert_refusal(&repo, &wt, refusal(F, F, F)).await;
+    }
+
+    #[tokio::test]
+    async fn refusal_ignored_file_reads_clean() {
+        let (_base, repo, wt) = refusal_fixture("refusal-ignored").await;
+        std::fs::write(Path::new(&wt).join(".gitignore"), "ignored.txt\n").unwrap();
+        run(&wt, &["add", ".gitignore"]).await;
+        run(&wt, &["commit", "-qm", "ignore"]).await;
+        std::fs::write(Path::new(&wt).join("ignored.txt"), "x\n").unwrap();
+        assert_refusal(&repo, &wt, refusal(F, F, F)).await;
+    }
+
+    #[tokio::test]
+    async fn refusal_populated_submodule_reads_submodules() {
+        let (_base, repo, wt) = refusal_fixture("refusal-populated").await;
+        nested_repo(&Path::new(&wt).join("sub")).await;
+        run(&wt, &["add", "sub"]).await;
+        run(&wt, &["commit", "-qm", "sub"]).await;
+        assert_refusal(&repo, &wt, refusal(F, F, T)).await;
+    }
+
+    #[tokio::test]
+    async fn refusal_leftover_modules_dir_reads_submodules() {
+        let (_base, repo, wt) = refusal_fixture("refusal-modules").await;
+        std::fs::create_dir(admin_dir(&wt).await.join("modules")).unwrap();
+        assert_refusal(&repo, &wt, refusal(F, F, T)).await;
+    }
+
+    /// A gitlink with no `.git` in its folder is no candidate, so it costs no probe.
+    #[tokio::test]
+    async fn refusal_unpopulated_gitlink_reads_removable() {
+        let (_base, repo, wt) = refusal_fixture("refusal-unpopulated").await;
+        commit_gitlink(&repo, &wt, "sub").await;
+        std::fs::create_dir(Path::new(&wt).join("sub")).unwrap();
+        assert_refusal(&repo, &wt, refusal(F, F, F)).await;
+    }
+
+    /// A `.git` that resolves nothing is doubt, not a submodule: git doesn't count it.
+    /// git's removal still refuses, on its status child's failure.
+    #[tokio::test]
+    async fn refusal_gitfile_to_a_missing_dir_reads_doubt() {
+        let (_base, repo, wt) = refusal_fixture("refusal-broken-gitfile").await;
+        commit_gitlink(&repo, &wt, "sub").await;
+        std::fs::create_dir(Path::new(&wt).join("sub")).unwrap();
+        std::fs::write(Path::new(&wt).join("sub/.git"), "gitdir: ../missing\n").unwrap();
+        let code = assert_refusal(&repo, &wt, refusal(F, None, None)).await;
+        assert_ne!(code, 0, "git refuses on its status child's failure");
+    }
+
+    #[tokio::test]
+    async fn refusal_unreadable_index_reads_doubt_on_index_axes() {
+        let (_base, repo, wt) = refusal_fixture("refusal-bad-index").await;
+        std::fs::write(admin_dir(&wt).await.join("index"), "not an index").unwrap();
+        let got = worktree_remove_refusal(&repo, &wt)
+            .await
+            .expect("still a linked worktree");
+        assert_eq!(got, refusal(F, None, None));
+    }
+
+    #[tokio::test]
+    async fn refusal_errs_outside_a_linked_worktree() {
+        let (base, repo, _wt) = refusal_fixture("refusal-not-linked").await;
+        match worktree_remove_refusal(&repo, &repo).await {
+            Err(AppError::InvalidArgument(msg)) => {
+                assert!(msg.starts_with("not a linked worktree: "), "{msg}")
+            }
+            other => panic!("main worktree: {other:?}"),
+        }
+        let plain = base.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let plain = plain.to_string_lossy().into_owned();
+        assert!(
+            worktree_remove_refusal(&repo, &plain).await.is_err(),
+            "a folder outside any repository"
+        );
+    }
+
+    /// A subdirectory is no worktree git removes, though the worktree around it refuses
+    /// (a dirty file and a populated submodule): git refuses the subdirectory as no
+    /// worktree, which leaves `remove_worktree` to delete it, so its read is doubt.
+    #[tokio::test]
+    async fn refusal_from_a_subdirectory_reads_doubt() {
+        let (_base, repo, wt) = refusal_fixture("refusal-subdir").await;
+        let deep = Path::new(&wt).join("deep");
+        std::fs::create_dir(&deep).unwrap();
+        std::fs::write(deep.join("d.txt"), "d\n").unwrap();
+        nested_repo(&Path::new(&wt).join("sub")).await;
+        run(&wt, &["add", "deep", "sub"]).await;
+        run(&wt, &["commit", "-qm", "deep and sub"]).await;
+        std::fs::write(Path::new(&wt).join("a.txt"), "changed\n").unwrap();
+        let deep = deep.to_string_lossy().into_owned();
+        let got = worktree_remove_refusal(&repo, &deep)
+            .await
+            .expect("inside a linked worktree");
+        assert_eq!(got, refusal(None, None, None));
+        assert_ne!(git_remove_exit(&repo, &deep).await, 0, "git refuses it");
+        assert!(
+            Path::new(&deep).join("d.txt").exists(),
+            "git deleted nothing"
+        );
+        assert!(
+            !worktree_is_registered(&repo, &deep).await,
+            "the fallback runs"
+        );
+        assert_ne!(git_remove_exit(&repo, &wt).await, 0);
+    }
+
+    /// A copy of a worktree folder whose `.git` names the original's admin dir: git
+    /// registers only the original, which is dirty, so reading it for the copy would
+    /// read certain where git refuses the copy as no worktree and the fallback deletes it.
+    #[tokio::test]
+    async fn refusal_of_a_copied_worktree_reads_doubt() {
+        let (base, repo, wt) = refusal_fixture("refusal-copy").await;
+        std::fs::write(Path::new(&wt).join("a.txt"), "changed\n").unwrap();
+        let copy = base.path().join("copy dir");
+        std::fs::create_dir(&copy).unwrap();
+        for entry in std::fs::read_dir(&wt).unwrap() {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file(), "{:?}", entry.path());
+            std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
+        }
+        let copy = copy.to_string_lossy().into_owned();
+        assert_eq!(
+            admin_dir(&copy).await,
+            admin_dir(&wt).await,
+            "one admin dir"
+        );
+        let got = worktree_remove_refusal(&repo, &copy)
+            .await
+            .expect("a linked worktree's admin dir");
+        assert_eq!(got, refusal(None, None, None));
+        assert_ne!(
+            git_remove_exit(&repo, &copy).await,
+            0,
+            "git refuses the copy"
+        );
+        assert!(
+            Path::new(&copy).join("a.txt").exists(),
+            "git deleted nothing"
+        );
+        assert!(
+            !worktree_is_registered(&repo, &copy).await,
+            "the fallback runs"
+        );
+        // The original still reads certain.
+        assert_refusal(&repo, &wt, refusal(F, T, F)).await;
+    }
+
+    /// A gitlink's `.git` that is an empty directory, under a nested repository: without
+    /// the ceiling, discovery would stop at that repository and read populated.
+    #[tokio::test]
+    async fn refusal_unresolved_gitlink_under_a_nested_repo_reads_doubt() {
+        let (_base, repo, wt) = refusal_fixture("refusal-walk-up").await;
+        let outer = Path::new(&wt).join("outer");
+        nested_repo(&outer).await;
+        commit_gitlink(&repo, &wt, "outer/sub").await;
+        std::fs::create_dir_all(outer.join("sub/.git")).unwrap();
+        let code = assert_refusal(&repo, &wt, refusal(F, None, None)).await;
+        assert_ne!(code, 0, "git refuses on its status child's failure");
+    }
+
+    /// A per-worktree `core.worktree` naming a dirty checkout moves `--show-toplevel`
+    /// there, but git's own check reads the registered worktree, which is clean.
+    #[tokio::test]
+    async fn refusal_reads_the_registered_worktree_past_its_core_worktree() {
+        let (_base, repo, wt) = refusal_fixture("refusal-core-worktree").await;
+        run(&repo, &["config", "extensions.worktreeConfig", "true"]).await;
+        run(&wt, &["config", "--worktree", "core.worktree", &repo]).await;
+        std::fs::write(Path::new(&repo).join("a.txt"), "changed\n").unwrap();
+        // The premises: the toplevel is the dirty checkout, and that checkout is dirty.
+        let top = run(&wt, &["rev-parse", "--show-toplevel"]).await;
+        assert_eq!(
+            normalize_wt_path(top.trim_end_matches(['\r', '\n'])),
+            normalize_wt_path(&canonical_wt_path(&repo)),
+        );
+        assert_eq!(run(&repo, &["status", "--porcelain"]).await, " M a.txt\n");
+        assert_refusal(&repo, &wt, refusal(F, F, F)).await;
+    }
+
+    /// A relative `gitdir` (what `worktree add --relative-paths` records) resolves
+    /// against the admin dir. Written by hand, with no git oracle: gits before 2.48
+    /// neither write nor read one.
+    #[tokio::test]
+    async fn refusal_resolves_a_relative_gitdir() {
+        let (_base, repo, wt) = refusal_fixture("refusal-relative").await;
+        let gitdir = admin_dir(&wt).await.join("gitdir");
+        let recorded = std::fs::read_to_string(&gitdir).unwrap();
+        assert!(
+            recorded.trim_end().ends_with("/wt dir/.git"),
+            "{recorded:?}"
+        );
+        // <base>/repo/.git/worktrees/<id>, four levels below <base>.
+        std::fs::write(&gitdir, "../../../../wt dir/.git\n").unwrap();
+        std::fs::write(Path::new(&wt).join("a.txt"), "changed\n").unwrap();
+        let got = worktree_remove_refusal(&repo, &wt)
+            .await
+            .expect("a linked worktree");
+        assert_eq!(got, refusal(F, T, F));
+    }
+
+    /// Without `gitdir` git finds no worktree at the path; every axis is doubt.
+    #[tokio::test]
+    async fn refusal_unreadable_gitdir_reads_doubt() {
+        let (_base, repo, wt) = refusal_fixture("refusal-no-gitdir").await;
+        std::fs::remove_file(admin_dir(&wt).await.join("gitdir")).unwrap();
+        let code = assert_refusal(&repo, &wt, refusal(None, None, None)).await;
+        assert_ne!(code, 0, "git finds no worktree to remove");
+    }
+
+    /// The removal runs against `repo_path`, so another repository's worktree errs.
+    #[tokio::test]
+    async fn refusal_errs_for_another_repositorys_worktree() {
+        let (_other_base, other) = setup_repo("refusal-other-repo").await;
+        let (_base, repo, wt) = refusal_fixture("refusal-own-repo").await;
+        match worktree_remove_refusal(&other, &wt).await {
+            Err(AppError::InvalidArgument(msg)) => {
+                assert!(
+                    msg.ends_with(&format!("is not a worktree of {other}")),
+                    "{msg}"
+                )
+            }
+            got => panic!("another repository's worktree: {got:?}"),
+        }
+        assert_refusal(&repo, &wt, refusal(F, F, F)).await;
+    }
+
+    #[test]
+    fn registered_path_text_trims_like_get_linked_worktree() {
+        assert_eq!(registered_path_text("C:/w d/.git\n"), Some("C:/w d"));
+        assert_eq!(registered_path_text("C:/w d/.git \t\r\n"), Some("C:/w d"));
+        assert_eq!(registered_path_text("../../../w/.git"), Some("../../../w"));
+        assert_eq!(registered_path_text("C:/w"), Some("C:/w"));
+        assert_eq!(registered_path_text("C:/w/.git/.git\n"), Some("C:/w/.git"));
+        assert_eq!(registered_path_text(" \n"), None);
+        assert_eq!(registered_path_text("/.git\n"), None);
+    }
+
+    #[test]
+    fn dirty_axis_reads_any_output_as_a_refusal() {
+        let out = |stdout: &[u8], code| -> AppResult<GitOutput> {
+            Ok(GitOutput {
+                stdout: stdout.to_vec(),
+                stderr: String::new(),
+                code,
+            })
+        };
+        assert_eq!(dirty_axis(&out(b"?? a\n", 0)), Some(true));
+        assert_eq!(dirty_axis(&out(b"?? a\n", 128)), Some(true));
+        assert_eq!(dirty_axis(&out(b"", 0)), Some(false));
+        assert_eq!(dirty_axis(&out(b"", 128)), None);
+        assert_eq!(dirty_axis(&Err(AppError::Timeout(30))), None);
+        assert_eq!(dirty_axis(&Err(AppError::GitNotFound)), None);
+    }
+
+    #[test]
+    fn worktree_dirs_parse_two_lines_and_keep_trailing_spaces() {
+        assert_eq!(
+            parse_worktree_dirs("C:/r/.git/worktrees/w \r\nC:/r/.git \r\n"),
+            Some(WorktreeDirs {
+                admin: "C:/r/.git/worktrees/w ".into(),
+                common: "C:/r/.git ".into(),
+            })
+        );
+        assert_eq!(parse_worktree_dirs("a\n"), None);
+        assert_eq!(parse_worktree_dirs("a\nb\nc\n"), None);
+        assert_eq!(parse_worktree_dirs("a\n\n"), None);
+    }
+
+    #[test]
+    fn gitlink_names_keep_mode_160000_once_per_name() {
+        let listing =
+            b"100644 aaaa 0\ta.txt\x00160000 bbbb 1\tsub\x00160000 cccc 2\tsub\x00160000 dddd 0\tx y\x00";
+        assert_eq!(gitlink_names(listing), Some(vec![&b"sub"[..], &b"x y"[..]]));
+        assert_eq!(gitlink_names(b""), Some(vec![]));
+        assert_eq!(gitlink_names(b"160000 bbbb 0 sub\0"), None);
+    }
+
+    /// The exact JSON `worktreeRemoveRefusal` reads in `src/lib/git/worktree.ts`: a
+    /// `None` field is a present `null` key, and no key carries a snake_case spelling.
+    #[test]
+    fn worktree_remove_refusal_serializes_to_the_ts_wire_shape() {
+        let read = WorktreeRemoveRefusal {
+            lock_reason: Some("usb".to_owned()),
+            ..refusal(Some(true), None, Some(false))
+        };
+        let json = serde_json::to_string(&read).unwrap();
+        assert_eq!(
+            json,
+            r#"{"locked":true,"lockReason":"usb","dirty":null,"submodules":false}"#
+        );
+        let json = serde_json::to_string(&refusal(None, None, None)).unwrap();
+        assert_eq!(
+            json,
+            r#"{"locked":null,"lockReason":null,"dirty":null,"submodules":null}"#
+        );
+        assert!(!json.contains("lock_reason"), "{json}");
     }
 }
