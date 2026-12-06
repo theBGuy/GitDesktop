@@ -347,11 +347,12 @@ mod child_repo {
         /// the folder (V3), is `Unreadable` with its line. The git dir, common dir and
         /// work tree are three discovering reads, each less exactly one trailing newline,
         /// since a folder path may hold or end in CR or LF. V3 costs a gitfile layout one
-        /// more spawn; the own `.git` directory needs none. A link or junction at any
-        /// component between the parent's root and the folder is `Replaced`, as one at
-        /// the folder is: either way the path doesn't reach a folder of the parent, and
-        /// git run through it reads the link's target. A path git prints that holds the
-        /// lossy decode's marker is `Unreadable`, never compared.
+        /// more spawn; the own `.git` directory and a linked worktree's admin dir need
+        /// none. A link or junction at any component between the parent's root and the
+        /// folder is `Replaced`, as one at the folder is: either way the path doesn't
+        /// reach a folder of the parent, and git run through it reads the link's target.
+        /// A path git prints that holds the lossy decode's marker is `Unreadable`, never
+        /// compared.
         pub(super) async fn resolve(
             repo_path: &str,
             worktree: &Path,
@@ -422,10 +423,11 @@ mod child_repo {
                 )));
             }
             let git_dir_arg = format!("--git-dir={}/", git_dir.trim_end_matches('/'));
-            // V3, asked without the folder's `.git` entry: from the parent's root, pinned
-            // to the git dir alone, git answers with the folder only when `core.worktree`
-            // names it; with none it answers with the cwd.
-            if !own_git_dir(git_dir, &folder)? {
+            // V3: the repository names the folder back. Arms (a) and (c) read the disk;
+            // arm (b), asked without the folder's `.git` entry from the parent's root and
+            // pinned to the git dir alone, gets the folder only when `core.worktree` names
+            // it, and the cwd otherwise.
+            if !own_git_dir(git_dir, &folder)? && !linked_back_link(git_dir, common_dir, &folder)? {
                 let args = [
                     git_dir_arg.as_str(),
                     "rev-parse",
@@ -522,7 +524,7 @@ mod child_repo {
 
     /// V3's refusal clause.
     const NOT_ITS_WORK_TREE: &str =
-        "its .git names a repository that doesn't name this folder as its work tree (core.worktree)";
+        "its .git names a repository that doesn't name this folder as its work tree";
 
     fn unreadable(reason: String) -> Unusable {
         (SubmoduleCheckout::Unreadable, Some(reason))
@@ -542,6 +544,35 @@ mod child_repo {
         let dir = canonical(git_dir)?;
         let named = dir.file_name().is_some_and(|name| name == ".git");
         Ok(named && dir.parent() == Some(canonical(folder)?.as_path()))
+    }
+
+    /// V3's arm (c): the git dir is a linked worktree's admin dir, directly under the
+    /// common dir's `worktrees/` as git lists them, and its `gitdir` file names
+    /// `<folder>/.git`. git ignores `core.worktree` for a linked admin dir, so that file is
+    /// the back-link. A relative entry is joined to the git dir as git printed it: a
+    /// canonical (verbatim) Windows path resolves neither `..` nor `/`.
+    fn linked_back_link(git_dir: &str, common_dir: &str, folder: &str) -> Result<bool, Unusable> {
+        let listed = canonical(common_dir)?.join("worktrees");
+        if canonical(git_dir)?.parent() != Some(listed.as_path()) {
+            return Ok(false);
+        }
+        let file = Path::new(git_dir).join("gitdir");
+        let bytes = std::fs::read(&file)
+            .map_err(|e| unreadable(format!("couldn't read {}: {e}", file.display())))?;
+        let text = String::from_utf8(bytes).map_err(|_| unreadable(NOT_UTF8_PATH.into()))?;
+        if text.contains(LOSSY) {
+            return Err(unreadable(NOT_UTF8_PATH.into()));
+        }
+        // git writes the path and a line ending; never `trim`, which could bend a path.
+        let dot_git = Path::new(git_dir).join(text.trim_end_matches(['\r', '\n']));
+        // As in arm (a): the name compared exactly, and `.git` itself never canonicalized.
+        if dot_git.file_name().is_none_or(|name| name != ".git") {
+            return Ok(false);
+        }
+        match dot_git.parent() {
+            Some(checkout) => same_dir(&checkout.to_string_lossy(), folder),
+            None => Ok(false),
+        }
     }
 
     /// Whether a component between the parent's root and the folder, the folder itself
@@ -1200,7 +1231,7 @@ mod tests {
     }
 
     const V3_REFUSAL: &str =
-        "its .git names a repository that doesn't name this folder as its work tree (core.worktree)";
+        "its .git names a repository that doesn't name this folder as its work tree";
 
     #[tokio::test]
     async fn child_repo_refuses_a_gitfile_naming_an_ordinary_clone() {
@@ -1243,7 +1274,7 @@ mod tests {
         let fetch = git_submodule_fetch_core(&AppState::default(), &f.host, "libs/dep", false)
             .await
             .unwrap_err();
-        assert!(fetch.to_string().contains("core.worktree"), "{fetch}");
+        assert!(fetch.to_string().contains(V3_REFUSAL), "{fetch}");
         assert_eq!(
             git(&sib, &["symbolic-ref", "HEAD"]).await.trim(),
             "refs/heads/main"
@@ -1321,6 +1352,121 @@ mod tests {
         let config = format!("{sep}/config");
         git(&host, &["config", "-f", &config, "core.worktree", &shown]).await;
         ChildRepo::resolve(&host, &folder).await.unwrap();
+    }
+
+    /// The paired layout: `<dir>/<name>`, a linked worktree of the host, whose `libs/dep`
+    /// is a linked worktree of the host's own `libs/dep` module repo. Returns the
+    /// superproject worktree, the folder and the folder's admin dir as git prints it.
+    async fn paired_layout(
+        dir: &Path,
+        host: &str,
+        name: &str,
+        relative: bool,
+    ) -> (String, String, String) {
+        let wt = dir.join(name).to_string_lossy().into_owned();
+        git(host, &["worktree", "add", "-q", "--detach", &wt]).await;
+        let folder = Path::new(&wt)
+            .join("libs/dep")
+            .to_string_lossy()
+            .into_owned();
+        let paths = format!("worktree.useRelativePaths={relative}");
+        let args = ["-c", &paths, "worktree", "add", "-q", "--detach", &folder];
+        git(&sub_dir(host), &args).await;
+        let admin = abs_git_path(&folder, "--git-dir").await;
+        (wt, folder, admin)
+    }
+
+    fn canonical_test_path(path: &str) -> std::path::PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    #[tokio::test]
+    async fn child_repo_accepts_a_linked_worktree_of_the_module_repo() {
+        let (dir, host, _dep) = host_with_submodule("child-repo-paired").await;
+        let module = abs_git_path(&sub_dir(&host), "--git-dir").await;
+        for (name, relative) in [("wt-abs", false), ("wt-rel", true)] {
+            let (wt, folder, admin) = paired_layout(dir.path(), &host, name, relative).await;
+            assert!(
+                admin.starts_with(&format!("{module}/worktrees/")),
+                "fixture: {admin}"
+            );
+            let written = std::fs::read_to_string(Path::new(&admin).join("gitdir")).unwrap();
+            if relative && Path::new(written.trim_end()).is_absolute() {
+                continue; // git before 2.48 ignores `worktree.useRelativePaths`.
+            }
+            assert_eq!(
+                Path::new(written.trim_end()).is_relative(),
+                relative,
+                "{written}"
+            );
+            // Arm (b) can't name the folder: git ignores core.worktree for a linked admin dir.
+            let pin = format!("--git-dir={admin}/");
+            let args = [
+                pin.as_str(),
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+            ];
+            let pinned = git(&wt, &args).await;
+            assert_ne!(
+                canonical_test_path(single_value(&pinned)),
+                canonical_test_path(&folder),
+                "fixture: arm (b) alone must refuse"
+            );
+            let child = ChildRepo::resolve(&wt, Path::new(&folder))
+                .await
+                .unwrap_or_else(|refused| panic!("{name}: {refused:?}"));
+            assert_eq!(child.git_dir(), admin);
+            let out = child.read(&["rev-parse", "--show-toplevel"]).await.unwrap();
+            assert_eq!(out.code, 0, "{}", out.stderr);
+            assert_eq!(
+                canonical_test_path(single_value(&out.stdout_lossy())),
+                canonical_test_path(&folder)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn child_repo_wants_the_linked_admin_dir_to_name_this_folder() {
+        let (dir, host, _dep) = host_with_submodule("child-repo-paired-no").await;
+        let (wt, folder, admin) = paired_layout(dir.path(), &host, "wt-a", false).await;
+        let (_wt_b, folder_b, admin_b) = paired_layout(dir.path(), &host, "wt-b", false).await;
+        let v3 = (SubmoduleCheckout::Unreadable, Some(V3_REFUSAL.to_string()));
+
+        // Another linked worktree's admin dir of the same module repo.
+        point_gitfile(&folder, &admin_b);
+        assert_eq!(resolve_refusal(&wt, &folder).await, v3);
+        point_gitfile(&folder, &admin);
+
+        let gitdir = Path::new(&admin).join("gitdir");
+        let cases = [
+            (format!("{folder_b}/.git\n"), "another folder"),
+            (format!("{folder}/notgit\n"), "not a .git entry"),
+        ];
+        for (text, case) in cases {
+            std::fs::write(&gitdir, text).unwrap();
+            assert_eq!(resolve_refusal(&wt, &folder).await, v3, "{case}");
+        }
+
+        std::fs::remove_file(&gitdir).unwrap();
+        let (checkout, reason) = resolve_refusal(&wt, &folder).await;
+        assert_eq!(checkout, SubmoduleCheckout::Unreadable);
+        let reason = reason.unwrap();
+        assert!(reason.starts_with("couldn't read "), "{reason}");
+
+        // Restored, the layout resolves: each refusal above is its one change.
+        std::fs::write(&gitdir, format!("{folder}/.git\n")).unwrap();
+        ChildRepo::resolve(&wt, Path::new(&folder)).await.unwrap();
+
+        // The same admin dir, moved out of the module repo's `worktrees/`.
+        let module = abs_git_path(&sub_dir(&host), "--git-dir").await;
+        let elsewhere = Path::new(&module).join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let moved = elsewhere.join("dep").to_string_lossy().into_owned();
+        std::fs::rename(&admin, &moved).unwrap();
+        point_gitfile(&folder, &moved);
+        assert_eq!(abs_git_path(&folder, "--git-common-dir").await, module);
+        assert_eq!(resolve_refusal(&wt, &folder).await, v3);
     }
 
     #[tokio::test]
