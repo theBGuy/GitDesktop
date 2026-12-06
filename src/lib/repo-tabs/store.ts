@@ -8,6 +8,7 @@ import {
 } from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import {
+  carryCells,
   closeOtherTabs,
   closeTab,
   folderName,
@@ -54,16 +55,26 @@ let base: readonly RepoTabEntry[] = [];
 // Object tokens, so a settling write removes exactly its own change.
 const pending: { change: TabChange }[] = [];
 let snapshot: readonly RepoTabEntry[] = [];
+// Each listed tab's cell number, aligned with `snapshot`. Numbers are never reused,
+// so a capture of a cell that left the list simply stops matching.
+let cells: readonly number[] = [];
+let lastCell = 0;
+const mintCell = () => ++lastCell;
+// Set only for the synchronous publish inside retargetRepoTab, so the replacing tab
+// takes the replaced tab's cell.
+let move: { from: string; to: string } | null = null;
 const listeners = new Set<(tabs: readonly RepoTabEntry[]) => void>();
 
 /** Recomputes the view and delivers it when it differs from the last one, so
- *  React keeps one reference between changes. */
+ *  React keeps one reference between changes. The cells follow before any
+ *  listener runs. */
 function publish(): void {
   const next = pending.reduce<readonly RepoTabEntry[]>(
     (tabs, p) => p.change(tabs),
     base,
   );
   if (sameTabs(next, snapshot)) return;
+  cells = carryCells(snapshot, cells, next, move, mintCell);
   snapshot = next;
   for (const listener of [...listeners]) {
     try {
@@ -334,7 +345,15 @@ export function retargetRepoTab(
   entry: RepoTabEntry,
 ): boolean {
   const from = tabWithIdentity(snapshot, fromIdentity);
-  if (!from || !mutateVoid(retargetTab(fromIdentity, entry))) return false;
+  if (!from) return false;
+  move = { from: from.identity, to: entry.identity };
+  let changed: boolean;
+  try {
+    changed = mutateVoid(retargetTab(fromIdentity, entry));
+  } finally {
+    move = null;
+  }
+  if (!changed) return false;
   for (const listener of [...retargetListeners]) {
     try {
       listener({ from, to: entry });
@@ -348,65 +367,174 @@ export function retargetRepoTab(
 /** How long a retarget's lookup may hold a navigation. */
 export const RETARGET_LOOKUP_BOUND_MS = 1000;
 
-export interface RetargetPlan {
-  /** Never rejects; resolves when the lookup settled or the bound passed. */
-  settled: Promise<void>;
-  /** Whatever has resolved when called, a late answer included, else null. */
-  entry: () => RepoTabEntry | null;
+/** A request's departing cell: the tab the repository on screen had when the request
+ *  was made. Captured synchronously; holds no store registration, so there is nothing
+ *  to release. */
+export interface DepartureCell {
+  /** The folder on screen at the capture; null when nothing was open. */
+  readonly path: string | null;
+  /** "cell": resolved to a tab listed at the capture (it may have closed since).
+   *  "none": resolved to no tab. "pending": memory could not tell and the identity
+   *  read has not answered. Leaves "pending" once, never returns. */
+  state(): "cell" | "none" | "pending";
+  /** The captured cell's tab as listed NOW; null for "none" and "pending" and for a
+   *  cell that left the list. A cell stays with its repository identity while any
+   *  listed tab shows it (a move, a re-home that keeps it, a failed write taken back
+   *  out) and follows a re-point of its tab to the new identity. It leaves the list
+   *  when no tab shows that identity: a close, a disk re-apply that drops it, a heal
+   *  or re-home to another identity, a failed re-point taken back out. A disk re-apply
+   *  that refuses a re-point because another instance lists the target leaves the
+   *  cell with the target's tab. */
+  tab(): RepoTabEntry | null;
+  /** Never rejects. Already resolved unless the capture was "pending"; then resolves
+   *  when the identity read settles. */
+  readonly settled: Promise<void>;
 }
 
-/** Starts the lookup a retarget needs, or returns null synchronously, with no IPC
- *  call, when there is nothing to learn: no tab in the list, `fromPath` null, the two
- *  paths one folder, or the target known to have a tab. Mode "open" also returns null
- *  when `fromPath` is known to have no tab; mode "history" only when, besides, the
- *  target's tab state is known. The lookup resolves the target's entry and, when
- *  `fromPath`'s tab state is unknown, its identity beside it; both prime the identity
- *  memo. Whether a tab is re-pointed is judged at the request: once `fromPath` is
- *  known, or its read has shown against the list at the request, to have had no tab,
- *  the entry is null. While that read is pending, or after it failed or answered the
- *  raw path, a resolved entry stands and the landing judges. A failed target read
- *  resolves to no entry. */
+const RESOLVED: Promise<void> = Promise.resolve();
+
+function listedTab(cell: number | null): RepoTabEntry | null {
+  if (cell === null) return null;
+  const i = cells.indexOf(cell);
+  return i === -1 ? null : (snapshot[i] ?? null);
+}
+
+function resolvedDeparture(
+  path: string | null,
+  cell: number | null,
+): DepartureCell {
+  return {
+    path,
+    state: () => (cell === null ? "none" : "cell"),
+    tab: () => listedTab(cell),
+    settled: RESOLVED,
+  };
+}
+
+/** Synchronous but for the read it may start, and never throws: it runs inside click
+ *  handlers. Memory decides through tabKnownForPath; when it cannot, the identity read
+ *  starts now and resolves against the list and cells as they were at this call, so a
+ *  tab gained after the request never counts. The resolver's raw-path answer, a
+ *  rejection, a synchronous throw and a non-promise answer all read as no tab. */
+export function captureDeparture(fromPath: string | null): DepartureCell {
+  try {
+    if (snapshot.length === 0 || fromPath === null)
+      return resolvedDeparture(fromPath, null);
+    const known = tabKnownForPath(fromPath);
+    if (known !== undefined) {
+      const i = known === null ? -1 : snapshot.indexOf(known);
+      return resolvedDeparture(fromPath, i === -1 ? null : (cells[i] ?? null));
+    }
+    const listed = snapshot;
+    const listedCells = cells;
+    let read: unknown;
+    try {
+      read = repoIdentityStrict(fromPath);
+    } catch {
+      return resolvedDeparture(fromPath, null);
+    }
+    if (!isThenable(read)) return resolvedDeparture(fromPath, null);
+    let state: "cell" | "none" | "pending" = "pending";
+    let cell: number | null = null;
+    const settled = Promise.resolve(read)
+      .then(
+        (identity) => {
+          if (
+            typeof identity !== "string" ||
+            normPath(identity) === normPath(fromPath)
+          )
+            return null;
+          const key = normPath(identity);
+          const i = listed.findIndex((t) => normPath(t.identity) === key);
+          return i === -1 ? null : (listedCells[i] ?? null);
+        },
+        () => null,
+      )
+      .catch(() => null)
+      .then((found) => {
+        cell = found;
+        state = found === null ? "none" : "cell";
+      });
+    return {
+      path: fromPath,
+      state: () => state,
+      tab: () => listedTab(cell),
+      settled,
+    };
+  } catch {
+    return resolvedDeparture(fromPath, null);
+  }
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+export interface RetargetPlan {
+  /** Never rejects; resolves when the target lookup and the departure's read both
+   *  settled, or RETARGET_LOOKUP_BOUND_MS after the plan was made. */
+  settled: Promise<void>;
+  /** The target's entry, a late answer included, while the departure's state is
+   *  "cell"; else null. */
+  entry: () => RepoTabEntry | null;
+  /** The landing's one call, made inside its transition callback with the folder on
+   *  screen as the landing found it. Re-points the request's cell to entry() and
+   *  returns true only when entry() is non-null, the departure's tab() is non-null and
+   *  is tabForPath(onScreen), `given` (a caller's own earlier capture of the same
+   *  request), when passed, names that same tab, and retargetRepoTab accepts.
+   *  Otherwise false, nothing changed. */
+  land: (onScreen: string | null, given?: DepartureCell) => boolean;
+}
+
+/** Starts the lookup a retarget needs, or returns null synchronously. The rules that
+ *  do not read the departure run first and make no IPC call: no tab listed, the
+ *  departing path null, the two paths one folder, or the target known to have a tab.
+ *  Only then is a path captured, so a null plan from those rules reads no identity; a
+ *  capture is used as given. Mode "open" then returns null when the departure has no
+ *  tab; mode "history" only when, besides, the target's tab state is known. A failed
+ *  target read resolves to no entry; the lookup primes the identity memo. */
 export function planRetarget(
-  fromPath: string | null,
+  from: DepartureCell | string | null,
   target: { path: string; name?: string },
   mode: "open" | "history",
 ): RetargetPlan | null {
-  if (snapshot.length === 0 || fromPath === null) return null;
+  if (snapshot.length === 0 || from === null) return null;
+  const fromPath = typeof from === "string" ? from : from.path;
+  if (fromPath === null) return null;
   if (normPath(fromPath) === normPath(target.path)) return null;
   const targetTab = tabKnownForPath(target.path);
   if (targetTab) return null;
-  const fromTab = tabKnownForPath(fromPath);
-  if (fromTab === null && (mode === "open" || targetTab === null)) return null;
-  const atRequest = snapshot;
-  let fromHasNoTab = fromTab === null;
-  let entry: RepoTabEntry | null = null;
-  const lookups: Promise<unknown>[] = [
-    resolveTabEntry(target).then(
-      (resolved) => {
-        entry = resolved;
-      },
-      () => undefined,
-    ),
-  ];
-  if (fromTab === undefined)
-    lookups.push(
-      repoIdentityStrict(fromPath).then(
-        (identity) => {
-          // The resolver's raw-path answer places nothing, as in tabKnownForPath.
-          if (normPath(identity) !== normPath(fromPath))
-            fromHasNoTab = !tabWithIdentity(atRequest, identity);
-        },
-        () => undefined,
-      ),
-    );
+  const departure = typeof from === "string" ? captureDeparture(from) : from;
+  if (departure.state() === "none" && (mode === "open" || targetTab === null))
+    return null;
+  let resolved: RepoTabEntry | null = null;
+  const lookup = resolveTabEntry(target).then(
+    (found) => {
+      resolved = found;
+    },
+    () => undefined,
+  );
   const settled = new Promise<void>((resolve) => {
     const timer = setTimeout(resolve, RETARGET_LOOKUP_BOUND_MS);
-    void Promise.all(lookups).then(() => {
+    void Promise.all([lookup, departure.settled]).then(() => {
       clearTimeout(timer);
       resolve();
     });
   });
-  return { settled, entry: () => (fromHasNoTab ? null : entry) };
+  const entry = () => (departure.state() === "cell" ? resolved : null);
+  const land = (onScreen: string | null, given?: DepartureCell): boolean => {
+    const to = entry();
+    const cellTab = departure.tab();
+    if (to === null || cellTab === null || tabForPath(onScreen) !== cellTab)
+      return false;
+    if (given !== undefined && given.tab() !== cellTab) return false;
+    return retargetRepoTab(cellTab.identity, to);
+  };
+  return { settled, entry, land };
 }
 
 function nonEmpty(v: unknown): v is string {
@@ -464,7 +592,8 @@ async function mainCheckoutOf(
 }
 
 /** Test-only: waits for every queued write, then forgets the list (base, pending
- *  changes, the view, the matched checkouts, the load state). Keeps every listener,
+ *  changes, the view and its cells, the matched checkouts, the load state). Keeps
+ *  every listener and the cell counter, so no earlier capture matches again;
  *  delivers nothing, and leaves the bounded load signal as it is. */
 export async function __resetRepoTabsForTests(): Promise<void> {
   let tail: Promise<unknown>;
@@ -475,6 +604,7 @@ export async function __resetRepoTabsForTests(): Promise<void> {
   base = [];
   pending.length = 0;
   snapshot = [];
+  cells = [];
   matchedCheckouts.clear();
   loaded = false;
   loading = null;

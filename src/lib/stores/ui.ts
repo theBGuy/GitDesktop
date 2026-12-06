@@ -3,11 +3,10 @@ import { normPath } from "@/lib/git/path";
 import type { CommitAuthor, RemoteLens, RepoInfo } from "@/lib/git/types";
 import { isMac, isWindows } from "@/lib/hotkeys/binding";
 import type { PrSection } from "@/lib/pulls/pr-section";
-import type { RepoTabEntry } from "@/lib/repo-tabs/list";
 import {
+  type DepartureCell,
   planRetarget,
   type RetargetPlan,
-  retargetRepoTab,
   tabForPath,
   tabKnownForPath,
 } from "@/lib/repo-tabs/store";
@@ -555,10 +554,10 @@ export interface UiState {
     opts?: {
       bypassLeaveGuard?: boolean;
       onApplied?: () => void;
-      /** A plain open's resolved tab entry for `info.root`. Only with it can the
-       *  landing re-point the departing repository's tab to `info.root`, keeping
-       *  that tab's trail with the arrival as a new segment. */
-      retarget?: RepoTabEntry;
+      /** A plain open's plan for `info.root`, read by the landing when it runs.
+       *  Only with it can the landing re-point the tab the request captured to
+       *  `info.root`, keeping that tab's trail with the arrival as a new segment. */
+      retarget?: RetargetPlan;
     },
   ) => void;
   closeRepo: () => void;
@@ -602,6 +601,9 @@ export interface UiState {
      *  correct only against it — against any snapshot taken before the call, the
      *  request-time bump makes the check always refuse. */
     stillValid?: (epochAtRequest: number) => boolean;
+    /** The caller's capture at its own request, for a caller that awaits before this
+     *  call: the landing re-points only that tab. Without it the request is this call. */
+    departure?: DepartureCell;
     /** Side effect that counts only if this landing applies (a read-mark), run
      *  inside the transition callback after `stillValid` passed, `beforeSelect`
      *  ran and the set applied: a refused landing, a cross-repo one superseded
@@ -626,6 +628,8 @@ export interface UiState {
     beforeSelect?: () => void;
     /** Deferred-apply re-check; openPr's field of the same name carries the contract. */
     stillValid?: (epochAtRequest: number) => boolean;
+    /** The caller's earlier capture; openPr's field of the same name carries the contract. */
+    departure?: DepartureCell;
   }) => void;
   /** Open a repo (if not already) and land on a workflow run in the Actions tab —
    *  used by a notification's click-through. Atomic, like openPr. */
@@ -637,6 +641,8 @@ export interface UiState {
     carryHistory?: boolean;
     /** Deferred-apply re-check; openPr's field of the same name carries the contract. */
     stillValid?: (epochAtRequest: number) => boolean;
+    /** The caller's earlier capture; openPr's field of the same name carries the contract. */
+    departure?: DepartureCell;
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
@@ -648,6 +654,8 @@ export interface UiState {
     carryHistory?: boolean;
     /** Deferred-apply re-check; openPr's field of the same name carries the contract. */
     stillValid?: (epochAtRequest: number) => boolean;
+    /** The caller's earlier capture; openPr's field of the same name carries the contract. */
+    departure?: DepartureCell;
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
@@ -662,6 +670,8 @@ export interface UiState {
     carryHistory?: boolean;
     /** Deferred-apply re-check; openPr's field of the same name carries the contract. */
     stillValid?: (epochAtRequest: number) => boolean;
+    /** The caller's earlier capture; openPr's field of the same name carries the contract. */
+    departure?: DepartureCell;
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
@@ -865,10 +875,10 @@ export function registerRepoShellWarmup(fn: RepoShellWarmup): () => void {
   };
 }
 
-// Each claim's retarget lookup, keyed by the claim object `claimWarmRepoShell`
+// Each claim's retarget plan, keyed by the claim object `claimWarmRepoShell`
 // returned: only the landing holding that object takes it, once, in its repository,
-// even after a newer claim retired it, since a landing that moves the screen moves the
-// tab with it. A claim with no plan has none.
+// even after a newer claim retired it, since the plan re-points only the tab its
+// request captured. A claim with no plan has none.
 const claimedRetargets = new WeakMap<
   ReturnType<RepoShellWarmup>,
   { root: string; plan: RetargetPlan }
@@ -905,16 +915,16 @@ export function claimWarmRepoShell(
   return claim;
 }
 
-/** Takes `claim`'s lookup when it was planned for `root`, answering its entry whether
- *  or not that claim is still current; null for no claim or one with no plan. */
+/** Takes `claim`'s plan when it was planned for `root`, whether or not that claim is
+ *  still current; null for no claim or one with no plan. */
 function takeClaimedRetarget(
   root: string,
   claim: ReturnType<RepoShellWarmup> | null,
-): RepoTabEntry | null {
+): RetargetPlan | null {
   const slot = claim === null ? undefined : claimedRetargets.get(claim);
   if (claim === null || slot === undefined || slot.root !== root) return null;
   claimedRetargets.delete(claim);
-  return slot.plan.entry();
+  return slot.plan;
 }
 
 // Back/Forward presses that took effect, so a pin answers only for its own press.
@@ -1087,18 +1097,20 @@ export const useUiStore = create<UiState>()((set, get) => {
     });
   };
 
-  // The one place a landing decides whether it re-points the departing repository's
-  // tab to `entry`; `retargetTab`'s refusals cover a target that already has a tab.
-  // Called only by a landing that moves to another folder, before its arms and set
-  // (a tab-list listener may write a store). true: the tab now shows the target.
+  // The one place a landing decides whether it re-points a tab: `plan.land` re-points
+  // only the tab its request captured, and only while that tab (and `given`, a caller's
+  // own earlier capture) is the departing repository's. Called only by a landing that
+  // moves to another folder, before its arms and set (a tab-list listener may write a
+  // store), with the departure read before `beforeSelect`. true: the tab now shows the
+  // target.
   const retabAt = (
     departure: Departure | null,
-    entry: RepoTabEntry | null,
-  ): boolean => {
-    if (entry === null || departure === null) return false;
-    const fromTab = tabForPath(departure.state.repoPath);
-    return fromTab !== null && retargetRepoTab(fromTab.identity, entry);
-  };
+    plan: RetargetPlan | null,
+    given?: DepartureCell,
+  ): boolean =>
+    plan !== null &&
+    departure !== null &&
+    plan.land(departure.state.repoPath, given);
 
   // Tab places (repo-place.ts). Called only inside a landing's transition callback,
   // before its arms and set, and never when the departing and arriving paths are one
@@ -1302,9 +1314,7 @@ export const useUiStore = create<UiState>()((set, get) => {
           // Undoing a re-point re-points the tab back; the departing place goes with
           // its identity, so nothing is taken or saved then.
           const retabbed =
-            moving &&
-            crossing.retargets === true &&
-            retabAt(departure, plan?.entry() ?? null);
+            moving && crossing.retargets === true && retabAt(departure, plan);
           const place =
             moving && !retabbed ? takePlace(crossing.repoPath) : null;
           if (moving && !retabbed) savePlace(departure, reader);
@@ -1570,10 +1580,14 @@ export const useUiStore = create<UiState>()((set, get) => {
           // The caller's `beforeSelect` owns the lens, so the place's is never applied.
           const moving =
             switchingRepo && !oneFolder(get().repoPath, target.repoPath);
-          // As in openRepo, with the entry this navigator's claim looked up.
+          // As in openRepo, with the plan this navigator's claim made.
           const retabbed =
             moving &&
-            retabAt(departure, takeClaimedRetarget(target.repoPath, warm));
+            retabAt(
+              departure,
+              takeClaimedRetarget(target.repoPath, warm),
+              target.departure,
+            );
           const place = moving && !retabbed ? takePlace(target.repoPath) : null;
           const reader = onceAnchorReader();
           if (moving && !retabbed && departure) savePlace(departure, reader);
@@ -1655,7 +1669,11 @@ export const useUiStore = create<UiState>()((set, get) => {
             switchingRepo && !oneFolder(get().repoPath, target.repoPath);
           const retabbed =
             moving &&
-            retabAt(departure, takeClaimedRetarget(target.repoPath, warm));
+            retabAt(
+              departure,
+              takeClaimedRetarget(target.repoPath, warm),
+              target.departure,
+            );
           const place = moving && !retabbed ? takePlace(target.repoPath) : null;
           const reader = onceAnchorReader();
           if (moving && !retabbed && departure) savePlace(departure, reader);
@@ -1717,7 +1735,11 @@ export const useUiStore = create<UiState>()((set, get) => {
             switchingRepo && !oneFolder(get().repoPath, target.repoPath);
           const retabbed =
             moving &&
-            retabAt(departure, takeClaimedRetarget(target.repoPath, warm));
+            retabAt(
+              departure,
+              takeClaimedRetarget(target.repoPath, warm),
+              target.departure,
+            );
           const place = moving && !retabbed ? takePlace(target.repoPath) : null;
           const lensGone =
             place !== null && placeLensGone(place, target.repoPath);
@@ -1769,7 +1791,11 @@ export const useUiStore = create<UiState>()((set, get) => {
             switchingRepo && !oneFolder(get().repoPath, target.repoPath);
           const retabbed =
             moving &&
-            retabAt(departure, takeClaimedRetarget(target.repoPath, warm));
+            retabAt(
+              departure,
+              takeClaimedRetarget(target.repoPath, warm),
+              target.departure,
+            );
           const place = moving && !retabbed ? takePlace(target.repoPath) : null;
           const lensGone =
             place !== null && placeLensGone(place, target.repoPath);
@@ -1818,7 +1844,11 @@ export const useUiStore = create<UiState>()((set, get) => {
             switchingRepo && !oneFolder(get().repoPath, target.repoPath);
           const retabbed =
             moving &&
-            retabAt(departure, takeClaimedRetarget(target.repoPath, warm));
+            retabAt(
+              departure,
+              takeClaimedRetarget(target.repoPath, warm),
+              target.departure,
+            );
           const place = moving && !retabbed ? takePlace(target.repoPath) : null;
           const lensGone =
             place !== null && placeLensGone(place, target.repoPath);

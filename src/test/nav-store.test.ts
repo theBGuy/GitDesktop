@@ -5,10 +5,13 @@ import type { RepoTabEntry } from "@/lib/repo-tabs/list";
 import {
   __resetRepoTabsForTests,
   addRepoTab,
+  captureDeparture,
   closeRepoTab,
+  type DepartureCell,
   getRepoTabs,
   loadRepoTabs,
   moveRepoTab,
+  planRetarget,
   RETARGET_LOOKUP_BOUND_MS,
   tabKnownForPath,
 } from "@/lib/repo-tabs/store";
@@ -3589,6 +3592,14 @@ describe("re-pointed boundaries in the trail", () => {
   });
 });
 
+/** A settled plan from alpha to beta, as the recorded route hands `openRepo`. */
+async function planToBeta() {
+  const plan = planRetarget(REPO, { path: OTHER, name: "beta" }, "open");
+  expect(plan).not.toBeNull();
+  await plan?.settled;
+  return plan ?? undefined;
+}
+
 describe("a landing that re-points the departing tab", () => {
   const GAMMA = "C:/repos/gamma";
   const ALPHA_WT = "C:/repos/alpha-wt";
@@ -3642,7 +3653,7 @@ describe("a landing that re-points the departing tab", () => {
   const navigators = [
     [
       "openPr",
-      (carryHistory: boolean) =>
+      (carryHistory: boolean, departure?: DepartureCell) =>
         st().openPr({
           kind: "remote",
           repoPath: OTHER,
@@ -3650,45 +3661,54 @@ describe("a landing that re-points the departing tab", () => {
           ref: "7",
           section: null,
           carryHistory,
+          departure,
         }),
       "pulls",
     ],
     [
       "openIssue",
-      (carryHistory: boolean) =>
+      (carryHistory: boolean, departure?: DepartureCell) =>
         st().openIssue({
           repoPath: OTHER,
           repoName: "beta",
           number: 7,
           carryHistory,
+          departure,
         }),
       "issues",
     ],
     [
       "openRun",
-      (carryHistory: boolean) =>
+      (carryHistory: boolean, departure?: DepartureCell) =>
         st().openRun({
           repoPath: OTHER,
           repoName: "beta",
           runId: 7,
           carryHistory,
+          departure,
         }),
       "actions",
     ],
     [
       "openAgentTab",
-      (carryHistory: boolean) =>
-        st().openAgentTab({ repoPath: OTHER, repoName: "beta", carryHistory }),
+      (carryHistory: boolean, departure?: DepartureCell) =>
+        st().openAgentTab({
+          repoPath: OTHER,
+          repoName: "beta",
+          carryHistory,
+          departure,
+        }),
       "agent",
     ],
     [
       "openRepoView",
-      (carryHistory: boolean) =>
+      (carryHistory: boolean, departure?: DepartureCell) =>
         st().openRepoView({
           repoPath: OTHER,
           repoName: "beta",
           tab: "tags",
           carryHistory,
+          departure,
         }),
       "tags",
     ],
@@ -3701,7 +3721,8 @@ describe("a landing that re-points the departing tab", () => {
     await seedTabs(ALPHA_TAB, ZULU_TAB);
     enterRepo();
     st().setRepoTab("history");
-    st().openRepo({ root: OTHER, name: "beta" }, { retarget: BETA_TAB });
+    const retarget = await planToBeta();
+    st().openRepo({ root: OTHER, name: "beta" }, { retarget });
     expect(st().repoPath).toBe(OTHER);
     expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
     expect(segmentTabs()).toEqual([
@@ -3773,8 +3794,9 @@ describe("a landing that re-points the departing tab", () => {
   it("U3 an entry whose departing tab closed before the landing lands un-kept", async () => {
     await seedTabs(ALPHA_TAB);
     enterRepo();
+    const retarget = await planToBeta();
     closeRepoTab(ALPHA_TAB.identity);
-    st().openRepo({ root: OTHER, name: "beta" }, { retarget: BETA_TAB });
+    st().openRepo({ root: OTHER, name: "beta" }, { retarget });
     expect(st().repoPath).toBe(OTHER);
     expect(getRepoTabs()).toEqual([]);
     expect(segmentTabs()).toEqual([[OTHER, null, ["changes"]]]);
@@ -3950,8 +3972,9 @@ describe("a landing that re-points the departing tab", () => {
     await seedTabs(ALPHA_TAB);
     enterRepo();
     st().setRepoTab("history");
+    const retarget = await planToBeta();
     st().openSettings();
-    st().openRepo({ root: OTHER, name: "beta" }, { retarget: BETA_TAB });
+    st().openRepo({ root: OTHER, name: "beta" }, { retarget });
     expect(st().view).toBe("repo");
     expect(getRepoTabs()).toEqual([BETA_TAB]);
     expect(segmentTabs()).toEqual([
@@ -4104,6 +4127,7 @@ describe("a landing that re-points the departing tab", () => {
       await seedTabs(ALPHA_TAB);
       enterRepo();
       applyQueued();
+      const cell = captureDeparture(REPO);
       openPrBeta();
       await flush();
       await flush();
@@ -4121,6 +4145,28 @@ describe("a landing that re-points the departing tab", () => {
       applyQueued();
       expect([st().repoPath, st().repoTab]).toEqual([GAMMA, "actions"]);
       expect(getRepoTabs()).toEqual([entryOf(GAMMA, "gamma")]);
+      // One cell carried through both re-points, each boundary marked.
+      expect(marks()).toEqual(["absent", true, true]);
+      expect(cell.tab()).toEqual(entryOf(GAMMA, "gamma"));
+    });
+
+    it("a move queued, then a request for an untabbed repository: the second lands un-kept and both tabs stay", async () => {
+      await seedTabs(ALPHA_TAB, BETA_TAB);
+      enterRepo();
+      applyQueued();
+      openPrBeta();
+      await flush();
+      await flush();
+      expect(queued).toHaveLength(1);
+      // Made from alpha's tab while the move to beta's tab is still queued.
+      st().openRun({ repoPath: GAMMA, repoName: "gamma", runId: 7 });
+      await flush();
+      await flush();
+      expect(queued).toHaveLength(2);
+      applyQueued();
+      expect([st().repoPath, st().repoTab]).toEqual([GAMMA, "actions"]);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB, BETA_TAB]);
+      expect(marks()).not.toContain(true);
     });
 
     // Both claims current at once, which the warm-up provider never leaves: this
@@ -4154,6 +4200,250 @@ describe("a landing that re-points the departing tab", () => {
       applyQueued();
       expect(st().repoTab).toBe("actions");
       expect(getRepoTabs()).toEqual([BETA_TAB]);
+    });
+  });
+
+  /** Alpha's identity reads: the first (the departure's) answers by `first`, later
+   *  ones (a Keep's) as the default. */
+  const firstAlphaRead = (first: () => Promise<string>) => {
+    let reads = 0;
+    tabsFake.identity.mockImplementation((repo) =>
+      repo === REPO && reads++ === 0
+        ? first()
+        : Promise.resolve(tabsFake.ids.get(repo) ?? repo),
+    );
+  };
+  const openPrBetaNow = () =>
+    st().openPr({
+      kind: "remote",
+      repoPath: OTHER,
+      repoName: "beta",
+      ref: "7",
+      section: null,
+    });
+
+  it.each(["before", "after"] as const)(
+    "U15 a held departure read whose folder is kept %s the target's entry resolves re-points nothing",
+    async (when) => {
+      await seedTabs(ZULU_TAB);
+      enterRepo();
+      let answerAlpha: (identity: string) => void = () => undefined;
+      let answerBeta: (identity: string) => void = () => undefined;
+      let betaAnswered = false;
+      let reads = 0;
+      tabsFake.identity.mockImplementation((repo) => {
+        if (repo === REPO && reads++ === 0)
+          return new Promise<string>((r) => {
+            answerAlpha = r;
+          });
+        if (repo === OTHER)
+          return (
+            when === "before"
+              ? new Promise<string>((r) => {
+                  answerBeta = r;
+                })
+              : Promise.resolve(tabsFake.ids.get(repo) ?? repo)
+          ).then((id) => {
+            betaAnswered = true;
+            return id;
+          });
+        return Promise.resolve(tabsFake.ids.get(repo) ?? repo);
+      });
+      holdGate();
+      openPrBetaNow();
+      if (when === "after") await flush();
+      expect(betaAnswered).toBe(when === "after");
+      await addRepoTab({ path: REPO, name: "alpha" });
+      answerBeta(BETA_TAB.identity);
+      await flush();
+      answerAlpha(ALPHA_TAB.identity);
+      release();
+      await flush();
+      expect(st().repoPath).toBe(OTHER);
+      expect(getRepoTabs()).toEqual([ZULU_TAB, ALPHA_TAB]);
+      expect(marks()).not.toContain(true);
+    },
+  );
+
+  it.each(["rejects", "is still pending"] as const)(
+    "U16 a departure read that %s re-points nothing once the folder is kept in the hold",
+    async (how) => {
+      await seedTabs(ZULU_TAB);
+      enterRepo();
+      firstAlphaRead(() =>
+        how === "rejects"
+          ? Promise.reject(new Error("unreadable"))
+          : new Promise<string>(() => undefined),
+      );
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        holdGate();
+        st().openRun({ repoPath: OTHER, repoName: "beta", runId: 7 });
+        await addRepoTab({ path: REPO, name: "alpha" });
+        expect(getRepoTabs()).toEqual([ZULU_TAB, ALPHA_TAB]);
+        release();
+        await vi.advanceTimersByTimeAsync(RETARGET_LOOKUP_BOUND_MS);
+        expect(st().repoPath).toBe(OTHER);
+        expect(getRepoTabs()).toEqual([ZULU_TAB, ALPHA_TAB]);
+        expect(marks()).not.toContain(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("U17 a captured tab closed in the hold and its repository kept again lands un-kept, the new tab staying", async () => {
+    await seedTabs(ALPHA_TAB, ZULU_TAB);
+    enterRepo();
+    holdGate();
+    openPrBetaNow();
+    await flush();
+    closeRepoTab(ALPHA_TAB.identity);
+    await addRepoTab({ path: REPO, name: "alpha" });
+    expect(getRepoTabs()).toEqual([ZULU_TAB, ALPHA_TAB]);
+    release();
+    await flush();
+    expect(st().repoPath).toBe(OTHER);
+    expect(getRepoTabs()).toEqual([ZULU_TAB, ALPHA_TAB]);
+    expect(marks()).not.toContain(true);
+  });
+
+  it.each(
+    navigators.flatMap(([name, land]) =>
+      [true, false].map((given) => [name, given, land] as const),
+    ),
+  )(
+    "U18 %s (given %s) after the folder was kept during the caller's wait",
+    async (_n, given, land) => {
+      await seedTabs(ZULU_TAB);
+      enterRepo();
+      // The caller's capture at its click, before the Keep: no tab.
+      const departure = captureDeparture(REPO);
+      await departure.settled;
+      expect(departure.state()).toBe("none");
+      await addRepoTab({ path: REPO, name: "alpha" });
+      land(false, given ? departure : undefined);
+      await flush();
+      expect(st().repoPath).toBe(OTHER);
+      if (given) {
+        expect(getRepoTabs()).toEqual([ZULU_TAB, ALPHA_TAB]);
+        expect(marks()).not.toContain(true);
+      } else {
+        expect(getRepoTabs()).toEqual([ZULU_TAB, BETA_TAB]);
+        expect(marks()).toEqual(["absent", true]);
+      }
+    },
+  );
+
+  it.each(navigators)(
+    "U19 %s given a capture taken on the tab re-points it",
+    async (_n, land) => {
+      await seedTabs(ALPHA_TAB, ZULU_TAB);
+      enterRepo();
+      st().setRepoTab("history");
+      const departure = captureDeparture(REPO);
+      expect(departure.state()).toBe("cell");
+      land(false, departure);
+      await flush();
+      expect(st().repoPath).toBe(OTHER);
+      expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+      expect(marks()).toEqual(["absent", true]);
+    },
+  );
+
+  describe("U20 a departure read that answers after the bound, before a queued landing", () => {
+    const queued: (() => void)[] = [];
+    beforeEach(() => {
+      queued.length = 0;
+      Object.defineProperty(document, "startViewTransition", {
+        configurable: true,
+        writable: true,
+        value: (update: () => void) => {
+          queued.push(update);
+          return {
+            ready: Promise.resolve(),
+            finished: Promise.resolve(),
+            updateCallbackDone: Promise.resolve(),
+            skipTransition: () => undefined,
+          };
+        },
+      });
+    });
+    afterEach(() => {
+      Reflect.deleteProperty(document, "startViewTransition");
+    });
+    const applyQueued = () => {
+      for (const apply of queued.splice(0)) apply();
+    };
+
+    it("re-points the captured cell at the landing", async () => {
+      await seedTabs(ALPHA_TAB, ZULU_TAB);
+      tabsFake.ids.set(ALPHA_WT, ALPHA_TAB.identity);
+      enterRepo(ALPHA_WT);
+      applyQueued();
+      expect(st().repoPath).toBe(ALPHA_WT);
+      // Only the departure's read places the linked checkout, and it primes
+      // the memo when it answers, as the real resolver does.
+      let answer: () => void = () => undefined;
+      let held = true;
+      let targetAnswered = false;
+      tabsFake.identity.mockImplementation((repo) => {
+        const identity = tabsFake.ids.get(repo) ?? repo;
+        if (repo === OTHER)
+          return Promise.resolve(identity).then((id) => {
+            tabsFake.peek.set(repo, id);
+            targetAnswered = true;
+            return id;
+          });
+        if (repo === ALPHA_WT && held) {
+          held = false;
+          return new Promise<string>((r) => {
+            answer = () => {
+              tabsFake.peek.set(repo, identity);
+              r(identity);
+            };
+          });
+        }
+        tabsFake.peek.set(repo, identity);
+        return Promise.resolve(identity);
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const departure = captureDeparture(ALPHA_WT);
+        expect(departure.state()).toBe("pending");
+        const plan = planRetarget(
+          departure,
+          { path: OTHER, name: "beta" },
+          "open",
+        );
+        expect(plan).not.toBeNull();
+        let settled = false;
+        void plan?.settled.then(() => {
+          settled = true;
+        });
+        // The target's reads answered at once and the advance flushed them, so at
+        // the last millisecond only the departure's read keeps the plan waiting.
+        await vi.advanceTimersByTimeAsync(RETARGET_LOOKUP_BOUND_MS - 1);
+        expect(targetAnswered).toBe(true);
+        expect(settled).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(settled).toBe(true);
+        expect(plan?.entry()).toBeNull();
+        st().openRepo(
+          { root: OTHER, name: "beta" },
+          { retarget: plan ?? undefined },
+        );
+        expect(st().repoPath).toBe(ALPHA_WT);
+        answer();
+        await vi.advanceTimersByTimeAsync(0);
+        applyQueued();
+        expect(st().repoPath).toBe(OTHER);
+        expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+        expect(marks()).toEqual(["absent", true]);
+        expect(departure.state()).toBe("cell");
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });
@@ -4637,7 +4927,8 @@ describe("Back and Forward over re-pointed boundaries", () => {
   it("B20 Back re-points the tab to alpha and Forward returns it to beta's first stop", async () => {
     await seedTabs(ALPHA_TAB, ZULU_TAB);
     enterRepo();
-    st().openRepo({ root: OTHER, name: "beta" }, { retarget: BETA_TAB });
+    const retarget = await planToBeta();
+    st().openRepo({ root: OTHER, name: "beta" }, { retarget });
     st().setRepoTab("history");
     expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
     press(-1);
@@ -4651,6 +4942,38 @@ describe("Back and Forward over re-pointed boundaries", () => {
     expect([st().repoPath, st().repoTab]).toEqual([OTHER, "changes"]);
     expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
     expect(marks()).toEqual(["absent", true]);
+    noToast();
+  });
+
+  it("B20b an open queued before a marked press and applied after it: the screen leaves the captured tab, nothing is re-pointed", async () => {
+    await seedTabs(BETA_TAB, ZULU_TAB);
+    known(REPO);
+    lineUp(-1, OTHER, [[REPO, true]]);
+    const queued: (() => void)[] = [];
+    Object.defineProperty(document, "startViewTransition", {
+      configurable: true,
+      writable: true,
+      value: (update: () => void) => {
+        queued.push(update);
+        return {
+          ready: Promise.resolve(),
+          finished: Promise.resolve(),
+          updateCallbackDone: Promise.resolve(),
+          skipTransition: () => undefined,
+        };
+      },
+    });
+    try {
+      st().openRepo({ root: ZULU, name: "zulu" });
+      press(-1);
+      await settle();
+    } finally {
+      Reflect.deleteProperty(document, "startViewTransition");
+    }
+    expect(queued).toHaveLength(2);
+    for (const apply of queued) apply();
+    expect(st().repoPath).toBe(ZULU);
+    expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
     noToast();
   });
 

@@ -133,6 +133,50 @@ export function retargetTab(
   };
 }
 
+/** Each tab's cell number in `next`, by index. A tab keeps the number its identity
+ *  had in `prev`; when `move` names a re-point (`from` listed in `prev` and absent from
+ *  `next`, `to` listed in `next` and absent from `prev`), `to` takes `from`'s number;
+ *  every other tab takes `mint()`. Identities compare under normPath. A number is
+ *  handed to at most one tab, and an identity absent from `prev` is a new cell unless
+ *  `move` names it as `to`. */
+export function carryCells(
+  prev: readonly RepoTabEntry[],
+  prevCells: readonly number[],
+  next: readonly RepoTabEntry[],
+  move: { from: string; to: string } | null,
+  mint: () => number,
+): number[] {
+  const byIdentity = new Map<string, number>();
+  prev.forEach((t, i) => {
+    const key = normPath(t.identity);
+    const cell = prevCells[i];
+    if (cell !== undefined && !byIdentity.has(key)) byIdentity.set(key, cell);
+  });
+  if (move !== null) {
+    const from = normPath(move.from);
+    const to = normPath(move.to);
+    const listedIn = (tabs: readonly RepoTabEntry[], key: string) =>
+      tabs.some((t) => normPath(t.identity) === key);
+    const cell = byIdentity.get(from);
+    if (
+      cell !== undefined &&
+      !listedIn(next, from) &&
+      listedIn(next, to) &&
+      !listedIn(prev, to)
+    ) {
+      byIdentity.delete(from);
+      byIdentity.set(to, cell);
+    }
+  }
+  return next.map((t) => {
+    const key = normPath(t.identity);
+    const cell = byIdentity.get(key);
+    if (cell === undefined) return mint();
+    byIdentity.delete(key);
+    return cell;
+  });
+}
+
 /** Moves a relocated repository's tab to `moved`, its new main folder. A tab
  *  matches by an identity in either on-disk form of the old path (the relocate
  *  migration's rule, under `norm`) or by its own path. The first match takes

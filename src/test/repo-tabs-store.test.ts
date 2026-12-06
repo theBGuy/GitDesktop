@@ -1137,7 +1137,7 @@ describe("planRetarget", () => {
     expect(plan?.entry()).toEqual(Z);
   });
 
-  it("keeps the entry when the departure's own read fails", async () => {
+  it("answers no entry when the departure's own read fails", async () => {
     seed([A]);
     const store = await fresh();
     await store.loadRepoTabs();
@@ -1148,7 +1148,7 @@ describe("planRetarget", () => {
     });
     const plan = store.planRetarget("C:/u", { path: Z.path }, "open");
     await plan?.settled;
-    expect(plan?.entry()).toEqual(Z);
+    expect(plan?.entry()).toBeNull();
   });
 
   it("answers no entry for a history step from a folder known to have no tab, still learning the target", async () => {
@@ -1215,6 +1215,485 @@ describe("planRetarget", () => {
     gate.release();
     await plan?.settled;
     expect(plan?.entry()).toEqual(Z);
+  });
+
+  it("makes no identity call for a path whose plan a departure-free rule refuses", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const commands = unmockedCommands.length;
+    // The departure is unknown to memory; the target already has a tab.
+    expect(store.planRetarget("C:/u", { path: B.path }, "open")).toBeNull();
+    expect(store.planRetarget("C:/u", { path: B.path }, "history")).toBeNull();
+    noCalls(commands);
+  });
+
+  it("uses a capture as given, with no second capture and no second read", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const departure = store.captureDeparture(R1_WT);
+    expect(h.identity.mock.calls).toEqual([[R1_WT]]);
+    const plan = store.planRetarget(departure, { path: Z.path }, "open");
+    await plan?.settled;
+    expect(h.identity.mock.calls.map(([p]) => p).sort()).toEqual(
+      [R1_WT, Z.path].sort(),
+    );
+    expect(plan?.entry()).toEqual(Z);
+  });
+
+  it("keeps a capture taken as no tab at none after the folder gains a tab", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    h.peek.set("C:/u", "C:/u/.git");
+    const departure = store.captureDeparture("C:/u");
+    expect(departure.state()).toBe("none");
+    await store.addRepoTab({ path: "C:/u", name: "u" });
+    expect(store.tabForPath("C:/u")).not.toBeNull();
+    expect(departure.state()).toBe("none");
+    expect(departure.tab()).toBeNull();
+    expect(store.planRetarget(departure, { path: Z.path }, "open")).toBeNull();
+  });
+
+  it.each(["before", "after"] as const)(
+    "resolves a held departure read against the list at the capture, the folder kept %s the target resolves",
+    async (when) => {
+      seed([A]);
+      const store = await fresh();
+      await store.loadRepoTabs();
+      const departure = deferDeparture("C:/u");
+      const target: { release: () => void } = { release: () => undefined };
+      let targetAnswered = false;
+      const list = h.list.getMockImplementation();
+      h.list.mockImplementation(async (p, opts) => {
+        if (p === Z.path && when === "before")
+          await new Promise<void>((r) => {
+            target.release = r;
+          });
+        const answer = await list?.(p, opts);
+        if (p === Z.path) targetAnswered = true;
+        return answer;
+      });
+      const plan = store.planRetarget("C:/u", { path: Z.path }, "open");
+      expect(plan).not.toBeNull();
+      if (when === "after") await new Promise((r) => setTimeout(r, 10));
+      expect(targetAnswered).toBe(when === "after");
+      await store.addRepoTab({ path: "C:/u", name: "u" });
+      target.release();
+      departure.release();
+      await plan?.settled;
+      expect(plan?.entry()).toBeNull();
+      expect(plan?.land("C:/u")).toBe(false);
+      expect(store.getRepoTabs().map((t) => t.name)).toEqual(["r1", "u"]);
+    },
+  );
+
+  it.each([
+    ["rejects", () => Promise.reject(new Error("ipc down"))],
+    ["is still pending at the ask", () => new Promise<string>(() => undefined)],
+  ])(
+    "re-points nothing when the departure's read %s and the folder is kept in the hold",
+    async (_n, firstRead) => {
+      seed([A]);
+      const store = await fresh();
+      await store.loadRepoTabs();
+      const resolve = h.identity.getMockImplementation();
+      let first = true;
+      h.identity.mockImplementation((p) => {
+        if (p === "C:/u" && first) {
+          first = false;
+          return firstRead();
+        }
+        return (resolve ?? (async () => p))(p);
+      });
+      const plan = store.planRetarget("C:/u", { path: Z.path }, "open");
+      expect(plan).not.toBeNull();
+      await store.addRepoTab({ path: "C:/u", name: "u" });
+      await vi.waitFor(() =>
+        expect(h.list).toHaveBeenCalledWith(Z.path, { prune: false }),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      expect(plan?.entry()).toBeNull();
+      expect(plan?.land("C:/u")).toBe(false);
+      expect(store.getRepoTabs().map((t) => t.name)).toEqual(["r1", "u"]);
+    },
+  );
+
+  it("re-points the plan's cell from the tab on screen", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const plan = store.planRetarget(A.path, { path: Z.path }, "open");
+    await plan?.settled;
+    // Not the tab on screen: nothing changes.
+    expect(plan?.land(B.path)).toBe(false);
+    expect(plan?.land(null)).toBe(false);
+    expect(store.getRepoTabs()).toEqual([A, B]);
+    expect(plan?.land(A.path)).toBe(true);
+    expect(store.getRepoTabs()).toEqual([Z, B]);
+  });
+
+  it("re-points a history step's cell only while the screen is on it", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const plan = store.planRetarget(A.path, { path: Z.path }, "history");
+    await plan?.settled;
+    expect(plan?.land(B.path)).toBe(false);
+    expect(store.getRepoTabs()).toEqual([A, B]);
+    expect(plan?.land(A.path)).toBe(true);
+    expect(store.getRepoTabs()).toEqual([Z, B]);
+  });
+
+  it("follows the cell through an earlier landing's re-point", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const Y = { identity: "C:/y/.git", path: "C:/y", name: "y" };
+    const first = store.planRetarget(A.path, { path: Z.path }, "open");
+    const second = store.planRetarget(A.path, { path: Y.path }, "open");
+    await Promise.all([first?.settled, second?.settled]);
+    expect(first?.land(A.path)).toBe(true);
+    expect(second?.land(Z.path)).toBe(true);
+    expect(store.getRepoTabs()).toEqual([Y, B]);
+    await vi.waitFor(() => expect(h.saves).toBe(2));
+    expect(diskTabs()).toEqual([Y, B]);
+  });
+
+  it("re-points nothing once the captured tab closed in the hold", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const departure = store.captureDeparture(A.path);
+    const plan = store.planRetarget(departure, { path: Z.path }, "open");
+    await plan?.settled;
+    store.closeRepoTab(A.identity);
+    expect(departure.state()).toBe("cell");
+    expect(departure.tab()).toBeNull();
+    expect(plan?.land(A.path)).toBe(false);
+    expect(store.getRepoTabs()).toEqual([B]);
+  });
+
+  describe("given a caller's earlier capture", () => {
+    it("refuses a given capture of no tab, the folder kept in between", async () => {
+      seed([A, B]);
+      const store = await fresh();
+      await store.loadRepoTabs();
+      h.peek.set("C:/u", "C:/u/.git");
+      const given = store.captureDeparture("C:/u");
+      await store.addRepoTab({ path: "C:/u", name: "u" });
+      const plan = store.planRetarget("C:/u", { path: Z.path }, "open");
+      await plan?.settled;
+      expect(plan?.land("C:/u", given)).toBe(false);
+      expect(store.getRepoTabs().map((t) => t.name)).toEqual(["r1", "r2", "u"]);
+      // Without it, the call-time capture decides.
+      expect(plan?.land("C:/u")).toBe(true);
+      expect(store.getRepoTabs()).toEqual([A, B, Z]);
+    });
+
+    it("refuses a given live cell that is not the tab on screen", async () => {
+      seed([A, B]);
+      const store = await fresh();
+      await store.loadRepoTabs();
+      const given = store.captureDeparture(B.path);
+      const plan = store.planRetarget(A.path, { path: Z.path }, "open");
+      await plan?.settled;
+      expect(plan?.land(A.path, given)).toBe(false);
+      expect(store.getRepoTabs()).toEqual([A, B]);
+    });
+
+    it("refuses a given capture still pending", async () => {
+      seed([A, B]);
+      const store = await fresh();
+      await store.loadRepoTabs();
+      const gate = deferDeparture(R1_WT);
+      const given = store.captureDeparture(R1_WT);
+      expect(given.state()).toBe("pending");
+      const plan = store.planRetarget(A.path, { path: Z.path }, "open");
+      await plan?.settled;
+      expect(plan?.land(A.path, given)).toBe(false);
+      expect(store.getRepoTabs()).toEqual([A, B]);
+      gate.release();
+      await given.settled;
+      expect(given.tab()).toEqual(A);
+    });
+
+    it("re-points with a given capture of the plan's own cell", async () => {
+      seed([A, B]);
+      const store = await fresh();
+      await store.loadRepoTabs();
+      const given = store.captureDeparture(A.path);
+      const plan = store.planRetarget(A.path, { path: Z.path }, "open");
+      await plan?.settled;
+      expect(plan?.land(A.path, given)).toBe(true);
+      expect(store.getRepoTabs()).toEqual([Z, B]);
+      expect(given.tab()).toEqual(Z);
+    });
+  });
+});
+
+describe("captureDeparture", () => {
+  const R1_WT = "C:/repos/r1-wt";
+
+  it("answers from memory with no IPC call", async () => {
+    const commands = unmockedCommands.length;
+    const empty = await fresh();
+    await empty.loadRepoTabs();
+    expect(empty.captureDeparture(A.path).state()).toBe("none");
+    seed([A, B]);
+    h.opened = false;
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const none = store.captureDeparture(null);
+    expect([none.path, none.state(), none.tab()]).toEqual([null, "none", null]);
+    const cell = store.captureDeparture("c:\\Repos\\R2");
+    expect(cell.state()).toBe("cell");
+    expect(cell.tab()).toBe(store.getRepoTabs()[1]);
+    await expect(cell.settled).resolves.toBeUndefined();
+    h.peek.set("C:/u", "C:/u/.git");
+    expect(store.captureDeparture("C:/u").state()).toBe("none");
+    expect(h.identity).not.toHaveBeenCalled();
+    expect(unmockedCommands.length).toBe(commands);
+  });
+
+  it("starts one identity read for a folder memory cannot place, and resolves it to the cell", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const departure = store.captureDeparture(R1_WT);
+    expect(h.identity.mock.calls).toEqual([[R1_WT]]);
+    expect([departure.state(), departure.tab()]).toEqual(["pending", null]);
+    await departure.settled;
+    expect(departure.state()).toBe("cell");
+    expect(departure.tab()).toEqual(A);
+    expect(h.identity).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["an identity with no tab", async (p: string) => `${p}/.git`, "C:/u"],
+    // A folder spelled as A's identity: read as an identity, it would place A.
+    ["the raw path", async (p: string) => p, A.identity],
+    [
+      "a rejection",
+      async (): Promise<string> => {
+        throw new Error("ipc down");
+      },
+      "C:/u",
+    ],
+  ])("reads %s as no tab", async (_n, read, folder) => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    h.identity.mockImplementation(read);
+    const departure = store.captureDeparture(folder);
+    expect(departure.state()).toBe("pending");
+    await expect(departure.settled).resolves.toBeUndefined();
+    expect([departure.state(), departure.tab()]).toEqual(["none", null]);
+  });
+
+  /** Holds R1_WT's first identity read until the returned function answers it;
+   *  every other read answers at once. */
+  const holdRead = () => {
+    const resolve = h.identity.getMockImplementation();
+    let answer: (identity: string) => void = () => undefined;
+    let held = false;
+    h.identity.mockImplementation((p) => {
+      if (p !== R1_WT || held) return (resolve ?? (async () => p))(p);
+      held = true;
+      return new Promise<string>((r) => {
+        answer = r;
+      });
+    });
+    return (identity: string) => answer(identity);
+  };
+
+  it("resolves a held read to the cell, which has followed a re-point meanwhile", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const answer = holdRead();
+    const departure = store.captureDeparture(R1_WT);
+    expect(departure.state()).toBe("pending");
+    expect(store.retargetRepoTab(A.identity, Z)).toBe(true);
+    answer(A.identity);
+    await departure.settled;
+    expect(departure.state()).toBe("cell");
+    expect(departure.tab()).toEqual(Z);
+  });
+
+  it("resolves a held read to a dead cell when its tab closed and was added back", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const answer = holdRead();
+    const departure = store.captureDeparture(R1_WT);
+    expect(departure.state()).toBe("pending");
+    store.closeRepoTab(A.identity);
+    await store.addRepoTab({ path: A.path, name: A.name });
+    expect(store.getRepoTabs().map((t) => t.identity)).toContain(A.identity);
+    answer(A.identity);
+    await departure.settled;
+    expect(departure.state()).toBe("cell");
+    expect(departure.tab()).toBeNull();
+  });
+
+  it.each([
+    [
+      "throws synchronously",
+      (): Promise<string> => {
+        throw new Error("sync");
+      },
+    ],
+    // A's own identity, which would place the folder were it read.
+    ["answers a non-promise", () => A.identity as unknown as Promise<string>],
+  ])(
+    "never throws when the resolver %s, and reads no tab at once",
+    async (_n, read) => {
+      seed([A]);
+      const store = await fresh();
+      await store.loadRepoTabs();
+      h.identity.mockImplementation(read);
+      let departure: ReturnType<Store["captureDeparture"]> | undefined;
+      expect(() => {
+        departure = store.captureDeparture("C:/u");
+      }).not.toThrow();
+      expect(h.identity).toHaveBeenCalledOnce();
+      expect([departure?.state(), departure?.tab()]).toEqual(["none", null]);
+      await expect(departure?.settled).resolves.toBeUndefined();
+    },
+  );
+});
+
+describe("departure cells", () => {
+  const Y = { identity: "C:/y/.git", path: "C:/y", name: "y" };
+
+  it("follows its tab through two re-points and a move", async () => {
+    seed([A, B, C]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const departure = store.captureDeparture(A.path);
+    expect(store.retargetRepoTab(A.identity, Z)).toBe(true);
+    expect(departure.tab()).toEqual(Z);
+    const atZ = store.captureDeparture(Z.path);
+    expect(store.retargetRepoTab(Z.identity, Y)).toBe(true);
+    expect(departure.tab()).toEqual(Y);
+    expect(atZ.tab()).toEqual(Y);
+    store.moveRepoTab(Y.identity, 2);
+    expect(store.getRepoTabs()).toEqual([B, C, Y]);
+    expect(departure.tab()).toEqual(Y);
+    await vi.waitFor(() => expect(h.saves).toBe(3));
+    expect(departure.tab()).toEqual(Y);
+  });
+
+  it("follows a re-home that keeps the identity, and not one that changes it", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const departure = store.captureDeparture(A.path);
+    await store.rehomeRepoTabs(A.path, "D:/moved", "D:/moved");
+    expect(departure.tab()).toEqual({
+      identity: A.identity,
+      path: "D:/moved",
+      name: "moved",
+    });
+    await store.rehomeRepoTabs("D:/moved", "D:/again", "D:/again/.git");
+    expect(store.getRepoTabs()[0].identity).toBe("D:/again/.git");
+    expect(departure.tab()).toBeNull();
+  });
+
+  it.each([
+    ["closed", (s: Store) => s.closeRepoTab(A.identity)],
+    ["closed by close others", (s: Store) => s.closeOtherRepoTabs(B.identity)],
+    [
+      "dropped by a disk re-apply",
+      (s: Store) => {
+        h.onReload = () => h.disk.set("tabs", [B, C]);
+        s.closeRepoTab(C.identity);
+      },
+    ],
+    [
+      "re-pointed by a write that failed",
+      (s: Store) => {
+        h.failSave = true;
+        vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        s.retargetRepoTab(A.identity, Z);
+      },
+    ],
+    [
+      "forgotten by the test reset",
+      async (s: Store) => {
+        await s.__resetRepoTabsForTests();
+        await s.loadRepoTabs();
+      },
+    ],
+  ])("is dead once its tab is %s", async (_n, act) => {
+    seed([A, B, C]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const departure = store.captureDeparture(A.path);
+    await act(store);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(departure.state()).toBe("cell");
+    expect(departure.tab()).toBeNull();
+  });
+
+  it("is a different cell for a tab added back under the same identity", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const departure = store.captureDeparture(A.path);
+    store.closeRepoTab(A.identity);
+    await store.addRepoTab({ path: A.path, name: A.name });
+    expect(store.getRepoTabs()).toEqual([B, A]);
+    expect(departure.tab()).toBeNull();
+    expect(store.captureDeparture(A.path).tab()).toEqual(A);
+  });
+
+  it("stays with the target's tab when another window already lists it", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const departure = store.captureDeparture(A.path);
+    h.onReload = () => h.disk.set("tabs", [A, Z, B]);
+    expect(store.retargetRepoTab(A.identity, Z)).toBe(true);
+    await vi.waitFor(() => expect(store.getRepoTabs()).toEqual([A, Z, B]));
+    expect(departure.tab()).toEqual(Z);
+    expect(store.captureDeparture(A.path).tab()).toEqual(A);
+  });
+
+  it("a capture stays with its repository when a failed write changes nothing", async () => {
+    seed([A, Z]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    // Holding the lock holds the first write's save; the second queues behind it.
+    let unlock: () => void = () => undefined;
+    h.lockTail = new Promise<void>((r) => {
+      unlock = r;
+    });
+    expect(store.retargetRepoTab(A.identity, B)).toBe(true);
+    expect(store.retargetRepoTab(B.identity, A)).toBe(true);
+    expect(store.getRepoTabs()).toEqual([A, Z]);
+    const capture = store.captureDeparture(A.path);
+    const deliveries = record(store);
+    h.failSave = true;
+    unlock();
+    await vi.waitFor(() => expect(h.saves).toBe(1));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(store.getRepoTabs()).toEqual([A, Z]);
+    expect(capture.tab()).toEqual(A);
+    expect(deliveries).toEqual([]);
+    h.failSave = false;
+    const plan = store.planRetarget(
+      capture,
+      { path: C.path, name: C.name },
+      "open",
+    );
+    expect(plan).not.toBeNull();
+    await plan?.settled;
+    expect(plan?.land(A.path)).toBe(true);
+    expect(store.getRepoTabs()).toEqual([C, Z]);
   });
 });
 

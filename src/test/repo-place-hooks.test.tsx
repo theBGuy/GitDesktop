@@ -45,6 +45,7 @@ const tabMemo = vi.hoisted(() => ({
   plan: null as {
     settled: Promise<void>;
     entry: () => RepoTabEntry | null;
+    land: () => boolean;
   } | null,
 }));
 vi.mock("@/lib/repo-tabs/store", () => ({
@@ -235,6 +236,7 @@ describe("H1: Go back's enabled flag follows what a press can reach", () => {
         release = r;
       }),
       entry: () => (check === "open" ? alphaTab : null),
+      land: () => false,
     };
     if (check === "unknown")
       vi.mocked(validateRepo).mockRejectedValue(new Error("stalled"));

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  carryCells,
   closeOtherTabs,
   closeTab,
   folderName,
@@ -230,3 +231,83 @@ describe("retargetTab", () => {
 
 const byName = (a: RepoTabEntry, b: RepoTabEntry) =>
   a.name.localeCompare(b.name);
+
+describe("carryCells", () => {
+  const counter = (from: number) => {
+    let n = from;
+    return () => ++n;
+  };
+
+  it("keeps each identity's number, under normPath, wherever its tab moves", () => {
+    const prev = [tab(0), tab(1), tab(2)];
+    const respelled = { ...tab(0), identity: "c:\\REPOS\\r0\\.git" };
+    const next = [tab(2), respelled, tab(1)];
+    expect(carryCells(prev, [7, 8, 9], next, null, counter(9))).toEqual([
+      9, 7, 8,
+    ]);
+  });
+
+  it("mints a new number for a new identity, and never reuses one", () => {
+    const mint = counter(9);
+    const prev = [tab(0), tab(1)];
+    // tab(1) closed and tab(2) added.
+    expect(carryCells(prev, [7, 8], [tab(0), tab(2)], null, mint)).toEqual([
+      7, 10,
+    ]);
+    // tab(1) added back: a different cell from the one it had.
+    expect(
+      carryCells(
+        [tab(0), tab(2)],
+        [7, 10],
+        [tab(0), tab(2), tab(1)],
+        null,
+        mint,
+      ),
+    ).toEqual([7, 10, 11]);
+  });
+
+  it("hands a re-pointed tab's number to the tab that replaced it", () => {
+    const prev = [tab(0), tab(1)];
+    const next = [tab(0), tab(5)];
+    const move = { from: "c:/repos/R1/.git", to: tab(5).identity };
+    expect(carryCells(prev, [7, 8], next, move, counter(9))).toEqual([7, 8]);
+    // Chained: the same number again.
+    const again = [tab(0), tab(6)];
+    expect(
+      carryCells(
+        next,
+        [7, 8],
+        again,
+        { from: tab(5).identity, to: tab(6).identity },
+        counter(9),
+      ),
+    ).toEqual([7, 8]);
+  });
+
+  it.each([
+    [
+      "`from` is still listed",
+      [tab(0), tab(1)],
+      [7, 8],
+      [tab(0), tab(1), tab(5)],
+      [7, 8, 10],
+    ],
+    [
+      "`to` was already listed",
+      [tab(0), tab(1), tab(5)],
+      [7, 8, 9],
+      [tab(0), tab(5)],
+      [7, 9],
+    ],
+  ])("follows nothing when %s", (_n, prev, prevCells, next, cells) => {
+    const move = { from: tab(1).identity, to: tab(5).identity };
+    expect(carryCells(prev, prevCells, next, move, counter(9))).toEqual(cells);
+  });
+
+  it("follows nothing for a move whose `from` was never listed", () => {
+    const move = { from: tab(4).identity, to: tab(5).identity };
+    expect(
+      carryCells([tab(0)], [7], [tab(0), tab(5)], move, counter(9)),
+    ).toEqual([7, 10]);
+  });
+});
