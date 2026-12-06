@@ -1,16 +1,33 @@
 import {
   type MutationCache,
+  type QueryClient,
   queryOptions,
   useInfiniteQuery,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
+import {
+  applyMyWorkReviews,
+  type MyWorkOverlay,
+  type MyWorkShownReviews,
+  shownMyWorkReviews,
+} from "@/features/mywork/mywork-utils";
+import {
+  myWorkGeneration,
+  subscribeMyWorkGeneration,
+} from "@/lib/account-change";
 import { useMutation } from "@/lib/started-mutation";
 import { COLD_START_NO_GH } from "@/lib/test-mode";
 import * as api from "../api";
-import type { ForgeProvider, ForgeSearchList, MyWorkSources } from "../types";
-import { keepPreviousDataForRepo } from "./core";
+import type {
+  ForgeProvider,
+  ForgeSearchList,
+  MyWorkPage,
+  MyWorkReviews,
+  MyWorkSources,
+} from "../types";
+import { keepPreviousDataForKeyAxes } from "./core";
 import { invalidateStarHistoryForSlug } from "./insights";
 import { useMutationCacheSnapshot } from "./internal";
 import {
@@ -75,14 +92,37 @@ export function useForgeOwnedNamespaces(
  *  window is otherwise how long a just-connected account stays invisible. */
 export const MY_WORK_SOURCES_KEY = ["my-work-sources"] as const;
 
-/** Every inbox page, as a key prefix: one entry per provider, each carrying a
- *  repo-paths axis after it. */
+/** Every inbox page and review read, as a key prefix: the provider follows it,
+ *  then the account generation. */
 export const MY_WORK_PAGES_KEY = ["forge-my-work"] as const;
 
-/** One provider's inbox page prefix — the sorted repo-paths axis follows it, so
- *  this is what an invalidation targets. */
+/** One provider's inbox prefix, across every account generation: what a
+ *  provider-wide invalidation targets. */
 export const myWorkPageKey = (provider: ForgeProvider) =>
   [...MY_WORK_PAGES_KEY, provider] as const;
+
+// The builders below are the only spelling of the inbox key layout. Every page
+// and review key carries the account generation (`myWorkGeneration`), so a
+// read answered for the previous account lands under a key no observer shows.
+
+/** One provider's inbox under one account generation. */
+export const myWorkGenerationKey = (
+  provider: ForgeProvider,
+  generation: number,
+) => [...myWorkPageKey(provider), generation] as const;
+
+/** One page entry: the sorted repo-paths axis (null when unscoped). */
+export const myWorkPageEntryKey = (
+  provider: ForgeProvider,
+  generation: number,
+  paths: string[] | null,
+) => [...myWorkGenerationKey(provider, generation), paths] as const;
+
+/** Every review read of one provider under one account generation. */
+export const myWorkReviewsPrefix = (
+  provider: ForgeProvider,
+  generation: number,
+) => [...myWorkGenerationKey(provider, generation), "reviews"] as const;
 
 /** The "no forge connected" answer cold-start test mode forces. */
 const NO_MY_WORK_SOURCES: MyWorkSources = {
@@ -126,21 +166,140 @@ export function usePrefetchMyWorkSources() {
   }, [queryClient]);
 }
 
+/** One provider's review read for one page load, under its page's generation. */
+export const myWorkReviewsKey = (
+  provider: ForgeProvider,
+  generation: number,
+  loadId: number | null,
+) => [...myWorkReviewsPrefix(provider, generation), loadId] as const;
+
+/** Where a leg's review read stands: `none` while it isn't running and has no
+ *  outcome for the current page (the page is refetching, or the provider has
+ *  no review read). */
+export type MyWorkReviewsPhase =
+  | "none"
+  | "checking"
+  | "offline"
+  | "landed"
+  | "failed";
+
+/** Which providers have a review read after their page read. */
+const HAS_REVIEWS_READ: Record<ForgeProvider, boolean> = {
+  github: true,
+  gitlab: true,
+  bitbucket: false,
+};
+
+/** A page as cached: the wire page plus the id of the read that produced it,
+ *  and `held`, what the load it replaced displayed when it landed (null when
+ *  there was none, or the provider has no review read). The hold lives in the
+ *  page entry, so a remount or anything that drops the entry treats it as the
+ *  page. */
+type LoadedMyWorkPage = MyWorkPage & {
+  loadId: number;
+  held: MyWorkShownReviews | null;
+};
+
+/** A review read's outcome, always data: a failure resolves rather than
+ *  erroring, so the next load always holds what this load displayed. */
+type MyWorkReviewsOutcome = {
+  failed: boolean;
+  facts: MyWorkReviews | null;
+};
+
+/** Page-load ids, one per successful page read in this process. */
+let myWorkLoadSeq = 0;
+
+const nextMyWorkLoadId = () => {
+  myWorkLoadSeq += 1;
+  return myWorkLoadSeq;
+};
+
+/** First match: no review read or no own page → none; the load's own settled
+ *  outcome; the hold its page carries; else pending. */
+function myWorkOverlayOf(
+  hasReviews: boolean,
+  ownPage: LoadedMyWorkPage | undefined,
+  outcome: MyWorkReviewsOutcome | undefined,
+): MyWorkOverlay {
+  if (!hasReviews || ownPage === undefined) return { kind: "none" };
+  if (outcome !== undefined) {
+    if (outcome.failed) return { kind: "failed" };
+    return outcome.facts === null
+      ? { kind: "none" }
+      : { kind: "landed", facts: outcome.facts };
+  }
+  const held = ownPage.held ?? null;
+  return held === null ? { kind: "pending" } : { kind: "held", shown: held };
+}
+
+/** What the load cached under the page entry displays right now, for the load
+ *  replacing it to hold. Read when the new page read has answered, so an
+ *  outcome that landed while it ran is part of it. Both keys come from the one
+ *  `generation`, so the outcome read is always the page's own. */
+function outgoingMyWorkDisplay(
+  client: QueryClient,
+  provider: ForgeProvider,
+  generation: number,
+  paths: string[] | null,
+): MyWorkShownReviews | null {
+  if (!HAS_REVIEWS_READ[provider]) return null;
+  const outgoing = client.getQueryData<LoadedMyWorkPage>(
+    myWorkPageEntryKey(provider, generation, paths),
+  );
+  if (outgoing === undefined) return null;
+  const outcome = client.getQueryData<MyWorkReviewsOutcome>(
+    myWorkReviewsKey(provider, generation, outgoing.loadId),
+  );
+  return shownMyWorkReviews(
+    provider,
+    outgoing,
+    myWorkOverlayOf(true, outgoing, outcome),
+  );
+}
+
 /** The viewer's work items across every repository on a provider, for the
  *  cross-repo inbox. Resolves the whole `MyWorkPage` envelope, not a bare array,
  *  so consumers can read its `truncated` flag. The key carries no host/account
- *  axis, same as `["forge-repos", provider]` — one ambient account per provider
- *  today. `repoPaths` scopes providers that can't search account-wide; it is
- *  sorted into the key so caller order can't fork the cache. */
+ *  axis, one ambient account per provider; it carries the account generation
+ *  instead, which a route that changes the signed-in account bumps once that
+ *  change has succeeded (see `myWorkGeneration`). `repoPaths` scopes providers that can't search account-wide; it is
+ *  sorted into the key so caller order can't fork the cache.
+ *
+ *  Two reads: the page read paints the rows, and the provider's optional review
+ *  read follows it (`myWorkReviewsKey`), its answer applied over the page as an
+ *  overlay (`data` is the overlay-applied page). The reviews query can run only
+ *  under a load id a successful page read returned (its key holds null while
+ *  there is none), and never for a provider with no review read (Bitbucket),
+ *  and one id is read once. Its `enabled` is a function that also reads the
+ *  page's cache state live, so a refetch that names the
+ *  page (an invalidation) never runs the review read while that page
+ *  is invalidated or fetching. Until a load's own read settles, its page shows
+ *  the `held` display its entry carries. */
 export function useForgeMyWork(
   provider: ForgeProvider,
   enabled: boolean,
   repoPaths?: string[],
 ) {
+  const queryClient = useQueryClient();
+  const generation = useSyncExternalStore(
+    subscribeMyWorkGeneration,
+    myWorkGeneration,
+  );
   const paths = repoPaths ? [...repoPaths].sort() : null;
-  return useQuery({
-    queryKey: [...myWorkPageKey(provider), paths] as const,
-    queryFn: () => api.forgeMyWork(provider, paths ?? undefined),
+  const pageKey = myWorkPageEntryKey(provider, generation, paths);
+  const page = useQuery({
+    queryKey: pageKey,
+    queryFn: async (): Promise<LoadedMyWorkPage> => {
+      const read = await api.forgeMyWork(provider, paths ?? undefined);
+      const held = outgoingMyWorkDisplay(
+        queryClient,
+        provider,
+        generation,
+        paths,
+      );
+      return { ...read, loadId: nextMyWorkLoadId(), held };
+    },
     enabled,
     staleTime: 60_000,
     retry: false,
@@ -148,12 +307,78 @@ export function useForgeMyWork(
     // removed (only `path` is in the key, and the owner probe never rewrites it),
     // so keep the outgoing page instead of dropping its rows out of the merge
     // until the new key lands.
-    // Pinned on the provider segment (index 1) and no further: another forge's
-    // page is a different inbox, while another path set is the same forge's.
+    // Pinned on the provider (index 1) and the generation (index 2) and no
+    // further: another forge's page is a different inbox, and rows are reused
+    // only under the same generation (each bump advances it for every
+    // provider), while another path set is the same forge's.
     // CALLER CONTRACT: gate on `!isPlaceholderData` before counting a leg as
     // ANSWERED — placeholder rows belong to the previous key.
-    placeholderData: keepPreviousDataForRepo(provider, 1),
+    // Built from the render's generation: the observer reuses a placeholder it
+    // already placed for as long as the function's identity holds.
+    placeholderData: keepPreviousDataForKeyAxes(provider, [[2, generation]]),
   });
+
+  const ownPage = page.isPlaceholderData ? undefined : page.data;
+  const loadId = ownPage?.loadId ?? null;
+  const hasReviews = HAS_REVIEWS_READ[provider];
+  // The render-time half re-arms the read once its page settles; the live half
+  // sees an invalidation that happened since this render.
+  const snapshot =
+    enabled && loadId !== null && hasReviews && page.fetchStatus === "idle";
+  const live = () => {
+    const state = queryClient.getQueryState<LoadedMyWorkPage>(pageKey);
+    return (
+      state !== undefined &&
+      state.data?.loadId === loadId &&
+      state.fetchStatus === "idle" &&
+      // A failed fetch also marks the query invalidated; only an invalidation
+      // still waiting on its refetch holds the read.
+      !(state.isInvalidated && state.status !== "error")
+    );
+  };
+  const reviews = useQuery({
+    queryKey: myWorkReviewsKey(provider, generation, loadId),
+    queryFn: async (): Promise<MyWorkReviewsOutcome> => {
+      try {
+        const facts = await api.forgeMyWorkReviews(provider);
+        return { failed: false, facts };
+      } catch {
+        return { failed: true, facts: null };
+      }
+    },
+    enabled: () => snapshot && live(),
+    // Settled outcomes are static: an invalidation never re-reads them, and a
+    // new page load reads under a new key.
+    staleTime: "static",
+    retry: false,
+  });
+
+  const ownOutcome = reviews.data;
+  const overlay = myWorkOverlayOf(hasReviews, ownPage, ownOutcome);
+  const data =
+    page.data === undefined
+      ? undefined
+      : applyMyWorkReviews(provider, page.data, overlay);
+  const reviewsPhase: MyWorkReviewsPhase = ((): MyWorkReviewsPhase => {
+    switch (true) {
+      case ownOutcome !== undefined:
+        return ownOutcome.failed ? "failed" : "landed";
+      case reviews.fetchStatus === "paused":
+        return "offline";
+      case reviews.fetchStatus === "fetching":
+        return "checking";
+      default:
+        return "none";
+    }
+  })();
+  return {
+    ...page,
+    data,
+    reviewsPhase,
+    // A held answer only: holding a page that was itself still waiting on its
+    // first check claims nothing about rows that may join.
+    reviewsHeld: overlay.kind === "held" && overlay.shown.answered,
+  };
 }
 
 // ── Explore: search / browse / fork / star / README ──────────────────────────

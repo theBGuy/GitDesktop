@@ -101,6 +101,7 @@ const item = (repoName: string, number: number): MyWorkItem => ({
   url: `https://github.com/acme/${repoName}/pull/${number}`,
   updatedAt: `2026-01-0${number}T00:00:00Z`,
   provider: "github",
+  reviewState: "none",
 });
 
 beforeEach(() => {
@@ -137,6 +138,17 @@ const followUp = (target: Element = document.body) =>
   );
 
 const settle = () => act(() => new Promise((r) => setTimeout(r, 50)));
+
+// What jsdom itself defines on HTMLElement.prototype for the members MK13 stubs,
+// read before any test runs, so MK13 can prove its teardown put back these exact
+// descriptors and not merely some getter.
+const MK13_STUBBED = ["scrollTo", "offsetHeight", "scrollHeight"] as const;
+const JSDOM_DESCRIPTORS = new Map(
+  MK13_STUBBED.map((k) => [
+    k,
+    Object.getOwnPropertyDescriptor(HTMLElement.prototype, k),
+  ]),
+);
 
 // jsdom lays nothing out, so the virtualized list (@tanstack/virtual-core sizes
 // its viewport from the scroll element's clientWidth/clientHeight) paints no
@@ -263,7 +275,7 @@ describe("with rendered rows", () => {
     expect(followUp()).toBe(true);
   });
 
-  it("MK13: the Menu key on a row that offers a clone opens its menu, not the dialog", async () => {
+  it("MK14: the Menu key on a row that offers a clone opens its menu, not the dialog", async () => {
     const { input } = renderScreen();
     fireEvent.keyDown(input, { key: "ArrowDown" });
     expect(fireEvent.keyDown(input, { key: "ContextMenu" })).toBe(false);
@@ -294,6 +306,82 @@ describe("with rendered rows", () => {
     expect(toastError).toHaveBeenCalledWith(refusal);
     await settle();
     expect(toastError).toHaveBeenCalledTimes(1);
+  });
+
+  it("MK13: the Menu key on a row scrolled out of the window brings it back, then opens its menu", async () => {
+    data.items = Array.from({ length: 60 }, (_, i) => ({
+      ...item(`r${i}`, i + 1),
+      updatedAt: new Date(Date.UTC(2026, 0, 1, 0, 60 - i)).toISOString(),
+    }));
+    // jsdom can't lay out, so the evidence is call ORDER: virtual-core scrolls
+    // through element.scrollTo, and the menu opens from a contextmenu event.
+    const order: string[] = [];
+    const tops: number[] = [];
+    const scrollTo = vi.fn((arg?: { top?: number }) => {
+      if (typeof arg?.top === "number") tops.push(arg.top);
+      if (typeof arg?.top === "number" && arg.top > 0) order.push("scroll");
+    });
+    const onContextMenu = () => order.push("contextmenu");
+    // jsdom measures every row at 0 px, which would fit all 60 in the window,
+    // and its scrollHeight of 0 would cap any scroll at 0: rows take the
+    // estimate's 33 px, the list the sum of them. jsdom's own descriptors are
+    // put back afterwards (offsetHeight is HTMLElement.prototype's own).
+    const stubs: Record<string, PropertyDescriptor> = {
+      scrollTo: { configurable: true, writable: true, value: scrollTo },
+      offsetHeight: { configurable: true, get: () => 33 },
+      scrollHeight: { configurable: true, get: () => 60 * 33 },
+    };
+    const saved = new Map(
+      Object.keys(stubs).map((k) => [
+        k,
+        Object.getOwnPropertyDescriptor(HTMLElement.prototype, k),
+      ]),
+    );
+    const listEnd = 60 * 33;
+    for (const [k, d] of Object.entries(stubs)) {
+      Object.defineProperty(HTMLElement.prototype, k, d);
+    }
+    document.addEventListener("contextmenu", onContextMenu, true);
+    try {
+      const { input } = renderScreen();
+      // The window holds the first rows only, so the last one starts unmounted.
+      expect(screen.getAllByRole("option").length).toBeLessThan(60);
+      // From no selection ArrowUp makes the LAST row active.
+      fireEvent.keyDown(input, { key: "ArrowUp" });
+      const activeId = input.getAttribute("aria-activedescendant");
+      expect(activeId).not.toBeNull();
+      expect(
+        document.getElementById(activeId as string),
+        "aria-activedescendant resolves",
+      ).not.toBeNull();
+      order.length = 0;
+      tops.length = 0;
+      expect(fireEvent.keyDown(input, { key: "ContextMenu" })).toBe(false);
+      expect(order.includes("scroll"), "scrollTo revealed the row").toBe(true);
+      expect(order.slice(0, 2), "scrolled before the menu opened").toEqual([
+        "scroll",
+        "contextmenu",
+      ]);
+      // The stubbed scrollTo moves nothing, so the virtualizer still reads the
+      // list at the top and the reveal must scroll again: under align "auto" a
+      // row below the window lands with its bottom edge on the viewport's.
+      expect(tops[0], "the reveal scrolled to the last row").toBe(
+        listEnd - CLIENT_SIZE.clientHeight,
+      );
+      expect(await screen.findByRole("menu")).toBeInTheDocument();
+    } finally {
+      document.removeEventListener("contextmenu", onContextMenu, true);
+      for (const [k, d] of saved) {
+        if (d === undefined) Reflect.deleteProperty(HTMLElement.prototype, k);
+        else Object.defineProperty(HTMLElement.prototype, k, d);
+      }
+    }
+    // The teardown put back jsdom's own descriptors, not merely some getter.
+    for (const k of MK13_STUBBED) {
+      const now = Object.getOwnPropertyDescriptor(HTMLElement.prototype, k);
+      // In full, so an enumerable or configurable drift fails too.
+      expect(now, `${k} descriptor restored`).toEqual(JSDOM_DESCRIPTORS.get(k));
+    }
   });
 });
 

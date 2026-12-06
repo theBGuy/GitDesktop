@@ -68,6 +68,30 @@ export const ACTIONS = [
     defaultBinding: "mod+shift+m",
   },
   {
+    id: "my-work-review-any",
+    label: "Filter My work: Any review state",
+    category: "Application",
+    defaultBinding: null,
+  },
+  {
+    id: "my-work-review-requested",
+    label: "Filter My work: To review",
+    category: "Application",
+    defaultBinding: null,
+  },
+  {
+    id: "my-work-review-reviewed",
+    label: "Filter My work: Reviewed",
+    category: "Application",
+    defaultBinding: null,
+  },
+  {
+    id: "my-work-clear-filters",
+    label: "Clear My work filters",
+    category: "Application",
+    defaultBinding: null,
+  },
+  {
     id: "open-mcp-servers-settings",
     label: "MCP server settings",
     category: "Application",

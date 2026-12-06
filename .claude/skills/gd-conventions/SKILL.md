@@ -1135,6 +1135,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **Repo-identity keying** — per-repo state keys on the repo IDENTITY
   (`useRepoIdentity` / the shared `--git-common-dir` resolver), never a raw
   checkout path; a raw-path key diverges across worktrees of one repo.
+- **My work account isolation** — a route that changes the signed-in forge
+  account calls `bumpMyWorkGeneration` (`src/lib/account-change.ts`) once the
+  change has succeeded; inbox page and review keys come from the builders in
+  `src/lib/git/queries/forge-repos.ts` (`myWorkPageEntryKey`, `myWorkReviewsKey`),
+  which carry the generation; nothing resets or removes under the inbox root,
+  since a fetch that has already resolved still writes its result after a reset.
 - **Held repo navigation** — every route that opens a repo warms the shell
   first and, except the worktree promote's landing (a system move off
   a folder it is deleting), yields to newer intent: picked opens via
