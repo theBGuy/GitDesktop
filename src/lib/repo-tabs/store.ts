@@ -1,7 +1,7 @@
 import { withAppStoreLock } from "@/lib/app-store-lock";
 import { normPath } from "@/lib/git/path";
 import { peekRepoIdentity, repoIdentityStrict } from "@/lib/git/repo-identity";
-import { listUserWorktrees } from "@/lib/git/worktree";
+import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
 import {
   memoizedStoreLoader,
   reloadToleratingEmptyStore,
@@ -16,6 +16,7 @@ import {
   parseTabs,
   type RepoTabEntry,
   rehomeTabs,
+  retargetTab,
   sameTabs,
   type TabChange,
   tabWithIdentity,
@@ -89,6 +90,15 @@ const matchedCheckouts = new Map<string, string>();
  *  answer. Only then, the checkouts this session matched to a tab (normPath). null when
  *  none matches. */
 export function tabForPath(path: string | null): RepoTabEntry | null {
+  return tabKnownForPath(path) ?? null;
+}
+
+/** tabForPath's three answers kept apart: the tab, null (known to have none), or
+ *  undefined when memory cannot tell (no path match, no identity answer other than
+ *  the raw-path fallback, no checkout matched this session). */
+export function tabKnownForPath(
+  path: string | null,
+): RepoTabEntry | null | undefined {
   if (path === null) return null;
   const at = normPath(path);
   const byPath = snapshot.find((t) => normPath(t.path) === at);
@@ -102,7 +112,7 @@ export function tabForPath(path: string | null): RepoTabEntry | null {
   }
   const matched = matchedCheckouts.get(at);
   return matched === undefined
-    ? null
+    ? undefined
     : (tabWithIdentity(snapshot, matched) ?? null);
 }
 
@@ -222,12 +232,42 @@ function mutate(change: TabChange): Promise<readonly RepoTabEntry[]> {
   });
 }
 
-/** Runs a void mutation unless it changes nothing in the view. */
-function mutateVoid(change: TabChange): void {
-  if (sameTabs(change(snapshot), snapshot)) return;
+/** Runs a void mutation unless it changes nothing in the view; true when it ran. */
+function mutateVoid(change: TabChange): boolean {
+  if (sameTabs(change(snapshot), snapshot)) return false;
   mutate(change).catch((error: unknown) => {
     console.warn("[repo-tabs] couldn't save the tab list", error);
   });
+  return true;
+}
+
+/** Rejects when the resolver answers the input path, its answer for a folder that
+ *  isn't a repository. */
+async function strictIdentityOf(path: string): Promise<string> {
+  const identity = await repoIdentityStrict(path);
+  if (identity === path) throw new Error(`${path} is not a git repository.`);
+  return identity;
+}
+
+// Non-pruning: resolving a tab entry has no business pruning stale worktrees.
+const entryWorktrees = (path: string) =>
+  listUserWorktrees(path, { prune: false });
+
+function entryFrom(
+  repo: { path: string; name: string },
+  identity: string,
+  worktrees: readonly UserWorktree[],
+): RepoTabEntry {
+  const main = worktrees.find((w) => w.isMain);
+  if (!main) throw new Error(`Couldn't find the main folder of ${repo.name}.`);
+  // The caller's spelling for a main checkout, the spelling recents rows use.
+  return normPath(main.path) === normPath(repo.path)
+    ? { identity, path: repo.path, name: repo.name }
+    : {
+        identity,
+        path: main.path,
+        name: folderName(main.path) || main.path,
+      };
 }
 
 /** Rejects, changing nothing, when identity cannot be resolved (an IPC failure, or the
@@ -240,29 +280,133 @@ export async function addRepoTab(repo: {
 }): Promise<RepoTabEntry> {
   if (!repo || !nonEmpty(repo.path) || !nonEmpty(repo.name))
     throw new Error("A tab needs a repository folder and name.");
-  const identity = await repoIdentityStrict(repo.path);
-  // The resolver answers the input path for a folder that isn't a repository.
-  if (identity === repo.path)
-    throw new Error(`${repo.path} is not a git repository.`);
+  const identity = await strictIdentityOf(repo.path);
   // Awaited first, so no delivery can precede the disk tabs.
   await loadRepoTabs();
   const existing = tabWithIdentity(snapshot, identity);
   if (existing) return existing;
-  // Non-pruning: an add has no business pruning stale worktrees.
-  const worktrees = await listUserWorktrees(repo.path, { prune: false });
-  const main = worktrees.find((w) => w.isMain);
-  if (!main) throw new Error(`Couldn't find the main folder of ${repo.name}.`);
-  // The caller's spelling for a main checkout, the spelling recents rows use.
-  const entry: RepoTabEntry =
-    normPath(main.path) === normPath(repo.path)
-      ? { identity, path: repo.path, name: repo.name }
-      : {
-          identity,
-          path: main.path,
-          name: folderName(main.path) || main.path,
-        };
+  const entry = entryFrom(repo, identity, await entryWorktrees(repo.path));
   const saved = await mutate(insertOrHeal(entry));
   return tabWithIdentity(saved, identity) ?? entry;
+}
+
+/** addRepoTab's resolution without its write. `name` defaults to the folder's name.
+ *  It always reads the worktree list beside the identity, and either rejection rejects
+ *  it: it can reject for a repository that already has a tab, where addRepoTab returns
+ *  that tab before any worktree read, and its error can be the worktree read's. */
+export async function resolveTabEntry(repo: {
+  path: string;
+  name?: string;
+}): Promise<RepoTabEntry> {
+  if (!repo || !nonEmpty(repo.path))
+    throw new Error("A tab needs a repository folder.");
+  const named = {
+    path: repo.path,
+    name: repo.name || folderName(repo.path) || repo.path,
+  };
+  const [identity, worktrees] = await Promise.all([
+    strictIdentityOf(repo.path),
+    entryWorktrees(repo.path),
+  ]);
+  return entryFrom(named, identity, worktrees);
+}
+
+const retargetListeners = new Set<
+  (e: { from: RepoTabEntry; to: RepoTabEntry }) => void
+>();
+
+/** Called synchronously inside retargetRepoTab, once per call that changed the view,
+ *  after the view's delivery and before it returns. */
+export function onRepoTabRetargeted(
+  listener: (e: { from: RepoTabEntry; to: RepoTabEntry }) => void,
+): () => void {
+  retargetListeners.add(listener);
+  return () => {
+    retargetListeners.delete(listener);
+  };
+}
+
+/** Applies retargetTab to the view now and to the disk list under the store lock.
+ *  false, with no delivery, no event and no write, when the view would not change.
+ *  A failed write takes the change back out. */
+export function retargetRepoTab(
+  fromIdentity: string,
+  entry: RepoTabEntry,
+): boolean {
+  const from = tabWithIdentity(snapshot, fromIdentity);
+  if (!from || !mutateVoid(retargetTab(fromIdentity, entry))) return false;
+  for (const listener of [...retargetListeners]) {
+    try {
+      listener({ from, to: entry });
+    } catch (error) {
+      console.error("[repo-tabs] a retarget listener threw", error);
+    }
+  }
+  return true;
+}
+
+/** How long a retarget's lookup may hold a navigation. */
+export const RETARGET_LOOKUP_BOUND_MS = 1000;
+
+export interface RetargetPlan {
+  /** Never rejects; resolves when the lookup settled or the bound passed. */
+  settled: Promise<void>;
+  /** Whatever has resolved when called, a late answer included, else null. */
+  entry: () => RepoTabEntry | null;
+}
+
+/** Starts the lookup a retarget needs, or returns null synchronously, with no IPC
+ *  call, when there is nothing to learn: no tab in the list, `fromPath` null, the two
+ *  paths one folder, or the target known to have a tab. Mode "open" also returns null
+ *  when `fromPath` is known to have no tab; mode "history" only when, besides, the
+ *  target's tab state is known. The lookup resolves the target's entry and, when
+ *  `fromPath`'s tab state is unknown, its identity beside it; both prime the identity
+ *  memo. Whether a tab is re-pointed is judged at the request: once `fromPath` is
+ *  known, or its read has shown against the list at the request, to have had no tab,
+ *  the entry is null. While that read is pending, or after it failed or answered the
+ *  raw path, a resolved entry stands and the landing judges. A failed target read
+ *  resolves to no entry. */
+export function planRetarget(
+  fromPath: string | null,
+  target: { path: string; name?: string },
+  mode: "open" | "history",
+): RetargetPlan | null {
+  if (snapshot.length === 0 || fromPath === null) return null;
+  if (normPath(fromPath) === normPath(target.path)) return null;
+  const targetTab = tabKnownForPath(target.path);
+  if (targetTab) return null;
+  const fromTab = tabKnownForPath(fromPath);
+  if (fromTab === null && (mode === "open" || targetTab === null)) return null;
+  const atRequest = snapshot;
+  let fromHasNoTab = fromTab === null;
+  let entry: RepoTabEntry | null = null;
+  const lookups: Promise<unknown>[] = [
+    resolveTabEntry(target).then(
+      (resolved) => {
+        entry = resolved;
+      },
+      () => undefined,
+    ),
+  ];
+  if (fromTab === undefined)
+    lookups.push(
+      repoIdentityStrict(fromPath).then(
+        (identity) => {
+          // The resolver's raw-path answer places nothing, as in tabKnownForPath.
+          if (normPath(identity) !== normPath(fromPath))
+            fromHasNoTab = !tabWithIdentity(atRequest, identity);
+        },
+        () => undefined,
+      ),
+    );
+  const settled = new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, RETARGET_LOOKUP_BOUND_MS);
+    void Promise.all(lookups).then(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+  return { settled, entry: () => (fromHasNoTab ? null : entry) };
 }
 
 function nonEmpty(v: unknown): v is string {
@@ -317,4 +461,21 @@ async function mainCheckoutOf(
     // The folder the relocate picked stands in.
   }
   return { path, name: folderName(path) || path };
+}
+
+/** Test-only: waits for every queued write, then forgets the list (base, pending
+ *  changes, the view, the matched checkouts, the load state). Keeps every listener,
+ *  delivers nothing, and leaves the bounded load signal as it is. */
+export async function __resetRepoTabsForTests(): Promise<void> {
+  let tail: Promise<unknown>;
+  do {
+    tail = opChain;
+    await tail;
+  } while (tail !== opChain);
+  base = [];
+  pending.length = 0;
+  snapshot = [];
+  matchedCheckouts.clear();
+  loaded = false;
+  loading = null;
 }

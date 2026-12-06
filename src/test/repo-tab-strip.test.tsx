@@ -31,7 +31,7 @@ import {
   TAB_STRIP_LABEL,
   worktreeLabel,
 } from "@/features/repo-tabs/strings";
-import { FOCUS_RING, stripItem } from "@/features/repo-tabs/strip-focus";
+import { stripItem } from "@/features/repo-tabs/strip-focus";
 import { clearTabOpenState } from "@/features/repo-tabs/tab-open-state";
 import { ADD_TAB_HOLD_BOUND_MS } from "@/features/repo-tabs/use-tab-open";
 import { closeRepoTab, type RepoTabEntry } from "@/lib/repo-tabs/store";
@@ -258,6 +258,12 @@ const rovingStops = () =>
   );
 
 describe("the row (AC-S1, S2, S3, S4, S8)", () => {
+  const RING_CLASSES = [
+    "focus-visible:ring-2",
+    "focus-visible:ring-inset",
+    "focus-visible:ring-ring",
+  ];
+
   it("renders no row while there are no tabs, slot included, and one with the first tab", () => {
     renderStrip();
     expect(strip()).toBeNull();
@@ -295,8 +301,11 @@ describe("the row (AC-S1, S2, S3, S4, S8)", () => {
       },
     ];
     renderStrip();
-    expect(item(api1.identity).textContent).toBe("apione");
-    expect(item(api2.identity).textContent).toBe("apitwo");
+    expect(item(api1.identity).textContent).toBe("api one");
+    expect(item(api2.identity).textContent).toBe("api two");
+    expect(screen.getByRole("button", { name: "api one" })).toBe(
+      item(api1.identity),
+    );
     expect(item(A.identity).textContent).toBe("Alpha Prime");
     act(() => vi.mocked(closeRepoTab)(api2.identity));
     expect(item(api1.identity).textContent).toBe("api");
@@ -379,8 +388,7 @@ describe("the row (AC-S1, S2, S3, S4, S8)", () => {
     // keyboard focus and stays unpositioned.
     expect(pick.classList).not.toContain("relative");
     expect(pick.classList).toContain("focus-visible:relative");
-    for (const token of FOCUS_RING.split(" "))
-      expect(pick.classList).toContain(token);
+    for (const token of RING_CLASSES) expect(pick.classList).toContain(token);
     expect(close?.classList).not.toContain("relative");
     expect(close?.classList).not.toContain("focus-visible:relative");
   });
@@ -389,6 +397,7 @@ describe("the row (AC-S1, S2, S3, S4, S8)", () => {
     h.tabs = [A];
     renderStrip();
     const slot = document.querySelector<HTMLElement>("[data-strip-slot]");
+    expect(slot?.classList).toContain("border-r");
     expect(slot?.classList).toContain("border-dashed");
     // The `dark:` variant matches under `.dark`, which the slate theme also sets.
     expect(slot?.classList).toContain("dark:border-muted-foreground");
@@ -397,8 +406,7 @@ describe("the row (AC-S1, S2, S3, S4, S8)", () => {
     const keep = item("keep");
     expect(keep.classList).not.toContain("relative");
     expect(keep.classList).toContain("focus-visible:relative");
-    for (const token of FOCUS_RING.split(" "))
-      expect(keep.classList).toContain(token);
+    for (const token of RING_CLASSES) expect(keep.classList).toContain(token);
   });
 });
 

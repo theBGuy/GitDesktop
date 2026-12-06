@@ -19,9 +19,13 @@ import { track } from "@/lib/analytics";
 import type { RepoInfo } from "@/lib/git/types";
 import type { UserWorktree } from "@/lib/git/worktree";
 import type { LastCheckoutEntry } from "@/lib/last-checkout/store";
-import type { RepoTabEntry } from "@/lib/repo-tabs/store";
+import type { RepoTabEntry, RetargetPlan } from "@/lib/repo-tabs/store";
 import type { RecentRepo } from "@/lib/settings/api";
 import { settingsKeys } from "@/lib/settings/queries";
+import {
+  __resetRepoPlacesForTests,
+  takeRepoPlace,
+} from "@/lib/stores/repo-place";
 import { useUiStore } from "@/lib/stores/ui";
 
 // A tab pick and a recents click on the repository's main row land in the same
@@ -39,7 +43,21 @@ const h = vi.hoisted(() => ({
   identity: vi.fn<(repo: string) => Promise<string>>(),
   addRecent: vi.fn<(row: { path: string; name: string }) => Promise<void>>(),
   openRepo:
-    vi.fn<(info: RepoInfo, opts?: { onApplied?: () => void }) => void>(),
+    vi.fn<
+      (
+        info: RepoInfo,
+        opts?: { onApplied?: () => void; retarget?: RepoTabEntry },
+      ) => void
+    >(),
+  plan: vi.fn<
+    (
+      fromPath: string | null,
+      target: { path: string; name?: string },
+      mode: "open" | "history",
+    ) => RetargetPlan | null
+  >(),
+  retarget: vi.fn<(fromIdentity: string, entry: RepoTabEntry) => boolean>(),
+  warm: vi.fn<() => Promise<void>>(),
 }));
 
 const fold = (p: string) => p.replace(/\\/g, "/").toLowerCase();
@@ -97,7 +115,9 @@ vi.mock(
     ...(await importOriginal<
       typeof import("@/features/repository/repo-shell-prefetch")
     >()),
-    warmRepoShell: () => Promise.resolve(),
+    // The mock's own promise, so a reaction a test attaches to it runs right
+    // after the route's continuation.
+    warmRepoShell: () => h.warm(),
   }),
 );
 vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
@@ -113,6 +133,8 @@ vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
     );
   },
   addRepoTab: (repo: { path: string; name: string }) => h.add(repo),
+  planRetarget: (...a: Parameters<typeof h.plan>) => h.plan(...a),
+  retargetRepoTab: (...a: Parameters<typeof h.retarget>) => h.retarget(...a),
 }));
 // The real recents route, its calls recorded.
 vi.mock("@/features/repository/useOpenRepoByPath", async (importOriginal) => {
@@ -234,6 +256,12 @@ beforeEach(() => {
   h.addRecent.mockReset();
   h.addRecent.mockResolvedValue(undefined);
   h.openRepo.mockReset();
+  h.plan.mockReset();
+  h.plan.mockReturnValue(null);
+  h.retarget.mockReset();
+  h.retarget.mockReturnValue(false);
+  h.warm.mockReset();
+  h.warm.mockResolvedValue(undefined);
   vi.mocked(track).mockClear();
 });
 
@@ -304,15 +332,25 @@ describe("a row pick opens the row that was clicked", () => {
       WT.root,
       "recent",
       expect.any(Function),
-      { preferMain: false },
+      { preferMain: false, tab: "pick" },
     );
     expect(opened()).toEqual([WT]);
     expect(h.tabs).toEqual([TAB]);
   });
 
-  it("from an untabbed repository, adds the tab and opens the linked row", async () => {
+  it("from an untabbed repository, keeps it, adds the tab and opens the linked row", async () => {
     h.tabs = [];
     h.records = [];
+    const OTHER_TAB: RepoTabEntry = {
+      identity: "C:/repos/other/.git",
+      path: OTHER.root,
+      name: "other",
+    };
+    h.add.mockImplementation(async (repo) => {
+      const added = fold(repo.path) === fold(OTHER.root) ? OTHER_TAB : TAB;
+      if (!h.tabs.includes(added)) h.tabs = [...h.tabs, added];
+      return added;
+    });
     useUiStore.setState({
       repoPath: OTHER.root,
       repoName: "other",
@@ -322,7 +360,11 @@ describe("a row pick opens the row that was clicked", () => {
     await expect(newTab({ path: WT.root, name: "demo-wt" })).resolves.toBe(
       true,
     );
-    expect(h.tabs).toEqual([TAB]);
+    expect(h.add.mock.calls.map(([repo]) => repo)).toEqual([
+      { path: OTHER.root, name: "other" },
+      { path: WT.root, name: "demo-wt" },
+    ]);
+    expect(h.tabs).toEqual([OTHER_TAB, TAB]);
     expect(h.route.mock.calls.map(([path]) => path)).toEqual([WT.root]);
     expect(opened()).toEqual([WT]);
   });
@@ -341,7 +383,7 @@ describe("a row pick opens the row that was clicked", () => {
       MAIN.root,
       "recent",
       expect.any(Function),
-      { preferMain: true },
+      { preferMain: true, tab: "pick" },
     );
     expect(opened()).toEqual([MAIN]);
   });
@@ -380,7 +422,7 @@ describe("a row pick opens the row that was clicked", () => {
       MAIN.root,
       "recent",
       expect.any(Function),
-      { preferMain: false },
+      { preferMain: false, tab: "pick" },
     );
     // The record naming the open worktree does not redirect.
     expect(opened()).toEqual([MAIN]);
@@ -443,6 +485,59 @@ describe("the route's own behaviour on a tab pick", () => {
     expect(useUiStore.getState().repoPath).toBe(OTHER.root);
   });
 
+  describe("a pick held by the Settings leave prompt", () => {
+    const tabEvents = () =>
+      vi
+        .mocked(track)
+        .mock.calls.filter(([event]) => event.name === "repo_tab_opened");
+    /** Picks the tab from a dirty Settings; returns the held move. */
+    async function heldPick() {
+      const held: { resume: () => void } = { resume: () => undefined };
+      useUiStore.setState({
+        repoPath: OTHER.root,
+        repoName: "other",
+        view: "settings",
+        settingsLeaveGuard: (resume: () => void) => {
+          held.resume = resume;
+        },
+        openRepo: realOpenRepo,
+      });
+      const { pick } = entryPoints(ROW);
+      await expect(pick(TAB, { via: "tab" })).resolves.toBe("opened");
+      expect(useUiStore.getState().repoPath).toBe(OTHER.root);
+      return held;
+    }
+
+    it("Y1c: lands as the pick once the prompt lets it through, and sends once", async () => {
+      const held = await heldPick();
+      // As Settings resumes a move: the guard cleared, then the move at once.
+      useUiStore.setState({ settingsLeaveGuard: null });
+      held.resume();
+      expect(useUiStore.getState().repoPath).toBe(WT.root);
+      expect(tabEvents()).toHaveLength(1);
+    });
+
+    it("Y1c: a guard cleared with no move run re-arms nothing for a later open", async () => {
+      await heldPick();
+      useUiStore.setState({ settingsLeaveGuard: null });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      useUiStore.getState().openRepo(WT);
+      expect(useUiStore.getState().repoPath).toBe(WT.root);
+      expect(tabEvents()).toEqual([]);
+    });
+
+    it("Q1: a guard cleared twice before the resume (a save landing under the prompt) still sends once", async () => {
+      const held = await heldPick();
+      // The guard effect's cleanup, then the auto-resume: two clears, no move
+      // between them.
+      useUiStore.setState({ settingsLeaveGuard: null });
+      useUiStore.setState({ settingsLeaveGuard: null });
+      held.resume();
+      expect(useUiStore.getState().repoPath).toBe(WT.root);
+      expect(tabEvents()).toHaveLength(1);
+    });
+  });
+
   it("a landing sends repo_opened once and repo_tab_opened once", async () => {
     h.openRepo.mockImplementation((info, opts) => {
       useUiStore.setState({ repoPath: info.root, repoName: info.name });
@@ -458,5 +553,206 @@ describe("the route's own behaviour on a tab pick", () => {
       },
     ]);
     expect(useUiStore.getState().repoPath).toBe(WT.root);
+  });
+});
+
+describe("a plain open from a tab looks up the tab it would re-point", () => {
+  const OTHER_ROW: RecentRepo = { ...ROW, path: OTHER.root, name: "other" };
+  const OTHER_ID = "C:/repos/other/.git";
+  const OTHER_TAB: RepoTabEntry = {
+    identity: OTHER_ID,
+    path: OTHER.root,
+    name: "other",
+  };
+  const ENTRY: RepoTabEntry = OTHER_TAB;
+  const secondArg = () => h.openRepo.mock.calls.at(-1)?.[1];
+  const eventNames = () =>
+    vi.mocked(track).mock.calls.map(([event]) => event.name);
+  const gate = () => {
+    let open: () => void = () => undefined;
+    const promise = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { promise, open };
+  };
+  const planOf = (
+    entry: RepoTabEntry | null,
+    settled: Promise<void> = Promise.resolve(),
+  ): RetargetPlan => {
+    let done = false;
+    void settled.then(() => {
+      done = true;
+    });
+    return { settled, entry: () => (done ? entry : null) };
+  };
+
+  beforeEach(() => {
+    h.records = [];
+    useUiStore.setState({
+      repoPath: MAIN.root,
+      repoName: "demo",
+      view: "repo",
+    });
+  });
+
+  it("R1: plans beside the warm-up, holds the open on the lookup, then passes the entry", async () => {
+    const settled = gate();
+    const warm = gate();
+    h.warm.mockReturnValue(warm.promise);
+    h.plan.mockReturnValue(planOf(ENTRY, settled.promise));
+    h.openRepo.mockImplementation((info, opts) => {
+      useUiStore.setState({ repoPath: info.root, repoName: info.name });
+      opts?.onApplied?.();
+    });
+    const { click } = entryPoints(ROW, OTHER_ROW);
+    const opening = click(OTHER.root);
+    await vi.waitFor(() => expect(h.addRecent).toHaveBeenCalledOnce());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The lookup started while the warm-up still holds.
+    expect(h.plan).toHaveBeenCalledExactlyOnceWith(
+      MAIN.root,
+      { path: OTHER.root, name: "other" },
+      "open",
+    );
+    warm.open();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.openRepo).not.toHaveBeenCalled();
+    settled.open();
+    await expect(opening).resolves.toBe(true);
+    expect(h.openRepo).toHaveBeenCalledOnce();
+    expect(secondArg()).toEqual({
+      onApplied: expect.any(Function),
+      retarget: ENTRY,
+    });
+    expect(eventNames()).toEqual(["repo_opened"]);
+  });
+
+  it("R1e: the real landing re-points the departing tab to that entry", async () => {
+    h.plan.mockReturnValue(planOf(ENTRY));
+    h.retarget.mockReturnValue(true);
+    __resetRepoPlacesForTests();
+    useUiStore.setState({ openRepo: realOpenRepo });
+    const { click } = entryPoints(ROW, OTHER_ROW);
+    await expect(click(OTHER.root)).resolves.toBe(true);
+    expect(useUiStore.getState().repoPath).toBe(OTHER.root);
+    expect(h.retarget).toHaveBeenCalledExactlyOnceWith(ID, ENTRY);
+    // Only a re-point marks the new segment and saves no place for the
+    // departing tab; the ordinary landing starts over and saves one.
+    const { navHistory } = useUiStore.getState();
+    expect(navHistory.segments.at(-1)).toMatchObject({
+      repoPath: OTHER.root,
+      retargeted: true,
+    });
+    expect(takeRepoPlace(ID)).toBeNull();
+  });
+
+  it("R2: no plan passes no retarget key", async () => {
+    const { click } = entryPoints(ROW, OTHER_ROW);
+    await expect(click(OTHER.root)).resolves.toBe(true);
+    expect(h.plan).toHaveBeenCalledOnce();
+    expect(secondArg()).toEqual({ onApplied: expect.any(Function) });
+    expect(secondArg()).not.toHaveProperty("retarget");
+  });
+
+  it("Q4: with no plan, the open follows the warm-up in the same turn, ahead of a claim queued behind it", async () => {
+    const warm = gate();
+    h.warm.mockReturnValue(warm.promise);
+    const { click } = entryPoints(ROW, OTHER_ROW);
+    const opening = click(OTHER.root);
+    await vi.waitFor(() => expect(h.addRecent).toHaveBeenCalledOnce());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.plan).toHaveBeenCalledOnce();
+    // Attached after the route awaits the warm-up, so it runs right after the
+    // route's continuation.
+    void warm.promise.then(() => {
+      claimRepoOpen();
+    });
+    warm.open();
+    await expect(opening).resolves.toBe(true);
+    expect(h.openRepo).toHaveBeenCalledOnce();
+  });
+
+  it("R3: a plan with no entry at its settle passes no retarget key", async () => {
+    h.plan.mockReturnValue(planOf(null));
+    const { click } = entryPoints(ROW, OTHER_ROW);
+    await expect(click(OTHER.root)).resolves.toBe(true);
+    expect(secondArg()).not.toHaveProperty("retarget");
+  });
+
+  it("R5: a folder that fails validation opens nothing and plans nothing", async () => {
+    h.plan.mockReturnValue(planOf(ENTRY));
+    const { click } = entryPoints(ROW, OTHER_ROW);
+    await expect(click("C:\\repos\\gone")).resolves.toBe(false);
+    expect(h.plan).not.toHaveBeenCalled();
+    expect(h.openRepo).not.toHaveBeenCalled();
+  });
+
+  it("R5: an open superseded while its lookup settles opens nothing", async () => {
+    const settled = gate();
+    h.plan.mockReturnValue(planOf(ENTRY, settled.promise));
+    const { click } = entryPoints(ROW, OTHER_ROW);
+    const opening = click(OTHER.root);
+    await vi.waitFor(() => expect(h.plan).toHaveBeenCalledOnce());
+    claimRepoOpen();
+    settled.open();
+    await expect(opening).resolves.toBe(false);
+    expect(h.openRepo).not.toHaveBeenCalled();
+  });
+
+  describe("a tab pick or new-tab open never plans a re-point", () => {
+    beforeEach(() => {
+      // The open repository is tabbed and the pick's tab closes mid-hold.
+      h.tabs = [OTHER_TAB, TAB];
+      h.records = [LIVE_RECORD];
+      // A lookup that would resolve the landing's entry if it were asked.
+      h.plan.mockReturnValue(
+        planOf({ identity: ID, path: WT.root, name: "demo-wt" }),
+      );
+      useUiStore.setState({
+        repoPath: OTHER.root,
+        repoName: "other",
+        view: "repo",
+        openRepo: realOpenRepo,
+      });
+    });
+    const closeDuringHold = () => {
+      const hold = gate();
+      h.addRecent.mockImplementation(async () => {
+        await hold.promise;
+      });
+      return async () => {
+        await vi.waitFor(() => expect(h.addRecent).toHaveBeenCalled());
+        h.tabs = [OTHER_TAB];
+        hold.open();
+      };
+    };
+
+    it("R7: a tab pick", async () => {
+      const release = closeDuringHold();
+      const { pick } = entryPoints(ROW);
+      const picked = pick(TAB, { via: "tab" });
+      await release();
+      await expect(picked).resolves.toBe("opened");
+      expect(useUiStore.getState().repoPath).toBe(WT.root);
+      expect(h.plan).not.toHaveBeenCalled();
+      expect(h.retarget).not.toHaveBeenCalled();
+      expect(h.tabs).toEqual([OTHER_TAB]);
+    });
+
+    it("R8: a new-tab row pick", async () => {
+      const release = closeDuringHold();
+      const { newTab } = entryPoints(ROW);
+      const picked = newTab({ path: MAIN.root, name: "demo" });
+      await release();
+      await expect(picked).resolves.toBe(true);
+      expect(useUiStore.getState().repoPath).toBe(WT.root);
+      expect(h.add).toHaveBeenCalledExactlyOnceWith({
+        path: MAIN.root,
+        name: "demo",
+      });
+      expect(h.plan).not.toHaveBeenCalled();
+      expect(h.retarget).not.toHaveBeenCalled();
+      expect(h.tabs).toEqual([OTHER_TAB]);
+    });
   });
 });

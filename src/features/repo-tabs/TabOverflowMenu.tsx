@@ -56,13 +56,19 @@ function OverflowItem({
       >
         {view.name}
       </span>
+      {/* A space in the text, so the name reads "name suffix" however an
+          engine joins the two spans; a flex container renders no box for
+          white space alone. */}
       {view.suffix !== null && (
-        <span
-          className="max-w-24 shrink-0 truncate text-muted-foreground"
-          onMouseEnter={clipTitle(view.suffix)}
-        >
-          {view.suffix}
-        </span>
+        <>
+          {" "}
+          <span
+            className="max-w-24 shrink-0 truncate text-muted-foreground"
+            onMouseEnter={clipTitle(view.suffix)}
+          >
+            {view.suffix}
+          </span>
+        </>
       )}
       {hint !== null && (
         <WorktreeGlyph label={opensInWorktreeLabel(hint.name)} />

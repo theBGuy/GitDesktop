@@ -42,7 +42,7 @@ const h = vi.hoisted(() => ({
       path: string,
       source?: "recent" | "picker",
       stillCurrent?: () => boolean,
-      opts?: { preferMain?: boolean },
+      opts?: { preferMain?: boolean; tab?: "pick" },
     ) => Promise<boolean>
   >(),
   add: vi.fn<(repo: { path: string; name: string }) => Promise<RepoTabEntry>>(),
@@ -234,7 +234,7 @@ describe("next and previous repository tab", () => {
       B.path,
       "recent",
       expect.any(Function),
-      { preferMain: false },
+      { preferMain: false, tab: "pick" },
     );
     await waitFor(() => expect(useUiStore.getState().repoPath).toBe(B.path));
     expect(vi.mocked(track)).toHaveBeenCalledTimes(1);

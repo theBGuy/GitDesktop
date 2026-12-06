@@ -6,12 +6,10 @@ export interface TabView {
   identity: string;
   /** The main recents row's alias, else the tab's own name. */
   name: string;
-  /** Null unless another shown name is the same. Then the first candidate that
-   *  makes name plus suffix unique among those tabs: the nearest ancestor
-   *  folder's name that no other has at that depth, the shortest distinct run of
-   *  ancestors ending at the parent, the full path. Tabs whose labels collide
-   *  move to their next candidate together. The differing part leads, since a
-   *  long suffix clips at its end. A root-level parent shows no suffix. */
+  /** Null only when the bare name is a label no other tab shows. The label is
+   *  the name, a space, then this; no two tabs of one list share a label as
+   *  shown (whitespace runs read as one space, the ends as none). The last
+   *  candidate is the tab's strip position, `(n)`, which a reorder renumbers. */
   suffix: string | null;
   /** The matching recents row's own spelling, else the tab's path: picks and
    *  hint reads share the row's cache entries. */
@@ -74,36 +72,56 @@ function slashPath(path: string): string {
     : slashed.replace(/\/+$/, "");
 }
 
-/** Each member's suffix: every member starts at its first candidate, and while
- *  labels collide every colliding member that has a next candidate moves to it.
- *  Full paths differ per tab, so it ends. */
-function groupSuffixes(
-  members: readonly { path: string; ancestors: readonly string[] }[],
+/** A label as it shows: whitespace runs read as one space, the ends as none. */
+function shown(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/** Each tab's suffix: all start bare, and while two labels are the same as
+ *  shown, every tab in such a collision that has a next candidate moves to it.
+ *  It ends with no shared label left: the last candidate ends in the tab's
+ *  position, so two tabs out of candidates never read alike. */
+function suffixes(
+  tabs: readonly { name: string; path: string }[],
 ): (string | null)[] {
-  const candidates = members.map((member, k) => {
-    const others = members
-      .filter((_, m) => m !== k)
-      .map((other) => other.ancestors);
-    const near = distinctAncestor(member.ancestors, others);
-    const list: (string | null)[] = near === null ? [] : [near];
-    list.push(distinctRun(member.ancestors, others) || null);
-    list.push(slashPath(member.path));
+  const ancestors = tabs.map((tab) => ancestorFolders(tab.path));
+  const candidates = tabs.map((tab, k) => {
+    const others = ancestors.filter(
+      (_, m) => m !== k && tabs[m]?.name === tab.name,
+    );
+    const own = ancestors[k] ?? [];
+    const near = distinctAncestor(own, others);
+    const list: (string | null)[] = [null];
+    if (near !== null) list.push(near);
+    list.push(
+      distinctRun(own, others) || null,
+      slashPath(tab.path),
+      `(${k + 1})`,
+    );
     return list;
   });
-  const at = members.map(() => 0);
-  const label = (k: number): string | null =>
+  const at = tabs.map(() => 0);
+  const suffix = (k: number): string | null =>
     candidates[k]?.[at[k] ?? 0] ?? null;
+  const label = (k: number): string => {
+    const s = suffix(k);
+    const name = tabs[k]?.name ?? "";
+    return shown(s === null ? name : `${name} ${s}`);
+  };
   for (;;) {
+    const labels = at.map((_, k) => label(k));
+    const count = new Map<string, number>();
+    for (const l of labels) count.set(l, (count.get(l) ?? 0) + 1);
     const moving = at.flatMap((index, k) =>
       index < (candidates[k]?.length ?? 0) - 1 &&
-      at.some((_, m) => m !== k && label(m) === label(k))
+      (count.get(labels[k] ?? "") ?? 0) > 1
         ? [k]
         : [],
     );
     if (moving.length === 0) break;
     for (const k of moving) at[k] = (at[k] ?? 0) + 1;
   }
-  return members.map((_, k) => label(k));
+  return tabs.map((_, k) => suffix(k));
 }
 
 export function tabViews(
@@ -123,27 +141,11 @@ export function tabViews(
       rowPath: row ? row.path : tab.path,
     };
   });
-  const groups = new Map<string, number[]>();
-  base.forEach((view, i) => {
-    const group = groups.get(view.name);
-    if (group) group.push(i);
-    else groups.set(view.name, [i]);
-  });
-  const suffixes = new Map<number, string | null>();
-  for (const group of groups.values()) {
-    if (group.length < 2) continue;
-    const found = groupSuffixes(
-      group.map((i) => {
-        const path = base[i]?.path ?? "";
-        return { path, ancestors: ancestorFolders(path) };
-      }),
-    );
-    group.forEach((i, k) => suffixes.set(i, found[k] ?? null));
-  }
+  const found = suffixes(base);
   return base.map(({ identity, name, rowPath }, i) => ({
     identity,
     name,
-    suffix: suffixes.get(i) ?? null,
+    suffix: found[i] ?? null,
     rowPath,
   }));
 }

@@ -1,23 +1,57 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RemoteLens } from "@/lib/git/types";
+import type { UserWorktree } from "@/lib/git/worktree";
+import type { RepoTabEntry } from "@/lib/repo-tabs/list";
+import {
+  __resetRepoTabsForTests,
+  addRepoTab,
+  closeRepoTab,
+  getRepoTabs,
+  loadRepoTabs,
+  moveRepoTab,
+  RETARGET_LOOKUP_BOUND_MS,
+  tabKnownForPath,
+} from "@/lib/repo-tabs/store";
 import {
   __resetNavHistoryForTests,
   type BoardAnchor,
   canGoBack,
   canGoForward,
+  canReachBack,
+  canReachForward,
+  currentEntry,
   currentSegment,
+  departingTrail,
+  dropRepository,
   NAV_HISTORY_CAP,
   NAV_SELECTION_FIELDS,
+  type NavCarry,
   type NavEntry,
+  type NavHistory,
   type NavSegment,
+  type NavTabProbe,
   type NavTargetCheck,
+  pruneHiddenTabs,
   readNavAnchor,
+  recordNavigation,
   registerNavAnchorProvider,
   registerNavLensReader,
+  registerNavTabProbe,
+  respellTrail,
   restoreStep,
+  restoreTarget,
   sameLocation,
+  seedHistory,
   selectionOf,
+  syncLens,
 } from "@/lib/stores/nav-history";
+import {
+  __resetRepoPlacesForTests,
+  capturePlace,
+  placePatch,
+  saveRepoPlace,
+  takeRepoPlace,
+} from "@/lib/stores/repo-place";
 import {
   claimWarmRepoShell,
   type RepoTab,
@@ -25,6 +59,106 @@ import {
   type UiState,
   useUiStore,
 } from "@/lib/stores/ui";
+
+// The real tab store over an in-memory "repo-tabs.json" (every other store file keeps
+// the real plugin store), a pass-through lock, a rollback over the in-memory copy, and
+// identity and worktree reads a case scripts. By default no path is a repository and
+// the identity memo knows nothing, which is what the cases without tabs see.
+const tabsFake = vi.hoisted(() => ({
+  disk: new Map<string, unknown>(),
+  cache: new Map<string, unknown>(),
+  opened: false,
+  store: null as unknown,
+  ids: new Map<string, string>(),
+  peek: new Map<string, string>(),
+  identity: vi.fn<(repo: string) => Promise<string>>(),
+  list: vi.fn<(repo: string, opts?: { prune?: boolean }) => Promise<unknown>>(),
+}));
+
+function copyInto(from: Map<string, unknown>, to: Map<string, unknown>) {
+  to.clear();
+  for (const [k, v] of from) to.set(k, structuredClone(v));
+}
+
+vi.mock("@/lib/plugin-store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/plugin-store")>();
+  const store = {
+    get: async (key: string) => structuredClone(tabsFake.cache.get(key)),
+    set: async (key: string, value: unknown) => {
+      tabsFake.cache.set(key, structuredClone(value));
+    },
+    save: async () => copyInto(tabsFake.cache, tabsFake.disk),
+    entries: async () => [...tabsFake.cache.entries()],
+  };
+  tabsFake.store = store;
+  return {
+    ...real,
+    memoizedStoreLoader: (file: string) =>
+      file === "repo-tabs.json"
+        ? async () => {
+            if (!tabsFake.opened) {
+              tabsFake.opened = true;
+              copyInto(tabsFake.disk, tabsFake.cache);
+            }
+            return store as never;
+          }
+        : real.memoizedStoreLoader(file),
+    reloadToleratingEmptyStore: async (
+      s: Parameters<typeof real.reloadToleratingEmptyStore>[0],
+    ) =>
+      (s as unknown) === store
+        ? copyInto(tabsFake.disk, tabsFake.cache)
+        : real.reloadToleratingEmptyStore(s),
+  };
+});
+vi.mock("@/lib/app-store-lock", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/app-store-lock")>()),
+  withAppStoreLock: (_file: string, fn: () => Promise<unknown>) => fn(),
+}));
+vi.mock("@/lib/plugin-store-rollback", async (importOriginal) => {
+  const real =
+    await importOriginal<typeof import("@/lib/plugin-store-rollback")>();
+  return {
+    ...real,
+    writeWithRollback: async (
+      s: Parameters<typeof real.writeWithRollback>[0],
+      fn: () => Promise<unknown>,
+    ) => {
+      if ((s as unknown) !== tabsFake.store)
+        return real.writeWithRollback(s, fn);
+      const before = new Map(tabsFake.cache);
+      try {
+        return await fn();
+      } catch (error) {
+        copyInto(before, tabsFake.cache);
+        throw error;
+      }
+    },
+  };
+});
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityStrict: (repo: string) => tabsFake.identity(repo),
+  peekRepoIdentity: (repo: string) => tabsFake.peek.get(repo),
+}));
+vi.mock("@/lib/git/worktree", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
+  listUserWorktrees: (repo: string, opts?: { prune?: boolean }) =>
+    tabsFake.list(repo, opts),
+}));
+
+function mainWorktree(path: string): UserWorktree {
+  return {
+    path,
+    branch: "main",
+    head: "a".repeat(40),
+    isMain: true,
+    isDetached: false,
+    isLocked: false,
+    lockReason: "",
+    lastActivityMs: null,
+  };
+}
 
 // The store wiring: the recorder's subscribe, goBack/goForward, the three
 // non-bumping writers and the navigator hop marks, driven through useUiStore.
@@ -127,12 +261,26 @@ const openWatches = new Set<() => void>();
 beforeEach(() => {
   useUiStore.setState(useUiStore.getInitialState(), true);
   __resetNavHistoryForTests();
+  tabsFake.identity.mockReset();
+  tabsFake.identity.mockImplementation(
+    async (repo) => tabsFake.ids.get(repo) ?? repo,
+  );
+  tabsFake.list.mockReset();
+  tabsFake.list.mockImplementation(async (repo) => [mainWorktree(repo)]);
 });
-afterEach(() => {
+afterEach(async () => {
   for (const end of openWatches) end();
   openWatches.clear();
   useUiStore.setState(useUiStore.getInitialState(), true);
   __resetNavHistoryForTests();
+  // No tab, place or identity answer reaches a later case.
+  await __resetRepoTabsForTests();
+  tabsFake.disk.clear();
+  tabsFake.cache.clear();
+  tabsFake.opened = false;
+  tabsFake.ids.clear();
+  tabsFake.peek.clear();
+  __resetRepoPlacesForTests();
 });
 
 describe("repo switch and close", () => {
@@ -3045,4 +3193,1851 @@ describe("the repo-shell warm-up registration", () => {
     expect(claimWarmRepoShell(OTHER)).toBeNull();
     expect(a).toHaveBeenCalledTimes(1);
   });
+});
+
+// The pure trail rules for a boundary a re-pointed tab crossed: the marker, the pass-over
+// walk, the probe stack and the reach selectors, called directly with no tab store.
+describe("re-pointed boundaries in the trail", () => {
+  const A = "C:/repos/alpha";
+  const B = "C:/repos/bravo";
+  const C = "C:/repos/charlie";
+  const Z = "C:/repos/zulu";
+  const ALTERNATE: readonly RepoTab[] = ["changes", "history"];
+
+  const stopOn = (tab: RepoTab): NavEntry => ({
+    tab,
+    selection: selectionOf(tab, useUiStore.getInitialState()),
+    anchor: null,
+  });
+  /** `count` stops alternating Changes and History, so no two neighbours are one place. */
+  const stops = (count: number) =>
+    Array.from({ length: count }, (_, i) => stopOn(ALTERNATE[i % 2]));
+  const seg = (
+    repoPath: string,
+    count = 1,
+    marked = false,
+    entries = stops(count),
+  ): NavSegment => ({
+    repoPath,
+    repoName: repoPath.split("/").pop() ?? null,
+    lens: "origin",
+    entries,
+    ...(marked ? { retargeted: true as const } : {}),
+  });
+  /** Current on `segment`'s last stop unless `index` names another. */
+  const trail = (
+    segments: NavSegment[],
+    segment: number,
+    index = segments[segment].entries.length - 1,
+  ): NavHistory => ({ segments, segment, index });
+  /** The repository view on the trail's current stop. */
+  const at = (navHistory: NavHistory): UiState => {
+    const here = navHistory.segments[navHistory.segment];
+    return {
+      ...useUiStore.getInitialState(),
+      view: "repo",
+      repoPath: here.repoPath,
+      repoName: here.repoName,
+      repoTab: here.entries[navHistory.index].tab,
+      navHistory,
+    };
+  };
+  const noAnchor = () => undefined;
+  /** Each segment's marker key: `true`, or "-" when the key is absent. */
+  const marks = (h: NavHistory) =>
+    h.segments.map((x) => ("retargeted" in x ? x.retargeted : "-"));
+  const step = (h: NavHistory, delta: -1 | 1) => {
+    const out = restoreStep(at(h), delta, noAnchor);
+    if (out === null) throw new Error("the step goes nowhere");
+    return out;
+  };
+  const reach = (repoPath: string, marked: boolean) => ({
+    repoPath,
+    repoName: repoPath.split("/").pop() ?? null,
+    lens: "origin",
+    ...(marked ? { retargets: true } : {}),
+  });
+  /** Runs `run` with `probe` registered, and always unregisters it. */
+  const withProbe = (probe: NavTabProbe, run: () => void) => {
+    const unregister = registerNavTabProbe(probe);
+    try {
+      run();
+    } finally {
+      unregister();
+    }
+  };
+
+  it("N1 a carry that re-points marks the arrival segment, and only that carry", () => {
+    const prev = at(trail([seg(A)], 0));
+    const next: UiState = { ...prev, repoPath: B, repoName: "bravo" };
+    const carry = (retargets: boolean): NavCarry => ({
+      keepsHistory: true,
+      lensFrom: "origin",
+      lens: "origin",
+      live: prev,
+      ...(retargets ? { retargets: true as const } : {}),
+    });
+    const marked = recordNavigation(next, prev, false, noAnchor, carry(true));
+    expect(marked.segments).toStrictEqual([seg(A), seg(B, 1, true)]);
+    const plain = recordNavigation(next, prev, false, noAnchor, carry(false));
+    expect(plain.segments).toStrictEqual([seg(A), seg(B)]);
+  });
+
+  describe("N2 every rewrite keeps the marker", () => {
+    // Current on bravo's History stop, behind a marked boundary.
+    const marked = () => trail([seg(A, 2), seg(B, 2, true)], 1);
+
+    it("withCurrentEntries: the departing stop rewritten from live state", () => {
+      const s = { ...at(marked()), selectedCommitHash: "abc" };
+      const out = departingTrail(s, noAnchor);
+      expect(currentEntry(out)?.selection).toEqual({
+        selectedCommitHash: "abc",
+      });
+      expect(marks(out)).toEqual(["-", true]);
+    });
+
+    it("carriedHistory: the departing segment keeps its marker", () => {
+      const prev = at(marked());
+      const next: UiState = {
+        ...prev,
+        repoPath: C,
+        repoName: "charlie",
+        repoTab: "changes",
+      };
+      const out = recordNavigation(next, prev, false, noAnchor, {
+        keepsHistory: true,
+        lensFrom: "origin",
+        lens: "origin",
+        live: prev,
+      });
+      expect(out.segments.map((x) => x.repoPath)).toEqual([A, B, C]);
+      expect(marks(out)).toEqual(["-", true, "-"]);
+    });
+
+    it("seedHistory never marks", () => {
+      expect(marks(seedHistory(at(marked())))).toEqual(["-"]);
+    });
+
+    it("syncLens: the stamp-only arm and the re-seed arm", () => {
+      const unstamped = trail(
+        [seg(A, 2), { ...seg(B, 2, true), lens: null }],
+        1,
+      );
+      const stamped = syncLens(at(unstamped), "origin");
+      expect(stamped.reseeded).toBe(false);
+      expect(marks(stamped.navHistory)).toEqual(["-", true]);
+      const reseeded = syncLens(at(marked()), "upstream");
+      expect(reseeded.reseeded).toBe(true);
+      expect(marks(reseeded.navHistory)).toEqual(["-", true]);
+    });
+
+    it("respellTrail: a segment respelled to the open spelling", () => {
+      const h = trail([seg(A), seg("C:\\repos\\bravo", 2, true)], 0);
+      const out = respellTrail(h, B, [], true);
+      expect(out.segments[1].repoPath).toBe(B);
+      expect(marks(out)).toEqual(["-", true]);
+    });
+
+    it("capturePlace saves it, and placePatch's prune and replace arms restore it", () => {
+      const from = at(marked());
+      for (const lens of [null, "origin", "upstream"] as const) {
+        expect(marks(capturePlace(from, lens, noAnchor).navHistory)).toEqual([
+          "-",
+          true,
+        ]);
+      }
+      const place = capturePlace(from, null, noAnchor);
+      const pruned = placePatch(place, true, ["changes"]).navHistory;
+      expect(pruned?.segments.map((x) => x.entries.length)).toEqual([1, 1]);
+      expect(marks(pruned as NavHistory)).toEqual(["-", true]);
+      const replaced = placePatch(place, true, ["history"]);
+      expect(replaced.repoTab).toBe("changes");
+      expect(marks(replaced.navHistory as NavHistory)).toEqual(["-", true]);
+    });
+
+    it("restoreStep: across the boundary and back", () => {
+      const fwd = step(trail([seg(A, 2), seg(B, 2, true)], 0), 1);
+      expect(marks(fwd.navHistory)).toEqual(["-", true]);
+      expect(marks(step(fwd.navHistory, -1).navHistory)).toEqual(["-", true]);
+    });
+
+    it("normalize: a merge keeps the earlier segment's marker", () => {
+      const h = trail(
+        [
+          seg(Z),
+          seg(A, 1, true),
+          seg(B),
+          seg(A, 1, false, [stopOn("history")]),
+        ],
+        0,
+      );
+      const out = dropRepository(h, B, []);
+      expect(out.segments.map((x) => x.entries.length)).toEqual([1, 2]);
+      expect(marks(out)).toEqual(["-", true]);
+    });
+
+    it("normalize: a cap trim keeps the trimmed segment's marker", () => {
+      const h = trail([seg(A), seg(B, 26, true), seg(C, 25, true)], 2);
+      const out = pruneHiddenTabs(h, []);
+      expect(out.segments.map((x) => [x.repoPath, x.entries.length])).toEqual([
+        [B, 25],
+        [C, 25],
+      ]);
+      expect(marks(out)).toEqual([true, true]);
+    });
+  });
+
+  describe("N3 dropRepository: a survivor stays marked only if it and every removed segment were", () => {
+    const cases = [
+      { name: "[a][b*][c*] minus b keeps c marked", b: true, c: true },
+      { name: "[a][b][c*] minus b clears c", b: false, c: true },
+      { name: "[a][b*][c] minus b leaves c clear", b: true, c: false },
+    ];
+    for (const { name, b, c } of cases) {
+      const kept = b && c ? true : "-";
+      it(name, () => {
+        const out = dropRepository(
+          trail([seg(A), seg(B, 1, b), seg(C, 1, c)], 0),
+          B,
+          [],
+        );
+        expect(out.segments.map((x) => x.repoPath)).toEqual([A, C]);
+        expect(marks(out)).toEqual(["-", kept]);
+        expect([out.segment, out.index]).toEqual([0, 0]);
+      });
+      it(`${name}, with c the current segment`, () => {
+        const h = trail([seg(A), seg(B, 1, b), seg(C, 3, c)], 2, 1);
+        const out = dropRepository(h, B, []);
+        expect(marks(out)).toEqual(["-", kept]);
+        expect([out.segment, out.index]).toEqual([1, 1]);
+        expect(currentEntry(out)).toBe(h.segments[2].entries[1]);
+      });
+    }
+  });
+
+  it("N4 a segment the hidden-tab prune empties counts as removed", () => {
+    const tagsOnly = (path: string, marked: boolean) =>
+      seg(path, 1, marked, [stopOn("tags")]);
+    const both = trail([seg(A), tagsOnly(B, true), seg(C, 1, true)], 2);
+    expect(marks(pruneHiddenTabs(both, ["tags"]))).toEqual(["-", true]);
+    const one = trail([seg(A), tagsOnly(B, false), seg(C, 1, true)], 2);
+    expect(marks(pruneHiddenTabs(one, ["tags"]))).toEqual(["-", "-"]);
+  });
+
+  it("N5 [a][b*][a*] minus b merges into one segment", () => {
+    const h = trail(
+      [seg(A), seg(B, 1, true), seg(A, 1, true, [stopOn("history")])],
+      2,
+    );
+    const out = dropRepository(h, B, []);
+    expect(out.segments).toHaveLength(1);
+    expect(marks(out)).toEqual(["-"]);
+    expect([out.segment, out.index]).toEqual([0, 1]);
+  });
+
+  it("N6 a cap trim keeps a later marker", () => {
+    const h = trail([seg(A, 2), seg(B, 24), seg(C, 25, true)], 2);
+    const out = pruneHiddenTabs(h, []);
+    expect(out.segments.map((x) => x.entries.length)).toEqual([1, 24, 25]);
+    expect(marks(out)).toEqual(["-", "-", true]);
+  });
+
+  describe("N7 the walk", () => {
+    it("Back passes a candidate the probe says has its own tab", () => {
+      const asked: string[] = [];
+      const h = trail([seg(A), seg(B, 2), seg(C, 1, true), seg(Z, 1, true)], 3);
+      withProbe(
+        (path) => {
+          asked.push(path);
+          return path === C;
+        },
+        () => {
+          expect(restoreTarget(at(h), -1)).toStrictEqual({
+            kind: "segment",
+            ...reach(B, true),
+          });
+          const out = step(h, -1);
+          expect([out.navHistory.segment, out.navHistory.index]).toEqual([
+            1, 1,
+          ]);
+          expect(out.crossing).toStrictEqual(reach(B, true));
+        },
+      );
+      expect(asked).toEqual([C, B, C, B]);
+    });
+
+    it("Forward passes the same way, landing on the first stop", () => {
+      const h = trail([seg(A), seg(B, 1, true), seg(C, 2, true)], 0);
+      withProbe(
+        (path) => path === B,
+        () => {
+          expect(restoreTarget(at(h), 1)).toStrictEqual({
+            kind: "segment",
+            ...reach(C, true),
+          });
+          const out = step(h, 1);
+          expect([out.navHistory.segment, out.navHistory.index]).toEqual([
+            2, 0,
+          ]);
+          expect(out.crossing).toStrictEqual(reach(C, true));
+        },
+      );
+    });
+
+    it("an unmarked boundary never asks the probe", () => {
+      const throwing: NavTabProbe = () => {
+        throw new Error("asked about an unmarked boundary");
+      };
+      withProbe(throwing, () => {
+        const back = trail([seg(A), seg(B, 2)], 1, 0);
+        expect(restoreTarget(at(back), -1)).toStrictEqual({
+          kind: "segment",
+          ...reach(A, false),
+        });
+        expect(step(back, -1).crossing).toStrictEqual(reach(A, false));
+        expect(canReachBack(at(back))).toBe(true);
+        const fwd = trail([seg(A), seg(B, 2)], 0);
+        expect(restoreTarget(at(fwd), 1)).toStrictEqual({
+          kind: "segment",
+          ...reach(B, false),
+        });
+        expect(canReachForward(at(fwd))).toBe(true);
+        // A step inside a segment asks nothing either.
+        const inside = trail([seg(A), seg(B, 2, true)], 1, 1);
+        expect(restoreTarget(at(inside), -1)).toStrictEqual({ kind: "entry" });
+      });
+    });
+
+    it("an undefined answer is not a pass", () => {
+      const h = trail([seg(A), seg(B, 1, true)], 0);
+      withProbe(
+        () => undefined,
+        () => {
+          expect(restoreTarget(at(h), 1)).toStrictEqual({
+            kind: "segment",
+            ...reach(B, true),
+          });
+          expect(canReachForward(at(h))).toBe(true);
+        },
+      );
+    });
+  });
+
+  it("N8 nothing reachable: null, no step, canReach false while canGo is true", () => {
+    const back = at(trail([seg(A), seg(B, 1, true)], 1));
+    const fwd = at(trail([seg(B), seg(A, 1, true)], 0));
+    withProbe(
+      (path) => path === A,
+      () => {
+        expect(restoreTarget(back, -1)).toBeNull();
+        expect(restoreStep(back, -1, noAnchor)).toBeNull();
+        expect(canReachBack(back)).toBe(false);
+        expect(canGoBack(back)).toBe(true);
+        expect(restoreTarget(fwd, 1)).toBeNull();
+        expect(canReachForward(fwd)).toBe(false);
+        expect(canGoForward(fwd)).toBe(true);
+      },
+    );
+    expect(canReachBack(back)).toBe(true);
+    expect(canReachBack({ ...back, view: "settings" })).toBe(false);
+  });
+
+  it("N9 the answer names retargets only over a marked boundary", () => {
+    const plain = trail([seg(A), seg(B)], 0);
+    expect(restoreTarget(at(plain), 1)).toStrictEqual({
+      kind: "segment",
+      ...reach(B, false),
+    });
+    expect(step(plain, 1).crossing).toStrictEqual(reach(B, false));
+    const marked = trail([seg(A), seg(B, 1, true)], 0);
+    expect(restoreTarget(at(marked), 1)).toStrictEqual({
+      kind: "segment",
+      ...reach(B, true),
+    });
+    expect(step(marked, 1).crossing).toStrictEqual(reach(B, true));
+    const back = trail([seg(A), seg(B, 1, true)], 1);
+    expect(step(back, -1).crossing).toStrictEqual(reach(A, true));
+  });
+
+  it("N10 normalize keeps a marked trail's identity when nothing changes", () => {
+    const h = trail([seg(A, 2), seg(B, 2, true), seg(C, 1, true)], 1, 0);
+    expect(pruneHiddenTabs(h, [])).toBe(h);
+    expect(dropRepository(h, Z, [])).toBe(h);
+    expect(respellTrail(h, B, [], true)).toBe(h);
+  });
+
+  it("N11 probe registrations stack, and the test reset leaves them", () => {
+    const h = trail([seg(A), seg(B, 1, true)], 0);
+    const reaches = () => restoreTarget(at(h), 1) !== null;
+    expect(reaches()).toBe(true);
+    const unregisterA = registerNavTabProbe(() => true);
+    let unregisterB: (() => void) | null = null;
+    try {
+      expect(reaches()).toBe(false);
+      unregisterB = registerNavTabProbe(() => false);
+      expect(reaches()).toBe(true);
+      unregisterB();
+      expect(reaches()).toBe(false);
+      __resetNavHistoryForTests();
+      expect(reaches()).toBe(false);
+    } finally {
+      unregisterB?.();
+      unregisterA();
+      unregisterA();
+    }
+    expect(reaches()).toBe(true);
+  });
+});
+
+describe("a landing that re-points the departing tab", () => {
+  const GAMMA = "C:/repos/gamma";
+  const ALPHA_WT = "C:/repos/alpha-wt";
+  const entryOf = (path: string, name: string): RepoTabEntry => ({
+    identity: `${path}/.git`,
+    path,
+    name,
+  });
+  const ALPHA_TAB = entryOf(REPO, "alpha");
+  const BETA_TAB = entryOf(OTHER, "beta");
+  const ZULU_TAB = entryOf("C:/repos/zulu", "zulu");
+
+  // A case's claims die with it, so a slot one case leaves behind never answers later.
+  let token = { live: true };
+  let gate: Promise<void> = Promise.resolve();
+  let release: () => void = () => undefined;
+  let unregister: () => void = () => undefined;
+  const provider = vi.fn((_root: string) => {
+    const claim = token;
+    return { settled: gate, stillCurrent: () => claim.live };
+  });
+  const holdGate = () => {
+    gate = new Promise<void>((r) => {
+      release = r;
+    });
+  };
+
+  beforeEach(() => {
+    token = { live: true };
+    gate = Promise.resolve();
+    provider.mockClear();
+    unregister = registerRepoShellWarmup(provider);
+    for (const t of [ALPHA_TAB, BETA_TAB, ZULU_TAB, entryOf(GAMMA, "gamma")])
+      tabsFake.ids.set(t.path, t.identity);
+  });
+  afterEach(() => {
+    token.live = false;
+    unregister();
+  });
+
+  async function seedTabs(...list: RepoTabEntry[]) {
+    tabsFake.disk.set("tabs", structuredClone(list));
+    await loadRepoTabs();
+    tabsFake.identity.mockClear();
+    tabsFake.list.mockClear();
+  }
+  /** Each segment's marker, "absent" when the key is omitted. */
+  const marks = () =>
+    hist().segments.map((s) => ("retargeted" in s ? s.retargeted : "absent"));
+
+  const navigators = [
+    [
+      "openPr",
+      (carryHistory: boolean) =>
+        st().openPr({
+          kind: "remote",
+          repoPath: OTHER,
+          repoName: "beta",
+          ref: "7",
+          section: null,
+          carryHistory,
+        }),
+      "pulls",
+    ],
+    [
+      "openIssue",
+      (carryHistory: boolean) =>
+        st().openIssue({
+          repoPath: OTHER,
+          repoName: "beta",
+          number: 7,
+          carryHistory,
+        }),
+      "issues",
+    ],
+    [
+      "openRun",
+      (carryHistory: boolean) =>
+        st().openRun({
+          repoPath: OTHER,
+          repoName: "beta",
+          runId: 7,
+          carryHistory,
+        }),
+      "actions",
+    ],
+    [
+      "openAgentTab",
+      (carryHistory: boolean) =>
+        st().openAgentTab({ repoPath: OTHER, repoName: "beta", carryHistory }),
+      "agent",
+    ],
+    [
+      "openRepoView",
+      (carryHistory: boolean) =>
+        st().openRepoView({
+          repoPath: OTHER,
+          repoName: "beta",
+          tab: "tags",
+          carryHistory,
+        }),
+      "tags",
+    ],
+  ] as const;
+  const withCarry = navigators.flatMap(([name, land, tab]) =>
+    [false, true].map((carry) => [name, carry, land, tab] as const),
+  );
+
+  it("U1 openRepo with an entry re-points the tab at its index and keeps its trail", async () => {
+    await seedTabs(ALPHA_TAB, ZULU_TAB);
+    enterRepo();
+    st().setRepoTab("history");
+    st().openRepo({ root: OTHER, name: "beta" }, { retarget: BETA_TAB });
+    expect(st().repoPath).toBe(OTHER);
+    expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+    expect(segmentTabs()).toEqual([
+      [REPO, null, ["changes", "history"]],
+      [OTHER, null, ["changes"]],
+    ]);
+    expect(marks()).toEqual(["absent", true]);
+    expect([hist().segment, hist().index]).toEqual([1, 0]);
+    expect(restoreTarget(st(), -1)).toEqual({
+      kind: "segment",
+      repoPath: REPO,
+      repoName: "alpha",
+      lens: null,
+      retargets: true,
+    });
+    expect(takeRepoPlace(ALPHA_TAB.identity)).toBeNull();
+    expect(takeRepoPlace(BETA_TAB.identity)).toBeNull();
+    await flush();
+    expect(tabsFake.disk.get("tabs")).toEqual([BETA_TAB, ZULU_TAB]);
+  });
+
+  describe("U2 openRepo without an entry lands as before", () => {
+    it("from an un-kept repository: a fresh trail, no Back stop", async () => {
+      await seedTabs(ALPHA_TAB);
+      enterRepo(OTHER);
+      enterRepo(GAMMA);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB]);
+      expect(segmentTabs()).toEqual([[GAMMA, null, ["changes"]]]);
+      expect(marks()).toEqual(["absent"]);
+    });
+
+    it("with nothing open", async () => {
+      await seedTabs(ALPHA_TAB);
+      enterRepo(OTHER);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB]);
+      expect(segmentTabs()).toEqual([[OTHER, null, ["changes"]]]);
+      expect(marks()).toEqual(["absent"]);
+    });
+
+    it("to a repository with its own tab: a move that saves the departing place", async () => {
+      await seedTabs(ALPHA_TAB, BETA_TAB);
+      enterRepo();
+      st().setRepoTab("history");
+      enterRepo(OTHER);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB, BETA_TAB]);
+      expect(segmentTabs()).toEqual([[OTHER, null, ["changes"]]]);
+      expect(takeRepoPlace(ALPHA_TAB.identity)).not.toBeNull();
+    });
+
+    it("to another checkout of the same repository", async () => {
+      await seedTabs(ALPHA_TAB);
+      tabsFake.peek.set(ALPHA_WT, ALPHA_TAB.identity);
+      enterRepo();
+      enterRepo(ALPHA_WT);
+      expect(st().repoPath).toBe(ALPHA_WT);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB]);
+      expect(marks()).toEqual(["absent"]);
+    });
+
+    it("to the same folder spelled otherwise", async () => {
+      await seedTabs(ALPHA_TAB);
+      enterRepo();
+      st().openRepo({ root: "c:\\repos\\ALPHA", name: "alpha" });
+      expect(getRepoTabs()).toEqual([ALPHA_TAB]);
+      expect(marks()).toEqual(["absent"]);
+    });
+  });
+
+  it("U3 an entry whose departing tab closed before the landing lands un-kept", async () => {
+    await seedTabs(ALPHA_TAB);
+    enterRepo();
+    closeRepoTab(ALPHA_TAB.identity);
+    st().openRepo({ root: OTHER, name: "beta" }, { retarget: BETA_TAB });
+    expect(st().repoPath).toBe(OTHER);
+    expect(getRepoTabs()).toEqual([]);
+    expect(segmentTabs()).toEqual([[OTHER, null, ["changes"]]]);
+  });
+
+  it("U4 a tab moved during the hold is re-pointed at its new index", async () => {
+    await seedTabs(ALPHA_TAB, ZULU_TAB);
+    enterRepo();
+    holdGate();
+    st().openPr({
+      kind: "remote",
+      repoPath: OTHER,
+      repoName: "beta",
+      ref: "7",
+      section: null,
+    });
+    moveRepoTab(ALPHA_TAB.identity, 1);
+    expect(getRepoTabs()).toEqual([ZULU_TAB, ALPHA_TAB]);
+    release();
+    await flush();
+    expect(st().repoPath).toBe(OTHER);
+    expect(getRepoTabs()).toEqual([ZULU_TAB, BETA_TAB]);
+    expect(marks()).toEqual(["absent", true]);
+  });
+
+  it("U5 a target that gained a tab during the hold is a move", async () => {
+    await seedTabs(ALPHA_TAB);
+    enterRepo();
+    holdGate();
+    st().openRun({ repoPath: OTHER, repoName: "beta", runId: 7 });
+    await flush();
+    await addRepoTab({ path: OTHER, name: "beta" });
+    release();
+    await flush();
+    expect(st().repoPath).toBe(OTHER);
+    expect(getRepoTabs()).toEqual([ALPHA_TAB, BETA_TAB]);
+    expect(segmentTabs()).toEqual([[OTHER, null, ["actions"]]]);
+    expect(takeRepoPlace(ALPHA_TAB.identity)).not.toBeNull();
+  });
+
+  it.each(withCarry)(
+    "U6 %s (carryHistory %s) re-points through its claim and carries a marked segment",
+    async (_n, carry, land, tab) => {
+      await seedTabs(ALPHA_TAB);
+      enterRepo();
+      st().setRepoTab("history");
+      land(carry);
+      expect(st().repoPath).toBe(REPO);
+      await flush();
+      expect(st().repoPath).toBe(OTHER);
+      expect(getRepoTabs()).toEqual([BETA_TAB]);
+      expect(segmentTabs()).toEqual([
+        [REPO, null, ["changes", "history"]],
+        [OTHER, null, [tab]],
+      ]);
+      expect(marks()).toEqual(["absent", true]);
+      expect(takeRepoPlace(ALPHA_TAB.identity)).toBeNull();
+      expect(takeRepoPlace(BETA_TAB.identity)).toBeNull();
+    },
+  );
+
+  it("U7 with no tab listed a navigator looks nothing up and holds as before", async () => {
+    enterRepo();
+    const claim = claimWarmRepoShell(OTHER);
+    expect(claim).toBe(provider.mock.results[0]?.value);
+    st().openPr({
+      kind: "remote",
+      repoPath: OTHER,
+      repoName: "beta",
+      ref: "7",
+      section: null,
+    });
+    expect(st().repoPath).toBe(REPO);
+    await flush();
+    expect(st().repoPath).toBe(OTHER);
+    expect(tabsFake.identity).not.toHaveBeenCalled();
+    expect(tabsFake.list).not.toHaveBeenCalled();
+    expect(getRepoTabs()).toEqual([]);
+  });
+
+  it("U8 a navigator superseded during its hold changes no tab", async () => {
+    await seedTabs(ALPHA_TAB);
+    enterRepo();
+    holdGate();
+    st().openIssue({ repoPath: OTHER, repoName: "beta", number: 7 });
+    await flush();
+    token.live = false;
+    release();
+    await flush();
+    expect(st().repoPath).toBe(REPO);
+    expect(getRepoTabs()).toEqual([ALPHA_TAB]);
+  });
+
+  describe("U9 a landing that made no claim never reads a retired claim's entry", () => {
+    // A claim for beta from alpha's tab whose lookup resolved, then retired.
+    async function retiredClaim() {
+      await seedTabs(ALPHA_TAB);
+      enterRepo();
+      holdGate();
+      st().openPr({
+        kind: "remote",
+        repoPath: OTHER,
+        repoName: "beta",
+        ref: "7",
+        section: null,
+      });
+      await flush();
+      token.live = false;
+      release();
+      await flush();
+      expect(st().repoPath).toBe(REPO);
+    }
+
+    it("with the provider unregistered", async () => {
+      await retiredClaim();
+      unregister();
+      st().openRun({ repoPath: OTHER, repoName: "beta", runId: 7 });
+      expect(st().repoPath).toBe(OTHER);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB]);
+    });
+
+    it("a same-repository request whose queued landing applies after a switch", async () => {
+      await retiredClaim();
+      enterRepo(OTHER);
+      const queued: (() => void)[] = [];
+      Object.defineProperty(document, "startViewTransition", {
+        configurable: true,
+        writable: true,
+        value: (update: () => void) => {
+          queued.push(update);
+          return {
+            ready: Promise.resolve(),
+            finished: Promise.resolve(),
+            updateCallbackDone: Promise.resolve(),
+            skipTransition: () => undefined,
+          };
+        },
+      });
+      try {
+        st().openRun({ repoPath: OTHER, repoName: "beta", runId: 7 });
+      } finally {
+        Reflect.deleteProperty(document, "startViewTransition");
+      }
+      expect(queued).toHaveLength(1);
+      enterRepo();
+      for (const apply of queued) apply();
+      expect(st().repoPath).toBe(OTHER);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB]);
+    });
+
+    it("a live claim for one repository and an unclaimed landing in another", async () => {
+      await seedTabs(ALPHA_TAB);
+      enterRepo();
+      holdGate();
+      st().openPr({
+        kind: "remote",
+        repoPath: OTHER,
+        repoName: "beta",
+        ref: "7",
+        section: null,
+      });
+      // beta's lookup resolved and its claim still stands; the warm-up holds.
+      await flush();
+      expect(token.live).toBe(true);
+      unregister();
+      st().openRun({ repoPath: GAMMA, repoName: "gamma", runId: 7 });
+      expect(st().repoPath).toBe(GAMMA);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB]);
+    });
+  });
+
+  it("U10 from under an overlay the re-point still carries the trail", async () => {
+    await seedTabs(ALPHA_TAB);
+    enterRepo();
+    st().setRepoTab("history");
+    st().openSettings();
+    st().openRepo({ root: OTHER, name: "beta" }, { retarget: BETA_TAB });
+    expect(st().view).toBe("repo");
+    expect(getRepoTabs()).toEqual([BETA_TAB]);
+    expect(segmentTabs()).toEqual([
+      [REPO, null, ["changes", "history"]],
+      [OTHER, null, ["changes"]],
+    ]);
+    expect(marks()).toEqual(["absent", true]);
+  });
+
+  it("U11 a lookup past its bound lands un-kept and its late entry is never applied", async () => {
+    await seedTabs(ALPHA_TAB);
+    let answer: (identity: string) => void = () => undefined;
+    tabsFake.identity.mockImplementation((repo) =>
+      repo === OTHER
+        ? new Promise<string>((r) => {
+            answer = r;
+          })
+        : Promise.resolve(tabsFake.ids.get(repo) ?? repo),
+    );
+    enterRepo();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      st().openPr({
+        kind: "remote",
+        repoPath: OTHER,
+        repoName: "beta",
+        ref: "7",
+        section: null,
+      });
+      await vi.advanceTimersByTimeAsync(RETARGET_LOOKUP_BOUND_MS - 1);
+      expect(st().repoPath).toBe(REPO);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(st().repoPath).toBe(OTHER);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB]);
+      expect(takeRepoPlace(ALPHA_TAB.identity)).not.toBeNull();
+      answer(BETA_TAB.identity);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB]);
+      expect(marks()).toEqual(["absent"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(navigators)(
+    "U12 a carried %s that moves to a tab appends an unmarked segment",
+    async (_n, land) => {
+      await seedTabs(ALPHA_TAB, BETA_TAB);
+      enterRepo();
+      land(true);
+      await flush();
+      expect(st().repoPath).toBe(OTHER);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB, BETA_TAB]);
+      expect(marks()).toEqual(["absent", "absent"]);
+    },
+  );
+
+  it("U13 with no provider the claim is null and looks nothing up, tabs listed", async () => {
+    unregister();
+    await seedTabs(ALPHA_TAB);
+    enterRepo();
+    expect(claimWarmRepoShell(OTHER)).toBeNull();
+    expect(tabsFake.identity).not.toHaveBeenCalled();
+    expect(tabsFake.list).not.toHaveBeenCalled();
+  });
+
+  describe("U14 two navigators to one repository: each landing reads only its own claim's lookup", () => {
+    const queued: (() => void)[] = [];
+    beforeEach(() => {
+      queued.length = 0;
+      Object.defineProperty(document, "startViewTransition", {
+        configurable: true,
+        writable: true,
+        value: (update: () => void) => {
+          queued.push(update);
+          return {
+            ready: Promise.resolve(),
+            finished: Promise.resolve(),
+            updateCallbackDone: Promise.resolve(),
+            skipTransition: () => undefined,
+          };
+        },
+      });
+    });
+    afterEach(() => {
+      Reflect.deleteProperty(document, "startViewTransition");
+    });
+    const applyQueued = () => {
+      for (const apply of queued.splice(0)) apply();
+    };
+    /** beta's identity reads, answered in call order by `answers`. */
+    const betaReads = (...answers: (() => Promise<string>)[]) => {
+      tabsFake.identity.mockImplementation((repo) =>
+        repo === OTHER
+          ? (answers.shift() ?? (() => Promise.resolve(BETA_TAB.identity)))()
+          : Promise.resolve(tabsFake.ids.get(repo) ?? repo),
+      );
+    };
+    const openPrBeta = () =>
+      st().openPr({
+        kind: "remote",
+        repoPath: OTHER,
+        repoName: "beta",
+        ref: "7",
+        section: null,
+      });
+    const openRunBeta = () =>
+      st().openRun({ repoPath: OTHER, repoName: "beta", runId: 7 });
+
+    it("the first landing, its claim retired, re-points with its own entry while the second's lookup is out, and the second lands on that tab", async () => {
+      await seedTabs(ALPHA_TAB);
+      enterRepo();
+      applyQueued();
+      let answer: (identity: string) => void = () => undefined;
+      betaReads(
+        () => Promise.resolve(BETA_TAB.identity),
+        () =>
+          new Promise<string>((r) => {
+            answer = r;
+          }),
+      );
+      openPrBeta();
+      await flush();
+      await flush();
+      expect(queued).toHaveLength(1);
+      // The second request retires the first claim and holds on its own warm-up,
+      // its lookup still out: a landing that read the second claim's entry would
+      // find none and land un-kept.
+      token.live = false;
+      token = { live: true };
+      holdGate();
+      openRunBeta();
+      await flush();
+      await flush();
+      applyQueued();
+      expect(st().repoPath).toBe(OTHER);
+      expect(getRepoTabs()).toEqual([BETA_TAB]);
+      expect(marks()).toEqual(["absent", true]);
+      expect(takeRepoPlace(ALPHA_TAB.identity)).toBeNull();
+      answer(BETA_TAB.identity);
+      release();
+      await flush();
+      applyQueued();
+      expect(st().repoTab).toBe("actions");
+      expect(getRepoTabs()).toEqual([BETA_TAB]);
+      expect(marks()).toEqual(["absent", true]);
+    });
+
+    it("a first landing queued, then retired by a request for another repository: both land and the tab ends on the second", async () => {
+      await seedTabs(ALPHA_TAB);
+      enterRepo();
+      applyQueued();
+      openPrBeta();
+      await flush();
+      await flush();
+      expect(queued).toHaveLength(1);
+      token.live = false;
+      token = { live: true };
+      holdGate();
+      st().openRun({ repoPath: GAMMA, repoName: "gamma", runId: 7 });
+      await flush();
+      await flush();
+      applyQueued();
+      expect(st().repoPath).toBe(OTHER);
+      release();
+      await flush();
+      applyQueued();
+      expect([st().repoPath, st().repoTab]).toEqual([GAMMA, "actions"]);
+      expect(getRepoTabs()).toEqual([entryOf(GAMMA, "gamma")]);
+    });
+
+    // Both claims current at once, which the warm-up provider never leaves: this
+    // pins only that a landing takes its own claim's entry, never another's.
+    it("ownership: a landing re-points with its own claim's entry while another claim's lookup is still out", async () => {
+      await seedTabs(ALPHA_TAB);
+      enterRepo();
+      applyQueued();
+      let answer: (identity: string) => void = () => undefined;
+      betaReads(
+        () => Promise.resolve(BETA_TAB.identity),
+        () =>
+          new Promise<string>((r) => {
+            answer = r;
+          }),
+      );
+      openPrBeta();
+      await flush();
+      await flush();
+      expect(queued).toHaveLength(1);
+      holdGate();
+      openRunBeta();
+      await flush();
+      applyQueued();
+      expect(st().repoPath).toBe(OTHER);
+      expect(getRepoTabs()).toEqual([BETA_TAB]);
+      expect(marks()).toEqual(["absent", true]);
+      answer(BETA_TAB.identity);
+      release();
+      await flush();
+      applyQueued();
+      expect(st().repoTab).toBe("actions");
+      expect(getRepoTabs()).toEqual([BETA_TAB]);
+    });
+  });
+});
+
+describe("Back and Forward over re-pointed boundaries", () => {
+  const GAMMA = "C:/repos/gamma";
+  const ZULU = "C:/repos/zulu";
+  const ZULU_WT = "C:/repos/zulu-wt";
+  const ALPHA_WT = "C:/repos/alpha-wt";
+  const entryOf = (path: string, name: string): RepoTabEntry => ({
+    identity: `${path}/.git`,
+    path,
+    name,
+  });
+  const ALPHA_TAB = entryOf(REPO, "alpha");
+  const BETA_TAB = entryOf(OTHER, "beta");
+  const ZULU_TAB = entryOf(ZULU, "zulu");
+  // Each folder's identity; the two linked worktrees share their main checkout's.
+  const IDS = new Map<string, string>([
+    [REPO, ALPHA_TAB.identity],
+    [OTHER, BETA_TAB.identity],
+    [GAMMA, `${GAMMA}/.git`],
+    [ZULU, ZULU_TAB.identity],
+    [ZULU_WT, ZULU_TAB.identity],
+    [ALPHA_WT, ALPHA_TAB.identity],
+  ]);
+  /** Folders whose identity read fails, so their lookup resolves no entry. */
+  const unreadable = new Set<string>();
+
+  let token = { live: true };
+  let gate: Promise<void> = Promise.resolve();
+  let release: () => void = () => undefined;
+  let unregister: () => void = () => undefined;
+  const provider = vi.fn((_root: string) => {
+    const claim = token;
+    return { settled: gate, stillCurrent: () => claim.live };
+  });
+  let check: NavTargetCheck = "open";
+  const validate = vi.fn(async (_target: unknown) => check);
+  const onOwnTab = vi.fn();
+  const onUnchecked = vi.fn();
+  const onDead = vi.fn();
+  const press = (delta: -1 | 1) => {
+    const opts = { validate, onOwnTab, onUnchecked, onDead };
+    if (delta === -1) st().goBack(opts);
+    else st().goForward(opts);
+  };
+  const settle = async () => {
+    await flush();
+    await flush();
+  };
+
+  beforeEach(() => {
+    token = { live: true };
+    gate = Promise.resolve();
+    check = "open";
+    unreadable.clear();
+    for (const fn of [provider, validate, onOwnTab, onUnchecked, onDead])
+      fn.mockClear();
+    unregister = registerRepoShellWarmup(provider);
+    for (const [path, identity] of IDS) tabsFake.ids.set(path, identity);
+    // A strict read primes the identity memo, as the real resolver does.
+    tabsFake.identity.mockImplementation(async (repo) => {
+      if (unreadable.has(repo)) throw new Error("unreadable");
+      const identity = tabsFake.ids.get(repo) ?? repo;
+      tabsFake.peek.set(repo, identity);
+      return identity;
+    });
+  });
+  afterEach(() => {
+    token.live = false;
+    unregister();
+  });
+
+  async function seedTabs(...list: RepoTabEntry[]) {
+    tabsFake.disk.set("tabs", structuredClone(list));
+    await loadRepoTabs();
+    tabsFake.identity.mockClear();
+    tabsFake.list.mockClear();
+  }
+  /** The memo knows these folders' identities without a read. */
+  const known = (...paths: string[]) => {
+    for (const path of paths) tabsFake.peek.set(path, IDS.get(path) ?? path);
+  };
+  const nameOf = (path: string) => path.split("/").pop() ?? null;
+  const target = (path: string) => ({
+    repoPath: path,
+    repoName: nameOf(path),
+    lens: null,
+  });
+  const seg = (repoPath: string, marked: boolean): NavSegment => ({
+    repoPath,
+    repoName: nameOf(repoPath),
+    lens: null,
+    entries: [
+      {
+        tab: "changes",
+        selection: selectionOf("changes", useUiStore.getInitialState()),
+        anchor: null,
+      },
+    ],
+    ...(marked ? { retargeted: true as const } : {}),
+  });
+  /** The repository view on `here`'s one stop, `stops` lying one after another in
+   *  `delta`'s direction, the boundary crossed on the way to each marked by its flag
+   *  (a boundary's marker lives on its later segment). */
+  const lineUp = (
+    delta: -1 | 1,
+    here: string,
+    stops: [path: string, marked: boolean][],
+  ) => {
+    const outward = [here, ...stops.map(([path]) => path)];
+    const segments =
+      delta === 1
+        ? outward.map((path, i) => seg(path, i > 0 && stops[i - 1][1]))
+        : outward
+            .map((path, i) => seg(path, i < stops.length && stops[i][1]))
+            .reverse();
+    useUiStore.setState({
+      view: "repo",
+      repoPath: here,
+      repoName: nameOf(here),
+      repoTab: "changes",
+      navHistory: {
+        segments,
+        segment: delta === 1 ? 0 : segments.length - 1,
+        index: 0,
+      },
+    });
+    expect(hist().segments).toBe(segments);
+  };
+  const marks = () =>
+    hist().segments.map((s) => ("retargeted" in s ? s.retargeted : "absent"));
+  const reachable = (delta: -1 | 1) =>
+    delta === -1 ? canReachBack(st()) : canReachForward(st());
+  const lookups = () =>
+    tabsFake.identity.mock.calls.length + tabsFake.list.mock.calls.length;
+  const noToast = () => {
+    expect(onOwnTab).not.toHaveBeenCalled();
+    expect(onUnchecked).not.toHaveBeenCalled();
+    expect(onDead).not.toHaveBeenCalled();
+  };
+
+  describe.each([
+    { delta: -1 as const, p: "B" },
+    { delta: 1 as const, p: "F" },
+  ])("$p: one row of the press table each", ({ delta, p }) => {
+    it(`${p}1 unmarked, from a tab into an untabbed repository: lands as before, no lookup`, async () => {
+      await seedTabs(BETA_TAB, ZULU_TAB);
+      lineUp(delta, OTHER, [[REPO, false]]);
+      press(delta);
+      await settle();
+      expect(st().repoPath).toBe(REPO);
+      expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+      expect(lookups()).toBe(0);
+      expect(takeRepoPlace(BETA_TAB.identity)).not.toBeNull();
+      noToast();
+    });
+
+    it(`${p}2 marked, known untabbed: the press re-points the tab and keeps the markers`, async () => {
+      await seedTabs(BETA_TAB, ZULU_TAB);
+      known(REPO);
+      lineUp(delta, OTHER, [[REPO, true]]);
+      const before = marks();
+      press(delta);
+      expect(st().repoPath).toBe(OTHER);
+      await settle();
+      expect(st().repoPath).toBe(REPO);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB, ZULU_TAB]);
+      expect(marks()).toEqual(before);
+      expect(takeRepoPlace(ALPHA_TAB.identity)).toBeNull();
+      noToast();
+    });
+
+    it(`${p}2 marked, known untabbed, no entry resolved: lands un-kept`, async () => {
+      await seedTabs(BETA_TAB, ZULU_TAB);
+      known(REPO);
+      unreadable.add(REPO);
+      lineUp(delta, OTHER, [[REPO, true]]);
+      press(delta);
+      await settle();
+      expect(st().repoPath).toBe(REPO);
+      expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+      expect(takeRepoPlace(BETA_TAB.identity)).not.toBeNull();
+      noToast();
+    });
+
+    it(`${p}3 marked, its own tab: unreachable, a forced press changes nothing`, async () => {
+      await seedTabs(BETA_TAB, ZULU_TAB, ALPHA_TAB);
+      lineUp(delta, OTHER, [[REPO, true]]);
+      expect(reachable(delta)).toBe(false);
+      const { navHistory, interactionEpoch } = st();
+      press(delta);
+      await settle();
+      expect(st().repoPath).toBe(OTHER);
+      expect(st().navHistory).toBe(navHistory);
+      expect(st().interactionEpoch).toBe(interactionEpoch);
+      noToast();
+    });
+
+    it(`${p}3 marked, its own tab: the walk goes on to the stop past it`, async () => {
+      await seedTabs(BETA_TAB, ZULU_TAB, ALPHA_TAB);
+      lineUp(delta, OTHER, [
+        [REPO, true],
+        [GAMMA, false],
+      ]);
+      press(delta);
+      await settle();
+      expect(st().repoPath).toBe(GAMMA);
+      expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB, ALPHA_TAB]);
+      expect(lookups()).toBe(0);
+      noToast();
+    });
+
+    it(`${p}4 marked, known as the open repository's own tab: lands in the same tab, no lookup`, async () => {
+      await seedTabs(ALPHA_TAB, ZULU_TAB);
+      known(ALPHA_WT);
+      lineUp(delta, REPO, [[ALPHA_WT, true]]);
+      press(delta);
+      await settle();
+      expect(st().repoPath).toBe(ALPHA_WT);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB, ZULU_TAB]);
+      expect(lookups()).toBe(0);
+      noToast();
+    });
+
+    it(`${p}5 marked, unknown, the settle finds its own tab: a notice and nothing else`, async () => {
+      await seedTabs(BETA_TAB, ZULU_TAB);
+      lineUp(delta, OTHER, [[ZULU_WT, true]]);
+      expect(reachable(delta)).toBe(true);
+      press(delta);
+      const { navHistory, interactionEpoch } = st();
+      await settle();
+      expect(onOwnTab).toHaveBeenCalledTimes(1);
+      expect(onOwnTab).toHaveBeenCalledWith(target(ZULU_WT), delta);
+      expect(onUnchecked).not.toHaveBeenCalled();
+      expect(st().repoPath).toBe(OTHER);
+      expect(st().navHistory).toBe(navHistory);
+      expect(st().interactionEpoch).toBe(interactionEpoch);
+      expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+      expect(reachable(delta)).toBe(false);
+    });
+
+    it(`${p}6 marked, unknown, the settle finds no tab: the press re-points the tab`, async () => {
+      await seedTabs(BETA_TAB, ZULU_TAB);
+      lineUp(delta, OTHER, [[REPO, true]]);
+      press(delta);
+      await settle();
+      expect(tabsFake.identity).toHaveBeenCalledWith(REPO);
+      expect(st().repoPath).toBe(REPO);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB, ZULU_TAB]);
+      noToast();
+    });
+
+    it(`${p}6 marked, unknown, no entry resolved: lands un-kept`, async () => {
+      await seedTabs(BETA_TAB, ZULU_TAB);
+      unreadable.add(REPO);
+      lineUp(delta, OTHER, [[REPO, true]]);
+      press(delta);
+      await settle();
+      expect(st().repoPath).toBe(REPO);
+      expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+      expect(takeRepoPlace(BETA_TAB.identity)).not.toBeNull();
+      noToast();
+    });
+
+    it(`${p}7 marked, unknown, proved another checkout of the open repository: lands in the same tab`, async () => {
+      await seedTabs(ALPHA_TAB, ZULU_TAB);
+      lineUp(delta, REPO, [[ALPHA_WT, true]]);
+      press(delta);
+      await settle();
+      expect(tabsFake.identity).toHaveBeenCalledWith(ALPHA_WT);
+      expect(st().repoPath).toBe(ALPHA_WT);
+      expect(getRepoTabs()).toEqual([ALPHA_TAB, ZULU_TAB]);
+      noToast();
+    });
+
+    it(`${p}8 marked, from an un-kept repository into a known untabbed one: lands as before, no lookup`, async () => {
+      await seedTabs(ZULU_TAB);
+      known(OTHER, REPO);
+      lineUp(delta, OTHER, [[REPO, true]]);
+      press(delta);
+      await settle();
+      expect(st().repoPath).toBe(REPO);
+      expect(getRepoTabs()).toEqual([ZULU_TAB]);
+      expect(lookups()).toBe(0);
+      noToast();
+    });
+
+    it(`${p}9 marked, from an un-kept repository into one with its own tab: passed over`, async () => {
+      await seedTabs(ZULU_TAB, ALPHA_TAB);
+      known(OTHER);
+      lineUp(delta, OTHER, [[REPO, true]]);
+      expect(reachable(delta)).toBe(false);
+      press(delta);
+      await settle();
+      expect(st().repoPath).toBe(OTHER);
+      noToast();
+    });
+
+    it(`${p}10 marked, from an un-kept repository, unknown, its own tab found: a notice`, async () => {
+      await seedTabs(ZULU_TAB);
+      known(OTHER);
+      lineUp(delta, OTHER, [[ZULU_WT, true]]);
+      press(delta);
+      await settle();
+      expect(onOwnTab).toHaveBeenCalledWith(target(ZULU_WT), delta);
+      expect(st().repoPath).toBe(OTHER);
+      expect(getRepoTabs()).toEqual([ZULU_TAB]);
+    });
+
+    it(`${p}10 marked, from an un-kept repository, unknown, no tab: lands as before`, async () => {
+      await seedTabs(ZULU_TAB);
+      known(OTHER);
+      lineUp(delta, OTHER, [[REPO, true]]);
+      press(delta);
+      await settle();
+      expect(tabsFake.identity).toHaveBeenCalledWith(REPO);
+      expect(st().repoPath).toBe(REPO);
+      expect(getRepoTabs()).toEqual([ZULU_TAB]);
+      noToast();
+    });
+
+    it.each(["gone", "refused"] as const)(
+      `${p}11 marked, a %s folder: the drop and its toast, no tab change`,
+      async (reason) => {
+        await seedTabs(BETA_TAB, ZULU_TAB);
+        known(REPO);
+        check = reason;
+        lineUp(delta, OTHER, [[REPO, true]]);
+        press(delta);
+        await settle();
+        expect(st().repoPath).toBe(OTHER);
+        expect(hist().segments.map((s) => s.repoPath)).toEqual([OTHER]);
+        expect(onDead).toHaveBeenCalledWith(target(REPO), delta, reason);
+        expect(onOwnTab).not.toHaveBeenCalled();
+        expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+      },
+    );
+
+    it(`${p}12 marked, an unknown check whose lookup found its own tab: the own-tab notice`, async () => {
+      await seedTabs(BETA_TAB, ZULU_TAB);
+      check = "unknown";
+      lineUp(delta, OTHER, [[ZULU_WT, true]]);
+      press(delta);
+      await settle();
+      expect(onOwnTab).toHaveBeenCalledWith(target(ZULU_WT), delta);
+      expect(onUnchecked).not.toHaveBeenCalled();
+      expect(st().repoPath).toBe(OTHER);
+    });
+
+    it(`${p}13 marked, an unknown check otherwise: the unchecked toast, nothing lands`, async () => {
+      await seedTabs(BETA_TAB, ZULU_TAB);
+      check = "unknown";
+      lineUp(delta, OTHER, [[REPO, true]]);
+      press(delta);
+      await settle();
+      expect(onUnchecked).toHaveBeenCalledWith(target(REPO), delta);
+      expect(onOwnTab).not.toHaveBeenCalled();
+      expect(st().repoPath).toBe(OTHER);
+      expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+    });
+  });
+
+  it("B14 alpha in tab 2: Back is unreachable in tab 1, a forced press changes nothing, tab 2 untouched", async () => {
+    await seedTabs(BETA_TAB, ALPHA_TAB);
+    const place = capturePlace(
+      { ...st(), view: "repo", repoPath: REPO, repoName: "alpha" },
+      null,
+      () => undefined,
+    );
+    saveRepoPlace(ALPHA_TAB.identity, place);
+    lineUp(-1, OTHER, [[REPO, true]]);
+    expect(canReachBack(st())).toBe(false);
+    const { navHistory, interactionEpoch } = st();
+    press(-1);
+    await settle();
+    expect(st().repoPath).toBe(OTHER);
+    expect(st().navHistory).toBe(navHistory);
+    expect(st().interactionEpoch).toBe(interactionEpoch);
+    expect(getRepoTabs()).toEqual([BETA_TAB, ALPHA_TAB]);
+    expect(takeRepoPlace(ALPHA_TAB.identity)).toBe(place);
+    noToast();
+  });
+
+  it("B15 closing tab 2 makes alpha reachable, and the same press re-points tab 1", async () => {
+    await seedTabs(BETA_TAB, ALPHA_TAB);
+    lineUp(-1, OTHER, [[REPO, true]]);
+    expect(canReachBack(st())).toBe(false);
+    closeRepoTab(ALPHA_TAB.identity);
+    expect(canReachBack(st())).toBe(true);
+    press(-1);
+    await settle();
+    expect(st().repoPath).toBe(REPO);
+    expect(getRepoTabs()).toEqual([ALPHA_TAB]);
+    noToast();
+  });
+
+  it("B16 an unmarked crossing into a repository with its own tab is undone as before, and Forward returns", async () => {
+    await seedTabs(ALPHA_TAB, BETA_TAB);
+    lineUp(-1, OTHER, [[REPO, false]]);
+    press(-1);
+    await settle();
+    expect(st().repoPath).toBe(REPO);
+    press(1);
+    await settle();
+    expect(st().repoPath).toBe(OTHER);
+    expect(getRepoTabs()).toEqual([ALPHA_TAB, BETA_TAB]);
+    noToast();
+  });
+
+  it("B16 an unmarked crossing into a repository with its own tab, check unknown: the unchecked toast", async () => {
+    await seedTabs(ALPHA_TAB, BETA_TAB);
+    check = "unknown";
+    lineUp(-1, OTHER, [[REPO, false]]);
+    press(-1);
+    await settle();
+    expect(onUnchecked).toHaveBeenCalledWith(target(REPO), -1);
+    expect(onOwnTab).not.toHaveBeenCalled();
+    expect(st().repoPath).toBe(OTHER);
+  });
+
+  it("B17 the notice press keeps the trail, the tabs and the epoch, and the next press passes over", async () => {
+    await seedTabs(BETA_TAB, ZULU_TAB);
+    lineUp(-1, OTHER, [
+      [ZULU_WT, true],
+      [GAMMA, false],
+    ]);
+    press(-1);
+    const { navHistory, interactionEpoch } = st();
+    await settle();
+    expect(onOwnTab).toHaveBeenCalledTimes(1);
+    expect(st().repoPath).toBe(OTHER);
+    expect(st().navHistory).toBe(navHistory);
+    expect(st().interactionEpoch).toBe(interactionEpoch);
+    expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+    press(-1);
+    await settle();
+    expect(st().repoPath).toBe(GAMMA);
+    expect(onOwnTab).toHaveBeenCalledTimes(1);
+    expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+  });
+
+  it("B18 a press retired during its pinned hold shows no notice", async () => {
+    await seedTabs(BETA_TAB, ZULU_TAB);
+    lineUp(-1, OTHER, [[ZULU_WT, true]]);
+    gate = new Promise<void>((r) => {
+      release = r;
+    });
+    press(-1);
+    await settle();
+    st().noteUserInteraction();
+    release();
+    await settle();
+    expect(st().repoPath).toBe(OTHER);
+    noToast();
+  });
+
+  it.each([
+    [true, true],
+    [false, "absent"],
+  ] as const)(
+    "B19 a gone stop behind a marked boundary is dropped; marked removed segment %s leaves the survivor %s",
+    async (removedMarked, survivor) => {
+      await seedTabs(BETA_TAB, ZULU_TAB);
+      known(REPO);
+      check = "gone";
+      lineUp(-1, OTHER, [
+        [REPO, true],
+        [GAMMA, removedMarked],
+      ]);
+      press(-1);
+      await settle();
+      expect(hist().segments.map((s) => s.repoPath)).toEqual([GAMMA, OTHER]);
+      expect(marks()).toEqual(["absent", survivor]);
+      expect(onDead).toHaveBeenCalledTimes(1);
+      expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+    },
+  );
+
+  it("B20 Back re-points the tab to alpha and Forward returns it to beta's first stop", async () => {
+    await seedTabs(ALPHA_TAB, ZULU_TAB);
+    enterRepo();
+    st().openRepo({ root: OTHER, name: "beta" }, { retarget: BETA_TAB });
+    st().setRepoTab("history");
+    expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+    press(-1);
+    expect(st().repoTab).toBe("changes");
+    press(-1);
+    await settle();
+    expect(st().repoPath).toBe(REPO);
+    expect(getRepoTabs()).toEqual([ALPHA_TAB, ZULU_TAB]);
+    press(1);
+    await settle();
+    expect([st().repoPath, st().repoTab]).toEqual([OTHER, "changes"]);
+    expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+    expect(marks()).toEqual(["absent", true]);
+    noToast();
+  });
+
+  it.each(["gone", "refused"] as const)(
+    "B21 an unmarked crossing into a %s folder: the drop and its toast, no tab change",
+    async (reason) => {
+      await seedTabs(BETA_TAB, ZULU_TAB);
+      check = reason;
+      lineUp(-1, OTHER, [[REPO, false]]);
+      press(-1);
+      await settle();
+      expect(hist().segments.map((s) => s.repoPath)).toEqual([OTHER]);
+      expect(onDead).toHaveBeenCalledWith(target(REPO), -1, reason);
+      expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+      expect(lookups()).toBe(0);
+    },
+  );
+
+  it("B22 a retired press's pin does not revive when the epoch climbs back to it", async () => {
+    await seedTabs(BETA_TAB, ZULU_TAB);
+    lineUp(-1, OTHER, [[ZULU_WT, true]]);
+    gate = new Promise<void>(() => undefined);
+    press(-1);
+    const pinnedAt = st().interactionEpoch;
+    st().noteUserInteraction();
+    useUiStore.setState(useUiStore.getInitialState(), true);
+    lineUp(-1, OTHER, [[ZULU_WT, true]]);
+    while (st().interactionEpoch < pinnedAt) st().noteUserInteraction();
+    expect(st().interactionEpoch).toBe(pinnedAt);
+    known(ZULU_WT);
+    expect(canReachBack(st())).toBe(false);
+  });
+
+  it("B23 a queued landing whose destination the memo learned has its own tab lands nothing and gives the notice once", async () => {
+    await seedTabs(BETA_TAB, ZULU_TAB);
+    // The lookup leaves the memo cold, so the hold lands; the memo learns zulu's tab
+    // between the hold and the queued landing, whose step the pin still finds.
+    tabsFake.identity.mockImplementation(
+      async (repo) => tabsFake.ids.get(repo) ?? repo,
+    );
+    lineUp(-1, OTHER, [[ZULU_WT, true]]);
+    const queued: (() => void)[] = [];
+    Object.defineProperty(document, "startViewTransition", {
+      configurable: true,
+      writable: true,
+      value: (update: () => void) => {
+        queued.push(update);
+        return {
+          ready: Promise.resolve(),
+          finished: Promise.resolve(),
+          updateCallbackDone: Promise.resolve(),
+          skipTransition: () => undefined,
+        };
+      },
+    });
+    try {
+      press(-1);
+      await settle();
+    } finally {
+      Reflect.deleteProperty(document, "startViewTransition");
+    }
+    expect(queued).toHaveLength(1);
+    known(ZULU_WT);
+    const { navHistory, interactionEpoch } = st();
+    for (const apply of queued) apply();
+    expect(st().repoPath).toBe(OTHER);
+    expect(st().navHistory).toBe(navHistory);
+    expect(st().interactionEpoch).toBe(interactionEpoch);
+    expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+    expect(onOwnTab).toHaveBeenCalledTimes(1);
+    expect(onOwnTab).toHaveBeenCalledWith(target(ZULU_WT), -1);
+    expect(onUnchecked).not.toHaveBeenCalled();
+    expect(onDead).not.toHaveBeenCalled();
+    expect(canReachBack(st())).toBe(false);
+  });
+
+  it("B24 a tab-list change during the hold, with no epoch bump: the press does nothing, silently", async () => {
+    await seedTabs(BETA_TAB, ZULU_TAB);
+    known(REPO);
+    lineUp(-1, OTHER, [[REPO, true]]);
+    gate = new Promise<void>((r) => {
+      release = r;
+    });
+    press(-1);
+    const epoch = st().interactionEpoch;
+    await addRepoTab({ path: REPO, name: "alpha" });
+    release();
+    await settle();
+    expect(st().interactionEpoch).toBe(epoch);
+    expect(st().repoPath).toBe(OTHER);
+    expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB, ALPHA_TAB]);
+    noToast();
+  });
+
+  it("B25 a second press during a pinned hold walks without the first press's pin", async () => {
+    await seedTabs(BETA_TAB, ZULU_TAB);
+    lineUp(-1, OTHER, [[ZULU_WT, true]]);
+    gate = new Promise<void>((r) => {
+      release = r;
+    });
+    press(-1);
+    // The first press's lookup has settled and taught the memo zulu's tab; the
+    // warm-up still holds.
+    await settle();
+    await settle();
+    expect(tabKnownForPath(ZULU_WT)).toEqual(ZULU_TAB);
+    const epoch = st().interactionEpoch;
+    press(-1);
+    expect(st().interactionEpoch).toBe(epoch);
+    release();
+    await settle();
+    expect(onOwnTab).toHaveBeenCalledTimes(1);
+    expect(onOwnTab).toHaveBeenCalledWith(target(ZULU_WT), -1);
+    expect(st().repoPath).toBe(OTHER);
+    expect(st().interactionEpoch).toBe(epoch);
+    expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+  });
+
+  describe.each([
+    { delta: -1 as const, p: "B" },
+    { delta: 1 as const, p: "F" },
+  ])(
+    "$p: a repository with its own tab, recorded under two lenses",
+    ({ delta, p }) => {
+      /** `lineUp` from beta, each stop under its own lens. */
+      const lensedLineUp = (
+        stops: [path: string, lens: RemoteLens | null, marked: boolean][],
+      ) => {
+        lineUp(
+          delta,
+          OTHER,
+          stops.map(([path, , marked]) => [path, marked]),
+        );
+        const lenses = [null, ...stops.map(([, lens]) => lens)];
+        if (delta === -1) lenses.reverse();
+        const h = hist();
+        useUiStore.setState({
+          navHistory: {
+            ...h,
+            segments: h.segments.map((s, i) => ({ ...s, lens: lenses[i] })),
+          },
+        });
+      };
+      // Alpha under upstream behind a marked boundary, then under origin behind an
+      // unmarked one.
+      const twoLenses: [string, RemoteLens, boolean][] = [
+        [REPO, "upstream", true],
+        [REPO, "origin", false],
+      ];
+
+      it(`${p}26 passing over it passes over its other lens too: unreachable, a forced press changes nothing`, async () => {
+        await seedTabs(BETA_TAB, ALPHA_TAB);
+        lensedLineUp(twoLenses);
+        expect(reachable(delta)).toBe(false);
+        const { navHistory, interactionEpoch } = st();
+        press(delta);
+        await settle();
+        expect(st().repoPath).toBe(OTHER);
+        expect(st().navHistory).toBe(navHistory);
+        expect(st().interactionEpoch).toBe(interactionEpoch);
+        noToast();
+      });
+
+      it(`${p}26 the walk goes on to the different repository past both`, async () => {
+        await seedTabs(BETA_TAB, ALPHA_TAB);
+        lensedLineUp([...twoLenses, [GAMMA, null, false]]);
+        press(delta);
+        await settle();
+        expect(st().repoPath).toBe(GAMMA);
+        expect(getRepoTabs()).toEqual([BETA_TAB, ALPHA_TAB]);
+        noToast();
+      });
+
+      it(`${p}26 closing its tab makes both of its stops reachable again`, async () => {
+        await seedTabs(BETA_TAB, ALPHA_TAB);
+        lensedLineUp(twoLenses);
+        closeRepoTab(ALPHA_TAB.identity);
+        expect(restoreTarget(st(), delta)).toEqual({
+          kind: "segment",
+          repoPath: REPO,
+          repoName: "alpha",
+          lens: "upstream",
+          retargets: true,
+        });
+        press(delta);
+        await settle();
+        expect(st().repoPath).toBe(REPO);
+        expect(restoreTarget(st(), delta)).toEqual({
+          kind: "segment",
+          repoPath: REPO,
+          repoName: "alpha",
+          lens: "origin",
+        });
+      });
+    },
+  );
+
+  describe.each([
+    { delta: -1 as const, p: "B" },
+    { delta: 1 as const, p: "F" },
+  ])(
+    "$p: a repository with its own tab, recorded in two of its folders",
+    ({ delta, p }) => {
+      const GAMMA_TAB = entryOf(GAMMA, "gamma");
+
+      it(`${p}31 passing over it passes over its other folder behind an unmarked boundary: unreachable, a forced press changes nothing`, async () => {
+        await seedTabs(BETA_TAB, ALPHA_TAB);
+        known(ALPHA_WT);
+        lineUp(delta, OTHER, [
+          [REPO, true],
+          [ALPHA_WT, false],
+        ]);
+        expect(reachable(delta)).toBe(false);
+        const { navHistory, interactionEpoch } = st();
+        press(delta);
+        await settle();
+        expect(st().repoPath).toBe(OTHER);
+        expect(st().navHistory).toBe(navHistory);
+        expect(st().interactionEpoch).toBe(interactionEpoch);
+        noToast();
+      });
+
+      it(`${p}31 a folder memory cannot place stays reachable`, async () => {
+        await seedTabs(BETA_TAB, ALPHA_TAB);
+        lineUp(delta, OTHER, [
+          [REPO, true],
+          [ALPHA_WT, false],
+        ]);
+        expect(restoreTarget(st(), delta)).toEqual({
+          kind: "segment",
+          ...target(ALPHA_WT),
+        });
+        expect(reachable(delta)).toBe(true);
+      });
+
+      it(`${p}31 a different repository's tab behind the unmarked boundary is reached as before`, async () => {
+        await seedTabs(BETA_TAB, ALPHA_TAB, GAMMA_TAB);
+        lineUp(delta, OTHER, [
+          [REPO, true],
+          [GAMMA, false],
+        ]);
+        expect(restoreTarget(st(), delta)).toEqual({
+          kind: "segment",
+          ...target(GAMMA),
+        });
+        press(delta);
+        await settle();
+        expect(st().repoPath).toBe(GAMMA);
+        expect(getRepoTabs()).toEqual([BETA_TAB, ALPHA_TAB, GAMMA_TAB]);
+        noToast();
+      });
+    },
+  );
+
+  it("B27 marked, an unknown check whose lookup proved its own tab but failed its worktree read: the own-tab notice", async () => {
+    await seedTabs(BETA_TAB, ZULU_TAB);
+    check = "unknown";
+    tabsFake.list.mockImplementation(async (repo) => {
+      if (repo === ZULU_WT) throw new Error("unreadable");
+      return [mainWorktree(repo)];
+    });
+    lineUp(-1, OTHER, [[ZULU_WT, true]]);
+    press(-1);
+    await settle();
+    expect(tabsFake.identity).toHaveBeenCalledWith(ZULU_WT);
+    expect(onOwnTab).toHaveBeenCalledTimes(1);
+    expect(onOwnTab).toHaveBeenCalledWith(target(ZULU_WT), -1);
+    expect(onUnchecked).not.toHaveBeenCalled();
+    expect(st().repoPath).toBe(OTHER);
+    expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+  });
+
+  it.each([-1, 1] as const)(
+    "B28 marked, no tab at the press, the destination's tab published during an unknown check (%s): the own-tab notice",
+    async (delta) => {
+      await seedTabs();
+      // No plan is made over an empty tab list; the check adds zulu's tab.
+      validate.mockImplementationOnce(async () => {
+        await addRepoTab({ path: ZULU, name: "zulu" });
+        known(ZULU_WT);
+        return "unknown";
+      });
+      lineUp(delta, OTHER, [[ZULU_WT, true]]);
+      press(delta);
+      await settle();
+      expect(getRepoTabs()).toEqual([ZULU_TAB]);
+      expect(onOwnTab).toHaveBeenCalledTimes(1);
+      expect(onOwnTab).toHaveBeenCalledWith(target(ZULU_WT), delta);
+      expect(onUnchecked).not.toHaveBeenCalled();
+      expect(st().repoPath).toBe(OTHER);
+    },
+  );
+
+  it.each([-1, 1] as const)(
+    "B29 a landing that now finds the same repository behind a boundary marked otherwise than the press's lands nothing, silently (%s)",
+    async (delta) => {
+      const GAMMA_TAB = entryOf(GAMMA, "gamma");
+      await seedTabs(BETA_TAB, ALPHA_TAB, GAMMA_TAB);
+      known(REPO);
+      // Outward: alpha (marked), gamma (marked), alpha again (unmarked), each alpha
+      // stop on a tab of its own; the press passes over the first two.
+      lineUp(delta, OTHER, [
+        [REPO, true],
+        [GAMMA, true],
+        [REPO, false],
+      ]);
+      const h = hist();
+      const near = delta === -1 ? h.segments.length - 2 : 1;
+      const far = delta === -1 ? 0 : h.segments.length - 1;
+      const onTab = (s: NavSegment, tab: RepoTab): NavSegment => ({
+        ...s,
+        entries: [{ ...s.entries[0], tab }],
+      });
+      useUiStore.setState({
+        navHistory: {
+          ...h,
+          segments: h.segments.map((s, i) =>
+            i === near ? onTab(s, "history") : i === far ? onTab(s, "tags") : s,
+          ),
+        },
+      });
+      expect(restoreTarget(st(), delta)).toEqual({
+        kind: "segment",
+        ...target(REPO),
+      });
+      // Closing alpha's tab during the check makes the nearer, marked stop the one
+      // the walk finds.
+      validate.mockImplementationOnce(async () => {
+        closeRepoTab(ALPHA_TAB.identity);
+        return "open";
+      });
+      press(delta);
+      const { navHistory, interactionEpoch } = st();
+      await settle();
+      expect([st().repoPath, st().repoTab]).toEqual([OTHER, "changes"]);
+      expect(st().navHistory).toBe(navHistory);
+      expect(st().interactionEpoch).toBe(interactionEpoch);
+      expect(getRepoTabs()).toEqual([BETA_TAB, GAMMA_TAB]);
+      noToast();
+      expect(restoreTarget(st(), delta)).toEqual({
+        kind: "segment",
+        ...target(REPO),
+        retargets: true,
+      });
+    },
+  );
+
+  it.each([
+    [true, 0],
+    [false, 1],
+  ] as const)(
+    "B30 a queued landing reads the departing anchor only when it lands: memo learned its own tab %s, %s reads",
+    async (learned, reads) => {
+      await seedTabs(BETA_TAB, ZULU_TAB);
+      tabsFake.identity.mockImplementation(
+        async (repo) => tabsFake.ids.get(repo) ?? repo,
+      );
+      const read = vi.fn(() => null);
+      const unregisterAnchor = registerNavAnchorProvider("changes", read);
+      lineUp(-1, OTHER, [[ZULU_WT, true]]);
+      const queued: (() => void)[] = [];
+      Object.defineProperty(document, "startViewTransition", {
+        configurable: true,
+        writable: true,
+        value: (update: () => void) => {
+          queued.push(update);
+          return {
+            ready: Promise.resolve(),
+            finished: Promise.resolve(),
+            updateCallbackDone: Promise.resolve(),
+            skipTransition: () => undefined,
+          };
+        },
+      });
+      try {
+        press(-1);
+        await settle();
+        expect(queued).toHaveLength(1);
+        if (learned) known(ZULU_WT);
+        for (const apply of queued) apply();
+      } finally {
+        Reflect.deleteProperty(document, "startViewTransition");
+        unregisterAnchor();
+      }
+      expect(read).toHaveBeenCalledTimes(reads);
+      expect(st().repoPath).toBe(learned ? OTHER : ZULU_WT);
+      expect(onOwnTab).toHaveBeenCalledTimes(learned ? 1 : 0);
+    },
+  );
 });

@@ -27,6 +27,7 @@ import {
 } from "@/lib/last-checkout/store";
 import { queryClient as appQueryClient } from "@/lib/query-client";
 import { migrateRepoData } from "@/lib/repo-data-migration";
+import { planRetarget } from "@/lib/repo-tabs/store";
 import { scriptsKeys } from "@/lib/scripts/queries";
 import { repoDisplayName } from "@/lib/settings/api";
 import {
@@ -121,18 +122,34 @@ export function useOpenRecordedRepo() {
       stillCurrent: () => boolean = claimRepoOpen(),
       // `onApplied` rides to `openRepo`, firing only when the switch lands.
       // `recordAs` is the row recents records when it isn't the one opened.
+      // `tab: "pick"` (a tab pick or new-tab open) never re-points a tab.
       {
         recordAs,
-        ...opts
-      }: { onApplied?: () => void; recordAs?: RepoInfo } = {},
+        tab,
+        ...base
+      }: { onApplied?: () => void; recordAs?: RepoInfo; tab?: "pick" } = {},
     ): Promise<boolean> => {
       const warmed = warmRepoShell(queryClient, info.root);
+      const plan =
+        tab === "pick"
+          ? null
+          : planRetarget(
+              useUiStore.getState().repoPath,
+              { path: info.root, name: info.name },
+              "open",
+            );
       const recorded = recordAs ?? info;
       await addRecent({ path: recorded.root, name: recorded.name }).catch(
         () => undefined,
       );
       await warmed;
+      // Only a plan adds a turn: with none, the switch follows the warm-up at
+      // once, so a claim queued behind the warm-up can't overtake it.
+      if (plan !== null) await plan.settled;
       if (!stillCurrent()) return false;
+      // The key is present only when the lookup resolved an entry in time.
+      const retarget = plan?.entry() ?? null;
+      const opts = retarget === null ? base : { ...base, retarget };
       openRepo(info, opts);
       return true;
     },
@@ -179,7 +196,7 @@ export function useOpenRepoByPath() {
       info: RepoInfo,
       source: "recent" | "picker" | "relocate",
       stillCurrent: () => boolean,
-      opts?: { recordAs?: RepoInfo },
+      opts?: { recordAs?: RepoInfo; tab?: "pick" },
     ) =>
       openRecorded(info, stillCurrent, {
         ...opts,
@@ -265,7 +282,7 @@ export function useOpenRepoByPath() {
       // claims before them and passes the claim.
       stillCurrent: () => boolean = claimRepoOpen(),
       // true = the Shift escape / "Open in main workspace": never redirect.
-      opts?: { preferMain?: boolean },
+      opts?: { preferMain?: boolean; tab?: "pick" },
     ): Promise<boolean> => {
       // Pinned at the request: every later step compares against the repo that
       // was open when the user clicked, never wherever the app has moved since.
@@ -305,10 +322,13 @@ export function useOpenRepoByPath() {
             if (target)
               return await recordOpenAndTrack(target, source, stillCurrent, {
                 recordAs: info,
+                tab: opts?.tab,
               });
           }
         }
-        return await recordOpenAndTrack(info, source, stillCurrent);
+        return await recordOpenAndTrack(info, source, stillCurrent, {
+          tab: opts?.tab,
+        });
       } catch (e) {
         if (isAppError(e) && e.kind === "notARepo") {
           if (source === "picker") {

@@ -116,6 +116,23 @@ export function moveTab(identity: string, toIndex: number): TabChange {
   };
 }
 
+/** Replaces `fromIdentity`'s tab with `entry` at the same index. Changes nothing
+ *  (returns `tabs` itself) when no tab has `fromIdentity`, or when any tab already
+ *  has `entry`'s identity or main path: one tab per repository and per folder. */
+export function retargetTab(
+  fromIdentity: string,
+  entry: RepoTabEntry,
+): TabChange {
+  return (tabs) => {
+    const key = normPath(fromIdentity);
+    const i = tabs.findIndex((t) => normPath(t.identity) === key);
+    if (i === -1 || tabWithIdentity(tabs, entry.identity)) return tabs;
+    const at = normPath(entry.path);
+    if (tabs.some((t) => normPath(t.path) === at)) return tabs;
+    return tabs.map((t, j) => (j === i ? entry : t));
+  };
+}
+
 /** Moves a relocated repository's tab to `moved`, its new main folder. A tab
  *  matches by an identity in either on-disk form of the old path (the relocate
  *  migration's rule, under `norm`) or by its own path. The first match takes

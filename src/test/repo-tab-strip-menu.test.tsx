@@ -341,6 +341,22 @@ describe("the overflow fold (AC-S12)", () => {
     );
   });
 
+  it("reads a folded same-named tab as its name, a space, then its suffix", async () => {
+    const user = userEvent.setup();
+    h.tabs = [
+      ...many(12),
+      { identity: "api-1", path: "C:\\one\\api", name: "api" },
+      { identity: "api-2", path: "C:\\two\\api", name: "api" },
+    ];
+    h.current = tabAt(0);
+    h.width = 1280;
+    renderStrip();
+    await user.click(item("more"));
+    const rows = await screen.findAllByRole("menuitem");
+    expect(rows.map((r) => r.textContent)).toEqual(["api one", "api two"]);
+    expect((await menuItem("api one")).dataset.overflowTab).toBe("api-1");
+  });
+
   it("marks a folded tab busy while it opens and missing once its folder is gone", async () => {
     const user = userEvent.setup();
     tabCount(15);
@@ -1081,6 +1097,24 @@ describe("a row menu reopened inside the last one's exit (D11)", () => {
     });
     expect(await menuItem(MOVE_LEFT_FIRST)).toBeInTheDocument();
     await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await settleFocus();
+    expect(itemKeys()).toEqual([A.identity, B.identity, "keep", "plus"]);
+    expect(document.activeElement).toBe(item(A.identity));
+  });
+
+  it("a reopened menu's outside press lands on its own tab too (RH2)", async () => {
+    const user = userEvent.setup();
+    h.tabs = [A, B, C];
+    renderStrip();
+    fireEvent.contextMenu(item(C.identity));
+    const close = await menuItem(CLOSE_TAB);
+    act(() => {
+      fireEvent.click(close);
+      fireEvent.contextMenu(item(A.identity));
+    });
+    expect(await menuItem(MOVE_LEFT_FIRST)).toBeInTheDocument();
+    await user.click(document.body);
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     await settleFocus();
     expect(itemKeys()).toEqual([A.identity, B.identity, "keep", "plus"]);

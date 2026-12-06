@@ -43,7 +43,7 @@ const h = vi.hoisted(() => ({
       path: string,
       source?: "recent" | "picker",
       stillCurrent?: () => boolean,
-      opts?: { preferMain?: boolean },
+      opts?: { preferMain?: boolean; tab?: "pick" },
     ) => Promise<boolean>
   >(),
   strict: vi.fn<(path: string) => Promise<string>>(),
@@ -652,7 +652,10 @@ describe("a row pick while a pick of its repository is opening", () => {
     );
     await vi.waitFor(() => expect(h.open).toHaveBeenCalledTimes(2));
     expect(h.open.mock.calls[1]?.[0]).toBe(W);
-    expect(h.open.mock.calls[1]?.[3]).toEqual({ preferMain: true });
+    expect(h.open.mock.calls[1]?.[3]).toEqual({
+      preferMain: true,
+      tab: "pick",
+    });
     gate.resolve();
     await expect(main).resolves.toBe(true);
     await expect(first).resolves.toBe(false);
@@ -811,6 +814,66 @@ describe("repo_tab_opened", () => {
   });
 });
 
+describe("a pick's watcher never outlives the pick", () => {
+  /** A pick of B whose landing a Settings prompt cancelled: the route answered
+   *  ok, the repository stayed A, and the grace passed. */
+  async function cancelledPick() {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    useUiStore.setState({ repoPath: A.path, repoName: "alpha", view: "repo" });
+    h.open.mockResolvedValue(true);
+    const { openTab } = setup();
+    await act(async () => {
+      await expect(openTab(B, { via: "tab" })).resolves.toBe("opened");
+    });
+    await act(() => vi.advanceTimersByTimeAsync(LANDING_GRACE_MS));
+    expect(busy(B)).toBeNull();
+    vi.useRealTimers();
+  }
+
+  it("Y1a: a later plain open of the pick's repository sends nothing", async () => {
+    await cancelledPick();
+    claimRepoOpen();
+    act(() => useUiStore.setState({ repoPath: B.path, repoName: "beta" }));
+    expect(tabEvents()).toEqual([]);
+  });
+
+  it("Y1b: a later navigator landing in the pick's repository sends nothing", async () => {
+    await cancelledPick();
+    act(() =>
+      useUiStore
+        .getState()
+        .openRepoView({ repoPath: B.path, repoName: "beta" }),
+    );
+    await vi.waitFor(() => expect(useUiStore.getState().repoPath).toBe(B.path));
+    expect(tabEvents()).toEqual([]);
+  });
+
+  it("Y1b: a later Back landing in the pick's repository sends nothing", async () => {
+    await cancelledPick();
+    const entries = [
+      {
+        tab: "changes" as const,
+        selection: { selectedFile: null },
+        anchor: null,
+      },
+    ];
+    useUiStore.setState({
+      repoTab: "changes",
+      navHistory: {
+        segments: [
+          { repoPath: B.path, repoName: "beta", lens: null, entries },
+          { repoPath: A.path, repoName: "alpha", lens: null, entries },
+        ],
+        segment: 1,
+        index: 0,
+      },
+    });
+    act(() => useUiStore.getState().goBack());
+    await vi.waitFor(() => expect(useUiStore.getState().repoPath).toBe(B.path));
+    expect(tabEvents()).toEqual([]);
+  });
+});
+
 describe("open in new tab", () => {
   it("adds a repository with no tab, then opens it", async () => {
     h.tabs = [A];
@@ -923,6 +986,331 @@ describe("open in new tab", () => {
       );
     },
   );
+});
+
+describe("open in new tab from an un-kept repository keeps it first", () => {
+  const C: RepoTabEntry = {
+    identity: "id-c",
+    path: "C:\\repos\\charlie",
+    name: "charlie",
+  };
+  const KEPT: RepoTabEntry = { identity: "id-o", path: OTHER, name: "other" };
+  const added = () => h.add.mock.calls.map(([repo]) => repo);
+  /** An add that lists the repository it was asked for. */
+  const listingAdd = (repo: { path: string }) => {
+    const tab = [KEPT, A, B, C].find((t) => fold(t.path) === fold(repo.path));
+    if (!tab) throw new Error(`no tab for ${repo.path}`);
+    if (!h.tabs.includes(tab)) h.tabs = [...h.tabs, tab];
+    return Promise.resolve(tab);
+  };
+
+  beforeEach(() => {
+    useUiStore.setState({ repoPath: OTHER, repoName: "other", view: "repo" });
+    h.add.mockImplementation(listingAdd);
+  });
+
+  it("R9: keeps the open repository, then adds and opens the pick", async () => {
+    const { openInNewTab } = setup();
+    await expect(openInNewTab({ path: C.path, name: "charlie" })).resolves.toBe(
+      true,
+    );
+    expect(added()).toEqual([
+      { path: OTHER, name: "other" },
+      { path: C.path, name: "charlie" },
+    ]);
+    expect(h.tabs).toEqual([A, B, KEPT, C]);
+    expect(openedPaths()).toEqual([C.path]);
+    expect(h.open.mock.calls[0]?.[3]).toEqual({
+      preferMain: false,
+      tab: "pick",
+    });
+    expect(tabEvents()).toEqual([{ via: "new_tab", tab_count: 4 }]);
+  });
+
+  it("R9: keeps nothing when the open repository already has a tab", async () => {
+    useUiStore.setState({ repoPath: A.path, repoName: "alpha" });
+    const { openInNewTab } = setup();
+    await expect(openInNewTab({ path: C.path, name: "charlie" })).resolves.toBe(
+      true,
+    );
+    expect(added()).toEqual([{ path: C.path, name: "charlie" }]);
+  });
+
+  it("R9: keeps nothing when the open repository's tab is found by its identity", async () => {
+    useUiStore.setState({ repoPath: "C:\\wt\\alpha-fix", repoName: "fix" });
+    h.strict.mockImplementation(async (path) => {
+      h.peek.mockImplementation((p) => (p === path ? A.identity : undefined));
+      return A.identity;
+    });
+    const { openInNewTab } = setup();
+    await expect(openInNewTab({ path: C.path, name: "charlie" })).resolves.toBe(
+      true,
+    );
+    expect(added()).toEqual([{ path: C.path, name: "charlie" }]);
+  });
+
+  it("Y2: a press superseded during the open repository's identity read still keeps it and opens nothing", async () => {
+    const read = deferred<string>();
+    h.strict.mockImplementation((path) =>
+      fold(path) === fold(OTHER) ? read.promise : Promise.resolve(path),
+    );
+    const { openInNewTab } = setup();
+    const pick = openInNewTab({ path: C.path, name: "charlie" });
+    await vi.waitFor(() => expect(h.strict).toHaveBeenCalledWith(OTHER));
+    claimRepoOpen();
+    read.resolve("id-o");
+    await expect(pick).resolves.toBe(false);
+    expect(added()).toEqual([
+      { path: OTHER, name: "other" },
+      { path: C.path, name: "charlie" },
+    ]);
+    expect(h.open).not.toHaveBeenCalled();
+  });
+
+  it("Q3: an older reservation claiming during the identity read leaves the press its keep and its open", async () => {
+    const older = reserveRepoOpen();
+    const read = deferred<string>();
+    h.strict.mockImplementation((path) =>
+      fold(path) === fold(OTHER) ? read.promise : Promise.resolve(path),
+    );
+    const { openInNewTab } = setup();
+    const pick = openInNewTab({ path: C.path, name: "charlie" });
+    await vi.waitFor(() => expect(h.strict).toHaveBeenCalledWith(OTHER));
+    expect(older()).not.toBeNull();
+    read.resolve("id-o");
+    await expect(pick).resolves.toBe(true);
+    expect(added()).toEqual([
+      { path: OTHER, name: "other" },
+      { path: C.path, name: "charlie" },
+    ]);
+    expect(h.tabs).toEqual([A, B, KEPT, C]);
+    expect(openedPaths()).toEqual([C.path]);
+  });
+
+  it("Q2: an identity read that outlasts the bound holds the press no longer, and keeps once it answers", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const read = deferred<string>();
+    h.strict.mockImplementation((path) =>
+      fold(path) === fold(OTHER) ? read.promise : Promise.resolve(path),
+    );
+    const { openInNewTab } = setup();
+    const pick = openInNewTab({ path: B.path, name: "beta" });
+    await vi.advanceTimersByTimeAsync(ADD_TAB_HOLD_BOUND_MS - 1);
+    expect(added()).toEqual([]);
+    expect(h.open).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(pick).resolves.toBe(true);
+    expect(toast).toHaveBeenCalledExactlyOnceWith(stillAddingNotice("other"));
+    expect(openedPaths()).toEqual([B.path]);
+    read.resolve("id-o");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(added()).toEqual([
+      { path: B.path, name: "beta" },
+      { path: OTHER, name: "other" },
+    ]);
+    expect(h.tabs).toEqual([A, B, KEPT]);
+    expect(openedPaths()).toEqual([B.path]);
+  });
+
+  it("R10: a keep that fails toasts once and the pick still opens", async () => {
+    const error = new Error("store down");
+    h.add.mockImplementation((repo) =>
+      repo.path === OTHER ? Promise.reject(error) : listingAdd(repo),
+    );
+    const { openInNewTab } = setup();
+    await expect(openInNewTab({ path: C.path, name: "charlie" })).resolves.toBe(
+      true,
+    );
+    expect(toastComposedError).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        title: "Couldn't add other as a tab",
+        errors: [error],
+      }),
+    );
+    expect(openedPaths()).toEqual([C.path]);
+  });
+
+  it("R11: a keep that runs late holds the pick for the bound, then the pick still opens", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const keep = deferred<RepoTabEntry>();
+    h.add.mockImplementation((repo) =>
+      repo.path === OTHER ? keep.promise : listingAdd(repo),
+    );
+    const { openInNewTab } = setup();
+    const pick = openInNewTab({ path: C.path, name: "charlie" });
+    await vi.advanceTimersByTimeAsync(ADD_TAB_HOLD_BOUND_MS - 1);
+    expect(added()).toEqual([{ path: OTHER, name: "other" }]);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(pick).resolves.toBe(true);
+    expect(toast).toHaveBeenCalledExactlyOnceWith(stillAddingNotice("other"));
+    expect(openedPaths()).toEqual([C.path]);
+    keep.resolve(KEPT);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(openedPaths()).toEqual([C.path]);
+  });
+
+  it("V1: an identity read answering just inside the bound leaves its add only what remains of it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const read = deferred<string>();
+    const keep = deferred<RepoTabEntry>();
+    h.strict.mockImplementation((path) =>
+      fold(path) === fold(OTHER) ? read.promise : Promise.resolve(path),
+    );
+    h.add.mockImplementation((repo) =>
+      repo.path === OTHER ? keep.promise : listingAdd(repo),
+    );
+    const { openInNewTab } = setup();
+    const pick = openInNewTab({ path: C.path, name: "charlie" });
+    await vi.advanceTimersByTimeAsync(ADD_TAB_HOLD_BOUND_MS - 100);
+    expect(added()).toEqual([]);
+    read.resolve("id-o");
+    await vi.advanceTimersByTimeAsync(99);
+    expect(added()).toEqual([{ path: OTHER, name: "other" }]);
+    expect(h.open).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(openedPaths()).toEqual([C.path]);
+    await expect(pick).resolves.toBe(true);
+    expect(toast).toHaveBeenCalledExactlyOnceWith(stillAddingNotice("other"));
+    keep.resolve(KEPT);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(openedPaths()).toEqual([C.path]);
+  });
+
+  it("R11b: a pick that already has a tab still keeps the open repository first", async () => {
+    const { openInNewTab } = setup();
+    await expect(openInNewTab({ path: B.path, name: "beta" })).resolves.toBe(
+      true,
+    );
+    expect(added()).toEqual([
+      { path: OTHER, name: "other" },
+      { path: B.path, name: "beta" },
+    ]);
+    expect(openedPaths()).toEqual([B.path]);
+  });
+
+  it("R12: a pick of the open repository adds it once and toasts nothing", async () => {
+    const { openInNewTab } = setup();
+    await expect(openInNewTab({ path: OTHER, name: "other" })).resolves.toBe(
+      false,
+    );
+    expect(added()).toEqual([{ path: OTHER, name: "other" }]);
+    expect(toast).not.toHaveBeenCalled();
+    expect(toastComposedError).not.toHaveBeenCalled();
+    expect(h.open).not.toHaveBeenCalled();
+  });
+});
+
+describe("a press on the current folder (AC-C)", () => {
+  it("R13 row 2: with a pick pending and its reservation retired, it is superseded and the pending pick stays busy", async () => {
+    useUiStore.setState({ repoPath: A.path, repoName: "alpha", view: "repo" });
+    const gate = heldRoute();
+    const { openTab } = setup();
+    const press = {
+      reservation: reserveRepoOpen(),
+      watermark: repoOpenWatermark(),
+    };
+    const pickB = openTab(B, { via: "tab" });
+    await vi.waitFor(() => expect(busy(B)).toBe("true"));
+    await expect(
+      openTab(A, { via: "new_tab", ...press, row: A.path }),
+    ).resolves.toBe("superseded");
+    expect(busy(B)).toBe("true");
+    gate.resolve();
+    await expect(pickB).resolves.toBe("opened");
+  });
+
+  it("R13 row 4: on the repository view, moved but still claimable, it does nothing", async () => {
+    useUiStore.setState({ repoPath: A.path, repoName: "alpha", view: "repo" });
+    h.open.mockResolvedValue(false);
+    const { openTab } = setup();
+    const older = {
+      reservation: reserveRepoOpen(),
+      watermark: repoOpenWatermark(),
+    };
+    const later = {
+      reservation: reserveRepoOpen(),
+      watermark: repoOpenWatermark(),
+    };
+    await expect(
+      openTab(B, { via: "new_tab", ...older, row: B.path }),
+    ).resolves.toBe("failed");
+    const olderClaim = h.open.mock.calls[0]?.[2];
+    expect(olderClaim?.()).toBe(true);
+    await expect(
+      openTab(A, { via: "new_tab", ...later, row: A.path }),
+    ).resolves.toBe("noop");
+    // The press claimed its place, retiring the older pick's claim.
+    expect(olderClaim?.()).toBe(false);
+  });
+
+  it("R13 row 5: on the repository view, moved and retired, it is superseded", async () => {
+    useUiStore.setState({ repoPath: A.path, repoName: "alpha", view: "repo" });
+    const { openTab } = setup();
+    const press = {
+      reservation: reserveRepoOpen(),
+      watermark: repoOpenWatermark(),
+    };
+    claimRepoOpen();
+    await expect(
+      openTab(A, { via: "new_tab", ...press, row: A.path }),
+    ).resolves.toBe("superseded");
+  });
+
+  it("R14: a stale press after the grace is superseded and keeps the newer pick's event", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    useUiStore.setState({ repoPath: A.path, repoName: "alpha", view: "repo" });
+    // The route answers ok with the repository unchanged, as a Settings leave
+    // prompt does.
+    h.open.mockResolvedValue(true);
+    const { openTab } = setup();
+    const stale = {
+      reservation: reserveRepoOpen(),
+      watermark: repoOpenWatermark(),
+    };
+    await act(async () => {
+      await expect(openTab(B, { via: "tab" })).resolves.toBe("opened");
+    });
+    await act(() => vi.advanceTimersByTimeAsync(LANDING_GRACE_MS));
+    expect(busy(B)).toBeNull();
+    await expect(
+      openTab(A, { via: "new_tab", ...stale, row: A.path }),
+    ).resolves.toBe("superseded");
+    act(() => useUiStore.setState({ repoPath: B.path, repoName: "beta" }));
+    expect(tabEvents()).toEqual([{ via: "tab", tab_count: 2 }]);
+  });
+
+  it("R14: a press inside the previous pick's landing phase keeps its event", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    useUiStore.setState({ repoPath: A.path, repoName: "alpha", view: "repo" });
+    h.open.mockResolvedValue(true);
+    const { openTab } = setup();
+    await act(async () => {
+      await expect(openTab(B, { via: "tab" })).resolves.toBe("opened");
+    });
+    expect(busy(B)).toBe("true");
+    await expect(openTab(A, { via: "tab" })).resolves.toBe("noop");
+    act(() => useUiStore.setState({ repoPath: B.path, repoName: "beta" }));
+    expect(tabEvents()).toEqual([{ via: "tab", tab_count: 2 }]);
+  });
+
+  it("R16: a pick whose landing never applied sends nothing when another tabbed repository lands", async () => {
+    useUiStore.setState({ repoPath: A.path, repoName: "alpha", view: "repo" });
+    h.open.mockResolvedValue(true);
+    const { openTab } = setup();
+    await act(async () => {
+      await expect(openTab(B, { via: "tab" })).resolves.toBe("opened");
+    });
+    expect(busy(B)).toBe("true");
+    // A plain open re-points A's tab to C and lands there.
+    const C: RepoTabEntry = {
+      identity: "id-c",
+      path: "C:\\repos\\charlie",
+      name: "charlie",
+    };
+    setTabs([C, B]);
+    act(() => useUiStore.setState({ repoPath: C.path, repoName: "charlie" }));
+    expect(tabEvents()).toEqual([]);
+  });
 });
 
 describe("tab commands", () => {

@@ -37,3 +37,6 @@ export const stillAddingNotice = (name: string) =>
 export const opensInWorktreeLabel = (worktree: string) =>
   `Opens in worktree ${worktree}`;
 export const worktreeLabel = (worktree: string) => `Worktree ${worktree}`;
+/** Spoken through `announceApp` when a tab changes repository; never a toast. */
+export const retargetedNotice = (from: string, to: string) =>
+  `The ${from} tab now shows ${to}.`;

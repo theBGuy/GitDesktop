@@ -3,7 +3,8 @@ import { normPath } from "@/lib/git/path";
 import { useRepoTabs } from "@/lib/repo-tabs/hooks";
 
 // Session-only marks of the tab picks: which tab is opening (one slot, the
-// newest press) and which tabs' folders went missing. Nothing here persists.
+// newest press) and which tabs' folders went missing, plus the strip's cell
+// keys. Nothing here persists.
 
 type Phase = "opening" | "landing";
 interface OpeningSlot {
@@ -24,9 +25,22 @@ export interface PickTarget {
 interface Snapshot {
   opening: OpeningSlot | null;
   missing: ReadonlyMap<string, string>;
+  /** A re-pointed tab's cell key, moved to the identity the tab now shows, so
+   *  the strip keeps that cell's node (and focus on it) across the re-point. */
+  carried: ReadonlyMap<string, string>;
+  /** Raised each time a re-point takes an identity's key away, so a later tab
+   *  of that identity never draws a key a live cell still holds. */
+  generation: ReadonlyMap<string, number>;
 }
 
-let state: Snapshot = { opening: null, missing: new Map() };
+const emptySnapshot = (): Snapshot => ({
+  opening: null,
+  missing: new Map(),
+  carried: new Map(),
+  generation: new Map(),
+});
+
+let state: Snapshot = emptySnapshot();
 const listeners = new Set<() => void>();
 
 function commit(next: Snapshot): void {
@@ -87,6 +101,11 @@ export function liveOpeningToken(): object | null {
   return opening.token;
 }
 
+/** Whether the slot holds a pick in its landing phase. */
+export function landingPhasePending(): boolean {
+  return state.opening?.phase === "landing";
+}
+
 export function setLandingPhase(token: object): void {
   const opening = state.opening;
   if (opening?.token !== token) return;
@@ -113,16 +132,49 @@ export function clearMissing(identity: string): void {
   commit({ ...state, missing });
 }
 
-/** Drops every mark. Tests reset with it between cases. */
-export function clearTabOpenState(): void {
-  commit({ opening: null, missing: new Map() });
+/** A cell key is `<generation>:<identity>`: the number before the first colon
+ *  reads the pair back exactly, so no raw identity is ever a key. */
+function keyOf(s: Snapshot, identity: string): string {
+  return (
+    s.carried.get(identity) ?? `${s.generation.get(identity) ?? 0}:${identity}`
+  );
 }
 
-/** The busy slot and the missing marks. A missing mark holds only while a tab
- *  with that identity and that path still exists. */
+/** A tab re-pointed from `from` to `to`: its key moves to `to` (moved, never
+ *  copied, so one identity holds it) and both identities' missing marks go. */
+export function noteRetarget(from: string, to: string): void {
+  const carried = new Map(state.carried);
+  carried.set(to, keyOf(state, from));
+  carried.delete(from);
+  const generation = new Map(state.generation);
+  generation.set(from, (state.generation.get(from) ?? 0) + 1);
+  const missing = new Map(state.missing);
+  missing.delete(from);
+  missing.delete(to);
+  commit({ ...state, carried, generation, missing });
+}
+
+/** Drops the carried keys of identities no longer listed; only bounds the map. */
+export function releaseCellKeys(listed: readonly string[]): void {
+  const keep = new Set(listed);
+  const stale = [...state.carried.keys()].filter((id) => !keep.has(id));
+  if (stale.length === 0) return;
+  const carried = new Map(state.carried);
+  for (const id of stale) carried.delete(id);
+  commit({ ...state, carried });
+}
+
+/** Drops every mark and cell key. Tests reset with it between cases. */
+export function clearTabOpenState(): void {
+  commit(emptySnapshot());
+}
+
+/** The busy slot, the missing marks and the cell keys. A missing mark holds
+ *  only while a tab with that identity and that path still exists. */
 export function useTabOpenState(): {
   opening: { identity: string; phase: Phase } | null;
   missing: ReadonlyMap<string, string>;
+  cellKey: (identity: string) => string;
 } {
   const snapshot = useSyncExternalStore(subscribe, getSnapshot);
   const tabs = useRepoTabs();
@@ -136,5 +188,6 @@ export function useTabOpenState(): {
   return {
     opening: opening && { identity: opening.identity, phase: opening.phase },
     missing,
+    cellKey: (identity) => keyOf(snapshot, identity),
   };
 }

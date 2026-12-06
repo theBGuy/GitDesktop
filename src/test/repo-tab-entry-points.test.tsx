@@ -62,7 +62,7 @@ const h = vi.hoisted(() => ({
       path: string,
       source?: "recent" | "picker",
       stillCurrent?: () => boolean,
-      opts?: { preferMain?: boolean },
+      opts?: { preferMain?: boolean; tab?: "pick" },
     ) => Promise<boolean>
   >(),
   add: vi.fn<(repo: { path: string; name: string }) => Promise<RepoTabEntry>>(),
@@ -249,7 +249,7 @@ describe("Open in new tab on the repository row menu", () => {
     expect(items[1].nextElementSibling).toHaveAttribute("role", "separator");
   });
 
-  it("adds the row's tab, then opens it through the tab route", async () => {
+  it("keeps the un-kept open repository, adds the row's tab, then opens it through the tab route", async () => {
     const user = userEvent.setup();
     renderWith(<List />);
     const menu = await rightClick(user, optionOf(BRAVO));
@@ -257,9 +257,13 @@ describe("Open in new tab on the repository row menu", () => {
       within(menu).getByRole("menuitem", { name: OPEN_IN_NEW_TAB }),
     );
     await waitFor(() => expect(h.open).toHaveBeenCalledTimes(1));
-    expect(h.add).toHaveBeenCalledWith({ path: BRAVO, name: "bravo" });
+    expect(h.add.mock.calls.map(([repo]) => repo)).toEqual([
+      { path: OPEN_REPO, name: "open" },
+      { path: BRAVO, name: "bravo" },
+    ]);
     expect(h.open).toHaveBeenCalledWith(BRAVO, "recent", expect.any(Function), {
       preferMain: false,
+      tab: "pick",
     });
   });
 
@@ -297,10 +301,10 @@ describe("Open in new tab on the repository row menu", () => {
     // A fresh press still picks it.
     fireEvent.keyDown(item, { key: "Enter" });
     await waitFor(() =>
-      expect(h.add).toHaveBeenCalledExactlyOnceWith({
-        path: BRAVO,
-        name: "bravo",
-      }),
+      expect(h.add.mock.calls.map(([repo]) => repo)).toEqual([
+        { path: OPEN_REPO, name: "open" },
+        { path: BRAVO, name: "bravo" },
+      ]),
     );
   });
 });
@@ -327,7 +331,7 @@ describe("RepoList pick modes", () => {
       ALPHA,
       "recent",
       expect.any(Function),
-      { preferMain: false },
+      { preferMain: false, tab: "pick" },
     );
     await waitFor(() => expect(optionOf(BRAVO)).toBeEnabled());
     await user.keyboard("{Shift>}");
@@ -338,12 +342,13 @@ describe("RepoList pick modes", () => {
       BRAVO,
       "recent",
       expect.any(Function),
-      { preferMain: true },
+      { preferMain: true, tab: "pick" },
     );
     await waitFor(() => expect(optionOf(ALPHA)).toBeEnabled());
     screen.getByRole("combobox", { name: "Filter repositories" }).focus();
     await user.keyboard("{ArrowDown}{Enter}");
-    await waitFor(() => expect(h.add).toHaveBeenCalledTimes(3));
+    // The first pick also kept the open repository; later picks find its tab.
+    await waitFor(() => expect(h.add).toHaveBeenCalledTimes(4));
   });
 
   it("releases the rows after the add's bound with the notice, and a late save opens nothing", async () => {
@@ -361,6 +366,12 @@ describe("RepoList pick modes", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10);
     });
+    expect(optionOf(BRAVO)).toBeDisabled();
+    // The keep of the open repository runs its own bound first.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(toast).toHaveBeenCalledWith(stillAddingNotice("open"));
     expect(optionOf(BRAVO)).toBeDisabled();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5000);

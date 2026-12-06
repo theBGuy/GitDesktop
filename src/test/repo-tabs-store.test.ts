@@ -21,6 +21,7 @@ const h = vi.hoisted(() => ({
   reloads: 0,
   sets: 0,
   saves: 0,
+  locks: 0,
   lockTail: Promise.resolve() as Promise<void>,
   peek: new Map<string, string>(),
   identity: vi.fn<(repo: string) => Promise<string>>(),
@@ -73,6 +74,7 @@ vi.mock("@/lib/plugin-store", () => {
 });
 vi.mock("@/lib/app-store-lock", () => ({
   withAppStoreLock: async (_file: string, fn: () => Promise<unknown>) => {
+    h.locks++;
     const prev = h.lockTail;
     const gate: { release?: () => void } = {};
     h.lockTail = new Promise<void>((resolve) => {
@@ -176,6 +178,7 @@ beforeEach(() => {
   h.reloads = 0;
   h.sets = 0;
   h.saves = 0;
+  h.locks = 0;
   h.lockTail = Promise.resolve();
   h.peek.clear();
   h.identity.mockReset();
@@ -788,5 +791,455 @@ describe("the bounded load signal", () => {
     expect(deliveries).toEqual([[A, B]]);
     expect(settled).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+const Z: RepoTabEntry = {
+  identity: "C:/repos/zulu/.git",
+  path: "C:/repos/zulu",
+  name: "zulu",
+};
+
+describe("retargetRepoTab", () => {
+  it("publishes once, synchronously, and tells its listener once", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const deliveries = record(store);
+    const events: unknown[] = [];
+    store.onRepoTabRetargeted((e) =>
+      events.push({ ...e, view: store.getRepoTabs() }),
+    );
+    const removed = vi.fn();
+    store.onRepoTabRetargeted(removed)();
+    expect(store.retargetRepoTab(A.identity, Z)).toBe(true);
+    expect(deliveries).toEqual([[Z, B]]);
+    expect(events).toEqual([{ from: A, to: Z, view: [Z, B] }]);
+    await vi.waitFor(() => expect(h.saves).toBe(1));
+    expect(diskTabs()).toEqual([Z, B]);
+    expect(store.getRepoTabs()).toEqual([Z, B]);
+    expect(deliveries).toHaveLength(1);
+    expect(events).toHaveLength(1);
+    expect(removed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no tab has the old identity", "C:/nope/.git", Z],
+    ["the target already has a tab", A.identity, B],
+    ["the target's main path has a tab", A.identity, { ...Z, path: B.path }],
+    ["the target is the old tab's repository", A.identity, A],
+  ])("changes nothing when %s", async (_n, from, entry) => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const deliveries = record(store);
+    const event = vi.fn();
+    store.onRepoTabRetargeted(event);
+    expect(store.retargetRepoTab(from, entry)).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(deliveries).toEqual([]);
+    expect(event).not.toHaveBeenCalled();
+    expect(h.locks).toBe(0);
+    expect(h.sets + h.saves).toBe(0);
+    expect(store.getRepoTabs()).toEqual([A, B]);
+  });
+
+  it("drops both tabs when another window closed the old one", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const deliveries = record(store);
+    h.onReload = () => h.disk.set("tabs", [B]);
+    expect(store.retargetRepoTab(A.identity, Z)).toBe(true);
+    await vi.waitFor(() => expect(deliveries).toHaveLength(2));
+    expect(deliveries).toEqual([[Z, B], [B]]);
+    expect(diskTabs()).toEqual([B]);
+    expect(store.getRepoTabs()).toEqual([B]);
+  });
+
+  it("keeps the old tab and the other window's tab for the target", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const deliveries = record(store);
+    h.onReload = () => h.disk.set("tabs", [A, Z, B]);
+    expect(store.retargetRepoTab(A.identity, Z)).toBe(true);
+    await vi.waitFor(() => expect(deliveries).toHaveLength(2));
+    expect(deliveries).toEqual([
+      [Z, B],
+      [A, Z, B],
+    ]);
+    expect(diskTabs()).toEqual([A, Z, B]);
+    expect(h.saves).toBe(0);
+  });
+
+  it("takes the change back out when the write fails", async () => {
+    seed([A, B]);
+    h.failSave = true;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const deliveries = record(store);
+    expect(store.retargetRepoTab(B.identity, Z)).toBe(true);
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledOnce());
+    expect(deliveries).toEqual([
+      [A, Z],
+      [A, B],
+    ]);
+    expect(diskTabs()).toEqual([A, B]);
+    expect(String(warn.mock.calls[0][0])).toMatch(/^\[repo-tabs\]/);
+  });
+});
+
+describe("resolveTabEntry", () => {
+  it("names a main checkout in the caller's spelling, writing nothing", async () => {
+    const store = await fresh();
+    await expect(
+      store.resolveTabEntry({ path: DEMO_CALLER, name: "Demo app" }),
+    ).resolves.toEqual({
+      identity: DEMO_ID,
+      path: DEMO_CALLER,
+      name: "Demo app",
+    });
+    await expect(store.resolveTabEntry({ path: DEMO_CALLER })).resolves.toEqual(
+      { identity: DEMO_ID, path: DEMO_CALLER, name: "demo" },
+    );
+    expect(h.list).toHaveBeenCalledWith(DEMO_CALLER, { prune: false });
+    expect(store.getRepoTabs()).toEqual([]);
+    expect(h.locks + h.sets + h.saves).toBe(0);
+  });
+
+  it("names the main folder for a linked worktree", async () => {
+    const store = await fresh();
+    await expect(
+      store.resolveTabEntry({ path: DEMO_WT, name: "demo-wt" }),
+    ).resolves.toEqual({ identity: DEMO_ID, path: DEMO_GIT, name: "demo" });
+  });
+
+  it("reads the worktree list beside the identity", async () => {
+    const gate: { release: () => void } = { release: () => undefined };
+    h.identity.mockImplementation(async (p) => {
+      await new Promise<void>((resolve) => {
+        gate.release = resolve;
+      });
+      return `${p}/.git`;
+    });
+    const store = await fresh();
+    const entry = store.resolveTabEntry({ path: DEMO_GIT });
+    await vi.waitFor(() => expect(h.list).toHaveBeenCalledOnce());
+    gate.release();
+    await expect(entry).resolves.toEqual({
+      identity: DEMO_ID,
+      path: DEMO_GIT,
+      name: "demo",
+    });
+  });
+
+  it("rejects a folder that is not a repository", async () => {
+    h.identity.mockImplementation(async (p) => p);
+    const store = await fresh();
+    await expect(store.resolveTabEntry({ path: DEMO_GIT })).rejects.toThrow(
+      /^C:\/repos\/demo is not a git repository\.$/,
+    );
+  });
+
+  it("rejects a list with no main checkout", async () => {
+    h.list.mockResolvedValue([wt(DEMO_GIT)]);
+    const store = await fresh();
+    await expect(
+      store.resolveTabEntry({ path: DEMO_WT, name: "demo-wt" }),
+    ).rejects.toThrow(/^Couldn't find the main folder of demo-wt\.$/);
+  });
+
+  it("leaves addRepoTab reading no worktree list for an existing tab", async () => {
+    seed([A]);
+    h.list.mockRejectedValue(new Error("never read"));
+    const store = await fresh();
+    await expect(
+      store.addRepoTab({ path: A.path, name: "x" }),
+    ).resolves.toEqual(A);
+    expect(h.list).not.toHaveBeenCalled();
+  });
+});
+
+describe("tabKnownForPath", () => {
+  const demo = { identity: DEMO_ID, path: DEMO_CALLER, name: "demo" };
+
+  it("keeps the tab, known-none and unknown answers apart", async () => {
+    seed([A, demo]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    expect(store.tabKnownForPath(null)).toBeNull();
+    expect(store.tabKnownForPath("c:/Repos/Demo")).toBe(store.getRepoTabs()[1]);
+    // Never resolved: memory cannot tell.
+    expect(store.tabKnownForPath(DEMO_WT)).toBeUndefined();
+    expect(store.tabForPath(DEMO_WT)).toBeNull();
+    // An identity with no tab.
+    h.peek.set("C:/other", "C:/other/.git");
+    expect(store.tabKnownForPath("C:/other")).toBeNull();
+    expect(store.tabForPath("C:/other")).toBeNull();
+    // The resolver's raw-path fallback is no answer.
+    h.peek.set("C:/plain", "c:/plain");
+    expect(store.tabKnownForPath("C:/plain")).toBeUndefined();
+    // A checkout matched this session, then its tab closed.
+    h.peek.set(DEMO_WT, DEMO_ID);
+    expect(store.tabKnownForPath(DEMO_WT)).toEqual(demo);
+    h.peek.delete(DEMO_WT);
+    expect(store.tabKnownForPath(DEMO_WT)).toEqual(demo);
+    expect(store.tabForPath(DEMO_WT)).toEqual(demo);
+    store.closeRepoTab(DEMO_ID);
+    expect(store.tabKnownForPath(DEMO_WT)).toBeNull();
+    expect(store.tabForPath(DEMO_WT)).toBeNull();
+  });
+});
+
+describe("planRetarget", () => {
+  const R1_OTHER_SPELLING = "c:\\Repos\\R1";
+  const R1_WT = "C:/repos/r1-wt";
+
+  const noCalls = (commands: number) => {
+    expect(h.identity).not.toHaveBeenCalled();
+    expect(h.list).not.toHaveBeenCalled();
+    expect(unmockedCommands.length).toBe(commands);
+  };
+
+  it.each(["open", "history"] as const)(
+    "returns null with no lookup when there is nothing to learn (%s)",
+    async (mode) => {
+      const commands = unmockedCommands.length;
+      const empty = await fresh();
+      await empty.loadRepoTabs();
+      expect(empty.planRetarget(A.path, { path: Z.path }, mode)).toBeNull();
+      seed([A, B]);
+      h.opened = false;
+      const store = await fresh();
+      await store.loadRepoTabs();
+      expect(store.planRetarget(null, { path: Z.path }, mode)).toBeNull();
+      expect(
+        store.planRetarget(A.path, { path: R1_OTHER_SPELLING }, mode),
+      ).toBeNull();
+      expect(store.planRetarget(A.path, { path: B.path }, mode)).toBeNull();
+      noCalls(commands);
+    },
+  );
+
+  it("returns null with no lookup for an open from a folder known to have no tab", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const commands = unmockedCommands.length;
+    h.peek.set("C:/u", "C:/u/.git");
+    expect(store.planRetarget("C:/u", { path: Z.path }, "open")).toBeNull();
+    noCalls(commands);
+  });
+
+  it("resolves the target's entry, priming the memo", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    // The real resolver memoizes each answer it gives.
+    const resolve = h.identity.getMockImplementation();
+    h.identity.mockImplementation(async (p) => {
+      const identity = await (resolve ?? (async () => p))(p);
+      h.peek.set(p, identity);
+      return identity;
+    });
+    const plan = store.planRetarget(A.path, { path: Z.path }, "open");
+    expect(plan).not.toBeNull();
+    expect(plan?.entry()).toBeNull();
+    expect(store.tabKnownForPath(Z.path)).toBeUndefined();
+    await plan?.settled;
+    expect(plan?.entry()).toEqual(Z);
+    expect(h.identity.mock.calls).toEqual([[Z.path]]);
+    // The memo now places the checkout: known to have no tab.
+    expect(store.tabKnownForPath(Z.path)).toBeNull();
+    expect(store.getRepoTabs()).toEqual([A]);
+  });
+
+  it("also resolves a departure whose tab state is unknown", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const plan = store.planRetarget(R1_WT, { path: Z.path, name: "Z" }, "open");
+    await plan?.settled;
+    expect(plan?.entry()).toEqual({ ...Z, name: "Z" });
+    expect(h.identity.mock.calls.map(([p]) => p).sort()).toEqual(
+      [R1_WT, Z.path].sort(),
+    );
+  });
+
+  it("settles with no entry when the lookup fails", async () => {
+    seed([A]);
+    h.identity.mockRejectedValue(new Error("ipc down"));
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const plan = store.planRetarget(R1_WT, { path: Z.path }, "open");
+    await expect(plan?.settled).resolves.toBeUndefined();
+    expect(plan?.entry()).toBeNull();
+  });
+
+  it("settles at the bound over a lookup that never settles", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    h.identity.mockImplementation(() => new Promise<string>(() => undefined));
+    const plan = store.planRetarget(A.path, { path: Z.path }, "open");
+    let done = false;
+    void plan?.settled.then(() => {
+      done = true;
+    });
+    expect(store.RETARGET_LOOKUP_BOUND_MS).toBe(1000);
+    await vi.advanceTimersByTimeAsync(store.RETARGET_LOOKUP_BOUND_MS - 1);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(done).toBe(true);
+    expect(plan?.entry()).toBeNull();
+  });
+
+  it("plans a history step from an un-kept folder until the target's state is known", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    h.peek.set("C:/u", "C:/u/.git");
+    const plan = store.planRetarget("C:/u", { path: Z.path }, "history");
+    expect(plan).not.toBeNull();
+    await plan?.settled;
+    expect(h.identity.mock.calls).toEqual([[Z.path]]);
+    h.peek.set(Z.path, Z.identity);
+    h.identity.mockClear();
+    expect(store.planRetarget("C:/u", { path: Z.path }, "history")).toBeNull();
+    expect(h.identity).not.toHaveBeenCalled();
+  });
+
+  it("answers no entry when the departure's own read finds it has no tab, a tab added later included", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const plan = store.planRetarget("C:/u", { path: Z.path }, "open");
+    expect(plan).not.toBeNull();
+    await plan?.settled;
+    expect(h.identity.mock.calls.map(([p]) => p).sort()).toEqual(
+      ["C:/u", Z.path].sort(),
+    );
+    expect(plan?.entry()).toBeNull();
+    await store.addRepoTab({ path: "C:/u", name: "u" });
+    expect(store.getRepoTabs().map((t) => t.identity)).toContain("C:/u/.git");
+    expect(plan?.entry()).toBeNull();
+  });
+
+  it("keeps the entry when the departure's own read finds its tab", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const plan = store.planRetarget(R1_WT, { path: Z.path }, "open");
+    await plan?.settled;
+    expect(plan?.entry()).toEqual(Z);
+  });
+
+  it("keeps the entry when the departure's own read fails", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const resolve = h.identity.getMockImplementation();
+    h.identity.mockImplementation(async (p) => {
+      if (p === "C:/u") throw new Error("ipc down");
+      return (resolve ?? (async () => p))(p);
+    });
+    const plan = store.planRetarget("C:/u", { path: Z.path }, "open");
+    await plan?.settled;
+    expect(plan?.entry()).toEqual(Z);
+  });
+
+  it("answers no entry for a history step from a folder known to have no tab, still learning the target", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const resolve = h.identity.getMockImplementation();
+    h.identity.mockImplementation(async (p) => {
+      const identity = await (resolve ?? (async () => p))(p);
+      h.peek.set(p, identity);
+      return identity;
+    });
+    h.peek.set("C:/u", "C:/u/.git");
+    const plan = store.planRetarget("C:/u", { path: Z.path }, "history");
+    expect(plan).not.toBeNull();
+    expect(plan?.entry()).toBeNull();
+    await expect(plan?.settled).resolves.toBeUndefined();
+    expect(h.identity.mock.calls).toEqual([[Z.path]]);
+    expect(store.tabKnownForPath(Z.path)).toBeNull();
+    expect(plan?.entry()).toBeNull();
+  });
+
+  /** Holds the departure's first identity read until released; later reads answer. */
+  const deferDeparture = (departure: string) => {
+    const resolve = h.identity.getMockImplementation();
+    const gate: { release: () => void } = { release: () => undefined };
+    let held = false;
+    h.identity.mockImplementation(async (p) => {
+      const answer = (resolve ?? (async () => p))(p);
+      if (p !== departure || held) return answer;
+      held = true;
+      await new Promise<void>((r) => {
+        gate.release = r;
+      });
+      return answer;
+    });
+    return gate;
+  };
+
+  it("answers no entry when the departure had no tab at the request, its tab published before its read answers", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const gate = deferDeparture("C:/u");
+    const plan = store.planRetarget("C:/u", { path: Z.path }, "open");
+    expect(plan).not.toBeNull();
+    await store.addRepoTab({ path: "C:/u", name: "u" });
+    expect(store.getRepoTabs().map((t) => t.identity)).toContain("C:/u/.git");
+    gate.release();
+    await plan?.settled;
+    expect(h.identity.mock.calls.map(([p]) => p)).toContain(Z.path);
+    expect(plan?.entry()).toBeNull();
+  });
+
+  it("keeps the entry when the departure's tab, placed by its identity alone, closes before its read answers", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const gate = deferDeparture(R1_WT);
+    const plan = store.planRetarget(R1_WT, { path: Z.path }, "open");
+    expect(plan).not.toBeNull();
+    store.closeRepoTab(A.identity);
+    expect(store.getRepoTabs()).toEqual([]);
+    gate.release();
+    await plan?.settled;
+    expect(plan?.entry()).toEqual(Z);
+  });
+});
+
+describe("__resetRepoTabsForTests", () => {
+  it("waits for a queued write, then forgets the list and delivers nothing", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const deliveries = record(store);
+    const gate = gated();
+    store.closeRepoTab(A.identity);
+    let reset = false;
+    const resetting = store.__resetRepoTabsForTests().then(() => {
+      reset = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(reset).toBe(false);
+    gate.release();
+    await resetting;
+    expect(diskTabs()).toEqual([B]);
+    expect(store.getRepoTabs()).toEqual([]);
+    expect(store.tabKnownForPath(B.path)).toBeUndefined();
+    expect(deliveries).toEqual([[B]]);
+    // The load state is forgotten and the earlier listener still hears.
+    await store.loadRepoTabs();
+    expect(deliveries).toEqual([[B], [B]]);
   });
 });

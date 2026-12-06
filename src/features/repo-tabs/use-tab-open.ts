@@ -31,6 +31,7 @@ import {
   beginOpening,
   clearMissing,
   clearOpening,
+  landingPhasePending,
   liveOpeningToken,
   markMissing,
   repeatsOpening,
@@ -115,12 +116,16 @@ function startLanding(token: object, pressPath: string | null): void {
 }
 
 /** Sends `repo_tab_opened` once, when the pick's landing is seen: now, or on the
- *  next repository change, whichever comes first; the next press ends it. */
+ *  next repository change, whichever comes first; the next press ends it. It
+ *  never outlives the pick: once `newest` fails (a newer open claimed, or any
+ *  navigation moved the epoch) it ends without sending, so another route's
+ *  landing in the tab's repository never counts as the pick. */
 function watchTabLanding(
   tab: RepoTabEntry,
   alsoPaths: readonly string[],
   pressPath: string | null,
   via: TabPickVia,
+  newest: () => boolean,
 ): void {
   const folders = [tab.path, ...alsoPaths].map(normPath);
   const isThisTab = (live: string | null): boolean =>
@@ -142,7 +147,36 @@ function watchTabLanding(
     unsubscribe();
     if (endTabWatch === stop) endTabWatch = null;
   };
+  // Settings resumes a held move (five sites) by clearing its leave guard and
+  // running the move at once, so that move's own epoch bump is the next epoch
+  // move. A clear seen while the pick is still the newest request does not prove
+  // the pick resumed ("Keep editing" then a save clears the guard with no move):
+  // it opens a short window, ended by the next epoch move or the microtask, in
+  // which a synchronous resume's epoch move re-arms the check. A pick resumed
+  // after another request claimed under the prompt lands uncounted. A save
+  // landing under the prompt clears the guard twice, and the second clear moves
+  // nothing.
+  let current = newest;
+  let resuming = false;
   unsubscribe = useUiStore.subscribe((s, prev) => {
+    const resumed =
+      resuming && s.interactionEpoch === prev.interactionEpoch + 1;
+    if (s.interactionEpoch !== prev.interactionEpoch) resuming = false;
+    if (resumed) current = repoOpenWatermark();
+    if (!current()) {
+      stop();
+      return;
+    }
+    if (
+      s.view === "settings" &&
+      prev.settingsLeaveGuard !== null &&
+      s.settingsLeaveGuard === null
+    ) {
+      resuming = true;
+      queueMicrotask(() => {
+        resuming = false;
+      });
+    }
     if (s.repoPath === prev.repoPath) return;
     stop();
     if (isThisTab(s.repoPath)) send();
@@ -193,18 +227,18 @@ export function useOpenTab(): (
       const live = () => useUiStore.getState();
       if (await isCurrentPick(tab, opts.row)) {
         const onRepoView = live().view === "repo";
-        // The last press wins. When something may have superseded it, its
-        // reservation decides: an older claim still answers, a newer open or a
-        // navigation does not, and claiming retires only requests made before
-        // the press. With nothing pending or moved it claims nothing, so it never
-        // retires an open made elsewhere. A press that stands ends the previous
-        // pick's watcher, or a later open by another route would count as it.
+        // While a pick is opening, or once anything moved since the press, the
+        // reservation decides on every view: null is "superseded", else a
+        // pending pick's slot is cleared. With nothing pending or moved it
+        // claims nothing. A press that stands also ends the previous pick's
+        // watcher, a backup to the watcher's own newest-request check, except
+        // in that pick's landing phase: its own queued switch must still count.
         const pending = liveOpeningToken();
-        if (pending !== null || (!onRepoView && !unmoved())) {
+        if (pending !== null || !unmoved()) {
           if (reservation() === null) return "superseded";
           if (pending !== null) clearOpening(pending);
         }
-        endTabWatch?.();
+        if (!landingPhasePending()) endTabWatch?.();
         if (onRepoView) return "noop";
         returnToOpenRepo();
         return "returned";
@@ -240,7 +274,10 @@ export function useOpenTab(): (
           Date.now(),
         );
         if (record) void repoIdentityStrict(record.path).catch(() => undefined);
-        const ok = await open(rowPath, "recent", stillCurrent, { preferMain });
+        const ok = await open(rowPath, "recent", stillCurrent, {
+          preferMain,
+          tab: "pick",
+        });
         if (ok) {
           result = "opened";
           // The mark and the late diagnosis are about the tab's own folder;
@@ -256,7 +293,9 @@ export function useOpenTab(): (
           const also = [record?.path, opts.row].filter(
             (p): p is string => p !== undefined,
           );
-          watchTabLanding(tab, also, at, opts.via);
+          // Taken after the route's own request (its claim and epoch bump), so
+          // only something newer fails it.
+          watchTabLanding(tab, also, at, opts.via, repoOpenWatermark());
           return result;
         }
         if (!stillCurrent()) {
@@ -295,16 +334,25 @@ async function isCurrentPick(
   const pressed = useUiStore.getState().repoPath;
   if (row !== undefined)
     return pressed !== null && normPath(pressed) === normPath(row);
-  let current = tabForPath(pressed);
-  if (
-    pressed !== null &&
-    current === null &&
-    peekRepoIdentity(pressed) === undefined
-  ) {
-    await repoIdentityStrict(pressed).catch(() => undefined);
-    current = tabForPath(useUiStore.getState().repoPath);
-  }
+  if (pressed === null) return tabForPath(pressed)?.identity === tab.identity;
+  const current = await tabAfterIdentityRead(
+    pressed,
+    () => useUiStore.getState().repoPath,
+  );
   return current?.identity === tab.identity;
+}
+
+/** The one "has a tab" read behind a press: `path`'s tab, or, when neither a
+ *  path nor a memoized identity answers, the tab of `after()` once `path`'s
+ *  identity read settles. */
+async function tabAfterIdentityRead(
+  path: string,
+  after: () => string | null,
+): Promise<RepoTabEntry | null> {
+  const tab = tabForPath(path);
+  if (tab !== null || peekRepoIdentity(path) !== undefined) return tab;
+  await repoIdentityStrict(path).catch(() => undefined);
+  return tabForPath(after());
 }
 
 function toastAddFailed(name: string, error: unknown): void {
@@ -315,15 +363,16 @@ function toastAddFailed(name: string, error: unknown): void {
   });
 }
 
-/** The one add path: the saved tab, "failed" after its toast, or "late" once
- *  ADD_TAB_HOLD_BOUND_MS passed. A late add keeps running: a later save shows
- *  nothing and moves nothing, a later failure toasts. */
-export async function addTabBounded(repo: {
-  path: string;
-  name: string;
-}): Promise<RepoTabEntry | "late" | "failed"> {
-  const added = addRepoTab(repo).then(
-    (tab) => ({ tab }),
+/** Holds the caller on an add of `name`'s tab: its value, "failed" after its
+ *  toast, or "late" once ADD_TAB_HOLD_BOUND_MS passed. A late add keeps
+ *  running: a later save shows nothing and moves nothing, a later failure
+ *  toasts. */
+async function holdAdd<T>(
+  name: string,
+  adding: Promise<T>,
+): Promise<T | "late" | "failed"> {
+  const added = adding.then(
+    (value) => ({ value }),
     (error: unknown) => ({ error }),
   );
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -333,22 +382,45 @@ export async function addTabBounded(repo: {
   const first = await Promise.race([added, late]);
   clearTimeout(timer);
   if (first === "late") {
-    toast(stillAddingNotice(repo.name));
+    toast(stillAddingNotice(name));
     void added.then((settled) => {
-      if ("error" in settled) toastAddFailed(repo.name, settled.error);
+      if ("error" in settled) toastAddFailed(name, settled.error);
     });
     return "late";
   }
   if ("error" in first) {
-    toastAddFailed(repo.name, first.error);
+    toastAddFailed(name, first.error);
     return "failed";
   }
-  return first.tab;
+  return first.value;
 }
 
-/** Adds the repository's tab, then opens the clicked row as a row pick. An add
- *  that fails or passes its bound opens nothing; an open retired by a newer one
- *  still keeps the tab. */
+/** The one add path: the saved tab, "failed" after its toast, or "late" once
+ *  ADD_TAB_HOLD_BOUND_MS passed. */
+export async function addTabBounded(repo: {
+  path: string;
+  name: string;
+}): Promise<RepoTabEntry | "late" | "failed"> {
+  return holdAdd(repo.name, addRepoTab(repo));
+}
+
+/** Adds `repo`'s tab unless a path, or its identity read when no path answers,
+ *  finds one: null then. */
+async function addUnlessTabbed(repo: {
+  path: string;
+  name: string;
+}): Promise<RepoTabEntry | null> {
+  const tab = await tabAfterIdentityRead(repo.path, () => repo.path);
+  return tab === null ? addRepoTab(repo) : null;
+}
+
+/** Keeps an un-kept open repository as a tab, then adds the repository's tab
+ *  and opens the clicked row as a row pick. The keep, its identity read
+ *  included, holds the press for one add bound and is late as an add is: it
+ *  goes on, so a read answering after the bound still keeps. Its outcome is not
+ *  consulted (its own toast or notice reports it). An add that fails or passes
+ *  its bound opens nothing; a press retired by a newer open still keeps both
+ *  tabs. */
 export function useOpenInNewTab(): (
   repo: { path: string; name: string },
   opts?: { preferMain?: boolean },
@@ -358,6 +430,16 @@ export function useOpenInNewTab(): (
     async (repo, opts) => {
       const reservation = reserveRepoOpen();
       const watermark = repoOpenWatermark();
+      const { repoPath, repoName } = useUiStore.getState();
+      if (
+        repoPath !== null &&
+        repoName !== null &&
+        normPath(repoPath) !== normPath(repo.path)
+      )
+        await holdAdd(
+          repoName,
+          addUnlessTabbed({ path: repoPath, name: repoName }),
+        );
       const tab = await addTabBounded(repo);
       if (tab === "late" || tab === "failed") return false;
       const result = await openTab(tab, {

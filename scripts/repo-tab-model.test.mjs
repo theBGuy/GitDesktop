@@ -135,6 +135,17 @@ test("tabViews: parents that collide too give the nearest ancestor that differs"
 });
 
 test("tabViews: labels that still collide move to the shortest distinct run together", () => {
+  // The first and third tabs meet on "x" and move on together; the first does
+  // not stay on "x".
+  assert.deepEqual(
+    suffixes([
+      tab("1", "/x/p/api", "api"),
+      tab("2", "/y/p/api", "api"),
+      tab("3", "/x/q/r/api", "api"),
+      tab("4", "/z/q/r/api", "api"),
+    ]),
+    ["x/p", "y", "x/q/r", "z"],
+  );
   // The two "x" collide and advance; "n" is already unique and stays.
   assert.deepEqual(
     suffixes([
@@ -225,6 +236,177 @@ test("tabViews: an alias equal to another tab's folder name collides", () => {
       ["alpha", "x"],
       ["alpha", "y"],
     ],
+  );
+});
+
+/** A label as the strip shows it, written here independently of the model:
+ *  whitespace runs read as one space, the ends as none. */
+const shownLabel = (v) =>
+  (v.suffix === null ? v.name : `${v.name} ${v.suffix}`)
+    .replace(/\s+/g, " ")
+    .trim();
+
+/** The first label two views share as shown, else null. */
+function sharedLabel(views) {
+  const seen = new Set();
+  for (const v of views) {
+    const label = shownLabel(v);
+    if (seen.has(label)) return label;
+    seen.add(label);
+  }
+  return null;
+}
+
+const pairs = (views) => views.map((v) => [v.name, v.suffix]);
+
+test("the shared-label oracle reads labels as shown (control)", () => {
+  assert.equal(
+    sharedLabel([
+      { name: "api", suffix: "team  x" },
+      { name: "api", suffix: "team x" },
+    ]),
+    "api team x",
+  );
+  assert.equal(
+    sharedLabel([
+      { name: "api", suffix: "x" },
+      { name: "api", suffix: "y" },
+    ]),
+    null,
+  );
+});
+
+test("tabViews: a bare name equal to another tab's name plus suffix moves both", () => {
+  const views = tabViews(
+    [
+      tab("a", "/client-a/src/api", "api"),
+      tab("b", "/client-b/src/api", "api"),
+      tab("o", "/z/other", "other"),
+    ],
+    [row("/z/other", "other", "api client-a")],
+  );
+  assert.deepEqual(pairs(views), [
+    ["api", "client-a/src"],
+    ["api", "client-b"],
+    ["api client-a", "z"],
+  ]);
+});
+
+test("tabViews: suffixes that differ only in whitespace move on", () => {
+  assert.deepEqual(
+    suffixes([
+      tab("1", "/m/team  x/api", "api"),
+      tab("2", "/team x/k/api", "api"),
+      tab("3", "/n/k/api", "api"),
+    ]),
+    ["team  x", "team x/k", "n"],
+  );
+});
+
+test("tabViews: tabs no folder tells apart end on their strip position", () => {
+  // One path saved twice.
+  assert.deepEqual(
+    suffixes([tab("1", "C:/work/api", "api"), tab("2", "C:/work/api", "api")]),
+    ["(1)", "(2)"],
+  );
+  // Paths that differ only in a whitespace run show alike.
+  assert.deepEqual(
+    suffixes([tab("1", "/a  b/api", "api"), tab("2", "/a b/api", "api")]),
+    ["(1)", "(2)"],
+  );
+});
+
+test("tabViews: names that differ only in whitespace take a suffix", () => {
+  // A trailing space shows as none.
+  assert.deepEqual(
+    pairs(
+      tabViews([tab("1", "/p/api ", "api "), tab("2", "/q/api", "api")], []),
+    ),
+    [
+      ["api ", "p"],
+      ["api", "q"],
+    ],
+  );
+  // A doubled space shows as one.
+  assert.deepEqual(
+    pairs(
+      tabViews([tab("1", "/p/a  b", "a  b"), tab("2", "/q/a b", "a b")], []),
+    ),
+    [
+      ["a  b", "p"],
+      ["a b", "q"],
+    ],
+  );
+});
+
+/** Universe U: every pair of 400 entries (the same entry twice included), then
+ *  12,000 seeded lists of three to five entries. Built around whitespace twins,
+ *  aliases equal to another tab's label, roots and repeated paths. */
+function universe() {
+  const paths = [];
+  for (const root of ["/", "C:/", "C:\\", ""]) {
+    const sep = root === "C:\\" ? "\\" : "/";
+    for (const leaf of ["api", "api x"]) {
+      paths.push(root + leaf);
+      for (const parent of ["x", "team x", "team  x"]) {
+        paths.push(root + parent + sep + leaf);
+        for (const grand of ["k", "x"])
+          paths.push(root + grand + sep + parent + sep + leaf);
+      }
+    }
+  }
+  const entries = [];
+  for (const path of paths) {
+    const name = path.split(/[\\/]/).pop();
+    for (const alias of [
+      undefined,
+      "api",
+      "api team x",
+      "api  team x",
+      " api x ",
+    ])
+      entries.push({ path, name, alias });
+  }
+  const lists = [];
+  for (let i = 0; i < entries.length; i++)
+    for (let j = i; j < entries.length; j++)
+      lists.push([entries[i], entries[j]]);
+  let seed = 12345;
+  const next = () => {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    return seed;
+  };
+  for (let t = 0; t < 12000; t++) {
+    const list = [];
+    for (let n = 0; n < 3 + (t % 3); n++)
+      list.push(entries[next() % entries.length]);
+    lists.push(list);
+  }
+  return { paths, entries, lists };
+}
+
+test("tabViews: no two tabs of a generated list share a label as shown", () => {
+  const { paths, entries, lists } = universe();
+  assert.equal(paths.length, 80);
+  assert.equal(entries.length, 400);
+  assert.equal(lists.length, 92200);
+  let failures = 0;
+  let first = null;
+  for (const list of lists) {
+    const views = tabViews(
+      list.map((e, k) => tab(`id${k}`, e.path, e.name)),
+      list
+        .filter((e) => e.alias !== undefined)
+        .map((e) => row(e.path, e.name, e.alias)),
+    );
+    if (sharedLabel(views) === null) continue;
+    failures++;
+    first ??= { list, labels: views.map(shownLabel) };
+  }
+  assert.equal(
+    failures,
+    0,
+    `${failures} lists share a label; first: ${JSON.stringify(first)}`,
   );
 });
 

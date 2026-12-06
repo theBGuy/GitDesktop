@@ -1614,7 +1614,7 @@ export const BUILT_IN_KEYS: {
   { keys: "Esc", what: "Close dialogs, menus, and settings" },
   {
     keys: "Mouse back / forward",
-    what: "Go back or forward through the tabs and items you visited, including in repositories a board card or notification opened",
+    what: "Go back or forward through the sidebar tabs and items you visited, including other repositories you opened from the current tab, a board card or a notification",
   },
   {
     keys: "Ctrl+Enter",

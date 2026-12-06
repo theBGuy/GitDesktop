@@ -7,6 +7,7 @@ import {
   moveTab,
   parseTabs,
   type RepoTabEntry,
+  retargetTab,
   sameTabs,
   tabWithIdentity,
 } from "@/lib/repo-tabs/list";
@@ -178,6 +179,52 @@ describe("moveTab", () => {
     expect(sameTabs([...moved].sort(byName), [...SIXTEEN].sort(byName))).toBe(
       true,
     );
+  });
+});
+
+describe("retargetTab", () => {
+  const target: RepoTabEntry = {
+    identity: "C:/repos/zulu/.git",
+    path: "C:/repos/zulu",
+    name: "zulu",
+  };
+
+  it("replaces the tab in place, keeping every other entry", () => {
+    const list = [tab(0), tab(1), tab(2)];
+    const next = retargetTab("c:\\Repos\\R1\\.git", target)(list);
+    expect(next).toEqual([tab(0), target, tab(2)]);
+    expect(next[0]).toBe(list[0]);
+    expect(next[1]).toBe(target);
+    expect(next[2]).toBe(list[2]);
+  });
+
+  it("returns the list itself when no tab has the old identity", () => {
+    const list = [tab(0), tab(1)];
+    expect(retargetTab("C:/nope/.git", target)(list)).toBe(list);
+  });
+
+  it("returns the list itself when the target's identity already has a tab", () => {
+    const list = [tab(0), tab(1)];
+    const listed = { ...tab(0), identity: "c:/REPOS/r0/.git", path: "D:/x" };
+    expect(retargetTab(tab(1).identity, listed)(list)).toBe(list);
+    // The old tab's own repository, through another checkout.
+    const own = { ...tab(1), path: "C:/repos/r1-wt" };
+    expect(retargetTab(tab(1).identity, own)(list)).toBe(list);
+  });
+
+  it("returns the list itself when the target's main path has a tab under another identity", () => {
+    const list = [tab(0), tab(1)];
+    const atPath = {
+      identity: "D:/moved/.git",
+      path: "c:\\Repos\\R0",
+      name: "x",
+    };
+    expect(retargetTab(tab(1).identity, atPath)(list)).toBe(list);
+  });
+
+  it("re-points the only tab of a one-tab list", () => {
+    const list = [tab(1)];
+    expect(retargetTab(tab(1).identity, target)(list)).toEqual([target]);
   });
 });
 

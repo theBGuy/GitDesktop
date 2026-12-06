@@ -83,6 +83,12 @@ export interface NavSegment {
   lens: RemoteLens | null;
   /** Never empty in a history a function of this module returned. */
   entries: readonly NavEntry[];
+  /** Minted on a segment the recorder starts at a landing that re-pointed the tab showing
+   *  the previous segment; rewrites carry it by their own rules (removals:
+   *  `survivorMarks`). It describes the boundary with the previous segment, so on a
+   *  trail's first segment (a cap trim or a removal can leave it there) it is inert. The
+   *  key is omitted otherwise, never false. */
+  retargeted?: true;
 }
 
 export interface NavHistory {
@@ -132,6 +138,8 @@ export interface NavCarry {
   /** The store state before `beforeSelect` ran: the departing stop's selection, and the
    *  trail that held it. */
   live: Pick<UiState, NavSelectionKey | "navHistory">;
+  /** The landing re-pointed a tab: the arrival segment is marked. */
+  retargets?: true;
 }
 
 /** A cross-repository restore's folder check. "gone": the backend answered not a
@@ -163,7 +171,19 @@ export interface NavRestoreOptions {
    *  segment not already stamped "origin" it also re-seeds that segment as "origin"
    *  and arms no board return. */
   lensGone?: (repoPath: string, lens: RemoteLens) => boolean;
+  /** Once per press that learned only after its hold that the target has its own tab;
+   *  nothing was removed and nothing landed. */
+  onOwnTab?: (target: NavSegmentTarget, delta: -1 | 1) => void;
 }
+
+/** A segment one press reaches; `retargets` is present (true) only when the boundary
+ *  into it is marked `retargeted`. */
+export type NavCrossing = NavSegmentTarget & { retargets?: true };
+
+/** A string: `repoPath` has a tab of its own that is not the open repository's, and the
+ *  string names that tab (one name for every folder the tab shows). true: the same,
+ *  unnamed. false: known not. undefined: unknown. */
+export type NavTabProbe = (repoPath: string) => string | boolean | undefined;
 
 type NavState = Pick<
   UiState,
@@ -257,6 +277,55 @@ export function canGoForward(
   );
 }
 
+/** Whether one Back press would move: unlike `canGoBack`, a trail whose every earlier
+ *  stop sits past a boundary the walk passes over reaches nothing. */
+export function canReachBack(
+  s: Pick<NavState, "view" | "navHistory">,
+): boolean {
+  return s.view === "repo" && reachStep(s.navHistory, -1) !== null;
+}
+
+/** Whether one Forward press would move, by `canReachBack`'s rule. */
+export function canReachForward(
+  s: Pick<NavState, "view" | "navHistory">,
+): boolean {
+  return s.view === "repo" && reachStep(s.navHistory, 1) !== null;
+}
+
+/** A segment with `retargeted` present only when `marked`. */
+function segmentOf(
+  seg: Omit<NavSegment, "retargeted">,
+  marked: boolean,
+): NavSegment {
+  const { repoPath, repoName, lens, entries } = seg;
+  return marked
+    ? { repoPath, repoName, lens, entries, retargeted: true }
+    : { repoPath, repoName, lens, entries };
+}
+
+/** The marker rule over removed segments, fed every segment in order: a survivor that
+ *  follows removed ones stays marked only if it and each of them were marked, since its
+ *  boundary now spans them. Removals before the first survivor are never read. */
+function survivorMarks(): {
+  removed: (seg: NavSegment) => void;
+  kept: (seg: NavSegment) => boolean;
+} {
+  let seen = false;
+  let removedMarked: boolean | null = null;
+  return {
+    removed: (seg) => {
+      if (seen)
+        removedMarked = (removedMarked ?? true) && seg.retargeted === true;
+    },
+    kept: (seg) => {
+      const marked = seg.retargeted === true && removedMarked !== false;
+      seen = true;
+      removedMarked = null;
+      return marked;
+    },
+  };
+}
+
 function sameSegmentKey(a: NavSegmentTarget, b: NavSegmentTarget): boolean {
   return a.repoPath === b.repoPath && a.lens === b.lens;
 }
@@ -270,6 +339,8 @@ interface WorkSegment {
   entries: NavEntry[];
   /** The current entry's position in `entries`; -1 when it sits elsewhere. */
   at: number;
+  /** A merge keeps the earlier segment's marker; a cap trim keeps the segment's own. */
+  retargeted: boolean;
 }
 
 /** The ONE place the invariants are enforced: I1 no two adjacent equal locations in a
@@ -285,6 +356,7 @@ function normalize(
 ): NavHistory {
   if (history.segment < 0) return history;
   const work: WorkSegment[] = [];
+  const marks = survivorMarks();
   history.segments.forEach((seg, s) => {
     const entries: NavEntry[] = [];
     let at = -1;
@@ -294,7 +366,10 @@ function normalize(
       if (current) at = entries.length;
       entries.push(entry);
     });
-    if (entries.length === 0) return;
+    if (entries.length === 0) {
+      marks.removed(seg);
+      return;
+    }
     work.push({
       from: [seg],
       repoPath: seg.repoPath,
@@ -302,6 +377,7 @@ function normalize(
       lens: seg.lens,
       entries,
       at,
+      retargeted: marks.kept(seg),
     });
   });
   const merged: WorkSegment[] = [];
@@ -362,14 +438,19 @@ function normalize(
     }
     const only = w.from.length === 1 ? w.from[0] : null;
     segments.push(
-      only !== null && only.entries.length === entries.length
+      only !== null &&
+        only.entries.length === entries.length &&
+        (only.retargeted === true) === w.retargeted
         ? only
-        : {
-            repoPath: w.repoPath,
-            repoName: w.repoName,
-            lens: w.lens,
-            entries,
-          },
+        : segmentOf(
+            {
+              repoPath: w.repoPath,
+              repoName: w.repoName,
+              lens: w.lens,
+              entries,
+            },
+            w.retargeted,
+          ),
     );
   }
   if (
@@ -557,12 +638,15 @@ function carriedHistory(
       segments: [
         ...before.segments.slice(0, before.segment),
         departingSegment,
-        {
-          repoPath: next.repoPath,
-          repoName: next.repoName,
-          lens: carry.lens,
-          entries: [arrivalOf(next)],
-        },
+        segmentOf(
+          {
+            repoPath: next.repoPath,
+            repoName: next.repoName,
+            lens: carry.lens,
+            entries: [arrivalOf(next)],
+          },
+          carry.retargets === true,
+        ),
       ],
       segment: before.segment + 1,
       index: 0,
@@ -679,24 +763,71 @@ export function recordNavigation(
   );
 }
 
-/** Where one Back (-1) or Forward (+1) step goes, read without any anchor: inside the
- *  current segment, into a neighbouring segment, or nowhere. */
-export function restoreTarget(
-  s: NavState,
+/** The one walk behind every Back/Forward read: inside the current segment, to segment
+ *  `at`, or nowhere. A candidate entered across a marked boundary is passed over when the
+ *  tab probe answers that it has its own tab (true or the tab's name), and the walk tries
+ *  the next one; an unknown answer is no pass. The adjacent segments of a passed-over
+ *  repository go with it whatever their markers, since a stop in one of them would still
+ *  land in that repository's own tab: those of its path, and, when the probe named its
+ *  tab, those the probe names the same tab for. That is the one question the probe is
+ *  asked about a candidate behind an unmarked boundary. */
+function reachStep(
+  history: NavHistory,
   delta: -1 | 1,
-): { kind: "entry" } | ({ kind: "segment" } & NavSegmentTarget) | null {
-  const history = s.navHistory;
+):
+  | { kind: "entry" }
+  | { kind: "segment"; at: number; retargets: boolean }
+  | null {
   const seg = currentSegment(history);
   if (seg === null) return null;
   const at = history.index + delta;
   if (at >= 0 && at < seg.entries.length) return { kind: "entry" };
-  const target = history.segments[history.segment + delta];
-  if (target === undefined) return null;
+  const { segments, segment } = history;
+  // The last passed-over segment's path, and its tab's name when the probe gave one.
+  let passed: string | null = null;
+  let named: string | null = null;
+  for (let k = segment + delta; k >= 0 && k < segments.length; k += delta) {
+    const { repoPath } = segments[k];
+    if (repoPath === passed) continue;
+    // A boundary's marker sits on its later segment.
+    const marked =
+      (delta < 0 ? segments[k + 1] : segments[k]).retargeted === true;
+    const answer: string | boolean | undefined =
+      marked || named !== null ? readNavTabProbe(repoPath) : undefined;
+    if (named !== null && answer === named) {
+      passed = repoPath;
+      continue;
+    }
+    if (!marked || (answer !== true && typeof answer !== "string")) {
+      return { kind: "segment", at: k, retargets: marked };
+    }
+    passed = repoPath;
+    named = typeof answer === "string" ? answer : null;
+  }
+  return null;
+}
+
+function crossingOf(target: NavSegment, retargets: boolean): NavCrossing {
   return {
-    kind: "segment",
     repoPath: target.repoPath,
     repoName: target.repoName,
     lens: target.lens,
+    ...(retargets ? { retargets: true as const } : {}),
+  };
+}
+
+/** Where one Back (-1) or Forward (+1) step goes, read without any anchor: inside the
+ *  current segment, into another segment (`reachStep`'s walk), or nowhere. */
+export function restoreTarget(
+  s: NavState,
+  delta: -1 | 1,
+): { kind: "entry" } | ({ kind: "segment" } & NavCrossing) | null {
+  const history = s.navHistory;
+  const reached = reachStep(history, delta);
+  if (reached === null || reached.kind === "entry") return reached;
+  return {
+    kind: "segment",
+    ...crossingOf(history.segments[reached.at], reached.retargets),
   };
 }
 
@@ -713,26 +844,22 @@ export function restoreStep(
   navHistory: NavHistory;
   patch: Partial<UiState>;
   anchor: BoardAnchor | null;
-  crossing: NavSegmentTarget | null;
+  crossing: NavCrossing | null;
 } | null {
-  const target = restoreTarget(s, delta);
-  if (target === null) return null;
   const history = s.navHistory;
+  const target = reachStep(history, delta);
+  if (target === null) return null;
   const seg = history.segments[history.segment];
   const entries = [...seg.entries];
   entries[history.index] = departingEntry(entries[history.index], s, anchorFor);
   const departed = withCurrentEntries(history, entries, history.index, false);
   let segment = history.segment;
   let index = history.index + delta;
-  let crossing: NavSegmentTarget | null = null;
+  let crossing: NavCrossing | null = null;
   if (target.kind === "segment") {
-    segment += delta;
+    segment = target.at;
     index = delta < 0 ? history.segments[segment].entries.length - 1 : 0;
-    crossing = {
-      repoPath: target.repoPath,
-      repoName: target.repoName,
-      lens: target.lens,
-    };
+    crossing = crossingOf(history.segments[segment], target.retargets);
   }
   const navHistory = normalize(
     { segments: departed.segments, segment, index },
@@ -854,11 +981,23 @@ export function dropRepository(
   const seg = currentSegment(history);
   if (seg === null || seg.repoPath === repoPath) return history;
   if (!history.segments.some((x) => x.repoPath === repoPath)) return history;
-  const segments = history.segments.filter((x) => x.repoPath !== repoPath);
-  return normalize(
-    { segments, segment: segments.indexOf(seg), index: history.index },
-    hidden,
-  );
+  // The current segment's index is its position among the survivors: a re-marked
+  // survivor is a new object.
+  const segments: NavSegment[] = [];
+  let segment = -1;
+  const marks = survivorMarks();
+  history.segments.forEach((x, i) => {
+    if (x.repoPath === repoPath) {
+      marks.removed(x);
+      return;
+    }
+    if (i === history.segment) segment = segments.length;
+    const marked = marks.kept(x);
+    segments.push(
+      marked === (x.retargeted === true) ? x : segmentOf(x, marked),
+    );
+  });
+  return normalize({ segments, segment, index: history.index }, hidden);
 }
 
 /** Whether two spellings name one folder: equal once every `\` is `/`, and, only when
@@ -975,6 +1114,26 @@ export function navLensHooks(): NavLensHooks | null {
   return lensHooks?.hooks ?? null;
 }
 
+// The tab list lives where this module cannot import it; the app registers the probe.
+// Registrations stack so that an unregister hands the answer back to the one beneath it.
+const tabProbes: { probe: NavTabProbe }[] = [];
+
+/** Registrations stack: the newest answers; the returned unregister removes only its own
+ *  registration, after which the newest remaining one answers. */
+export function registerNavTabProbe(probe: NavTabProbe): () => void {
+  const registration = { probe };
+  tabProbes.push(registration);
+  return () => {
+    const at = tabProbes.indexOf(registration);
+    if (at >= 0) tabProbes.splice(at, 1);
+  };
+}
+
+/** The newest probe's answer; undefined when none is registered. */
+function readNavTabProbe(repoPath: string): string | boolean | undefined {
+  return tabProbes[tabProbes.length - 1]?.probe(repoPath);
+}
+
 // Each mark describes exactly the next ui-store change: the recorder takes them on every
 // change, and the microtask retires a mark (by identity) if no change came in that task.
 let linkHopMark: object | null = null;
@@ -1027,7 +1186,7 @@ export function takeAnchorReader(): AnchorReader {
 }
 
 /** Test-only: drops every mark, every anchor provider, the lens reader and the lens
- *  hooks. */
+ *  hooks. Leaves the tab probe stack alone: the app's probe is registered at import. */
 export function __resetNavHistoryForTests(): void {
   linkHopMark = null;
   carryMark = null;

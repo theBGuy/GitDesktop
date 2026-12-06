@@ -1,10 +1,12 @@
 import { Popover } from "@base-ui/react/popover";
 import { PlusIcon, WarningIcon, XIcon } from "@phosphor-icons/react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   type FocusEvent,
   type KeyboardEvent,
   type MouseEvent,
   type RefCallback,
+  type RefObject,
   useEffect,
   useId,
   useLayoutEffect,
@@ -23,6 +25,11 @@ import {
 } from "@/features/repository/RepoDialogs";
 import { RepoList } from "@/features/repository/RepoList";
 import { useOpenRepoLabel } from "@/features/repository/use-open-repo-label";
+import {
+  announceApp,
+  appAnnouncementSnapshot,
+  subscribeAppAnnouncement,
+} from "@/lib/app-announce";
 import { clipTitle } from "@/lib/clip-title";
 import { suppressContextMenu } from "@/lib/context-menu";
 import { normPath } from "@/lib/git/path";
@@ -38,10 +45,12 @@ import {
   closeOtherRepoTabs,
   getRepoTabs,
   moveRepoTab,
+  onRepoTabRetargeted,
+  onRepoTabsChange,
   type RepoTabEntry,
 } from "@/lib/repo-tabs/store";
 import type { RecentRepo } from "@/lib/settings/api";
-import { useSettings } from "@/lib/settings/queries";
+import { settingsKeys, useSettings } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { useContainerWidth } from "@/lib/use-container-width";
 import { cn } from "@/lib/utils";
@@ -53,6 +62,7 @@ import {
   opensInWorktreeLabel,
   PLUS_LABEL,
   provisionalSlotText,
+  retargetedNotice,
   TAB_STRIP_LABEL,
   worktreeLabel,
 } from "./strings";
@@ -72,7 +82,11 @@ import {
 import { TabOverflowMenu } from "./TabOverflowMenu";
 import { TabRowMenuItems } from "./TabRowMenu";
 import { foldTabs, rovingTarget, type TabView, tabViews } from "./tab-model";
-import { useTabOpenState } from "./tab-open-state";
+import {
+  noteRetarget,
+  releaseCellKeys,
+  useTabOpenState,
+} from "./tab-open-state";
 import { useTabDrag } from "./use-tab-drag";
 import { useOpenTab, useTabCommands } from "./use-tab-open";
 import { WorktreeGlyph } from "./WorktreeGlyph";
@@ -232,19 +246,29 @@ function TabCell({
         )}
       >
         {busy && <Spinner className="size-3 shrink-0" aria-hidden />}
+        {/* Keyed by identity: clipTitle sets `title` on the node, so a cell
+            re-pointed to another repository must not keep the old one's. */}
         <span
+          key={view.identity}
           className="min-w-0 flex-1 truncate"
           onMouseEnter={clipTitle(view.name)}
         >
           {view.name}
         </span>
+        {/* A space in the text, so the name reads "name suffix" however an
+            engine joins the two spans; a flex container renders no box for
+            white space alone. */}
         {view.suffix !== null && (
-          <span
-            className="max-w-16 shrink-0 truncate font-normal text-muted-foreground"
-            onMouseEnter={clipTitle(view.suffix)}
-          >
-            {view.suffix}
-          </span>
+          <>
+            {" "}
+            <span
+              key={view.identity}
+              className="max-w-16 shrink-0 truncate font-normal text-muted-foreground"
+              onMouseEnter={clipTitle(view.suffix)}
+            >
+              {view.suffix}
+            </span>
+          </>
         )}
         {worktree !== null && (
           <WorktreeGlyph label={WORKTREE_LABEL[state](worktree)} />
@@ -338,16 +362,25 @@ function ProvisionalSlot({
   );
 }
 
+/** A tab re-pointed from one identity to another since the row last committed. */
+interface Retarget {
+  from: string;
+  to: string;
+}
+
 function TabRow({
   tabs,
   navRef,
   landings,
+  retargetsRef,
   onAliasRepo,
   onRemoveRepo,
 }: {
   tabs: readonly RepoTabEntry[];
   navRef: RefCallback<HTMLElement>;
   landings: LandingQueue;
+  /** Read by the layout effects only; the last of them clears it. */
+  retargetsRef: RefObject<Retarget[]>;
   onAliasRepo: (repo: RecentRepo) => void;
   onRemoveRepo: (repo: RecentRepo) => void;
 }) {
@@ -356,7 +389,7 @@ function TabRow({
   const current = useCurrentTab();
   const settled = useCurrentTabSettled();
   const { label, worktreeName, pickerCurrentPath } = useOpenRepoLabel();
-  const { opening, missing } = useTabOpenState();
+  const { opening, missing, cellKey } = useTabOpenState();
   const openTab = useOpenTab();
   const { keepOpenRepo, closeTab } = useTabCommands();
   const views = tabViews(tabs, recents);
@@ -445,6 +478,15 @@ function TabRow({
   // queue decides where focus may be taken from; the offers decide what is due.
   // Declared before the effect that advances `lastOrder`, which it reads.
   useLayoutEffect(() => {
+    // A re-pointed tab is the same item under its new identity, before any
+    // offer reads the cursor or the focused item.
+    const repointed = retargetsRef.current;
+    let cursorNow = cursor;
+    for (const { from, to } of repointed) {
+      if (focusedItem.current === from) focusedItem.current = to;
+      if (cursorNow === from) cursorNow = to;
+    }
+    if (cursorNow !== cursor) setCursor(cursorNow);
     const nav = ownNav.current;
     const keptOffer = (): Landing | null => {
       const arm = keepLanding.current;
@@ -495,9 +537,12 @@ function TabRow({
         : null;
     };
     const listed = new Set(order);
+    // A re-pointed identity left the order without closing a tab: its cell
+    // stayed, and focus lost elsewhere in that commit is not the strip's.
+    const replaced = new Set(repointed.map((r) => r.from));
     const closedOffer = (): Landing | null => {
       const before = lastOrder.current;
-      const closing = before.find((id) => !listed.has(id));
+      const closing = before.find((id) => !listed.has(id) && !replaced.has(id));
       return closing === undefined ? null : { kind: "closed", closing, before };
     };
     const offers = [
@@ -538,13 +583,22 @@ function TabRow({
   });
 
   useLayoutEffect(() => {
+    const repointed = retargetsRef.current;
+    retargetsRef.current = [];
     if (menuOpen && menuTab !== null && menuIndex === -1) {
-      // The menu's tab left the list (another window closed it): the menu
-      // closes, and focus then lands by the close rule.
-      followUp.current = landings.hold(
-        { kind: "menu-closed", closing: menuTab, before: lastOrder.current },
-        reopened.current,
-      );
+      let shows = menuTab;
+      for (const { from, to } of repointed) if (from === shows) shows = to;
+      if (shows === menuTab)
+        // The menu's tab left the list (another window closed it): the menu
+        // closes, and focus then lands by the close rule.
+        followUp.current = landings.hold(
+          { kind: "menu-closed", closing: menuTab, before: lastOrder.current },
+          reopened.current,
+        );
+      // Re-pointed: Base UI returns focus to the kept cell when it had it. A
+      // reopened menu's return points at the first open's element, so it holds.
+      else if (reopened.current)
+        followUp.current = landings.hold({ kind: "tab", id: shows }, true);
       setMenuOpen(false);
     }
     lastOrder.current = order;
@@ -738,7 +792,7 @@ function TabRow({
             const isCurrent = current?.identity === view.identity;
             return (
               <TabCell
-                key={view.identity}
+                key={cellKey(view.identity)}
                 view={view}
                 current={isCurrent}
                 busy={opening?.identity === view.identity}
@@ -875,6 +929,14 @@ function TabRow({
   );
 }
 
+/** `sentence` after `earlier`, which gets a full stop when it has no closing
+ *  punctuation, so the two are spoken as two sentences. */
+function afterEarlier(earlier: string | null, sentence: string): string {
+  if (!earlier) return sentence;
+  const closed = /[.!?]$/.test(earlier) ? earlier : `${earlier}.`;
+  return `${closed} ${sentence}`;
+}
+
 /**
  * The repository tab strip above every screen. Renders no row while there are no
  * tabs, but stays mounted: it owns the focus landing when the last tab goes.
@@ -891,21 +953,66 @@ export function RepoTabStrip() {
 
   // The row is handed this queue: its close landing must outlive the row.
   const [landings] = useState(() => stripLandingQueue(nav, column));
+  const retargets = useRef<Retarget[]>([]);
+  const queryClient = useQueryClient();
 
   // A switch of repository drops a pending landing inside the store's own
-  // `set`, before any commit or keyup can run it.
+  // `set`, before any commit or keyup can run it. A re-point moves the cell's
+  // key in the same task as the list delivery, so the cell keeps its node.
   useEffect(() => {
     const stopKeys = trackActivationKeys();
     const stopQueue = landings.start();
     const unsubscribe = useUiStore.subscribe((next, prev) => {
       if (repoKey(next.repoPath) !== repoKey(prev.repoPath)) landings.drop();
     });
+    // The announcer holds one message, so a re-point's sentence would replace
+    // one spoken just before it (a board card's arrival): it is said first.
+    // Remembered until the next microtask checkpoint and within this mount, which
+    // covers the arrival and the re-point it causes, since both run in one
+    // synchronous landing; the strip's own sentences never count.
+    let earlier: string | null = null;
+    let speaking = false;
+    const stopHeard = subscribeAppAnnouncement(() => {
+      if (speaking) return;
+      if (earlier === null)
+        queueMicrotask(() => {
+          earlier = null;
+        });
+      earlier = appAnnouncementSnapshot().text;
+    });
+    const stopRetargets = onRepoTabRetargeted(({ from, to }) => {
+      noteRetarget(from.identity, to.identity);
+      retargets.current.push({ from: from.identity, to: to.identity });
+      const recents = queryClient.getQueryData<{
+        recentRepos?: RecentRepo[];
+      }>(settingsKeys.settings)?.recentRepos;
+      const [was, now] = tabViews([from, to], recents);
+      if (was === undefined || now === undefined) return;
+      const sentence = retargetedNotice(shownName(was), shownName(now));
+      speaking = true;
+      try {
+        announceApp(afterEarlier(earlier, sentence));
+      } finally {
+        speaking = false;
+      }
+    });
+    // The store delivers a re-point's list before its event, so a release run
+    // at the delivery would drop a carry a chained re-point is about to move
+    // on: it runs after the task, against the list as it is then.
+    const stopRelease = onRepoTabsChange(() =>
+      queueMicrotask(() =>
+        releaseCellKeys(getRepoTabs().map((t) => t.identity)),
+      ),
+    );
     return () => {
+      stopRelease();
+      stopRetargets();
+      stopHeard();
       unsubscribe();
       stopQueue();
       stopKeys();
     };
-  }, [landings]);
+  }, [landings, queryClient]);
 
   // The row offers its own close landing; this one is only for the last tab,
   // whose close unmounts the row.
@@ -931,6 +1038,7 @@ export function RepoTabStrip() {
           tabs={tabs}
           navRef={navRef}
           landings={landings}
+          retargetsRef={retargets}
           onAliasRepo={setAliasTarget}
           onRemoveRepo={setRemoveTarget}
         />
