@@ -557,10 +557,13 @@ chords).
   from its caller (`open: openExternalUrl`). The `raw-opener-import` guard in
   `pnpm run checks` fails every spelling of the plugin's name or IPC command
   (`plugin-opener`, `plugin:opener`) that survives its comment stripping, in
-  `src` outside the helper and `src/test/`, with no other exception; code the
-  stripper blanks by mistake (a `/*` inside a multi-line template literal)
-  and a specifier or command built at runtime from pieces are out of its
-  sight. A test reaching a link mocks the plugin module itself.
+  `src` outside the helper and `src/test/`, with no other exception. Out of
+  its sight, as its message lists: a specifier or command built at runtime
+  from pieces, a glob whose wildcard stands for the package, the helper
+  handing out the raw opener as a property (`openExternalUrl.raw = openUrl`),
+  and code the stripper blanks by mistake (for example a `/*` inside a
+  multi-line template literal). A test reaching a link mocks the plugin
+  module itself.
 - A failure line rendered in place (not a toast, not a terminal buffer) shows
   `presentError(e).summary` from `@/lib/error-summary`, never a raw
   `errorMessage(e)`, which keeps the Rust error-kind lead (`invalid argument: …`)
