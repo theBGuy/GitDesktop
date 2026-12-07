@@ -544,17 +544,21 @@ reference).
   `String(e)`: `invoke` rejects a PLAIN AppError, stringified "[object Object]".
 - External links open through `openExternalUrl`
   (`src/lib/open-external-url.ts`), never the opener plugin directly. A link
-  that can't be opened is reported to analytics with the link itself
-  redacted (`trackOpenLinkFailure`, never a bare `trackCaughtError`), raises
-  the shared failure toast (`toastOpenLinkFailed`, `src/lib/toast.ts`: the
-  reason, a Copy link button, Details for a long error) and resolves `false`;
-  the helper never rejects, so a caller reads the result only when it does
-  more after a successful open. The `raw-opener-import` guard in
-  `pnpm run checks` fails any other reach of `@tauri-apps/plugin-opener` in
-  `src` outside `src/test/`. The one exception is `toast.ts`, which the
-  helper imports: its exact import statement is exempted inside the scan,
-  and it may call `openUrl` once, inside its non-exported `openViewLink`,
-  and export neither. A test reaching a link mocks the plugin module itself.
+  that can't be opened raises the shared failure toast (`toastOpenLinkFailed`
+  in `src/lib/toast.ts`: the reason, a Copy link button, Details for a long
+  error), is then reported to analytics with the link itself redacted
+  (`trackOpenLinkFailure`, never a bare `trackCaughtError`), and resolves
+  `false`; the helper never rejects, so a caller reads the result only when
+  it does more after a successful open. `toast.ts` doesn't import the helper:
+  the helper imports it, and under that cycle a test's `@/lib/toast` mock
+  misses the helper's toast. So `toastComposedError`'s `view` takes the opener
+  from its caller (`open: openExternalUrl`). The `raw-opener-import` guard in
+  `pnpm run checks` fails every spelling of the plugin's name or IPC command
+  (`plugin-opener`, `plugin:opener`) that survives its comment stripping, in
+  `src` outside the helper and `src/test/`, with no other exception; code the
+  stripper blanks by mistake (a `/*` inside a multi-line template literal)
+  and a specifier or command built at runtime from pieces are out of its
+  sight. A test reaching a link mocks the plugin module itself.
 - A failure line rendered in place (not a toast, not a terminal buffer) shows
   `presentError(e).summary` from `@/lib/error-summary`, never a raw
   `errorMessage(e)`, which keeps the Rust error-kind lead (`invalid argument: …`)

@@ -79,13 +79,38 @@ describe("openExternalUrl", () => {
     expectFailureArm(failure, URL_TEXT);
   });
 
-  it("passes a URL object through untouched", async () => {
-    const url = new URL("../x", "https://example.com/a/b/");
+  it("reads a URL object's href once, before the open", async () => {
+    class CountedUrl extends URL {
+      reads = 0;
+      override toString() {
+        this.reads++;
+        return super.toString();
+      }
+    }
+    const url = new CountedUrl("../x", "https://example.com/a/b/");
+    const href = "https://example.com/a/x";
+    const failure = new Error("no browser");
+    vi.mocked(openUrl).mockImplementation(async () => {
+      url.href = "https://example.com/moved";
+      throw failure;
+    });
+    await expect(openExternalUrl(url)).resolves.toBe(false);
+    expect(url.reads).toBe(1);
+    expect(url.href).toBe("https://example.com/moved");
+    expect(vi.mocked(openUrl).mock.calls[0][0]).toBe(href);
+    expectFailureArm(failure, href);
+  });
+
+  it("still reports and resolves false when the toast throws", async () => {
     const failure = new Error("no browser");
     vi.mocked(openUrl).mockRejectedValue(failure);
-    await expect(openExternalUrl(url)).resolves.toBe(false);
-    expect(vi.mocked(openUrl).mock.calls[0][0]).toBe(url);
-    expectFailureArm(failure, url);
+    vi.mocked(toastOpenLinkFailed).mockImplementation(() => {
+      throw new Error("toaster down");
+    });
+    await expect(openExternalUrl(URL_TEXT)).resolves.toBe(false);
+    expect(toastOpenLinkFailed).toHaveBeenCalledTimes(1);
+    expect(trackOpenLinkFailure).toHaveBeenCalledTimes(1);
+    expect(trackOpenLinkFailure).toHaveBeenCalledWith(failure, URL_TEXT);
   });
 
   it("still resolves false with the toast shown when the report throws", async () => {

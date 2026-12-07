@@ -83,4 +83,16 @@ describe("redactOpenedUrl", () => {
     expect((out as Error).name).toBe("RangeError");
     expect(error.message).toBe(`bad ${href}`);
   });
+
+  it("redacts the URL from an Error's name, which is sent as its kind", () => {
+    const error = new Error("no browser");
+    error.name = `OpenError(${href})`;
+    const out = redactOpenedUrl(error, href);
+    expect(out).not.toBe(error);
+    expect((out as Error).name).toBe("OpenError(<url>)");
+    expect((out as Error).message).toBe("no browser");
+    expect(error.name).toBe(`OpenError(${href})`);
+    trackOpenLinkFailure(error, href);
+    expect(sent().error_kind).toBe("OpenError(<url>)");
+  });
 });

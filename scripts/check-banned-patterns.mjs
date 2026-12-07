@@ -4954,102 +4954,44 @@ const OPEN_EXTERNAL_URL = "src/lib/open-external-url.ts";
 /** Any reach of the opener plugin: every import, re-export, `import()`,
  *  `require()` and mock spells the package, and a raw IPC call its command. */
 const OPENER_TOKEN_RE = /plugin[-:]opener/gi;
-/** toast.ts's one direct opener: the helper imports toast.ts for its failure
- *  toast, so toast.ts can't import the helper back. Exempt as this exact
- *  statement, as the file's first token; its binding may then be called once,
- *  inside the non-exported `fn`, so no exported forwarder can hand it out. Any
- *  other mention there still fails. */
-const OPENER_HOLDER = {
-  file: "src/lib/toast.ts",
-  lead: 'import { openUrl } from "@tauri-apps/',
-  statement: 'import { openUrl } from "@tauri-apps/plugin-opener";',
-  fn: "async function openViewLink(",
-};
-const OPEN_URL_WORD_RE =
-  /(?<![\p{ID_Continue}$])openUrl(?![\p{ID_Continue}$])/gu;
-const OPEN_VIEW_LINK_WORD_RE =
-  /(?<![\p{ID_Continue}$])openViewLink(?![\p{ID_Continue}$])/gu;
 
-/** The body span of OPENER_HOLDER.fn in cooked `text`, or null (fail closed)
- *  unless it is declared exactly once, at a statement head (so never exported),
- *  with only a brace-free return type between its parameters and body. */
-function openerHolderBody(text) {
-  const head = text.indexOf(OPENER_HOLDER.fn);
-  if (head < 0 || text.includes(OPENER_HOLDER.fn, head + 1)) return null;
-  const before = text.slice(0, head).trimEnd();
-  if (before !== "" && !";{}".includes(before.at(-1))) return null;
-  let masked;
-  try {
-    masked = maskNonCode(text, false);
-  } catch {
-    return null;
-  }
-  const paramsEnd = matchBrace(masked, head + OPENER_HOLDER.fn.length - 1);
-  if (paramsEnd < 0) return null;
-  const open = masked.indexOf("{", paramsEnd);
-  if (open < 0 || !/^\s*(?::[^{}=]*)?$/.test(masked.slice(paramsEnd + 1, open)))
-    return null;
-  const close = matchBrace(masked, open);
-  return close < 0 ? null : { start: open, end: close };
-}
-
-/** Scanner: every opener-plugin token, but for OPENER_HOLDER's statement in its
- *  own file, where every `openUrl` mention past one call inside the holder
- *  function, and every `openViewLink` mention that isn't a call or its
- *  declaration, also reports. */
-const rawOpenerImport = (fileView, file) => {
+/** Scanner: every opener-plugin token in the cooked, comment-stripped text. */
+const rawOpenerImport = (fileView) => {
   const { text, at } = cookSource(fileView.text);
   const hits = new Set();
-  const report = (index) => hits.add(lineAt(fileView.starts, at[index]));
-  const holder = file === OPENER_HOLDER.file;
-  let exempt = null;
-  let first = true;
-  for (const m of text.matchAll(OPENER_TOKEN_RE)) {
-    const start = m.index - OPENER_HOLDER.lead.length;
-    const end = start + OPENER_HOLDER.statement.length;
-    if (holder && first && text.slice(start, end) === OPENER_HOLDER.statement) {
-      exempt = { start, end };
-    } else {
-      report(m.index);
-    }
-    first = false;
-  }
-  if (!holder) return [...hits];
-  const isCall = (m) => /^\s*\(/.test(text.slice(m.index + m[0].length));
-  const body = exempt && openerHolderBody(text);
-  const inHolder = (i) => body !== null && i > body.start && i < body.end;
-  let called = false;
-  for (const m of text.matchAll(OPEN_URL_WORD_RE)) {
-    if (exempt && m.index >= exempt.start && m.index < exempt.end) continue;
-    if (exempt && isCall(m) && !called && inHolder(m.index)) {
-      called = true;
-      continue;
-    }
-    report(m.index);
-  }
-  // `export { openViewLink }` or a bound reference would hand the holder out.
-  for (const m of text.matchAll(OPEN_VIEW_LINK_WORD_RE))
-    if (!isCall(m)) report(m.index);
+  for (const m of text.matchAll(OPENER_TOKEN_RE))
+    hits.add(lineAt(fileView.starts, at[m.index]));
   return [...hits];
 };
 
 /** Scanner: OPEN_EXTERNAL_URL exports `openExternalUrl` and nothing else, so it
- *  can't hand the raw binding to a file the token scan would read as clean. */
-const openExternalUrlShape = (fileView) => {
-  const { text, at } = cookSource(fileView.text);
+ *  can't hand the raw binding to a file the token scan would read as clean.
+ *  Reads maskNonCode's output, so string and comment text can neither supply
+ *  the declaration nor add an export; a file it can't lex throws. */
+const openExternalUrlShape = ({ source }, file) => {
+  let masked;
+  try {
+    masked = maskNonCode(source, false);
+  } catch (e) {
+    if (e instanceof ScanError)
+      throw new Error(
+        `open-external-url-present: cannot lex ${file ?? "<input>"}: ${e.message}`,
+      );
+    throw e;
+  }
   const hits = new Set();
   let found = false;
-  for (const m of text.matchAll(
-    /(?<![\p{ID_Continue}$])export(?![\p{ID_Continue}$])/gu,
+  const decl = /export\s+async\s+function\s+openExternalUrl\s*\(/y;
+  // A member named `export` (`x.export()`, `x?.export`) is no module export.
+  for (const m of masked.matchAll(
+    /(?<![\p{ID_Continue}$.])export(?![\p{ID_Continue}$])/gu,
   )) {
-    if (
-      !found &&
-      text.startsWith("export async function openExternalUrl(", m.index)
-    ) {
+    decl.lastIndex = m.index;
+    if (!found && decl.test(masked)) {
       found = true;
       continue;
     }
-    hits.add(lineAt(fileView.starts, at[m.index]));
+    hits.add(lineOf(source, m.index));
   }
   if (!found) hits.add(1);
   return [...hits];
@@ -6065,9 +6007,7 @@ export const CHECKS = [
   },
   {
     name: "raw-opener-import",
-    // The helper IS the idiom; tests mock the plugin by specifier. toast.ts's
-    // one direct opener is exempted inside the scan as OPENER_HOLDER's exact
-    // statement, not by a file-level row, which would mask a second reach there.
+    // The helper IS the idiom; tests mock the plugin by specifier.
     appliesTo: (file) =>
       file !== OPEN_EXTERNAL_URL && !file.startsWith("src/test/"),
     scan: rawOpenerImport,
@@ -6077,7 +6017,7 @@ export const CHECKS = [
       hint: `every .ts/.tsx under src/ except ${OPEN_EXTERNAL_URL} and src/test/`,
     },
     message:
-      "external links open through `openExternalUrl` (src/lib/open-external-url.ts), never the opener plugin directly: `openUrl` rejects when a link can't be opened, and the helper turns that into the shared failure toast (the reason, Copy link, Details for a long error) plus an analytics report with the link redacted, and resolves `false` instead of rejecting, so a bare call no longer fails silently. This flags every case-insensitive `plugin-opener` or `plugin:opener` in a file's comment-stripped text with escapes cooked, outside the helper and src/test/: any import form (named, aliased, default, namespace, side-effect, type-only), a re-export, `import()`, `require()`, a `vi.mock` call and the raw IPC command. The one exception is src/lib/toast.ts (OPENER_HOLDER): the helper imports it, so it can't import the helper back; its exact statement `import { openUrl } from \"@tauri-apps/plugin-opener\";`, as the file's first token, is exempted, and past that statement `openUrl` may appear there exactly once, as a call inside the body of the non-exported `async function openViewLink(` (declared once, at a statement head), so a second call, a call in any other function (an exported forwarder included), an export or a value use of it fails, `openViewLink` itself may appear only as its declaration or a call (so `export { openViewLink }` or a bound reference fails), and a widened or aliased import is no longer the exempt statement. Fails closed though harmless: a string or JSX text that only names the plugin, a lookalike package name, the Rust crate name `tauri-plugin-opener` in a string, and a type-only import. Not seen: a specifier or IPC command assembled at runtime from pieces that never spell the token, a glob whose wildcard stands for the package, and code the comment stripper blanks by mistake (a `/*` inside a multi-line template literal or JSX text blanks everything to the next `*/`; a `//` inside a regex literal or JSX text blanks the rest of its line). Pinned elsewhere: a re-export of the binding from toast.ts, by the holder rule above, and from the helper, by open-external-url-present. A site the helper genuinely can't serve takes an allowlist entry with its reason",
+      "external links open through `openExternalUrl` (src/lib/open-external-url.ts), never the opener plugin directly: `openUrl` rejects when a link can't be opened, and the helper turns that into the shared failure toast (the reason, Copy link, Details for a long error) plus an analytics report with the link redacted, and resolves `false` instead of rejecting, so a bare call no longer fails silently. This flags every case-insensitive `plugin-opener` or `plugin:opener` in a file's comment-stripped text with escapes cooked, outside the helper and src/test/, with no other exception: any import form (named, aliased, default, namespace, side-effect, type-only), a re-export, `import()`, `require()`, a `vi.mock` call and the raw IPC command. Fails closed though harmless: a string or JSX text that only names the plugin, a lookalike package name, the Rust crate name `tauri-plugin-opener` in a string, and a type-only import. Not seen: a specifier or IPC command assembled at runtime from pieces that never spell the token, a glob whose wildcard stands for the package, the helper handing out the raw opener as a property of its export (`openExternalUrl.raw = openUrl`, which open-external-url-present doesn't read either), and code the comment stripper blanks by mistake (a `/*` inside a multi-line template literal or JSX text blanks everything to the next `*/`; a `//` inside a regex literal or JSX text blanks the rest of its line). Pinned elsewhere: a re-export of the binding from the helper, by open-external-url-present. A site the helper genuinely can't serve takes an allowlist entry with its reason",
   },
   {
     name: "open-external-url-present",
@@ -6089,7 +6029,7 @@ export const CHECKS = [
     allowlist: [],
     expectScanned: { exactly: 1, hint: OPEN_EXTERNAL_URL },
     message:
-      "src/lib/open-external-url.ts is the one module allowed to import the opener plugin, and it exports `export async function openExternalUrl(` and nothing else: any other export there (a re-export of `openUrl`, `export *`, a const bound to it) would hand the raw opener to a file raw-opener-import reads as clean, and line 1 fails when that export is missing or renamed. If the helper moved, re-point OPEN_EXTERNAL_URL, because raw-opener-import exempts it by path",
+      "src/lib/open-external-url.ts is the one module allowed to import the opener plugin, and it exports `export async function openExternalUrl(` and nothing else: any other export there (a re-export of `openUrl`, `export *`, a const bound to it) would hand the raw opener to a file raw-opener-import reads as clean, and line 1 fails when that export is missing or renamed. The scan reads code only, so a string or comment can neither supply that declaration nor add an export, and a file it can't lex stops the run. If the helper moved, re-point OPEN_EXTERNAL_URL, because raw-opener-import exempts it by path",
   },
   {
     name: "hand-rolled-info-strip",

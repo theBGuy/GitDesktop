@@ -74,6 +74,6 @@ export function trackCaughtError(error: unknown, fatal: boolean): void {
 
 /** Report a link that failed to open, with the link itself redacted. */
 export function trackOpenLinkFailure(error: unknown, url: string | URL): void {
-  const href = typeof url === "string" ? url : url.href;
+  const href = String(url);
   trackCaughtError(redactOpenedUrl(error, href), false);
 }

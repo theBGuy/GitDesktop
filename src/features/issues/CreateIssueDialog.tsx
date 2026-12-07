@@ -466,7 +466,9 @@ export function CreateIssueDialog({
             headings,
             description:
               [originNote, warning].filter(Boolean).join(" · ") || undefined,
-            view: url ? { url, label: forgeViewLabel } : undefined,
+            view: url
+              ? { url, label: forgeViewLabel, open: openExternalUrl }
+              : undefined,
             duration: 10000,
           });
           // The issue EXISTS whatever the links did, so it still opens — the same

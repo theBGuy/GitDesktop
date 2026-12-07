@@ -313,7 +313,7 @@ export function PromoteLocalIssueDialog({
       toastComposedError({
         title: `Created issue #${number}${away}, but ${failedStep} failed: ${presentError(e).summary}`,
         errors: [e],
-        view: { url, label: forgeViewLabel },
+        view: { url, label: forgeViewLabel, open: openExternalUrl },
         duration: 10000,
       });
     }
@@ -370,7 +370,7 @@ export function PromoteLocalIssueDialog({
       toastComposedError({
         title: `Created ${key}${away}, but ${failedStep} failed: ${presentError(e).summary}`,
         errors: [e],
-        view: { url, label: JIRA_VIEW_LABEL },
+        view: { url, label: JIRA_VIEW_LABEL, open: openExternalUrl },
         duration: 10000,
       });
     }

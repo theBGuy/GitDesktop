@@ -1,8 +1,9 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { trackCaughtError, trackOpenLinkFailure } from "@/lib/analytics";
 import { copyText } from "@/lib/clipboard";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useErrorDialog } from "@/lib/stores/error-dialog";
 import {
   OPEN_LINK_FAILED,
@@ -71,15 +72,13 @@ describe("toastOpenLinkFailed", () => {
   });
 
   it("Copy link copies the string as passed", () => {
-    toastOpenLinkFailed(REFUSAL, "ftp://example.com/file.zip");
+    // URL parsing would add a trailing slash to this one.
+    toastOpenLinkFailed(REFUSAL, "https://example.com");
     const { action } = failureToast()[1];
     expect(action?.label).toBe("Copy link");
     action?.onClick();
     expect(copyText).toHaveBeenCalledTimes(1);
-    expect(copyText).toHaveBeenCalledWith(
-      "ftp://example.com/file.zip",
-      "Link copied",
-    );
+    expect(copyText).toHaveBeenCalledWith("https://example.com", "Link copied");
   });
 
   it("Copy link copies a URL's href", () => {
@@ -130,25 +129,48 @@ describe("toastOpenLinkFailed", () => {
 });
 
 describe("toastComposedError's View action", () => {
-  function clickView() {
+  const unhandled = vi.fn();
+  beforeEach(() => {
+    unhandled.mockReset();
+    process.on("unhandledRejection", unhandled);
+  });
+  afterEach(() => {
+    process.off("unhandledRejection", unhandled);
+  });
+
+  function clickView(open: (url: string) => unknown) {
     toastComposedError({
       title: "Created the pull request, but labeling it failed",
       errors: [new Error("label refused")],
-      view: { url: VIEW_URL },
+      view: { url: VIEW_URL, open },
     });
     const opts = vi.mocked(toast.error).mock.calls[0][1] as ToastOptions;
     expect(opts.action?.label).toBe("View");
     opts.action?.onClick();
   }
 
-  it("raises the failure toast and then reports when the open fails", async () => {
+  /** A macrotask turn, so a rejection nobody handled has been reported. */
+  const settled = () => new Promise((r) => setTimeout(r, 0));
+
+  it("hands the link to the caller's opener and reaches no opener itself", () => {
+    const open = vi.fn();
+    clickView(open);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledWith(VIEW_URL);
+    expect(openUrl).not.toHaveBeenCalled();
+  });
+
+  it("with openExternalUrl, a failed open toasts, then reports, without rejecting", async () => {
     const failure =
       "Not allowed to open url https://example.com/owner/repo/pull/7";
     vi.mocked(openUrl).mockRejectedValue(failure);
-    clickView();
+    clickView(openExternalUrl);
     await vi.waitFor(() =>
       expect(trackOpenLinkFailure).toHaveBeenCalledTimes(1),
     );
+    await settled();
+    expect(unhandled).not.toHaveBeenCalled();
+    expect(openUrl).toHaveBeenCalledWith(VIEW_URL);
     expect(trackOpenLinkFailure).toHaveBeenCalledWith(failure, VIEW_URL);
     const [, opts] = failureToast();
     expect(opts.description).toBe(failure);
@@ -162,25 +184,27 @@ describe("toastComposedError's View action", () => {
     ).toBeLessThan(vi.mocked(trackOpenLinkFailure).mock.invocationCallOrder[0]);
   });
 
-  it("still raises the toast when the report throws, without rejecting", async () => {
+  it("with openExternalUrl, still toasts when the report throws, without rejecting", async () => {
     vi.mocked(openUrl).mockRejectedValue(new Error("no browser"));
     vi.mocked(trackOpenLinkFailure).mockImplementation(() => {
       throw new Error("analytics down");
     });
-    clickView();
+    clickView(openExternalUrl);
     await vi.waitFor(() =>
       expect(trackOpenLinkFailure).toHaveBeenCalledTimes(1),
     );
+    await settled();
+    expect(unhandled).not.toHaveBeenCalled();
     expect(failureToast()).toBeDefined();
     expect(failureToast(1)).toBeUndefined();
   });
 
-  it("neither toasts nor reports when the open succeeds", async () => {
+  it("with openExternalUrl, neither toasts nor reports when the open succeeds", async () => {
     vi.mocked(openUrl).mockResolvedValue(undefined);
-    clickView();
+    clickView(openExternalUrl);
     await vi.waitFor(() => expect(openUrl).toHaveBeenCalledWith(VIEW_URL));
-    await Promise.resolve();
-    await Promise.resolve();
+    await settled();
+    expect(unhandled).not.toHaveBeenCalled();
     expect(failureToast()).toBeUndefined();
     expect(trackOpenLinkFailure).not.toHaveBeenCalled();
     expect(toast.error).toHaveBeenCalledTimes(1);

@@ -5289,91 +5289,65 @@ test("raw-opener-import exempts the helper by path, and open-external-url-presen
     const mutated = `${source}\n${added}\n`;
     assert.ok(shape(mutated).includes(lastLineOf(mutated, added)), added);
   }
-  const decl = "export async function openExternalUrl(";
+  // The live spelling, so a reformatted declaration still drives the mutations.
+  const decl = source.match(
+    /export\s+async\s+function\s+openExternalUrl\s*\(/,
+  )[0];
   const renamed = source.replace(decl, "export async function openLink(");
   assert.notEqual(renamed, source);
   const hits = shape(renamed);
   assert.ok(hits.includes(1), `renamed: ${hits}`);
   assert.ok(hits.includes(lastLineOf(source, decl)), `renamed: ${hits}`);
+  // Code only: string and comment text neither adds an export nor supplies
+  // the declaration.
+  assert.deepEqual(
+    shape(`${source}\nconst note = "export";\n// export { openUrl };\n`),
+    [],
+  );
+  assert.deepEqual(shape(`${source}\nglobalThis.export?.();\n`), []);
+  const oneLine = "export async function openExternalUrl(";
+  for (const decoy of [
+    `"${oneLine}"`,
+    `\`${oneLine}\``,
+    `/* ${oneLine} */ 0`,
+  ]) {
+    const decoyed = `${renamed}\nconst decoy = ${decoy};\n`;
+    assert.ok(shape(decoyed).includes(1), `counted ${decoy}`);
+  }
+  // Any whitespace between the declaration's tokens still counts as it.
+  const wrapped = source.replace(
+    decl,
+    "export\n  async  function\topenExternalUrl (",
+  );
+  assert.notEqual(wrapped, source);
+  assert.deepEqual(shape(wrapped), []);
+  assert.deepEqual(shape(`${wrapped}\nexport { openUrl };\n`), [
+    lastLineOf(`${wrapped}\nexport { openUrl };\n`, "export { openUrl };"),
+  ]);
+  assert.throws(
+    () => shape(`${source}\nconst broken = "unterminated;\n`),
+    /open-external-url-present: cannot lex/,
+  );
 });
 
-test("raw-opener-import exempts toast.ts's one import, once, and pins its binding", () => {
+test("raw-opener-import gives toast.ts no exemption", () => {
   const check = CHECKS.find((c) => c.name === "raw-opener-import");
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const file = "src/lib/toast.ts";
   const source = readFileSync(join(root, file), "utf8");
-  const statement = 'import { openUrl } from "@tauri-apps/plugin-opener";';
-  assert.equal(source.split(statement).length, 2, "the holder statement moved");
-  const scan = (text, path = file) => check.scan(view(text), path);
-  const importLine = lastLineOf(source, statement);
-  const callLine = lastLineOf(source, "openUrl(");
-  const call = "await openUrl(url);";
-  const holderFn = "async function openViewLink(";
-  assert.equal(source.split(call).length, 2, "the holder call moved");
-  assert.equal(source.split(holderFn).length, 2, "the holder function moved");
-  const forwarder = "export function rawOpen(u: string) { return openUrl(u); }";
-  const privateFn = "async function openLater(u: string) { await openUrl(u); }";
+  const scan = (text) => check.scan(view(text), file);
+  assert.equal(check.appliesTo(file), true);
   assert.deepEqual(scan(source), []);
-  // File-pinned: the same source anywhere else reports its import.
-  assert.deepEqual(scan(source, "src/lib/other.ts"), [importLine]);
-  const mutations = {
-    "a second call": [
-      `${source}\nvoid openUrl("https://example.com");\n`,
-      'void openUrl("https://example.com");',
-    ],
-    "an export": [`${source}\nexport { openUrl };\n`, "export { openUrl };"],
-    "a widened import": [
-      source.replace(
-        statement,
-        'import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";',
-      ),
-      "revealItemInDir",
-    ],
-    "an aliased import": [
-      source.replace(
-        statement,
-        'import { openUrl as open } from "@tauri-apps/plugin-opener";',
-      ),
-      "openUrl as open",
-    ],
-    "a second identical import": [`${source}\n${statement}\n`, statement],
-    "a value use": [
-      `${source}\nconst again = openUrl;\n`,
-      "const again = openUrl;",
-    ],
-    "a dynamic import": [
-      `${source}\nvoid import("@tauri-apps/plugin-opener");\n`,
-      'void import("@tauri-apps/plugin-opener");',
-    ],
-    // The one call is allowed only inside the non-exported openViewLink.
-    "an exported forwarder": [
-      `${source.replace(call, "await rawOpen(url);")}\n${forwarder}\n`,
-      forwarder,
-    ],
-    "openViewLink exported": [
-      source.replace(holderFn, `export ${holderFn}`),
-      call,
-    ],
-    "the call in another private function": [
-      `${source.replace(call, "await openLater(url);")}\n${privateFn}\n`,
-      privateFn,
-    ],
-    "openViewLink re-exported": [
-      `${source}\nexport { openViewLink };\n`,
-      "export { openViewLink };",
-    ],
-  };
-  for (const [name, [mutated, needle]] of Object.entries(mutations)) {
-    assert.notEqual(mutated, source, name);
-    const hits = scan(mutated);
-    assert.ok(hits.includes(lastLineOf(mutated, needle)), `${name}: ${hits}`);
-  }
-  // A widened or aliased import is no longer the exempt statement, so the
-  // real call reports too.
-  for (const name of ["a widened import", "an aliased import"]) {
-    const hits = scan(mutations[name][0]);
-    assert.ok(hits.includes(importLine) && hits.includes(callLine), name);
-  }
+  // The exact statement and private opener toast.ts once held, restored as
+  // its first token: each reach reports there as anywhere else.
+  const statement = 'import { openUrl } from "@tauri-apps/plugin-opener";';
+  const holder =
+    "async function openViewLink(url: string) {\n  await openUrl(url);\n}";
+  const restored = `${statement}\n${source}\n${holder}\n`;
+  assert.deepEqual(scan(restored), [1]);
+  const dynamic = 'void import("@tauri-apps/plugin-opener");';
+  const withDynamic = `${restored}${dynamic}\n`;
+  assert.deepEqual(scan(withDynamic), [1, lastLineOf(withDynamic, dynamic)]);
 });
 
 test("raw-opener-import catches a raw reach re-added to a migrated site", () => {

@@ -456,7 +456,7 @@ export function PromoteLocalPrDialog({
       toastComposedError({
         title: `Created ${prNoun} ${prRef(provider, number)}${away}, but ${failedStep} failed: ${presentError(e).summary}`,
         errors: [e],
-        view: { url, label: forgeViewLabel },
+        view: { url, label: forgeViewLabel, open: openExternalUrl },
         duration: 10000,
       });
     } finally {
