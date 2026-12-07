@@ -1,6 +1,5 @@
 import { WarningIcon } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -27,6 +26,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { prRef } from "@/lib/pulls/pr-state";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { toastError } from "@/lib/toast";
@@ -183,7 +183,7 @@ export function ForkPrPublishGuard({
               type="button"
               title="Open the pull request in your browser"
               className="cursor-pointer underline underline-offset-3 hover:text-foreground"
-              onClick={() => match && openUrl(match.url).catch(toastError)}
+              onClick={() => match && openExternalUrl(match.url)}
             >
               PR {match ? prRef("github", match.number) : "#"} — {match?.title}
             </button>{" "}

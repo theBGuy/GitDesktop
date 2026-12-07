@@ -1,5 +1,4 @@
 import { ArrowSquareOutIcon } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -38,6 +37,7 @@ import {
   NO_CHANGES_TO_DISCARD_REASON,
   SAVING_LAST_CHANGE_REASON,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { toastError } from "@/lib/toast";
 import { useOnline } from "@/lib/use-online";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
@@ -448,7 +448,9 @@ function MoreOnGitHub({ repoPath, open }: { repoPath: string; open: boolean }) {
             <button
               type="button"
               className="flex cursor-pointer items-center gap-1 text-left text-xs text-muted-foreground transition-colors hover:text-foreground hover:underline"
-              onClick={() => openUrl(`${url}/settings/security_analysis`)}
+              onClick={() =>
+                openExternalUrl(`${url}/settings/security_analysis`)
+              }
             >
               {label}
               <ArrowSquareOutIcon className="size-3 shrink-0" />

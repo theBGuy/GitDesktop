@@ -1,5 +1,4 @@
 import { ArrowSquareOutIcon } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
 import {
   useBbEnvironments,
@@ -8,6 +7,7 @@ import {
   useBbSetPipelinesEnabled,
 } from "@/lib/git/queries";
 import type { BbEnvironment } from "@/lib/git/types";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { toastError } from "@/lib/toast";
 import {
   PipelinesConfigGate,
@@ -69,7 +69,7 @@ export function BitbucketEnvironmentsSection({
               type="button"
               className="flex shrink-0 cursor-pointer items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground hover:underline"
               onClick={() =>
-                openUrl(
+                openExternalUrl(
                   `${webUrl}/admin/addon/admin/pipelines/deployment-settings`,
                 )
               }

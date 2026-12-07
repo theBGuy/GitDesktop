@@ -1,15 +1,14 @@
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { type ReactNode, useCallback, useLayoutEffect, useRef } from "react";
 import { toast } from "sonner";
 import { normPath } from "@/lib/git/path";
 import type { ForkPrMatch } from "@/lib/git/types";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { prRef } from "@/lib/pulls/pr-state";
 import { slugFromRemoteUrl } from "@/lib/repo-lens/queries";
 import type { RecentRepo } from "@/lib/settings/api";
 import { type ConfirmRequest, useConfirm } from "@/lib/stores/confirm";
 import { landedIn } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
-import { toastError } from "@/lib/toast";
 import {
   destinationSlug,
   publishConfirmBody,
@@ -68,7 +67,7 @@ export function noticeLateForkMatch(opts: {
       description: copy.description,
       action: {
         label: LATE_FORK_MATCH_ACTION,
-        onClick: () => void openUrl(m.url).catch(toastError),
+        onClick: () => void openExternalUrl(m.url),
       },
     });
   });

@@ -1,5 +1,4 @@
 import { ArrowSquareOutIcon, NotePencilIcon } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import {
@@ -14,6 +13,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useConfirm } from "@/lib/stores/confirm";
 import { toastError } from "@/lib/toast";
 
@@ -73,7 +73,7 @@ export function PendingReviewStrip({
 
   function finishReview() {
     if (!ready) return;
-    openUrl(prUrl);
+    void openExternalUrl(prUrl);
   }
 
   async function discardReview() {

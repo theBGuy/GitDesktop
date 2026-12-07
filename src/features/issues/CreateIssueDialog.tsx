@@ -2,7 +2,6 @@ import { Popover } from "@base-ui/react/popover";
 import { KanbanIcon, SparkleIcon, TagIcon, XIcon } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useSelector } from "@tanstack/react-store";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -95,6 +94,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { cachedLensVerdict, useRemoteSlug } from "@/lib/repo-lens/queries";
 import { useAiEnabled } from "@/lib/settings/queries";
 import { originNoteFor } from "@/lib/stores/notifications";
@@ -361,7 +361,7 @@ export function CreateIssueDialog({
           ? {
               label: forgeViewLabel ?? "View",
               url,
-              onClick: () => openUrl(url),
+              onClick: () => openExternalUrl(url),
             }
           : undefined;
         const action = view && { label: view.label, onClick: view.onClick };

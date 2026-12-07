@@ -1,5 +1,4 @@
 import { ArrowSquareOutIcon, CheckIcon, CopyIcon } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
@@ -12,6 +11,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { COPY_FAILED, writeClipboard } from "@/lib/clipboard";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useErrorDialog } from "@/lib/stores/error-dialog";
 import { useRetained } from "@/lib/use-retained";
 
@@ -114,7 +114,7 @@ export function ErrorDialog() {
               variant="ghost"
               size="sm"
               className="cursor-pointer text-muted-foreground sm:mr-auto"
-              onClick={() => openUrl(link.url)}
+              onClick={() => openExternalUrl(link.url)}
             >
               <ArrowSquareOutIcon data-icon="inline-start" />
               {link.label}

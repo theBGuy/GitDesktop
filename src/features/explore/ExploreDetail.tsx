@@ -3,7 +3,6 @@ import {
   GitForkIcon,
   StarIcon,
 } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -41,6 +40,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useConfirm } from "@/lib/stores/confirm";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
@@ -327,7 +327,7 @@ function ExploreDetailBody({
           <Button
             size="sm"
             variant="ghost"
-            onClick={() => repo.webUrl && openUrl(repo.webUrl)}
+            onClick={() => repo.webUrl && openExternalUrl(repo.webUrl)}
           >
             <ArrowSquareOutIcon />
             View on {label}

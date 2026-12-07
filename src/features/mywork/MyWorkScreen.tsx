@@ -15,7 +15,6 @@ import {
   type Range,
   useVirtualizer,
 } from "@tanstack/react-virtual";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -114,6 +113,7 @@ import {
   useReviewClonesInFlight,
 } from "@/lib/local-landing/review-clones";
 import { useMenuKeyFollowUpCanceller } from "@/lib/menu-key-follow-up";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { PR_NOUN } from "@/lib/pulls/pr-state";
 import { applyRepoLens } from "@/lib/repo-lens/queries";
 import { persistRepoOwners, type RecentRepo } from "@/lib/settings/api";
@@ -488,13 +488,13 @@ function navPathOf(path: string): string {
  *  instead, and the toast says why once the browser opened: an opener that
  *  fails shows only its own error. */
 function openClonedInBrowser(item: MyWorkItem, root: string) {
-  openUrl(item.url)
-    .then(() => {
+  void openExternalUrl(item.url).then((opened) => {
+    if (opened) {
       toast.error(
         `GitDesktop couldn't confirm that the clone at ${root} is ${item.repoFullName}, so ${myWorkRef(item)} opened in your browser.`,
       );
-    })
-    .catch(toastError);
+    }
+  });
 }
 
 /** Why a row opens in the browser, after "Opens on <host> — ". */
@@ -1085,7 +1085,7 @@ export function MyWorkScreen() {
     // fork-unsupported verdict rests on the provider, which no re-read moves.
     // Every other kind takes the resolver, a cannot-land verdict re-read first.
     if (kind === "browser" || kind === "fork-unsupported" || kind === "clone") {
-      openUrl(item.url).catch(toastError);
+      void openExternalUrl(item.url);
       return;
     }
     // Claimed here, before the first await but after the browser-only arm, so a
@@ -1138,7 +1138,7 @@ export function MyWorkScreen() {
     if (landing.kind === "browser") {
       // No proven clone keeps the row a working link. A stale recents folder
       // also names its path; repair lives in the repo list.
-      openUrl(item.url).catch(toastError);
+      void openExternalUrl(item.url);
       if (landing.reason === "stale") {
         // Only a real notARepo earns the stale-path sentence — a missing CLI or
         // an IPC failure would be misdescribed by it, so it takes the generic
@@ -1205,7 +1205,7 @@ export function MyWorkScreen() {
   function openOnWeb(item: MyWorkItem) {
     bumpOpenGen();
     setPendingOpen(null);
-    openUrl(item.url).catch(toastError);
+    void openExternalUrl(item.url);
   }
 
   // Every route out of the clone dialog. A clone still running carries on and

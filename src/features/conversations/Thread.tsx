@@ -1,5 +1,4 @@
 import { DotsThreeIcon, LockIcon } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { ForgeUserAvatar } from "@/components/forge-user-avatar";
 import { Markdown } from "@/components/markdown/markdown";
@@ -25,6 +24,7 @@ import type { MinimizeReason } from "@/lib/git/api";
 import { displayLogin } from "@/lib/git/bot-login";
 import { useActiveForgeGhHost, useActiveGhHost } from "@/lib/git/host";
 import type { PrThreadOut, Reaction, RepoLabel } from "@/lib/git/types";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { CommentEditor } from "./CommentEditor";
 import { ReactionBar } from "./ReactionBar";
@@ -83,7 +83,7 @@ export function AuthorAvatar({
     <Button
       variant="ghost"
       size="icon-xs"
-      onClick={() => openUrl(`https://${host}/${login}`)}
+      onClick={() => openExternalUrl(`https://${host}/${login}`)}
       title={`@${login} on ${host}`}
       aria-label={`@${login} on ${host}`}
       className="shrink-0 rounded-full hover:opacity-80 cursor-pointer"

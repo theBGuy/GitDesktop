@@ -1,7 +1,7 @@
 import { WarningIcon } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { openExternalUrl } from "@/lib/open-external-url";
 
 export function GitMissingScreen({ onRetry }: { onRetry: () => void }) {
   return (
@@ -20,7 +20,7 @@ export function GitMissingScreen({ onRetry }: { onRetry: () => void }) {
           <Button
             variant="outline"
             className="cursor-pointer"
-            onClick={() => openUrl("https://git-scm.com/downloads")}
+            onClick={() => openExternalUrl("https://git-scm.com/downloads")}
           >
             Download Git
           </Button>

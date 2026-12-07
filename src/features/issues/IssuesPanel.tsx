@@ -6,7 +6,6 @@ import {
   KanbanIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useRef, useState } from "react";
 import { ForgeUserAvatar } from "@/components/forge-user-avatar";
 import { RelativeTime } from "@/components/relative-time";
@@ -63,6 +62,7 @@ import {
 } from "@/lib/jira/queries";
 import { formatStoryPoints, type JiraIssueInfo } from "@/lib/jira/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { openExternalUrl } from "@/lib/open-external-url";
 import {
   useLensState,
   useRemoteSlug,
@@ -72,7 +72,6 @@ import { useSettings } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { isAppError } from "@/lib/tauri/invoke";
 import { parseableDate } from "@/lib/time";
-import { toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { CreateIssueDialog } from "./CreateIssueDialog";
 import { CreateJiraIssueDialog } from "./CreateJiraIssueDialog";
@@ -738,9 +737,9 @@ export function IssuesPanel({
                     size="xs"
                     className="cursor-pointer text-muted-foreground"
                     onClick={() =>
-                      openUrl(
+                      openExternalUrl(
                         `https://${link.siteHost}/browse/${link.projectKey}`,
-                      ).catch(toastError)
+                      )
                     }
                     title={`Open ${link.projectKey} in Jira`}
                   >

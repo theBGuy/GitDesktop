@@ -5,7 +5,6 @@ import {
   FadersHorizontalIcon,
   PlusIcon,
 } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   type KeyboardEvent,
   type MouseEvent,
@@ -170,6 +169,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useLensState, useRemoteSlug } from "@/lib/repo-lens/queries";
 import type { RecentRepo } from "@/lib/settings/api";
 import { useSaveSettings, useSettings } from "@/lib/settings/queries";
@@ -4515,7 +4515,7 @@ export function ProjectsBoardPanel({
       });
       toast.success(`Converted to issue #${number}`, {
         description: url,
-        action: { label: "View", onClick: () => openUrl(url) },
+        action: { label: "View", onClick: () => openExternalUrl(url) },
       });
     } catch {
       // The mutation reported it; the card is untouched and the row is live again.

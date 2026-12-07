@@ -1,6 +1,5 @@
 import { CheckCircleIcon, LinkBreakIcon } from "@phosphor-icons/react";
 import { useQuery } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useId, useState } from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL_X_HIDDEN } from "@/components/dialog-scroll";
@@ -38,6 +37,7 @@ import {
 } from "@/lib/jira/queries";
 import type { JiraLink } from "@/lib/jira/store";
 import type { JiraAccountInfo, JiraProject } from "@/lib/jira/types";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { toastError } from "@/lib/toast";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
@@ -389,7 +389,7 @@ export function RepoJiraDialog({
                   <button
                     type="button"
                     className="cursor-pointer underline underline-offset-2"
-                    onClick={() => openUrl(ATLASSIAN_TOKEN_URL)}
+                    onClick={() => openExternalUrl(ATLASSIAN_TOKEN_URL)}
                   >
                     id.atlassian.com
                   </button>

@@ -16,7 +16,6 @@ import {
   XIcon,
 } from "@phosphor-icons/react";
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Fragment,
   type ReactNode,
@@ -280,6 +279,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import { PR_NOUN, prStateWord } from "@/lib/pulls/pr-state";
 import {
@@ -4851,7 +4851,7 @@ export function RemotePrView({
           <Button
             variant="outline"
             size="xs"
-            onClick={() => openUrl(pr.url)}
+            onClick={() => openExternalUrl(pr.url)}
             title={
               hostName
                 ? `Open this ${prNoun} on ${hostName}`

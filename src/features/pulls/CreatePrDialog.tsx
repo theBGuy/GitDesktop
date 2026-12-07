@@ -7,7 +7,6 @@ import {
 } from "@phosphor-icons/react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSelector } from "@tanstack/react-store";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   useEffect,
   useEffectEvent,
@@ -109,6 +108,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { withCrossNameGuidance } from "@/lib/pulls/cross-name-create";
 import { prRefForNoun } from "@/lib/pulls/pr-state";
 import {
@@ -573,7 +573,10 @@ export function CreatePrDialog({
             `A ${prNoun} for this branch already exists — ${prRefForNoun(prNoun, duplicate.number)}.`,
             {
               description: duplicate.url,
-              action: { label: "View", onClick: () => openUrl(duplicate.url) },
+              action: {
+                label: "View",
+                onClick: () => openExternalUrl(duplicate.url),
+              },
             },
           );
           return;
@@ -759,7 +762,7 @@ export function CreatePrDialog({
           ? ` in ${targetSlug}`
           : landedIn(repoPath).away;
         const view = url
-          ? { label: "View", url, onClick: () => openUrl(url) }
+          ? { label: "View", url, onClick: () => openExternalUrl(url) }
           : undefined;
         // Typed notes a missing number left unposted, named in the warning.
         const skipped: SkippedFollowup[] =
@@ -1833,7 +1836,7 @@ export function CreatePrDialog({
                 variant="outline"
                 size="sm"
                 className="w-full cursor-pointer"
-                onClick={() => openUrl(existingPr.url)}
+                onClick={() => openExternalUrl(existingPr.url)}
                 title={existingPr.title}
               >
                 <ArrowSquareOutIcon data-icon="inline-start" />

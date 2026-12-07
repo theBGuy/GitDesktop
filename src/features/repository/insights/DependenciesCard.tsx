@@ -1,5 +1,4 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { isUserDismissal } from "@/components/panel-portal";
@@ -18,7 +17,7 @@ import {
   cancelFrame,
   cancelTimer,
 } from "@/lib/hover-card-timing";
-import { toastError } from "@/lib/toast";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { fmt } from "./primitives";
 import { canFetchPackageInfo, usePackageInfo } from "./usePackageInfo";
 
@@ -245,7 +244,7 @@ function DependencyRow({ p }: { p: DependencyPackage }) {
    *  pointer or blur event can reach a card left open or a dwell left armed. */
   function openPackageUrl(target: string) {
     dismiss();
-    openUrl(target).catch(toastError);
+    void openExternalUrl(target);
   }
 
   return (

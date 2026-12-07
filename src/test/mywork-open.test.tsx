@@ -31,7 +31,7 @@ import { listUserWorktrees } from "@/lib/git/worktree";
 import { lensKey } from "@/lib/repo-lens/queries";
 import type { RecentRepo } from "@/lib/settings/api";
 import { useUiStore } from "@/lib/stores/ui";
-import { toastError } from "@/lib/toast";
+import { toastError, toastOpenLinkFailed } from "@/lib/toast";
 
 /** The sources every case starts from; the beforeEach restores them. */
 const DEFAULT_SOURCES = { github: true, gitlab: false, bitbucket: false };
@@ -128,6 +128,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
   toastError: vi.fn(),
+  toastOpenLinkFailed: vi.fn(),
 }));
 vi.mock("sonner", async (importOriginal) => ({
   ...(await importOriginal<typeof import("sonner")>()),
@@ -205,6 +206,7 @@ beforeEach(() => {
   opened.mockReset().mockResolvedValue(undefined);
   vi.mocked(toast.error).mockReset();
   vi.mocked(toastError).mockReset();
+  vi.mocked(toastOpenLinkFailed).mockReset();
   openPr.mockReset();
   openIssue.mockReset();
   useUiStore.setState({ view: "mywork", openPr, openIssue });
@@ -453,7 +455,7 @@ describe("My work open", () => {
     expect(opened).toHaveBeenCalledWith(remote.url);
   });
 
-  describe("F7: a browser open the OS refuses takes the generic toast once", () => {
+  describe("F7: a browser open the OS refuses takes the link failure toast once", () => {
     const refusal = new Error("the opener refused");
 
     it("when no clone is among the recents", async () => {
@@ -466,8 +468,9 @@ describe("My work open", () => {
       openNext(input);
       await advance(0);
       expect(opened).toHaveBeenCalledWith(issue.url);
-      expect(toastError).toHaveBeenCalledTimes(1);
-      expect(toastError).toHaveBeenCalledWith(refusal);
+      expect(toastOpenLinkFailed).toHaveBeenCalledTimes(1);
+      expect(toastOpenLinkFailed).toHaveBeenCalledWith(refusal, issue.url);
+      expect(toastError).not.toHaveBeenCalled();
     });
 
     it("when the folder check runs out its budget", async () => {
@@ -480,8 +483,9 @@ describe("My work open", () => {
       openNext(input);
       await advance(1500);
       expect(opened).toHaveBeenCalledWith(pr.url);
-      expect(toastError).toHaveBeenCalledTimes(1);
-      expect(toastError).toHaveBeenCalledWith(refusal);
+      expect(toastOpenLinkFailed).toHaveBeenCalledTimes(1);
+      expect(toastOpenLinkFailed).toHaveBeenCalledWith(refusal, pr.url);
+      expect(toastError).not.toHaveBeenCalled();
       expect(toast.error).not.toHaveBeenCalled();
     });
   });

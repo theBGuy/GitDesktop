@@ -44,7 +44,7 @@ import {
 import { lensKey } from "@/lib/repo-lens/queries";
 import { persistRepoOwners, type RecentRepo } from "@/lib/settings/api";
 import { registerRepoShellWarmup, useUiStore } from "@/lib/stores/ui";
-import { toastError } from "@/lib/toast";
+import { toastError, toastOpenLinkFailed } from "@/lib/toast";
 
 const data = vi.hoisted(() => ({
   items: [] as MyWorkItem[],
@@ -127,6 +127,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
   toastError: vi.fn(),
+  toastOpenLinkFailed: vi.fn(),
 }));
 vi.mock("sonner", async (importOriginal) => ({
   ...(await importOriginal<typeof import("sonner")>()),
@@ -283,6 +284,7 @@ beforeEach(() => {
   vi.mocked(toast.error).mockReset();
   vi.mocked(toast.warning).mockReset();
   vi.mocked(toastError).mockReset();
+  vi.mocked(toastOpenLinkFailed).mockReset();
   openRecorded.mockReset().mockResolvedValue(true);
 });
 
@@ -708,7 +710,12 @@ describe("Clone to review", () => {
     await startClone(input);
     await settle();
     expect(opened).toHaveBeenCalledWith(data.items[0].url);
-    expect(toastError).toHaveBeenCalledWith(failure);
+    expect(toastOpenLinkFailed).toHaveBeenCalledTimes(1);
+    expect(toastOpenLinkFailed).toHaveBeenCalledWith(
+      failure,
+      data.items[0].url,
+    );
+    expect(toastError).not.toHaveBeenCalled();
     expect(toast.error).not.toHaveBeenCalledWith(
       expect.stringContaining("opened in your browser"),
     );

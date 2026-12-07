@@ -542,6 +542,19 @@ reference).
 - Caught errors surface via `toastError` (`src/lib/toast.ts`), or `errorMessage`
   (`src/lib/tauri/invoke.ts`) where a toast is wrong (a terminal buffer) — never
   `String(e)`: `invoke` rejects a PLAIN AppError, stringified "[object Object]".
+- External links open through `openExternalUrl`
+  (`src/lib/open-external-url.ts`), never the opener plugin directly. A link
+  that can't be opened is reported to analytics with the link itself
+  redacted (`trackOpenLinkFailure`, never a bare `trackCaughtError`), raises
+  the shared failure toast (`toastOpenLinkFailed`, `src/lib/toast.ts`: the
+  reason, a Copy link button, Details for a long error) and resolves `false`;
+  the helper never rejects, so a caller reads the result only when it does
+  more after a successful open. The `raw-opener-import` guard in
+  `pnpm run checks` fails any other reach of `@tauri-apps/plugin-opener` in
+  `src` outside `src/test/`. The one exception is `toast.ts`, which the
+  helper imports: its exact import statement is exempted inside the scan,
+  and it may call `openUrl` once, inside its non-exported `openViewLink`,
+  and export neither. A test reaching a link mocks the plugin module itself.
 - A failure line rendered in place (not a toast, not a terminal buffer) shows
   `presentError(e).summary` from `@/lib/error-summary`, never a raw
   `errorMessage(e)`, which keeps the Rust error-kind lead (`invalid argument: …`)

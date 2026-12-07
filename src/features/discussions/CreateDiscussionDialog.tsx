@@ -1,5 +1,4 @@
 import { useSelector } from "@tanstack/react-store";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useEffectEvent, useRef } from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
@@ -24,6 +23,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import {
@@ -82,7 +82,7 @@ export function CreateDiscussionDialog({
             ? undefined
             : {
                 description: url,
-                action: { label: "View", onClick: () => openUrl(url) },
+                action: { label: "View", onClick: () => openExternalUrl(url) },
               },
         );
         if (draftRepoRef.current === repoPath && createHold.holds(run.gen))

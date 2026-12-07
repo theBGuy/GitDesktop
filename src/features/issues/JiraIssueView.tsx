@@ -9,7 +9,6 @@ import {
   FlagIcon,
   TagIcon,
 } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
@@ -115,6 +114,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
@@ -1571,7 +1571,7 @@ export function JiraTimeTrackingSection({
           {worklogsTotal > worklogs.length && (
             <button
               type="button"
-              onClick={() => openUrl(issueUrl)}
+              onClick={() => openExternalUrl(issueUrl)}
               className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
             >
               <ArrowSquareOutIcon className="size-3 shrink-0" />
@@ -2001,7 +2001,7 @@ export function JiraIssueView({
             variant="outline"
             size="xs"
             className="cursor-pointer"
-            onClick={() => openUrl(browseUrl)}
+            onClick={() => openExternalUrl(browseUrl)}
             title="Open this issue in Jira"
           >
             <ArrowSquareOutIcon data-icon="inline-start" />

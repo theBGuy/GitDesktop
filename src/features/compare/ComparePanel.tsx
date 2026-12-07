@@ -7,7 +7,6 @@ import {
   TagIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   type MouseEvent,
   type ReactNode,
@@ -123,6 +122,7 @@ import type { CommitSummary } from "@/lib/git/types";
 import { dispatchAction, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { OFFLINE_WRITE_REASON } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { prRefForNoun } from "@/lib/pulls/pr-state";
 import { useLensGate } from "@/lib/repo-lens/queries";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -1126,7 +1126,7 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
             variant="outline"
             size="sm"
             className="w-full cursor-pointer"
-            onClick={() => openUrl(existingPr.url)}
+            onClick={() => openExternalUrl(existingPr.url)}
             title={existingPr.title}
           >
             <ArrowSquareOutIcon data-icon="inline-start" />

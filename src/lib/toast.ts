@@ -1,6 +1,7 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
-import { COPY_FAILED, writeClipboard } from "@/lib/clipboard";
+import { trackOpenLinkFailure } from "@/lib/analytics";
+import { COPY_FAILED, copyText, writeClipboard } from "@/lib/clipboard";
 import {
   composedErrorPresentation,
   type ErrorPresentation,
@@ -85,10 +86,49 @@ export function toastComposedError(opts: {
     description,
     duration: duration ?? 8000,
     action: link
-      ? { label: link.label, onClick: () => openUrl(link.url) }
+      ? { label: link.label, onClick: () => void openViewLink(link.url) }
       : details,
     cancel: link ? details : undefined,
   });
+}
+
+export const OPEN_LINK_FAILED = "Couldn't open the link";
+
+/**
+ * The failure toast for a link that didn't open: the opener's reason, Copy link
+ * as the action, and Details in the cancel slot only for a long error (a short
+ * one's Copy would sit beside Copy link). Reports nothing to analytics.
+ */
+export function toastOpenLinkFailed(e: unknown, url: string | URL) {
+  const href = typeof url === "string" ? url : url.href;
+  const presentation = composedErrorPresentation(OPEN_LINK_FAILED, [e]);
+  toast.error(OPEN_LINK_FAILED, {
+    description: presentError(e).summary,
+    duration: 8000,
+    action: {
+      label: "Copy link",
+      onClick: () => void copyText(href, "Link copied"),
+    },
+    cancel: presentation.long ? errorToastAction(presentation) : undefined,
+  });
+}
+
+/**
+ * The one direct opener outside `openExternalUrl`: that helper imports this
+ * module, so importing it back would be a cycle. Its failure arm mirrors the
+ * helper's.
+ */
+async function openViewLink(url: string) {
+  try {
+    await openUrl(url);
+  } catch (e) {
+    toastOpenLinkFailed(e, url);
+    try {
+      trackOpenLinkFailure(e, url);
+    } catch {
+      // Analytics must never block the failure toast or make this reject.
+    }
+  }
 }
 
 /**

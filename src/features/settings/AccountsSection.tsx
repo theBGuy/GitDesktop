@@ -1,6 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useSelector } from "@tanstack/react-store";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -39,6 +38,7 @@ import {
   rateLimitResetTime,
   type SessionHealth,
 } from "@/lib/git/types";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { setBitbucketTokenExpiresAt } from "@/lib/settings/api";
 import { useSettings } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
@@ -407,7 +407,7 @@ function GitLabSignInBlock() {
             variant="outline"
             size="sm"
             className="cursor-pointer"
-            onClick={() => openUrl(GLAB_INSTALL_URL)}
+            onClick={() => openExternalUrl(GLAB_INSTALL_URL)}
           >
             Install the GitLab CLI
           </Button>
@@ -665,7 +665,7 @@ function GitLabAccount() {
           <button
             type="button"
             className="cursor-pointer underline underline-offset-2"
-            onClick={() => openUrl(GITLAB_PROJECT_TOKEN_URL)}
+            onClick={() => openExternalUrl(GITLAB_PROJECT_TOKEN_URL)}
             title="Open the GitLab project access token docs"
           >
             Create one on GitLab
@@ -969,7 +969,7 @@ function BitbucketAccount() {
             <button
               type="button"
               className="cursor-pointer underline underline-offset-2"
-              onClick={() => openUrl(ATLASSIAN_TOKEN_URL)}
+              onClick={() => openExternalUrl(ATLASSIAN_TOKEN_URL)}
               title="Open the Atlassian API tokens page"
             >
               id.atlassian.com

@@ -1,5 +1,4 @@
 import { ArrowSquareOutIcon, TerminalIcon } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { CopyIconButton } from "@/components/CopyIconButton";
@@ -22,6 +21,7 @@ import {
 import { isReconnectHostSafe, reconnectHostArg } from "@/lib/git/host";
 import { useInvalidateAfterReconnect } from "@/lib/git/queries";
 import { providerLabel, type ReconnectEvent } from "@/lib/git/types";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useSettings } from "@/lib/settings/queries";
 import { type ReconnectTarget, useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
@@ -174,7 +174,7 @@ function ReconnectFlow({
         const attempt = `${sessionIdRef.current}|${event.url}`;
         if (autoOpenedRef.current !== attempt) {
           autoOpenedRef.current = attempt;
-          openUrl(event.url).catch(toastError);
+          void openExternalUrl(event.url);
         }
       }
     } else if (event.type === "line") {
@@ -319,7 +319,7 @@ function ReconnectFlow({
             <Button
               ref={primaryRef}
               size="sm"
-              onClick={() => openUrl(phase.url).catch(toastError)}
+              onClick={() => openExternalUrl(phase.url)}
             >
               <ArrowSquareOutIcon data-icon="inline-start" />
               Open {host}

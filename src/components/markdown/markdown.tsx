@@ -1,5 +1,4 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import DOMPurify from "dompurify";
 // Static `lib/common` (~37 languages) so the common fences highlight instantly
 // with no flicker. Rarer tags trigger a one-time lazy load of the full ~192-lang
@@ -49,6 +48,7 @@ import {
   cancelFrame,
   cancelTimer,
 } from "@/lib/hover-card-timing";
+import { openExternalUrl } from "@/lib/open-external-url";
 import {
   cachedLensInputsComplete,
   cachedRepoLens,
@@ -1678,7 +1678,7 @@ export function Markdown({
         // remote directly; GitHub Enterprise still round-trips through `gh`. An
         // instance served under a path prefix loses that prefix here.
         const origin = new URL(await forgeRepoUrl(repoPath)).origin;
-        await openUrl(`${origin}/${encodeURIComponent(user)}`);
+        await openExternalUrl(`${origin}/${encodeURIComponent(user)}`);
       } catch (e) {
         toastError(e);
       } finally {
@@ -1730,7 +1730,7 @@ export function Markdown({
         const details = await queryClient.fetchQuery(
           issueDetailsOptions(repoPath, number, lens),
         );
-        await openUrl(details.url);
+        await openExternalUrl(details.url);
       } catch (e) {
         toastError(e);
       } finally {
@@ -1769,7 +1769,7 @@ export function Markdown({
       )
         return;
       if (!cachedLensInputsComplete(queryClient, repoPath)) {
-        await openUrl(issue.url);
+        await openExternalUrl(issue.url);
         return;
       }
       if (isPullRefUrl(issue.url)) openPr();
@@ -1807,7 +1807,7 @@ export function Markdown({
         (resolved.protocol === "http:" || resolved.protocol === "https:") &&
         resolved.origin === new URL(base).origin
       ) {
-        await openUrl(resolved);
+        await openExternalUrl(resolved);
       }
     } catch (e) {
       toastError(e);
@@ -1872,10 +1872,7 @@ export function Markdown({
     // The system browser takes focus from here, so a card that is open (or one
     // frame from opening) would hang over an app the user has left.
     closeCardNow();
-    // Both branches surface their own failure: a scheme-only href like `https:`
-    // classifies external and the Rust side rejects it, which would otherwise
-    // reach only the global unhandled-rejection handler.
-    if (link.kind === "external") void openUrl(link.href).catch(toastError);
+    if (link.kind === "external") void openExternalUrl(link.href);
     else void openRepoFile(link.path);
   }
 

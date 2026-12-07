@@ -3,7 +3,6 @@ import {
   GitBranchIcon,
   PlusIcon,
 } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -37,6 +36,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { prPill, prRef } from "@/lib/pulls/pr-state";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
@@ -196,7 +196,7 @@ export function IssueDevelopment({
             <DropdownMenuItem
               className={MENU_HELD_ROW_CLASS}
               disabled={!!linkOutReason}
-              onClick={() => openUrl(issue.url)}
+              onClick={() => openExternalUrl(issue.url)}
             >
               <ArrowSquareOutIcon />
               Link a pull request or branch on GitHub…

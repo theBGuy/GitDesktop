@@ -1,5 +1,4 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { type ComponentProps, type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -41,6 +40,7 @@ import {
 } from "@/lib/git/queries";
 import { type ForgeProvider, providerLabel } from "@/lib/git/types";
 import { refuseWhileOffline } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { settingsKeys, useSettings } from "@/lib/settings/queries";
 import { toastError } from "@/lib/toast";
 import { useOnline } from "@/lib/use-online";
@@ -641,7 +641,9 @@ function LeaveForkNetworkAction({
       <Button
         variant="destructive"
         size="sm"
-        onClick={() => openUrl(`https://${ghHost}/${fullName}/settings`)}
+        onClick={() =>
+          openExternalUrl(`https://${ghHost}/${fullName}/settings`)
+        }
       >
         Leave on GitHub…
       </Button>
@@ -675,7 +677,7 @@ function LeaveForkNetworkAction({
       <Button
         variant="destructive"
         size="sm"
-        onClick={() => openUrl(`https://${bbHost}/${fullName}/admin`)}
+        onClick={() => openExternalUrl(`https://${bbHost}/${fullName}/admin`)}
       >
         Detach on Bitbucket…
       </Button>
@@ -843,7 +845,7 @@ function TransferAction({
           variant="outline"
           disabled={!isOwner || !info.webUrl}
           hint={isOwner ? undefined : OWNER_HINT}
-          onClick={() => info.webUrl && openUrl(`${info.webUrl}/admin`)}
+          onClick={() => info.webUrl && openExternalUrl(`${info.webUrl}/admin`)}
         >
           Transfer on Bitbucket…
         </DangerButton>

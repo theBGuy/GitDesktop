@@ -1,5 +1,4 @@
 import { KanbanIcon } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
@@ -36,6 +35,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useSetRepoLens } from "@/lib/repo-lens/queries";
 import { landedIn } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
@@ -256,7 +256,10 @@ export function PromoteLocalIssueDialog({
         toast.warning(title, {
           description: url || undefined,
           action: url
-            ? { label: forgeViewLabel ?? "View", onClick: () => openUrl(url) }
+            ? {
+                label: forgeViewLabel ?? "View",
+                onClick: () => openExternalUrl(url),
+              }
             : undefined,
         });
         if (stillOnThisIssue(live)) flushSync(() => onOpenChange(false));
@@ -278,7 +281,7 @@ export function PromoteLocalIssueDialog({
         description: url,
         action: {
           label: forgeViewLabel ?? "View",
-          onClick: () => openUrl(url),
+          onClick: () => openExternalUrl(url),
         },
       });
       // The promoted issue lives on the fork (origin) — force the origin lens so
@@ -349,7 +352,7 @@ export function PromoteLocalIssueDialog({
       const { live, away } = landedIn(repoPath);
       toast.success(`Created ${key}${away}`, {
         description: url,
-        action: { label: JIRA_VIEW_LABEL, onClick: () => openUrl(url) },
+        action: { label: JIRA_VIEW_LABEL, onClick: () => openExternalUrl(url) },
       });
       if (stillOnThisIssue(live)) {
         flushSync(() => onOpenChange(false));

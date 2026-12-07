@@ -11,7 +11,6 @@ import {
   XCircleIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   type Dispatch,
   type KeyboardEvent,
@@ -78,6 +77,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { PR_NOUN } from "@/lib/pulls/pr-state";
 import { useRepoLens } from "@/lib/repo-lens/queries";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -461,7 +461,9 @@ function CheckRow({
           <button
             type="button"
             data-row={rowId}
-            onClick={() => check.detailsUrl && openUrl(check.detailsUrl)}
+            onClick={() =>
+              check.detailsUrl && openExternalUrl(check.detailsUrl)
+            }
             title="Open this check"
             className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-xs"
           >
@@ -505,7 +507,9 @@ function CheckRow({
         {isActionsCheck && check.detailsUrl && (
           <button
             type="button"
-            onClick={() => check.detailsUrl && openUrl(check.detailsUrl)}
+            onClick={() =>
+              check.detailsUrl && openExternalUrl(check.detailsUrl)
+            }
             title="Open the full run"
             className="mr-2 inline-flex shrink-0 cursor-pointer items-center gap-1 text-[11px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
           >

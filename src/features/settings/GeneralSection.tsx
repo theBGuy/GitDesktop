@@ -1,12 +1,12 @@
 import { WarningIcon } from "@phosphor-icons/react";
 import { useSelector } from "@tanstack/react-store";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { PRIVACY_POLICY_URL, resetAnalyticsId } from "@/lib/analytics";
 import { useAutomations } from "@/lib/automations/queries";
 import { anyAutomationEnabled } from "@/lib/automations/types";
 import { withForm } from "@/lib/form";
+import { openExternalUrl } from "@/lib/open-external-url";
 import type { AUTO_FETCH_INTERVALS } from "@/lib/settings/api";
 import { settingsFormOpts } from "./settings-form";
 
@@ -208,7 +208,7 @@ export const GeneralSection = withForm({
             <button
               type="button"
               className="cursor-pointer text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
-              onClick={() => openUrl(PRIVACY_POLICY_URL)}
+              onClick={() => openExternalUrl(PRIVACY_POLICY_URL)}
             >
               Privacy policy
             </button>

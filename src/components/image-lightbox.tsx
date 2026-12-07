@@ -8,7 +8,6 @@ import {
   MagnifyingGlassPlusIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { type KeyboardEvent, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -18,7 +17,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { clipTitleFromText } from "@/lib/clip-title";
-import { toastError } from "@/lib/toast";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 
@@ -151,11 +150,7 @@ export function ImageLightbox({
 
   async function openInBrowser() {
     if (webUrl === null) return;
-    try {
-      await openUrl(webUrl);
-    } catch (e) {
-      toastError(e);
-    }
+    await openExternalUrl(webUrl);
   }
 
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {

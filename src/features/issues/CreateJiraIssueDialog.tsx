@@ -1,6 +1,5 @@
 import { SparkleIcon, XIcon } from "@phosphor-icons/react";
 import { useSelector } from "@tanstack/react-store";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   useEffect,
   useEffectEvent,
@@ -48,6 +47,7 @@ import {
   AI_DRAFT_PENDING_REASON,
   pendingWriteReason,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useAiEnabled } from "@/lib/settings/queries";
 import { originNoteFor } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
@@ -146,7 +146,7 @@ export function CreateJiraIssueDialog({
         const stillHere = originNote === undefined;
         toast.success(`Created ${key}`, {
           description: originNote ? `${originNote} · ${url}` : url,
-          action: { label: "View", onClick: () => openUrl(url) },
+          action: { label: "View", onClick: () => openExternalUrl(url) },
         });
         // Closed whenever the form still holds THIS submit's draft — leaving an
         // already-filed draft open is a duplicate factory. The selection is a

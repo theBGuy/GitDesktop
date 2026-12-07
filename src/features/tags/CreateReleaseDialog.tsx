@@ -7,7 +7,6 @@ import {
   XIcon,
 } from "@phosphor-icons/react";
 import { useSelector } from "@tanstack/react-store";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   useEffect,
   useEffectEvent,
@@ -87,6 +86,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useAiEnabled } from "@/lib/settings/queries";
 import { originNoteFor } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
@@ -290,7 +290,7 @@ export function CreateReleaseDialog({
           action:
             url === ""
               ? undefined
-              : { label: "View", onClick: () => openUrl(url) },
+              : { label: "View", onClick: () => openExternalUrl(url) },
         });
         // Closed whenever the form still holds THIS submit's draft — leaving an
         // already-released draft open is a duplicate factory. Adopting the tag

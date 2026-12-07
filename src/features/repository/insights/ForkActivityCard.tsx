@@ -3,7 +3,6 @@ import {
   LockSimpleIcon,
   StarIcon,
 } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { Fragment, useLayoutEffect, useRef, useState } from "react";
 import { RelativeTime } from "@/components/relative-time";
 import { Button } from "@/components/ui/button";
@@ -22,6 +21,7 @@ import {
   type ForgeProvider,
   providerLabel,
 } from "@/lib/git/types";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
 import { Empty, fmt } from "./primitives";
@@ -255,7 +255,7 @@ function ForkRow({
             type="button"
             className="min-w-0 cursor-pointer truncate text-left hover:underline focus-visible:underline focus-visible:outline-none"
             onMouseEnter={clipTitleFromText}
-            onClick={() => openUrl(entry.webUrl).catch(toastError)}
+            onClick={() => openExternalUrl(entry.webUrl)}
           >
             {entry.fullName}
           </button>
@@ -294,7 +294,7 @@ export function ForkActivityCard({
     try {
       const url = await forgeRepoUrl(repoPath);
       if (!url) return;
-      await openUrl(`${url}${ALL_FORKS_SUFFIX[provider]}`);
+      await openExternalUrl(`${url}${ALL_FORKS_SUFFIX[provider]}`);
     } catch (e) {
       toastError(e);
     }

@@ -14,7 +14,6 @@ import {
   XCircleIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   type ReactNode,
   type Ref,
@@ -110,6 +109,7 @@ import {
 } from "@/lib/gitlab/security-findings";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { openExternalUrl } from "@/lib/open-external-url";
 import {
   type FindingsLimits,
   type SelectedFinding,
@@ -878,7 +878,7 @@ function PipelineProvenance({ data }: { data: GlFindingsOut }) {
         <Button
           variant="outline"
           size="sm"
-          onClick={() => openUrl(pipeline.webUrl)}
+          onClick={() => openExternalUrl(pipeline.webUrl)}
         >
           <ArrowSquareOutIcon data-icon="inline-start" />
           View pipeline
@@ -922,7 +922,7 @@ function GlNoPipelineCard({
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => openUrl(setupUrl)}
+                onClick={() => openExternalUrl(setupUrl)}
               >
                 <GearSixIcon data-icon="inline-start" />
                 Open scanning setup on GitLab
@@ -1670,7 +1670,7 @@ function BbCommitProvenance({
         {commitUrl ? (
           <button
             type="button"
-            onClick={() => openUrl(commitUrl)}
+            onClick={() => openExternalUrl(commitUrl)}
             className="cursor-pointer font-mono hover:underline"
           >
             {sha.slice(0, 7)}
@@ -1914,7 +1914,7 @@ function BbReportSectionView({
             // The label names only the host; the full URL is what says where
             // this actually lands, so it previews on hover.
             title={reportLink}
-            onClick={() => openUrl(reportLink)}
+            onClick={() => openExternalUrl(reportLink)}
           >
             <ArrowSquareOutIcon data-icon="inline-start" />
             {linkOutLabel(reportLink)}
@@ -2481,7 +2481,9 @@ export function FindingsPanel({
                         notConfiguredMessage="This pipeline didn't publish any scanning reports — most likely scanning isn't set up yet."
                         onRetry={cardRetry(gl)}
                         onSetup={
-                          glSetupUrl ? () => openUrl(glSetupUrl) : undefined
+                          glSetupUrl
+                            ? () => openExternalUrl(glSetupUrl)
+                            : undefined
                         }
                       />
                     ) : (
@@ -2504,7 +2506,9 @@ export function FindingsPanel({
                           loading={gl.isFetching || glMore.growing}
                           onRetry={cardRetry(gl)}
                           onSetup={
-                            glSetupUrl ? () => openUrl(glSetupUrl) : undefined
+                            glSetupUrl
+                              ? () => openExternalUrl(glSetupUrl)
+                              : undefined
                           }
                         >
                           <GlSecureRows
@@ -2533,7 +2537,9 @@ export function FindingsPanel({
                           loading={gl.isFetching || glMore.growing}
                           onRetry={cardRetry(gl)}
                           onSetup={
-                            glSetupUrl ? () => openUrl(glSetupUrl) : undefined
+                            glSetupUrl
+                              ? () => openExternalUrl(glSetupUrl)
+                              : undefined
                           }
                         >
                           <GlSecureRows
@@ -2562,7 +2568,9 @@ export function FindingsPanel({
                           loading={gl.isFetching || glMore.growing}
                           onRetry={cardRetry(gl)}
                           onSetup={
-                            glSetupUrl ? () => openUrl(glSetupUrl) : undefined
+                            glSetupUrl
+                              ? () => openExternalUrl(glSetupUrl)
+                              : undefined
                           }
                         >
                           <GlQualityRows
