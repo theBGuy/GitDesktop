@@ -1,3 +1,4 @@
-- Removing a submodule with **Also delete cached repository data** ticked now says
-  when it can't tell where that data is, for example for a submodule Git couldn't
-  read, and names the place when the submodule's folder records one.
+- Removing a submodule with **Also delete cached repository data** ticked can now
+  name where its data stays, for example for a linked worktree Git couldn't read,
+  and says when Remove can't tell whether any is left, for example for a submodule
+  that was never initialized.
