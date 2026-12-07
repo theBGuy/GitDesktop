@@ -131,6 +131,7 @@ const tab = (n: number): RepoTabEntry => ({
 const A = tab(1);
 const B = tab(2);
 const C = tab(3);
+const D = tab(4);
 
 // validateRepo's Windows spelling of the main checkout, and git's.
 const DEMO_ID = "C:/repos/demo/.git";
@@ -499,17 +500,54 @@ describe("addRepoTab", () => {
   });
 });
 
-describe("timing and merging", () => {
-  it("lands two mutations issued together, in call order", async () => {
+describe("tabInstanceListed", () => {
+  it("stays true for its tab while listed, moved or re-pointed, and is false for an identity no tab has", async () => {
     seed([A, B, C]);
     const store = await fresh();
     await store.loadRepoTabs();
+    const a = store.tabInstanceListed(A.identity);
+    const b = store.tabInstanceListed(B.identity);
+    expect(store.tabInstanceListed("C:/nope/.git")()).toBe(false);
+    expect(a()).toBe(true);
+    store.moveRepoTab(A.identity, 2);
+    expect(store.getRepoTabs().map((t) => t.identity)).toEqual([
+      B.identity,
+      C.identity,
+      A.identity,
+    ]);
+    expect(a()).toBe(true);
+    expect(store.retargetRepoTab(B.identity, tab(4))).toBe(true);
+    expect(b()).toBe(true);
+  });
+
+  it("is false once its tab closes, also after the repository is added again", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const a = store.tabInstanceListed(A.identity);
     store.closeRepoTab(A.identity);
-    store.moveRepoTab(C.identity, 0);
-    expect(store.getRepoTabs()).toEqual([C, B]);
+    expect(a()).toBe(false);
+    await store.addRepoTab({ path: A.path, name: A.name });
+    expect(store.getRepoTabs().map((t) => t.identity)).toEqual([
+      B.identity,
+      A.identity,
+    ]);
+    expect(a()).toBe(false);
+    expect(store.tabInstanceListed(A.identity)()).toBe(true);
+  });
+});
+
+describe("timing and merging", () => {
+  it("lands two mutations issued together, in call order", async () => {
+    seed([A, B, C, D]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    store.closeRepoTab(A.identity);
+    store.moveRepoTab(D.identity, 1);
+    expect(store.getRepoTabs()).toEqual([B, D, C]);
     await vi.waitFor(() => expect(h.saves).toBe(2));
-    expect(diskTabs()).toEqual([C, B]);
-    expect(store.getRepoTabs()).toEqual([C, B]);
+    expect(diskTabs()).toEqual([B, D, C]);
+    expect(store.getRepoTabs()).toEqual([B, D, C]);
   });
 
   it("lands both of two adds issued together, in the order their lookups finish", async () => {
@@ -667,6 +705,110 @@ describe("failed writes", () => {
     store.onRepoTabsChange(listener)();
     await store.loadRepoTabs();
     expect(listener).not.toHaveBeenCalled();
+  });
+});
+
+describe("the tab writes answer their save", () => {
+  const WRITES: [string, (store: Store) => Promise<unknown>][] = [
+    ["a close", (store) => store.closeRepoTab(A.identity)],
+    ["Close other tabs", (store) => store.closeOtherRepoTabs(A.identity)],
+    ["a move", (store) => store.moveRepoTab(B.identity, 0)],
+    ["a close by folder", (store) => store.closeRepoTabAt(A.path)],
+  ];
+
+  it.each(WRITES)(
+    "%s answers a failed save's error, never rejecting, and is taken back",
+    async (_name, write) => {
+      seed([A, B]);
+      h.failSave = true;
+      const warn = vi
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      const store = await fresh();
+      await store.loadRepoTabs();
+      const answer = await write(store);
+      expect(answer).toEqual({ error: new Error("disk full") });
+      expect(warn).toHaveBeenCalledOnce();
+      expect(store.getRepoTabs()).toEqual([A, B]);
+      expect(diskTabs()).toEqual([A, B]);
+    },
+  );
+
+  it.each(WRITES)("%s answers null once saved", async (_name, write) => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    await expect(write(store)).resolves.toBeNull();
+    expect(h.saves).toBe(1);
+  });
+
+  it.each([
+    ["a close", (store: Store) => store.closeRepoTab(C.identity)],
+    [
+      "Close other tabs",
+      (store: Store) => store.closeOtherRepoTabs(C.identity),
+    ],
+    ["a move", (store: Store) => store.moveRepoTab(A.identity, 0)],
+  ])(
+    "%s that changes nothing answers null and takes no lock",
+    async (_name, write) => {
+      seed([A, B]);
+      const store = await fresh();
+      await store.loadRepoTabs();
+      await expect(write(store)).resolves.toBeNull();
+      expect(h.locks).toBe(0);
+    },
+  );
+
+  it("a close by folder before the load lands closes that folder's tab on disk", async () => {
+    seed([A, B]);
+    const gate = gated();
+    const store = await fresh();
+    const loading = store.loadRepoTabs();
+    expect(store.getRepoTabs()).toEqual([]);
+    const closing = store.closeRepoTabAt("c:\\REPOS\\r1");
+    gate.release();
+    await loading;
+    await expect(closing).resolves.toBeNull();
+    expect(diskTabs()).toEqual([B]);
+    expect(store.getRepoTabs()).toEqual([B]);
+  });
+
+  it("a close by folder no tab has saves nothing", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await expect(store.closeRepoTabAt("C:/repos/r9")).resolves.toBeNull();
+    expect(h.saves).toBe(0);
+    expect(diskTabs()).toEqual([A, B]);
+  });
+});
+
+describe("repoTabsRead", () => {
+  it("is false before the load, through a failed load and past its bound", async () => {
+    vi.useFakeTimers();
+    seed([A]);
+    h.failLoads = 1;
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const gate = gated();
+    const store = await fresh();
+    expect(store.repoTabsRead()).toBe(false);
+    const load = store.loadRepoTabs();
+    await vi.advanceTimersByTimeAsync(store.REPO_TABS_LOAD_BOUND_MS);
+    // The read is still held: the bound settles the signal, not the read.
+    expect(store.repoTabsLoadSettled()).toBe(true);
+    expect(store.repoTabsRead()).toBe(false);
+    gate.release();
+    await load;
+    expect(store.repoTabsRead()).toBe(false);
+    await store.loadRepoTabs();
+    expect(store.repoTabsRead()).toBe(true);
+  });
+
+  it("turns true on a write that saved, with no load read", async () => {
+    seed([A]);
+    const store = await fresh();
+    await store.closeRepoTabAt(A.path);
+    expect(store.repoTabsRead()).toBe(true);
   });
 });
 

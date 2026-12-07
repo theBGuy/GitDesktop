@@ -18,6 +18,8 @@ export type Landing =
   | { kind: "item-left"; id: string }
   /** Land on a tab after a move, a drop or Close other tabs. */
   | { kind: "tab"; id: string }
+  /** Land on a tab moved from its row menu, which may have folded it. */
+  | { kind: "moved"; id: string }
   /** A tab left the list. */
   | { kind: "closed"; closing: string; before: readonly string[] }
   /** A tab closed from its row menu. */
@@ -39,8 +41,9 @@ export interface LandingQueue {
    *  a frame after a drop's commit (a drop has no menu). A row menu's Close tab holds
    *  once its tab left the list, with focus already lost to the unmounted menu row. The
    *  returned function releases it into the queue; it does nothing once the move lost
-   *  the slot. `anywhere`: the move acts from wherever focus is (a reopened menu, whose
-   *  focus return cannot be trusted). */
+   *  the slot. `anywhere`: the move acts from wherever focus is (a reopened menu, or
+   *  one opened with focus on its own tab, whose action may remove that element:
+   *  Base UI's focus return cannot be trusted there). */
   hold: (move: Landing, anywhere?: boolean) => () => void;
   /** Drops whatever holds the slot, focusing nothing. */
   drop: () => void;
@@ -70,6 +73,7 @@ const ORIGIN: Record<Landing["kind"], (nav: HTMLElement | null) => boolean> = {
   "keep-return": inRow,
   "item-left": never,
   tab: inRow,
+  moved: inRow,
   "menu-closed": inRow,
   closed: never,
 };
@@ -117,6 +121,15 @@ const LAND: Derivations = {
   },
   // A folded tab has no item, so this lands nowhere.
   tab: (move, env) => stripItem(env.nav(), move.id)?.focus(),
+  // A move can fold the tab: its focus then goes to "N more", which lists it.
+  moved: (move, env) => {
+    const nav = env.nav();
+    if (nav === null) return;
+    const target =
+      stripItem(nav, move.id) ??
+      (env.listed(move.id) ? stripItem(nav, "more") : null);
+    target?.focus();
+  },
   "menu-closed": (move, env) => {
     const nav = env.nav();
     if (nav === null || !nav.isConnected) return;

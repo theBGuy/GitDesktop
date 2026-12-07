@@ -7,6 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { toast } from "sonner";
 import {
   afterAll,
   afterEach,
@@ -16,6 +17,11 @@ import {
   it,
   vi,
 } from "vitest";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { RepoTabStrip } from "@/features/repo-tabs/RepoTabStrip";
 import {
   CLOSE_OTHER_TABS,
@@ -28,6 +34,7 @@ import {
   MOVE_RIGHT_LAST,
   moreTabsLabel,
   moreTabsText,
+  TAB_CHANGE_NOT_SAVED,
   TAB_STRIP_LABEL,
 } from "@/features/repo-tabs/strings";
 import { stripItem } from "@/features/repo-tabs/strip-focus";
@@ -114,25 +121,32 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
 vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/repo-tabs/store")>()),
   getRepoTabs: () => h.tabs,
+  tabInstanceListed: (id: string) => {
+    const t = h.tabs.find((x) => x.identity === id);
+    return () => t !== undefined && h.tabs.includes(t);
+  },
   tabForPath: (path: string | null) =>
     h.tabs.find((t) => t.path === path) ?? null,
   closeRepoTab: vi.fn((identity: string) => {
     h.tabs = h.tabs.filter((t) => t.identity !== identity);
     if (h.current?.identity === identity) h.current = null;
     bump();
+    return Promise.resolve(null);
   }),
   closeOtherRepoTabs: vi.fn((identity: string) => {
     h.tabs = h.tabs.filter((t) => t.identity === identity);
     bump();
+    return Promise.resolve(null);
   }),
   moveRepoTab: vi.fn((identity: string, toIndex: number) => {
     const from = h.tabs.findIndex((t) => t.identity === identity);
     const moved = h.tabs[from];
-    if (moved === undefined) return;
+    if (moved === undefined) return Promise.resolve(null);
     const next = h.tabs.filter((_, i) => i !== from);
     next.splice(toIndex, 0, moved);
     h.tabs = next;
     bump();
+    return Promise.resolve(null);
   }),
 }));
 vi.mock("@/lib/repo-tabs/hooks", async () => {
@@ -662,6 +676,44 @@ describe("the row menu (AC-S13)", () => {
     expect(document.activeElement).toBe(item("id-3"));
   });
 
+  it("a tab moved from its menu into the overflow hands focus to N more", async () => {
+    const user = userEvent.setup();
+    unfoldingStrip();
+    act(() => item("id-2").focus());
+    await user.keyboard("{ContextMenu}");
+    await user.click(await menuItem(MOVE_RIGHT));
+    expect(moveRepoTab).toHaveBeenCalledExactlyOnceWith("id-2", 3);
+    expect(itemKeys()).toEqual([...ids(0, 1, 3), "more", "plus"]);
+    await waitFor(() => expect(document.activeElement).toBe(item("more")));
+    await settleFocus();
+    expect(document.activeElement).toBe(item("more"));
+  });
+
+  it("closing the last tab from its row menu lands on the repository picker", async () => {
+    const user = userEvent.setup();
+    const picker = document.createElement("button");
+    picker.type = "button";
+    picker.textContent = "Repo";
+    picker.dataset.repoPickerTrigger = "";
+    document.body.appendChild(picker);
+    try {
+      h.tabs = [A];
+      renderStrip();
+      act(() => item(A.identity).focus());
+      await user.keyboard("{ContextMenu}");
+      await user.click(await menuItem(CLOSE_TAB));
+      expect(closeRepoTab).toHaveBeenCalledExactlyOnceWith(A.identity);
+      expect(
+        screen.queryByRole("navigation", { name: TAB_STRIP_LABEL }),
+      ).toBeNull();
+      await waitFor(() => expect(document.activeElement).toBe(picker));
+      await settleFocus();
+      expect(document.activeElement).toBe(picker);
+    } finally {
+      picker.remove();
+    }
+  });
+
   it("a menu reopened before the last one's close completed drops that close's landing (S-17)", async () => {
     const user = userEvent.setup();
     h.tabs = [A, B, C];
@@ -707,6 +759,8 @@ describe("the row menu (AC-S13)", () => {
     await user.keyboard("{Enter>3}");
     expect(closeRepoTab).toHaveBeenCalledTimes(1);
     expect(h.open).not.toHaveBeenCalled();
+    await settleFocus();
+    expect(document.activeElement).not.toBe(item(B.identity));
     await user.keyboard("{/Enter}");
     await waitFor(() => expect(document.activeElement).toBe(item(B.identity)));
     expect(h.open).not.toHaveBeenCalled();
@@ -1138,5 +1192,181 @@ describe("a row menu reopened inside the last one's exit (D11)", () => {
     await settleFocus();
     expect(itemKeys()).toEqual([A.identity, B.identity, "keep", "plus"]);
     expect(document.activeElement).not.toBe(item(A.identity));
+  });
+});
+
+describe("a row menu whose action removes its own focused tab", () => {
+  const settleFocus = () => act(() => new Promise((r) => setTimeout(r, 50)));
+
+  // A control outside the strip that an earlier Base UI popup opened from and
+  // returned focus to: the newest element Base UI remembers once a closing
+  // menu's own return target is gone.
+  async function earlierPopup(user: ReturnType<typeof userEvent.setup>) {
+    render(
+      <Popover>
+        <PopoverTrigger>Earlier popup</PopoverTrigger>
+        <PopoverContent>
+          <button type="button">Inside</button>
+        </PopoverContent>
+      </Popover>,
+    );
+    const outside = screen.getByRole("button", { name: "Earlier popup" });
+    await user.click(outside);
+    await screen.findByRole("button", { name: "Inside" });
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Inside" })).toBeNull(),
+    );
+    await waitFor(() => expect(document.activeElement).toBe(outside));
+    return outside;
+  }
+
+  it("Close tab from the keyboard lands by the close rule, not on an earlier popup's control", async () => {
+    const user = userEvent.setup();
+    h.tabs = [A, B, C];
+    h.current = A;
+    renderStrip();
+    const outside = await earlierPopup(user);
+    act(() => item(B.identity).focus());
+    await user.keyboard("{Shift>}{F10}{/Shift}");
+    const row = await menuItem(CLOSE_TAB);
+    act(() => row.focus());
+    await user.keyboard("{Enter>}");
+    expect(closeRepoTab).toHaveBeenCalledExactlyOnceWith(B.identity);
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await settleFocus();
+    // The closed tab took the menu's return target with it.
+    expect(document.activeElement).toBe(outside);
+    await user.keyboard("{/Enter}");
+    await settleFocus();
+    expect(document.activeElement).toBe(item(C.identity));
+  });
+
+  it("a Move that folds the tab lands on N more, not on an earlier popup's control", async () => {
+    const user = userEvent.setup();
+    tabCount(5);
+    h.current = tabAt(0);
+    h.width = 400;
+    renderStrip();
+    expect(itemKeys()).toEqual([...ids(0, 1, 2), "more", "plus"]);
+    const outside = await earlierPopup(user);
+    act(() => item("id-2").focus());
+    await user.keyboard("{Shift>}{F10}{/Shift}");
+    const row = await menuItem(MOVE_RIGHT);
+    act(() => row.focus());
+    await user.keyboard("{Enter>}");
+    expect(moveRepoTab).toHaveBeenCalledExactlyOnceWith("id-2", 3);
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await settleFocus();
+    expect(itemKeys()).toEqual([...ids(0, 1, 3), "more", "plus"]);
+    expect(document.activeElement).toBe(outside);
+    await user.keyboard("{/Enter}");
+    await settleFocus();
+    expect(document.activeElement).toBe(item("more"));
+  });
+
+  it("a menu whose own focused tab leaves the list while it is open lands by the close rule, not on an earlier popup's control", async () => {
+    const user = userEvent.setup();
+    h.tabs = [A, B, C];
+    h.current = A;
+    renderStrip();
+    const outside = await earlierPopup(user);
+    act(() => item(B.identity).focus());
+    await user.keyboard("{Shift>}{F10}{/Shift}");
+    await menuItem(CLOSE_TAB);
+    set(() => {
+      h.tabs = [A, C];
+    });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await settleFocus();
+    expect(document.activeElement).not.toBe(outside);
+    expect(document.activeElement).toBe(item(C.identity));
+  });
+
+  it("a menu opened by a right-click while focus is outside the strip leaves it there after a held Enter on Close tab", async () => {
+    const user = userEvent.setup();
+    h.tabs = [A, B, C];
+    h.current = A;
+    renderStrip();
+    render(<button type="button">Outside</button>);
+    const outside = screen.getByRole("button", { name: "Outside" });
+    act(() => outside.focus());
+    fireEvent.contextMenu(item(B.identity));
+    const row = await menuItem(CLOSE_TAB);
+    // A pointer open leaves focus where it was.
+    expect(document.activeElement).toBe(outside);
+    act(() => row.focus());
+    await user.keyboard("{Enter>}");
+    expect(closeRepoTab).toHaveBeenCalledExactlyOnceWith(B.identity);
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await settleFocus();
+    await user.keyboard("{/Enter}");
+    await settleFocus();
+    expect(document.activeElement).toBe(outside);
+  });
+});
+
+describe("a failed save of a row-menu write (D7)", () => {
+  const failed = async () => ({ error: new Error("disk full") });
+  const notices = () =>
+    vi.mocked(toast.error).mock.calls.map(([title]) => title);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  beforeEach(() => {
+    vi.mocked(toast.error).mockClear();
+  });
+
+  it("a failed save of Close other tabs shows one notice", async () => {
+    const user = userEvent.setup();
+    h.tabs = [A, B, C];
+    vi.mocked(closeOtherRepoTabs).mockImplementationOnce(failed);
+    renderStrip();
+    fireEvent.contextMenu(item(B.identity));
+    await user.click(await menuItem(CLOSE_OTHER_TABS));
+    expect(closeOtherRepoTabs).toHaveBeenCalledExactlyOnceWith(B.identity);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(notices()[0]).toBe(TAB_CHANGE_NOT_SAVED);
+    await settle();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+
+  it("a failed save of a close shows one notice", async () => {
+    const user = userEvent.setup();
+    h.tabs = [A, B, C];
+    vi.mocked(closeRepoTab).mockImplementationOnce(failed);
+    renderStrip();
+    fireEvent.contextMenu(item(A.identity));
+    await user.click(await menuItem(CLOSE_TAB));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(notices()).toEqual([TAB_CHANGE_NOT_SAVED]);
+  });
+
+  it("a failed save of a move shows one notice", async () => {
+    const user = userEvent.setup();
+    h.tabs = [A, B, C];
+    vi.mocked(moveRepoTab).mockImplementationOnce(failed);
+    renderStrip();
+    fireEvent.contextMenu(item(A.identity));
+    await user.click(await menuItem(MOVE_RIGHT));
+    expect(moveRepoTab).toHaveBeenCalledExactlyOnceWith(A.identity, 1);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(notices()).toEqual([TAB_CHANGE_NOT_SAVED]);
+  });
+
+  it("a saved close, Close other tabs and move show no notice", async () => {
+    const user = userEvent.setup();
+    h.tabs = [A, B, C];
+    renderStrip();
+    fireEvent.contextMenu(item(A.identity));
+    await user.click(await menuItem(MOVE_RIGHT));
+    fireEvent.contextMenu(item(C.identity));
+    await user.click(await menuItem(CLOSE_TAB));
+    fireEvent.contextMenu(item(B.identity));
+    await user.click(await menuItem(CLOSE_OTHER_TABS));
+    expect(moveRepoTab).toHaveBeenCalledTimes(1);
+    expect(closeRepoTab).toHaveBeenCalledTimes(1);
+    expect(closeOtherRepoTabs).toHaveBeenCalledTimes(1);
+    await settle();
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });

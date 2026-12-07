@@ -31,9 +31,13 @@ import {
   subscribeAppAnnouncement,
 } from "@/lib/app-announce";
 import { clipTitle } from "@/lib/clip-title";
-import { suppressContextMenu } from "@/lib/context-menu";
+import {
+  openContextMenuFromKey,
+  suppressContextMenu,
+} from "@/lib/context-menu";
 import { normPath } from "@/lib/git/path";
 import { hasChordModifier } from "@/lib/hotkeys/binding";
+import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useReopenHint } from "@/lib/last-checkout/hint";
 import { useMenuKeyFollowUpCanceller } from "@/lib/menu-key-follow-up";
 import {
@@ -42,12 +46,11 @@ import {
   useRepoTabs,
 } from "@/lib/repo-tabs/hooks";
 import {
-  closeOtherRepoTabs,
   getRepoTabs,
-  moveRepoTab,
   onRepoTabRetargeted,
   onRepoTabsChange,
   type RepoTabEntry,
+  tabForPath,
 } from "@/lib/repo-tabs/store";
 import type { RecentRepo } from "@/lib/settings/api";
 import { settingsKeys, useSettings } from "@/lib/settings/queries";
@@ -127,9 +130,6 @@ const shownName = (view: TabView) =>
 /** Row items that are not tabs. */
 const ROW_CONTROLS = new Set(["more", "keep", "plus"]);
 
-/** How far into the tab the keyboard-opened row menu anchors, px. */
-const MENU_KEY_ANCHOR_INSET_PX = 12;
-
 const repoKey = (path: string | null) =>
   path === null ? null : normPath(path);
 
@@ -144,22 +144,6 @@ function stripLandingQueue(
     column: () => column.current,
     listed: (id) => getRepoTabs().some((t) => t.identity === id),
   });
-}
-
-/** Opens the row menu from the keyboard through a `contextmenu` event: Base UI
- *  anchors the popup from one (or from a touch long-press, which a keyboard has
- *  no way to send), and the row reads its tab off the event's target. */
-function openRowMenuAt(target: Element): void {
-  const box = target.getBoundingClientRect();
-  target.dispatchEvent(
-    new MouseEvent("contextmenu", {
-      bubbles: true,
-      cancelable: true,
-      button: 2,
-      clientX: Math.round(box.left + MENU_KEY_ANCHOR_INSET_PX),
-      clientY: Math.round(box.top + box.height / 2),
-    }),
-  );
 }
 
 /** Base UI 1.9.0's close reasons for a user's dismissal of a menu
@@ -391,7 +375,7 @@ function TabRow({
   const { label, worktreeName, pickerCurrentPath } = useOpenRepoLabel();
   const { opening, missing, cellKey } = useTabOpenState();
   const openTab = useOpenTab();
-  const { keepOpenRepo, closeTab } = useTabCommands();
+  const { keepOpenRepo, closeTab, closeOtherTabs, moveTab } = useTabCommands();
   const views = tabViews(tabs, recents);
   // The item last focused; the roving Tab stop follows it while it exists.
   const [cursor, setCursor] = useState<string | null>(null);
@@ -472,6 +456,10 @@ function TabRow({
   // points at an element from the first open, so its follow-ups land on its own
   // tab from wherever focus is, and a plain dismissal holds one too.
   const reopened = useRef(false);
+  // Focus sat on the open menu's own tab: a close or fold removes that element,
+  // and Base UI can then return focus to an older popup's control, often outside
+  // the row, so the menu's close and move follow-ups land from wherever focus is.
+  const ownTabFocused = useRef(false);
 
   // One landing per commit: every offer is computed (each keeps its own
   // bookkeeping), then the first the queue accepts wins, in this order. The
@@ -593,7 +581,7 @@ function TabRow({
         // closes, and focus then lands by the close rule.
         followUp.current = landings.hold(
           { kind: "menu-closed", closing: menuTab, before: lastOrder.current },
-          reopened.current,
+          reopened.current || ownTabFocused.current,
         );
       // Re-pointed: Base UI returns focus to the kept cell when it had it. A
       // reopened menu's return points at the first open's element, so it holds.
@@ -609,7 +597,7 @@ function TabRow({
     order,
     onDrop: (identity, toIndex) => {
       followUp.current = landings.hold({ kind: "tab", id: identity });
-      moveRepoTab(identity, toIndex);
+      moveTab(identity, toIndex);
     },
   });
   const dragFrom = drag === null ? -1 : order.indexOf(drag.identity);
@@ -618,6 +606,52 @@ function TabRow({
     if (order[drag.to] !== identity) return null;
     return drag.to < dragFrom ? "left" : "right";
   };
+
+  // The + trigger and its palette action open the picker the same way.
+  const openPlus = () => {
+    // Opening a popup makes any pending landing stale.
+    landings.drop();
+    setPlusAt({ repoPath: useUiStore.getState().repoPath, opening: {} });
+  };
+
+  // The palette's tab writes act on the open repository's tab, enabled by the
+  // row menu's rules for it; each run reads the tab and the list again, since
+  // the palette dispatches after it closes.
+  const currentIndex = current === null ? -1 : order.indexOf(current.identity);
+  const liveCurrent = () => {
+    const live = getRepoTabs();
+    const tab = tabForPath(useUiStore.getState().repoPath);
+    const index =
+      tab === null ? -1 : live.findIndex((t) => t.identity === tab.identity);
+    return { tab, index, count: live.length };
+  };
+  const moveCurrent = (delta: 1 | -1) => {
+    const { tab, index, count } = liveCurrent();
+    const toIndex = index + delta;
+    if (tab === null || index === -1 || toIndex < 0 || toIndex >= count) return;
+    // A moved cell is re-inserted, which drops its focus: land it as a drop does.
+    followUp.current = landings.hold({ kind: "tab", id: tab.identity });
+    moveTab(tab.identity, toIndex);
+  };
+  useHotkeyAction("open-repo-in-new-tab", openPlus);
+  useHotkeyAction(
+    "close-other-repo-tabs",
+    () => {
+      const { tab, count } = liveCurrent();
+      if (tab !== null && count > 1) closeOtherTabs(tab.identity);
+    },
+    current !== null && order.length > 1,
+  );
+  useHotkeyAction(
+    "move-repo-tab-left",
+    () => moveCurrent(-1),
+    currentIndex > 0,
+  );
+  useHotkeyAction(
+    "move-repo-tab-right",
+    () => moveCurrent(1),
+    currentIndex !== -1 && currentIndex < order.length - 1,
+  );
 
   const keep = async () => {
     const pressedAt = useUiStore.getState().repoPath;
@@ -653,13 +687,14 @@ function TabRow({
     if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
       // Only a tab has a menu; elsewhere in the row the key opens nothing.
       e.preventDefault();
+      // The row reads its tab off the event's target.
       if (cellOf(e.target) !== null && e.target instanceof Element) {
-        openRowMenuAt(e.target);
+        openContextMenuFromKey(e.target);
         if (e.key === "ContextMenu") armMenuKeyFollowUp();
       }
       return;
     }
-    if (e.key === "Delete") {
+    if (e.key === "Delete" || e.key === "Backspace") {
       const identity = cellOf(e.target);
       if (identity === null || e.repeat) return;
       e.preventDefault();
@@ -775,6 +810,7 @@ function TabRow({
           followUp.current = null;
           menuClose.current = null;
           reopened.current = menuUp.current;
+          ownTabFocused.current = cellOf(document.activeElement) === identity;
           menuUp.current = true;
           setMenuTab(identity);
           setMenuOpen(true);
@@ -820,7 +856,7 @@ function TabRow({
                 menuClose.current = {
                   closing: menuTab,
                   before: order,
-                  anywhere: reopened.current,
+                  anywhere: reopened.current || ownTabFocused.current,
                 };
                 closeTab(menuTab);
               }}
@@ -829,14 +865,14 @@ function TabRow({
                   { kind: "tab", id: menuTab },
                   reopened.current,
                 );
-                closeOtherRepoTabs(menuTab);
+                closeOtherTabs(menuTab);
               }}
               onMove={(toIndex) => {
                 followUp.current = landings.hold(
-                  { kind: "tab", id: menuTab },
-                  reopened.current,
+                  { kind: "moved", id: menuTab },
+                  reopened.current || ownTabFocused.current,
                 );
-                moveRepoTab(menuTab, toIndex);
+                moveTab(menuTab, toIndex);
               }}
             />
           )}
@@ -870,13 +906,8 @@ function TabRow({
       <Popover.Root
         open={plusOpen}
         onOpenChange={(open) => {
-          // Opening a popup makes any pending landing stale.
-          if (open) landings.drop();
-          setPlusAt(
-            open
-              ? { repoPath: useUiStore.getState().repoPath, opening: {} }
-              : null,
-          );
+          if (open) openPlus();
+          else setPlusAt(null);
         }}
       >
         <Popover.Trigger

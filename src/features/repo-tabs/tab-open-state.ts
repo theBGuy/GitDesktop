@@ -1,10 +1,12 @@
 import { useSyncExternalStore } from "react";
 import { normPath } from "@/lib/git/path";
 import { useRepoTabs } from "@/lib/repo-tabs/hooks";
+import { onRepoTabsChange } from "@/lib/repo-tabs/store";
+import { useUiStore } from "@/lib/stores/ui";
 
 // Session-only marks of the tab picks: which tab is opening (one slot, the
 // newest press) and which tabs' folders went missing, plus the strip's cell
-// keys. Nothing here persists.
+// keys. Nothing here persists, and nothing runs at import.
 
 type Phase = "opening" | "landing";
 interface OpeningSlot {
@@ -22,9 +24,14 @@ export interface PickTarget {
   path: string;
   preferMain: boolean;
 }
+interface MissingMark {
+  path: string;
+  /** The marked tab instance is still listed. */
+  listed: () => boolean;
+}
 interface Snapshot {
   opening: OpeningSlot | null;
-  missing: ReadonlyMap<string, string>;
+  missing: ReadonlyMap<string, MissingMark>;
   /** A re-pointed tab's cell key, moved to the identity the tab now shows, so
    *  the strip keeps that cell's node (and focus on it) across the re-point. */
   carried: ReadonlyMap<string, string>;
@@ -42,10 +49,42 @@ const emptySnapshot = (): Snapshot => ({
 
 let state: Snapshot = emptySnapshot();
 const listeners = new Set<() => void>();
+let stopMarkWatch: (() => void) | null = null;
 
 function commit(next: Snapshot): void {
   state = next;
+  syncMarkWatch();
   for (const listener of [...listeners]) listener();
+}
+
+/** Watches only while a missing mark exists: a tab-list delivery drops the
+ *  marks whose tab instance left the list, and an open landing in a marked
+ *  folder, by any route, clears that folder's mark. */
+function syncMarkWatch(): void {
+  if (state.missing.size === 0) {
+    stopMarkWatch?.();
+    stopMarkWatch = null;
+    return;
+  }
+  if (stopMarkWatch !== null) return;
+  const offTabs = onRepoTabsChange(() => {
+    dropMissing((mark) => !mark.listed());
+  });
+  const offPath = useUiStore.subscribe((s, prev) => {
+    if (s.repoPath === prev.repoPath || s.repoPath === null) return;
+    const at = normPath(s.repoPath);
+    dropMissing((mark) => normPath(mark.path) === at);
+  });
+  stopMarkWatch = () => {
+    offTabs();
+    offPath();
+  };
+}
+
+function dropMissing(drop: (mark: MissingMark) => boolean): void {
+  const missing = new Map([...state.missing].filter(([, mark]) => !drop(mark)));
+  if (missing.size === state.missing.size) return;
+  commit({ ...state, missing });
 }
 
 function subscribe(listener: () => void): () => void {
@@ -57,9 +96,16 @@ function subscribe(listener: () => void): () => void {
 
 const getSnapshot = () => state;
 
-/** The tab named by the open slot, read outside render. */
+/** A pick stands while it is landing (its route's own open has already moved
+ *  the epoch, so its claim reads false there) or while its claim holds. */
+function pickStands(opening: OpeningSlot): boolean {
+  return opening.phase === "landing" || opening.stillCurrent();
+}
+
+/** The tab of the slot's pick while it stands, read outside render. */
 export function openingIdentity(): string | null {
-  return state.opening?.identity ?? null;
+  const opening = state.opening;
+  return opening !== null && pickStands(opening) ? opening.identity : null;
 }
 
 /** Hands the slot to a new press; returns the press's token. */
@@ -76,8 +122,8 @@ export function beginOpening(
   return token;
 }
 
-/** Whether a press repeats the pick in the slot, in either phase: a tab press
- *  of the slot's tab, or a row pick of that tab with the same route path and
+/** Whether a press repeats the pick in the slot while it stands: a tab press of
+ *  the slot's tab, or a row pick of that tab with the same route path and
  *  `preferMain`. Any other row pick of the repository is a new request. */
 export function repeatsOpening(
   identity: string,
@@ -85,7 +131,7 @@ export function repeatsOpening(
   preferMain: boolean,
 ): boolean {
   const opening = state.opening;
-  if (opening?.identity !== identity) return false;
+  if (opening?.identity !== identity || !pickStands(opening)) return false;
   if (row === undefined) return true;
   return (
     normPath(opening.target.path) === normPath(row) &&
@@ -119,9 +165,23 @@ export function clearOpening(token: object): void {
   commit({ ...state, opening: null });
 }
 
-export function markMissing(identity: string, path: string): void {
+/** Clears the slot only while it is this press's and still opening: a closed
+ *  tab cancels a pick in that phase, while a landing pick's switch is queued. */
+export function cancelOpening(token: object): void {
+  const opening = state.opening;
+  if (opening?.token !== token || opening.phase !== "opening") return;
+  commit({ ...state, opening: null });
+}
+
+/** Marks the tab instance `listed` reads: the mark is dropped once that
+ *  instance leaves the list, so the repository added again shows none. */
+export function markMissing(
+  identity: string,
+  path: string,
+  listed: () => boolean,
+): void {
   const missing = new Map(state.missing);
-  missing.set(identity, path);
+  missing.set(identity, { path, listed });
   commit({ ...state, missing });
 }
 
@@ -164,7 +224,8 @@ export function releaseCellKeys(listed: readonly string[]): void {
   commit({ ...state, carried });
 }
 
-/** Drops every mark and cell key. Tests reset with it between cases. */
+/** Drops every mark and cell key, and so stops the mark watch. Tests reset
+ *  with it between cases. */
 export function clearTabOpenState(): void {
   commit(emptySnapshot());
 }
@@ -179,10 +240,10 @@ export function useTabOpenState(): {
   const snapshot = useSyncExternalStore(subscribe, getSnapshot);
   const tabs = useRepoTabs();
   const missing = new Map<string, string>();
-  for (const [identity, path] of snapshot.missing) {
+  for (const [identity, mark] of snapshot.missing) {
     const tab = tabs.find((t) => t.identity === identity);
-    if (tab && normPath(tab.path) === normPath(path))
-      missing.set(identity, path);
+    if (tab && normPath(tab.path) === normPath(mark.path))
+      missing.set(identity, mark.path);
   }
   const opening = snapshot.opening;
   return {

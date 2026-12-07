@@ -11,6 +11,7 @@ import {
   carryCells,
   closeOtherTabs,
   closeTab,
+  closeTabAt,
   folderName,
   insertOrHeal,
   moveTab,
@@ -87,6 +88,16 @@ function publish(): void {
 
 export function getRepoTabs(): readonly RepoTabEntry[] {
   return snapshot;
+}
+
+/** Whether the tab listed with `identity` at this call is still listed. It reads
+ *  that tab's cell, so it follows a move and a re-point and is false for a tab
+ *  closed and added again; always false when no tab has `identity` now. */
+export function tabInstanceListed(identity: string): () => boolean {
+  const tab = tabWithIdentity(snapshot, identity);
+  const cell =
+    tab === undefined ? null : (cells[snapshot.indexOf(tab)] ?? null);
+  return () => listedTab(cell) !== null;
 }
 
 // The identity memo's latest answer per checkout that named a tab, keyed by normPath:
@@ -176,6 +187,12 @@ export function onRepoTabsLoadSettled(listener: () => void): () => void {
 let loaded = false;
 let loading: Promise<void> | null = null;
 const LOADED: Promise<void> = Promise.resolve();
+
+/** True once a load read the file or a write succeeded. Unlike
+ *  repoTabsLoadSettled(), the load's bound never turns it true. */
+export function repoTabsRead(): boolean {
+  return loaded;
+}
 
 /** Starts or joins the launch load. Never rejects. */
 export function loadRepoTabs(): Promise<void> {
@@ -541,16 +558,56 @@ function nonEmpty(v: unknown): v is string {
   return typeof v === "string" && v !== "";
 }
 
-export function closeRepoTab(identity: string): void {
-  mutateVoid(closeTab(identity));
+/** How a tab write's save went: null when it saved or wrote nothing; else the
+ *  error, with the change already taken back out of the view. */
+export type TabSaveFailure = { error: unknown } | null;
+
+const NOTHING_TO_SAVE: Promise<TabSaveFailure> = Promise.resolve(null);
+
+/** mutate, answering how the save went instead of rejecting. */
+function saveReporting(change: TabChange): Promise<TabSaveFailure> {
+  return mutate(change).then(
+    () => null,
+    (error: unknown) => {
+      console.warn("[repo-tabs] couldn't save the tab list", error);
+      return { error };
+    },
+  );
 }
 
-export function closeOtherRepoTabs(identity: string): void {
-  mutateVoid(closeOtherTabs(identity));
+/** Never rejects; writes nothing when the view would not change. */
+export function closeRepoTab(identity: string): Promise<TabSaveFailure> {
+  const change = closeTab(identity);
+  return sameTabs(change(snapshot), snapshot)
+    ? NOTHING_TO_SAVE
+    : saveReporting(change);
 }
 
-export function moveRepoTab(identity: string, toIndex: number): void {
-  mutateVoid(moveTab(identity, toIndex));
+/** Never rejects; writes nothing when the view would not change. */
+export function closeOtherRepoTabs(identity: string): Promise<TabSaveFailure> {
+  const change = closeOtherTabs(identity);
+  return sameTabs(change(snapshot), snapshot)
+    ? NOTHING_TO_SAVE
+    : saveReporting(change);
+}
+
+/** Never rejects; writes nothing when the view would not change. */
+export function moveRepoTab(
+  identity: string,
+  toIndex: number,
+): Promise<TabSaveFailure> {
+  const change = moveTab(identity, toIndex);
+  return sameTabs(change(snapshot), snapshot)
+    ? NOTHING_TO_SAVE
+    : saveReporting(change);
+}
+
+/** Closes the tab whose own folder is `path`, on the disk list too: unlike the
+ *  closes above it never skips on the view, which may lack the tab before the
+ *  launch load; it runs on the write queue, behind a load in flight. Never
+ *  rejects. */
+export function closeRepoTabAt(path: string): Promise<TabSaveFailure> {
+  return saveReporting(closeTabAt(path));
 }
 
 /** Relocate hook for repo-data-migration.ts. Never rejects. */

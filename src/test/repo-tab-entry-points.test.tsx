@@ -93,10 +93,14 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
 vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/repo-tabs/store")>()),
   getRepoTabs: () => h.tabs,
+  tabInstanceListed: (id: string) => {
+    const t = h.tabs.find((x) => x.identity === id);
+    return () => t !== undefined && h.tabs.includes(t);
+  },
   tabForPath: (path: string | null) =>
     h.tabs.find((t) => t.path === path) ?? null,
   addRepoTab: (repo: { path: string; name: string }) => h.add(repo),
-  closeRepoTab: vi.fn(),
+  closeRepoTab: vi.fn(async () => null),
 }));
 // Reactive like the real hooks: a test changes the state through `set`.
 vi.mock("@/lib/repo-tabs/hooks", async () => {

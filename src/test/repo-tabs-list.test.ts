@@ -3,6 +3,7 @@ import {
   carryCells,
   closeOtherTabs,
   closeTab,
+  closeTabAt,
   folderName,
   insertOrHeal,
   moveTab,
@@ -146,6 +147,19 @@ describe("closeTab and closeOtherTabs", () => {
   });
 });
 
+describe("closeTabAt", () => {
+  it("closes the tab whose own folder is the path, in any spelling", () => {
+    const list = [tab(0), tab(1), tab(2)];
+    expect(closeTabAt("c:\\REPOS\\r1")(list)).toEqual([tab(0), tab(2)]);
+  });
+
+  it("returns the list itself when no tab has that folder", () => {
+    const list = [tab(0), tab(1)];
+    expect(closeTabAt("C:/repos/r9")(list)).toBe(list);
+    expect(closeTabAt(tab(1).identity)(list)).toBe(list);
+  });
+});
+
 describe("moveTab", () => {
   const move = (identity: string, to: number) => moveTab(identity, to)(SIXTEEN);
 
@@ -175,9 +189,13 @@ describe("moveTab", () => {
   });
 
   it("keeps every tab", () => {
-    const moved = move(tab(7).identity, 1);
+    const input = [...SIXTEEN];
+    const before = ids(input);
+    const moved = moveTab(tab(7).identity, 1)(input);
+    expect(moved).not.toBe(input);
+    expect(ids(input)).toEqual(before);
     expect(moved).toHaveLength(16);
-    expect(sameTabs([...moved].sort(byName), [...SIXTEEN].sort(byName))).toBe(
+    expect(sameTabs([...moved].sort(byName), [...input].sort(byName))).toBe(
       true,
     );
   });

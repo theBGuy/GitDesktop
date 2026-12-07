@@ -72,7 +72,10 @@ import {
 } from "@/features/terminal/task-stop-copy";
 import { openAutomationResult } from "@/lib/automations/results";
 import { clipTitle, clipTitleFromText } from "@/lib/clip-title";
-import { suppressContextMenu } from "@/lib/context-menu";
+import {
+  openContextMenuFromKey,
+  suppressContextMenu,
+} from "@/lib/context-menu";
 import { presentError } from "@/lib/error-summary";
 import { focusIsLost } from "@/lib/focus-lost";
 import { validateRepo } from "@/lib/git/api";
@@ -98,6 +101,7 @@ import {
   markNotificationRead,
   markNotificationsRead,
   type NotificationKind,
+  type NotificationTarget,
   type NotificationTone,
   useNotifications,
 } from "@/lib/stores/notifications";
@@ -272,10 +276,18 @@ function ActivityBell({ variant }: { variant: "header" | "strip" }) {
  *  itself. Read only from handlers and continuations, never in render. */
 let clickGen = 0;
 
+type RoutedTarget = Extract<
+  NotificationTarget,
+  { type: "pr" | "run" | "agent" | "repo" }
+>;
+
 /** Whether a notification's plain click opens a repository, so "Open in new
- *  tab" applies to it. Agrees with `navigate`'s routed-type guard. */
-function opensRepository(n: AppNotification): boolean {
-  const type = n.target?.type;
+ *  tab" applies to it; `navigate` routes exactly these. A positive list: a
+ *  hydrated row can carry a target type this build does not route. */
+function opensRepository(
+  target: NotificationTarget | undefined,
+): target is RoutedTarget {
+  const type = target?.type;
   return type === "pr" || type === "run" || type === "agent" || type === "repo";
 }
 
@@ -283,12 +295,7 @@ function opensRepository(n: AppNotification): boolean {
 const CLEAR_ROW_LABEL = "Clear";
 const DISMISS_ROW_LABEL = "Dismiss";
 
-/** How far into the row a keyboard-opened menu anchors, so its popup hangs
- *  beside the row rather than off the dock's edge. */
-const MENU_KEY_ANCHOR_INSET_PX = 12;
-
-/** The Menu key and Shift+F10 on a row's own button open that row's menu: Base
- *  UI anchors a context menu only from a `contextmenu` event's coordinates. A
+/** The Menu key and Shift+F10 on a row's own button open that row's menu. A
  *  press with Ctrl, Meta or Alt held is left alone. Answers whether it acted. */
 function openRowMenuFromKey(
   e: KeyboardEvent<HTMLButtonElement>,
@@ -297,16 +304,7 @@ function openRowMenuFromKey(
   if (e.ctrlKey || e.metaKey || e.altKey) return false;
   if (e.key !== "ContextMenu" && !(e.key === "F10" && e.shiftKey)) return false;
   e.preventDefault();
-  const rect = e.currentTarget.getBoundingClientRect();
-  e.currentTarget.dispatchEvent(
-    new window.MouseEvent("contextmenu", {
-      bubbles: true,
-      cancelable: true,
-      button: 2,
-      clientX: Math.round(rect.left + MENU_KEY_ANCHOR_INSET_PX),
-      clientY: Math.round(rect.top + rect.height / 2),
-    }),
-  );
+  openContextMenuFromKey(e.currentTarget);
   if (e.key === "ContextMenu") armMenuKeyFollowUp();
   return true;
 }
@@ -496,6 +494,21 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
   const onRowMenuKey = (e: KeyboardEvent<HTMLButtonElement>) =>
     openRowMenuFromKey(e, armMenuKeyFollowUp);
   const [pendingClears, setPendingClears] = useState<string[]>([]);
+  // `panelMounted` is read only by a menu Clear's continuation: the dock can
+  // close before that menu's close settles, and an unmounted panel's queue
+  // never runs. A Clear the panel accepted stays in `acceptedClears` until its
+  // queue ran, so an unmount before that commit still clears it.
+  const panelMounted = useRef(false);
+  const acceptedClears = useRef(new Set<string>());
+  useEffect(() => {
+    panelMounted.current = true;
+    const accepted = acceptedClears.current;
+    return () => {
+      panelMounted.current = false;
+      for (const id of accepted) clearNotification(id);
+      accepted.clear();
+    };
+  }, []);
 
   const live = liveTasks(tasks);
   const openKey = useUiStore(onScreenFolderKey);
@@ -557,12 +570,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
       }
       return;
     }
-    if (
-      t?.type !== "pr" &&
-      t?.type !== "run" &&
-      t?.type !== "agent" &&
-      t?.type !== "repo"
-    ) {
+    if (!opensRepository(t)) {
       // Nowhere to navigate (no target, or a kind this build doesn't route) —
       // the click is still an acknowledgement, as it has always been.
       markNotificationRead(n.id);
@@ -835,7 +843,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
   const onNotificationAuxClick = (e: MouseEvent<HTMLDivElement>) => {
     const id = middleClickedRow(e);
     const n = visible.find((v) => v.id === id);
-    if (n === undefined || !opensRepository(n)) return;
+    if (n === undefined || !opensRepository(n.target)) return;
     e.preventDefault();
     navigate(n, true);
   };
@@ -893,6 +901,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
     // that many keeps one appended after this commit for the next run.
     setPendingClears((ids) => ids.slice(pendingClears.length));
     clearListed(pendingClears);
+    for (const id of pendingClears) acceptedClears.current.delete(id);
   }, [pendingClears]);
 
   /** The task row `target` sits in; a review row and the space between rows
@@ -1209,7 +1218,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
           <ContextMenuContent className="min-w-44">
             {menuNotif && (
               <>
-                {opensRepository(menuNotif) && (
+                {opensRepository(menuNotif.target) && (
                   <ContextMenuItem
                     className={MENU_HELD_ROW_CLASS}
                     disabled={notifNewTabHeld}
@@ -1230,9 +1239,13 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
                 <ContextMenuItem
                   onClick={() => {
                     const id = menuNotif.id;
-                    void notifMenuClose
-                      .waitClosed()
-                      .then(() => setPendingClears((ids) => [...ids, id]));
+                    void notifMenuClose.waitClosed().then(() => {
+                      // A gone panel has no rows to hand focus between.
+                      if (panelMounted.current) {
+                        acceptedClears.current.add(id);
+                        setPendingClears((ids) => [...ids, id]);
+                      } else clearNotification(id);
+                    });
                   }}
                   onKeyDown={dropHeldActivation}
                 >

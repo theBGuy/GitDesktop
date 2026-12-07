@@ -204,14 +204,17 @@ describe("H1: Go back's enabled flag follows what a press can reach", () => {
       // The subscription notifies only on a changed answer.
       const heard = vi.fn();
       const stop = subscribeNavReach(heard);
-      act(() => useUiStore.setState({ commitTitle: "draft" }));
-      deliver();
-      expect(heard).not.toHaveBeenCalled();
-      blocked = false;
-      deliver();
-      expect(heard).toHaveBeenCalledTimes(1);
-      expect(getByTestId("go-back").textContent).toBe("enabled");
-      stop();
+      try {
+        act(() => useUiStore.setState({ commitTitle: "draft" }));
+        deliver();
+        expect(heard).not.toHaveBeenCalled();
+        blocked = false;
+        deliver();
+        expect(heard).toHaveBeenCalledTimes(1);
+        expect(getByTestId("go-back").textContent).toBe("enabled");
+      } finally {
+        stop();
+      }
     } finally {
       unregister();
     }

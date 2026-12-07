@@ -86,19 +86,19 @@ const card = (itemId: string): BoardAnchor => ({
   showArchived: false,
 });
 
-const SELECTIONS = {
+const SELECTIONS: Pick<UiState, NavSelectionKey> = {
   compareBranch: "feature",
   selectedPr: pr(7),
   selectedIssue: issue(5),
-  selectedDiscussion: { kind: "remote", id: "9" },
+  selectedDiscussion: { number: 9 },
   selectedRunId: 42,
-  selectedFinding: { kind: "alert", id: "f1" },
-  selectedTag: "v1.0",
-  selectedTodo: { path: "src/a.ts", line: 3 },
+  selectedFinding: { type: "alert", number: 5 },
+  selectedTag: { tag: "v1.0" },
+  selectedTodo: { path: "src/a.ts", line: 3, marker: "TODO", text: "fix" },
   selectedFile: { path: "a.ts", staged: false, untracked: false },
   selectedCommitHash: "abc123",
   compareCommitHash: "def456",
-} as unknown as Pick<UiState, NavSelectionKey>;
+};
 const LIMITS = Object.fromEntries(
   Object.entries(useUiStore.getInitialState().findingsLimits).map(([k, v]) => [
     k,
@@ -889,7 +889,7 @@ describe("AC5b and AC6: the lens beneath a target and on a plain return", () => 
     });
     expect(st().selectedPr).toBeNull();
     expect(st().pendingPrAlign).toBe(false);
-    expect(st().selectedTag).toBe("v1.0");
+    expect(st().selectedTag).toEqual(SELECTIONS.selectedTag);
   });
 
   it("openRun applies the place's lens before its set", () => {
@@ -962,7 +962,7 @@ describe("AC5b and AC6: the lens beneath a target and on a plain return", () => 
     expect(st().selectedPr).toBeNull();
     expect(st().selectedIssue).toBeNull();
     expect(st().pendingPrAlign).toBe(false);
-    expect(st().selectedTag).toBe("v1.0");
+    expect(st().selectedTag).toEqual(SELECTIONS.selectedTag);
     expect(currentSegment(st().navHistory)?.lens).toBe("origin");
     expect(currentSegment(st().navHistory)?.entries).toHaveLength(1);
     expect(st().boardReturn).toBeNull();

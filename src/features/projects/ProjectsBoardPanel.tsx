@@ -620,11 +620,12 @@ const REORDER_CHORDS: Partial<Record<string, ReorderDirection>> = {
 /** Every key the board, the table and the roadmap answer with Alt held. The
  *  chords that use them are matched first: {@link REORDER_CHORDS} everywhere, and
  *  {@link SHIFT_CHORDS} on any roadmap item row (shifting on its lane, saying why
- *  not on its title). Next, on a board card or a table row, the user's Go back or
- *  Go forward chord passes through to the window listener. Any other Alt press on
- *  these keys, and every one on a roadmap row, is swallowed rather than falling
- *  through to the cursor-and-selection arm, which would answer one keystroke with
- *  two unrelated actions. */
+ *  not on its title). Next, a navigation chord (Go back, Go forward, Next and
+ *  Previous repository tab, as bound) passes through to the window listener,
+ *  from a roadmap row too unless it is one of the date chords. Any other Alt
+ *  press on these keys is swallowed rather than falling through to the
+ *  cursor-and-selection arm, which would answer one keystroke with two
+ *  unrelated actions. */
 const ALT_SWALLOWED_KEYS: ReadonlySet<string> = new Set([
   "ArrowUp",
   "ArrowDown",
@@ -2163,9 +2164,10 @@ export function ProjectsBoardPanel({
       return;
     }
     if (e.altKey && ALT_SWALLOWED_KEYS.has(e.key)) {
-      // A table row, group header included, owns no other Alt chord, so a nav
-      // chord passes; a roadmap row keeps the whole family for its dates.
-      if (roadmapView === null && chord !== null && isNavChord(chord)) return;
+      // A row, group header included, owns no other Alt chord, so a nav chord
+      // passes, on a roadmap too; a roadmap's date chord still stops on a group
+      // header here, since it has no dates to shift.
+      if (shift === undefined && chord !== null && isNavChord(chord)) return;
       e.preventDefault();
       return;
     }

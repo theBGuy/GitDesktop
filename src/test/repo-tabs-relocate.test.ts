@@ -12,8 +12,14 @@ const h = vi.hoisted(() => ({
   files: new Map<string, Map<string, unknown>>(),
   // `set` and `save` calls per file, and the order of list reads and locks.
   writes: [] as string[],
+  // Each list the tab file's `set` wrote, in order.
+  tabSets: [] as unknown[],
   events: [] as string[],
   failReload: false,
+  // Holds the next read of the tab file: a launch load still reading.
+  getGate: null as Promise<void> | null,
+  // How many next reads of the tab file fail, ahead of any gate.
+  failGets: 0,
   resolve: vi.fn<(repoPath: string) => Promise<string>>(),
   list: vi.fn<(repoPath: string, prune: unknown) => Promise<unknown>>(),
 }));
@@ -46,10 +52,21 @@ function mockStorePlugin() {
     const { path, data } = opened;
     const key = args.key ?? "";
     switch (cmd) {
-      case "plugin:store|get":
-        return [structuredClone(data.get(key)), data.has(key)];
+      case "plugin:store|get": {
+        if (path === FILE && h.failGets > 0) {
+          h.failGets -= 1;
+          throw new Error("unreadable");
+        }
+        const gate = path === FILE ? h.getGate : null;
+        if (gate === null)
+          return [structuredClone(data.get(key)), data.has(key)];
+        h.getGate = null;
+        return gate.then(() => [structuredClone(data.get(key)), data.has(key)]);
+      }
       case "plugin:store|set":
         h.writes.push(`set ${path}`);
+        if (path === FILE && key === "tabs")
+          h.tabSets.push(structuredClone(args.value));
         data.set(key, structuredClone(args.value));
         return null;
       case "plugin:store|delete":
@@ -144,8 +161,11 @@ const tabWrites = () => h.writes.filter((w) => w.endsWith(` ${FILE}`));
 beforeEach(() => {
   h.files.clear();
   h.writes.length = 0;
+  h.tabSets.length = 0;
   h.events.length = 0;
   h.failReload = false;
+  h.getGate = null;
+  h.failGets = 0;
   h.resolve.mockReset();
   h.resolve.mockImplementation(async (p) => (p === NEW ? NEW_ID : `${p}/.git`));
   h.list.mockReset();
@@ -154,9 +174,17 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   clearMocks();
   vi.restoreAllMocks();
 });
+
+/** Runs queued promise work, moving no fake clock, until `check` holds. */
+async function until(check: () => boolean) {
+  for (let i = 0; i < 500 && !check(); i++)
+    await vi.advanceTimersByTimeAsync(0);
+  expect(check()).toBe(true);
+}
 
 describe("a relocate re-homes the repository's tab", () => {
   it("moves a tab keyed by the old .git folder, through the migration", async () => {
@@ -300,6 +328,100 @@ describe("a relocate re-homes the repository's tab", () => {
       `set ${FILE}`,
       `save ${FILE}`,
     ]);
+    expect(h.tabSets).toEqual([
+      [OLD_TAB, LAST],
+      [LAST, OLD_TAB],
+      [LAST, MOVED],
+    ]);
+  });
+
+  it("a relocate resolves at the bound while the launch read is pending, and the tab re-homes once it lands", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    seed([OTHER, OLD_TAB]);
+    let release = () => undefined as void;
+    h.getGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const s = await session();
+    void s.loadRepoTabs();
+    let done = false;
+    void s.migrateRepoData(OLD, NEW).then(() => {
+      done = true;
+    });
+    await until(() => h.events.includes("list"));
+    await vi.advanceTimersByTimeAsync(s.TAB_REHOME_BOUND_MS - 1);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(done).toBe(true);
+    expect(stored()).toEqual([OTHER, OLD_TAB]);
+    release();
+    await until(() => s.repoTabsRead() && tabWrites().length === 2);
+    expect(stored()).toEqual([OTHER, MOVED]);
+    expect(s.getRepoTabs()).toEqual([OTHER, MOVED]);
+  });
+
+  it("a relocate with the tab list read waits for the re-home, however long", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    seed([OTHER, OLD_TAB]);
+    let answer = (_v: unknown) => undefined as void;
+    const s = await session();
+    await s.loadRepoTabs();
+    h.list.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    let done = false;
+    void s.migrateRepoData(OLD, NEW).then(() => {
+      done = true;
+    });
+    await until(() => h.events.includes("list"));
+    await vi.advanceTimersByTimeAsync(s.TAB_REHOME_BOUND_MS * 5);
+    expect(done).toBe(false);
+    answer([wt(NEW, true)]);
+    await until(() => done);
+    expect(stored()).toEqual([OTHER, MOVED]);
+  });
+
+  it("a relocate waits for the re-home past the bound when the unread list holds a kept tab", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    seed([OTHER, OLD_TAB]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    // The launch read and the keep's own read fail; the keep's write is held.
+    h.failGets = 2;
+    let release = () => undefined as void;
+    h.getGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const s = await session();
+    await s.loadRepoTabs();
+    void s.addRepoTab({ path: LAST.path, name: LAST.name });
+    await until(() => s.getRepoTabs().length === 1);
+    expect(s.repoTabsRead()).toBe(false);
+    let done = false;
+    void s.migrateRepoData(OLD, NEW).then(() => {
+      done = true;
+    });
+    await until(() => h.events.filter((e) => e === "list").length === 2);
+    await vi.advanceTimersByTimeAsync(s.TAB_REHOME_BOUND_MS * 5);
+    expect(done).toBe(false);
+    release();
+    await until(() => done);
+    expect(stored()).toEqual([OTHER, MOVED, LAST]);
+  });
+
+  it("a re-home inside the bound leaves no timer behind", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    seed([OTHER, OLD_TAB]);
+    const s = await session();
+    let done = false;
+    void s.migrateRepoData(OLD, NEW).then(() => {
+      done = true;
+    });
+    await until(() => done);
+    expect(stored()).toEqual([OTHER, MOVED]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("never rejects, and changes nothing, when its write fails", async () => {

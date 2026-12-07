@@ -17,10 +17,24 @@ export function useRepoTabs(): readonly RepoTabEntry[] {
   return useSyncExternalStore(onRepoTabsChange, getRepoTabs);
 }
 
-/** repoTabsLoadSettled(), reactive. Mounting it joins or starts the load. */
+/** repoTabsLoadSettled(), reactive. Mounting it joins or starts the load, and
+ *  while mounted a window focus and each repository open call it again, which
+ *  reads anew only after a failed read: a loaded list returns at once and a read
+ *  in flight is joined. */
 export function useRepoTabsLoaded(): boolean {
   useEffect(() => {
     void loadRepoTabs();
+    const retry = () => {
+      void loadRepoTabs();
+    };
+    window.addEventListener("focus", retry);
+    const offOpen = useUiStore.subscribe((s, prev) => {
+      if (s.repoPath !== null && s.repoPath !== prev.repoPath) retry();
+    });
+    return () => {
+      window.removeEventListener("focus", retry);
+      offOpen();
+    };
   }, []);
   return useSyncExternalStore(onRepoTabsLoadSettled, repoTabsLoadSettled);
 }

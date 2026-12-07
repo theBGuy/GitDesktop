@@ -43,25 +43,32 @@ export function focusFirstTabbable(root: Element): boolean {
   return false;
 }
 
-// Whether an Enter or Space press is still held. A button activates on the
-// keydown of a held Enter's every repeat, so a landing caused by one waits for
-// its keyup: otherwise the control focus lands on is pressed too.
+// The Enter and Space presses still held. A button activates on the keydown of
+// a held Enter's every repeat, so a landing caused by one waits until every held
+// activation key is up: otherwise the control focus lands on is pressed too.
 const ACTIVATION_KEYS = new Set(["Enter", " "]);
-let held: string | null = null;
+const held = new Set<string>();
 const waiting = new Set<() => void>();
 let tracking = 0;
 
+/** The physical key a press is held by: its `key` can change between keydown
+ *  and keyup (a modifier pressed in between), and both Enter keys share one.
+ *  A press with no code (empty in synthetic events, "Unidentified" for a key
+ *  the platform cannot name) pairs by `key`, so two such keys stay apart. */
+function heldId(e: KeyboardEvent): string {
+  return e.code === "" || e.code === "Unidentified" ? e.key : e.code;
+}
 function release(): void {
-  held = null;
+  held.clear();
   const run = [...waiting];
   waiting.clear();
   for (const land of run) land();
 }
 function onKeyDown(e: KeyboardEvent): void {
-  if (ACTIVATION_KEYS.has(e.key)) held = e.key;
+  if (ACTIVATION_KEYS.has(e.key)) held.add(heldId(e));
 }
 function onKeyUp(e: KeyboardEvent): void {
-  if (e.key === held) release();
+  if (held.delete(heldId(e)) && held.size === 0) release();
 }
 
 /** Starts tracking held activation keys; returns the stop. */
@@ -76,14 +83,14 @@ export function trackActivationKeys(): () => void {
     window.removeEventListener("keydown", onKeyDown, true);
     window.removeEventListener("keyup", onKeyUp, true);
     window.removeEventListener("blur", release);
-    held = null;
+    held.clear();
     waiting.clear();
   };
 }
 
-/** Runs `land` now, or on the keyup of an Enter or Space still held down. */
+/** Runs `land` now, or once every Enter or Space still held down is up. */
 export function afterActivationRelease(land: () => void): void {
-  if (held === null) land();
+  if (held.size === 0) land();
   else waiting.add(land);
 }
 

@@ -34,7 +34,14 @@ import {
 import { stripItem } from "@/features/repo-tabs/strip-focus";
 import { clearTabOpenState } from "@/features/repo-tabs/tab-open-state";
 import { ADD_TAB_HOLD_BOUND_MS } from "@/features/repo-tabs/use-tab-open";
-import { closeRepoTab, type RepoTabEntry } from "@/lib/repo-tabs/store";
+import { hasLiveHandler } from "@/lib/hotkeys/handler-registry";
+import { dispatchShortcut } from "@/lib/hotkeys/hotkeys";
+import {
+  closeOtherRepoTabs,
+  closeRepoTab,
+  moveRepoTab,
+  type RepoTabEntry,
+} from "@/lib/repo-tabs/store";
 import {
   type AppSettings,
   loadSettings,
@@ -125,6 +132,10 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
 vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/repo-tabs/store")>()),
   getRepoTabs: () => h.tabs,
+  tabInstanceListed: (id: string) => {
+    const t = h.tabs.find((x) => x.identity === id);
+    return () => t !== undefined && h.tabs.includes(t);
+  },
   tabForPath: (path: string | null) =>
     h.tabs.find((t) => t.path === path) ?? null,
   addRepoTab: (repo: { path: string; name: string }) => h.add(repo),
@@ -132,6 +143,22 @@ vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
     h.tabs = h.tabs.filter((t) => t.identity !== identity);
     if (h.current?.identity === identity) h.current = null;
     bump();
+    return Promise.resolve(null);
+  }),
+  closeOtherRepoTabs: vi.fn((identity: string) => {
+    h.tabs = h.tabs.filter((t) => t.identity === identity);
+    bump();
+    return Promise.resolve(null);
+  }),
+  moveRepoTab: vi.fn((identity: string, toIndex: number) => {
+    const from = h.tabs.findIndex((t) => t.identity === identity);
+    const moved = h.tabs[from];
+    if (moved === undefined) return Promise.resolve(null);
+    const next = h.tabs.filter((_, i) => i !== from);
+    next.splice(toIndex, 0, moved);
+    h.tabs = next;
+    bump();
+    return Promise.resolve(null);
   }),
 }));
 vi.mock("@/lib/repo-tabs/hooks", async () => {
@@ -210,6 +237,8 @@ beforeEach(() => {
   h.add.mockReset();
   h.validate.mockReset().mockImplementation(async (root) => ({ root }));
   vi.mocked(closeRepoTab).mockClear();
+  vi.mocked(closeOtherRepoTabs).mockClear();
+  vi.mocked(moveRepoTab).mockClear();
   vi.mocked(toast.error).mockClear();
   useUiStore.setState({ repoPath: OPEN, repoName: "open", view: "repo" });
 });
@@ -307,7 +336,9 @@ describe("the row (AC-S1, S2, S3, S4, S8)", () => {
       item(api1.identity),
     );
     expect(item(A.identity).textContent).toBe("Alpha Prime");
-    act(() => vi.mocked(closeRepoTab)(api2.identity));
+    act(() => {
+      void vi.mocked(closeRepoTab)(api2.identity);
+    });
     expect(item(api1.identity).textContent).toBe("api");
   });
 
@@ -443,6 +474,28 @@ describe("picking, closing and keeping (AC-S5, S6, S7)", () => {
     expect(closeRepoTab).not.toHaveBeenCalled();
     fireEvent.keyDown(item(A.identity), { key: "Delete" });
     expect(closeRepoTab).toHaveBeenCalledWith(A.identity);
+  });
+
+  it("closes the focused tab on Backspace, ignoring a repeat", () => {
+    h.tabs = [A, B];
+    renderStrip();
+    fireEvent.keyDown(item(A.identity), { key: "Backspace", repeat: true });
+    expect(closeRepoTab).not.toHaveBeenCalled();
+    fireEvent.keyDown(item(A.identity), { key: "Backspace" });
+    expect(closeRepoTab).toHaveBeenCalledWith(A.identity);
+    expect(closeRepoTab).toHaveBeenCalledTimes(1);
+  });
+
+  it("Backspace with a modifier, or on a row control, closes nothing", async () => {
+    const user = userEvent.setup();
+    h.tabs = [A, B];
+    renderStrip();
+    act(() => item(A.identity).focus());
+    for (const mod of ["Control", "Meta", "Alt"])
+      await user.keyboard(`{${mod}>}{Backspace}{/${mod}}`);
+    act(() => item("plus").focus());
+    await user.keyboard("{Backspace}");
+    expect(closeRepoTab).not.toHaveBeenCalled();
   });
 
   it("reads busy on the pressed tab only, the later of two presses", async () => {
@@ -958,6 +1011,181 @@ describe("the + popover (AC-S11) and portaled keys", () => {
     await user.keyboard("{Delete}{ArrowLeft}{Home}");
     expect(closeRepoTab).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(filter);
+  });
+
+  it("Backspace typed in the + popover's filter closes no tab", async () => {
+    const user = userEvent.setup();
+    h.tabs = [A, B];
+    renderStrip();
+    await user.click(item("plus"));
+    const filter = await screen.findByRole("textbox", {
+      name: "Filter repositories",
+    });
+    act(() => filter.focus());
+    await user.keyboard("ab{Backspace}{Backspace}");
+    expect(closeRepoTab).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(filter);
+  });
+});
+
+describe("the palette's tab commands (D15)", () => {
+  /** Runs `id` as the palette does once it has closed: true when it ran. */
+  function run(id: Parameters<typeof dispatchShortcut>[0]): boolean {
+    let ran = false;
+    act(() => {
+      ran = dispatchShortcut(id);
+    });
+    return ran;
+  }
+  /** The open repository is `tab`'s, and the strip marks it current. */
+  function openOn(tab: RepoTabEntry): void {
+    h.current = tab;
+    useUiStore.setState({ repoPath: tab.path, repoName: tab.name });
+  }
+
+  it("Open repository in new tab… opens the + picker, which takes focus", async () => {
+    h.tabs = [A, B];
+    openOn(A);
+    renderStrip();
+    act(() => item(A.identity).focus());
+    expect(run("open-repo-in-new-tab")).toBe(true);
+    const filter = await screen.findByRole("textbox", {
+      name: "Filter repositories",
+    });
+    expect(item("plus").getAttribute("aria-expanded")).toBe("true");
+    expect(h.listProps.at(-1)?.pick).toBe("new-tab");
+    const popup = filter.closest(".w-80");
+    await waitFor(() =>
+      expect(popup?.contains(document.activeElement)).toBe(true),
+    );
+  });
+
+  it("Open repository in new tab… is unavailable with no tab row", () => {
+    renderStrip();
+    expect(strip()).toBeNull();
+    expect(run("open-repo-in-new-tab")).toBe(false);
+  });
+
+  it("all four go unavailable once the last tab is removed", () => {
+    const ids = [
+      "open-repo-in-new-tab",
+      "close-other-repo-tabs",
+      "move-repo-tab-left",
+      "move-repo-tab-right",
+    ] as const;
+    h.tabs = [A];
+    openOn(A);
+    renderStrip();
+    expect(strip()).not.toBeNull();
+    // Three start disabled, so only the registration shows the row's lifetime.
+    for (const id of ids) expect(hasLiveHandler(id), id).toBe(true);
+    set(() => {
+      h.tabs = [];
+      h.current = null;
+    });
+    expect(strip()).toBeNull();
+    for (const id of ids) {
+      expect(hasLiveHandler(id), id).toBe(false);
+      expect(run(id), id).toBe(false);
+    }
+  });
+
+  it("Close other repository tabs keeps only the current tab", () => {
+    h.tabs = [A, B, C];
+    openOn(B);
+    renderStrip();
+    expect(run("close-other-repo-tabs")).toBe(true);
+    expect(closeOtherRepoTabs).toHaveBeenCalledTimes(1);
+    expect(closeOtherRepoTabs).toHaveBeenCalledWith(B.identity);
+    expect(itemKeys()).toEqual([B.identity, "plus"]);
+  });
+
+  it("Move repository tab left and right move the current tab and keep focus on it", async () => {
+    h.tabs = [A, B, C];
+    openOn(B);
+    renderStrip();
+    act(() => item(B.identity).focus());
+    expect(run("move-repo-tab-left")).toBe(true);
+    expect(moveRepoTab).toHaveBeenLastCalledWith(B.identity, 0);
+    expect(itemKeys()).toEqual([B.identity, A.identity, C.identity, "plus"]);
+    await waitFor(() => expect(document.activeElement).toBe(item(B.identity)));
+    expect(run("move-repo-tab-right")).toBe(true);
+    expect(moveRepoTab).toHaveBeenLastCalledWith(B.identity, 1);
+    expect(run("move-repo-tab-right")).toBe(true);
+    expect(moveRepoTab).toHaveBeenLastCalledWith(B.identity, 2);
+    expect(itemKeys()).toEqual([A.identity, C.identity, B.identity, "plus"]);
+    await waitFor(() => expect(document.activeElement).toBe(item(B.identity)));
+  });
+
+  it("Move repository tab left is unavailable on the first tab", () => {
+    h.tabs = [A, B];
+    openOn(A);
+    renderStrip();
+    const ran = run("move-repo-tab-left");
+    expect(moveRepoTab).not.toHaveBeenCalled();
+    expect(ran).toBe(false);
+  });
+
+  it("Move repository tab right is unavailable on the last tab", () => {
+    h.tabs = [A, B];
+    openOn(B);
+    renderStrip();
+    const ran = run("move-repo-tab-right");
+    expect(moveRepoTab).not.toHaveBeenCalled();
+    expect(ran).toBe(false);
+  });
+
+  it("a move with focus lost lands on the moved tab, and one with focus elsewhere moves none", async () => {
+    h.tabs = [A, B, C];
+    openOn(B);
+    renderStrip(<button type="button">Elsewhere</button>);
+    expect(document.activeElement).toBe(document.body);
+    expect(run("move-repo-tab-left")).toBe(true);
+    await waitFor(() => expect(document.activeElement).toBe(item(B.identity)));
+    const elsewhere = screen.getByRole("button", { name: "Elsewhere" });
+    act(() => elsewhere.focus());
+    expect(run("move-repo-tab-right")).toBe(true);
+    expect(moveRepoTab).toHaveBeenLastCalledWith(B.identity, 1);
+    await act(async () => {
+      await new Promise((r) => requestAnimationFrame(() => r(null)));
+    });
+    expect(document.activeElement).toBe(elsewhere);
+  });
+
+  it("each tab write re-reads the list at its run and re-applies its rule", () => {
+    h.tabs = [A, B];
+    openOn(B);
+    renderStrip();
+    // The list changes with no render in between: the rows drawn say B is last
+    // of two, the list now says B is first and alone.
+    h.tabs = [B, A];
+    expect(run("move-repo-tab-left")).toBe(true);
+    expect(moveRepoTab).not.toHaveBeenCalled();
+    h.tabs = [B];
+    expect(run("close-other-repo-tabs")).toBe(true);
+    expect(closeOtherRepoTabs).not.toHaveBeenCalled();
+  });
+
+  it("Close other repository tabs and both moves are unavailable on a lone tab", () => {
+    h.tabs = [A];
+    openOn(A);
+    renderStrip();
+    expect(run("close-other-repo-tabs")).toBe(false);
+    expect(run("move-repo-tab-left")).toBe(false);
+    expect(run("move-repo-tab-right")).toBe(false);
+    expect(closeOtherRepoTabs).not.toHaveBeenCalled();
+    expect(moveRepoTab).not.toHaveBeenCalled();
+  });
+
+  it("the three tab writes are unavailable while the open repository has no tab", () => {
+    h.tabs = [A, B, C];
+    renderStrip();
+    expect(run("close-other-repo-tabs")).toBe(false);
+    expect(run("move-repo-tab-left")).toBe(false);
+    expect(run("move-repo-tab-right")).toBe(false);
+    expect(run("open-repo-in-new-tab")).toBe(true);
+    expect(closeOtherRepoTabs).not.toHaveBeenCalled();
+    expect(moveRepoTab).not.toHaveBeenCalled();
   });
 });
 

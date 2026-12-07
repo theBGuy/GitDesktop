@@ -68,7 +68,10 @@ import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import { probeAndPersistVisibility } from "@/features/repository/useRepoVisibilityProbe";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
-import { suppressContextMenu } from "@/lib/context-menu";
+import {
+  openContextMenuFromKey,
+  suppressContextMenu,
+} from "@/lib/context-menu";
 import { composedErrorPresentation, presentError } from "@/lib/error-summary";
 import { rateLimitSummary } from "@/lib/forge-backoff";
 import {
@@ -637,10 +640,6 @@ async function openClonedPr(
   });
 }
 
-/** Inset from the row's leading edge for a keyboard-opened menu's anchor, so the
- *  popup hangs beside the row rather than off the viewport edge. */
-const MENU_KEY_ANCHOR_INSET_PX = 12;
-
 /**
  * Opens a row's context menu from the keyboard.
  *
@@ -653,16 +652,7 @@ const MENU_KEY_ANCHOR_INSET_PX = 12;
 function openRowContextMenu(url: string): void {
   const row = document.getElementById(myWorkOptionId(url));
   if (!row) return;
-  const rect = row.getBoundingClientRect();
-  row.dispatchEvent(
-    new MouseEvent("contextmenu", {
-      bubbles: true,
-      cancelable: true,
-      button: 2,
-      clientX: Math.round(rect.left + MENU_KEY_ANCHOR_INSET_PX),
-      clientY: Math.round(rect.top + rect.height / 2),
-    }),
-  );
+  openContextMenuFromKey(row);
 }
 
 /**

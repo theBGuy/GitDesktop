@@ -25,7 +25,12 @@ import {
   type WorktreeRemoveRefusal,
 } from "@/lib/git/worktree";
 import { isWindows } from "@/lib/hotkeys/binding";
-import { closeRepoTab, type RepoTabEntry } from "@/lib/repo-tabs/store";
+import {
+  closeRepoTab,
+  closeRepoTabAt,
+  type RepoTabEntry,
+  type TabSaveFailure,
+} from "@/lib/repo-tabs/store";
 import type { TaskDef } from "@/lib/scripts/types";
 import type { RecentRepo } from "@/lib/settings/api";
 import {
@@ -40,6 +45,8 @@ import { unmockedCommands } from "./setup";
 const h = vi.hoisted(() => ({
   removeRecent: null as null | ((path: string) => Promise<unknown>),
   tabs: [] as RepoTabEntry[],
+  // Whether the tab list was read; the fixture's tabs stand for a read list.
+  read: true,
   // The removal's refusal read: nothing certain unless a case says so.
   refusal: vi.fn(
     async (
@@ -105,7 +112,9 @@ vi.mock("@/lib/settings/queries", async (importOriginal) => ({
 vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/repo-tabs/store")>()),
   getRepoTabs: vi.fn(() => h.tabs),
-  closeRepoTab: vi.fn(),
+  repoTabsRead: vi.fn(() => h.read),
+  closeRepoTab: vi.fn(async () => null),
+  closeRepoTabAt: vi.fn(async (): Promise<TabSaveFailure> => null),
 }));
 vi.mock("sonner", () => ({
   toast: {
@@ -234,6 +243,8 @@ beforeEach(() => {
   h.removeRecent = async () => undefined;
   h.tabs = [];
   vi.mocked(closeRepoTab).mockClear();
+  vi.mocked(closeRepoTabAt).mockClear();
+  h.read = true;
 });
 
 afterEach(() => {
@@ -772,5 +783,56 @@ describe("RemoveRepoDialog closes the removed repository's tab", () => {
     write.resolve();
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(closeRepoTab).not.toHaveBeenCalled();
+  });
+  it("Remove... before the tab list was read queues a close by folder", async () => {
+    const user = userEvent.setup();
+    h.read = false;
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await clickRemove(user);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(closeRepoTabAt).toHaveBeenCalledWith(REPO);
+    expect(closeRepoTabAt).toHaveBeenCalledTimes(1);
+    expect(closeRepoTab).not.toHaveBeenCalled();
+  });
+
+  it("a failed save of the queued close shows no notice", async () => {
+    const user = userEvent.setup();
+    h.read = false;
+    const error = new Error("Couldn't save the tab list");
+    vi.mocked(closeRepoTabAt).mockResolvedValueOnce({ error });
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await clickRemove(user);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(closeRepoTabAt).toHaveBeenCalledWith(REPO);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("a failed removal before the tab list was read queues nothing", async () => {
+    const user = userEvent.setup();
+    h.read = false;
+    h.removeRecent = async () => {
+      throw new Error("Couldn't save settings");
+    };
+    renderRemove();
+    await clickRemove(user);
+    await settled();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(closeRepoTabAt).not.toHaveBeenCalled();
+  });
+
+  it("a pinned tab closes by its identity, never by folder", async () => {
+    const user = userEvent.setup();
+    h.tabs = [TAB];
+    // Unread too, so only the pin keeps the close by folder from queuing.
+    h.read = false;
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await clickRemove(user);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(closeRepoTab).toHaveBeenCalledExactlyOnceWith("C:/repo/.git");
+    expect(closeRepoTabAt).not.toHaveBeenCalled();
   });
 });

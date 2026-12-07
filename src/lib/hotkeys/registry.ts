@@ -383,6 +383,30 @@ export const ACTIONS = [
     defaultBinding: null,
   },
   {
+    id: "open-repo-in-new-tab",
+    label: "Open repository in new tab…",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "close-other-repo-tabs",
+    label: "Close other repository tabs",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "move-repo-tab-left",
+    label: "Move repository tab left",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "move-repo-tab-right",
+    label: "Move repository tab right",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
     id: "push",
     label: "Push",
     category: "Repository",

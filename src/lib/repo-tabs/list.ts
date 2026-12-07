@@ -91,6 +91,16 @@ export function closeTab(identity: string): TabChange {
   };
 }
 
+/** Closes the tab whose own folder is `path` (normPath); a folder no tab has
+ *  removes nothing. */
+export function closeTabAt(path: string): TabChange {
+  return (tabs) => {
+    const at = normPath(path);
+    const next = tabs.filter((t) => normPath(t.path) !== at);
+    return next.length === tabs.length ? tabs : next;
+  };
+}
+
 /** Keeps only `identity`'s tab; an identity with no tab removes nothing. */
 export function closeOtherTabs(identity: string): TabChange {
   return (tabs) => {

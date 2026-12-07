@@ -130,12 +130,17 @@ vi.mock("@/lib/repo-tabs/store", async (importOriginal) => {
   return {
     ...real,
     getRepoTabs: () => h.tabs,
+    tabInstanceListed: (id: string) => {
+      const t = h.tabs.find((x) => x.identity === id);
+      return () => t !== undefined && h.tabs.includes(t);
+    },
     tabForPath: (path: string | null) =>
       h.tabs.find((t) => t.path === path) ?? null,
     closeRepoTab: vi.fn((identity: string) => {
       h.tabs = h.tabs.filter((t) => t.identity !== identity);
       if (h.current?.identity === identity) h.current = null;
       deliver();
+      return Promise.resolve(null);
     }),
     onRepoTabsChange: (listener: (tabs: readonly RepoTabEntry[]) => void) => {
       h.tabListeners.add(listener);
@@ -499,7 +504,7 @@ describe("focus when a tab changes repository (focus rule F)", () => {
 
 describe("the re-pointed cell (AC-S, C6)", () => {
   it("drops alpha's missing mark: alpha added back after the re-point has none (G7)", () => {
-    markMissing(A.identity, A.path);
+    markMissing(A.identity, A.path, () => true);
     renderStrip();
     expect(item(A.identity)).toHaveAttribute("aria-describedby");
     repoint(A, B);
@@ -511,14 +516,14 @@ describe("the re-pointed cell (AC-S, C6)", () => {
   });
 
   it("drops bravo's mark left from an earlier tab when re-pointed onto it (G7b)", () => {
-    markMissing(B.identity, B.path);
+    markMissing(B.identity, B.path, () => true);
     renderStrip();
     repoint(A, B);
     expect(item(B.identity)).not.toHaveAttribute("aria-describedby");
   });
 
   it("drops alpha's missing mark, which does not return when re-pointed back (G7c)", () => {
-    markMissing(A.identity, A.path);
+    markMissing(A.identity, A.path, () => true);
     renderStrip();
     expect(item(A.identity)).toHaveAttribute("aria-describedby");
     repoint(A, B);

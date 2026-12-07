@@ -47,6 +47,10 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/repo-tabs/store")>()),
   getRepoTabs: () => h.tabs,
+  tabInstanceListed: (id: string) => {
+    const t = h.tabs.find((x) => x.identity === id);
+    return () => t !== undefined && h.tabs.includes(t);
+  },
   tabForPath: () => null,
 }));
 vi.mock("@/lib/repo-tabs/hooks", () => ({
@@ -148,10 +152,11 @@ describe("worktree hints at render (AC-O6)", () => {
     ];
     renderStrip();
     await new Promise((r) => setTimeout(r, 20));
-    expect(listUserWorktrees).not.toHaveBeenCalledWith(
-      tab.path,
-      expect.anything(),
-    );
+    // The strip's own label reads the open checkout's worktrees; no read is the
+    // tab's folder's, in any arity.
+    expect(
+      vi.mocked(listUserWorktrees).mock.calls.map(([path]) => path),
+    ).not.toContain(tab.path);
     expect(
       screen.queryByRole("img", { name: opensInWorktreeLabel("repo-3-feat") }),
     ).toBeNull();

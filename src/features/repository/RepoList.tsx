@@ -34,7 +34,10 @@ import {
   stepHighlight,
 } from "@/features/shortcuts/palette-highlight";
 import { copyText } from "@/lib/clipboard";
-import { suppressContextMenu } from "@/lib/context-menu";
+import {
+  openContextMenuFromKey,
+  suppressContextMenu,
+} from "@/lib/context-menu";
 import { applyFrozenOrder, frozenPathKey } from "@/lib/frozen-order";
 import {
   forgeRepoUrl,
@@ -95,10 +98,6 @@ const reopenDescId = (base: string, path: string) =>
 const REOPEN_ESCAPE_DESC = `${formatBinding("shift+enter")} opens the main workspace`;
 const reopenTitle = (name: string) =>
   `Opens in worktree ${name}. ${formatBinding("shift+enter")} or ${formatBinding("shift")}+click opens the main workspace.`;
-
-/** Inset from the row's leading edge for a keyboard-opened menu's anchor, so the
- *  popup hangs beside the row rather than off the viewport edge. */
-const MENU_KEY_ANCHOR_INSET_PX = 12;
 
 // Paths whose visibility probe has already been attempted this app session, so
 // a failing probe (e.g. a signed-out provider) is retried at most once per
@@ -422,16 +421,7 @@ export function RepoList({
       '[data-highlighted="true"] [role="option"]',
     );
     if (!menuTarget) return;
-    const rect = menuTarget.getBoundingClientRect();
-    menuTarget.dispatchEvent(
-      new MouseEvent("contextmenu", {
-        bubbles: true,
-        cancelable: true,
-        button: 2,
-        clientX: Math.round(rect.left + MENU_KEY_ANCHOR_INSET_PX),
-        clientY: Math.round(rect.top + rect.height / 2),
-      }),
-    );
+    openContextMenuFromKey(menuTarget);
   }
 
   const armMenuKeyFollowUp = useMenuKeyFollowUpCanceller();

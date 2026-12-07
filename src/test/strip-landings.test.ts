@@ -115,6 +115,84 @@ describe("landing queue: timing", () => {
     fireEvent.blur(window);
     expect(document.activeElement).toBe(f.item(A));
   });
+
+  it("U18 a second activation key pressed and released under a held one releases nothing", () => {
+    const f = setup();
+    holdKey("Enter");
+    f.queue.enqueue(tab(A));
+    holdKey(" ");
+    releaseKey(" ");
+    expect(document.activeElement).toBe(document.body);
+    releaseKey("Enter");
+    expect(document.activeElement).toBe(f.item(A));
+  });
+
+  it("U18 the landing waits for the last of two held keys, whichever goes up first", () => {
+    const f = setup();
+    holdKey("Enter");
+    holdKey(" ");
+    f.queue.enqueue(tab(A));
+    releaseKey("Enter");
+    expect(document.activeElement).toBe(document.body);
+    releaseKey(" ");
+    expect(document.activeElement).toBe(f.item(A));
+  });
+
+  it("U18 a window blur clears every held key", () => {
+    const f = setup();
+    holdKey("Enter");
+    holdKey(" ");
+    f.queue.enqueue(tab(A));
+    fireEvent.blur(window);
+    expect(document.activeElement).toBe(f.item(A));
+    (document.activeElement as HTMLElement).blur();
+    // No key is held after the blur: a new move runs at once.
+    f.queue.enqueue(tab(B));
+    expect(document.activeElement).toBe(f.item(B));
+  });
+
+  it("U18 the last stop clears every held key", () => {
+    const f = setup();
+    holdKey("Enter");
+    holdKey(" ");
+    for (const stop of stops.splice(0)) stop();
+    stops.push(trackActivationKeys(), f.queue.start());
+    f.queue.enqueue(tab(A));
+    expect(document.activeElement).toBe(f.item(A));
+  });
+
+  it("U19 a keyup of the held physical key releases, whatever key it reports", () => {
+    const f = setup();
+    fireEvent.keyDown(document.body, { key: "Enter", code: "Enter" });
+    f.queue.enqueue(tab(A));
+    expect(document.activeElement).toBe(document.body);
+    // A modifier pressed in between changes the reported key, not the code.
+    const other = String.fromCharCode(160);
+    fireEvent.keyUp(document.body, { key: other, code: "Enter" });
+    expect(document.activeElement).toBe(f.item(A));
+  });
+
+  it("U19 Enter and keypad Enter held together: nothing lands until both are up", () => {
+    const f = setup();
+    fireEvent.keyDown(document.body, { key: "Enter", code: "Enter" });
+    fireEvent.keyDown(document.body, { key: "Enter", code: "NumpadEnter" });
+    f.queue.enqueue(tab(A));
+    fireEvent.keyUp(document.body, { key: "Enter", code: "NumpadEnter" });
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.keyUp(document.body, { key: "Enter", code: "Enter" });
+    expect(document.activeElement).toBe(f.item(A));
+  });
+
+  it('U19 two keys whose code is "Unidentified" stay apart: nothing lands until both are up', () => {
+    const f = setup();
+    fireEvent.keyDown(document.body, { key: "Enter", code: "Unidentified" });
+    fireEvent.keyDown(document.body, { key: " ", code: "Unidentified" });
+    f.queue.enqueue(tab(A));
+    fireEvent.keyUp(document.body, { key: " ", code: "Unidentified" });
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.keyUp(document.body, { key: "Enter", code: "Unidentified" });
+    expect(document.activeElement).toBe(f.item(A));
+  });
 });
 
 describe("landing queue: one slot", () => {
@@ -250,6 +328,7 @@ const SAMPLE: Record<Landing["kind"], Landing> = {
   "keep-return": { kind: "keep-return" },
   "item-left": { kind: "item-left", id: A },
   tab: { kind: "tab", id: A },
+  moved: { kind: "moved", id: A },
   "menu-closed": { kind: "menu-closed", closing: FOLDED, before: [FOLDED, A] },
   closed: { kind: "closed", closing: FOLDED, before: [FOLDED, A] },
 };
@@ -277,6 +356,13 @@ const ORIGINS: Record<Landing["kind"], Record<Place, boolean>> = {
     outside: false,
   },
   tab: { lost: true, unrendered: true, keep: true, row: true, outside: false },
+  moved: {
+    lost: true,
+    unrendered: true,
+    keep: true,
+    row: true,
+    outside: false,
+  },
   "menu-closed": {
     lost: true,
     unrendered: true,
@@ -413,6 +499,28 @@ describe("landing queue: derivations (no key held)", () => {
     const f = setup();
     f.setNav(null);
     f.queue.enqueue({ kind: "item-left", id: A });
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("U17 moved: the tab itself while it is on screen", () => {
+    const f = setup();
+    f.queue.enqueue({ kind: "moved", id: A });
+    expect(document.activeElement).toBe(f.item(A));
+  });
+
+  it('U17 moved: a listed tab that is folded hands focus to "N more"', () => {
+    const f = setup();
+    const more = f.item("more");
+    f.queue.enqueue({ kind: "moved", id: FOLDED });
+    expect(document.activeElement).toBe(more);
+  });
+
+  it("U17 moved: nothing for a tab no longer listed, nor once the row is gone", () => {
+    const f = setup();
+    f.queue.enqueue({ kind: "moved", id: "/repo/gone" });
+    expect(document.activeElement).toBe(document.body);
+    f.setNav(null);
+    f.queue.enqueue({ kind: "moved", id: A });
     expect(document.activeElement).toBe(document.body);
   });
 

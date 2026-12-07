@@ -25,6 +25,10 @@ export const PREVIOUS_REPO_TAB = "Previous repository tab";
 export const goToRepoTabLabel = (n: number) => `Go to repository tab ${n}`;
 export const ADD_REPO_TO_TABS = "Add repository to tabs";
 export const CLOSE_REPO_TAB = "Close repository tab";
+export const OPEN_REPO_IN_NEW_TAB = "Open repository in new tab…";
+export const CLOSE_OTHER_REPO_TABS = "Close other repository tabs";
+export const MOVE_REPO_TAB_LEFT = "Move repository tab left";
+export const MOVE_REPO_TAB_RIGHT = "Move repository tab right";
 export const MOVE_LEFT_FIRST = "Move left (already first)";
 export const MOVE_RIGHT_LAST = "Move right (already last)";
 export const CLOSE_OTHER_TABS_NONE = "Close other tabs (no other tabs)";
@@ -32,6 +36,8 @@ export const OPEN_IN_NEW_TAB_HELD = "Open in new tab (a repository is opening)";
 export const addTabFailedTitle = (name: string) =>
   `Couldn't add ${name} as a tab`;
 export const ADD_TO_TABS_CHECKING = "Add to tabs (checking)";
+export const TAB_CHANGE_NOT_SAVED =
+  "Couldn't save the tab change. The tabs are back as they were.";
 export const stillAddingNotice = (name: string) =>
   `Still adding ${name} as a tab. It will appear once it is saved.`;
 export const opensInWorktreeLabel = (worktree: string) =>

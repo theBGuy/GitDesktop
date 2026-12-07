@@ -8,7 +8,11 @@ import {
   stillAddingNotice,
 } from "@/features/repo-tabs/strings";
 import {
+  beginOpening,
+  cancelOpening,
   clearTabOpenState,
+  openingIdentity,
+  setLandingPhase,
   useTabOpenState,
 } from "@/features/repo-tabs/tab-open-state";
 import {
@@ -30,7 +34,15 @@ import {
 } from "@/features/repository/useOpenRepoByPath";
 import { track } from "@/lib/analytics";
 import type { RepoInfo } from "@/lib/git/types";
-import type { RepoTabEntry } from "@/lib/repo-tabs/store";
+import {
+  closeOtherRepoTabs,
+  closeRepoTab,
+  closeRepoTabAt,
+  moveRepoTab,
+  type RepoTabEntry,
+  rehomeRepoTabs,
+  retargetRepoTab,
+} from "@/lib/repo-tabs/store";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastComposedError } from "@/lib/toast";
@@ -87,6 +99,10 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
 vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/repo-tabs/store")>()),
   getRepoTabs: () => h.tabs,
+  tabInstanceListed: (id: string) => {
+    const t = h.tabs.find((x) => x.identity === id);
+    return () => t !== undefined && h.tabs.includes(t);
+  },
   onRepoTabsChange: (listener: (tabs: readonly RepoTabEntry[]) => void) => {
     h.tabListeners.add(listener);
     return () => {
@@ -100,7 +116,12 @@ vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
     return byPath ?? h.tabs.find((t) => t.identity === id) ?? null;
   },
   addRepoTab: (repo: { path: string; name: string }) => h.add(repo),
-  closeRepoTab: vi.fn(),
+  retargetRepoTab: vi.fn(() => false),
+  closeRepoTab: vi.fn(async () => null),
+  closeOtherRepoTabs: vi.fn(async () => null),
+  moveRepoTab: vi.fn(async () => null),
+  closeRepoTabAt: vi.fn(async () => null),
+  rehomeRepoTabs: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/last-checkout/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/last-checkout/store")>()),
@@ -560,7 +581,7 @@ describe("a pick that fails", () => {
     await vi.waitFor(() => expect(h.open).toHaveBeenCalledOnce());
     setTabs([B]);
     gate.resolve(false);
-    await expect(pick).resolves.toBe("missing");
+    await expect(pick).resolves.toBe("superseded");
     // A is back in the list the hook reads, so a stored mark would show.
     setTabs([A, B]);
     expect(screen.getByTestId(A.identity)).toBeTruthy();
@@ -783,15 +804,18 @@ describe("repo_tab_opened", () => {
   it.each<TabPickVia>(["tab", "overflow", "action"])(
     "a %s pick that lands sends one event with the tab count",
     async (via) => {
-      const setItem = vi.spyOn(Storage.prototype, "setItem");
       const { openTab } = setup();
       await expect(openTab(B, { via })).resolves.toBe("opened");
       expect(tabEvents()).toEqual([{ via, tab_count: 2 }]);
       expect(openedPaths()).toEqual([B.path]);
-      // Only the route opened anything: no tab was added, nothing persisted.
+      // The pick only opens: it writes nothing to the tab list.
       expect(h.add).not.toHaveBeenCalled();
-      expect(setItem).not.toHaveBeenCalled();
-      setItem.mockRestore();
+      expect(retargetRepoTab).not.toHaveBeenCalled();
+      expect(closeRepoTab).not.toHaveBeenCalled();
+      expect(closeOtherRepoTabs).not.toHaveBeenCalled();
+      expect(moveRepoTab).not.toHaveBeenCalled();
+      expect(closeRepoTabAt).not.toHaveBeenCalled();
+      expect(rehomeRepoTabs).not.toHaveBeenCalled();
     },
   );
 
@@ -1594,5 +1618,233 @@ describe("the new-tab add's busy read", () => {
     expect(newTabAddBusy()).toBe(false);
     gate.resolve();
     await expect(pick).resolves.toBe(true);
+  });
+});
+
+describe("the pick's stand and its tab instance", () => {
+  const gone = { kind: "notARepo", message: "gone" };
+
+  it("a second press on a tab whose pick was retired opens it again", async () => {
+    const gate = deferred<boolean>();
+    h.open.mockImplementationOnce(() => gate.promise);
+    const { openTab } = setup();
+    const first = openTab(A, { via: "tab" });
+    await vi.waitFor(() => expect(busy(A)).toBe("true"));
+    // A newer open retires the pick while its route still waits.
+    claimRepoOpen();
+    const second = await openTab(A, { via: "tab" });
+    expect(h.open).toHaveBeenCalledTimes(2);
+    expect(second).toBe("opened");
+    gate.resolve(false);
+    await expect(first).resolves.toBe("superseded");
+  });
+
+  it("a pick in its landing phase still stands once a newer open is claimed", async () => {
+    // The route reports its switch requested while the folder has not moved, so
+    // the slot stays in its landing phase; its route's own open moves the epoch.
+    h.open.mockResolvedValue(true);
+    const { openTab } = setup();
+    await expect(openTab(A, { via: "tab" })).resolves.toBe("opened");
+    claimRepoOpen();
+    expect(openingIdentity()).toBe(A.identity);
+    await expect(openTab(A, { via: "tab" })).resolves.toBe("noop");
+    expect(h.open).toHaveBeenCalledOnce();
+  });
+
+  it("a missing mark does not return when its tab is closed and added again", async () => {
+    h.open.mockResolvedValue(false);
+    h.validate.mockRejectedValue(gone);
+    const { openTab } = setup();
+    await expect(openTab(A, { via: "tab" })).resolves.toBe("missing");
+    expect(screen.getByTitle(MISSING_FOLDER)).toBeTruthy();
+    setTabs([B]);
+    // The same repository added again: a new tab instance at the same path.
+    setTabs([{ ...A }, B]);
+    expect(screen.getByTestId(A.identity)).toBeTruthy();
+    expect(screen.queryByTitle(MISSING_FOLDER)).toBeNull();
+  });
+
+  it("an open by another route that lands in the tab's folder clears its mark", async () => {
+    h.open.mockResolvedValue(false);
+    h.validate.mockRejectedValue(gone);
+    const { openTab } = setup();
+    await expect(openTab(A, { via: "tab" })).resolves.toBe("missing");
+    expect(screen.getByTitle(MISSING_FOLDER)).toBeTruthy();
+    // Another spelling of the tab's own folder, opened with no tab pick.
+    act(() =>
+      useUiStore.setState({ repoPath: "c:/repos/alpha", repoName: "alpha" }),
+    );
+    expect(screen.queryByTitle(MISSING_FOLDER)).toBeNull();
+  });
+
+  it("a late folder check never marks a tab closed and added again", async () => {
+    h.open.mockResolvedValueOnce(false);
+    const held: { reject: (e: unknown) => void } = { reject: () => undefined };
+    h.validate.mockImplementationOnce(
+      () =>
+        new Promise<RepoInfo>((_, reject) => {
+          held.reject = reject;
+        }),
+    );
+    const { openTab } = setup();
+    const pick = openTab(A, { via: "tab" });
+    await vi.waitFor(() => expect(h.validate).toHaveBeenCalledOnce());
+    setTabs([B]);
+    setTabs([{ ...A }, B]);
+    held.reject(gone);
+    await expect(pick).resolves.toBe("missing");
+    expect(screen.getByTestId(A.identity)).toBeTruthy();
+    expect(screen.queryByTitle(MISSING_FOLDER)).toBeNull();
+  });
+});
+
+describe("closing a tab during its pick", () => {
+  it("closing a tab while its pick is opening cancels the pick", async () => {
+    const gate = deferred<boolean>();
+    h.open.mockImplementation(() => gate.promise);
+    h.validate.mockRejectedValue({ kind: "notARepo", message: "gone" });
+    const { openTab } = setup();
+    const pick = openTab(A, { via: "tab" });
+    await vi.waitFor(() => expect(busy(A)).toBe("true"));
+    const claim = h.open.mock.calls[0]?.[2] ?? (() => true);
+    setTabs([B]);
+    expect(claim()).toBe(false);
+    // The busy mark went at the close: the tab added again draws none.
+    setTabs([{ ...A }, B]);
+    expect(busy(A)).toBeNull();
+    gate.resolve(false);
+    await expect(pick).resolves.toBe("superseded");
+    expect(h.validate).not.toHaveBeenCalled();
+    expect(screen.queryByTitle(MISSING_FOLDER)).toBeNull();
+  });
+
+  it("a landing-phase pick survives a close", async () => {
+    // The route reports its switch requested while the folder has not moved.
+    h.open.mockResolvedValue(true);
+    const { openTab } = setup();
+    await expect(openTab(A, { via: "tab" })).resolves.toBe("opened");
+    expect(busy(A)).toBe("true");
+    setTabs([B]);
+    expect(openingIdentity()).toBe(A.identity);
+    // The same tab listed again still draws the landing pick's busy mark.
+    setTabs([A, B]);
+    expect(busy(A)).toBe("true");
+  });
+
+  it("a close's cancel leaves a slot already in its landing phase", () => {
+    const token = beginOpening(A.identity, () => true, {
+      path: A.path,
+      preferMain: false,
+    });
+    setLandingPhase(token);
+    cancelOpening(token);
+    expect(openingIdentity()).toBe(A.identity);
+  });
+
+  it("a close while the press waits on the current-pick lookup leaves an older pick its place", async () => {
+    useUiStore.setState({ repoPath: OTHER, repoName: "other", view: "help" });
+    const gate = deferred<boolean>();
+    h.open.mockImplementationOnce(() => gate.promise);
+    const { openTab } = setup();
+    const pickB = openTab(B, { via: "tab" });
+    await vi.waitFor(() => expect(busy(B)).toBe("true"));
+    const held = deferred<string>();
+    h.strict.mockImplementationOnce(() => held.promise);
+    const lookups = () => h.strict.mock.calls.filter(([p]) => p === OTHER);
+    const pick = openTab(A, { via: "tab" });
+    await vi.waitFor(() => expect(lookups()).toHaveLength(2));
+    setTabs([B]);
+    held.resolve("id:other");
+    await expect(pick).resolves.toBe("superseded");
+    expect(openedPaths()).toEqual([B.path]);
+    expect(openingIdentity()).toBe(B.identity);
+    expect(busy(B)).toBe("true");
+    expect(useUiStore.getState().view).toBe("help");
+    gate.resolve(false);
+    await expect(pickB).resolves.toBe("failed");
+  });
+
+  it("a close while the press waits on the lookup returns nothing, even when the lookup then names the tab", async () => {
+    useUiStore.setState({ repoPath: OTHER, repoName: "other", view: "help" });
+    const gate = deferred<boolean>();
+    h.open.mockImplementationOnce(() => gate.promise);
+    const { openTab } = setup();
+    const pickB = openTab(B, { via: "tab" });
+    await vi.waitFor(() => expect(busy(B)).toBe("true"));
+    const held = deferred<string>();
+    h.strict.mockImplementationOnce(() => held.promise);
+    const lookups = () => h.strict.mock.calls.filter(([p]) => p === OTHER);
+    const pick = openTab(A, { via: "tab" });
+    await vi.waitFor(() => expect(lookups()).toHaveLength(2));
+    // Closed, then added again as a new tab: the lookup finds that new tab.
+    setTabs([B]);
+    setTabs([{ ...A }, B]);
+    h.peek.mockImplementation((p) => (p === OTHER ? A.identity : undefined));
+    held.resolve(A.identity);
+    await expect(pick).resolves.toBe("superseded");
+    expect(useUiStore.getState().view).toBe("help");
+    expect(openingIdentity()).toBe(B.identity);
+    expect(busy(B)).toBe("true");
+    expect(openedPaths()).toEqual([B.path]);
+    gate.resolve(false);
+    await expect(pickB).resolves.toBe("failed");
+  });
+
+  it("the pick's close listener goes with the close it cancelled", async () => {
+    const gate = deferred<boolean>();
+    h.open.mockImplementation(() => gate.promise);
+    const { openTab } = setup();
+    const before = h.tabListeners.size;
+    const pick = openTab(A, { via: "tab" });
+    await vi.waitFor(() => expect(busy(A)).toBe("true"));
+    expect(h.tabListeners.size).toBe(before + 1);
+    setTabs([B]);
+    expect(h.tabListeners.size).toBe(before);
+    gate.resolve(false);
+    await expect(pick).resolves.toBe("superseded");
+    expect(h.tabListeners.size).toBe(before);
+  });
+});
+
+describe("a folder check that an open outran", () => {
+  const gone = { kind: "notARepo", message: "gone" };
+
+  /** A pick whose route fails, held on its folder check until `answer`. */
+  async function heldCheck() {
+    h.open.mockResolvedValueOnce(false);
+    const held: { reject: (e: unknown) => void } = { reject: () => undefined };
+    h.validate.mockImplementationOnce(
+      () =>
+        new Promise<RepoInfo>((_, reject) => {
+          held.reject = reject;
+        }),
+    );
+    const { openTab } = setup();
+    const pick = openTab(A, { via: "tab" });
+    await vi.waitFor(() => expect(h.validate).toHaveBeenCalledOnce());
+    return { pick, answer: () => held.reject(gone) };
+  }
+
+  it("writes no mark when the folder opened meanwhile is still on screen", async () => {
+    const { pick, answer } = await heldCheck();
+    act(() => {
+      useUiStore.setState({ repoPath: "c:/repos/alpha", view: "repo" });
+    });
+    answer();
+    await expect(pick).resolves.toBe("missing");
+    expect(screen.queryByTitle(MISSING_FOLDER)).toBeNull();
+  });
+
+  it("writes no mark when the folder opened meanwhile was left for another", async () => {
+    const { pick, answer } = await heldCheck();
+    act(() => {
+      useUiStore.setState({ repoPath: "c:/repos/alpha", view: "repo" });
+    });
+    act(() => {
+      useUiStore.setState({ repoPath: OTHER, view: "repo" });
+    });
+    answer();
+    await expect(pick).resolves.toBe("missing");
+    expect(screen.queryByTitle(MISSING_FOLDER)).toBeNull();
   });
 });

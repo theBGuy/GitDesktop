@@ -3,6 +3,7 @@ import {
   act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
@@ -45,6 +46,7 @@ import {
   clearNotification,
   type NotificationKind,
   type NotificationTarget,
+  useNotifications,
 } from "@/lib/stores/notifications";
 import type { ReviewTask } from "@/lib/stores/reviews";
 import {
@@ -65,7 +67,23 @@ const nt = vi.hoisted(() => ({
   busy: false,
   reviews: [] as ReviewTask[],
   clears: [] as { id: string; menuShown: boolean }[],
+  // While set, every menu's close-settle wait is this promise.
+  closeHeld: null as Promise<void> | null,
 }));
+vi.mock("@/features/repository/publish-confirm", async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import("@/features/repository/publish-confirm")
+    >();
+  return {
+    ...actual,
+    useCloseSettled: (open: boolean) => {
+      const real = actual.useCloseSettled(open);
+      const held = nt.closeHeld;
+      return held === null ? real : { ...real, waitClosed: () => held };
+    },
+  };
+});
 vi.mock("@/features/repo-tabs/use-tab-open", async (importOriginal) => ({
   ...(await importOriginal<
     typeof import("@/features/repo-tabs/use-tab-open")
@@ -261,7 +279,7 @@ async function mountDock(rows: RowSpec[], runs: ActiveRun[] = []) {
     st().setActivityOpen(true);
     await new Promise((r) => setTimeout(r, 0));
   });
-  render(
+  const view = render(
     <QueryClientProvider
       client={
         new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -279,6 +297,7 @@ async function mountDock(rows: RowSpec[], runs: ActiveRun[] = []) {
         ?.contains(document.activeElement),
     ).toBe(true),
   );
+  return view;
 }
 
 const notifRow = (title: string) =>
@@ -350,6 +369,7 @@ beforeEach(() => {
   nt.busy = false;
   nt.reviews = [];
   nt.clears = [];
+  nt.closeHeld = null;
   vi.mocked(claimRepoOpen).mockClear();
   vi.mocked(openAutomationResult).mockReset();
   vi.mocked(loadSettings).mockImplementation(async () =>
@@ -1364,6 +1384,61 @@ describe("N15: the menu's Clear re-checks its row once the menu has closed", () 
     expect(nt.clears.map((x) => x.id)).toEqual([
       first.getAttribute("data-row"),
     ]);
+  });
+});
+
+describe("N19: the menu's Clear outlives the dock", () => {
+  it("a Clear whose dock closed before its menu settled still clears", async () => {
+    await mountDock([
+      { kind: "pr-opened", title: "the first event", target: PR },
+      { kind: "ci-run", title: "the second event" },
+    ]);
+    const inbox = renderHook(() => useNotifications());
+    const top = await notifRow("the first event");
+    const id = top.getAttribute("data-row");
+    const ids = () => inbox.result.current.map((n) => n.id);
+    expect(ids()).toContain(id);
+    act(() => top.focus());
+    fireEvent.keyDown(top, { key: "ContextMenu" });
+    await screen.findByRole("menu");
+    act(() => {
+      fireEvent.click(menuItem("Clear"));
+      st().setActivityOpen(false);
+    });
+    await waitFor(() => expect(popup()).toBeNull());
+    await waitFor(() => expect(ids()).not.toContain(id), { timeout: 2000 });
+    expect(ids()).toHaveLength(1);
+    expect(nt.clears).toEqual([{ id, menuShown: false }]);
+  });
+
+  it("a Clear the open panel accepted still clears when it unmounts before its queue runs", async () => {
+    const settled = deferred<void>();
+    nt.closeHeld = settled.promise;
+    const view = await mountDock([
+      { kind: "pr-opened", title: "the first event", target: PR },
+      { kind: "ci-run", title: "the second event" },
+    ]);
+    const inbox = renderHook(() => useNotifications());
+    const top = await notifRow("the first event");
+    const id = top.getAttribute("data-row");
+    const ids = () => inbox.result.current.map((n) => n.id);
+    act(() => top.focus());
+    fireEvent.keyDown(top, { key: "ContextMenu" });
+    await screen.findByRole("menu");
+    fireEvent.click(menuItem("Clear"));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(ids()).toContain(id);
+    // The continuation queues the Clear on the mounted panel; the panel goes
+    // before React renders that update.
+    settled.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    // Nothing cleared yet: the queue still waits on its render.
+    expect(nt.clears).toEqual([]);
+    view.unmount();
+    await waitFor(() => expect(ids()).not.toContain(id));
+    expect(ids()).toHaveLength(1);
+    expect(nt.clears.map((c) => c.id)).toEqual([id]);
   });
 });
 

@@ -15,21 +15,32 @@ import { findReopenRecord } from "@/lib/last-checkout/resolve";
 import { getLastCheckoutSnapshot } from "@/lib/last-checkout/store";
 import {
   addRepoTab,
+  closeOtherRepoTabs,
   closeRepoTab,
+  closeRepoTabAt,
   type DepartureCell,
   getRepoTabs,
+  moveRepoTab,
+  onRepoTabsChange,
   type RepoTabEntry,
+  type TabSaveFailure,
   tabForPath,
+  tabInstanceListed,
 } from "@/lib/repo-tabs/store";
 import type { RecentRepo } from "@/lib/settings/api";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { isAppError } from "@/lib/tauri/invoke";
 import { toastComposedError } from "@/lib/toast";
-import { addTabFailedTitle, stillAddingNotice } from "./strings";
+import {
+  addTabFailedTitle,
+  stillAddingNotice,
+  TAB_CHANGE_NOT_SAVED,
+} from "./strings";
 import { tabViews } from "./tab-model";
 import {
   beginOpening,
+  cancelOpening,
   clearMissing,
   clearOpening,
   landingPhasePending,
@@ -223,10 +234,17 @@ export function useOpenTab(): (
     async (tab, opts) => {
       const preferMain = opts.preferMain === true;
       if (repeatsOpening(tab.identity, opts.row, preferMain)) return "noop";
+      // The tab instance pressed: a close of it cancels a pick still opening,
+      // and only it can take the pick's missing mark.
+      const listed = tabInstanceListed(tab.identity);
       const reservation = opts.reservation ?? reserveRepoOpen();
       const unmoved = opts.watermark ?? repoOpenWatermark();
       const live = () => useUiStore.getState();
-      if (await isCurrentPick(tab, opts.row)) {
+      const current = await isCurrentPick(tab, opts.row);
+      // A tab closed during the lookup cancels its press before it claims, so
+      // an older pick keeps its place.
+      if (!listed()) return "superseded";
+      if (current) {
         const onRepoView = live().view === "repo";
         // While a pick is opening, or once anything moved since the press, the
         // reservation decides on every view: null is "superseded", else a
@@ -244,8 +262,9 @@ export function useOpenTab(): (
         returnToOpenRepo();
         return "returned";
       }
-      const stillCurrent = reservation();
-      if (stillCurrent === null) return "superseded";
+      const claim = reservation();
+      if (claim === null) return "superseded";
+      const stillCurrent = () => claim() && listed();
       // Only a press that takes effect ends the previous pick's marks.
       endLanding?.();
       endTabWatch?.();
@@ -257,6 +276,13 @@ export function useOpenTab(): (
       const token = beginOpening(tab.identity, stillCurrent, {
         path: rowPath,
         preferMain,
+      });
+      // At the close itself: the route can wait long before its next check.
+      // Removes itself once it cancels, since the route may never return.
+      const endCancel = onRepoTabsChange(() => {
+        if (listed()) return;
+        cancelOpening(token);
+        endCancel();
       });
       const count = (pickCounts.get(tab.identity) ?? 0) + 1;
       pickCounts.set(tab.identity, count);
@@ -306,17 +332,27 @@ export function useOpenTab(): (
         // The route failed and toasted: the busy mark ends with it, so the tab
         // can be picked again while the folder is diagnosed.
         clearOpening(token);
+        // An open landing in the tab's folder during the check, by any route,
+        // makes its verdict stale.
+        const folder = normPath(tab.path);
+        let landedMeanwhile = false;
+        const endLandingWatch = useUiStore.subscribe((s, prev) => {
+          if (s.repoPath === prev.repoPath || s.repoPath === null) return;
+          if (normPath(s.repoPath) === folder) landedMeanwhile = true;
+        });
         const gone = await folderGone(tab.path);
+        endLandingWatch();
         if ((outcomeCounts.get(tab.identity) ?? 0) > count) {
           result = "superseded";
           return result;
         }
         noteOutcome(tab.identity, count);
         result = gone ? "missing" : "failed";
-        if (gone && getRepoTabs().some((t) => t.identity === tab.identity))
-          markMissing(tab.identity, tab.path);
+        if (gone && listed() && !landedMeanwhile)
+          markMissing(tab.identity, tab.path, listed);
         return result;
       } finally {
+        endCancel();
         if (result !== "opened") clearOpening(token);
       }
     },
@@ -507,11 +543,25 @@ export function useOpenInNewTab(): (
   );
 }
 
-/** Keep (the open repository becomes a tab) and close, shared by every route.
- *  Keep answers the add's outcome, or null with no repository open. */
+function toastSaveFailed(failure: TabSaveFailure): void {
+  if (failure === null) return;
+  toastComposedError({
+    title: TAB_CHANGE_NOT_SAVED,
+    errors: [failure.error],
+    description: presentError(failure.error).summary,
+  });
+}
+
+/** The tab writes every route shares. Keep answers the add's outcome, or null
+ *  with no repository open. A close, Close other tabs and a move show one
+ *  notice when their save fails; the close by folder shows none, since it
+ *  serves a removal made while no tab was on screen. */
 export function useTabCommands(): {
   keepOpenRepo: () => Promise<RepoTabEntry | "late" | "failed" | null>;
   closeTab: (identity: string) => void;
+  closeOtherTabs: (identity: string) => void;
+  moveTab: (identity: string, toIndex: number) => void;
+  closeTabAt: (path: string) => void;
 } {
   const keepOpenRepo = useCallback(async () => {
     const { repoPath, repoName } = useUiStore.getState();
@@ -519,7 +569,16 @@ export function useTabCommands(): {
     return addTabBounded({ path: repoPath, name: repoName });
   }, []);
   const closeTab = useCallback((identity: string) => {
-    closeRepoTab(identity);
+    void closeRepoTab(identity).then(toastSaveFailed);
   }, []);
-  return { keepOpenRepo, closeTab };
+  const closeOtherTabs = useCallback((identity: string) => {
+    void closeOtherRepoTabs(identity).then(toastSaveFailed);
+  }, []);
+  const moveTab = useCallback((identity: string, toIndex: number) => {
+    void moveRepoTab(identity, toIndex).then(toastSaveFailed);
+  }, []);
+  const closeTabAt = useCallback((path: string) => {
+    void closeRepoTabAt(path);
+  }, []);
+  return { keepOpenRepo, closeTab, closeOtherTabs, moveTab, closeTabAt };
 }

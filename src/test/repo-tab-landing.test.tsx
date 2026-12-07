@@ -144,6 +144,10 @@ vi.mock(
 vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/repo-tabs/store")>()),
   getRepoTabs: () => h.tabs,
+  tabInstanceListed: (id: string) => {
+    const t = h.tabs.find((x) => x.identity === id);
+    return () => t !== undefined && h.tabs.includes(t);
+  },
   tabForPath: (path: string | null) => {
     if (path === null) return null;
     const identity = h.known.get(fold(path));
@@ -311,6 +315,7 @@ describe("a tab pick lands where a recents click on its main row lands", () => {
   it("a record whose main path is another folder", async () => {
     h.records = [{ ...LIVE_RECORD, mainPath: "C:/repos/elsewhere" }];
     const { clicked, picked } = await bothLand(ROW, TAB);
+    expect(clicked).toEqual(MAIN);
     expect(picked).toEqual(clicked);
   });
 
@@ -407,6 +412,50 @@ describe("a row pick opens the row that was clicked", () => {
       { preferMain: true, tab: "pick" },
     );
     expect(opened()).toEqual([MAIN]);
+  });
+
+  describe("from another, tabbed repository", () => {
+    const OTHER_TAB: RepoTabEntry = {
+      identity: "C:/repos/other/.git",
+      path: OTHER.root,
+      name: "other",
+    };
+    beforeEach(() => {
+      h.tabs = [TAB, OTHER_TAB];
+      useUiStore.setState({
+        repoPath: OTHER.root,
+        repoName: "other",
+        view: "repo",
+      });
+    });
+
+    it("the main row from another repository opens the linked worktree its record names", async () => {
+      const { newTab } = entryPoints(ROW, WT_ROW);
+      await expect(newTab({ path: MAIN.root, name: "demo" })).resolves.toBe(
+        true,
+      );
+      expect(h.route).toHaveBeenCalledExactlyOnceWith(
+        MAIN.root,
+        "recent",
+        expect.any(Function),
+        { preferMain: false, tab: "pick" },
+      );
+      expect(opened()).toEqual([WT]);
+    });
+
+    it("the main row with Shift from another repository opens main", async () => {
+      const { newTab } = entryPoints(ROW, WT_ROW);
+      await expect(
+        newTab({ path: MAIN.root, name: "demo" }, { preferMain: true }),
+      ).resolves.toBe(true);
+      expect(h.route).toHaveBeenCalledExactlyOnceWith(
+        MAIN.root,
+        "recent",
+        expect.any(Function),
+        { preferMain: true, tab: "pick" },
+      );
+      expect(opened()).toEqual([MAIN]);
+    });
   });
 
   it("the open folder's own row does nothing on the repository view and returns from another screen", async () => {
@@ -765,7 +814,7 @@ describe("a plain open from a tab looks up the tab it would re-point", () => {
   describe("a tab pick or new-tab open never plans a re-point", () => {
     let lookup = planOf(null);
     beforeEach(() => {
-      // The open repository is tabbed and the pick's tab closes mid-hold.
+      // The open repository is tabbed; R7 and R8 close the pick's tab mid-hold.
       h.tabs = [OTHER_TAB, TAB];
       h.records = [LIVE_RECORD];
       // A lookup that would resolve the landing's entry and re-point if asked.
@@ -799,8 +848,8 @@ describe("a plain open from a tab looks up the tab it would re-point", () => {
       const { pick } = entryPoints(ROW);
       const picked = pick(TAB, { via: "tab" });
       await release();
-      await expect(picked).resolves.toBe("opened");
-      expect(useUiStore.getState().repoPath).toBe(WT.root);
+      await expect(picked).resolves.toBe("superseded");
+      expect(useUiStore.getState().repoPath).toBe(OTHER.root);
       expect(h.plan).not.toHaveBeenCalled();
       expect(lookup.land).not.toHaveBeenCalled();
       expect(h.tabs).toEqual([OTHER_TAB]);
@@ -811,8 +860,8 @@ describe("a plain open from a tab looks up the tab it would re-point", () => {
       const { newTab } = entryPoints(ROW);
       const picked = newTab({ path: MAIN.root, name: "demo" });
       await release();
-      await expect(picked).resolves.toBe(true);
-      expect(useUiStore.getState().repoPath).toBe(WT.root);
+      await expect(picked).resolves.toBe(false);
+      expect(useUiStore.getState().repoPath).toBe(OTHER.root);
       expect(h.add).toHaveBeenCalledExactlyOnceWith({
         path: MAIN.root,
         name: "demo",
@@ -820,6 +869,24 @@ describe("a plain open from a tab looks up the tab it would re-point", () => {
       expect(h.plan).not.toHaveBeenCalled();
       expect(lookup.land).not.toHaveBeenCalled();
       expect(h.tabs).toEqual([OTHER_TAB]);
+    });
+
+    it("R7b: a tab pick that lands", async () => {
+      const { pick } = entryPoints(ROW);
+      await expect(pick(TAB, { via: "tab" })).resolves.toBe("opened");
+      expect(useUiStore.getState().repoPath).toBe(WT.root);
+      expect(h.plan).not.toHaveBeenCalled();
+      expect(lookup.land).not.toHaveBeenCalled();
+    });
+
+    it("R8b: a new-tab row pick that lands", async () => {
+      const { newTab } = entryPoints(ROW);
+      await expect(newTab({ path: MAIN.root, name: "demo" })).resolves.toBe(
+        true,
+      );
+      expect(useUiStore.getState().repoPath).toBe(WT.root);
+      expect(h.plan).not.toHaveBeenCalled();
+      expect(lookup.land).not.toHaveBeenCalled();
     });
   });
 });

@@ -12,12 +12,17 @@ import {
 import { RepoTabActions } from "@/features/repo-tabs/RepoTabActions";
 import {
   ADD_REPO_TO_TABS,
+  CLOSE_OTHER_REPO_TABS,
   CLOSE_REPO_TAB,
   goToRepoTabLabel,
+  MOVE_REPO_TAB_LEFT,
+  MOVE_REPO_TAB_RIGHT,
   NEXT_REPO_TAB,
+  OPEN_REPO_IN_NEW_TAB,
   PREVIOUS_REPO_TAB,
 } from "@/features/repo-tabs/strings";
 import { clearTabOpenState } from "@/features/repo-tabs/tab-open-state";
+import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import { track } from "@/lib/analytics";
 import { dispatchShortcut, useHotkeysListener } from "@/lib/hotkeys/hotkeys";
 import {
@@ -75,9 +80,13 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
 vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/repo-tabs/store")>()),
   getRepoTabs: () => h.tabs,
+  tabInstanceListed: (id: string) => {
+    const t = h.tabs.find((x) => x.identity === id);
+    return () => t !== undefined && h.tabs.includes(t);
+  },
   tabForPath: (path: string | null) => tabAt(path),
   addRepoTab: (repo: { path: string; name: string }) => h.add(repo),
-  closeRepoTab: vi.fn(),
+  closeRepoTab: vi.fn(async () => null),
 }));
 vi.mock("@/lib/repo-tabs/hooks", async () => {
   const { useUiStore: store } = await import("@/lib/stores/ui");
@@ -184,7 +193,7 @@ const openedPaths = () => h.open.mock.calls.map((c) => c[0]);
 
 describe("registry rows", () => {
   const row = (id: string) => ACTIONS.find((a) => a.id === id);
-  it("registers the 13 tab actions as literal rows with the table's labels", () => {
+  it("registers the 16 repo-tab actions as literal rows with the table's labels", () => {
     expect(row("next-repo-tab")).toEqual({
       id: "next-repo-tab",
       label: NEXT_REPO_TAB,
@@ -216,11 +225,34 @@ describe("registry rows", () => {
       category: "Repository",
       defaultBinding: null,
     });
-    expect(ACTIONS.filter((a) => a.id.includes("repo-tab"))).toHaveLength(13);
+    expect(ACTIONS.filter((a) => a.id.includes("repo-tab"))).toHaveLength(16);
     expect(Object.keys(MAC_DEFAULT_BINDINGS)).toEqual([
       "go-back",
       "go-forward",
     ]);
+  });
+
+  it("the four labels equal the registry rows", () => {
+    const rows = [
+      ["open-repo-in-new-tab", OPEN_REPO_IN_NEW_TAB],
+      ["close-other-repo-tabs", CLOSE_OTHER_REPO_TABS],
+      ["move-repo-tab-left", MOVE_REPO_TAB_LEFT],
+      ["move-repo-tab-right", MOVE_REPO_TAB_RIGHT],
+    ] as const;
+    for (const [id, label] of rows)
+      expect(row(id)).toEqual({
+        id,
+        label,
+        category: "Repository",
+        defaultBinding: null,
+      });
+    // The picker's label ends in one ellipsis character, never three dots.
+    expect(OPEN_REPO_IN_NEW_TAB.endsWith("tab…")).toBe(true);
+    // In the Repository group, directly after Close repository tab.
+    const at = ACTIONS.findIndex((a) => a.id === "close-repo-tab");
+    expect(ACTIONS.slice(at + 1, at + 5).map((a) => a.id)).toEqual(
+      rows.map(([id]) => id),
+    );
   });
 });
 
@@ -292,6 +324,27 @@ describe("next and previous repository tab", () => {
     await act(async () => release(false));
   });
 
+  it("Next steps from the current tab once the opening pick was retired", async () => {
+    let release: (ok: boolean) => void = () => undefined;
+    h.open.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const user = userEvent.setup();
+    render(<Harness />);
+    await user.keyboard(NEXT);
+    await waitFor(() => expect(openedPaths()).toEqual([B.path]));
+    // Another open retires B's pick while its route still waits; A is current.
+    act(() => {
+      claimRepoOpen();
+    });
+    await user.keyboard(NEXT);
+    await waitFor(() => expect(openedPaths()).toEqual([B.path, B.path]));
+    await act(async () => release(false));
+  });
+
   it("a step back to the current tab retires the pick it stepped past", async () => {
     let release: () => void = () => undefined;
     h.open.mockImplementationOnce(async (path, _source, stillCurrent) => {
@@ -344,6 +397,28 @@ describe("go to repository tab N", () => {
     await waitFor(() => expect(openedPaths()).toEqual([C.path]));
     await act(async () => dispatchShortcut("go-to-repo-tab-4" as ActionId));
     expect(openedPaths()).toEqual([C.path]);
+  });
+
+  it("opens each of nine tabs at its own number", async () => {
+    const NINE = Array.from({ length: 9 }, (_, i) => tab(`t${i + 1}`));
+    h.tabs = NINE;
+    useUiStore.setState({
+      repoPath: NINE[0].path,
+      repoName: "t1",
+      view: "repo",
+    });
+    render(<Harness />);
+    await act(async () => dispatchShortcut("go-to-repo-tab-1" as ActionId));
+    expect(h.open).not.toHaveBeenCalled();
+    for (let n = 2; n <= 9; n++) {
+      await act(async () =>
+        dispatchShortcut(`go-to-repo-tab-${n}` as ActionId),
+      );
+      await waitFor(() =>
+        expect(useUiStore.getState().repoPath).toBe(NINE[n - 1].path),
+      );
+    }
+    expect(openedPaths()).toEqual(NINE.slice(1).map((t) => t.path));
   });
 
   it("returns to the repository view for the current tab from another screen, untouched", async () => {

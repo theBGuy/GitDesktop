@@ -21,7 +21,7 @@ import { deleteRepoFolder } from "@/lib/git/api";
 import { normPath } from "@/lib/git/path";
 import { isWindows } from "@/lib/hotkeys/binding";
 import { tabWithIdentity } from "@/lib/repo-tabs/list";
-import { getRepoTabs } from "@/lib/repo-tabs/store";
+import { getRepoTabs, repoTabsRead } from "@/lib/repo-tabs/store";
 import { type RecentRepo, repoDisplayName } from "@/lib/settings/api";
 import { useRemoveRecentRepo, useSetRepoAlias } from "@/lib/settings/queries";
 import { runningTaskRuns, useTaskRunStore } from "@/lib/stores/taskRun";
@@ -120,7 +120,7 @@ export function RemoveRepoDialog({
   onClose: () => void;
 }) {
   const removeRecent = useRemoveRecentRepo();
-  const { closeTab } = useTabCommands();
+  const { closeTab, closeTabAt } = useTabCommands();
   const repoPath = useUiStore((s) => s.repoPath);
   const closeRepoUnguarded = useUiStore((s) => s.closeRepoUnguarded);
   const openRepo = useUiStore((s) => s.openRepo);
@@ -143,6 +143,9 @@ export function RemoveRepoDialog({
     const pinnedTab = getRepoTabs().find(
       (t) => normPath(t.path) === normPath(repo.path),
     );
+    // With no tab list read yet the view may lack this folder's tab: a removal
+    // that pinned none then queues a close of it by folder, on the disk list.
+    const unread = !repoTabsRead();
     let trashed = false;
     // Taken at the close, so an open or navigation made during the awaits below
     // retires the failure reopen.
@@ -171,6 +174,7 @@ export function RemoveRepoDialog({
       if (liveTab && normPath(liveTab.path) === normPath(repo.path)) {
         closeTab(liveTab.identity);
       }
+      if (pinnedTab === undefined && unread) closeTabAt(repo.path);
       toast.success(
         moveToTrash
           ? `${display} moved to the ${trashName}`

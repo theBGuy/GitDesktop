@@ -14,7 +14,9 @@ import type { RepoTabEntry } from "@/lib/repo-tabs/list";
 const h = vi.hoisted(() => ({
   disk: new Map<string, unknown>(),
   openGate: null as Promise<void> | null,
+  failOpen: false,
   loads: 0,
+  tabGets: 0,
   peek: new Map<string, string>(),
   identity: vi.fn<(repo: string) => Promise<string>>(),
   ui: null as unknown as UseBoundStore<StoreApi<{ repoPath: string | null }>>,
@@ -27,7 +29,10 @@ vi.mock("@/lib/stores/ui", async () => {
 });
 vi.mock("@/lib/plugin-store", () => {
   const store = {
-    get: async (key: string) => structuredClone(h.disk.get(key)),
+    get: async (key: string) => {
+      if (key === "tabs") h.tabGets++;
+      return structuredClone(h.disk.get(key));
+    },
     set: async (key: string, value: unknown) => {
       h.disk.set(key, structuredClone(value));
     },
@@ -39,6 +44,7 @@ vi.mock("@/lib/plugin-store", () => {
       h.loads++;
       const gate = h.openGate;
       if (gate) await gate;
+      if (h.failOpen) throw new Error("unreadable");
       return store;
     },
     reloadToleratingEmptyStore: async () => undefined,
@@ -69,6 +75,9 @@ const OTHER: RepoTabEntry = {
   name: "other",
 };
 const WT = "C:/repos/demo-wt";
+// A checkout of OTHER, and a path whose identity read never answers.
+const WT2 = "C:/repos/other-wt";
+const LOOSE_WT = "C:/repos/loose-wt";
 
 const never = () => new Promise<string>(() => undefined);
 
@@ -125,7 +134,9 @@ beforeEach(() => {
   h.disk.clear();
   h.disk.set("tabs", [DEMO, OTHER]);
   h.openGate = null;
+  h.failOpen = false;
   h.loads = 0;
+  h.tabGets = 0;
   h.peek.clear();
   h.identity.mockReset();
   h.identity.mockImplementation(never);
@@ -160,10 +171,82 @@ describe("useRepoTabs and useRepoTabsLoaded", () => {
     await store.loadRepoTabs();
     const view = renderHook(() => hooks.useRepoTabs());
     expect(view.result.current).toBe(store.getRepoTabs());
-    act(() => store.closeRepoTab(DEMO.identity));
+    act(() => {
+      void store.closeRepoTab(DEMO.identity);
+    });
     expect(view.result.current).toEqual([OTHER]);
-    act(() => store.closeRepoTab(OTHER.identity));
+    act(() => {
+      void store.closeRepoTab(OTHER.identity);
+    });
     expect(view.result.current).toEqual([]);
+  });
+});
+
+describe("useRepoTabsLoaded retries a failed launch read", () => {
+  async function mountFailed() {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    h.failOpen = true;
+    vi.resetModules();
+    const hooks = await import("@/lib/repo-tabs/hooks");
+    const view = renderHook(() => ({
+      loaded: hooks.useRepoTabsLoaded(),
+      tabs: hooks.useRepoTabs(),
+    }));
+    await waitFor(() => expect(view.result.current.loaded).toBe(true));
+    expect(view.result.current.tabs).toEqual([]);
+    h.failOpen = false;
+    return view;
+  }
+  const focusWindow = () =>
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("a failed launch read is retried on window focus", async () => {
+    const view = await mountFailed();
+    const before = h.loads;
+    focusWindow();
+    await waitFor(() =>
+      expect(view.result.current.tabs).toEqual([DEMO, OTHER]),
+    );
+    expect(h.loads).toBe(before + 1);
+  });
+
+  it("a repository open retries a failed read", async () => {
+    const view = await mountFailed();
+    await open(OTHER.path);
+    await waitFor(() =>
+      expect(view.result.current.tabs).toEqual([DEMO, OTHER]),
+    );
+  });
+
+  it("a loaded list is not read again on focus or an open", async () => {
+    vi.resetModules();
+    const hooks = await import("@/lib/repo-tabs/hooks");
+    const view = renderHook(() => hooks.useRepoTabs());
+    renderHook(() => hooks.useRepoTabsLoaded());
+    await waitFor(() => expect(view.result.current).toEqual([DEMO, OTHER]));
+    expect(h.tabGets).toBe(1);
+    h.disk.set("tabs", [OTHER]);
+    focusWindow();
+    await open(DEMO.path);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.tabGets).toBe(1);
+    expect(view.result.current).toEqual([DEMO, OTHER]);
+  });
+
+  it("an unmounted hook retries nothing", async () => {
+    const view = await mountFailed();
+    const before = h.loads;
+    view.unmount();
+    focusWindow();
+    await open(OTHER.path);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.loads).toBe(before);
   });
 });
 
@@ -232,19 +315,27 @@ describe("useCurrentTab and useCurrentTabSettled", () => {
   });
 
   it("never holds the previous tab while the next path resolves", async () => {
-    const resolving = deferred();
+    const first = deferred();
+    const second = deferred();
     h.identity.mockImplementation((p) =>
-      p === WT ? resolving.promise : never(),
+      p === WT ? first.promise : p === WT2 ? second.promise : never(),
     );
     const { view } = await setup();
     await open(DEMO.path);
     expect(view.result.current).toEqual({ tab: DEMO, settled: true });
     await open(WT);
     expect(view.result.current).toEqual({ tab: null, settled: false });
-    await act(async () => resolving.resolve(DEMO.identity));
+    await open(WT2);
+    expect(view.result.current).toEqual({ tab: null, settled: false });
+    // A late answer for the checkout left behind never answers for this one.
+    await act(async () => first.resolve(DEMO.identity));
+    expect(view.result.current).toEqual({ tab: null, settled: false });
+    await act(async () => second.resolve(OTHER.identity));
     await waitFor(() =>
-      expect(view.result.current).toEqual({ tab: DEMO, settled: true }),
+      expect(view.result.current).toEqual({ tab: OTHER, settled: true }),
     );
+    await open(LOOSE_WT);
+    expect(view.result.current).toEqual({ tab: null, settled: false });
   });
 
   it("answers (null, false) while resolving after Welcome", async () => {

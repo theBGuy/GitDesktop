@@ -20,8 +20,10 @@
 // `const stillValid` fails). Each also declares
 // `const departure = captureDeparture(useUiStore.getState().repoPath);` once,
 // as a top-level statement ahead of its first `await`, and every navigator call
-// passes that `departure` the way it passes `stillValid`, so the tab a plain
-// open re-points is the one on screen at the click, not at the landing.
+// passes that `departure` the way it passes `stillValid`, each shorthand a
+// direct property of the call's options object (one nested inside another
+// value fails), so the tab a plain open re-points is the one on screen at the
+// click, not at the landing.
 // An older jump still held on its repo-shell warm-up checks the open claims, so
 // a click that claimed late, or never read its claim, lets an older target land
 // over a newer one, or lets a newer open be retired by an older click. A narrow
@@ -39,15 +41,15 @@
 // declaration, which the predicate's count sees, and a shadow of `claimed` names
 // it once more, which the count of its reads sees); a spread ahead of the
 // shorthand (it cannot override it); a top-level ternary that swallows the `||`
-// chain, so `!claimed()` is never read on the current generation; the shorthand
-// nested inside another value of the same call; or a computed-key override after
-// it (`["stillValid"]: undefined`). Of the departure it cannot see an
-// initializer that wraps the capture (a ternary that picks another cell passes,
-// on purpose), an alias of `captureDeparture`, a shadow of `departure` by `let`,
-// a parameter or a destructured binding, or a computed-key override after the
-// shorthand. An equivalent rewrite (a parenthesised
-// `superseded`, a block body, `stillValid: stillValid`, a check wrapped in a bare
-// block, a harmless spread after) turns it red by design: re-point the pin.
+// chain, so `!claimed()` is never read on the current generation; or a
+// computed-key override after the shorthand (`["stillValid"]: undefined`). Of
+// the departure it cannot see an initializer that wraps the capture (a ternary
+// that picks another cell passes, on purpose), an alias of `captureDeparture`,
+// a shadow of `departure` by `let`, a parameter or a destructured binding, or a
+// computed-key override after the shorthand. An equivalent rewrite (a
+// parenthesised `superseded`, a block body, `stillValid: stillValid`, a check
+// wrapped in a bare block, a harmless spread after) turns it red by design:
+// re-point the pin.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -279,7 +281,17 @@ function claimProblems(name, text) {
     const argsOpen = nav.index + nav[0].length - 1;
     const argsClose = matchBrace(body, argsOpen);
     const args = argsClose === -1 ? "" : body.slice(argsOpen, argsClose);
-    const shorthand = /(?<=[{,]\s*)stillValid\s*,/.exec(args);
+    // A shorthand counts only as a direct property of the options object, the
+    // `{` that opens the call's arguments: one nested in another value isn't it.
+    const optsAt = /^\(\s*\{/.test(args) ? args.indexOf("{") : -1;
+    const opts = optsAt === -1 ? "" : args.slice(optsAt);
+    const topLevel = (re) => {
+      const hit = [...opts.matchAll(re)].find(
+        (m) => depthAt(opts, m.index) === 0,
+      );
+      return hit === undefined ? null : optsAt + hit.index;
+    };
+    const shorthand = topLevel(/(?<=[{,]\s*)stillValid\s*,/g);
     if (shorthand === null)
       problems.push(
         `${name}'s ${call} call doesn't pass its stillValid as the shorthand property`,
@@ -289,11 +301,11 @@ function claimProblems(name, text) {
       problems.push(
         `${name}'s ${call} call names stillValid ${named} times, want once`,
       );
-    if (shorthand !== null && args.includes("...", shorthand.index))
+    if (shorthand !== null && args.includes("...", shorthand))
       problems.push(
         `${name}'s ${call} call spreads after its stillValid, which can override it`,
       );
-    const handed = /(?<=[{,]\s*)departure\s*,/.exec(args);
+    const handed = topLevel(/(?<=[{,]\s*)departure\s*,/g);
     if (handed === null)
       problems.push(
         `${name}'s ${call} call doesn't pass its departure as the shorthand property`,
@@ -303,7 +315,7 @@ function claimProblems(name, text) {
       problems.push(
         `${name}'s ${call} call names departure ${depNamed} times, want once`,
       );
-    if (handed !== null && args.includes("...", handed.index))
+    if (handed !== null && args.includes("...", handed))
       problems.push(
         `${name}'s ${call} call spreads after its departure, which can override it`,
       );
@@ -635,6 +647,15 @@ const MUTANTS = {
       "        ",
       "from: departure,",
     ),
+    "the openIssue arm's departure in a nested object": reDeparture(
+      ITEM_ISSUE,
+      "        ",
+      "meta: { departure, },",
+    ),
+    "the openIssue arm's stillValid in a nested object": once(
+      ITEM_ISSUE,
+      ITEM_ISSUE.replace("stillValid,", () => "meta: { stillValid, },"),
+    ),
     "the openIssue arm's departure behind a ternary": reDeparture(
       ITEM_ISSUE,
       "        ",
@@ -940,6 +961,15 @@ const MUTANTS = {
       "        ",
       "from: departure,",
     ),
+    "the openIssue arm's departure in a nested object": reDeparture(
+      CLONE_ISSUE,
+      "        ",
+      "meta: { departure, },",
+    ),
+    "the openIssue arm's stillValid in a nested object": once(
+      CLONE_ISSUE,
+      CLONE_ISSUE.replace("stillValid,", () => "meta: { stillValid, },"),
+    ),
     "the openIssue arm's departure behind a ternary": reDeparture(
       CLONE_ISSUE,
       "        ",
@@ -973,6 +1003,22 @@ const SOLE = [
   ["openInClone", "the superseded check under an else", "statement of its own"],
   ["openItem", OPTIONAL, "openIssue call"],
   ["openItem", "the openIssue arm's departure under another key", "shorthand"],
+  ["openItem", "the openIssue arm's departure in a nested object", "shorthand"],
+  [
+    "openInClone",
+    "the openIssue arm's departure in a nested object",
+    "shorthand",
+  ],
+  [
+    "openItem",
+    "the openIssue arm's stillValid in a nested object",
+    "shorthand",
+  ],
+  [
+    "openInClone",
+    "the openIssue arm's stillValid in a nested object",
+    "shorthand",
+  ],
   ...Object.keys(SITES).flatMap((name) => [
     [name, AWAIT_CAPTURE, "before it captures"],
     [name, CAPTURE_ELSEWHERE, "from the folder on screen"],

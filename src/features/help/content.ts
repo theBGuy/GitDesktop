@@ -133,31 +133,33 @@ location{{ai}}, as do its automations and MCP server settings{{/ai}}.
 
 Keep the repositories you're working in as **tabs** in a strip above every screen, the
 welcome screen included. The strip appears with your first tab and goes when you close the
-last one. Click a tab to open its repository where you left it; a click on the tab you're
-on does nothing in the repository itself, and from **My work**, **Settings** or another
-screen takes you back to it. Step through your tabs with {{kbd:next-repo-tab}} and
-{{kbd:previous-repo-tab}}; they wrap around at the ends, and from a repository without a tab
-they go to the first or the last tab. *Go to repository tab 1* to *9* are in the command
-palette, ready for a key of your own.
+last one. Click a tab to open its repository where you left it (on **Changes** after a
+restart); a click on the tab you're on does nothing in the repository itself, and from
+**My work**, **Settings** or another screen takes you back to it. Step through your tabs
+with {{kbd:next-repo-tab}} and {{kbd:previous-repo-tab}}; they wrap around at the ends,
+and from a repository without a tab they go to the first or the last tab. *Go to
+repository tab 1* to *9* are in the command palette, ready for a key of your own.
 
 **Adding tabs.** **+** at the end of the strip opens your repository list, and the one you
 pick opens in a new tab; one that already has a tab switches to it. A repository's
 {{secondaryclick}} menu in the switcher or the welcome list has **Open in new tab**, and the
 repository menu (**⋮**) has **Add to tabs**, which reads **Close tab** once the repository
-has one; *Add repository to tabs* and *Close repository tab* are in the command palette too.
+has one; *Add repository to tabs* and *Close repository tab* are in the command palette too,
+and so is *Open repository in new tab…* once you have a tab; it opens the same list as **+**.
 While you have tabs, a repository you have open without one shows at the end of the strip,
 in italics, with a **Keep** button that makes it a tab right where it is.
 
 **Opening from elsewhere.** Opening a repository while you're on a tab shows it in that tab,
 in the same place on the strip, and {{kbd:go-back}} returns the tab to what it showed before. A
 repository that already has a tab opens in that tab instead, and a linked worktree shares
-its repository's tab, which marks the worktree. A **My work** row, a project board card, a
-notification or a task row in the **Activity & notifications** bell that opens in the
-app has **Open in new tab** first on its {{secondaryclick}} menu, and a middle-click on it
-does the same: the repository you're on is kept as a tab and the item opens in its own. An
-item in the repository you're on opens right there. A row that opens in your browser, or
-needs a clone first, doesn't offer it. On a board's table or roadmap layout the menu offers
-it, but a middle-click doesn't.
+its repository's tab, which marks the worktree. A **My work** row or a project board
+card that opens in the app, a notification that opens a repository, and a task row in
+the **Activity & notifications** bell have **Open in new tab** first on their
+{{secondaryclick}} menu, and a middle-click does the same: the repository you're on is
+kept as a tab and the item opens in its repository's tab, which is added if it has none.
+An item in the repository you're on opens right there. A row that opens in your browser,
+or needs a clone first, doesn't offer it. On a board's table or roadmap layout the menu
+offers it, but a middle-click doesn't.
 
 **Where each tab was.** While the app stays open, each tab comes back to the sidebar tab,
 item and trail you left it on, so {{kbd:go-back}} carries on from there; switching tabs adds
@@ -166,8 +168,10 @@ restart each tab opens on **Changes** in the checkout it last used. At launch no
 until you pick a tab.
 
 **Closing and arranging.** Close a tab with its close button, a middle-click, or
-{{key:delete}} while it has focus; its {{secondaryclick}} menu also has **Close tab**,
-**Close other tabs**, **Move left** and **Move right**. Closing a tab never closes the
+{{key:delete}} or {{key:backspace}} while it has focus; its {{secondaryclick}} menu
+also has **Close tab**, **Close other tabs**, **Move left** and **Move right**, and for
+the tab you're on the command palette has *Close other repository tabs*, *Move
+repository tab left* and *Move repository tab right*. Closing a tab never closes the
 repository, and a task running there keeps going. Close the one you're on while other tabs
 remain and it stays at the end of the strip with **Keep**, so one click undoes it; close
 your last tab and the strip goes away, with the repository still open. **Remove…** on a
@@ -180,8 +184,8 @@ a warning, and stays until you close it.
 
 **From the keyboard.** The strip is a single {{key:tab}} stop: {{key:left}} / {{key:right}},
 {{key:home}} and {{key:end}} move along it, {{key:enter}} or {{key:space}} opens the tab,
-{{key:delete}} closes it, and {{key:shift+f10}} or the Menu key opens its menu. When a tab
-starts showing another repository, a screen reader hears which.
+{{key:delete}} or {{key:backspace}} closes it, and {{key:shift+f10}} or the Menu key opens
+its menu. When a tab starts showing another repository, a screen reader hears which.
 
 ## The repository menu
 
@@ -484,11 +488,11 @@ hears that it's opening. Issues skip the branch check and open in the main works
 {{Secondaryclick}} a row for **Open on GitHub / GitLab / Bitbucket** (whichever host
 the item lives on) and **Copy link**. A row that opens in the app starts the menu with
 **Open in new tab**, which keeps the repository you're on as a tab and opens the item in
-a tab of its own (a middle-click on the row does the same); on a pull request from a
-repository you've added, **Open in main workspace** comes next and skips the worktree for
-that one open. The menu opens from the keyboard too, with {{key:shift+f10}} or the Menu key on
-the highlighted row. {{key:shift+enter}} opens the main workspace directly,
-Shift-click from the pointer.
+its repository's tab, adding that tab if it has none (a middle-click on the row does the
+same); on a pull request from a repository you've added, **Open in main workspace** comes
+next and skips the worktree for that one open. The menu opens from the keyboard too, with
+{{key:shift+f10}} or the Menu key on the highlighted row. {{key:shift+enter}} opens the
+main workspace directly, Shift-click from the pointer.
 
 ## Keeping it current
 
@@ -3595,9 +3599,9 @@ says so beside **View options**, whether or not you left the dialog open.
 {{Secondaryclick}} a card for its menu. On Windows and Linux, {{key:shift+f10}} (or the Menu
 key) opens it on the card you're on. For an issue or pull request that opens in the app,
 the menu starts with **Open in new tab**, which keeps the repository you're on as a tab
-and opens the item in a tab of its own; a middle-click on a card does the same, though not
-on a table row or a roadmap bar. Next comes a row that names where the item will open:
-**Open** for this repository, **Open in** and
+and opens the item in its repository's tab, adding that tab if it has none; a middle-click
+on a card does the same, though not on a table row or a roadmap bar. Next comes a row that
+names where the item will open: **Open** for this repository, **Open in** and
 the repository's name for a clone of another one, **Open in Upstream** or **Open in
 Fork** for the other side of a fork, and **Open on GitHub** when the app has nowhere to
 open it (with the reason beside it when a clone of your fork can't open it). Under it, **Open on GitHub** is always there too, unless the first row already
@@ -4870,8 +4874,10 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   {{kbd:back-to-repositories}} back to repositories · {{kbd:focus-filter}} focus the
   filter.
 - {{kbd:next-repo-tab}} next · {{kbd:previous-repo-tab}} previous repository tab (see
-  *Repository tabs*); *Go to repository tab 1* to *9*, *Add repository to tabs* and *Close
-  repository tab* are palette-only until you bind a key.
+  *Repository tabs*); *Go to repository tab 1* to *9*, *Add repository to tabs*, *Close
+  repository tab*, *Open repository in new tab…*, *Close other repository tabs*, *Move
+  repository tab left* and *Move repository tab right* are palette-only until you bind
+  a key.
 - {{kbd:go-back}} back · {{kbd:go-forward}} forward through the sidebar tabs and items
   you visited: a sidebar tab switch, a \`#123\` link, a linked pull request, a card
   opened from a board. The mouse's back and forward buttons do the same. A board card or a
@@ -4881,9 +4887,10 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   where you were. One exception: a GitHub pull request or issue you had open under the
   **Upstream** lens comes back as its sidebar tab's list with nothing selected once the
   app sees that the \`upstream\` remote has been removed, and that part of the trail
-  starts again. Moving through a list adds nothing to go back through. On a repository tab,
-  opening another repository shows it in that tab, and going back returns the tab to what
-  it showed before. Going back over such a step never lands in another tab's repository:
+  starts again. Moving through a list adds nothing to go back through. On a repository
+  tab, opening a repository that has no tab shows it in that tab (one that has a tab
+  opens in its own tab instead), and going back returns the tab to what it showed
+  before. Going back over such a step never lands in another tab's repository:
   if the repository the tab showed has since got a tab of its own, that stop is passed over
   (now and then the first press only says so, and the next goes past it). A board card or
   notification jump (above) is not such a step. Each tab keeps its own trail, and switching
@@ -5011,8 +5018,9 @@ Sections:
   The bell is a persistent, click-to-open history (it survives a restart) so a finished
   review or a PR update is never a missed moment. Open it from the command palette
   ({{kbd:command-palette}} → *Activity & notifications*), click an entry to jump
-  to it (for an entry that lands in the app, **Open in new tab** on its {{secondaryclick}}
-  menu, or a middle-click, puts it in a tab of its own), arrow-key through the list, and clear items or mark all read. An entry that
+  to it (for an entry that opens a repository, **Open in new tab** on its {{secondaryclick}}
+  menu, or a middle-click, opens it in its repository's tab, adding that tab if it has
+  none), arrow-key through the list, and clear items or mark all read. An entry that
   carries a longer reason, such as a failed pull request create{{ai}} or a failed AI
   review{{/ai}}, has a **Show full text** caret beside it: press it, or {{key:right}} on
   the row ({{key:left}} folds it again), to unfold the full text beneath the row. When

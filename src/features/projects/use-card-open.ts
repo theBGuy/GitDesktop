@@ -72,7 +72,10 @@ export interface CardOpenInput {
 }
 
 export function useCardOpen(input: CardOpenInput): {
-  /** `newTab`: the target lands in its own tab, the repository on screen kept. */
+  /** `newTab`: the item lands in its repository's tab, added first when it has
+   *  none, with the repository on screen kept as a tab; a late or failed add opens
+   *  nothing. The two same-repository arms open the item here at once and request
+   *  the tab add beside it, unawaited: a late or failed add shows its own notice. */
   openItem: (item: BoardItem, opts?: { newTab?: boolean }) => void;
   /** The menu's web row: the browser, whatever the card's own open says. */
   openOnWeb: (item: BoardItem) => void;

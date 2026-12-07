@@ -34,9 +34,12 @@ function stepBase(tabs: readonly { identity: string }[]): number {
 }
 
 /**
- * Every repository tab action, registered once at page scope so they work with
- * no strip on screen. Each run reads the tabs and the open repository live (the
+ * The repository tab actions that work with no strip on screen, registered once
+ * at page scope. Each run reads the tabs and the open repository live (the
  * palette closes before it dispatches) and goes through the shared tab routes.
+ * The + picker and the two moves register in the strip's row instead: the
+ * picker is the row's popover, and the moves land focus through the row's
+ * landings. Close other tabs registers beside them.
  */
 export function RepoTabActions(): null {
   const tabs = useRepoTabs();

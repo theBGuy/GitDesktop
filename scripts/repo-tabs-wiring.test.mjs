@@ -3,8 +3,16 @@
 // - ProjectsBoardPanel.tsx: `isNavChord` is a `||` of `chord === navBindings.get(…)`
 //   over exactly go-back, go-forward, next-repo-tab and previous-repo-tab, with
 //   `navBindings` read from `useEffectiveBindings()`; onTableKeyDown's Alt swallow
-//   returns on `isNavChord(chord)` before its `preventDefault()`, and
-//   onBoardKeyDown returns on it, at its body's top level, before its Alt swallow.
+//   returns on `isNavChord(chord)` before its `preventDefault()`, under exactly
+//   the conjuncts `shift === undefined`, `chord !== null` and `isNavChord(chord)`
+//   (any order: a nav chord passes on a roadmap too, and only a date chord
+//   stops), and onBoardKeyDown returns on it, at its body's top level, before its
+//   Alt swallow. onTableKeyDown holds exactly once, as the formatter prints it,
+//   `const shift = chord === null || roadmapView === null ? undefined :
+//   SHIFT_CHORDS[chord];`, which the `shift === undefined` conjunct rests on,
+//   and no other `const`, `let` or `var` named shift anywhere in its body.
+//   Those are the spellings this pin covers; a shift bound another way (a
+//   parameter, a destructuring) is not chased.
 // - App.tsx: `import "@/lib/repo-tabs/subscribe";` is the statement directly after
 //   `import "@/lib/last-checkout/subscribe";`; App's first early return (the
 //   startup gate) has `!tabsLoaded` as one of its `||` terms, and
@@ -27,6 +35,15 @@ import { maskNonCode, matchBrace } from "./lib/ts-mask.mjs";
 const PANEL = "src/features/projects/ProjectsBoardPanel.tsx";
 const APP = "src/App.tsx";
 const NAV_IDS = ["go-back", "go-forward", "next-repo-tab", "previous-repo-tab"];
+const TABLE_NAV_CONJUNCTS = [
+  "chord !== null",
+  "isNavChord(chord)",
+  "shift === undefined",
+].sort();
+// `shift === undefined` stands for "not a date chord on a roadmap" only while
+// shift is declared undefined off a roadmap.
+const SHIFT_DECL =
+  "    const shift =\n      chord === null || roadmapView === null ? undefined : SHIFT_CHORDS[chord];\n";
 
 const read = (rel) =>
   readFileSync(new URL(`../${rel}`, import.meta.url), "utf8").replace(
@@ -173,6 +190,16 @@ function panelProblems(raw) {
     );
 
   const table = fnBody(masked, /\bfunction onTableKeyDown\s*\([^)]*\)\s*\{/);
+  const tableBody = table === null ? "" : masked.slice(table.from, table.to);
+  if (tableBody.split(SHIFT_DECL).length - 1 !== 1)
+    problems.push(
+      `${PANEL}: onTableKeyDown does not declare shift exactly once as ${SHIFT_DECL.trim()}`,
+    );
+  const shiftDecls = tableBody.match(/\b(?:const|let|var)\s+shift\b/g)?.length;
+  if (shiftDecls !== 1)
+    problems.push(
+      `${PANEL}: onTableKeyDown declares shift ${shiftDecls ?? 0} times, not once`,
+    );
   const tableSwallow =
     table === null ? [] : topLevel(masked, table, ALT_SWALLOW);
   if (tableSwallow.length !== 1)
@@ -188,6 +215,15 @@ function panelProblems(raw) {
       problems.push(
         `${PANEL}: onTableKeyDown's Alt swallow does not return on isNavChord(chord) before its preventDefault()`,
       );
+    else {
+      const conjuncts = splitTop(ifStatement(masked, nav[0]).cond, "&&")
+        .map((c) => c.replace(/\s+/g, " "))
+        .sort();
+      if (JSON.stringify(conjuncts) !== JSON.stringify(TABLE_NAV_CONJUNCTS))
+        problems.push(
+          `${PANEL}: onTableKeyDown's nav return is not exactly ${TABLE_NAV_CONJUNCTS.join(" && ")} (got ${conjuncts.join(" && ")})`,
+        );
+    }
   }
 
   const board = fnBody(masked, /\bfunction onBoardKeyDown\s*\([^)]*\)\s*\{/);
@@ -362,7 +398,7 @@ const expectRed = (check, cases) => {
 
 const term = (id) => `    chord === navBindings.get("${id}") ||\n`;
 const TABLE_CHECK =
-  "      if (roadmapView === null && chord !== null && isNavChord(chord)) return;\n";
+  "      if (shift === undefined && chord !== null && isNavChord(chord)) return;\n";
 const CARD_CHECK =
   "    if (chord !== null && hasChordModifier(e) && isNavChord(chord)) return;\n";
 
@@ -404,6 +440,29 @@ test("each board wiring loss fails the pin", () => {
         `      e.preventDefault();\n${TABLE_CHECK}`,
       ),
       /onTableKeyDown's Alt swallow does not return/,
+    ],
+    [
+      "the roadmap gate restored",
+      mutate(
+        panel,
+        TABLE_CHECK,
+        TABLE_CHECK.replace("shift === undefined", "roadmapView === null"),
+      ),
+      /onTableKeyDown's nav return is not exactly/,
+    ],
+    [
+      "shift declared off a roadmap too",
+      mutate(panel, " || roadmapView === null ?", " ?"),
+      /onTableKeyDown does not declare shift exactly once/,
+    ],
+    [
+      "a second, shadowing shift inside the Alt block",
+      mutate(
+        panel,
+        TABLE_CHECK,
+        `      const shift = undefined;\n${TABLE_CHECK}`,
+      ),
+      /onTableKeyDown declares shift 2 times, not once/,
     ],
     [
       "the board card's check dropped",
