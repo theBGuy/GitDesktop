@@ -27,6 +27,11 @@ import {
 } from "@/lib/last-checkout/store";
 import { queryClient as appQueryClient } from "@/lib/query-client";
 import { migrateRepoData } from "@/lib/repo-data-migration";
+import {
+  captureDeparture,
+  type DepartureCell,
+  planRetarget,
+} from "@/lib/repo-tabs/store";
 import { scriptsKeys } from "@/lib/scripts/queries";
 import { repoDisplayName } from "@/lib/settings/api";
 import {
@@ -60,9 +65,29 @@ const openClaims = createOpenClaims(
   () => useUiStore.getState().interactionEpoch,
 );
 
+// Each claim's departing tab, keyed by the check `claimRepoOpen` returned.
+const claimedDepartures = new WeakMap<() => boolean, DepartureCell>();
+
 /** Claims an open at its REQUEST; the check fails once a newer open or any
- *  navigation arrives. */
-export const claimRepoOpen = openClaims.claim;
+ *  navigation arrives. It also captures the departing tab's cell then, so a
+ *  re-point is judged against the tab on screen at the request. */
+export const claimRepoOpen = (): (() => boolean) => {
+  const stillCurrent = openClaims.claim();
+  claimedDepartures.set(
+    stillCurrent,
+    captureDeparture(useUiStore.getState().repoPath),
+  );
+  return stillCurrent;
+};
+
+/** The departure `claimRepoOpen` captured for `stillCurrent`; a check it did
+ *  not make (a reservation's) captures here instead. */
+function departureOf(stillCurrent: () => boolean): DepartureCell {
+  return (
+    claimedDepartures.get(stillCurrent) ??
+    captureDeparture(useUiStore.getState().repoPath)
+  );
+}
 
 /** Notes the latest open without claiming one; the check fails once a newer
  *  open or any navigation arrives. */
@@ -77,9 +102,10 @@ export const claimRepoOpenOrder = openClaims.claimOrder;
 export const reserveRepoOpen = openClaims.reserve;
 
 // The store's cross-repo landings hold on this (src/lib can't import it). Below
-// `openClaims`, which it closes over; the module-level client is the app's.
+// `openClaims`, which it closes over; the module-level client is the app's. It
+// claims without capturing: a navigator captures its departure in its own plan.
 registerRepoShellWarmup((root) => {
-  const stillCurrent = claimRepoOpen();
+  const stillCurrent = openClaims.claim();
   return { settled: warmRepoShell(appQueryClient, root), stillCurrent };
 });
 
@@ -105,7 +131,9 @@ registerRepoShellWarmup((root) => {
  * save lands (a failed save, a later move or a newer open drops it).
  * Callers whose own awaits are part of the open request (drop, Recents, the
  * folder picker, a submodule opened as a repo) claim before those awaits and
- * pass `stillCurrent`, as {@link useOpenWorktree} claims before its own; a caller
+ * pass `stillCurrent`, as {@link useOpenWorktree} claims before its own; the
+ * re-point is planned from the departure that claim captured, so a tab kept or
+ * left during those awaits never changes which tab it re-points. A caller
  * whose pre-open await may end in something other than an open (BranchSwitcher's
  * worktree lookups) takes {@link repoOpenWatermark} and yields to a newer open
  * instead. Clone, create, and Explore's clone open their own result and take the
@@ -121,18 +149,34 @@ export function useOpenRecordedRepo() {
       stillCurrent: () => boolean = claimRepoOpen(),
       // `onApplied` rides to `openRepo`, firing only when the switch lands.
       // `recordAs` is the row recents records when it isn't the one opened.
+      // `tab: "pick"` (a tab pick or new-tab open) never re-points a tab.
       {
         recordAs,
-        ...opts
-      }: { onApplied?: () => void; recordAs?: RepoInfo } = {},
+        tab,
+        ...base
+      }: { onApplied?: () => void; recordAs?: RepoInfo; tab?: "pick" } = {},
     ): Promise<boolean> => {
       const warmed = warmRepoShell(queryClient, info.root);
+      const plan =
+        tab === "pick"
+          ? null
+          : planRetarget(
+              departureOf(stillCurrent),
+              { path: info.root, name: info.name },
+              "open",
+            );
       const recorded = recordAs ?? info;
       await addRecent({ path: recorded.root, name: recorded.name }).catch(
         () => undefined,
       );
       await warmed;
+      // Only a plan adds a turn: with none, the switch follows the warm-up at
+      // once, so a claim queued behind the warm-up can't overtake it.
+      if (plan !== null) await plan.settled;
       if (!stillCurrent()) return false;
+      // The landing reads the plan live, so an entry or a departure read that
+      // answers after this settle still counts.
+      const opts = plan === null ? base : { ...base, retarget: plan };
       openRepo(info, opts);
       return true;
     },
@@ -179,7 +223,7 @@ export function useOpenRepoByPath() {
       info: RepoInfo,
       source: "recent" | "picker" | "relocate",
       stillCurrent: () => boolean,
-      opts?: { recordAs?: RepoInfo },
+      opts?: { recordAs?: RepoInfo; tab?: "pick" },
     ) =>
       openRecorded(info, stillCurrent, {
         ...opts,
@@ -265,7 +309,7 @@ export function useOpenRepoByPath() {
       // claims before them and passes the claim.
       stillCurrent: () => boolean = claimRepoOpen(),
       // true = the Shift escape / "Open in main workspace": never redirect.
-      opts?: { preferMain?: boolean },
+      opts?: { preferMain?: boolean; tab?: "pick" },
     ): Promise<boolean> => {
       // Pinned at the request: every later step compares against the repo that
       // was open when the user clicked, never wherever the app has moved since.
@@ -305,10 +349,13 @@ export function useOpenRepoByPath() {
             if (target)
               return await recordOpenAndTrack(target, source, stillCurrent, {
                 recordAs: info,
+                tab: opts?.tab,
               });
           }
         }
-        return await recordOpenAndTrack(info, source, stillCurrent);
+        return await recordOpenAndTrack(info, source, stillCurrent, {
+          tab: opts?.tab,
+        });
       } catch (e) {
         if (isAppError(e) && e.kind === "notARepo") {
           if (source === "picker") {

@@ -342,10 +342,12 @@ Alt+arrow reaches the window listener. One that renders only inside a modal
 keeps its swallow under an allowlist entry: under a modal, Go back and every
 other app chord but app zoom are inert anyway (guard `chorded-arrow-handler`;
 its message names what it can't see, such as a second handler in a file that
-already holds a guard token). A surface that swallows chords it does not own
-lets the effective `go-back` and `go-forward` bindings through after its own
-chords, without preventing them (the Projects board card and table row are the
-reference).
+already holds a guard token). A surface that swallows chords it does not
+own lets the effective `go-back`, `go-forward`, `next-repo-tab` and
+`previous-repo-tab` bindings through after its own chords, without
+preventing them (the Projects board card and table row are the reference;
+a roadmap row lets them through unless the chord is one of its date
+chords).
 
 **Patterns the user has ruled on:**
 - No hover-revealed per-row buttons — contextual actions are always-visible,
@@ -782,11 +784,16 @@ reference).
   hand-rolled `<img>`/background divs. Biome-ignore comments use `/*`, not `/**`.
 - Shared-ContextMenu suppression for non-target right-clicks goes through
   `suppressContextMenu` (`src/lib/context-menu.ts`) — `preventDefault` alone
-  still opens Base UI's menu as an empty popup. A keydown that opens an app
-  menu for the Menu key arms `useMenuKeyFollowUpCanceller`
+  still opens Base UI's menu as an empty popup. A surface that opens such a
+  menu from the keyboard by sending its own `contextmenu` (the Menu key,
+  Shift+F10) calls `openContextMenuFromKey` in the same module, the one
+  place that builds that event, anchored `MENU_KEY_ANCHOR_INSET_PX` inside
+  the row (`scripts/context-menu-key-opener.test.mjs` fails a second
+  copy); each surface keeps its own row lookup. A keydown that opens an
+  app menu for the Menu key arms `useMenuKeyFollowUpCanceller`
   (`src/lib/menu-key-follow-up.ts`) right after its own dispatch, so
-  WebView2's trusted follow-up `contextmenu` can't stack the native menu over
-  it.
+  WebView2's trusted follow-up `contextmenu` can't stack the native menu
+  over it.
 - CI copy comes from `src/features/actions/status.tsx`, never hand-spelled: the
   provider's noun via `ciRunNoun` (labels and toasts derive from it, so no
   surface says "run" beside another's "pipeline"), the gitlab-or-bitbucket test
@@ -886,7 +893,9 @@ the ratchet is `scripts/popup-scroller-containment.test.mjs`.
   `openRun`, `openAgentTab` and `openRepoView` skip it on a stillValid-refused
   landing and on a cross-repo landing superseded during its warm-up
   (`openIssue` takes none). Those five navigators' cross-repo arms hold on that
-  warm-up, so they apply up to its budget (250 ms) after the request.
+  warm-up, so they apply up to its budget (250 ms) after the request, or up to
+  `RETARGET_LOOKUP_BOUND_MS` (1000 ms) when the warm-up also plans a tab
+  re-point (`claimWarmRepoShell`; see "Held repo navigation").
   `openRepo` applies every call that reaches its callback (a skipped view
   transition still runs its update), so its callers gate with
   `claimRepoOpen`/`repoOpenWatermark` before calling. `onApplied` itself never
@@ -904,7 +913,12 @@ the ratchet is `scripts/popup-scroller-containment.test.mjs`.
   (`src/features/repository/useOpenRepoByPath.ts`): it warms the repo's
   shell reads (`warmRepoShell`, a 250 ms budget on cold keys), records it in
   recents, and switches only if no newer open or navigation arrived — never
-  a hand-rolled `addRecent` → `openRepo`. A caller whose own awaits are part
+  a hand-rolled `addRecent` → `openRepo`. When the departing repository
+  has or may have a tab and the target has none it knows of (and is
+  another folder), it also plans that tab's re-point (`planRetarget`
+  in `src/lib/repo-tabs/store.ts`) and waits for that lookup up to
+  `RETARGET_LOOKUP_BOUND_MS`; a tab pick or new-tab open passes `tab: "pick"`,
+  plans nothing, and never re-points a tab. A caller whose own awaits are part
   of the request claims first (`claimRepoOpen`); one whose pre-open await
   may end in something other than an open (BranchSwitcher's worktree lookups)
   takes `repoOpenWatermark()` and yields to a newer open instead. The known
@@ -912,7 +926,10 @@ the ratchet is `scripts/popup-scroller-containment.test.mjs`.
   promote's landing call `openRepo` after awaiting `claimWarmRepoShell`
   (ui.ts), `useOpenWorktree` warms without recording, and the store navigators'
   cross-repo arms (notification, My work and board-card jumps) hold through
-  the provider `useOpenRepoByPath` registers (`registerRepoShellWarmup`).
+  the same `claimWarmRepoShell`, which wraps the provider `useOpenRepoByPath`
+  registers (`registerRepoShellWarmup`). Its claim also waits for a tab
+  re-point lookup when it plans one; the two direct `openRepo` sites hand that
+  plan to no landing, so they never re-point a tab.
   The reads that paint the repo view stay cached `REPO_SHELL_GC_TIME`
   (`src/lib/query-cache-times.ts`) through curated `<thing>Options` factories:
   the local ones are spread by their hook and the warm-up, the network-backed
@@ -1110,22 +1127,41 @@ one grep away on the named symbol. Grows via Conventions-sync.
   reported through `setNavHiddenTabs`. The history is a list of segments, one
   per stretch of one repository under one lens, and `useNavLensSync` re-seeds
   the current segment alone when the live lens differs. A repository change
-  empties it, except a navigator landing that passes `carryHistory: true`
-  (the board's card opens, the Activity dock's four jumps, and the open from
-  the dock's task row, `openTaskRun`, which opens the run's folder): a change of
-  repository or of the same repository's lens then starts a new segment, with
-  the departing tab's anchor read at the landing; from under an overlay the
-  departing stop is the stored one, its anchor read when the view left. A
-  stamped segment left from under an overlay for another repository keeps its
-  stamp and its stops up to the current one, whatever the live lens; a
-  same-repository hop that lands under that stamp after the live lens moved off
-  it rejoins the segment the same way. `openPr` and `openIssue` report the state
-  they left from, read before `beforeSelect`, on every landing; a landing that
-  stays in its segment and is known to stay under the departing segment's lens
-  records from that stop and trail, since a selection clear in the callback is
-  no deselect of the user's. Every writer that keeps or adds entries returns
-  through the module's one normalizer (seeding writes one entry, and the
-  stamp-only lens path returns the entries unchanged). Back and Forward restore
+  empties it, unless the landing re-points the departing repository tab or
+  restores a tab's saved place (both below), or is a navigator landing
+  that passes `carryHistory: true` (the board's card opens, the Activity
+  dock's four jumps, and the open from the dock's task row, `openTaskRun`,
+  which opens the run's folder): a change of repository or of the same
+  repository's lens then starts a new segment, with the departing sidebar
+  tab's anchor read at the landing; from under an overlay the departing
+  stop is the stored one, its anchor read when the view left. A landing
+  that re-points the departing repository tab carries the history as
+  well, and the segment it starts is marked `retargeted` (nav-history.ts): a
+  Back or Forward over that boundary re-points the tab back through the same
+  `planRetarget` / `retabAt` path. Across a marked boundary the walk passes
+  over a stop whose repository now has a tab of its own (the tab probe:
+  `registerNavTabProbe` in nav-history.ts, registered from ui.ts), and the
+  chords' enabled state reads the same walk (`canReachBack` /
+  `canReachForward`, through `navReach`), so a trail with nothing
+  reachable reads as disabled. Each tab keeps a place while the app is
+  open (`src/lib/stores/repo-place.ts`, memory only): a landing that moves
+  to another folder saves the departing tab's place and restores the
+  arriving tab's (only into the checkout it was saved in, else drops it),
+  its trail included, so a tab pick adds no Back stop; a re-point saves
+  and restores none. A new field a repository change resets goes in
+  `PLACE_RESET` (kept as a tab's place) or `TRANSIENT_RESET` (reset
+  every time), ui.ts; a new `NavSelectionKey` fails `tsc -b` until
+  `PLACE_RESET` holds it. A stamped segment left from under an overlay for
+  another repository keeps its stamp and its stops up to the current one,
+  whatever the live lens; a same-repository hop that lands under that stamp
+  after the live lens moved off it rejoins the segment the same way.
+  `openPr` and `openIssue` report the state they left from, read before
+  `beforeSelect`, on every landing; a landing that stays in its segment and
+  is known to stay under the departing segment's lens records from that
+  stop and trail, since a selection clear in the callback is no deselect of
+  the user's. Every writer that keeps or adds entries returns through the
+  module's one normalizer (seeding writes one entry, and the stamp-only
+  lens path returns the entries unchanged). Back and Forward restore
   inside a segment in one set and never call a navigator; a step into another
   segment goes through `restoreNav`'s cross-segment arm (ui.ts): into the same
   repository under the other lens it lands with no hold, its set applied through
@@ -1161,11 +1197,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **Held repo navigation** — every route that opens a repo warms the shell
   first and, except the worktree promote's landing (a system move off
   a folder it is deleting), yields to newer intent: picked opens via
-  `useOpenRecordedRepo` / `useOpenWorktree`, the ui-store navigators'
-  cross-repo arms via the `registerRepoShellWarmup` provider (registered in
-  useOpenRepoByPath.ts; same-repo arms stay synchronous), and the two direct
+  `useOpenRecordedRepo` / `useOpenWorktree`, and the ui-store navigators'
+  cross-repo arms (same-repo arms stay synchronous), the two direct
   `openRepo` sites and the cross-segment Back/Forward restore (`restoreNav`)
-  via `claimWarmRepoShell` (ui.ts). A new route that opens a repo goes through
+  via `claimWarmRepoShell` (ui.ts), which wraps the `registerRepoShellWarmup`
+  provider (registered in useOpenRepoByPath.ts) and plans the departing tab's
+  re-point; only the navigators land that plan (`restoreNav` plans its own
+  over a re-pointed boundary). A new route that opens a repo goes through
   one of these, never a bare `openRepo`. Except at the promote's landing,
   which ignores its claim and keeps `bypassLeaveGuard`, a held landing checks
   a `claimRepoOpen` claim (plus RepoDialogs' request-time `repoOpenWatermark`)
@@ -1176,12 +1214,38 @@ one grep away on the named symbol. Grows via Conventions-sync.
   caller whose own awaits precede the navigator call claims (`claimRepoOpen`)
   before them and checks that claim before calling, so a newer click retires
   an older held landing and a newer open retires the click (My work's
-  `openItem`, `cloneForReview` and `openClonedPr`, the board's
-  `openInClone`, the Activity dock's `navigate` and `openTaskRun`).
+  `openItem`, `cloneForReview` and `openClonedPr`, the board's `openInClone`,
+  the Activity dock's `navigate` and `openTaskRun`). Beside the claim it
+  captures the departing tab (`captureDeparture`, `src/lib/repo-tabs/store.ts`)
+  and passes it as the navigator's `departure`, so the landing re-points only
+  the tab the click left; a new-tab jump passes `NEW_TAB_DEPARTURE`
+  (`src/features/repo-tabs/use-tab-open.ts`) instead, which re-points none.
+  A landing that moves to another folder decides a re-point only through
+  `retabAt` (ui.ts), which calls its request's `RetargetPlan.land`: that
+  re-points the tab captured at the request, and only while it is the tab
+  of the repository on screen and the target has no tab of its own.
   A submodule opens as a repository only through `useOpenSubmoduleAsRepo`
   (`src/features/repository/`), which claims before its probe, drops
   a press retired while the probe ran, and reports a bad folder by its
   submodule-relative path.
+- **Repository tabs** — the kept list lives in `src/lib/repo-tabs/store.ts`
+  (`repo-tabs.json`): one ordered list keyed by repository identity, each
+  entry naming the main checkout. Every mutation is a pure change, applied to
+  the in-memory view at once and again to the disk list re-read under
+  `withAppStoreLock` + `writeWithRollback`; nothing saves the view. The one
+  insert is `addRepoTab`, which returns a tab of the same identity unchanged
+  and heals a tab at the same main folder to the new identity in place
+  (`insertOrHeal`, list.ts). The one re-point is `retargetRepoTab`, reached
+  only through a plan's `land`, and a relocate re-homes a tab through
+  `rehomeRepoTabs` (repo-data-migration.ts), not `IDENTITY_STORES`, since an
+  entry holds a path. Which checkout a tab opens comes from the last-checkout
+  record (`findReopenRecord`), never the entry's path alone. A folder's tab
+  is `tabForPath`, or `tabKnownForPath` where "memory can't tell" (undefined)
+  must stay apart from "no tab" (null). A close, a close-others or a move
+  resolves to a `TabSaveFailure` (null when saved or when nothing changes)
+  and never rejects; features call them only through `useTabCommands`
+  (use-tab-open.ts), which owns the failed-save notice, since the store
+  imports no toast.
 - **Terminal processes** — every terminal process (task runs, agent session
   shells) lives in the session registry (`src/features/terminal/sessions.ts`);
   a view only attaches and detaches, so no mount or unmount starts or kills

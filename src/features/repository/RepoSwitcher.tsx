@@ -9,16 +9,12 @@ import {
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { clipTitle } from "@/lib/clip-title";
-import { normPath } from "@/lib/git/path";
-import { useUserWorktrees } from "@/lib/git/queries";
 import { dispatchAction, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import type { RecentRepo } from "@/lib/settings/api";
-import { useRepoAlias, useSettings } from "@/lib/settings/queries";
-import { repoNameFromPath } from "@/lib/stores/notifications";
-import { useUiStore } from "@/lib/stores/ui";
 import { cn } from "@/lib/utils";
 import { RemoveRepoDialog, RepoAliasDialog } from "./RepoDialogs";
 import { RepoList } from "./RepoList";
+import { useOpenRepoLabel } from "./use-open-repo-label";
 
 /** A repository action row in the switcher footer (open / clone / create). */
 function ActionRow({
@@ -43,55 +39,17 @@ function ActionRow({
 }
 
 export function RepoSwitcher() {
-  const repoName = useUiStore((s) => s.repoName);
-  const repoPath = useUiStore((s) => s.repoPath);
-  // In a linked worktree `repoPath` names the worktree FOLDER, so the slot would
-  // forget which repository you're in — line 1 keeps the repo, the worktree drops
-  // to a subtitle. Unconditional: this is a cheap local `git worktree list` and
-  // the header is always mounted.
-  const worktrees = useUserWorktrees(repoPath ?? "");
-  const worktreeList = worktrees.data ?? [];
-  const activeNorm = normPath(repoPath ?? "");
-  const currentWt = worktreeList.find((w) => normPath(w.path) === activeNorm);
-  const mainWt = worktreeList.find((w) => w.isMain);
-  const inLinkedWorktree = Boolean(currentWt && !currentWt.isMain);
-  const settings = useSettings();
-  // The alias lookup and the picker's highlight both compare paths by exact
-  // string, but git prints forward slashes while the app stores native
-  // separators — so resolve the main worktree to its recents row's own spelling
-  // before handing it to either.
-  const mainRow =
-    inLinkedWorktree && mainWt
-      ? settings.data?.recentRepos.find(
-          (r) => normPath(r.path) === normPath(mainWt.path),
-        )
-      : undefined;
-  const mainRepoPath =
-    inLinkedWorktree && mainWt ? (mainRow?.path ?? mainWt.path) : repoPath;
-  // The highlight falls back to the CHECKOUT's path when the main workspace has
-  // no recents row: a worktree opened via the picker is itself a row, and that
-  // row lighting up beats highlighting nothing.
-  const pickerCurrentPath =
-    inLinkedWorktree && mainWt ? (mainRow?.path ?? repoPath) : repoPath;
-  const alias = useRepoAlias(mainRepoPath);
+  const {
+    label: repoLabel,
+    worktreeName,
+    pickerCurrentPath,
+  } = useOpenRepoLabel();
   const [open, setOpen] = useState(false);
   // Dialogs live outside the popover: closing it unmounts its contents.
   const [aliasTarget, setAliasTarget] = useState<RecentRepo | null>(null);
   const [removeTarget, setRemoveTarget] = useState<RecentRepo | null>(null);
 
   useHotkeyAction("show-repositories", () => setOpen(true));
-
-  const repoLabel =
-    alias ??
-    (inLinkedWorktree && mainWt
-      ? repoNameFromPath(mainWt.path)
-      : (repoName ?? "Repository"));
-  // Both sides must resolve — line 1 names the repo from `mainWt` — so a still
-  // loading or failed worktree query renders the plain single line.
-  const worktreeName =
-    inLinkedWorktree && currentWt && mainWt
-      ? repoNameFromPath(currentWt.path)
-      : null;
 
   return (
     <>
@@ -101,6 +59,7 @@ export function RepoSwitcher() {
             <Button
               variant="ghost"
               size="sm"
+              data-repo-picker-trigger
               // A wide header never shrinks the repo name (the vendored
               // Button's shrink-0). A compact one caps it at 12 characters and
               // lets it shrink at weight 1 down to its chrome; shrink is

@@ -81,6 +81,20 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
   };
 });
 // The real task store runs; no process function may reach the PTY commands.
+// Every departure captured, with the folder it was captured from; the real
+// navigator's own capture lands here too.
+const minted = vi.hoisted(() => [] as { cell: unknown; at: string | null }[]);
+vi.mock("@/lib/repo-tabs/store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/repo-tabs/store")>();
+  return {
+    ...real,
+    captureDeparture: (fromPath: string | null) => {
+      const cell = real.captureDeparture(fromPath);
+      minted.push({ cell, at: fromPath });
+      return cell;
+    },
+  };
+});
 vi.mock("@/features/terminal/sessions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/terminal/sessions")>()),
   startTerminalSession: vi.fn(() => true),
@@ -698,6 +712,33 @@ describe("a row click validates the folder before it opens", () => {
       error.mockRestore();
     },
   );
+
+  it("T9: lands with the departure captured at the click", async () => {
+    const spy = vi.fn(st().openRepoView);
+    useUiStore.setState({ openRepoView: spy });
+    let resolve: (v: RepoInfo) => void = () => undefined;
+    vi.mocked(validateRepo).mockImplementation(
+      () =>
+        new Promise<RepoInfo>((r) => {
+          resolve = r;
+        }),
+    );
+    openAlpha();
+    seed(makeRun("build", BETA, "beta"));
+    await mountDock();
+    const before = minted.length;
+    await userEvent.click(body("build", "beta"));
+    const atClick = minted.slice(before);
+    expect(atClick.map((m) => m.at)).toEqual([ALPHA]);
+    expect(spy).not.toHaveBeenCalled();
+    await act(async () => {
+      resolve({ root: BETA, name: "beta" } as RepoInfo);
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+    expect(spy.mock.calls[0][0].departure).toBe(atClick[0].cell);
+    await waitFor(() => expect(st().repoPath).toBe(BETA));
+  });
 
   it("lands on validate's root in another spelling", async () => {
     const root = String.raw`C:\Repos\Beta`;

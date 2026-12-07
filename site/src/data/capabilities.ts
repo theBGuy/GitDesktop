@@ -583,6 +583,12 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
+      "Repository tabs — keep the repositories you work in as tabs above every screen, switch with a click or a shortcut, and open a My work row, board card, task run or notification in its repository's tab; while the app stays open, each tab comes back to where you left it",
+    highlight: true,
+  },
+  {
+    group: "Repository & workspace",
+    label:
       "Explore repositories — search GitHub, GitLab & Bitbucket, then clone, fork or star",
     ai: false,
     highlight: true,
@@ -789,7 +795,7 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
-      "Back & Forward — keys or mouse side buttons, across repositories after a board card or notification",
+      "Back & Forward — keys or mouse side buttons, across repositories after a board card or notification, and back to what a repository tab showed before",
   },
   { group: "Keyboard & Markdown", label: "Generated shortcut cheat sheet" },
   { group: "Keyboard & Markdown", label: "GitHub-Desktop-compatible defaults" },

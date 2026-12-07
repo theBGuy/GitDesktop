@@ -91,6 +91,20 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
       .claim,
   };
 });
+// Every departure captured, with the folder it was captured from; the real
+// navigator's own capture lands here too.
+const minted = vi.hoisted(() => [] as { cell: unknown; at: string | null }[]);
+vi.mock("@/lib/repo-tabs/store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/repo-tabs/store")>();
+  return {
+    ...real,
+    captureDeparture: (fromPath: string | null) => {
+      const cell = real.captureDeparture(fromPath);
+      minted.push({ cell, at: fromPath });
+      return cell;
+    },
+  };
+});
 
 const REPO = "C:/repos/alpha";
 const OTHER = "C:/repos/beta";
@@ -221,6 +235,45 @@ describe("a notification click into another repository keeps the history", () =>
       expect(st().repoTab).toBe("history");
     },
   );
+});
+
+describe("a notification jump lands with the departure captured at the click", () => {
+  it.each([
+    ["T5 pr", "pr-opened", { type: "pr", kind: "remote", ref: "7" }, "openPr"],
+    ["T6 run", "ci-run", { type: "run", runId: 42 }, "openRun"],
+    ["T7 agent", "agent-done", { type: "agent" }, "openAgentTab"],
+    [
+      "T8 repo",
+      "checks-passed",
+      { type: "repo", tab: "issues" },
+      "openRepoView",
+    ],
+  ] as const)("%s (%s)", async (_n, kind, target, nav) => {
+    const real = st()[nav] as (arg: unknown) => void;
+    const spy = vi.fn((arg: unknown) => real(arg));
+    useUiStore.setState({ [nav]: spy });
+    const row = await mountWithRow(kind, target as NotificationTarget);
+    let answer: (info: RepoInfo) => void = () => undefined;
+    vi.mocked(validateRepo).mockImplementation(
+      () =>
+        new Promise<RepoInfo>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const before = minted.length;
+    fireEvent.click(row);
+    const atClick = minted.slice(before);
+    expect(atClick.map((m) => m.at)).toEqual([REPO]);
+    expect(spy).not.toHaveBeenCalled();
+    await act(async () => {
+      answer({ root: OTHER, name: "beta" } as RepoInfo);
+    });
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+    expect((spy.mock.calls[0][0] as { departure?: unknown }).departure).toBe(
+      atClick[0].cell,
+    );
+    await waitFor(() => expect(st().repoPath).toBe(OTHER));
+  });
 });
 
 describe("dock clicks that open nothing leave the history alone", () => {

@@ -1007,7 +1007,10 @@ function restoreHoldProblems(text, masked, obj, restore, holds) {
  *  unread. */
 function markReadProblems(text) {
   const masked = maskNonCode(text, true);
-  const at = /const navigate = \(n: AppNotification\) => \{/.exec(masked);
+  const at =
+    /const navigate = \(n: AppNotification, newTab = false\) => \{/.exec(
+      masked,
+    );
   if (!at) return ["navigate() not found"];
   const open = at.index + at[0].length - 1;
   const close = matchBrace(masked, open);

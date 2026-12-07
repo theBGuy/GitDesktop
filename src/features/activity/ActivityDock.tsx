@@ -21,7 +21,10 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import {
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
+  useEffect,
+  useEffectEvent,
   useId,
   useLayoutEffect,
   useRef,
@@ -32,9 +35,16 @@ import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ElapsedTime } from "@/components/elapsed-time";
 import { ForgeUserAvatar } from "@/components/forge-user-avatar";
+import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { RelativeTime } from "@/components/relative-time";
 import { SizedLabel } from "@/components/sized-label";
 import { Button } from "@/components/ui/button";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   Popover,
   PopoverContent,
@@ -43,6 +53,18 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { taskRowLabels } from "@/features/activity/task-row-labels";
 import { useAutomationHistoryDialog } from "@/features/automations/AutomationHistoryDialog";
+import {
+  OPEN_IN_NEW_TAB,
+  OPEN_IN_NEW_TAB_HELD,
+} from "@/features/repo-tabs/strings";
+import { dropHeldActivation } from "@/features/repo-tabs/strip-focus";
+import {
+  keepThenAddTab,
+  NEW_TAB_DEPARTURE,
+  newTabAddBusy,
+  useNewTabAddBusy,
+} from "@/features/repo-tabs/use-tab-open";
+import { useCloseSettled } from "@/features/repository/publish-confirm";
 import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import {
   TASK_STOP_LABEL,
@@ -50,6 +72,10 @@ import {
 } from "@/features/terminal/task-stop-copy";
 import { openAutomationResult } from "@/lib/automations/results";
 import { clipTitle, clipTitleFromText } from "@/lib/clip-title";
+import {
+  openContextMenuFromKey,
+  suppressContextMenu,
+} from "@/lib/context-menu";
 import { presentError } from "@/lib/error-summary";
 import { focusIsLost } from "@/lib/focus-lost";
 import { validateRepo } from "@/lib/git/api";
@@ -58,8 +84,10 @@ import { normPath } from "@/lib/git/path";
 import { repoIdentity } from "@/lib/git/repo-identity";
 import type { RemoteLens, RepoInfo } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { useMenuKeyFollowUpCanceller } from "@/lib/menu-key-follow-up";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import { applyRepoLens } from "@/lib/repo-lens/queries";
+import { captureDeparture } from "@/lib/repo-tabs/store";
 import { loadSettings } from "@/lib/settings/api";
 import { useAiEnabled } from "@/lib/settings/queries";
 import { useErrorDialog } from "@/lib/stores/error-dialog";
@@ -73,6 +101,7 @@ import {
   markNotificationRead,
   markNotificationsRead,
   type NotificationKind,
+  type NotificationTarget,
   type NotificationTone,
   useNotifications,
 } from "@/lib/stores/notifications";
@@ -247,6 +276,47 @@ function ActivityBell({ variant }: { variant: "header" | "strip" }) {
  *  itself. Read only from handlers and continuations, never in render. */
 let clickGen = 0;
 
+type RoutedTarget = Extract<
+  NotificationTarget,
+  { type: "pr" | "run" | "agent" | "repo" }
+>;
+
+/** Whether a notification's plain click opens a repository, so "Open in new
+ *  tab" applies to it; `navigate` routes exactly these. A positive list: a
+ *  hydrated row can carry a target type this build does not route. */
+function opensRepository(
+  target: NotificationTarget | undefined,
+): target is RoutedTarget {
+  const type = target?.type;
+  return type === "pr" || type === "run" || type === "agent" || type === "repo";
+}
+
+/** The menu labels of two icon-only row buttons. */
+const CLEAR_ROW_LABEL = "Clear";
+const DISMISS_ROW_LABEL = "Dismiss";
+
+/** The Menu key and Shift+F10 on a row's own button open that row's menu. A
+ *  press with Ctrl, Meta or Alt held is left alone. Answers whether it acted. */
+function openRowMenuFromKey(
+  e: KeyboardEvent<HTMLButtonElement>,
+  armMenuKeyFollowUp: () => void,
+): boolean {
+  if (e.ctrlKey || e.metaKey || e.altKey) return false;
+  if (e.key !== "ContextMenu" && !(e.key === "F10" && e.shiftKey)) return false;
+  e.preventDefault();
+  openContextMenuFromKey(e.currentTarget);
+  if (e.key === "ContextMenu") armMenuKeyFollowUp();
+  return true;
+}
+
+/** A notification's own action: marks the row read (it's now acted on), then
+ *  fires. The popover stays open and the row in place: the fresh run registers
+ *  an "In progress" row in this same panel, and the notification is history. */
+function runNotificationAction(n: AppNotification) {
+  markNotificationRead(n.id);
+  n.action?.run();
+}
+
 /** A live checkout a notification can be opened in. */
 interface LiveTarget {
   repoPath: string;
@@ -410,6 +480,35 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
   // The live row that last held focus, and the row keys of the last commit.
   const lastLiveKey = useRef<string | null>(null);
   const prevLiveKeys = useRef<string[]>([]);
+  // Each list's menu: the row it was opened on, its open state (a closing menu
+  // keeps the label clicked) and its settled close, which Clear and Dismiss
+  // wait for so the menu's focus return never lands on a removed row.
+  const [liveMenuKey, setLiveMenuKey] = useState<string | null>(null);
+  const [notifMenuId, setNotifMenuId] = useState<string | null>(null);
+  const [liveMenuOpen, setLiveMenuOpen] = useState(false);
+  const [notifMenuOpen, setNotifMenuOpen] = useState(false);
+  const liveMenuClose = useCloseSettled(liveMenuOpen);
+  const notifMenuClose = useCloseSettled(notifMenuOpen);
+  const newTabBusy = useNewTabAddBusy();
+  const armMenuKeyFollowUp = useMenuKeyFollowUpCanceller();
+  const onRowMenuKey = (e: KeyboardEvent<HTMLButtonElement>) =>
+    openRowMenuFromKey(e, armMenuKeyFollowUp);
+  const [pendingClears, setPendingClears] = useState<string[]>([]);
+  // `panelMounted` is read only by a menu Clear's continuation: the dock can
+  // close before that menu's close settles, and an unmounted panel's queue
+  // never runs. A Clear the panel accepted stays in `acceptedClears` until its
+  // queue ran, so an unmount before that commit still clears it.
+  const panelMounted = useRef(false);
+  const acceptedClears = useRef(new Set<string>());
+  useEffect(() => {
+    panelMounted.current = true;
+    const accepted = acceptedClears.current;
+    return () => {
+      panelMounted.current = false;
+      for (const id of accepted) clearNotification(id);
+      accepted.clear();
+    };
+  }, []);
 
   const live = liveTasks(tasks);
   const openKey = useUiStore(onScreenFolderKey);
@@ -444,7 +543,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
       .forEach((t, i) => queuePos.set(t.key, i + 1));
   }
 
-  const navigate = (n: AppNotification) => {
+  const navigate = (n: AppNotification, newTab = false) => {
     const t = n.target;
     // Claimed before the first await AND before every early return, so each click
     // supersedes a pending one. The store's `interactionEpoch` is the other half of
@@ -471,12 +570,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
       }
       return;
     }
-    if (
-      t?.type !== "pr" &&
-      t?.type !== "run" &&
-      t?.type !== "agent" &&
-      t?.type !== "repo"
-    ) {
+    if (!opensRepository(t)) {
       // Nowhere to navigate (no target, or a kind this build doesn't route) —
       // the click is still an acknowledgement, as it has always been.
       markNotificationRead(n.id);
@@ -488,12 +582,25 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
     // Read only ahead of the navigator call, never in its `stillValid`: the
     // navigator claims again, which would retire this one.
     const claimed = claimRepoOpen();
+    const departure = newTab
+      ? NEW_TAB_DEPARTURE
+      : captureDeparture(useUiStore.getState().repoPath);
     const superseded = () =>
       gen !== clickGen ||
       useUiStore.getState().interactionEpoch !== startEpoch ||
       !claimed();
     void (async () => {
       const target = await resolveLiveTarget(n, superseded);
+      // A new-tab jump adds the target's tab before the check below, which then
+      // also covers that wait; a late or failed add opens nothing.
+      let tabReady = true;
+      if (newTab && target !== null && !superseded()) {
+        const tab = await keepThenAddTab({
+          path: target.repoPath,
+          name: target.repoName,
+        });
+        tabReady = tab !== "late" && tab !== "failed";
+      }
       if (superseded()) return;
       if (!target) {
         // Unread by design: the row is the retry affordance once the user has a
@@ -503,6 +610,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
         );
         return;
       }
+      if (!tabReady) return;
       // The check above covers SCHEDULING this landing; `stillValid` re-checks when
       // the navigator applies it, which can be after the call returns (crossfaded
       // or not) — generation for a later notification click, epoch for any OTHER
@@ -521,6 +629,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
           runId: t.runId,
           carryHistory: true,
           stillValid,
+          departure,
           onApplied: () => markNotificationRead(n.id),
         });
         return;
@@ -530,6 +639,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
           ...target,
           carryHistory: true,
           stillValid,
+          departure,
           onApplied: () => markNotificationRead(n.id),
         });
         return;
@@ -540,6 +650,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
           tab: isRepoTab(t.tab) ? t.tab : undefined,
           carryHistory: true,
           stillValid,
+          departure,
           onApplied: () => markNotificationRead(n.id),
         });
         return;
@@ -581,6 +692,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
         beforeSelect: applyLens,
         carryHistory: true,
         stillValid,
+        departure,
         onApplied: () => markNotificationRead(n.id),
       });
     })().catch(() => {
@@ -591,11 +703,14 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
   // A task row opens its run's folder on the Tasks tab, guarded like `navigate`
   // on the same click generation. The folder is validated first: openRepoView
   // checks none, so a deleted one would open the repository view on a dead path.
-  const openTaskRun = (run: ActiveRun) => {
+  const openTaskRun = (run: ActiveRun, newTab = false) => {
     const gen = ++clickGen;
     const startEpoch = useUiStore.getState().interactionEpoch;
     onClose();
     const claimed = claimRepoOpen();
+    const departure = newTab
+      ? NEW_TAB_DEPARTURE
+      : captureDeparture(useUiStore.getState().repoPath);
     const superseded = () =>
       gen !== clickGen ||
       useUiStore.getState().interactionEpoch !== startEpoch ||
@@ -616,6 +731,19 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
         else toastError(e);
         return;
       }
+      // As in `navigate`: the add runs before the check, which covers its wait.
+      let tabReady = true;
+      if (
+        newTab &&
+        taskFolderKey(info.root) === taskFolderKey(run.folder) &&
+        !superseded()
+      ) {
+        const tab = await keepThenAddTab({
+          path: info.root,
+          name: run.repoName,
+        });
+        tabReady = tab !== "late" && tab !== "failed";
+      }
       if (superseded()) return;
       const key = taskFolderKey(run.folder);
       // A walk-up to an enclosing repository is not the run's folder either.
@@ -623,6 +751,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
         missing();
         return;
       }
+      if (!tabReady) return;
       // The folder on screen keeps the store's own spelling, so the navigator's
       // repo compare stays equal and no CROSS_REPO_RESET fires.
       const cur = useUiStore.getState();
@@ -638,6 +767,7 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
         tab: "tasks",
         carryHistory: true,
         stillValid,
+        departure,
       });
     })().catch(() => {
       // best-effort — an unexpected throw degrades the click to a no-op
@@ -684,20 +814,163 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
     })(e);
   };
 
-  // Keyboard delete: focus the neighbour that takes this row's place (next, else
-  // previous) so arrow-key flow survives a delete instead of dropping to <body>.
-  const handleDelete = (id: string) => {
-    const idx = visible.findIndex((n) => n.id === id);
-    const nextId = visible[idx + 1]?.id ?? visible[idx - 1]?.id ?? null;
-    clearNotification(id);
+  // A middle press anywhere in a list never starts autoscroll. Containment is
+  // read from the DOM: React events also bubble out of portals.
+  const preventMiddlePress = (e: MouseEvent<HTMLDivElement>) => {
+    if (
+      e.button === 1 &&
+      e.target instanceof Node &&
+      e.currentTarget.contains(e.target)
+    )
+      e.preventDefault();
+  };
+  /** The row a middle-click released on, when it is a row's own `[data-row]`
+   *  in this list and no tab add is running; never an inner button's. */
+  const middleClickedRow = (e: MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 1 || !(e.target instanceof Element)) return null;
+    const row = e.target.closest("[data-row]");
+    if (row === null || !e.currentTarget.contains(row) || newTabAddBusy())
+      return null;
+    return row.getAttribute("data-row");
+  };
+  const onLiveAuxClick = (e: MouseEvent<HTMLDivElement>) => {
+    const key = middleClickedRow(e);
+    const row = rows.find((r) => r.key === key);
+    if (row?.kind !== "task") return;
+    e.preventDefault();
+    openTaskRun(row.run, true);
+  };
+  const onNotificationAuxClick = (e: MouseEvent<HTMLDivElement>) => {
+    const id = middleClickedRow(e);
+    const n = visible.find((v) => v.id === id);
+    if (n === undefined || !opensRepository(n.target)) return;
+    e.preventDefault();
+    navigate(n, true);
+  };
+
+  const dockPopup = () =>
+    notifHeaderRef.current?.closest<HTMLElement>(
+      '[data-slot="popover-content"]',
+    );
+  const focusPopupIfLost = () => {
+    if (focusIsLost()) dockPopup()?.focus();
+  };
+  // Focus in a cleared row, lost, or on the popup moves BEFORE the removal to
+  // the first row left after the last cleared one, else the nearest before it:
+  // the popover refocuses its popup, twice, when a focused row is removed.
+  const deleteRows = (ids: string[]) => {
+    const at = ids
+      .map((id) => visible.findIndex((n) => n.id === id))
+      .filter((i) => i >= 0);
+    if (at.length === 0) return;
+    const gone = new Set(ids);
+    const after = visible
+      .slice(Math.max(...at) + 1)
+      .find((n) => !gone.has(n.id));
+    const before = visible
+      .slice(0, Math.max(...at))
+      .findLast((n) => !gone.has(n.id));
+    const nextId = (after ?? before)?.id ?? null;
+    const into = document.activeElement;
+    const inCleared = gone.has(
+      into
+        ?.closest("[data-notification-row]")
+        ?.getAttribute("data-notification-row") ?? "",
+    );
+    if (nextId && (inCleared || focusIsLost() || into === dockPopup()))
+      listRef.current
+        ?.querySelector<HTMLElement>(`[data-row="${CSS.escape(nextId)}"]`)
+        ?.focus();
+    for (const i of at) clearNotification(visible[i].id);
     setFocusedId(nextId);
-    if (nextId) {
-      requestAnimationFrame(() => {
-        listRef.current
-          ?.querySelector<HTMLElement>(`[data-row="${CSS.escape(nextId)}"]`)
-          ?.focus();
-      });
-    }
+    if (!nextId) requestAnimationFrame(focusPopupIfLost);
+  };
+  const handleDelete = (id: string) => deleteRows([id]);
+
+  // The menu's Clear acts once its menu has closed, and only on rows still
+  // listed then: another route may have cleared one meanwhile. Closes settled
+  // in one frame land together, so the commit takes every Clear queued so far.
+  const clearListed = useEffectEvent((ids: string[]) => {
+    deleteRows(
+      [...new Set(ids)].filter((id) => visible.some((n) => n.id === id)),
+    );
+  });
+  useEffect(() => {
+    if (pendingClears.length === 0) return;
+    // Clears only append, so the ids taken are a prefix of the queue: dropping
+    // that many keeps one appended after this commit for the next run.
+    setPendingClears((ids) => ids.slice(pendingClears.length));
+    clearListed(pendingClears);
+    for (const id of pendingClears) acceptedClears.current.delete(id);
+  }, [pendingClears]);
+
+  /** The task row `target` sits in; a review row and the space between rows
+   *  have no menu. */
+  const liveMenuRowAt = (target: EventTarget | null | undefined) => {
+    const key =
+      target instanceof Element
+        ? target.closest("[data-live-row]")?.getAttribute("data-live-row")
+        : null;
+    const row = rows.find((r) => r.key === key);
+    return row?.kind === "task" ? row.key : null;
+  };
+  /** The notification row `target` sits in, none inside an expanded detail. */
+  const notifMenuRowAt = (target: EventTarget | null | undefined) => {
+    const at = target instanceof Element ? target : null;
+    if (at?.closest("[data-notification-detail]")) return null;
+    const id = at
+      ?.closest("[data-notification-row]")
+      ?.getAttribute("data-notification-row");
+    return visible.find((v) => v.id === id)?.id ?? null;
+  };
+  const onLiveContextMenu = (e: MouseEvent<HTMLDivElement>) => {
+    if (liveMenuRowAt(e.target) === null) suppressContextMenu(e);
+  };
+  // Every notification row has a menu. Text selected in an expanded detail
+  // keeps the native menu, so a press there neither opens nor prevents.
+  const onNotificationContextMenu = (e: MouseEvent<HTMLDivElement>) => {
+    if (
+      e.target instanceof Element &&
+      e.target.closest("[data-notification-detail]")
+    )
+      e.stopPropagation();
+    else if (notifMenuRowAt(e.target) === null) suppressContextMenu(e);
+  };
+  const liveMenuRow = rows.find((row) => row.key === liveMenuKey);
+  const menuRun = liveMenuRow?.kind === "task" ? liveMenuRow.run : null;
+  const menuRunAction = RUN_ACTION[menuRun ? runActionKind(menuRun) : "stop"];
+  const menuNotif = visible.find((n) => n.id === notifMenuId);
+  // A menu whose row leaves while it is open (a task its folder's tab showed, a
+  // row cleared elsewhere) closes, and lost focus goes to the popup a frame
+  // later: a root that unmounted with its list never reports its close. A menu
+  // still closing keeps focus until its close settles.
+  const liveMenuLeft = liveMenuOpen && menuRun === null;
+  const notifMenuLeft = notifMenuOpen && menuNotif === undefined;
+  const closeLeftMenu = useEffectEvent((live: boolean) => {
+    (live ? setLiveMenuOpen : setNotifMenuOpen)(false);
+    const settled = live ? liveMenuClose : notifMenuClose;
+    requestAnimationFrame(focusPopupIfLost);
+    void settled.waitClosed().then(focusPopupIfLost);
+  });
+  useLayoutEffect(() => {
+    if (liveMenuLeft) closeLeftMenu(true);
+  }, [liveMenuLeft]);
+  useLayoutEffect(() => {
+    if (notifMenuLeft) closeLeftMenu(false);
+  }, [notifMenuLeft]);
+  const liveNewTabHeld = liveMenuOpen && newTabBusy;
+  const notifNewTabHeld = notifMenuOpen && newTabBusy;
+  // The task's action from its menu, on the folder and token read at the click:
+  // Stop runs at once, as its button does; Dismiss removes the row, so it waits
+  // for the close. The store ignores a token whose run has left or been replaced.
+  const runFromMenu = (run: ActiveRun) => {
+    const kind = runActionKind(run);
+    const press = RUN_ACTION[kind].press;
+    if (press === null) return;
+    const { folder, token } = run;
+    if (kind === "dismiss")
+      void liveMenuClose.waitClosed().then(() => press(folder, token));
+    else press(folder, token);
   };
 
   // Close FIRST, as Automation history does: the popover's focus return to its
@@ -742,51 +1015,104 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
               {rows.length}
             </span>
           </div>
-          <div
-            ref={liveListRef}
-            className="max-h-44 overflow-y-auto"
-            onKeyDown={onLiveKeyDown}
-            onFocus={(e) => {
-              lastLiveKey.current =
-                e.target
-                  .closest("[data-live-row]")
-                  ?.getAttribute("data-live-row") ?? null;
+          <ContextMenu
+            open={liveMenuOpen}
+            onOpenChange={(open, details) => {
+              // Every route opens here with the event that opened it (a long
+              // press's touchstart included); no listed task row under it
+              // means no menu, refused before the popup mounts.
+              if (open) {
+                const key = liveMenuRowAt(details.event?.target);
+                if (key === null) {
+                  details.cancel();
+                  return;
+                }
+                setLiveMenuKey(key);
+              }
+              setLiveMenuOpen(open);
             }}
-            onBlur={(e) => {
-              // A removed node sends no reliable focus-out, so only a move to
-              // somewhere else outside the list forgets the row.
-              if (
-                e.relatedTarget instanceof Element &&
-                !e.currentTarget.contains(e.relatedTarget)
-              )
-                lastLiveKey.current = null;
-            }}
+            onOpenChangeComplete={liveMenuClose.onOpenChangeComplete}
           >
-            {rows.map((row) =>
-              row.kind === "review" ? (
-                <LiveTaskRow
-                  key={row.key}
-                  rowKey={row.key}
-                  task={row.task}
-                  crossRepo={row.task.target.repoPath !== repoPath}
-                  queuePosition={
-                    row.task.phase === "queued"
-                      ? (queuePos.get(row.task.key) ?? 0)
-                      : 0
-                  }
+            <ContextMenuTrigger
+              render={
+                <div
+                  className="contents"
+                  onContextMenuCapture={onLiveContextMenu}
                 />
-              ) : (
-                <TaskRunRow
-                  key={row.key}
-                  rowKey={row.key}
-                  run={row.run}
-                  label={row.label}
-                  onScreen={taskFolderKey(row.run.folder) === openKey}
-                  onOpen={openTaskRun}
-                />
-              ),
-            )}
-          </div>
+              }
+            >
+              <div
+                ref={liveListRef}
+                className="max-h-44 overflow-y-auto"
+                onKeyDown={onLiveKeyDown}
+                onMouseDown={preventMiddlePress}
+                onAuxClick={onLiveAuxClick}
+                onFocus={(e) => {
+                  lastLiveKey.current =
+                    e.target
+                      .closest("[data-live-row]")
+                      ?.getAttribute("data-live-row") ?? null;
+                }}
+                onBlur={(e) => {
+                  // A removed node sends no reliable focus-out, so only a move to
+                  // somewhere else outside the list forgets the row.
+                  if (
+                    e.relatedTarget instanceof Element &&
+                    !e.currentTarget.contains(e.relatedTarget)
+                  )
+                    lastLiveKey.current = null;
+                }}
+              >
+                {rows.map((row) =>
+                  row.kind === "review" ? (
+                    <LiveTaskRow
+                      key={row.key}
+                      rowKey={row.key}
+                      task={row.task}
+                      crossRepo={row.task.target.repoPath !== repoPath}
+                      queuePosition={
+                        row.task.phase === "queued"
+                          ? (queuePos.get(row.task.key) ?? 0)
+                          : 0
+                      }
+                    />
+                  ) : (
+                    <TaskRunRow
+                      key={row.key}
+                      rowKey={row.key}
+                      run={row.run}
+                      label={row.label}
+                      onScreen={taskFolderKey(row.run.folder) === openKey}
+                      onOpen={openTaskRun}
+                      onMenuKey={onRowMenuKey}
+                    />
+                  ),
+                )}
+              </div>
+            </ContextMenuTrigger>
+            <ContextMenuContent className="min-w-44">
+              {menuRun && (
+                <>
+                  <ContextMenuItem
+                    className={MENU_HELD_ROW_CLASS}
+                    disabled={liveNewTabHeld}
+                    onClick={() => openTaskRun(menuRun, true)}
+                    onKeyDown={dropHeldActivation}
+                  >
+                    {liveNewTabHeld ? OPEN_IN_NEW_TAB_HELD : OPEN_IN_NEW_TAB}
+                  </ContextMenuItem>
+                  <ContextMenuItem
+                    className={MENU_HELD_ROW_CLASS}
+                    disabled={menuRunAction.press === null}
+                    onClick={() => runFromMenu(menuRun)}
+                    onKeyDown={dropHeldActivation}
+                  >
+                    {menuRunAction.menuLabel}
+                  </ContextMenuItem>
+                </>
+              )}
+            </ContextMenuContent>
+          </ContextMenu>
         </div>
       )}
 
@@ -838,30 +1164,97 @@ function ActivityPanel({ onClose }: { onClose: () => void }) {
           </p>
         </div>
       ) : (
-        <div
-          ref={listRef}
-          className="max-h-80 overflow-y-auto outline-none"
-          onKeyDown={(e) => {
-            // Keys from inside an expanded detail block belong to that scroller;
-            // list nav ignores every one of them.
-            if (
-              e.target instanceof Element &&
-              e.target.closest("[data-notification-detail]")
-            )
-              return;
-            onListKeyDown(e);
+        <ContextMenu
+          open={notifMenuOpen}
+          onOpenChange={(open, details) => {
+            if (open) {
+              const id = notifMenuRowAt(details.event?.target);
+              if (id === null) {
+                details.cancel();
+                return;
+              }
+              setNotifMenuId(id);
+            }
+            setNotifMenuOpen(open);
           }}
+          onOpenChangeComplete={notifMenuClose.onOpenChangeComplete}
         >
-          {visible.map((n) => (
-            <NotificationRow
-              key={n.id}
-              n={n}
-              onNavigate={() => navigate(n)}
-              onDelete={() => handleDelete(n.id)}
-              onOpenDetails={(detail) => openDetails(n.title, detail)}
-            />
-          ))}
-        </div>
+          <ContextMenuTrigger
+            render={
+              <div
+                className="contents"
+                onContextMenuCapture={onNotificationContextMenu}
+              />
+            }
+          >
+            <div
+              ref={listRef}
+              className="max-h-80 overflow-y-auto outline-none"
+              onKeyDown={(e) => {
+                // Keys from inside an expanded detail block belong to that scroller;
+                // list nav ignores every one of them.
+                if (
+                  e.target instanceof Element &&
+                  e.target.closest("[data-notification-detail]")
+                )
+                  return;
+                onListKeyDown(e);
+              }}
+              onMouseDown={preventMiddlePress}
+              onAuxClick={onNotificationAuxClick}
+            >
+              {visible.map((n) => (
+                <NotificationRow
+                  key={n.id}
+                  n={n}
+                  onNavigate={() => navigate(n)}
+                  onDelete={() => handleDelete(n.id)}
+                  onMenuKey={onRowMenuKey}
+                  onOpenDetails={(detail) => openDetails(n.title, detail)}
+                />
+              ))}
+            </div>
+          </ContextMenuTrigger>
+          <ContextMenuContent className="min-w-44">
+            {menuNotif && (
+              <>
+                {opensRepository(menuNotif.target) && (
+                  <ContextMenuItem
+                    className={MENU_HELD_ROW_CLASS}
+                    disabled={notifNewTabHeld}
+                    onClick={() => navigate(menuNotif, true)}
+                    onKeyDown={dropHeldActivation}
+                  >
+                    {notifNewTabHeld ? OPEN_IN_NEW_TAB_HELD : OPEN_IN_NEW_TAB}
+                  </ContextMenuItem>
+                )}
+                {menuNotif.action && (
+                  <ContextMenuItem
+                    onClick={() => runNotificationAction(menuNotif)}
+                    onKeyDown={dropHeldActivation}
+                  >
+                    {menuNotif.action.label}
+                  </ContextMenuItem>
+                )}
+                <ContextMenuItem
+                  onClick={() => {
+                    const id = menuNotif.id;
+                    void notifMenuClose.waitClosed().then(() => {
+                      // A gone panel has no rows to hand focus between.
+                      if (panelMounted.current) {
+                        acceptedClears.current.add(id);
+                        setPendingClears((ids) => [...ids, id]);
+                      } else clearNotification(id);
+                    });
+                  }}
+                  onKeyDown={dropHeldActivation}
+                >
+                  {CLEAR_ROW_LABEL}
+                </ContextMenuItem>
+              </>
+            )}
+          </ContextMenuContent>
+        </ContextMenu>
       )}
 
       {/* The dock's one way into the automation decision log. Needs a current
@@ -1010,13 +1403,15 @@ function runActionKind(run: ActiveRun): RunActionKind {
 }
 
 /** The row's one action button per kind; `press` is null while it is held. Its
- *  name carries the folder label, so same-named tasks in two folders differ. */
+ *  name carries the folder label, so same-named tasks in two folders differ.
+ *  `menuLabel` is the row menu's item, which for the held kind is its reason. */
 const RUN_ACTION: Record<
   RunActionKind,
   {
     size: "xs" | "icon-xs";
     className?: string;
     label: (name: string, where: string) => string;
+    menuLabel: string;
     reason: string | null;
     content: ReactNode;
     press: ((folder: string, token: number) => void) | null;
@@ -1025,6 +1420,7 @@ const RUN_ACTION: Record<
   stop: {
     size: "xs",
     label: (name, where) => `Stop “${name}” in ${where}`,
+    menuLabel: TASK_STOP_LABEL.stop,
     reason: null,
     content: (
       <>
@@ -1039,6 +1435,7 @@ const RUN_ACTION: Record<
   stopping: {
     size: "xs",
     label: (name, where) => `Stopping “${name}” in ${where}`,
+    menuLabel: TASK_STOP_REASON,
     reason: TASK_STOP_REASON,
     content: (
       <>
@@ -1052,6 +1449,7 @@ const RUN_ACTION: Record<
     size: "icon-xs",
     className: "text-muted-foreground",
     label: (name, where) => `Dismiss “${name}” in ${where}`,
+    menuLabel: DISMISS_ROW_LABEL,
     reason: null,
     content: <XIcon />,
     press: (folder, token) => useTaskRunStore.getState().dismiss(folder, token),
@@ -1068,6 +1466,7 @@ function TaskRunRow({
   label,
   onScreen,
   onOpen,
+  onMenuKey,
 }: {
   rowKey: string;
   run: ActiveRun;
@@ -1078,6 +1477,8 @@ function TaskRunRow({
    *  rule its exit announcement names the folder by). */
   onScreen: boolean;
   onOpen: (run: ActiveRun) => void;
+  /** Opens the row's menu from the Menu key or Shift+F10; true when it did. */
+  onMenuKey: (e: KeyboardEvent<HTMLButtonElement>) => boolean;
 }) {
   const metaId = useId();
   const name = run.task.name;
@@ -1094,7 +1495,9 @@ function TaskRunRow({
           aria-label={`Open “${name}” in ${label} on the Tasks tab`}
           aria-describedby={metaId}
           onClick={() => onOpen(run)}
-          onKeyDown={ignoreHeldEnter}
+          onKeyDown={(e) => {
+            if (!onMenuKey(e)) ignoreHeldEnter(e);
+          }}
           className="flex min-w-0 flex-1 items-start gap-2 px-3 py-2 text-left outline-none focus-visible:bg-muted"
         >
           <LightningIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
@@ -1271,12 +1674,15 @@ function NotificationRow({
   n,
   onNavigate,
   onDelete,
+  onMenuKey,
   onOpenDetails,
 }: {
   n: AppNotification;
   onNavigate: () => void;
   /** Keyboard delete — restores focus to a neighbour (unlike the mouse clear). */
   onDelete: () => void;
+  /** Opens the row's menu from the Menu key or Shift+F10; true when it did. */
+  onMenuKey: (e: KeyboardEvent<HTMLButtonElement>) => boolean;
   /** Show a long detail in the ErrorDialog. */
   onOpenDetails: (detail: string) => void;
 }) {
@@ -1287,7 +1693,7 @@ function NotificationRow({
   const [expanded, setExpanded] = useState(false);
 
   return (
-    <div className="not-last:border-b">
+    <div data-notification-row={n.id} className="not-last:border-b">
       <div className="flex items-stretch hover:bg-muted/60">
         <button
           type="button"
@@ -1295,6 +1701,7 @@ function NotificationRow({
           aria-describedby={detail ? detailId : undefined}
           onClick={onNavigate}
           onKeyDown={(e) => {
+            if (onMenuKey(e)) return;
             if (e.key === "Delete" || e.key === "Backspace") {
               e.preventDefault();
               onDelete();
@@ -1409,13 +1816,7 @@ function NotificationRow({
             className="my-1.5 shrink-0 self-start"
             // Self-contained: a row is ambiguous by its action label alone.
             aria-label={`${n.action.label} — ${n.title}`}
-            onClick={() => {
-              // Mark read (it's now acted on) then fire — but keep the popover open
-              // and the row in place: the fresh run registers an "In progress" row in
-              // this same panel (that's the feedback), and the notification is history.
-              markNotificationRead(n.id);
-              n.action?.run();
-            }}
+            onClick={() => runNotificationAction(n)}
           >
             {n.action.label}
           </Button>

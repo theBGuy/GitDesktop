@@ -15,6 +15,13 @@ export type AnalyticsEvent =
       };
     }
   | {
+      name: "repo_tab_opened";
+      properties: {
+        via: "tab" | "overflow" | "action" | "new_tab";
+        tab_count: number;
+      };
+    }
+  | {
       name: "commit_created";
       properties: {
         file_count: number;

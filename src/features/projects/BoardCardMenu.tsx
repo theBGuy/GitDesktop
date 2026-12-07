@@ -1,3 +1,4 @@
+import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import {
   ContextMenuGroup,
   ContextMenuItem,
@@ -7,6 +8,11 @@ import {
   ContextMenuSeparator,
 } from "@/components/ui/context-menu";
 import { OptionValue } from "@/features/conversations/ProjectFieldValues";
+import {
+  OPEN_IN_NEW_TAB,
+  OPEN_IN_NEW_TAB_HELD,
+} from "@/features/repo-tabs/strings";
+import { dropHeldActivation } from "@/features/repo-tabs/strip-focus";
 import { clipTitleFromText } from "@/lib/clip-title";
 import type { BoardItem } from "@/lib/git/types";
 import {
@@ -219,6 +225,7 @@ export function BoardCardMenuItems({
   reorderPlans,
   canPeek,
   actions,
+  newTab,
 }: {
   target: BoardMenuTarget;
   /** What the item is called where the menu opened: a board card or a table row. */
@@ -259,6 +266,9 @@ export function BoardCardMenuItems({
    *  has no cell to anchor one to. */
   canPeek: boolean;
   actions: BoardMenuActions;
+  /** "Open in new tab", drawn first where the card opens inside the app; `held`
+   *  while a tab add runs. Absent, the menu draws no such row. */
+  newTab?: { held: boolean; run: () => void };
 }) {
   if (target === null) return null;
   const kind = target.item.content.kind;
@@ -271,6 +281,16 @@ export function BoardCardMenuItems({
     <>
       {openRows !== null && (
         <>
+          {newTab !== undefined && openRows.secondary !== null && (
+            <ContextMenuItem
+              className={MENU_HELD_ROW_CLASS}
+              disabled={newTab.held}
+              onClick={newTab.run}
+              onKeyDown={dropHeldActivation}
+            >
+              {newTab.held ? OPEN_IN_NEW_TAB_HELD : OPEN_IN_NEW_TAB}
+            </ContextMenuItem>
+          )}
           {/* A lone row is the web row (`openRowLabels`), so it opens the page
               its label names; the card's own open may still land locally. */}
           <ContextMenuItem
