@@ -7,6 +7,10 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useRef, useState } from "react";
+import {
+  keepThenAddTab,
+  NEW_TAB_DEPARTURE,
+} from "@/features/repo-tabs/use-tab-open";
 import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import type { BoardItem, RemoteLens } from "@/lib/git/types";
 import { sameOpenCheckout } from "@/lib/git/worktree-default-path";
@@ -19,6 +23,7 @@ import {
   PENDING_AFFORDANCE_MS,
 } from "@/lib/local-landing/match";
 import { applyRepoLens } from "@/lib/repo-lens/queries";
+import { captureDeparture } from "@/lib/repo-tabs/store";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
@@ -67,7 +72,8 @@ export interface CardOpenInput {
 }
 
 export function useCardOpen(input: CardOpenInput): {
-  openItem: (item: BoardItem) => void;
+  /** `newTab`: the target lands in its own tab, the repository on screen kept. */
+  openItem: (item: BoardItem, opts?: { newTab?: boolean }) => void;
   /** The menu's web row: the browser, whatever the card's own open says. */
   openOnWeb: (item: BoardItem) => void;
   /** The item whose open has been resolving past PENDING_AFFORDANCE_MS, while the epoch its
@@ -117,8 +123,12 @@ export function useCardOpen(input: CardOpenInput): {
     activeLens: RemoteLens,
     /** The card took the browser on a cached cannot-land verdict. */
     recheck = false,
+    newTab = false,
   ) {
     const claimed = claimRepoOpen();
+    const departure = newTab
+      ? NEW_TAB_DEPARTURE
+      : captureDeparture(useUiStore.getState().repoPath);
     const superseded = () =>
       gen !== boardOpenGen || !claimed() || !boardShowing(repoPath);
     // The epoch the claim was taken under: the shown wait lives only as long.
@@ -149,6 +159,21 @@ export function useCardOpen(input: CardOpenInput): {
         setWait(null);
       }
     });
+    // Above the check below, so a newer open made during the add retires this
+    // one; a late or failed add opens nothing, a target on screen included.
+    let tabReady = true;
+    if (
+      newTab &&
+      landing.kind !== "superseded" &&
+      landing.kind !== "browser" &&
+      !superseded()
+    ) {
+      const tab = await keepThenAddTab({
+        path: landing.path,
+        name: landing.name,
+      });
+      tabReady = tab !== "late" && tab !== "failed";
+    }
     if (superseded()) return;
     if (landing.kind === "superseded") return;
     if (landing.kind === "browser") {
@@ -158,6 +183,7 @@ export function useCardOpen(input: CardOpenInput): {
       ).catch(toastError);
       return;
     }
+    if (!tabReady) return;
     // Recents can spell the open checkout differently, and the history tells a
     // same-repository hop by strict string equality, so the store's own path.
     const here = sameOpenCheckout(landing.path, repoPath);
@@ -195,6 +221,7 @@ export function useCardOpen(input: CardOpenInput): {
         carryHistory: true,
         beforeSelect,
         stillValid,
+        departure,
       });
     } else {
       openIssue({
@@ -204,6 +231,7 @@ export function useCardOpen(input: CardOpenInput): {
         carryHistory: true,
         beforeSelect,
         stillValid,
+        departure,
       });
     }
   }
@@ -251,7 +279,7 @@ export function useCardOpen(input: CardOpenInput): {
     }
   }
 
-  function openItem(item: BoardItem) {
+  function openItem(item: BoardItem, opts?: { newTab?: boolean }) {
     const content = item.content;
     // Drafts and redacted items are not opens: a pending one stays pending.
     if (content.kind !== "issue" && content.kind !== "pullRequest") return;
@@ -261,6 +289,10 @@ export function useCardOpen(input: CardOpenInput): {
     const dest = cardDestination(content, ctx);
     switch (dest.kind) {
       case "here": {
+        // Requested, never awaited: these arms take no claim, so a wait before
+        // the open would let a later click land under this one.
+        if (opts?.newTab)
+          void keepThenAddTab({ path: repoPath, name: repoName });
         const id = String(content.number);
         if (content.kind === "issue") {
           noteOpener(item.itemId);
@@ -286,6 +318,8 @@ export function useCardOpen(input: CardOpenInput): {
         return;
       }
       case "lens":
+        if (opts?.newTab)
+          void keepThenAddTab({ path: repoPath, name: repoName });
         hopSides(item, content, dest.lens, gen);
         return;
       case "clone":
@@ -295,6 +329,8 @@ export function useCardOpen(input: CardOpenInput): {
           dest.candidates,
           gen,
           ctx.otherSide?.lens === "origin" ? "upstream" : "origin",
+          false,
+          opts?.newTab,
         );
         return;
       case "browser": {

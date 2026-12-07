@@ -17,7 +17,11 @@
 // (`openIssue?.(`) one included, passes, as the shorthand property named once
 // with no spread after it, the one `stillValid`, which is exactly the click's
 // generation and the navigator's own epoch and declared once (a nested
-// `const stillValid` fails).
+// `const stillValid` fails). Each also declares
+// `const departure = captureDeparture(useUiStore.getState().repoPath);` once,
+// as a top-level statement ahead of its first `await`, and every navigator call
+// passes that `departure` the way it passes `stillValid`, so the tab a plain
+// open re-points is the one on screen at the click, not at the landing.
 // An older jump still held on its repo-shell warm-up checks the open claims, so
 // a click that claimed late, or never read its claim, lets an older target land
 // over a newer one, or lets a newer open be retired by an older click. A narrow
@@ -37,7 +41,11 @@
 // shorthand (it cannot override it); a top-level ternary that swallows the `||`
 // chain, so `!claimed()` is never read on the current generation; the shorthand
 // nested inside another value of the same call; or a computed-key override after
-// it (`["stillValid"]: undefined`). An equivalent rewrite (a parenthesised
+// it (`["stillValid"]: undefined`). Of the departure it cannot see an
+// initializer that wraps the capture (a ternary that picks another cell passes,
+// on purpose), an alias of `captureDeparture`, a shadow of `departure` by `let`,
+// a parameter or a destructured binding, or a computed-key override after the
+// shorthand. An equivalent rewrite (a parenthesised
 // `superseded`, a block body, `stillValid: stillValid`, a check wrapped in a bare
 // block, a harmless spread after) turns it red by design: re-point the pin.
 import assert from "node:assert/strict";
@@ -67,13 +75,13 @@ const SITES = {
   },
   navigate: {
     file: "src/features/activity/ActivityDock.tsx",
-    head: /\bconst navigate = \(n: AppNotification\) => \{/g,
+    head: /\bconst navigate = \(n: AppNotification, newTab = false\) => \{/g,
     params: false,
     generation: "clickGen",
   },
   openTaskRun: {
     file: "src/features/activity/ActivityDock.tsx",
-    head: /\bconst openTaskRun = \(run: ActiveRun\) => \{/g,
+    head: /\bconst openTaskRun = \(run: ActiveRun, newTab = false\) => \{/g,
     params: false,
     generation: "clickGen",
   },
@@ -285,6 +293,56 @@ function claimProblems(name, text) {
       problems.push(
         `${name}'s ${call} call spreads after its stillValid, which can override it`,
       );
+    const handed = /(?<=[{,]\s*)departure\s*,/.exec(args);
+    if (handed === null)
+      problems.push(
+        `${name}'s ${call} call doesn't pass its departure as the shorthand property`,
+      );
+    const depNamed = [...args.matchAll(wordAt("departure"))].length;
+    if (depNamed !== 1)
+      problems.push(
+        `${name}'s ${call} call names departure ${depNamed} times, want once`,
+      );
+    if (handed !== null && args.includes("...", handed.index))
+      problems.push(
+        `${name}'s ${call} call spreads after its departure, which can override it`,
+      );
+  }
+  const captures = [...body.matchAll(/(?<![\w$.])captureDeparture\s*\(/g)];
+  const depDecls = [...body.matchAll(/(?<![\w$.])const departure(?![\w$])/g)];
+  if (captures.length !== 1 || depDecls.length !== 1)
+    problems.push(`${name} doesn't capture its departure exactly once`);
+  else {
+    const dep = depDecls[0].index;
+    // The declaration's depth-0 `;`, found as superseded's end is.
+    let depEnd = -1;
+    for (let i = dep, depth = 0; i < body.length; i++) {
+      if (OPEN.has(body[i])) depth++;
+      else if (CLOSE.has(body[i])) depth--;
+      else if (depth === 0 && body[i] === ";") {
+        depEnd = i;
+        break;
+      }
+    }
+    if (
+      depthAt(body, dep) !== 0 ||
+      !/[;{}]$/.test(body.slice(0, dep).trimEnd())
+    )
+      problems.push(
+        `${name}'s departure capture isn't a top-level statement of its body`,
+      );
+    if (depEnd === -1 || captures[0].index < dep || captures[0].index > depEnd)
+      problems.push(`${name}'s departure isn't declared from its capture`);
+    else if (
+      !/^captureDeparture\(useUiStore\.getState\(\)\.repoPath\)/.test(
+        body.slice(captures[0].index),
+      )
+    )
+      problems.push(
+        `${name}'s departure isn't captured from the folder on screen`,
+      );
+    if (firstAwait !== -1 && firstAwait < (depEnd === -1 ? dep : depEnd))
+      problems.push(`${name} can await before it captures its departure`);
   }
   const predicate = new RegExp(
     `(?<![\\w$.])const stillValid = \\(epochAtRequest: number\\) =>\\s*gen === ${site.generation} &&\\s*useUiStore\\.getState\\(\\)\\.interactionEpoch === epochAtRequest;`,
@@ -317,6 +375,21 @@ const ternary = (anchor, cond) =>
 /** `anchor` with `line` added after it. */
 const below = (anchor, line) => once(anchor, `${anchor}${line}`);
 
+const CAPTURE = "captureDeparture(useUiStore.getState().repoPath);\n";
+/** The capture directly above `sup`, the first lines of the site's
+ *  superseded, read from no folder. */
+const elsewhere = (sup) =>
+  once(`${CAPTURE}${sup}`, `captureDeparture(null);\n${sup}`);
+/** The `departure,` line directly under `anchor` (a call's lines through its
+ *  stillValid) dropped. */
+const dropDeparture = (anchor, indent) =>
+  once(`${anchor}${indent}departure,\n`, anchor);
+/** The `departure,` line under `anchor` rewritten as `line`. */
+const reDeparture = (anchor, indent, line) =>
+  once(`${anchor}${indent}departure,\n`, `${anchor}${indent}${line}\n`);
+const AWAIT_CAPTURE = "an await between the claim and the capture";
+const CAPTURE_ELSEWHERE = "the capture read from another folder";
+
 /** A store-qualified openRepoView call without stillValid, added just before
  *  `anchor` (a navigator call in a branch below every await and check). */
 const qualified = (anchor, indent) =>
@@ -332,7 +405,7 @@ const RESOLVED =
   '    if (superseded()) return;\n    if (landing.kind === "superseded") return;\n    if (landing.kind === "browser") {\n';
 
 const ITEM_PR =
-  "        beforeSelect: applyLens,\n        stillValid,\n      });\n    } else {";
+  "        beforeSelect: applyLens,\n        stillValid,\n        departure,\n      });\n    } else {";
 const ITEM_ISSUE =
   "        number: item.number,\n        beforeSelect: applyLens,\n        stillValid,\n";
 const CLONE_PR =
@@ -354,18 +427,19 @@ const TOAST_CLAIM = "  const claimed = claimRepoOpen();\n";
 const TOAST_SUPERSEDED =
   "  const superseded = () => gen !== openGen || !claimed();\n";
 const TOAST_LAND =
-  "    ...clonedPrTarget(item, info, queryClient),\n    stillValid,\n  });";
+  "    ...clonedPrTarget(item, info, queryClient),\n    stillValid,\n    departure,\n  });";
 /** Each site's navigator call, below its last await and check. */
 const REVIEW_CALL = "    openPr({\n      ...clonedPrTarget(";
 const TOAST_CALL = "  useUiStore.getState().openPr({\n";
-/** openTaskRun's claim through its validate, the end of the validate's catch
- *  and the check after it, its stillValid through the call, and the call. Each
- *  holds a line `navigate` lacks, so a mutant never lands in `navigate`, which
- *  sits above it. */
-const TASK_HEAD =
-  "    const claimed = claimRepoOpen();\n    const superseded = () =>\n      gen !== clickGen ||\n      useUiStore.getState().interactionEpoch !== startEpoch ||\n      !claimed();\n    const missing = () =>\n      toast.info(\n        `The folder for ${run.repoName} is missing or is no longer a Git repository, so nothing was opened.`,\n      );\n    void (async () => {\n      let info: RepoInfo;\n      try {\n        info = await validateRepo(run.folder);\n";
+/** openTaskRun's claim with the close above it, the end of its superseded, the
+ *  end of the validate's catch and the check after it, its stillValid through
+ *  the call, and the call. Each holds a line `navigate` lacks, so a mutant
+ *  never lands in `navigate`, which sits above it. */
+const TASK_HEAD = "    onClose();\n    const claimed = claimRepoOpen();\n";
+const TASK_SUPERSEDED =
+  "      useUiStore.getState().interactionEpoch !== startEpoch ||\n      !claimed();\n    const missing = () =>\n";
 const TASK_VALIDATE =
-  "        return;\n      }\n      if (superseded()) return;\n      const key = taskFolderKey(run.folder);\n";
+  '        tabReady = tab !== "late" && tab !== "failed";\n      }\n      if (superseded()) return;\n      const key = taskFolderKey(run.folder);\n';
 const TASK_VALID =
   '      const stillValid = (epochAtRequest: number) =>\n        gen === clickGen &&\n        useUiStore.getState().interactionEpoch === epochAtRequest;\n      openRepoView({\n        ...target,\n        tab: "tasks",\n';
 const TASK_CALL =
@@ -406,6 +480,11 @@ const MUTANTS = {
       `    const stillValid = () => true;\n${REVIEW_CALL}`,
     ),
     [QUALIFIED]: qualified(REVIEW_CALL, "    "),
+    [AWAIT_CAPTURE]: once(REVIEW_CLAIM, `${REVIEW_CLAIM}    await null;\n`),
+    [CAPTURE_ELSEWHERE]: elsewhere(
+      "    const superseded = () =>\n      run.dismissed ||",
+    ),
+    "the openPr call drops departure": dropDeparture(REVIEW_LAND, "      "),
   },
   openClonedPr: {
     "the claim removed": once(TOAST_CLAIM, ""),
@@ -423,7 +502,7 @@ const MUTANTS = {
     ),
     "the openPr call drops stillValid": once(
       TOAST_LAND,
-      "    ...clonedPrTarget(item, info, queryClient),\n  });",
+      "    ...clonedPrTarget(item, info, queryClient),\n    departure,\n  });",
     ),
     "openClonedPr renamed": once(
       "async function openClonedPr(",
@@ -434,6 +513,12 @@ const MUTANTS = {
       `  const stillValid = () => true;\n${TOAST_CALL}`,
     ),
     [QUALIFIED]: qualified(TOAST_CALL, "  "),
+    [AWAIT_CAPTURE]: once(TOAST_CLAIM, `${TOAST_CLAIM}  await null;\n`),
+    [CAPTURE_ELSEWHERE]: elsewhere(TOAST_SUPERSEDED),
+    "the openPr call drops departure": once(
+      TOAST_LAND,
+      "    ...clonedPrTarget(item, info, queryClient),\n    stillValid,\n  });",
+    ),
   },
   openItem: {
     "the claim removed": once(CLAIM, ""),
@@ -474,8 +559,8 @@ const MUTANTS = {
       "      await null;\n      openIssue({\n",
     ),
     "the openPr arm drops stillValid": once(
-      "        beforeSelect: applyLens,\n        stillValid,\n      });\n    } else {",
-      "        beforeSelect: applyLens,\n      });\n    } else {",
+      "        beforeSelect: applyLens,\n        stillValid,\n        departure,\n      });\n    } else {",
+      "        beforeSelect: applyLens,\n        departure,\n      });\n    } else {",
     ),
     "the openIssue arm drops stillValid": once(
       "        number: item.number,\n        beforeSelect: applyLens,\n        stillValid,\n",
@@ -536,6 +621,29 @@ const MUTANTS = {
       ITEM_ISSUE_CALL,
       `      useUiStore.getState().openIssue?.({ repoPath: "", repoName: "", number: 1 });\n${ITEM_ISSUE_CALL}`,
     ),
+    [AWAIT_CAPTURE]: once(CLAIM, `${CLAIM}    await null;\n`),
+    [CAPTURE_ELSEWHERE]: elsewhere(
+      "    const superseded = () =>\n      gen !== openGen || !claimed() ||",
+    ),
+    "the openPr arm drops departure": once(
+      ITEM_PR,
+      ITEM_PR.replace("        departure,\n", () => ""),
+    ),
+    "the openIssue arm drops departure": dropDeparture(ITEM_ISSUE, "        "),
+    "the openIssue arm's departure under another key": reDeparture(
+      ITEM_ISSUE,
+      "        ",
+      "from: departure,",
+    ),
+    "the openIssue arm's departure behind a ternary": reDeparture(
+      ITEM_ISSUE,
+      "        ",
+      "departure: gen > 0 ? undefined : departure,",
+    ),
+    "a spread after the openIssue arm's departure": below(
+      `${ITEM_ISSUE}        departure,\n`,
+      "        ...(opts ?? {}),\n",
+    ),
   },
   navigate: {
     "the claim removed": once(CLAIM, ""),
@@ -566,24 +674,24 @@ const MUTANTS = {
       "        gen === clickGen &&\n        claimed() &&\n",
     ),
     "no superseded check after the resolve": once(
-      "      const target = await resolveLiveTarget(n, superseded);\n      if (superseded()) return;\n",
-      "      const target = await resolveLiveTarget(n, superseded);\n",
+      "      }\n      if (superseded()) return;\n      if (!target) {",
+      "      }\n      if (!target) {",
     ),
     "an await just before openPr without a re-check": once(
       "      openPr({\n",
       "      await null;\n      openPr({\n",
     ),
     "the openPr call drops stillValid": once(
-      "        stillValid,\n        onApplied: () => markNotificationRead(n.id),\n      });\n    })()",
-      "        onApplied: () => markNotificationRead(n.id),\n      });\n    })()",
+      "        stillValid,\n        departure,\n        onApplied: () => markNotificationRead(n.id),\n      });\n    })()",
+      "        departure,\n        onApplied: () => markNotificationRead(n.id),\n      });\n    })()",
     ),
     "stillValid without the generation": once(
       "        gen === clickGen &&\n",
       "",
     ),
     "navigate renamed": once(
-      "const navigate = (n: AppNotification) => {",
-      "const go = (n: AppNotification) => {",
+      "const navigate = (n: AppNotification, newTab = false) => {",
+      "const go = (n: AppNotification, newTab = false) => {",
     ),
     "the openRun call's stillValid behind a ternary": ternary(
       "runId: t.runId,\n          carryHistory: true,\n          stillValid,\n",
@@ -598,7 +706,7 @@ const MUTANTS = {
       "gen > 0",
     ),
     "the openPr call's stillValid behind a ternary": ternary(
-      "        stillValid,\n        onApplied: () => markNotificationRead(n.id),\n      });\n    })()",
+      "        stillValid,\n        departure,\n        onApplied: () => markNotificationRead(n.id),\n      });\n    })()",
       "gen > 0",
     ),
     "the openRun call's target spread after its stillValid": once(
@@ -614,6 +722,26 @@ const MUTANTS = {
       `        const stillValid = () => true;\n${NAV_REPO_CALL}`,
     ),
     [QUALIFIED]: qualified(NAV_REPO_CALL, "        "),
+    [AWAIT_CAPTURE]: once(CLAIM, `${CLAIM}    await null;\n`),
+    [CAPTURE_ELSEWHERE]: elsewhere(
+      "    const superseded = () =>\n      gen !== clickGen ||",
+    ),
+    "the openRun call drops departure": dropDeparture(
+      "runId: t.runId,\n          carryHistory: true,\n          stillValid,\n",
+      "          ",
+    ),
+    "the openAgentTab call drops departure": dropDeparture(
+      "openAgentTab({\n          ...target,\n          carryHistory: true,\n          stillValid,\n",
+      "          ",
+    ),
+    "the openRepoView call drops departure": dropDeparture(
+      "tab: isRepoTab(t.tab) ? t.tab : undefined,\n          carryHistory: true,\n          stillValid,\n",
+      "          ",
+    ),
+    "the openPr call drops departure": once(
+      "        stillValid,\n        departure,\n        onApplied: () => markNotificationRead(n.id),\n      });\n    })()",
+      "        stillValid,\n        onApplied: () => markNotificationRead(n.id),\n      });\n    })()",
+    ),
   },
   openTaskRun: {
     "the claim removed": once(
@@ -629,15 +757,15 @@ const MUTANTS = {
       TASK_HEAD.replace(CLAIM, () => `${CLAIM}    if (gen < 0) return;\n`),
     ),
     "superseded no longer reads the claim": once(
-      TASK_HEAD,
-      TASK_HEAD.replace(
+      TASK_SUPERSEDED,
+      TASK_SUPERSEDED.replace(
         "startEpoch ||\n      !claimed();\n",
         () => "startEpoch;\n",
       ),
     ),
     "the superseded check after the validate removed": once(
       TASK_VALIDATE,
-      "        return;\n      }\n      const key = taskFolderKey(run.folder);\n",
+      '        tabReady = tab !== "late" && tab !== "failed";\n      }\n      const key = taskFolderKey(run.folder);\n',
     ),
     "the openRepoView call drops stillValid": once(
       TASK_LAND,
@@ -663,14 +791,22 @@ const MUTANTS = {
       TASK_VALID.replace("        gen === clickGen &&\n", () => ""),
     ),
     "openTaskRun renamed": once(
-      "const openTaskRun = (run: ActiveRun) => {",
-      "const openRow = (run: ActiveRun) => {",
+      "const openTaskRun = (run: ActiveRun, newTab = false) => {",
+      "const openRow = (run: ActiveRun, newTab = false) => {",
     ),
     "a nested const shadow of stillValid": once(
       TASK_CALL,
       `      const stillValid = () => true;\n${TASK_CALL}`,
     ),
     [QUALIFIED]: qualified(TASK_CALL, "      "),
+    [AWAIT_CAPTURE]: once(TASK_HEAD, `${TASK_HEAD}    await null;\n`),
+    [CAPTURE_ELSEWHERE]: elsewhere(
+      `    const superseded = () =>\n      gen !== clickGen ||\n${TASK_SUPERSEDED}`,
+    ),
+    "the openRepoView call drops departure": dropDeparture(
+      TASK_LAND,
+      "        ",
+    ),
   },
   openInClone: {
     "the claim removed": once(CLAIM, ""),
@@ -698,16 +834,16 @@ const MUTANTS = {
     ),
     "superseded no longer reads the claim": once("!claimed() || ", ""),
     "the superseded check after the resolve removed": once(
-      "    });\n    if (superseded()) return;\n",
-      "    });\n",
+      "    }\n    if (superseded()) return;\n",
+      "    }\n",
     ),
     "an await just before openIssue without a re-check": once(
       "      openIssue({\n        repoPath: targetPath,\n",
       "      await null;\n      openIssue({\n        repoPath: targetPath,\n",
     ),
     "the openPr arm drops stillValid": once(
-      "        beforeSelect,\n        stillValid,\n      });\n    } else {",
-      "        beforeSelect,\n      });\n    } else {",
+      "        beforeSelect,\n        stillValid,\n        departure,\n      });\n    } else {",
+      "        beforeSelect,\n        departure,\n      });\n    } else {",
     ),
     "the openIssue arm drops stillValid": once(
       "        number: target.number,\n        carryHistory: true,\n        beforeSelect,\n        stillValid,\n",
@@ -793,6 +929,26 @@ const MUTANTS = {
       `      const stillValid = () => true;\n${ITEM_ISSUE_CALL}`,
     ),
     [QUALIFIED]: qualified(ITEM_ISSUE_CALL, "      "),
+    [AWAIT_CAPTURE]: once(CLAIM, `${CLAIM}    await null;\n`),
+    [CAPTURE_ELSEWHERE]: elsewhere(
+      "    const superseded = () =>\n      gen !== boardOpenGen ||",
+    ),
+    "the openPr arm drops departure": dropDeparture(CLONE_PR, "        "),
+    "the openIssue arm drops departure": dropDeparture(CLONE_ISSUE, "        "),
+    "the openIssue arm's departure under another key": reDeparture(
+      CLONE_ISSUE,
+      "        ",
+      "from: departure,",
+    ),
+    "the openIssue arm's departure behind a ternary": reDeparture(
+      CLONE_ISSUE,
+      "        ",
+      "departure: here ? undefined : departure,",
+    ),
+    "a spread after the openIssue arm's departure": below(
+      `${CLONE_ISSUE}        departure,\n`,
+      "        ...overrides,\n",
+    ),
   },
 };
 
@@ -816,7 +972,10 @@ const SOLE = [
   ],
   ["openInClone", "the superseded check under an else", "statement of its own"],
   ["openItem", OPTIONAL, "openIssue call"],
+  ["openItem", "the openIssue arm's departure under another key", "shorthand"],
   ...Object.keys(SITES).flatMap((name) => [
+    [name, AWAIT_CAPTURE, "before it captures"],
+    [name, CAPTURE_ELSEWHERE, "from the folder on screen"],
     [name, QUALIFIED, "openRepoView call"],
     [
       name,

@@ -59,6 +59,10 @@ instead, see [Development](#development).
   pull requests, merge requests, review requests, and issues from
   GitHub, GitLab, and Bitbucket, with Enter opening each right where
   the work lives.
+- **[Repository tabs](#repositories)**: keep the repositories you work in
+  as tabs above every screen, switch with a click or `Ctrl`+`Alt`+`←` / `→`
+  (`⌘`+`⌥` on macOS), and open a repository, a My work row, a board card or a
+  notification in a tab of its own. Each tab comes back to where you left it.
 - **A [GitHub Actions cockpit](#github-actions)**: runs you can filter by
   workflow, event, status, branch, or actor; their jobs and steps; re-run /
   cancel / dispatch (from the run or a right-click on its row); failed-step
@@ -103,7 +107,27 @@ publish to GitHub, GitLab, or Bitbucket, and fork.
   filter. Each row carries identity badges (the forge's logo, a cloud for an
   unrecognized remote, a folder for local-only, and a lock / buildings /
   globe visibility icon for private / internal / public), aliases, and
-  recycle-bin-safe removal. Star or unstar from the menu.
+  recycle-bin-safe removal. Star or unstar, or open in a new tab, from the menu.
+- **Repository tabs**: keep the repositories you're working in as tabs in a
+  strip above every screen; it appears with your first tab. Click a tab, or
+  press `Ctrl`+`Alt`+`→` / `←` (`⌘`+`⌥` on macOS), to switch. While the app
+  stays open each tab comes back to the place you left it, and after a
+  restart your tabs return in their order, each opening on Changes. Opening a
+  repository while you're on a tab shows it in that tab, and **Go back**
+  returns to what the tab showed before; a linked worktree shares its
+  repository's tab. Add a tab with **+**, **Open in new tab** on a
+  repository's menu in the switcher or welcome list, or **Add to tabs** in
+  the repository menu. **Open in new tab** on a My work row, a project
+  board item, a notification or a task row in the Activity bell opens it in
+  a tab of its own and keeps the repository you were on as a tab; a
+  middle-click on one of those does the same, except on a board's table
+  rows and roadmap bars. While you have
+  tabs, a repository you open without one waits at the end of the strip
+  with **Keep**. Close a tab with its button, a middle-click or Delete (the
+  repository stays open, and closing the last tab hides the strip),
+  reorder by dragging or from the tab's menu, and tabs that don't fit fold
+  into a **more** menu. A tab whose folder has gone missing says so and
+  stays until you close it.
 - **Locate a moved repository**: when a repo's folder moves on disk, point
   GitDesktop at its new home from the "no longer a git repository" notice.
   The entry keeps its alias and badges, and its local PRs, issues, review
@@ -825,7 +849,9 @@ GitDesktop switches to it (a pull request lands in the worktree that has its
 branch, when there is one), and a card from the other side of a fork switches
 sides. The card menu names where each open is meant to land (**Open in** the
 repository, **Open in Upstream** or **Open in Fork**) and always offers
-**Open on GitHub** as well. **Go back** (`Alt`+`←`, `⌘`+`[` on macOS, or the
+**Open on GitHub** as well. A card that opens in the app also offers
+**Open in new tab** at the top of that menu, and a middle-click on the card
+does the same, so the repository you're in stays a tab. **Go back** (`Alt`+`←`, `⌘`+`[` on macOS, or the
 mouse's back button) returns you to the board on the same project, view and
 card, even when the item opened in another repository.
 Page through a large board with **Load more**, and move around the whole
@@ -1089,7 +1115,9 @@ request can open in the app. A pull request usually lands in the
 **worktree** its head branch is checked out in (when GitDesktop can
 resolve that in time), so you arrive in the checkout the work lives in;
 **Shift+Enter** (or *Open in main workspace* on the row's right-click
-menu) takes you to the main workspace instead.
+menu) takes you to the main workspace instead. *Open in new tab*, first on
+that menu for a row that opens in the app, or a middle-click on the row,
+opens it in a tab of its own.
 **Forge chips** narrow the list to the forges or hosts you press, and a
 **Review** switch to the requests waiting on your review or the ones
 you've already reviewed, each marked with a **To review** or **Reviewed**
@@ -1451,9 +1479,10 @@ review via its subscription login. The full list is under
 - **Keyboard-first**: rebindable shortcuts (single keys included) with
   GitHub-Desktop-compatible defaults, a generated cheat sheet (`Ctrl`/`⌘`+`/`),
   a command palette (`Ctrl`/`⌘`+`K`), a filterable shortcut list in Settings
-  (by name, category, or key), **Back** and **Forward** through the tabs and
-  items you visited, across repositories when a board card or a notification
-  took you to another one (`Alt`+`←` / `→`, `⌘`+`[` / `]` on macOS, or the
+  (by name, category, or key), **Back** and **Forward** through the sidebar
+  tabs and items you visited, across repositories when a board card or a
+  notification took you to another one or a repository tab showed another
+  repository (`Alt`+`←` / `→`, `⌘`+`[` / `]` on macOS, or the
   mouse's side buttons; on a roadmap row `Alt`+`←` / `→` shift the item's
   dates instead), and arrow-key navigation everywhere.
 - **Themes**: System, Light, Dark, and a softer **Slate** (a cool, lifted
@@ -1485,7 +1514,9 @@ review via its subscription login. The full list is under
   processes, **Rerun** starts a fresh one. A run **keeps going while you
   switch tabs or repositories**, one per folder (a linked worktree is a
   folder of its own), and shows in the **Activity** bell's **In progress**
-  list with **Stop**; a click opens its folder on the **Tasks** tab, and a
+  list with **Stop**; a click opens its folder on the **Tasks** tab (**Open in
+  new tab** on its right-click menu, or a middle-click, opens it in a tab of
+  its own), and a
   run that finished while you were elsewhere stays listed until you see it
   or dismiss it. Quitting from GitDesktop (its menu or Cmd+Q on macOS, the
   tray, or the window's close button with the tray option off) or
@@ -1543,6 +1574,9 @@ review via its subscription login. The full list is under
   **Dismiss**, so a stopped automation isn't a dead end. The *review
   failed* notification row itself states why the run failed, and for
   automated runs carries the same one-click **Re-run** right on the row.
+  A notification that opens in the app has **Open in new tab** on its
+  right-click menu, and a middle-click on it does the same; every
+  notification's menu has **Clear**.
 - **Environment check**: a Settings → **About** panel reports your
   app/OS/Tauri versions and the status of every CLI GitDesktop uses (git,
   the GitHub & GitLab CLIs, Claude Code, Codex): installed?, version,

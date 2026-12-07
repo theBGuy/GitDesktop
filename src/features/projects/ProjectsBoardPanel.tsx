@@ -76,6 +76,10 @@ import {
   offlinePendingMessage,
   refreshFailed,
 } from "@/features/conversations/remote-section-state";
+import {
+  newTabAddBusy,
+  useNewTabAddBusy,
+} from "@/features/repo-tabs/use-tab-open";
 import { ForgeNotReady } from "@/features/repository/ForgeNotReady";
 import { announceApp } from "@/lib/app-announce";
 import { clipTitleFromText } from "@/lib/clip-title";
@@ -2571,6 +2575,13 @@ export function ProjectsBoardPanel({
   // `onOpenChangeComplete(false)` — a focus claim raised any earlier is undone by
   // the return.
   const [menuBusy, setMenuBusy] = useState(false);
+  // The menu's open state alone, falling as its close starts: the new-tab row
+  // holds only while it is open, so a closing menu keeps the label clicked.
+  const [menuOpen, setMenuOpen] = useState(false);
+  const newTabBusy = useNewTabAddBusy();
+  // The card a middle press went down on, with no other button held: a press
+  // that cancels a mouse drag has the left button down and is never kept.
+  const middlePressRef = useRef<string | null>(null);
   // The itemId the cursor is chasing through a move, and the last place it was
   // chased to. Two landings per move at most — the optimistic patch, then a
   // rollback if the write fails — and the stamp is what keeps a settle from
@@ -3972,6 +3983,21 @@ export function ProjectsBoardPanel({
     // Ahead of the button test, which a mac Ctrl-click can pass: WebKit may report
     // it as the PRIMARY button. Nothing below may touch the selection for it.
     if (isMacSecondaryClick(e, isMac)) return;
+    // Over a card only: a middle press anywhere else on the board still starts
+    // the webview's autoscroll.
+    if (e.button === 1) {
+      middlePressRef.current = null;
+      const card =
+        e.target instanceof Element
+          ? e.target.closest("[data-card-index]")
+          : null;
+      if (card === null) return;
+      e.preventDefault();
+      const at = cardAt(card);
+      if (e.buttons === 4 && at !== null)
+        middlePressRef.current = columns[at.col]?.items[at.idx]?.itemId ?? null;
+      return;
+    }
     if (e.button !== 0) return;
     const mods = selectionMods(e, isMac);
     const el = e.target instanceof Element ? e.target : null;
@@ -4009,6 +4035,25 @@ export function ProjectsBoardPanel({
     if (mods.range) selectRange(item.itemId, prePressCardRef.current);
     else selectToggle(item.itemId);
     el?.closest<HTMLElement>(focusableSelector)?.focus();
+  }
+
+  /** A board card's middle-click does what its menu's "Open in new tab" does,
+   *  and only where the menu offers it and no tab add holds it. */
+  function handleCardAuxClick(e: MouseEvent) {
+    if (e.button !== 1) return;
+    const pressed = middlePressRef.current;
+    middlePressRef.current = null;
+    if (pressed === null) return;
+    const card =
+      e.target instanceof Element
+        ? e.target.closest("[data-card-index]")
+        : null;
+    const at = card === null ? null : cardAt(card);
+    const item = at === null ? undefined : columns[at.col]?.items[at.idx];
+    if (item === undefined || item.itemId !== pressed) return;
+    if (openRowLabels(item, cardOpenCtx)?.secondary == null) return;
+    if (newTabAddBusy()) return;
+    openItem(item, { newTab: true });
   }
 
   /** The other half of the modified-press intercept. Stopping mousedown leaves the
@@ -5462,6 +5507,7 @@ export function ProjectsBoardPanel({
             details.cancel();
             return;
           }
+          setMenuOpen(open);
           if (open) {
             // The one gate both menu routes share, which is why the
             // collapse lives here rather than on a pointer handler: a touch
@@ -5506,6 +5552,13 @@ export function ProjectsBoardPanel({
             }
             reorderHeldReason={reorderHeldReason}
             reorderPlans={reorderPlans}
+            newTab={{
+              held: menuOpen && newTabBusy,
+              run: () => {
+                if (menuTarget !== null)
+                  openItem(menuTarget.item, { newTab: true });
+              },
+            }}
             actions={{
               open: () => {
                 if (menuTarget !== null) openItem(menuTarget.item);
@@ -5872,6 +5925,7 @@ export function ProjectsBoardPanel({
                 onKeyDown={onBoardKeyDown}
                 onPointerDownCapture={handleCardPointerDown}
                 onMouseDownCapture={handleCardMouseDown}
+                onAuxClick={handleCardAuxClick}
                 onClickCapture={handleCardClickCapture}
                 onContextMenuCapture={handleCardContextMenu}
               />,

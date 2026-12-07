@@ -30,6 +30,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { ListRowSkeletons } from "@/components/list-row-skeleton";
+import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { ProviderIcon } from "@/components/provider-icon";
 import { RelativeTime } from "@/components/relative-time";
 import { Badge } from "@/components/ui/badge";
@@ -51,6 +52,17 @@ import {
 } from "@/features/conversations/remote-section-state";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
 import { ExploreCloneDialog } from "@/features/explore/ExploreCloneDialog";
+import {
+  OPEN_IN_NEW_TAB,
+  OPEN_IN_NEW_TAB_HELD,
+} from "@/features/repo-tabs/strings";
+import { dropHeldActivation } from "@/features/repo-tabs/strip-focus";
+import {
+  keepThenAddTab,
+  NEW_TAB_DEPARTURE,
+  newTabAddBusy,
+  useNewTabAddBusy,
+} from "@/features/repo-tabs/use-tab-open";
 import { mergePinnedIndexes } from "@/features/repository/BranchSwitcherRows";
 import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import { probeAndPersistVisibility } from "@/features/repository/useRepoVisibilityProbe";
@@ -116,6 +128,7 @@ import {
 import { useMenuKeyFollowUpCanceller } from "@/lib/menu-key-follow-up";
 import { PR_NOUN } from "@/lib/pulls/pr-state";
 import { applyRepoLens } from "@/lib/repo-lens/queries";
+import { captureDeparture } from "@/lib/repo-tabs/store";
 import { persistRepoOwners, type RecentRepo } from "@/lib/settings/api";
 import {
   settingsKeys,
@@ -583,6 +596,7 @@ async function openClonedPr(
 ) {
   const gen = bumpOpenGen();
   const claimed = claimRepoOpen();
+  const departure = captureDeparture(useUiStore.getState().repoPath);
   const superseded = () => gen !== openGen || !claimed();
   // One budget for the folder check and the origin proof: a stalled check
   // spends it and the pull request opens in the browser.
@@ -619,6 +633,7 @@ async function openClonedPr(
   useUiStore.getState().openPr({
     ...clonedPrTarget(item, info, queryClient),
     stillValid,
+    departure,
   });
 }
 
@@ -1048,7 +1063,7 @@ export function MyWorkScreen() {
   // the branch actually is.
   async function openItem(
     item: MyWorkItem,
-    opts?: { preferWorktree?: boolean },
+    opts?: { preferWorktree?: boolean; newTab?: boolean },
   ) {
     // Claim the generation before any early return, so EVERY open — including
     // the browser arm, which never awaits — supersedes a pending one; a stale
@@ -1094,6 +1109,9 @@ export function MyWorkScreen() {
     // open claimed elsewhere retires this one. Read only before the navigator
     // call, whose own claim would retire it.
     const claimed = claimRepoOpen();
+    const departure = opts?.newTab
+      ? NEW_TAB_DEPARTURE
+      : captureDeparture(useUiStore.getState().repoPath);
     const superseded = () =>
       gen !== openGen || !claimed() || useUiStore.getState().view !== "mywork";
     // Fixed at the open's start, so a refetch that drops or retitles the row
@@ -1133,6 +1151,21 @@ export function MyWorkScreen() {
         setPendingOpen(null);
       }
     }
+    // Above the check below, so a newer open made during the add retires this
+    // one; a late or failed add opens nothing, a target on screen included.
+    let tabReady = true;
+    if (
+      opts?.newTab &&
+      landing.kind !== "superseded" &&
+      landing.kind !== "browser" &&
+      !superseded()
+    ) {
+      const tab = await keepThenAddTab({
+        path: landing.path,
+        name: landing.name,
+      });
+      tabReady = tab !== "late" && tab !== "failed";
+    }
     if (superseded()) return;
     if (landing.kind === "superseded") return;
     if (landing.kind === "browser") {
@@ -1151,6 +1184,7 @@ export function MyWorkScreen() {
       }
       return;
     }
+    if (!tabReady) return;
     // Recents can spell the open checkout differently, and the store tells a
     // same-repository landing by strict string equality, so the store's own path.
     const { repoPath: openPath, repoName: openName } = useUiStore.getState();
@@ -1187,6 +1221,7 @@ export function MyWorkScreen() {
         // early and fetch the new lens against the OLD number.
         beforeSelect: applyLens,
         stillValid,
+        departure,
       });
     } else {
       openIssue({
@@ -1195,6 +1230,7 @@ export function MyWorkScreen() {
         number: item.number,
         beforeSelect: applyLens,
         stillValid,
+        departure,
       });
     }
   }
@@ -1243,6 +1279,7 @@ export function MyWorkScreen() {
     const gen = bumpOpenGen();
     setCloneError(null);
     const claimed = claimRepoOpen();
+    const departure = captureDeparture(useUiStore.getState().repoPath);
     const superseded = () =>
       run.dismissed ||
       gen !== openGen ||
@@ -1326,6 +1363,7 @@ export function MyWorkScreen() {
     openPr({
       ...clonedPrTarget(item, info, queryClient),
       stillValid,
+      departure,
     });
   }
 
@@ -1636,7 +1674,10 @@ export function MyWorkScreen() {
 }
 
 /** Opens an item, optionally overriding the worktree preference. */
-type OpenItem = (item: MyWorkItem, opts?: { preferWorktree?: boolean }) => void;
+type OpenItem = (
+  item: MyWorkItem,
+  opts?: { preferWorktree?: boolean; newTab?: boolean },
+) => void;
 
 /** The body's state machine: offline → loading → error → no sources → empty →
  *  filtered-empty → list. Split from the shell so the virtualizer below only
@@ -1824,6 +1865,10 @@ function MyWorkList({
   const clonesInFlight = useReviewClonesInFlight();
   const parentRef = useRef<HTMLDivElement>(null);
   const [menuItem, setMenuItem] = useState<MyWorkItem | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  // Gated on the menu's open state, so a closing menu keeps the label clicked.
+  const newTabBusy = useNewTabAddBusy();
+  const newTabHeld = menuOpen && newTabBusy;
   const virtualizer = useVirtualizer({
     count: items.length,
     getScrollElement: () => parentRef.current,
@@ -1898,7 +1943,7 @@ function MyWorkList({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <ContextMenu>
+      <ContextMenu onOpenChange={setMenuOpen}>
         {/* The scroll element keeps its own ref rather than riding the Trigger's
             render prop — the virtualizer needs that node, and a merged-ref miss
             would leave the list unmeasured and blank. */}
@@ -1943,6 +1988,7 @@ function MyWorkList({
                       item={item}
                       // An unread recents list promises no clone: no mark.
                       kind={kind === "clone" && !recentsLoaded ? "local" : kind}
+                      opensInNewTab={kind === "local"}
                       active={v.index === activeIndex}
                       pending={
                         item.url === pendingOpenUrl ||
@@ -1961,6 +2007,16 @@ function MyWorkList({
         <ContextMenuContent className="min-w-44">
           {menuItem && (
             <>
+              {kindOf(menuItem) === "local" && (
+                <ContextMenuItem
+                  className={MENU_HELD_ROW_CLASS}
+                  disabled={newTabHeld}
+                  onClick={() => onOpen(menuItem, { newTab: true })}
+                  onKeyDown={dropHeldActivation}
+                >
+                  {newTabHeld ? OPEN_IN_NEW_TAB_HELD : OPEN_IN_NEW_TAB}
+                </ContextMenuItem>
+              )}
               {/* The escape hatch from the worktree-aware default: only ever
                   offered for a PR that resolves to a checkout the open would
                   actually take — same set, so the entry can't promise a landing
@@ -2050,6 +2106,7 @@ function CapNote() {
 function MyWorkRow({
   item,
   kind,
+  opensInNewTab,
   active,
   pending,
   onSelect,
@@ -2057,6 +2114,9 @@ function MyWorkRow({
 }: {
   item: MyWorkItem;
   kind: OpenKind;
+  /** The row's true kind is local, so a middle-click opens it in a new tab;
+   *  `kind` is the display kind, which can read local before recents load. */
+  opensInNewTab: boolean;
   active: boolean;
   pending: boolean;
   onSelect: (url: string) => void;
@@ -2090,6 +2150,14 @@ function MyWorkRow({
         // Shift-click mirrors Shift+Enter: open the main workspace instead of
         // the worktree holding the head branch.
         onOpen(item, { preferWorktree: !e.shiftKey });
+      }}
+      // The middle button does what the menu's "Open in new tab" does, and only
+      // where the menu offers it and no tab add holds it.
+      onAuxClick={(e) => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        onSelect(item.url);
+        if (opensInNewTab && !newTabAddBusy()) onOpen(item, { newTab: true });
       }}
       className={cn(
         "flex w-full items-center gap-2 border-b px-3 py-2 text-left text-xs",

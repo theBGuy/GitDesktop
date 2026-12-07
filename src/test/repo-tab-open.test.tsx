@@ -13,8 +13,12 @@ import {
 } from "@/features/repo-tabs/tab-open-state";
 import {
   ADD_TAB_HOLD_BOUND_MS,
+  keepThenAddTab,
   LANDING_GRACE_MS,
+  NEW_TAB_DEPARTURE,
+  newTabAddBusy,
   type TabPickVia,
+  useNewTabAddBusy,
   useOpenInNewTab,
   useOpenTab,
   useTabCommands,
@@ -117,6 +121,75 @@ vi.mock("@/features/repository/useOpenRepoByPath", async (importOriginal) => ({
   >()),
   useOpenRepoByPath: () => h.open,
 }));
+// The real tab store, for the keepThenAddTab cases (`r.on`): its file is an
+// in-memory list, and its lock and rollback run the write directly. Every
+// other store file and caller keeps the original module.
+const r = vi.hoisted(() => ({
+  on: false,
+  disk: undefined as unknown,
+  tabsFile: "repo-tabs.json",
+}));
+vi.mock("@/lib/plugin-store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/plugin-store")>();
+  const file = {
+    get: async (key: string) => (key === "tabs" ? r.disk : undefined),
+    set: async (key: string, value: unknown) => {
+      if (key === "tabs") r.disk = value;
+    },
+    save: async () => undefined,
+  };
+  return {
+    ...real,
+    memoizedStoreLoader: (name: string) =>
+      name === r.tabsFile ? async () => file : real.memoizedStoreLoader(name),
+    reloadToleratingEmptyStore: (
+      store: Parameters<typeof real.reloadToleratingEmptyStore>[0],
+    ) =>
+      Object.is(store, file)
+        ? Promise.resolve()
+        : real.reloadToleratingEmptyStore(store),
+  };
+});
+vi.mock("@/lib/app-store-lock", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/app-store-lock")>();
+  return {
+    ...real,
+    withAppStoreLock: <T,>(name: string, fn: () => Promise<T>) =>
+      name === r.tabsFile ? fn() : real.withAppStoreLock(name, () => fn()),
+  };
+});
+vi.mock("@/lib/plugin-store-rollback", async (importOriginal) => {
+  const real =
+    await importOriginal<typeof import("@/lib/plugin-store-rollback")>();
+  return {
+    ...real,
+    writeWithRollback: <T,>(
+      store: Parameters<typeof real.writeWithRollback>[0],
+      write: () => Promise<T>,
+    ) => (r.on ? write() : real.writeWithRollback(store, write)),
+  };
+});
+vi.mock("@/lib/git/worktree", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/git/worktree")>();
+  return {
+    ...real,
+    listUserWorktrees: (
+      path: string,
+      opts?: Parameters<typeof real.listUserWorktrees>[1],
+    ) =>
+      r.on
+        ? Promise.resolve([
+            {
+              path,
+              branch: "main",
+              head: "a".repeat(40),
+              isMain: true,
+              isDetached: false,
+            },
+          ])
+        : real.listUserWorktrees(path, opts),
+  };
+});
 
 const A: RepoTabEntry = {
   identity: "id-a",
@@ -1335,5 +1408,191 @@ describe("tab commands", () => {
     const { commands } = setup();
     await expect(commands.keepOpenRepo()).resolves.toBeNull();
     expect(h.add).not.toHaveBeenCalled();
+  });
+});
+
+describe("keepThenAddTab with the real tab store", () => {
+  const C = "C:\\repos\\charlie";
+  let store: typeof import("@/lib/repo-tabs/store");
+  let stopSync: () => void = () => undefined;
+  const added = () => h.add.mock.calls.map(([repo]) => repo);
+  const listed = () => store.getRepoTabs().map((t) => t.path);
+
+  beforeEach(async () => {
+    store = await vi.importActual<typeof import("@/lib/repo-tabs/store")>(
+      "@/lib/repo-tabs/store",
+    );
+    await store.__resetRepoTabsForTests();
+    r.on = true;
+    r.disk = undefined;
+    h.tabs = [];
+    // The file's own tab reads follow the real list.
+    stopSync = store.onRepoTabsChange((tabs) => {
+      h.tabs = [...tabs];
+    });
+    h.add.mockImplementation((repo) => store.addRepoTab(repo));
+    useUiStore.setState({ repoPath: OTHER, repoName: "other", view: "repo" });
+  });
+
+  afterEach(async () => {
+    stopSync();
+    r.on = false;
+    await store.__resetRepoTabsForTests();
+  });
+
+  it("keeps the un-kept repository on screen, then adds the target: both listed", async () => {
+    const tab = await keepThenAddTab({ path: C, name: "charlie" });
+    expect(added()).toEqual([
+      { path: OTHER, name: "other" },
+      { path: C, name: "charlie" },
+    ]);
+    expect(listed()).toEqual([OTHER, C]);
+    expect(tab).toEqual(store.getRepoTabs()[1]);
+  });
+
+  it("a target that already has a tab adds none and returns that tab", async () => {
+    const kept = await store.addRepoTab({ path: OTHER, name: "other" });
+    const charlie = await store.addRepoTab({ path: C, name: "charlie" });
+    h.add.mockClear();
+    await expect(keepThenAddTab({ path: C, name: "charlie" })).resolves.toEqual(
+      charlie,
+    );
+    expect(added()).toEqual([{ path: C, name: "charlie" }]);
+    expect(store.getRepoTabs()).toEqual([kept, charlie]);
+  });
+
+  it("the folder on screen is kept by its own add: no second add runs", async () => {
+    const tab = await keepThenAddTab({ path: OTHER, name: "other" });
+    expect(added()).toEqual([{ path: OTHER, name: "other" }]);
+    expect(listed()).toEqual([OTHER]);
+    expect(tab).toEqual(store.getRepoTabs()[0]);
+  });
+
+  it("R7: the folder on screen spelled with the other slashes and case: no keep, one add, one tab", async () => {
+    const tab = await keepThenAddTab({ path: "c:/REPOS/other", name: "other" });
+    expect(added()).toEqual([{ path: "c:/REPOS/other", name: "other" }]);
+    expect(store.getRepoTabs()).toHaveLength(1);
+    expect(tab).toEqual(store.getRepoTabs()[0]);
+  });
+
+  it("R7: the folder on screen with a trailing separator, one identity for both: a keep and an add, one tab", async () => {
+    h.strict.mockImplementation(
+      async (path) => `id:${fold(path).replace(/\/+$/, "")}`,
+    );
+    const tab = await keepThenAddTab({ path: `${OTHER}\\`, name: "other" });
+    expect(added()).toEqual([
+      { path: OTHER, name: "other" },
+      { path: `${OTHER}\\`, name: "other" },
+    ]);
+    expect(listed()).toEqual([OTHER]);
+    expect(tab).toEqual(store.getRepoTabs()[0]);
+  });
+
+  it("T3: a landing given NEW_TAB_DEPARTURE re-points nothing; the same plan given the on-screen capture does", async () => {
+    await store.addRepoTab({ path: OTHER, name: "other" });
+    const onScreen = store.getRepoTabs()[0];
+    const capture = store.captureDeparture(OTHER);
+    expect(capture.tab()).toBe(onScreen);
+    const plan = store.planRetarget(
+      capture,
+      { path: C, name: "charlie" },
+      "open",
+    );
+    if (plan === null) throw new Error("no plan for a target without a tab");
+    await plan.settled;
+    expect(plan.entry()?.path).toBe(C);
+
+    expect(plan.land(OTHER, NEW_TAB_DEPARTURE)).toBe(false);
+    expect(listed()).toEqual([OTHER]);
+    expect(store.tabForPath(OTHER)).toBe(onScreen);
+
+    expect(plan.land(OTHER, capture)).toBe(true);
+    expect(listed()).toEqual([C]);
+  });
+});
+
+describe("the new-tab add's busy read", () => {
+  type Run = ReturnType<typeof keepThenAddTab>;
+  const reads = (hook: { current: boolean }) => [newTabAddBusy(), hook.current];
+
+  it("is true only while the helper runs, on both reads", async () => {
+    const add = deferred<RepoTabEntry>();
+    h.add.mockImplementation(() => add.promise);
+    const { result } = renderHook(() => useNewTabAddBusy());
+    expect(reads(result)).toEqual([false, false]);
+    let run: Run = Promise.resolve("late");
+    act(() => {
+      run = keepThenAddTab({ path: B.path, name: "beta" });
+    });
+    expect(reads(result)).toEqual([true, true]);
+    await act(async () => {
+      add.resolve(B);
+      await run;
+    });
+    expect(reads(result)).toEqual([false, false]);
+  });
+
+  it("stays true until the last of two overlapping runs ends", async () => {
+    const first = deferred<RepoTabEntry>();
+    const second = deferred<RepoTabEntry>();
+    h.add
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    const { result } = renderHook(() => useNewTabAddBusy());
+    let one: Run = Promise.resolve("late");
+    let two: Run = Promise.resolve("late");
+    act(() => {
+      one = keepThenAddTab({ path: A.path, name: "alpha" });
+      two = keepThenAddTab({ path: B.path, name: "beta" });
+    });
+    await act(async () => {
+      first.resolve(A);
+      await one;
+    });
+    expect(reads(result)).toEqual([true, true]);
+    await act(async () => {
+      second.resolve(B);
+      await two;
+    });
+    expect(reads(result)).toEqual([false, false]);
+  });
+
+  it("ends when the add rejects", async () => {
+    const gate: { reject: (e: unknown) => void } = { reject: () => undefined };
+    h.add.mockImplementation(
+      () =>
+        new Promise<RepoTabEntry>((_, reject) => {
+          gate.reject = reject;
+        }),
+    );
+    const { result } = renderHook(() => useNewTabAddBusy());
+    let run: Run = Promise.resolve("late");
+    act(() => {
+      run = keepThenAddTab({ path: B.path, name: "beta" });
+    });
+    expect(reads(result)).toEqual([true, true]);
+    await act(async () => {
+      gate.reject(new Error("store down"));
+      await expect(run).resolves.toBe("failed");
+    });
+    expect(reads(result)).toEqual([false, false]);
+    expect(toastComposedError).toHaveBeenCalledOnce();
+  });
+
+  it("a repository row's Open in new tab holds it while its add runs, not while it opens", async () => {
+    const add = deferred<RepoTabEntry>();
+    h.add.mockImplementation(() => add.promise);
+    const gate = heldRoute();
+    const { openInNewTab } = setup();
+    let pick: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      pick = openInNewTab({ path: B.path, name: "beta" });
+    });
+    expect(newTabAddBusy()).toBe(true);
+    add.resolve(B);
+    await vi.waitFor(() => expect(h.open).toHaveBeenCalledOnce());
+    expect(newTabAddBusy()).toBe(false);
+    gate.resolve();
+    await expect(pick).resolves.toBe(true);
   });
 });

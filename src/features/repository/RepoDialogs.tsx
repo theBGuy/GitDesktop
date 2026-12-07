@@ -11,13 +11,17 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
+import { useTabCommands } from "@/features/repo-tabs/use-tab-open";
 import {
   releaseFolder,
   runningTasksUnder,
 } from "@/features/terminal/session-shells";
 import { useAppForm } from "@/lib/form";
 import { deleteRepoFolder } from "@/lib/git/api";
+import { normPath } from "@/lib/git/path";
 import { isWindows } from "@/lib/hotkeys/binding";
+import { tabWithIdentity } from "@/lib/repo-tabs/list";
+import { getRepoTabs } from "@/lib/repo-tabs/store";
 import { type RecentRepo, repoDisplayName } from "@/lib/settings/api";
 import { useRemoveRecentRepo, useSetRepoAlias } from "@/lib/settings/queries";
 import { runningTaskRuns, useTaskRunStore } from "@/lib/stores/taskRun";
@@ -116,6 +120,7 @@ export function RemoveRepoDialog({
   onClose: () => void;
 }) {
   const removeRecent = useRemoveRecentRepo();
+  const { closeTab } = useTabCommands();
   const repoPath = useUiStore((s) => s.repoPath);
   const closeRepoUnguarded = useUiStore((s) => s.closeRepoUnguarded);
   const openRepo = useUiStore((s) => s.openRepo);
@@ -133,6 +138,11 @@ export function RemoveRepoDialog({
     if (!repo) return;
     setBusy(true);
     const wasOpen = repo.path === repoPath;
+    // Pinned at the request, and closed only if that tab still shows this
+    // folder once the removal landed.
+    const pinnedTab = getRepoTabs().find(
+      (t) => normPath(t.path) === normPath(repo.path),
+    );
     let trashed = false;
     // Taken at the close, so an open or navigation made during the awaits below
     // retires the failure reopen.
@@ -156,6 +166,11 @@ export function RemoveRepoDialog({
         }
       }
       await removeRecent.mutateAsync(repo.path);
+      const liveTab =
+        pinnedTab && tabWithIdentity(getRepoTabs(), pinnedTab.identity);
+      if (liveTab && normPath(liveTab.path) === normPath(repo.path)) {
+        closeTab(liveTab.identity);
+      }
       toast.success(
         moveToTrash
           ? `${display} moved to the ${trashName}`

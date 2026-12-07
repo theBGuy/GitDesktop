@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import {
   repoOpenWatermark,
@@ -16,6 +16,7 @@ import { getLastCheckoutSnapshot } from "@/lib/last-checkout/store";
 import {
   addRepoTab,
   closeRepoTab,
+  type DepartureCell,
   getRepoTabs,
   type RepoTabEntry,
   tabForPath,
@@ -414,13 +415,74 @@ async function addUnlessTabbed(repo: {
   return tab === null ? addRepoTab(repo) : null;
 }
 
-/** Keeps an un-kept open repository as a tab, then adds the repository's tab
- *  and opens the clicked row as a row pick. The keep, its identity read
- *  included, holds the press for one add bound and is late as an add is: it
- *  goes on, so a read answering after the bound still keeps. Its outcome is not
- *  consulted (its own toast or notice reports it). An add that fails or passes
- *  its bound opens nothing; a press retired by a newer open still keeps both
- *  tabs. */
+/** A new-tab jump's capture: it names no tab, so the landing it rides
+ *  re-points nothing. */
+export const NEW_TAB_DEPARTURE: DepartureCell = {
+  path: null,
+  state: () => "none",
+  tab: () => null,
+  settled: Promise.resolve(),
+};
+
+// How many keepThenAddTab calls are running. Module-level, so a surface that
+// unmounts at the press (the dock) still reads the add it started.
+let addsRunning = 0;
+const busyListeners = new Set<() => void>();
+
+function setAddsRunning(next: number): void {
+  addsRunning = next;
+  for (const listener of [...busyListeners]) listener();
+}
+
+function subscribeBusy(listener: () => void): () => void {
+  busyListeners.add(listener);
+  return () => {
+    busyListeners.delete(listener);
+  };
+}
+
+/** True while any keepThenAddTab runs; the fire-time read. */
+export function newTabAddBusy(): boolean {
+  return addsRunning > 0;
+}
+
+/** True while any keepThenAddTab runs; the render-time read. */
+export function useNewTabAddBusy(): boolean {
+  return useSyncExternalStore(subscribeBusy, newTabAddBusy);
+}
+
+/** The keep-then-add half of "Open in new tab", for the row pick and for a
+ *  row's own jump. Keeps an un-kept open repository unless `repo` is that
+ *  folder (normPath), then adds `repo`'s tab. The keep, its identity read
+ *  included, holds for one add bound and is late as an add is: it goes on, so
+ *  a read answering after the bound still keeps. Its outcome is not consulted
+ *  (its own toast or notice reports it). The saved tab, or "late" / "failed"
+ *  after the add's own notice or toast. */
+export async function keepThenAddTab(repo: {
+  path: string;
+  name: string;
+}): Promise<RepoTabEntry | "late" | "failed"> {
+  setAddsRunning(addsRunning + 1);
+  try {
+    const { repoPath, repoName } = useUiStore.getState();
+    if (
+      repoPath !== null &&
+      repoName !== null &&
+      normPath(repoPath) !== normPath(repo.path)
+    )
+      await holdAdd(
+        repoName,
+        addUnlessTabbed({ path: repoPath, name: repoName }),
+      );
+    return await addTabBounded(repo);
+  } finally {
+    setAddsRunning(addsRunning - 1);
+  }
+}
+
+/** keepThenAddTab, then opens the clicked row as a row pick. An add that fails
+ *  or passes its bound opens nothing; a press retired by a newer open still
+ *  keeps both tabs. */
 export function useOpenInNewTab(): (
   repo: { path: string; name: string },
   opts?: { preferMain?: boolean },
@@ -430,17 +492,7 @@ export function useOpenInNewTab(): (
     async (repo, opts) => {
       const reservation = reserveRepoOpen();
       const watermark = repoOpenWatermark();
-      const { repoPath, repoName } = useUiStore.getState();
-      if (
-        repoPath !== null &&
-        repoName !== null &&
-        normPath(repoPath) !== normPath(repo.path)
-      )
-        await holdAdd(
-          repoName,
-          addUnlessTabbed({ path: repoPath, name: repoName }),
-        );
-      const tab = await addTabBounded(repo);
+      const tab = await keepThenAddTab(repo);
       if (tab === "late" || tab === "failed") return false;
       const result = await openTab(tab, {
         via: "new_tab",
