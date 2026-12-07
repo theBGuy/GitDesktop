@@ -210,8 +210,9 @@ what's inside.
   repository data under \`.git/modules\` is kept so the submodule can be restored — tick
   **Also delete cached repository data** in the confirmation to erase that too. For a
   submodule whose folder is a linked Git worktree, Git removes just that worktree and
-  the shared repository stays; when Git keeps the worktree's data, for example because
-  it is locked, the message says why. A submodule with local changes, or one at a
+  the shared repository stays. A repository that another worktree is registered to is
+  kept as well. When data stays, for example because Git keeps a locked worktree, the
+  message says why. A submodule with local changes, or one at a
   different commit than this repository records, asks a second time before that state
   is discarded, and so does one git can't read, since its local changes can't be
   checked.

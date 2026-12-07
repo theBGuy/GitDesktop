@@ -1021,11 +1021,11 @@ fn parse_worktree_dirs(text: &str) -> Option<WorktreeDirs> {
 /// The worktree path git records for a linked worktree (the one it removes), read from
 /// `<admin>/gitdir` the way `get_linked_worktree` (worktree.c, v2.51.1) does: trailing
 /// whitespace trimmed, one `/.git` suffix stripped, a relative path resolved against the
-/// admin dir. `None` when the opened handle isn't a regular file or can't be read, names
-/// nothing, or names a relative path that doesn't resolve to an existing one (git, which
-/// resolves it forgivingly, may still list that worktree), or for a FIFO record, where git
-/// can block waiting for a writer. Unix opens with `O_NONBLOCK`, as [`read_lock_file`]
-/// does: no git timeout covers this read, and a FIFO's open otherwise waits for a writer.
+/// admin dir. `None` when the opened handle isn't a regular file (a FIFO among them, which
+/// git can block on) or can't be read, names nothing, or names a relative path that
+/// doesn't resolve to an existing one (git, which resolves it forgivingly, may still list
+/// that worktree). Unix opens with `O_NONBLOCK`, as [`read_lock_file`] does: no git
+/// timeout covers this read, and a FIFO's open otherwise waits for a writer.
 pub(crate) fn registered_path(admin: &Path) -> Option<String> {
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();

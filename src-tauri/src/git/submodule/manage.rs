@@ -111,7 +111,8 @@ fn inferred_added_path(
 /// `delete_module_data` additionally erases the submodule's repository data, which
 /// git otherwise keeps; for a submodule that is a linked worktree of a module repo, only
 /// that worktree, through git's own `worktree remove`, which keeps a locked one, since
-/// the module repo may be another checkout's.
+/// the module repo may be another checkout's. A module repo with another worktree
+/// registered to it is kept too.
 #[tauri::command]
 pub async fn git_submodule_remove(
     state: State<'_, AppState>,
@@ -292,6 +293,12 @@ pub(crate) async fn git_submodule_remove_core(
         match module_data_dir(&repo_path, &name).await {
             // Already absent counts as deleted: the requested end state holds.
             Ok(dir) if !dir.exists() => outcome.module_data_deleted = true,
+            // A worktree registered to the module repo reads from it, so the repo stays.
+            // This also covers a retried linked removal: once git deleted that worktree,
+            // nothing marks the folder linked, and the module repo may be shared.
+            Ok(dir) if has_linked_worktrees(&dir) => {
+                outcome.module_data_error = Some(SHARED_MODULE_DATA.to_string());
+            }
             Ok(dir) => {
                 match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir)).await {
                     Ok(Ok(())) => outcome.module_data_deleted = true,
@@ -303,6 +310,19 @@ pub(crate) async fn git_submodule_remove_core(
         }
     }
     Ok(outcome)
+}
+
+/// Why a module repo that other worktrees use keeps its data.
+const SHARED_MODULE_DATA: &str = "another worktree is registered to that repository";
+
+/// Whether `<module>/worktrees` lists any linked worktree admin dir. A stale entry counts
+/// (git prunes it, not Remove), and a listing that can't be read counts too: the module
+/// repo stays whenever another worktree may read from it.
+fn has_linked_worktrees(module: &Path) -> bool {
+    match std::fs::read_dir(module.join("worktrees")) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// A remove refused because git couldn't read the submodule: nothing was mutated, and
@@ -1215,6 +1235,84 @@ mod tests {
             assert!(!Path::new(&admin).exists());
             assert!(!Path::new(&folder).exists());
         }
+    }
+
+    /// A module repo that another worktree uses keeps its data: the plain submodule's
+    /// Remove would otherwise delete the repository that worktree reads.
+    #[tokio::test]
+    async fn remove_keeps_module_data_another_worktree_uses() {
+        let (dir, host, _dep) = host_with_submodule("rm-shared-module").await;
+        let module = abs_git_path(&sub_dir(&host), "--git-dir").await;
+        let outside = dir.path().join("outside").to_string_lossy().into_owned();
+        git(
+            &sub_dir(&host),
+            &["worktree", "add", "-q", "--detach", &outside],
+        )
+        .await;
+
+        let outcome = git_submodule_remove_core(
+            &AppState::default(),
+            host.clone(),
+            "libs/dep".into(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.module_data_deleted);
+        let error = outcome.module_data_error.unwrap_or_default();
+        assert!(error.contains("another worktree"), "{error}");
+        assert!(Path::new(&module).join("objects").is_dir());
+        assert_eq!(git(&outside, &["status", "--porcelain"]).await, "");
+        let staged = git(&host, &["status", "--porcelain"]).await;
+        assert!(staged.contains("D  libs/dep"), "{staged}");
+    }
+
+    /// A linked removal that fails after git deleted the worktree leaves nothing that
+    /// marks the folder linked, so the retry takes the ordinary path, which still keeps a
+    /// module repo another worktree uses.
+    #[tokio::test]
+    async fn a_retried_linked_removal_keeps_a_module_repo_another_worktree_uses() {
+        let (dir, host, _dep) = host_with_submodule("rm-linked-retry").await;
+        let module = abs_git_path(&sub_dir(&host), "--git-dir").await;
+        let outside = dir.path().join("outside").to_string_lossy().into_owned();
+        git(
+            &sub_dir(&host),
+            &["worktree", "add", "-q", "--detach", &outside],
+        )
+        .await;
+        // The host's own folder becomes a linked worktree of its module repo.
+        std::fs::remove_dir_all(sub_dir(&host)).unwrap();
+        git(
+            &outside,
+            &["worktree", "add", "-q", "--detach", &sub_dir(&host)],
+        )
+        .await;
+        let admin = abs_git_path(&sub_dir(&host), "--git-dir").await;
+        assert!(
+            admin.starts_with(&format!("{module}/worktrees/")),
+            "fixture: {admin}"
+        );
+        let state = AppState::default();
+        let remove =
+            || git_submodule_remove_core(&state, host.clone(), "libs/dep".into(), false, true);
+
+        let lock = hold_config_lock(&host);
+        let first = remove().await;
+        std::fs::remove_file(&lock).unwrap();
+        let err = first.map(drop).unwrap_err();
+        assert!(err.to_string().contains("try again"), "{err}");
+        assert!(
+            !Path::new(&admin).exists(),
+            "git deleted the worktree first"
+        );
+
+        let outcome = remove().await.expect("trying again removes it");
+        assert!(!outcome.module_data_deleted);
+        let error = outcome.module_data_error.unwrap_or_default();
+        assert!(error.contains("another worktree"), "{error}");
+        assert!(Path::new(&module).join("objects").is_dir());
+        assert_eq!(git(&outside, &["status", "--porcelain"]).await, "");
     }
 
     /// A staged gitlink change makes `git rm` refuse, so an unforced Remove stops before
