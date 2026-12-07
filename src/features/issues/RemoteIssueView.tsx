@@ -6,7 +6,6 @@ import {
   PencilSimpleIcon,
 } from "@phosphor-icons/react";
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DetailTitleRow } from "@/components/detail-title-row";
@@ -147,6 +146,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { lensKey, useRepoLens } from "@/lib/repo-lens/queries";
 import { useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -1235,7 +1235,7 @@ export function RemoteIssueView({
       url
         ? {
             description: url,
-            action: { label: "View", onClick: () => openUrl(url) },
+            action: { label: "View", onClick: () => openExternalUrl(url) },
           }
         : undefined,
     );
@@ -1554,7 +1554,7 @@ export function RemoteIssueView({
             size="xs"
             disabled={detailsPlaceholder}
             reason={staleReason}
-            onClick={() => openUrl(issue.url)}
+            onClick={() => openExternalUrl(issue.url)}
             title={
               hostName
                 ? `Open this issue on ${hostName}`

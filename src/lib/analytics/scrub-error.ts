@@ -33,3 +33,25 @@ export function scrubError(err: unknown): {
   }
   return { message: "unknown error", kind: "unknown" };
 }
+
+/** Replace every occurrence of the opened link with `<url>` in what
+ *  `scrubError` sends (a string whole; an Error's `message`, and its `name` as
+ *  `kind`): the opener echoes the URL in its refusal. A value without it comes
+ *  back as the same value, so identity dedupe still holds, and an Error is
+ *  copied, never mutated. */
+export function redactOpenedUrl(error: unknown, href: string): unknown {
+  if (href === "") return error;
+  const redact = (text: string) => text.replaceAll(href, "<url>");
+  if (typeof error === "string") {
+    return error.includes(href) ? redact(error) : error;
+  }
+  if (
+    error instanceof Error &&
+    (error.message.includes(href) || error.name.includes(href))
+  ) {
+    const copy = new Error(redact(error.message));
+    copy.name = redact(error.name);
+    return copy;
+  }
+  return error;
+}

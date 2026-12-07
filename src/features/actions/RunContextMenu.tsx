@@ -1,4 +1,3 @@
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { useRelativeNow } from "@/components/relative-time";
 import {
@@ -8,6 +7,7 @@ import {
 import { copyText } from "@/lib/clipboard";
 import { type ForgeProvider, providerLabel } from "@/lib/git/types";
 import type { WorkflowRun } from "@/lib/github/actions";
+import { openExternalUrl } from "@/lib/open-external-url";
 import {
   type CiRunNoun,
   cancelLabel,
@@ -146,7 +146,7 @@ export function RunContextMenuItems({
       {run.url && (
         <>
           {hasWriteItems && <ContextMenuSeparator />}
-          <ContextMenuItem onClick={() => openUrl(run.url)}>
+          <ContextMenuItem onClick={() => openExternalUrl(run.url)}>
             View on {providerLabel(provider)}
           </ContextMenuItem>
           <ContextMenuItem

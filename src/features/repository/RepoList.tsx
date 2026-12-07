@@ -8,7 +8,6 @@ import {
   TreeStructureIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { type MouseEvent, useEffect, useId, useRef, useState } from "react";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { PathText } from "@/components/path-text";
@@ -57,6 +56,7 @@ import { formatBinding, hasChordModifier } from "@/lib/hotkeys/binding";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useReopenHint } from "@/lib/last-checkout/hint";
 import { useMenuKeyFollowUpCanceller } from "@/lib/menu-key-follow-up";
+import { openExternalUrl } from "@/lib/open-external-url";
 import {
   persistRepoVisibility,
   type RecentRepo,
@@ -884,7 +884,7 @@ function RepoMenuItems({
         <ContextMenuItem
           onClick={() =>
             forgeRepoUrl(repo.path)
-              .then((url) => openUrl(url))
+              .then((url) => openExternalUrl(url))
               .catch(toastError)
           }
         >

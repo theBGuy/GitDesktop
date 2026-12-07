@@ -7,7 +7,6 @@ import {
 } from "@phosphor-icons/react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSelector } from "@tanstack/react-store";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import type { ReactNode } from "react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -70,6 +69,7 @@ import type { AiProviderId, AiSettings } from "@/lib/ai/types";
 import { presentError } from "@/lib/error-summary";
 import { required, useAppForm, withForm } from "@/lib/form";
 import { deleteSecret, setSecret } from "@/lib/git/api";
+import { openExternalUrl } from "@/lib/open-external-url";
 import type { DEFAULT_AGENT_IDS } from "@/lib/settings/api";
 import { settingsKeys, useSecretPreview } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
@@ -1004,7 +1004,7 @@ export const AiProviderSection = withForm({
                     <button
                       type="button"
                       className="cursor-pointer underline underline-offset-2"
-                      onClick={() => openUrl(GOOGLE_AI_STUDIO_KEYS_URL)}
+                      onClick={() => openExternalUrl(GOOGLE_AI_STUDIO_KEYS_URL)}
                     >
                       aistudio.google.com
                     </button>

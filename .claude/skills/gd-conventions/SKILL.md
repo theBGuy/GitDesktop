@@ -544,6 +544,26 @@ chords).
 - Caught errors surface via `toastError` (`src/lib/toast.ts`), or `errorMessage`
   (`src/lib/tauri/invoke.ts`) where a toast is wrong (a terminal buffer) — never
   `String(e)`: `invoke` rejects a PLAIN AppError, stringified "[object Object]".
+- External links open through `openExternalUrl`
+  (`src/lib/open-external-url.ts`), never the opener plugin directly. A link
+  that can't be opened raises the shared failure toast (`toastOpenLinkFailed`
+  in `src/lib/toast.ts`: the reason, a Copy link button, Details for a long
+  error), is then reported to analytics with the link itself redacted
+  (`trackOpenLinkFailure`, never a bare `trackCaughtError`), and resolves
+  `false`; the helper never rejects, so a caller reads the result only when
+  it does more after a successful open. `toast.ts` doesn't import the helper:
+  the helper imports it, and under that cycle a test's `@/lib/toast` mock
+  misses the helper's toast. So `toastComposedError`'s `view` takes the opener
+  from its caller (`open: openExternalUrl`). The `raw-opener-import` guard in
+  `pnpm run checks` fails every spelling of the plugin's name or IPC command
+  (`plugin-opener`, `plugin:opener`) that survives its comment stripping, in
+  `src` outside the helper and `src/test/`, with no other exception. Out of
+  its sight, as its message lists: a specifier or command built at runtime
+  from pieces, a glob whose wildcard stands for the package, the helper
+  handing out the raw opener as a property (`openExternalUrl.raw = openUrl`),
+  and code the stripper blanks by mistake (for example a `/*` inside a
+  multi-line template literal). A test reaching a link mocks the plugin
+  module itself.
 - A failure line rendered in place (not a toast, not a terminal buffer) shows
   `presentError(e).summary` from `@/lib/error-summary`, never a raw
   `errorMessage(e)`, which keeps the Rust error-kind lead (`invalid argument: …`)

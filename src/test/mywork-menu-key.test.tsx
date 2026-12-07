@@ -23,7 +23,7 @@ import { MyWorkScreen } from "@/features/mywork/MyWorkScreen";
 import type { MyWorkItem } from "@/lib/git/types";
 import type { RecentRepo } from "@/lib/settings/api";
 import { useUiStore } from "@/lib/stores/ui";
-import { toastError } from "@/lib/toast";
+import { toastError, toastOpenLinkFailed } from "@/lib/toast";
 import { unmockedCommands } from "./setup";
 
 const data = vi.hoisted(() => ({
@@ -85,6 +85,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
   toastError: vi.fn(),
+  toastOpenLinkFailed: vi.fn(),
 }));
 
 const opened = vi.mocked(openUrl);
@@ -109,6 +110,7 @@ beforeEach(() => {
   data.recents = [];
   opened.mockReset().mockResolvedValue(undefined);
   vi.mocked(toastError).mockReset();
+  vi.mocked(toastOpenLinkFailed).mockReset();
   useUiStore.setState({ view: "mywork" });
 });
 
@@ -283,7 +285,7 @@ describe("with rendered rows", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("MK12: a browser open the OS refuses from the row menu takes the generic toast once", async () => {
+  it("MK12: a browser open the OS refuses from the row menu takes the link failure toast once", async () => {
     data.recents = [
       {
         path: "C:/repos/beta",
@@ -300,12 +302,16 @@ describe("with rendered rows", () => {
     const refusal = new Error("no handler for https");
     opened.mockRejectedValueOnce(refusal);
     await user.click(screen.getByRole("menuitem", { name: /^Open on / }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(toastOpenLinkFailed).toHaveBeenCalledTimes(1));
     expect(opened).toHaveBeenCalledTimes(1);
     expect(opened).toHaveBeenCalledWith(data.items[1].url);
-    expect(toastError).toHaveBeenCalledWith(refusal);
+    expect(toastOpenLinkFailed).toHaveBeenCalledWith(
+      refusal,
+      data.items[1].url,
+    );
     await settle();
-    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(toastOpenLinkFailed).toHaveBeenCalledTimes(1);
+    expect(toastError).not.toHaveBeenCalled();
   });
 
   it("MK13: the Menu key on a row scrolled out of the window brings it back, then opens its menu", async () => {

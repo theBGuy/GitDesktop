@@ -1,6 +1,5 @@
 import { ArrowSquareOutIcon } from "@phosphor-icons/react";
 import { notifyManager, useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { type ReactNode, useCallback, useSyncExternalStore } from "react";
 import { Markdown } from "@/components/markdown/markdown";
 import { PathText } from "@/components/path-text";
@@ -61,6 +60,7 @@ import {
   secureFindingId,
   useGitLabFindings,
 } from "@/lib/gitlab/security-findings";
+import { openExternalUrl } from "@/lib/open-external-url";
 import {
   type FindingsLimits,
   type SelectedFinding,
@@ -121,7 +121,7 @@ function DetailShell({
               size="sm"
               className="ml-auto"
               title={linkTitle}
-              onClick={() => openUrl(htmlUrl)}
+              onClick={() => openExternalUrl(htmlUrl)}
             >
               <ArrowSquareOutIcon data-icon="inline-start" />
               {linkLabel}
@@ -197,7 +197,7 @@ function ReferencesSection({ references }: { references: ReferenceOut[] }) {
           <li key={`${r.url}-${i}`}>
             <button
               type="button"
-              onClick={() => openUrl(r.url)}
+              onClick={() => openExternalUrl(r.url)}
               className="flex w-full cursor-pointer items-center gap-2 rounded px-1 py-1 text-left text-xs hover:bg-muted/40"
             >
               <span className="shrink-0">{r.label}</span>
@@ -224,7 +224,7 @@ function AdvisoryIdValue({ id, url }: { id: string; url: string | null }) {
     <button
       type="button"
       title={url}
-      onClick={() => openUrl(url)}
+      onClick={() => openExternalUrl(url)}
       className="inline-flex cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-muted/40"
     >
       <span className="font-mono whitespace-nowrap">{id}</span>
@@ -248,7 +248,7 @@ function CweChip({ cwe }: { cwe: CweOut }) {
     <button
       type="button"
       title={url}
-      onClick={() => openUrl(url)}
+      onClick={() => openExternalUrl(url)}
       className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 text-left hover:bg-muted/40"
     >
       {content}
@@ -574,7 +574,7 @@ function GlPipelineRow({ data }: { data: GlFindingsOut }) {
       <button
         type="button"
         title={pipeline.webUrl}
-        onClick={() => openUrl(pipeline.webUrl)}
+        onClick={() => openExternalUrl(pipeline.webUrl)}
         className="inline-flex cursor-pointer items-center gap-1 hover:underline"
       >
         #{pipeline.iid}
@@ -623,7 +623,7 @@ function GlSecureDetail({
                       key={key}
                       type="button"
                       title={url}
-                      onClick={() => openUrl(url)}
+                      onClick={() => openExternalUrl(url)}
                       className="inline-flex cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-muted/40"
                     >
                       {label}

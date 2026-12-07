@@ -1,9 +1,9 @@
 import { ArrowSquareOutIcon } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { forgeRepoUrl } from "@/lib/git/api";
 import { useActiveGhHost } from "@/lib/git/host";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { toastError } from "@/lib/toast";
 
 // Insights surfaces GitHub only renders on the web (no usable API) — link out
@@ -43,7 +43,7 @@ export function GitLabLinkOutsCard({ repoPath }: { repoPath: string }) {
   async function open(suffix: string) {
     try {
       const url = await forgeRepoUrl(repoPath);
-      await openUrl(`${url}${suffix}`);
+      await openExternalUrl(`${url}${suffix}`);
     } catch (e) {
       toastError(e);
     }
@@ -75,7 +75,7 @@ export function BitbucketLinkOutsCard({ repoPath }: { repoPath: string }) {
   async function open(suffix: string) {
     try {
       const url = await forgeRepoUrl(repoPath);
-      await openUrl(`${url}${suffix}`);
+      await openExternalUrl(`${url}${suffix}`);
     } catch (e) {
       toastError(e);
     }
@@ -132,7 +132,7 @@ export function LinkOutsCard({
   async function open(suffix: string) {
     try {
       const url = await forgeRepoUrl(repoPath);
-      await openUrl(`${url}${suffix}`);
+      await openExternalUrl(`${url}${suffix}`);
     } catch (e) {
       toastError(e);
     }
@@ -147,7 +147,7 @@ export function LinkOutsCard({
       const slug = url
         .replace(/^https?:\/\/github\.com\//, "")
         .replace(/\/$/, "");
-      await openUrl(`https://star-history.com/#${slug}&Date`);
+      await openExternalUrl(`https://star-history.com/#${slug}&Date`);
     } catch (e) {
       toastError(e);
     }

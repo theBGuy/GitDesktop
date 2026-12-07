@@ -1,6 +1,5 @@
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
-import { COPY_FAILED, writeClipboard } from "@/lib/clipboard";
+import { COPY_FAILED, copyText, writeClipboard } from "@/lib/clipboard";
 import {
   composedErrorPresentation,
   type ErrorPresentation,
@@ -72,7 +71,14 @@ export function toastComposedError(opts: {
   /** Primary View action for the created entity, when one exists. `label`
    *  names the provider where the call site knows it ("View on GitHub");
    *  defaults to "View". */
-  view?: { url: string; label?: string };
+  view?: {
+    url: string;
+    label?: string;
+    /** The caller supplies the opener (`openExternalUrl`): importing it here
+     *  would form a cycle (it imports this module), and a test's `@/lib/toast`
+     *  mock then misses the helper's failure toast. */
+    open: (url: string) => unknown;
+  };
   /** Defaults to 8000, matching `showErrorToast`. */
   duration?: number;
 }): void {
@@ -84,10 +90,31 @@ export function toastComposedError(opts: {
   toast.error(title, {
     description,
     duration: duration ?? 8000,
-    action: link
-      ? { label: link.label, onClick: () => openUrl(link.url) }
+    action: view
+      ? { label: view.label ?? "View", onClick: () => void view.open(view.url) }
       : details,
     cancel: link ? details : undefined,
+  });
+}
+
+export const OPEN_LINK_FAILED = "Couldn't open the link";
+
+/**
+ * The failure toast for a link that didn't open: the opener's reason, Copy link
+ * as the action, and Details in the cancel slot only for a long error (a short
+ * one's Copy would sit beside Copy link). Reports nothing to analytics.
+ */
+export function toastOpenLinkFailed(e: unknown, url: string | URL) {
+  const href = String(url);
+  const presentation = composedErrorPresentation(OPEN_LINK_FAILED, [e]);
+  toast.error(OPEN_LINK_FAILED, {
+    description: presentError(e).summary,
+    duration: 8000,
+    action: {
+      label: "Copy link",
+      onClick: () => void copyText(href, "Link copied"),
+    },
+    cancel: presentation.long ? errorToastAction(presentation) : undefined,
   });
 }
 

@@ -5,7 +5,6 @@
  * resolver only proves which clone to land in.
  */
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useRef, useState } from "react";
 import {
   keepThenAddTab,
@@ -22,11 +21,11 @@ import {
   openingStatus,
   PENDING_AFFORDANCE_MS,
 } from "@/lib/local-landing/match";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { applyRepoLens } from "@/lib/repo-lens/queries";
 import { captureDeparture } from "@/lib/repo-tabs/store";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
-import { toastError } from "@/lib/toast";
 import {
   type CardOpenContext,
   cardDestination,
@@ -181,9 +180,9 @@ export function useCardOpen(input: CardOpenInput): {
     if (landing.kind === "superseded") return;
     if (landing.kind === "browser") {
       // No toast: the browser opening is its own explanation.
-      void openUrl(
+      void openExternalUrl(
         cardWebUrl(item.content, ctx.forgeHost, ctx.forgeAuthority),
-      ).catch(toastError);
+      );
       return;
     }
     if (!tabReady) return;
@@ -354,9 +353,9 @@ export function useCardOpen(input: CardOpenInput): {
           );
           return;
         }
-        void openUrl(
+        void openExternalUrl(
           cardWebUrl(content, ctx.forgeHost, ctx.forgeAuthority),
-        ).catch(toastError);
+        );
         return;
       }
     }
@@ -368,8 +367,8 @@ export function useCardOpen(input: CardOpenInput): {
     // Supersedes a pending open, never claims: it opens no repository.
     bumpBoardOpenGen();
     setWait(null);
-    void openUrl(cardWebUrl(content, ctx.forgeHost, ctx.forgeAuthority)).catch(
-      toastError,
+    void openExternalUrl(
+      cardWebUrl(content, ctx.forgeHost, ctx.forgeAuthority),
     );
   }
 

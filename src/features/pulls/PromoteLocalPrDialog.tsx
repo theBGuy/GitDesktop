@@ -1,5 +1,4 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useId, useState } from "react";
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
@@ -44,6 +43,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { withCrossNameGuidance } from "@/lib/pulls/cross-name-create";
 import type { LocalPr } from "@/lib/pulls/local";
 import { prRef } from "@/lib/pulls/pr-state";
@@ -314,7 +314,10 @@ export function PromoteLocalPrDialog({
         toast.warning(title, {
           description: url || undefined,
           action: url
-            ? { label: forgeViewLabel ?? "View", onClick: () => openUrl(url) }
+            ? {
+                label: forgeViewLabel ?? "View",
+                onClick: () => openExternalUrl(url),
+              }
             : undefined,
         });
         if (stillOnThisPr(live)) flushSync(() => onOpenChange(false));
@@ -345,7 +348,7 @@ export function PromoteLocalPrDialog({
         description: url,
         action: {
           label: forgeViewLabel ?? "View",
-          onClick: () => openUrl(url),
+          onClick: () => openExternalUrl(url),
         },
       });
       // The promoted PR lives on the fork (origin) — force the origin lens so the
@@ -453,7 +456,7 @@ export function PromoteLocalPrDialog({
       toastComposedError({
         title: `Created ${prNoun} ${prRef(provider, number)}${away}, but ${failedStep} failed: ${presentError(e).summary}`,
         errors: [e],
-        view: { url, label: forgeViewLabel },
+        view: { url, label: forgeViewLabel, open: openExternalUrl },
         duration: 10000,
       });
     } finally {

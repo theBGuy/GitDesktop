@@ -7,7 +7,6 @@ import {
   SquareIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,6 +31,7 @@ import type { PrTask } from "@/lib/git/types";
 import { hasChordModifier } from "@/lib/hotkeys/binding";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { pendingWriteReason } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { toastError } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
@@ -57,7 +57,7 @@ function viewComment(commentId: string, url: string) {
     el.scrollIntoView({ block: "nearest", behavior: "auto" });
     return;
   }
-  if (url) openUrl(url);
+  if (url) void openExternalUrl(url);
 }
 
 /** One task row: checkbox affordance + text + (editable) a view-comment button

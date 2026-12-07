@@ -1,7 +1,6 @@
 import { SparkleIcon } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useSelector } from "@tanstack/react-store";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
@@ -35,6 +34,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useAiEnabled } from "@/lib/settings/queries";
 import { originNoteFor } from "@/lib/stores/notifications";
 import {
@@ -327,7 +327,7 @@ export function PublishDialog({
         const originNote = originNoteFor(repoPath);
         toast.success(`Published ${target}`, {
           description: originNote ? `${originNote} · ${url}` : url,
-          action: { label: "View", onClick: () => openUrl(url) },
+          action: { label: "View", onClick: () => openExternalUrl(url) },
         });
         // Closed whenever the form still holds THIS submit's draft — leaving an
         // already-published draft open is a duplicate factory.

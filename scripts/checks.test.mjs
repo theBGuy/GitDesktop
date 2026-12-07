@@ -373,6 +373,7 @@ const queriesBarrelInternal = scanner("queries-barrel-internal-reference");
 const queriesInternalReexport = scanner("queries-internal-reexport");
 const unpinnedMutationIdentity = scanner("mutation-identity-pinning");
 const rawReactQueryMutation = scanner("raw-react-query-mutation");
+const rawOpenerImport = scanner("raw-opener-import");
 
 test("hover-reveal catches every Tailwind spelling of the idiom", () => {
   for (const classes of [
@@ -5173,6 +5174,227 @@ test("mutation-cache-access passes only a call followed by a read", () => {
   assert.equal(run(grown).length, 1);
   assert.equal(run(`${source}\n${holder}\n`).length, 1);
   assert.ok(check.expectScanned.atLeast >= 500);
+});
+
+/** 1-based line of `needle`'s last occurrence in `text`. */
+function lastLineOf(text, needle) {
+  const index = text.lastIndexOf(needle);
+  assert.ok(index >= 0, `missing ${needle}`);
+  return text.slice(0, index).split("\n").length;
+}
+
+test("raw-opener-import flags every reach of the opener plugin", () => {
+  for (const [name, source] of Object.entries({
+    "a named import": 'import { openUrl } from "@tauri-apps/plugin-opener";',
+    "an aliased import":
+      'import { openUrl as open } from "@tauri-apps/plugin-opener";',
+    "a namespace import":
+      'import * as opener from "@tauri-apps/plugin-opener";',
+    "a default import": 'import opener from "@tauri-apps/plugin-opener";',
+    "a side-effect import": 'import "@tauri-apps/plugin-opener";',
+    "a type-only import":
+      'import type { OpenWith } from "@tauri-apps/plugin-opener";',
+    "a named re-export": 'export { openUrl } from "@tauri-apps/plugin-opener";',
+    "export *": 'export * from "@tauri-apps/plugin-opener";',
+    "export * as": 'export * as opener from "@tauri-apps/plugin-opener";',
+    "a dynamic import":
+      'const { openUrl } = await import("@tauri-apps/plugin-opener");',
+    "a require": 'const opener = require("@tauri-apps/plugin-opener");',
+    "a subpath": 'import { openUrl } from "@tauri-apps/plugin-opener/dist-js";',
+    "a node_modules route":
+      'import { openUrl } from "../../node_modules/@tauri-apps/plugin-opener/dist-js/index.js";',
+    "a whitespace-free import":
+      'import{openUrl}from"@tauri-apps/plugin-opener";',
+    "a case-folded specifier":
+      'import { openUrl } from "@Tauri-Apps/Plugin-Opener";',
+    "a hex-escaped letter":
+      'import { openUrl } from "@tauri-apps/plugin-op\\x65ner";',
+    "a backslash path":
+      'import { openUrl } from "..\\\\node_modules\\\\@tauri-apps\\\\plugin-opener";',
+    "a vi.mock call":
+      'vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));',
+    "an openPath import":
+      'import { openPath } from "@tauri-apps/plugin-opener";',
+    "a revealItemInDir import":
+      'import { revealItemInDir } from "@tauri-apps/plugin-opener";',
+    "a concatenation": 'const spec = "@tauri-apps/" + "plugin-opener";',
+    "the raw IPC call": 'await invoke("plugin:opener|open_url", { url });',
+    "a lookalike package (fails closed)":
+      'import { openUrl } from "@tauri-apps/plugin-opener-x";',
+  }))
+    assert.deepEqual(rawOpenerImport(source), [1], name);
+  assert.deepEqual(
+    rawOpenerImport(
+      'import {\n  openUrl,\n} from "@tauri-apps/plugin-opener";\nvoid openUrl(url);',
+    ),
+    [3],
+    "a wrapped import reports its specifier's line",
+  );
+  for (const [name, source] of Object.entries({
+    "the helper's import and call":
+      'import { openExternalUrl } from "@/lib/open-external-url";\nvoid openExternalUrl(url);',
+    "a local binding named openUrl":
+      'const openUrl = (url: string) => url;\nopenUrl("https://example.com");',
+    "sibling specifiers":
+      'import { writeText } from "@tauri-apps/plugin-clipboard-manager";\nimport { load } from "@tauri-apps/plugin-store";\nimport { invoke } from "@tauri-apps/api/core";',
+    "a sibling IPC command":
+      'await invoke("plugin:clipboard-manager|write_text", { text });',
+    "window.opener": "const parent = window.opener;",
+    "a line comment": '// import { openUrl } from "@tauri-apps/plugin-opener";',
+    "a block comment":
+      '/* import { openUrl } from "@tauri-apps/plugin-opener"; */',
+  }))
+    assert.deepEqual(rawOpenerImport(source), [], name);
+});
+
+test("raw-opener-import exempts the helper by path, and open-external-url-present pins its shape", () => {
+  const check = CHECKS.find((c) => c.name === "raw-opener-import");
+  const present = CHECKS.find((c) => c.name === "open-external-url-present");
+  const helper = "src/lib/open-external-url.ts";
+  assert.equal(check.appliesTo(helper), false);
+  assert.equal(check.appliesTo("src/test/x.test.tsx"), false);
+  assert.equal(check.appliesTo("src/components/ui/button.tsx"), true);
+  assert.equal(check.appliesTo("src/lib/toast.ts"), true);
+  assert.deepEqual(check.allowlist, []);
+  assert.deepEqual(present.allowlist, []);
+  assert.ok(check.expectScanned.atLeast >= 500);
+  // The path exemption is what passes the helper: its own source trips the
+  // token scan, so a copy anywhere else flags.
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const source = readFileSync(join(root, helper), "utf8");
+  const helperView = view(source);
+  assert.notDeepEqual(check.scan(helperView, helper), []);
+  const views = new Map([
+    [helper, helperView],
+    ["src/lib/copy.ts", helperView],
+  ]);
+  const { violations } = runCheck(check, [helper, "src/lib/copy.ts"], views);
+  assert.equal(violations.length, 1);
+  assert.match(violations[0], /^src\/lib\/copy\.ts:\d+$/);
+
+  assert.equal(present.appliesTo(helper), true);
+  assert.equal(present.appliesTo("src/lib/toast.ts"), false);
+  assert.equal(scopePinFailure(present, 1), null);
+  const moved = scopePinFailure(present, 0);
+  assert.match(moved, /SCOPE PIN FAILED/);
+  assert.match(moved, /src\/lib\/open-external-url\.ts/);
+
+  const shape = (text) => present.scan(view(text), helper);
+  assert.deepEqual(shape(source), []);
+  for (const added of [
+    "export { openUrl };",
+    'export * from "@tauri-apps/plugin-opener";',
+    "export const rawOpen = openUrl;",
+  ]) {
+    const mutated = `${source}\n${added}\n`;
+    assert.ok(shape(mutated).includes(lastLineOf(mutated, added)), added);
+  }
+  // The live spelling, so a reformatted declaration still drives the mutations.
+  const decl = source.match(
+    /export\s+async\s+function\s+openExternalUrl\s*\(/,
+  )[0];
+  const renamed = source.replace(decl, "export async function openLink(");
+  assert.notEqual(renamed, source);
+  const hits = shape(renamed);
+  assert.ok(hits.includes(1), `renamed: ${hits}`);
+  assert.ok(hits.includes(lastLineOf(source, decl)), `renamed: ${hits}`);
+  // Code only: string and comment text neither adds an export nor supplies
+  // the declaration.
+  assert.deepEqual(
+    shape(`${source}\nconst note = "export";\n// export { openUrl };\n`),
+    [],
+  );
+  assert.deepEqual(shape(`${source}\nglobalThis.export?.();\n`), []);
+  const oneLine = "export async function openExternalUrl(";
+  for (const decoy of [
+    `"${oneLine}"`,
+    `\`${oneLine}\``,
+    `/* ${oneLine} */ 0`,
+  ]) {
+    const decoyed = `${renamed}\nconst decoy = ${decoy};\n`;
+    assert.ok(shape(decoyed).includes(1), `counted ${decoy}`);
+  }
+  // Any whitespace between the declaration's tokens still counts as it.
+  const wrapped = source.replace(
+    decl,
+    "export\n  async  function\topenExternalUrl (",
+  );
+  assert.notEqual(wrapped, source);
+  assert.deepEqual(shape(wrapped), []);
+  assert.deepEqual(shape(`${wrapped}\nexport { openUrl };\n`), [
+    lastLineOf(`${wrapped}\nexport { openUrl };\n`, "export { openUrl };"),
+  ]);
+  assert.throws(
+    () => shape(`${source}\nconst broken = "unterminated;\n`),
+    /open-external-url-present: cannot lex/,
+  );
+});
+
+test("raw-opener-import gives toast.ts no exemption", () => {
+  const check = CHECKS.find((c) => c.name === "raw-opener-import");
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const file = "src/lib/toast.ts";
+  const source = readFileSync(join(root, file), "utf8");
+  const scan = (text) => check.scan(view(text), file);
+  assert.equal(check.appliesTo(file), true);
+  assert.deepEqual(scan(source), []);
+  // The exact statement and private opener toast.ts once held, restored as
+  // its first token: each reach reports there as anywhere else.
+  const statement = 'import { openUrl } from "@tauri-apps/plugin-opener";';
+  const holder =
+    "async function openViewLink(url: string) {\n  await openUrl(url);\n}";
+  const restored = `${statement}\n${source}\n${holder}\n`;
+  assert.deepEqual(scan(restored), [1]);
+  const dynamic = 'void import("@tauri-apps/plugin-opener");';
+  const withDynamic = `${restored}${dynamic}\n`;
+  assert.deepEqual(scan(withDynamic), [1, lastLineOf(withDynamic, dynamic)]);
+});
+
+test("raw-opener-import catches a raw reach re-added to a migrated site", () => {
+  const check = CHECKS.find((c) => c.name === "raw-opener-import");
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const helperImport =
+    'import { openExternalUrl } from "@/lib/open-external-url";';
+  for (const file of [
+    "src/features/pulls/PendingReviewStrip.tsx",
+    "src/features/mywork/MyWorkScreen.tsx",
+    "src/components/markdown/markdown.tsx",
+  ]) {
+    const source = readFileSync(join(root, file), "utf8");
+    const scan = (text) => check.scan(view(text), file);
+    assert.ok(source.includes(helperImport), file);
+    assert.deepEqual(scan(source), [], file);
+    const swap = (statement) => [
+      source.replace(helperImport, statement),
+      statement,
+    ];
+    const append = (statement) => [`${source}\n${statement}\n`, statement];
+    for (const [name, [mutated, needle]] of Object.entries({
+      "a named import": swap(
+        'import { openUrl } from "@tauri-apps/plugin-opener";',
+      ),
+      "an aliased import": swap(
+        'import { openUrl as openExternalUrl } from "@tauri-apps/plugin-opener";',
+      ),
+      "a namespace import": swap(
+        'import * as opener from "@tauri-apps/plugin-opener";',
+      ),
+      "a named re-export": append(
+        'export { openUrl } from "@tauri-apps/plugin-opener";',
+      ),
+      "a dynamic import": append('void import("@tauri-apps/plugin-opener");'),
+      "the raw IPC call": append(
+        'void invoke("plugin:opener|open_url", { url });',
+      ),
+    })) {
+      assert.notEqual(mutated, source, `${file} ${name}`);
+      const hits = scan(mutated);
+      assert.ok(
+        hits.includes(lastLineOf(mutated, needle)),
+        `${file} ${name}: ${hits}`,
+      );
+    }
+  }
 });
 
 test("unscannedScripts names every src/ script the walk can't read", () => {

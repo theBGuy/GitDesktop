@@ -12,7 +12,6 @@ import {
   getCurrentWindow,
   type Monitor,
 } from "@tauri-apps/api/window";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { type ReactNode, useEffect, useState } from "react";
 import { CopyIconButton } from "@/components/CopyIconButton";
 import { PathText } from "@/components/path-text";
@@ -20,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import type { AuthStatus } from "@/lib/ai/agent";
+import { openExternalUrl } from "@/lib/open-external-url";
 import {
   cliFloorWarning,
   recheckSystemHealth,
@@ -200,7 +200,7 @@ function ToolRow({ tool }: { tool: ToolStatus }) {
           variant="outline"
           size="xs"
           className="shrink-0 cursor-pointer"
-          onClick={() => openUrl(meta.install)}
+          onClick={() => openExternalUrl(meta.install)}
         >
           {tool.found ? "Update" : "Install"}
           <ArrowSquareOutIcon data-icon="inline-end" />

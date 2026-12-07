@@ -3,7 +3,6 @@ import {
   CaretDownIcon,
   PlusIcon,
 } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { Fragment, type ReactNode, useState } from "react";
 import { DetailTitleRow } from "@/components/detail-title-row";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -51,6 +50,7 @@ import {
   pendingWriteReason,
   SAVING_LAST_CHANGE_REASON,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useSettings } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import {
@@ -153,7 +153,7 @@ function RailLinkButton({
     useDisabledReason({
       disabled: !!disabledReason,
       reason: disabledReason,
-      onClick: () => void openUrl(url),
+      onClick: () => void openExternalUrl(url),
     });
   return (
     <span

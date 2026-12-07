@@ -1,5 +1,5 @@
 import { posthog } from "./posthog";
-import { scrubError } from "./scrub-error";
+import { redactOpenedUrl, scrubError } from "./scrub-error";
 
 // ---------------------------------------------------------------------------
 // Event schema — only these events and properties are ever sent.
@@ -77,4 +77,10 @@ export function trackCaughtError(error: unknown, fatal: boolean): void {
     name: "error_caught",
     properties: { error_kind: kind, fatal, message },
   });
+}
+
+/** Report a link that failed to open, with the link itself redacted. */
+export function trackOpenLinkFailure(error: unknown, url: string | URL): void {
+  const href = String(url);
+  trackCaughtError(redactOpenedUrl(error, href), false);
 }

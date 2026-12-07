@@ -6,7 +6,6 @@ import {
   TerminalIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { type Ref, useEffect, useRef } from "react";
 import { PathText } from "@/components/path-text";
 import { useRelativeNow } from "@/components/relative-time";
@@ -22,6 +21,7 @@ import {
 } from "@/lib/git/queries";
 import { providerLabel, rateLimitResetTime } from "@/lib/git/types";
 import { useOfflineHold } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useSettings } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
@@ -195,7 +195,7 @@ export function ForgeNotReady({
             variant="outline"
             size="sm"
             onClick={() =>
-              openUrl("https://gitlab.com/gitlab-org/cli#installation")
+              openExternalUrl("https://gitlab.com/gitlab-org/cli#installation")
             }
             className="cursor-pointer"
           >
@@ -321,7 +321,7 @@ export function ForgeNotReady({
               variant="ghost"
               size="sm"
               className="cursor-pointer"
-              onClick={() => openUrl(ATLASSIAN_TOKEN_URL)}
+              onClick={() => openExternalUrl(ATLASSIAN_TOKEN_URL)}
             >
               <ArrowSquareOutIcon data-icon="inline-start" />
               Create an API token
@@ -488,7 +488,7 @@ export function ForgeNotReady({
           <Button
             variant="outline"
             size="sm"
-            onClick={() => openUrl("https://cli.github.com")}
+            onClick={() => openExternalUrl("https://cli.github.com")}
             className="cursor-pointer"
           >
             <GithubLogoIcon data-icon="inline-start" />

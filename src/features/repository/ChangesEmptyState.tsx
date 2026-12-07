@@ -8,7 +8,6 @@ import {
   PencilSimpleIcon,
   TerminalIcon,
 } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { Button } from "@/components/ui/button";
 import {
   Empty,
@@ -24,6 +23,7 @@ import {
   openWithDefault,
   openWithProgram,
 } from "@/lib/git/api";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useSettings } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
@@ -98,7 +98,7 @@ export function ChangesEmptyState({
               className="cursor-pointer"
               onClick={() =>
                 forgeRepoUrl(repoPath)
-                  .then((url) => openUrl(url))
+                  .then((url) => openExternalUrl(url))
                   .catch(onError)
               }
             >

@@ -25,7 +25,6 @@ import {
   WarningCircleIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   lazy,
   Suspense,
@@ -113,6 +112,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useRepoLens } from "@/lib/repo-lens/queries";
 import type { RecentRepo } from "@/lib/settings/api";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
@@ -520,7 +520,7 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
   async function openWeb(suffix = "") {
     try {
       const url = await forgeRepoUrl(repoPath);
-      await openUrl(`${url}${suffix}`);
+      await openExternalUrl(`${url}${suffix}`);
     } catch (e) {
       onError(e);
     }

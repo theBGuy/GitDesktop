@@ -6,7 +6,6 @@ import {
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
@@ -78,6 +77,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useConfirm } from "@/lib/stores/confirm";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
@@ -694,7 +694,7 @@ export function TagDetailView({
               <Button
                 variant="outline"
                 size="xs"
-                onClick={() => openUrl(rel.url)}
+                onClick={() => openExternalUrl(rel.url)}
                 className="cursor-pointer"
               >
                 <ArrowSquareOutIcon data-icon="inline-start" />
@@ -826,7 +826,7 @@ export function TagDetailView({
                             size="icon-xs"
                             aria-label={`Open ${a.name}`}
                             className="cursor-pointer"
-                            onClick={() => openUrl(a.url)}
+                            onClick={() => openExternalUrl(a.url)}
                           >
                             <ArrowSquareOutIcon />
                           </Button>

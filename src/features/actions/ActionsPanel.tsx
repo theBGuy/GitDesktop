@@ -1,6 +1,5 @@
 import { ArrowClockwiseIcon, PlayIcon } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   type MouseEvent,
   useEffect,
@@ -66,6 +65,7 @@ import {
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { pendingItemReason } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useSettings } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
@@ -712,7 +712,7 @@ export function ActionsPanel({
                         : "hover:bg-muted/60",
                     )}
                     onClick={() => selectRun(run.id)}
-                    onDoubleClick={() => run.url && openUrl(run.url)}
+                    onDoubleClick={() => run.url && openExternalUrl(run.url)}
                   >
                     <p className="flex items-center gap-1.5 text-xs font-medium">
                       <StatusIcon

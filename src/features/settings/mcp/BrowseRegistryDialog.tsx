@@ -8,7 +8,6 @@ import {
   StarIcon,
 } from "@phosphor-icons/react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
@@ -38,6 +37,7 @@ import { clipTitleFromText } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
 import { isAuthError, rateLimitClause } from "@/lib/forge-backoff";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { openExternalUrl } from "@/lib/open-external-url";
 import type { McpServer } from "@/lib/settings/api";
 import {
   entriesFor,
@@ -609,7 +609,7 @@ export function BrowseRegistryDialog({
                           {repo && (
                             <button
                               type="button"
-                              onClick={() => openUrl(repo.url)}
+                              onClick={() => openExternalUrl(repo.url)}
                               className="inline-flex cursor-pointer items-center gap-1 text-primary hover:underline"
                             >
                               View on GitHub

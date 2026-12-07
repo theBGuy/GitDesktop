@@ -1,5 +1,4 @@
 import { ArrowSquareOutIcon } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import {
   DropdownMenu,
@@ -12,6 +11,7 @@ import {
 import { forgeRepoUrl } from "@/lib/git/api";
 import { type ForgeProvider, shownProviderLabel } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { toastError } from "@/lib/toast";
 import {
   ACTIONS_LINKS,
@@ -25,7 +25,7 @@ import {
 async function openForgePage(repoPath: string, suffix: string) {
   try {
     const url = await forgeRepoUrl(repoPath);
-    await openUrl(`${url}${suffix}`);
+    await openExternalUrl(`${url}${suffix}`);
   } catch (e) {
     toastError(e);
   }

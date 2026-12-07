@@ -13,7 +13,6 @@ import {
   type UseQueryResult,
   useQueryClient,
 } from "@tanstack/react-query";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { type ReactNode, type Ref, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -76,6 +75,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { formatDurationBetween, parseableDate } from "@/lib/time";
@@ -349,7 +349,7 @@ function JobRow({
                 {href ? (
                   <button
                     type="button"
-                    onClick={() => openUrl(href)}
+                    onClick={() => openExternalUrl(href)}
                     title="Open this step's logs on GitHub"
                     className="group flex w-full cursor-pointer items-center gap-2 py-1 pr-3 pl-10 text-left text-xs hover:bg-muted/40"
                   >
@@ -386,7 +386,7 @@ function JobRow({
               {job.url && (
                 <button
                   type="button"
-                  onClick={() => openUrl(job.url)}
+                  onClick={() => openExternalUrl(job.url)}
                   className="inline-flex cursor-pointer items-center gap-1 underline-offset-2 hover:text-foreground hover:underline"
                 >
                   <ArrowSquareOutIcon className="size-3" />
@@ -1294,7 +1294,7 @@ export function RunDetailView({
           remoteLabel: hostName,
           disabled: !run.url,
           reason: `No URL for this ${runNoun}`,
-          onClick: () => run.url && openUrl(run.url),
+          onClick: () => run.url && openExternalUrl(run.url),
         }}
         viewOnRef={viewOnRemoteRef}
       />

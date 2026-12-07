@@ -25,7 +25,7 @@ import {
 import { applyRepoLens } from "@/lib/repo-lens/queries";
 import type { RecentRepo } from "@/lib/settings/api";
 import { useUiStore } from "@/lib/stores/ui";
-import { toastError } from "@/lib/toast";
+import { toastError, toastOpenLinkFailed } from "@/lib/toast";
 
 // The board's card open through its hook: the destination's arm, the claim and
 // the generation that retire a pending open, the wait shown past the threshold,
@@ -93,6 +93,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
   toastError: vi.fn(),
+  toastOpenLinkFailed: vi.fn(),
 }));
 vi.mock("sonner", async (importOriginal) => ({
   ...(await importOriginal<typeof import("sonner")>()),
@@ -299,6 +300,7 @@ beforeEach(() => {
   applyLens.mockReset();
   opened.mockReset().mockResolvedValue(undefined);
   vi.mocked(toastError).mockReset();
+  vi.mocked(toastOpenLinkFailed).mockReset();
   vi.mocked(toast.error).mockReset();
   openPr.mockReset();
   openIssue.mockReset();
@@ -836,38 +838,50 @@ describe("the browser arms", () => {
     expectNoNavigation();
   });
 
-  it("H18: a browser open the opener rejects reaches toastError once", async () => {
+  it("H18: a browser open the opener rejects raises the link failure once", async () => {
     const failure = new Error("no browser");
     opened.mockRejectedValueOnce(failure);
     const h = renderOpen();
     open(h, GIZMOS_ISSUE);
     await advance(0);
-    expect(toastError).toHaveBeenCalledTimes(1);
-    expect(toastError).toHaveBeenCalledWith(failure);
+    expect(toastOpenLinkFailed).toHaveBeenCalledTimes(1);
+    expect(toastOpenLinkFailed).toHaveBeenCalledWith(
+      failure,
+      opened.mock.calls[0][0],
+    );
+    expect(toastError).not.toHaveBeenCalled();
     expectNoNavigation();
   });
 
-  it("H18: a clone resolve's browser ending the opener rejects reaches toastError once", async () => {
+  it("H18: a clone resolve's browser ending the opener rejects raises the link failure once", async () => {
     const failure = new Error("no browser");
     opened.mockRejectedValueOnce(failure);
     const h = renderOpen();
     open(h, WIDGETS_ISSUE);
     await pending[0].settle(UNPROVEN);
     expect(opened).toHaveBeenCalledWith(WIDGETS_ISSUE_URL);
-    expect(toastError).toHaveBeenCalledTimes(1);
-    expect(toastError).toHaveBeenCalledWith(failure);
+    expect(toastOpenLinkFailed).toHaveBeenCalledTimes(1);
+    expect(toastOpenLinkFailed).toHaveBeenCalledWith(
+      failure,
+      WIDGETS_ISSUE_URL,
+    );
+    expect(toastError).not.toHaveBeenCalled();
     expectNoNavigation();
   });
 
-  it("H18: an openOnWeb the opener rejects reaches toastError once", async () => {
+  it("H18: an openOnWeb the opener rejects raises the link failure once", async () => {
     const failure = new Error("no browser");
     opened.mockRejectedValueOnce(failure);
     const h = renderOpen();
     act(() => h.result.current.openOnWeb(WIDGETS_ISSUE));
     await advance(0);
     expect(opened).toHaveBeenCalledWith(WIDGETS_ISSUE_URL);
-    expect(toastError).toHaveBeenCalledTimes(1);
-    expect(toastError).toHaveBeenCalledWith(failure);
+    expect(toastOpenLinkFailed).toHaveBeenCalledTimes(1);
+    expect(toastOpenLinkFailed).toHaveBeenCalledWith(
+      failure,
+      WIDGETS_ISSUE_URL,
+    );
+    expect(toastError).not.toHaveBeenCalled();
     expectNoNavigation();
   });
 

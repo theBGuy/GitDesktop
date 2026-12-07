@@ -4,7 +4,6 @@ import {
   CheckCircleIcon,
   DotsThreeIcon,
 } from "@phosphor-icons/react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -108,6 +107,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { useConfirm } from "@/lib/stores/confirm";
 import { refuseIfSwitched } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
@@ -897,7 +897,7 @@ export function DiscussionView({
           <Button
             variant="outline"
             size="xs"
-            onClick={() => openUrl(d.url)}
+            onClick={() => openExternalUrl(d.url)}
             title="Open this discussion on GitHub"
             className="cursor-pointer"
           >
@@ -923,11 +923,11 @@ export function DiscussionView({
               )}
               {/* Pin and transfer aren't in GitHub's public API (GraphQL or
                   CLI) — open the discussion on GitHub where the web UI has them. */}
-              <DropdownMenuItem onClick={() => openUrl(d.url)}>
+              <DropdownMenuItem onClick={() => openExternalUrl(d.url)}>
                 <ArrowSquareOutIcon data-icon="inline-start" />
                 Pin on GitHub…
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => openUrl(d.url)}>
+              <DropdownMenuItem onClick={() => openExternalUrl(d.url)}>
                 <ArrowSquareOutIcon data-icon="inline-start" />
                 Transfer on GitHub…
               </DropdownMenuItem>
