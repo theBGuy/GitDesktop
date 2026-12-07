@@ -537,7 +537,7 @@ pub(crate) fn canonical_wt_path(p: &str) -> String {
 ///
 /// The UNC prefix matches case-insensitively, as Windows parses it: the
 /// canonicalize-failed fallback passes a caller's own spelling through here.
-fn strip_verbatim(resolved: &str) -> String {
+pub(crate) fn strip_verbatim(resolved: &str) -> String {
     const VERBATIM_UNC: &str = r"\\?\UNC\";
     let is_unc = resolved
         .get(..VERBATIM_UNC.len())
@@ -1021,11 +1021,27 @@ fn parse_worktree_dirs(text: &str) -> Option<WorktreeDirs> {
 /// The worktree path git records for a linked worktree (the one it removes), read from
 /// `<admin>/gitdir` the way `get_linked_worktree` (worktree.c, v2.51.1) does: trailing
 /// whitespace trimmed, one `/.git` suffix stripped, a relative path resolved against the
-/// admin dir. `None` when the file can't be read, names nothing, or names a relative
-/// path that doesn't resolve to an existing one (git, which resolves it forgivingly,
-/// may still list that worktree).
+/// admin dir. `None` when the opened handle isn't a regular file or can't be read, names
+/// nothing, or names a relative path that doesn't resolve to an existing one (git, which
+/// resolves it forgivingly, may still list that worktree), or for a FIFO record, where git
+/// can block waiting for a writer. Unix opens with `O_NONBLOCK`, as [`read_lock_file`]
+/// does: no git timeout covers this read, and a FIFO's open otherwise waits for a writer.
 pub(crate) fn registered_path(admin: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(admin.join("gitdir")).ok()?;
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags: libc::c_int = libc::O_NONBLOCK;
+        options.custom_flags(flags);
+    }
+    let mut file = options.open(admin.join("gitdir")).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
     let recorded = registered_path_text(&text)?;
     if git_path_is_absolute(recorded) {
         return Some(recorded.to_string());
@@ -7151,6 +7167,49 @@ detached
         assert_eq!(registered_path_text("C:/w/.git/.git\n"), Some("C:/w/.git"));
         assert_eq!(registered_path_text(" \n"), None);
         assert_eq!(registered_path_text("/.git\n"), None);
+    }
+
+    /// A `gitdir` FIFO reads as no record rather than blocking the caller, with no
+    /// writer and with a complete record already buffered in it.
+    #[cfg(unix)]
+    #[test]
+    fn registered_path_skips_a_fifo_record() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let non_blocking = |read: bool| {
+            let mut options = std::fs::OpenOptions::new();
+            options
+                .read(read)
+                .write(!read)
+                .custom_flags(libc::O_NONBLOCK);
+            options
+        };
+        // On a timeout the reader thread is left behind, never joined: a regression
+        // fails here instead of hanging the suite.
+        let read_within = |admin: &Path| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = admin.to_path_buf();
+            std::thread::spawn(move || tx.send(registered_path(&path)));
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+        };
+        let admin = tempfile::tempdir().expect("temp dir");
+        let record = admin.path().join("gitdir");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&record)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo: {made}");
+        assert_eq!(read_within(admin.path()), Ok(None), "no writer");
+
+        // A held read end keeps the written bytes buffered after the writer closes, so
+        // only the regular-file check stops a parse of `/wt`.
+        let _held = non_blocking(true).open(&record).expect("open the read end");
+        let mut writer = non_blocking(false)
+            .open(&record)
+            .expect("open the write end");
+        writer.write_all(b"/wt/.git\n").expect("buffer a record");
+        drop(writer);
+        assert_eq!(read_within(admin.path()), Ok(None), "a buffered record");
     }
 
     #[test]

@@ -346,9 +346,10 @@ mod child_repo {
     struct LinkedAdmin {
         /// The repo's common dir, as git printed it.
         common: String,
-        /// The worktree path git lists for the admin dir, when its `gitdir` record names
-        /// the folder; `None` when the folder resolved through `core.worktree` (arm (b))
-        /// instead, so the registration isn't confirmed as the folder's.
+        /// The worktree path the admin dir's `gitdir` record names (an absolute record as
+        /// written, a relative one resolved and canonicalized), when that is the folder;
+        /// `None` when the folder resolved through `core.worktree` (arm (b)) instead, so
+        /// the registration isn't confirmed as the folder's.
         listed: Option<String>,
     }
 
@@ -650,7 +651,7 @@ mod child_repo {
 
     /// Whether a linked worktree's admin dir no longer exists (an lstat; a read failure is
     /// not "gone").
-    fn admin_gone(git_dir: &str) -> bool {
+    pub(super) fn admin_gone(git_dir: &str) -> bool {
         matches!(
             std::fs::symlink_metadata(git_dir),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
@@ -1469,7 +1470,7 @@ mod tests {
     }
 
     /// Whether this git writes relative worktree paths on request: 2.48 and later.
-    async fn git_writes_relative_worktrees(cwd: &str) -> bool {
+    pub(super) async fn git_writes_relative_worktrees(cwd: &str) -> bool {
         let version = git(cwd, &["version"]).await;
         let mut parts = version.trim().trim_start_matches("git version ").split('.');
         let mut next = || parts.next().and_then(|part| part.parse::<u32>().ok());
@@ -3134,6 +3135,29 @@ mod tests {
         assert_eq!(
             child_repo::linked_removal_result(Ok(removed), false),
             Ok(())
+        );
+        // The verdict's input reads the real directory.
+        let admin = tempfile::tempdir().unwrap();
+        let path = admin.path().to_string_lossy().into_owned();
+        assert!(!child_repo::admin_gone(&path));
+        std::fs::remove_dir(admin.path()).unwrap();
+        assert!(child_repo::admin_gone(&path));
+    }
+
+    /// The removal reads the admin dir after git fails: one already gone, its checkout
+    /// still in place, reports the data deleted although git refuses the path.
+    #[tokio::test]
+    async fn a_linked_removal_whose_admin_dir_is_gone_reports_it_deleted() {
+        let (dir, host, _dep) = host_with_submodule("linked-admin-gone").await;
+        let (wt, folder, admin) = paired_layout(dir.path(), &host, "wt", false).await;
+        let child = ChildRepo::resolve(&wt, Path::new(&folder)).await.unwrap();
+        std::fs::remove_dir_all(&admin).unwrap();
+        let timeout = crate::git::runner::WORKTREE_OP_TIMEOUT;
+        let removed = child.remove_linked_worktree(false, timeout).await;
+        assert_eq!(removed, Some(Ok(())));
+        assert!(
+            Path::new(&folder).join(".git").is_file(),
+            "git refused the path"
         );
     }
 
