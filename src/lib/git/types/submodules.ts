@@ -26,8 +26,9 @@ export interface SubmoduleRemoveOutcome {
    *  first. The clause completes "Git couldn't read <path>: <clause>". */
   refusedUnreadable: string | null;
   moduleDataDeleted: boolean;
-  /** Deleting the cached `.git/modules` data failed; the removal itself is still
-   *  staged, so this is a disclosure rather than an error. */
+  /** Why the requested data deletion didn't happen: the data stays, or the backend
+   *  couldn't tell where it is. The removal itself is still staged, so this is a
+   *  disclosure rather than an error. */
   moduleDataError: string | null;
 }
 

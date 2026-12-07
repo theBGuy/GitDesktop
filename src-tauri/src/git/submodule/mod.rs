@@ -508,7 +508,7 @@ mod child_repo {
             argv.extend(["--", listed]);
             // The module repo as cwd: the folder is what this deletes.
             let run = run_git_raw(Some(&linked.common), &argv, timeout).await;
-            Some(linked_removal_result(run, admin_gone(&self.git_dir)))
+            Some(linked_removal_result(run, path_gone(&self.git_dir)))
         }
 
         /// The folder as the parent joined it: a lock key, a credential lookup's cwd,
@@ -649,11 +649,11 @@ mod child_repo {
         }
     }
 
-    /// Whether a linked worktree's admin dir no longer exists (an lstat; a read failure is
-    /// not "gone").
-    pub(super) fn admin_gone(git_dir: &str) -> bool {
+    /// Whether nothing is at `path`, such as a removed admin dir or module repo (an lstat;
+    /// a read failure is not "gone").
+    pub(super) fn path_gone(path: impl AsRef<Path>) -> bool {
         matches!(
-            std::fs::symlink_metadata(git_dir),
+            std::fs::symlink_metadata(path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
         )
     }
@@ -1968,7 +1968,8 @@ mod tests {
             "crate::forge::credential_config_for_remote",
             "PathBuf::from",
         ];
-        const STRING_RECEIVERS: [&str; 2] = ["scratch", "file_name()"];
+        // `kept` is a path Remove names in its report, never a cwd.
+        const STRING_RECEIVERS: [&str; 3] = ["scratch", "file_name()", "kept"];
         for (at, _) in outside.match_indices(".folder()") {
             let callee = enclosing_callee(&outside[..at]);
             if !callee.is_some_and(|callee| FOLDER_SINKS.contains(&callee)) {
@@ -3139,9 +3140,9 @@ mod tests {
         // The verdict's input reads the real directory.
         let admin = tempfile::tempdir().unwrap();
         let path = admin.path().to_string_lossy().into_owned();
-        assert!(!child_repo::admin_gone(&path));
+        assert!(!child_repo::path_gone(&path));
         std::fs::remove_dir(admin.path()).unwrap();
-        assert!(child_repo::admin_gone(&path));
+        assert!(child_repo::path_gone(&path));
     }
 
     /// The removal reads the admin dir after git fails: one already gone, its checkout

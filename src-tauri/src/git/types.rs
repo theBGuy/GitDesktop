@@ -412,7 +412,8 @@ pub struct SubmoduleRemoveOutcome {
     /// no trailing period.
     pub refused_unreadable: Option<String>,
     pub module_data_deleted: bool,
-    /// Deletion was requested and failed; the removal itself is still staged.
+    /// Why a requested deletion didn't happen: the data stays, or Remove couldn't tell
+    /// where it is. The removal itself is still staged.
     pub module_data_error: Option<String>,
 }
 
