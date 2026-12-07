@@ -76,6 +76,10 @@ import {
   offlinePendingMessage,
   refreshFailed,
 } from "@/features/conversations/remote-section-state";
+import {
+  newTabAddBusy,
+  useNewTabAddBusy,
+} from "@/features/repo-tabs/use-tab-open";
 import { ForgeNotReady } from "@/features/repository/ForgeNotReady";
 import { announceApp } from "@/lib/app-announce";
 import { clipTitleFromText } from "@/lib/clip-title";
@@ -616,11 +620,12 @@ const REORDER_CHORDS: Partial<Record<string, ReorderDirection>> = {
 /** Every key the board, the table and the roadmap answer with Alt held. The
  *  chords that use them are matched first: {@link REORDER_CHORDS} everywhere, and
  *  {@link SHIFT_CHORDS} on any roadmap item row (shifting on its lane, saying why
- *  not on its title). Next, on a board card or a table row, the user's Go back or
- *  Go forward chord passes through to the window listener. Any other Alt press on
- *  these keys, and every one on a roadmap row, is swallowed rather than falling
- *  through to the cursor-and-selection arm, which would answer one keystroke with
- *  two unrelated actions. */
+ *  not on its title). Next, a navigation chord (Go back, Go forward, Next and
+ *  Previous repository tab, as bound) passes through to the window listener,
+ *  from a roadmap row too unless it is one of the date chords. Any other Alt
+ *  press on these keys is swallowed rather than falling through to the
+ *  cursor-and-selection arm, which would answer one keystroke with two
+ *  unrelated actions. */
 const ALT_SWALLOWED_KEYS: ReadonlySet<string> = new Set([
   "ArrowUp",
   "ArrowDown",
@@ -2000,12 +2005,15 @@ export function ProjectsBoardPanel({
     canRead && projectId !== null,
   );
 
-  // The user's Go back and Go forward chords, which a board card and a table row
-  // let through after their own chords (a null binding matches nothing).
+  // The user's Go back, Go forward and repository tab chords, which a board card
+  // and a table row let through after their own chords (a null binding matches
+  // nothing).
   const navBindings = useEffectiveBindings();
   const isNavChord = (chord: string) =>
     chord === navBindings.get("go-back") ||
-    chord === navBindings.get("go-forward");
+    chord === navBindings.get("go-forward") ||
+    chord === navBindings.get("next-repo-tab") ||
+    chord === navBindings.get("previous-repo-tab");
 
   // The card an in-app open left the tab from, so Back returns to it rather than
   // to the cursor. Set only by an open whose tab change follows at once, spent by
@@ -2156,9 +2164,10 @@ export function ProjectsBoardPanel({
       return;
     }
     if (e.altKey && ALT_SWALLOWED_KEYS.has(e.key)) {
-      // A table row, group header included, owns no other Alt chord, so a nav
-      // chord passes; a roadmap row keeps the whole family for its dates.
-      if (roadmapView === null && chord !== null && isNavChord(chord)) return;
+      // A row, group header included, owns no other Alt chord, so a nav chord
+      // passes, on a roadmap too; a roadmap's date chord still stops on a group
+      // header here, since it has no dates to shift.
+      if (shift === undefined && chord !== null && isNavChord(chord)) return;
       e.preventDefault();
       return;
     }
@@ -2291,9 +2300,9 @@ export function ProjectsBoardPanel({
       reorderCard(from, direction);
       return;
     }
-    // The user's Go back or Go forward chord passes to the window listener, ahead
-    // of the swallow and of the switch below, which tests `e.key` alone and would
-    // take Ctrl or Cmd with an arrow as a plain move.
+    // A nav chord (as `isNavChord` defines them) passes to the window listener,
+    // ahead of the swallow and of the switch below, which tests `e.key` alone and
+    // would take Ctrl or Cmd with an arrow as a plain move.
     if (chord !== null && hasChordModifier(e) && isNavChord(chord)) return;
     // Any other Alt-modified key the board owns is swallowed: Alt+Shift+Arrow
     // would otherwise fall to the switch below and both move the cursor and extend
@@ -2568,6 +2577,13 @@ export function ProjectsBoardPanel({
   // `onOpenChangeComplete(false)` — a focus claim raised any earlier is undone by
   // the return.
   const [menuBusy, setMenuBusy] = useState(false);
+  // The menu's open state alone, falling as its close starts: the new-tab row
+  // holds only while it is open, so a closing menu keeps the label clicked.
+  const [menuOpen, setMenuOpen] = useState(false);
+  const newTabBusy = useNewTabAddBusy();
+  // The card a middle press went down on, with no other button held: a press
+  // that cancels a mouse drag has the left button down and is never kept.
+  const middlePressRef = useRef<string | null>(null);
   // The itemId the cursor is chasing through a move, and the last place it was
   // chased to. Two landings per move at most — the optimistic patch, then a
   // rollback if the write fails — and the stamp is what keeps a settle from
@@ -3969,6 +3985,21 @@ export function ProjectsBoardPanel({
     // Ahead of the button test, which a mac Ctrl-click can pass: WebKit may report
     // it as the PRIMARY button. Nothing below may touch the selection for it.
     if (isMacSecondaryClick(e, isMac)) return;
+    // Over a card only: a middle press anywhere else on the board still starts
+    // the webview's autoscroll.
+    if (e.button === 1) {
+      middlePressRef.current = null;
+      const card =
+        e.target instanceof Element
+          ? e.target.closest("[data-card-index]")
+          : null;
+      if (card === null) return;
+      e.preventDefault();
+      const at = cardAt(card);
+      if (e.buttons === 4 && at !== null)
+        middlePressRef.current = columns[at.col]?.items[at.idx]?.itemId ?? null;
+      return;
+    }
     if (e.button !== 0) return;
     const mods = selectionMods(e, isMac);
     const el = e.target instanceof Element ? e.target : null;
@@ -4006,6 +4037,25 @@ export function ProjectsBoardPanel({
     if (mods.range) selectRange(item.itemId, prePressCardRef.current);
     else selectToggle(item.itemId);
     el?.closest<HTMLElement>(focusableSelector)?.focus();
+  }
+
+  /** A board card's middle-click does what its menu's "Open in new tab" does,
+   *  and only where the menu offers it and no tab add holds it. */
+  function handleCardAuxClick(e: MouseEvent) {
+    if (e.button !== 1) return;
+    const pressed = middlePressRef.current;
+    middlePressRef.current = null;
+    if (pressed === null) return;
+    const card =
+      e.target instanceof Element
+        ? e.target.closest("[data-card-index]")
+        : null;
+    const at = card === null ? null : cardAt(card);
+    const item = at === null ? undefined : columns[at.col]?.items[at.idx];
+    if (item === undefined || item.itemId !== pressed) return;
+    if (openRowLabels(item, cardOpenCtx)?.secondary == null) return;
+    if (newTabAddBusy()) return;
+    openItem(item, { newTab: true });
   }
 
   /** The other half of the modified-press intercept. Stopping mousedown leaves the
@@ -5459,6 +5509,7 @@ export function ProjectsBoardPanel({
             details.cancel();
             return;
           }
+          setMenuOpen(open);
           if (open) {
             // The one gate both menu routes share, which is why the
             // collapse lives here rather than on a pointer handler: a touch
@@ -5503,6 +5554,13 @@ export function ProjectsBoardPanel({
             }
             reorderHeldReason={reorderHeldReason}
             reorderPlans={reorderPlans}
+            newTab={{
+              held: menuOpen && newTabBusy,
+              run: () => {
+                if (menuTarget !== null)
+                  openItem(menuTarget.item, { newTab: true });
+              },
+            }}
             actions={{
               open: () => {
                 if (menuTarget !== null) openItem(menuTarget.item);
@@ -5869,6 +5927,7 @@ export function ProjectsBoardPanel({
                 onKeyDown={onBoardKeyDown}
                 onPointerDownCapture={handleCardPointerDown}
                 onMouseDownCapture={handleCardMouseDown}
+                onAuxClick={handleCardAuxClick}
                 onClickCapture={handleCardClickCapture}
                 onContextMenuCapture={handleCardContextMenu}
               />,

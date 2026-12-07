@@ -12,6 +12,10 @@ import {
   type BulkMenuState,
 } from "@/features/projects/BoardCardMenu";
 import { openRowLabels } from "@/features/projects/card-destination";
+import {
+  OPEN_IN_NEW_TAB,
+  OPEN_IN_NEW_TAB_HELD,
+} from "@/features/repo-tabs/strings";
 import type { BoardItem } from "@/lib/git/types";
 
 const ITEM: BoardItem = {
@@ -209,6 +213,157 @@ describe("the card menu's Open rows", () => {
       within(menu).getByRole("menuitem", { name: "Open on GitHub" }),
     );
     expect(actions.openOnWeb).toHaveBeenCalledTimes(1);
+  });
+});
+
+async function openMenuWithNewTab(
+  openRows: { primary: string; secondary: string | null } | null,
+  newTab: { held: boolean; run: () => void } | undefined,
+  item: BoardItem = ITEM,
+) {
+  const actions = actionSpies();
+  const user = userEvent.setup();
+  render(
+    <ContextMenu>
+      <ContextMenuTrigger>
+        <div data-testid="card">card</div>
+      </ContextMenuTrigger>
+      <ContextMenuContent>
+        <BoardCardMenuItems
+          target={{ item, valueColumnId: "c1" }}
+          noun="card"
+          bulk={null}
+          columns={[]}
+          openRows={openRows}
+          heldReason={undefined}
+          actionHeldReason={undefined}
+          editHeldReason={undefined}
+          reorderHeldReason={undefined}
+          reorderPlans={NOOP_PLANS}
+          canPeek
+          actions={actions}
+          newTab={newTab}
+        />
+      </ContextMenuContent>
+    </ContextMenu>,
+  );
+  await user.pointer({
+    keys: "[MouseRight]",
+    target: screen.getByTestId("card"),
+  });
+  const menu = await screen.findByRole("menu");
+  return { user, menu, actions };
+}
+
+describe("the card menu's Open in new tab row", () => {
+  const LOCAL_ROWS = { primary: "Open in harbor", secondary: "Open on GitHub" };
+
+  it("draws it first, above the Open rows, when the card opens inside the app", async () => {
+    const { menu } = await openMenuWithNewTab(LOCAL_ROWS, {
+      held: false,
+      run: vi.fn(),
+    });
+    expect(rowsAboveSeparator(menu)).toEqual([
+      OPEN_IN_NEW_TAB,
+      "Open in harbor",
+      "Open on GitHub",
+    ]);
+  });
+
+  it("draws none when the card's one row is the web row", async () => {
+    const { menu } = await openMenuWithNewTab(
+      { primary: "Open on GitHub", secondary: null },
+      { held: false, run: vi.fn() },
+    );
+    expect(rowsAboveSeparator(menu)).toEqual(["Open on GitHub"]);
+  });
+
+  // The open repository is the issue card's own, so only the content kind
+  // keeps a card's rows from opening inside the app.
+  const HERE_CTX = {
+    repoSlug: "o/r",
+    otherSide: null,
+    forgeHost: "github.com",
+    recents: [],
+    upstreamOf: () => undefined,
+    forgeAuthority: null,
+  };
+
+  it("the issue card under the same context draws it", async () => {
+    const rows = openRowLabels(ITEM, HERE_CTX);
+    expect(rows?.secondary).not.toBeNull();
+    const { menu } = await openMenuWithNewTab(rows, {
+      held: false,
+      run: vi.fn(),
+    });
+    expect(labels(menu)).toContain(OPEN_IN_NEW_TAB);
+  });
+
+  it.each([
+    [
+      "draft",
+      {
+        kind: "draft",
+        id: "DI_1",
+        title: "A note",
+        body: "",
+        assignees: [],
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      },
+    ],
+    ["redacted", { kind: "redacted" }],
+  ] satisfies [string, BoardItem["content"]][])(
+    "draws none for a %s card",
+    async (_kind, content) => {
+      const card = { ...ITEM, content };
+      const rows = openRowLabels(card, HERE_CTX);
+      expect(rows).toBeNull();
+      const { menu } = await openMenuWithNewTab(
+        rows,
+        { held: false, run: vi.fn() },
+        card,
+      );
+      expect(labels(menu)).not.toContain(OPEN_IN_NEW_TAB);
+      expect(labels(menu)).not.toContain("Open on GitHub");
+    },
+  );
+
+  it("draws none with the prop absent", async () => {
+    const { menu } = await openMenuWithNewTab(LOCAL_ROWS, undefined);
+    expect(rowsAboveSeparator(menu)).toEqual([
+      "Open in harbor",
+      "Open on GitHub",
+    ]);
+  });
+
+  it("runs the prop's own action alone", async () => {
+    const run = vi.fn();
+    const { user, menu, actions } = await openMenuWithNewTab(LOCAL_ROWS, {
+      held: false,
+      run,
+    });
+    await user.click(
+      within(menu).getByRole("menuitem", { name: OPEN_IN_NEW_TAB }),
+    );
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(actions.open).not.toHaveBeenCalled();
+    expect(actions.openOnWeb).not.toHaveBeenCalled();
+  });
+
+  it("holds with its reason on the label while a tab add runs", async () => {
+    const run = vi.fn();
+    const { user, menu } = await openMenuWithNewTab(LOCAL_ROWS, {
+      held: true,
+      run,
+    });
+    const row = within(menu).getByRole("menuitem", {
+      name: OPEN_IN_NEW_TAB_HELD,
+    });
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    expect(rowsAboveSeparator(menu)[0]).toBe(OPEN_IN_NEW_TAB_HELD);
+    await user.click(row);
+    expect(run).not.toHaveBeenCalled();
   });
 });
 

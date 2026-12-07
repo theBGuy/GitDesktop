@@ -25,6 +25,12 @@ import {
   type WorktreeRemoveRefusal,
 } from "@/lib/git/worktree";
 import { isWindows } from "@/lib/hotkeys/binding";
+import {
+  closeRepoTab,
+  closeRepoTabAt,
+  type RepoTabEntry,
+  type TabSaveFailure,
+} from "@/lib/repo-tabs/store";
 import type { TaskDef } from "@/lib/scripts/types";
 import type { RecentRepo } from "@/lib/settings/api";
 import {
@@ -32,11 +38,15 @@ import {
   taskFolderKey,
   useTaskRunStore,
 } from "@/lib/stores/taskRun";
+import { useUiStore } from "@/lib/stores/ui";
 import { forgetSpy, releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
 const h = vi.hoisted(() => ({
   removeRecent: null as null | ((path: string) => Promise<unknown>),
+  tabs: [] as RepoTabEntry[],
+  // Whether the tab list was read; the fixture's tabs stand for a read list.
+  read: true,
   // The removal's refusal read: nothing certain unless a case says so.
   refusal: vi.fn(
     async (
@@ -96,6 +106,15 @@ vi.mock("@/lib/settings/queries", async (importOriginal) => ({
   useRemoveRecentRepo: () => ({
     mutateAsync: (path: string) => h.removeRecent?.(path),
   }),
+}));
+// The tab list a removal reads, and the store's close; every other export
+// stays real, since the UI store's subscribers listen for tab changes.
+vi.mock("@/lib/repo-tabs/store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/repo-tabs/store")>()),
+  getRepoTabs: vi.fn(() => h.tabs),
+  repoTabsRead: vi.fn(() => h.read),
+  closeRepoTab: vi.fn(async () => null),
+  closeRepoTabAt: vi.fn(async (): Promise<TabSaveFailure> => null),
 }));
 vi.mock("sonner", () => ({
   toast: {
@@ -222,6 +241,10 @@ beforeEach(() => {
   vi.mocked(releaseFolder).mockImplementation(async (f) => releaseHandle(f));
   forgetSpy.mockImplementation(async () => undefined);
   h.removeRecent = async () => undefined;
+  h.tabs = [];
+  vi.mocked(closeRepoTab).mockClear();
+  vi.mocked(closeRepoTabAt).mockClear();
+  h.read = true;
 });
 
 afterEach(() => {
@@ -536,5 +559,280 @@ describe("RemoveRepoDialog stops tasks only on a move to the trash", () => {
     expect(releaseFolder).not.toHaveBeenCalled();
     expect(deleteRepoFolder).not.toHaveBeenCalled();
     expect(forgetSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("RemoveRepoDialog closes the removed repository's tab", () => {
+  const TAB: RepoTabEntry = {
+    identity: "C:/repo/.git",
+    path: REPO,
+    name: "repo",
+  };
+  const OTHER: RepoTabEntry = {
+    identity: "C:/other/.git",
+    path: "C:/other",
+    name: "other",
+  };
+  const MAIN_TAB: RepoTabEntry = {
+    identity: "C:/repo-main/.git",
+    path: MAIN,
+    name: "repo-main",
+  };
+  const worktreeRow: RecentRepo = {
+    path: WT,
+    name: "feat",
+    lastOpenedAt: "2026-12-01T00:00:00Z",
+  };
+  const renderRemove = (repo = recent, onClose = () => undefined) =>
+    renderWithClient(<RemoveRepoDialog repo={repo} onClose={onClose} />);
+  const clickRemove = (user: ReturnType<typeof userEvent.setup>) =>
+    user.click(screen.getByRole("button", { name: "Remove" }));
+  const tickTrash = (user: ReturnType<typeof userEvent.setup>) =>
+    user.click(screen.getByRole("checkbox"));
+  // The request settled once its finally re-enabled the button.
+  const settled = () =>
+    waitFor(() =>
+      expect(screen.getByRole("button", { name: "Remove" })).toBeEnabled(),
+    );
+  const deferWrite = () => {
+    const write = deferred<void>();
+    const calls = vi.fn((_path: string) => write.promise);
+    h.removeRecent = calls;
+    return { write, calls };
+  };
+
+  afterEach(() => {
+    useUiStore.setState(useUiStore.getInitialState(), true);
+  });
+
+  it("closes the tab once, only after the recents write resolved", async () => {
+    const user = userEvent.setup();
+    h.tabs = [OTHER, TAB];
+    const { write, calls } = deferWrite();
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await clickRemove(user);
+    await waitFor(() => expect(calls).toHaveBeenCalledWith(REPO));
+    expect(closeRepoTab).not.toHaveBeenCalled();
+    write.resolve();
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(closeRepoTab).toHaveBeenCalledExactlyOnceWith("C:/repo/.git");
+  });
+
+  it("matches the tab's folder in another case and separator", async () => {
+    const user = userEvent.setup();
+    h.tabs = [{ ...TAB, path: "c:\\REPO" }];
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await clickRemove(user);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(closeRepoTab).toHaveBeenCalledExactlyOnceWith("C:/repo/.git");
+  });
+
+  it("closes the tab after a move to the trash landed", async () => {
+    const user = userEvent.setup();
+    h.tabs = [TAB];
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await tickTrash(user);
+    await clickRemove(user);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(deleteRepoFolder).toHaveBeenCalledWith(REPO);
+    expect(closeRepoTab).toHaveBeenCalledExactlyOnceWith("C:/repo/.git");
+  });
+
+  it("closes no tab when none shows the removed folder", async () => {
+    const user = userEvent.setup();
+    h.tabs = [OTHER];
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await clickRemove(user);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(closeRepoTab).not.toHaveBeenCalled();
+  });
+
+  it("keeps the repository's tab when a linked worktree's row is removed", async () => {
+    const user = userEvent.setup();
+    h.tabs = [MAIN_TAB];
+    const onClose = vi.fn();
+    renderRemove(worktreeRow, onClose);
+    await clickRemove(user);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(closeRepoTab).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["the recents write rejects", false, false],
+    ["the move to the trash fails", true, true],
+    ["the recents write rejects after the trash", true, false],
+  ])("closes no tab when %s", async (_name, trash, trashFails) => {
+    const user = userEvent.setup();
+    h.tabs = [TAB];
+    if (trashFails) {
+      vi.mocked(deleteRepoFolder).mockRejectedValueOnce(
+        new Error("The folder is in use"),
+      );
+    } else {
+      h.removeRecent = async () => {
+        throw new Error("Couldn't save settings");
+      };
+    }
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    if (trash) await tickTrash(user);
+    await clickRemove(user);
+    await settled();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(closeRepoTab).not.toHaveBeenCalled();
+  });
+
+  it("closes no tab when the release rejects", async () => {
+    const user = userEvent.setup();
+    h.tabs = [TAB];
+    const calls = vi.fn(async (_path: string) => undefined);
+    h.removeRecent = calls;
+    vi.mocked(releaseFolder).mockRejectedValueOnce(
+      new Error("Couldn't stop the task"),
+    );
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await tickTrash(user);
+    await clickRemove(user);
+    await settled();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(deleteRepoFolder).not.toHaveBeenCalled();
+    expect(calls).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(closeRepoTab).not.toHaveBeenCalled();
+  });
+
+  it("closes the on-screen repository and its tab", async () => {
+    const user = userEvent.setup();
+    useUiStore.setState({ repoPath: REPO, repoName: "repo" });
+    h.tabs = [TAB];
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await clickRemove(user);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(useUiStore.getState().repoPath).toBeNull();
+    expect(closeRepoTab).toHaveBeenCalledExactlyOnceWith("C:/repo/.git");
+  });
+
+  it("still closes the tab when the dialog unmounts before the write settles", async () => {
+    const user = userEvent.setup();
+    useUiStore.setState({ repoPath: REPO, repoName: "repo" });
+    h.tabs = [TAB];
+    const { write, calls } = deferWrite();
+    const { unmount } = renderRemove();
+    await clickRemove(user);
+    await waitFor(() => expect(calls).toHaveBeenCalledWith(REPO));
+    unmount();
+    write.resolve();
+    await waitFor(() =>
+      expect(closeRepoTab).toHaveBeenCalledExactlyOnceWith("C:/repo/.git"),
+    );
+  });
+
+  it.each([
+    ["re-pointed to another repository", [OTHER]],
+    ["closed", []],
+    [
+      "re-homed to another folder",
+      [{ ...TAB, path: "C:/moved", name: "moved" }],
+    ],
+  ])(
+    "closes no tab that was %s during the write",
+    async (_name, after: RepoTabEntry[]) => {
+      const user = userEvent.setup();
+      h.tabs = [TAB];
+      const { write, calls } = deferWrite();
+      const onClose = vi.fn();
+      renderRemove(recent, onClose);
+      await clickRemove(user);
+      await waitFor(() => expect(calls).toHaveBeenCalledWith(REPO));
+      h.tabs = after;
+      write.resolve();
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+      expect(closeRepoTab).not.toHaveBeenCalled();
+    },
+  );
+
+  it("closes no tab healed to another identity at the same folder during the write", async () => {
+    const user = userEvent.setup();
+    h.tabs = [TAB];
+    const { write, calls } = deferWrite();
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await clickRemove(user);
+    await waitFor(() => expect(calls).toHaveBeenCalledWith(REPO));
+    h.tabs = [{ ...TAB, identity: "C:/healed/.git" }];
+    write.resolve();
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(closeRepoTab).not.toHaveBeenCalled();
+  });
+
+  it("closes no tab the repository gained during the write", async () => {
+    const user = userEvent.setup();
+    const { write, calls } = deferWrite();
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await clickRemove(user);
+    await waitFor(() => expect(calls).toHaveBeenCalledWith(REPO));
+    h.tabs = [TAB];
+    write.resolve();
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(closeRepoTab).not.toHaveBeenCalled();
+  });
+  it("Remove... before the tab list was read queues a close by folder", async () => {
+    const user = userEvent.setup();
+    h.read = false;
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await clickRemove(user);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(closeRepoTabAt).toHaveBeenCalledWith(REPO);
+    expect(closeRepoTabAt).toHaveBeenCalledTimes(1);
+    expect(closeRepoTab).not.toHaveBeenCalled();
+  });
+
+  it("a failed save of the queued close shows no notice", async () => {
+    const user = userEvent.setup();
+    h.read = false;
+    const error = new Error("Couldn't save the tab list");
+    vi.mocked(closeRepoTabAt).mockResolvedValueOnce({ error });
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await clickRemove(user);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(closeRepoTabAt).toHaveBeenCalledWith(REPO);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("a failed removal before the tab list was read queues nothing", async () => {
+    const user = userEvent.setup();
+    h.read = false;
+    h.removeRecent = async () => {
+      throw new Error("Couldn't save settings");
+    };
+    renderRemove();
+    await clickRemove(user);
+    await settled();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(closeRepoTabAt).not.toHaveBeenCalled();
+  });
+
+  it("a pinned tab closes by its identity, never by folder", async () => {
+    const user = userEvent.setup();
+    h.tabs = [TAB];
+    // Unread too, so only the pin keeps the close by folder from queuing.
+    h.read = false;
+    const onClose = vi.fn();
+    renderRemove(recent, onClose);
+    await clickRemove(user);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(closeRepoTab).toHaveBeenCalledExactlyOnceWith("C:/repo/.git");
+    expect(closeRepoTabAt).not.toHaveBeenCalled();
   });
 });

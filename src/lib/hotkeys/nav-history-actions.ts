@@ -1,5 +1,5 @@
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { validateRepo } from "@/lib/git/api";
 import { normPath } from "@/lib/git/path";
@@ -8,12 +8,14 @@ import {
   cachedLensGone,
   cachedLensVerdict,
 } from "@/lib/repo-lens/queries";
+import { onRepoTabsChange } from "@/lib/repo-tabs/store";
 import {
-  canGoBack,
-  canGoForward,
+  canReachBack,
+  canReachForward,
   type NavRestoreOptions,
   type NavSegmentTarget,
   type NavTargetCheck,
+  registerNavLensHooks,
   registerNavLensReader,
 } from "@/lib/stores/nav-history";
 import { repoNameFromPath } from "@/lib/stores/notifications";
@@ -40,6 +42,15 @@ const DROPPED_TARGET_COPY: Record<
   "gone" | "refused",
   Record<-1 | 1, (name: string) => string>
 > = { gone: DEAD_TARGET_COPY, refused: REFUSED_TARGET_COPY };
+
+/** The toast for a press that learned only at its settle that the stop's repository
+ *  has its own tab: nothing changed, and the next press passes over it. */
+const PAST_OWN_TAB_COPY: Record<-1 | 1, (name: string) => string> = {
+  "-1": (name) =>
+    `Can't go back to ${name} in this tab. It has its own tab. Press again to go past it.`,
+  1: (name) =>
+    `Can't go forward to ${name} in this tab. It has its own tab. Press again to go past it.`,
+};
 
 /** The toast for a press whose check answered "unknown", in either direction. */
 const UNCHECKED_TARGET_COPY = (name: string) =>
@@ -118,11 +129,81 @@ function restoreOptions(queryClient: QueryClient): NavRestoreOptions {
     onDead: (target, delta, reason) => {
       toast.error(DROPPED_TARGET_COPY[reason][delta](targetName(target)));
     },
+    // These two settle with no store write, yet the press's lookup may have taught the
+    // tab memo that the stop has its own tab; the dead arm's drop writes the store.
     onUnchecked: (target) => {
       toast.error(UNCHECKED_TARGET_COPY(targetName(target)));
+      refreshNavReach();
+    },
+    onOwnTab: (target, delta) => {
+      toast(PAST_OWN_TAB_COPY[delta](targetName(target)));
+      refreshNavReach();
     },
     lensGone: (repoPath, lens) => cachedLensGone(queryClient, repoPath, lens),
   };
+}
+
+/** Whether one press in each direction would move. */
+export interface NavReach {
+  back: boolean;
+  forward: boolean;
+}
+
+// Cached and recomputed in one subscription over the ui store and the tab list (a
+// tab opened or closed elsewhere changes what the walk passes over), so React hears
+// only a changed answer. Render asks the tab probe, whose read can write the tab
+// store's memo, only for the first snapshot read after the last unsubscribe (a first
+// mount); every later answer comes from the subscription.
+let reach: NavReach | null = null;
+const reachListeners = new Set<() => void>();
+let stopReach: (() => void) | null = null;
+
+const readReach = (): NavReach => {
+  const s = useUiStore.getState();
+  return { back: canReachBack(s), forward: canReachForward(s) };
+};
+
+const sameReach = (a: NavReach | null, b: NavReach) =>
+  a !== null && a.back === b.back && a.forward === b.forward;
+
+/** Recomputes the cached answer, notifying subscribers only when it changed. Also for
+ *  a change neither the ui store nor the tab list announces: a press's own lookup
+ *  warming the tab memo, which can turn the stop it was refused on unreachable. */
+export function refreshNavReach(): void {
+  if (reach === null) return;
+  const next = readReach();
+  if (sameReach(reach, next)) return;
+  reach = next;
+  for (const notify of [...reachListeners]) notify();
+}
+
+/** Subscribes to {@link navReach}; the listener runs only when the answer changed. */
+export function subscribeNavReach(listener: () => void): () => void {
+  reachListeners.add(listener);
+  if (stopReach === null) {
+    // An equal answer keeps the object render already cached, so React sees no change.
+    const next = readReach();
+    if (!sameReach(reach, next)) reach = next;
+    const offUi = useUiStore.subscribe(refreshNavReach);
+    const offTabs = onRepoTabsChange(refreshNavReach);
+    stopReach = () => {
+      offUi();
+      offTabs();
+    };
+  }
+  return () => {
+    reachListeners.delete(listener);
+    if (reachListeners.size > 0 || stopReach === null) return;
+    stopReach();
+    stopReach = null;
+    reach = null;
+  };
+}
+
+/** The cached answer, computed here only while nothing subscribes. */
+export function navReach(): NavReach {
+  reach ??= readReach();
+  return reach;
 }
 
 /** Registers Go back and Go forward for the whole app. Mounted once, by App.
@@ -130,8 +211,9 @@ function restoreOptions(queryClient: QueryClient): NavRestoreOptions {
  *  consumed rather than reaching the webview's native back. Under an open modal
  *  both are inert through dispatchShortcut, focus on <body> included. Also
  *  registers the history's lens reader (a lens only once no missing input could
- *  change it), here because App mounts this in every view, so a landing made
- *  under an overlay still has one. */
+ *  change it) and the lens hooks a tab's place return applies with (Back's own
+ *  `applyLens` and `lensGone`), here because App mounts this in every view, so a
+ *  landing made under an overlay still has them. */
 export function useNavHistoryActions(): void {
   const queryClient = useQueryClient();
   // Only a lens no missing input could change: a provisional one would read as real
@@ -144,16 +226,20 @@ export function useNavHistoryActions(): void {
       ),
     [queryClient],
   );
-  const canBack = useUiStore(canGoBack);
-  const canForward = useUiStore(canGoForward);
+  useEffect(() => {
+    const { applyLens, lensGone } = restoreOptions(queryClient);
+    if (!applyLens || !lensGone) return;
+    return registerNavLensHooks({ apply: applyLens, gone: lensGone });
+  }, [queryClient]);
+  const { back, forward } = useSyncExternalStore(subscribeNavReach, navReach);
   useHotkeyAction(
     "go-back",
     () => useUiStore.getState().goBack(restoreOptions(queryClient)),
-    canBack,
+    back,
   );
   useHotkeyAction(
     "go-forward",
     () => useUiStore.getState().goForward(restoreOptions(queryClient)),
-    canForward,
+    forward,
   );
 }

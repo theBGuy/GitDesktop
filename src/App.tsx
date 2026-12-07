@@ -15,6 +15,8 @@ import { ExploreScreen } from "@/features/explore/ExploreScreen";
 import { HelpScreen } from "@/features/help/HelpScreen";
 import { MyWorkScreen } from "@/features/mywork/MyWorkScreen";
 import { RepoNotificationsDialogHost } from "@/features/notifications/RepoNotificationsDialog";
+import { RepoTabActions } from "@/features/repo-tabs/RepoTabActions";
+import { RepoTabStrip } from "@/features/repo-tabs/RepoTabStrip";
 import { OpenRepoLensKeeper } from "@/features/repository/OpenRepoLensKeeper";
 import { RepositoryView } from "@/features/repository/RepositoryView";
 import { usePickAndOpenRepo } from "@/features/repository/useOpenRepoByPath";
@@ -39,6 +41,7 @@ import { useHotkeyAction, useHotkeysListener } from "@/lib/hotkeys/hotkeys";
 import { useNavHistoryActions } from "@/lib/hotkeys/nav-history-actions";
 import { useSideButtonNavigation } from "@/lib/hotkeys/side-buttons";
 import "@/lib/last-checkout/subscribe";
+import "@/lib/repo-tabs/subscribe";
 import { MCP_WRITABLE_STORES } from "@/lib/mcp-writable-stores";
 import {
   notificationsDraftOutOfSync,
@@ -46,6 +49,7 @@ import {
   useRepoNotificationsDialog,
 } from "@/lib/notifications/matrix";
 import { useQuitGuard } from "@/lib/parked-writes";
+import { useRepoTabsLoaded } from "@/lib/repo-tabs/hooks";
 import {
   useApplyTheme,
   useSaveSettings,
@@ -319,7 +323,11 @@ function App() {
     };
   }, [queryClient]);
 
-  if (gitInstalled.isPending) {
+  // The tab load holds the startup spinner for at most a second, so the first
+  // frame usually has its tab row or none; a slower load adds the row late.
+  const tabsLoaded = useRepoTabsLoaded();
+
+  if (gitInstalled.isPending || !tabsLoaded) {
     return (
       <div className="flex h-screen items-center justify-center">
         <Spinner className="size-6" />
@@ -336,6 +344,7 @@ function App() {
           scrollbar, and the root never becomes a scroll container that a focus
           or scrollIntoView could shift with no scrollbar to undo it. */}
       <div className="flex h-screen flex-col overflow-clip">
+        <RepoTabStrip />
         {view === "welcome" && <WelcomeScreen />}
         {view === "repo" && <RepositoryView />}
         {view === "settings" && <SettingsScreen />}
@@ -354,6 +363,7 @@ function App() {
       <ConfirmDialogHost />
       <AppAnnouncer />
       <OpenRepoLensKeeper />
+      <RepoTabActions />
       <ReconnectDialog />
       <UpdateChecker />
       <WhatsNew />

@@ -106,6 +106,20 @@ vi.mock("@/features/repository/useOpenRepoByPath", async (importOriginal) => ({
   >()),
   useOpenRecordedRepo: () => openRecorded,
 }));
+// Every departure captured, with the folder it was captured from; the real
+// navigator's own capture lands here too.
+const minted = vi.hoisted(() => [] as { cell: unknown; at: string | null }[]);
+vi.mock("@/lib/repo-tabs/store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/repo-tabs/store")>();
+  return {
+    ...real,
+    captureDeparture: (fromPath: string | null) => {
+      const cell = real.captureDeparture(fromPath);
+      minted.push({ cell, at: fromPath });
+      return cell;
+    },
+  };
+});
 // The transition callback runs in a later task wherever View Transitions exist:
 // held here until flushed, so a landing that reads the store before the
 // navigator's deferred set is caught.
@@ -431,6 +445,28 @@ describe("Clone to review", () => {
     expect(success).not.toHaveBeenCalled();
   });
 
+  it("T3: the landing carries the departure captured at the submit", async () => {
+    useUiStore.setState({ repoPath: "C:/src/other", repoName: "other" });
+    const spy = vi.fn(st().openPr);
+    useUiStore.setState({ openPr: spy });
+    const run = deferred<string>();
+    clone.mockReturnValue(run.promise);
+    const { input } = renderScreen();
+    const before = minted.length;
+    await startClone(input);
+    const atSubmit = minted.slice(before);
+    expect(spy).not.toHaveBeenCalled();
+    run.resolve(ROOT);
+    await settle();
+    expect(spy).toHaveBeenCalledTimes(1);
+    // The real claim captures as well, so the handed cell is one of those.
+    const departure = spy.mock.calls[0][0].departure;
+    expect(atSubmit.map((m) => m.cell)).toContain(departure);
+    expect(atSubmit.find((m) => m.cell === departure)?.at).toBe("C:/src/other");
+    act(() => transitions.flush());
+    expect(st().repoPath).toBe(ROOT);
+  });
+
   it("reads a GitLab subgroup's address from the forge and clones it unchanged", async () => {
     const gitlabUrl = "https://gitlab.example.com/group/sub/app.git";
     cloneUrl.mockResolvedValue(gitlabUrl);
@@ -746,6 +782,30 @@ describe("Clone to review", () => {
       act(() => transitions.flush());
       expect(st().repoPath).toBe(ROOT);
       expect(st().selectedPr).toEqual({ kind: "remote", id: "12" });
+    });
+
+    it("T4: the toast's landing carries the departure captured at its press", async () => {
+      const { action, unmount } = await finishDismissed();
+      unmount();
+      useUiStore.setState({
+        view: "repo",
+        repoPath: "C:/src/other",
+        repoName: "other",
+      });
+      const spy = vi.fn(st().openPr);
+      useUiStore.setState({ openPr: spy });
+      const before = minted.length;
+      action.onClick();
+      const atPress = minted.slice(before);
+      await settle();
+      expect(spy).toHaveBeenCalledTimes(1);
+      const departure = spy.mock.calls[0][0].departure;
+      expect(atPress.map((m) => m.cell)).toContain(departure);
+      expect(atPress.find((m) => m.cell === departure)?.at).toBe(
+        "C:/src/other",
+      );
+      act(() => transitions.flush());
+      expect(st().repoPath).toBe(ROOT);
     });
 
     it("a pinned folder whose origin answers another repository opens the item in the browser", async () => {

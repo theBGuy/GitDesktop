@@ -50,6 +50,19 @@ vi.mock("@/features/repository/useOpenRepoByPath", async (importOriginal) => {
     claimRepoOpen: claims.claim,
   };
 });
+// Every departure captured, with the folder it was captured from.
+const minted = vi.hoisted(() => [] as { cell: unknown; at: string | null }[]);
+vi.mock("@/lib/repo-tabs/store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/repo-tabs/store")>();
+  return {
+    ...real,
+    captureDeparture: (fromPath: string | null) => {
+      const cell = real.captureDeparture(fromPath);
+      minted.push({ cell, at: fromPath });
+      return cell;
+    },
+  };
+});
 // `isWindows` and `isMac` are read once at import, and jsdom's empty platform
 // reads as neither: getters let a case pick the platform.
 const platformIs = vi.hoisted(() => ({ windows: true, mac: false }));
@@ -438,6 +451,7 @@ describe("a card of the other fork side", () => {
 describe("a card of another repository with a clone in recents", () => {
   it("H4: an immediate local landing opens the issue there, carried, with no wait", async () => {
     const h = renderOpen();
+    const before = minted.length;
     open(h, WIDGETS_ISSUE);
     expect(pending).toHaveLength(1);
     expect(pending[0].target).toMatchObject({
@@ -464,6 +478,7 @@ describe("a card of another repository with a clone in recents", () => {
       carryHistory: true,
       beforeSelect: expect.any(Function),
       stillValid: expect.any(Function),
+      departure: minted[before].cell,
     });
     arg.beforeSelect?.();
     expect(applyLens).toHaveBeenCalledWith(
@@ -508,6 +523,7 @@ describe("a card of another repository with a clone in recents", () => {
 
   it("H6: a slow pull request speaks its own sentence and lands through openPr", async () => {
     const h = renderOpen();
+    const before = minted.length;
     open(h, WIDGETS_PR);
     expect(pending[0].opts.preferWorktree).toBe(true);
     await advance(300);
@@ -529,6 +545,7 @@ describe("a card of another repository with a clone in recents", () => {
       carryHistory: true,
       beforeSelect: expect.any(Function),
       stillValid: expect.any(Function),
+      departure: minted[before].cell,
     });
     arg.beforeSelect?.();
     expect(h.announceArrival).toHaveBeenCalledTimes(1);
@@ -540,6 +557,30 @@ describe("a card of another repository with a clone in recents", () => {
     open(h, HERE_ISSUE);
     expect(arg.stillValid?.(epoch())).toBe(false);
   });
+
+  it.each([
+    ["T10", "pull request", WIDGETS_PR, openPr],
+    ["T11", "issue", WIDGETS_ISSUE, openIssue],
+  ] as const)(
+    "%s: a slow %s lands with the departure captured at the click",
+    async (_id, _label, item, navigator) => {
+      const h = renderOpen();
+      const before = minted.length;
+      open(h, item);
+      const atClick = minted.slice(before);
+      expect(atClick.map((m) => m.at)).toEqual([REPO]);
+      await advance(300);
+      expect(navigator).not.toHaveBeenCalled();
+      await pending[0].settle({
+        kind: "local",
+        side: "origin",
+        path: "C:/src/widgets",
+        name: "widgets",
+      });
+      expect(minted).toHaveLength(before + 1);
+      expect(onlyArg(navigator).departure).toBe(atClick[0].cell);
+    },
+  );
 
   it("H7: a second open supersedes a slow first one at its call", async () => {
     const h = renderOpen();

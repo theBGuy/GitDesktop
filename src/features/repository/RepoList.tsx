@@ -9,7 +9,7 @@ import {
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { type MouseEvent, useEffect, useRef, useState } from "react";
+import { type MouseEvent, useEffect, useId, useRef, useState } from "react";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { PathText } from "@/components/path-text";
 import { ProviderIcon } from "@/components/provider-icon";
@@ -24,11 +24,20 @@ import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import {
+  OPEN_IN_NEW_TAB,
+  OPEN_IN_NEW_TAB_HELD,
+} from "@/features/repo-tabs/strings";
+import { dropHeldActivation } from "@/features/repo-tabs/strip-focus";
+import { useOpenInNewTab } from "@/features/repo-tabs/use-tab-open";
+import {
   clampHighlight,
   stepHighlight,
 } from "@/features/shortcuts/palette-highlight";
 import { copyText } from "@/lib/clipboard";
-import { suppressContextMenu } from "@/lib/context-menu";
+import {
+  openContextMenuFromKey,
+  suppressContextMenu,
+} from "@/lib/context-menu";
 import { applyFrozenOrder, frozenPathKey } from "@/lib/frozen-order";
 import {
   forgeRepoUrl,
@@ -70,27 +79,25 @@ import { useOpenRepoByPath } from "./useOpenRepoByPath";
 const RECENT_COUNT = 5;
 const OTHER_GROUP = "Other";
 
-const REPO_LISTBOX_ID = "repo-list-listbox";
+// Every DOM id below starts with the instance's `useId()` base: two lists can be
+// mounted at once (the Welcome list under the tab strip's + popover).
+const repoListboxId = (base: string) => `${base}-listbox`;
 /** Stable DOM id per repo row, so the filter's aria-activedescendant can point
  *  at the keyboard-highlighted option for screen readers. `repo.path` is the
  *  unique key (already the row's `data-repo-path`). */
-const repoOptionId = (path: string) =>
-  `repo-list-${path.replace(/[^\w-]/g, "_")}`;
+const repoOptionId = (base: string, path: string) =>
+  `${base}-${path.replace(/[^\w-]/g, "_")}`;
 /** The id of a hinted row's escape description. encodeURIComponent is injective
  *  and emits no whitespace, so two paths never share one (repoOptionId's
  *  sanitizing can collide) and the value is a single valid IDREF. */
-const reopenDescId = (path: string) =>
-  `repo-reopen-desc-${encodeURIComponent(path)}`;
+const reopenDescId = (base: string, path: string) =>
+  `${base}-reopen-desc-${encodeURIComponent(path)}`;
 
 /** Kept out of the option's name: the name says where a plain open lands, the
  *  description how to land on the main workspace instead. */
 const REOPEN_ESCAPE_DESC = `${formatBinding("shift+enter")} opens the main workspace`;
 const reopenTitle = (name: string) =>
   `Opens in worktree ${name}. ${formatBinding("shift+enter")} or ${formatBinding("shift")}+click opens the main workspace.`;
-
-/** Inset from the row's leading edge for a keyboard-opened menu's anchor, so the
- *  popup hangs beside the row rather than off the viewport edge. */
-const MENU_KEY_ANCHOR_INSET_PX = 12;
 
 // Paths whose visibility probe has already been attempted this app session, so
 // a failing probe (e.g. a signed-out provider) is retried at most once per
@@ -153,11 +160,15 @@ export function RepoList({
   onOpened,
   onAliasRepo,
   onRemoveRepo,
+  pick = "open",
 }: {
   currentPath?: string | null;
   onOpened?: () => void;
   onAliasRepo: (repo: RecentRepo) => void;
   onRemoveRepo: (repo: RecentRepo) => void;
+  /** What a row pick does: open the repository, or add it as a tab and open it
+   *  (the tab strip's + list). */
+  pick?: "open" | "new-tab";
 }) {
   const settings = useSettings();
   const recents = settings.data?.recentRepos ?? [];
@@ -165,6 +176,8 @@ export function RepoList({
   const persistOwners = usePersistRepoOwners();
   const queryClient = useQueryClient();
   const open = useOpenRepoByPath();
+  const openInNewTab = useOpenInNewTab();
+  const idBase = useId();
   const [filter, setFilter] = useState("");
   const [highlight, setHighlight] = useState(-1);
   const [openingPath, setOpeningPath] = useState<string | null>(null);
@@ -369,19 +382,28 @@ export function RepoList({
       ?.scrollIntoView({ block: "nearest" });
   }, [active, highlightedPath]);
 
-  // The one route into `open`; the guard backs up the disabled rows and escape
-  // item while an open is in flight.
-  async function handleOpen(path: string, opts?: { preferMain?: boolean }) {
+  // The one route into `open` and `openInNewTab`; the guard backs up the
+  // disabled rows and menu items while an open is in flight.
+  async function handleOpen(
+    path: string,
+    opts?: { preferMain?: boolean; newTab?: boolean },
+  ) {
     if (openingPath !== null) return;
     setOpeningPath(path);
     setFrozenOrder(ordered.map((r) => frozenPathKey(r.path)));
+    const preferMain = opts?.preferMain === true;
     try {
-      if (
-        !(await open(path, "recent", undefined, {
-          preferMain: opts?.preferMain === true,
-        }))
-      )
-        setFrozenOrder(null);
+      const opened =
+        pick === "new-tab" || opts?.newTab === true
+          ? await openInNewTab(
+              {
+                path,
+                name: recents.find((r) => r.path === path)?.name ?? path,
+              },
+              { preferMain },
+            )
+          : await open(path, "recent", undefined, { preferMain });
+      if (!opened) setFrozenOrder(null);
       onOpened?.();
     } finally {
       setOpeningPath(null);
@@ -399,16 +421,7 @@ export function RepoList({
       '[data-highlighted="true"] [role="option"]',
     );
     if (!menuTarget) return;
-    const rect = menuTarget.getBoundingClientRect();
-    menuTarget.dispatchEvent(
-      new MouseEvent("contextmenu", {
-        bubbles: true,
-        cancelable: true,
-        button: 2,
-        clientX: Math.round(rect.left + MENU_KEY_ANCHOR_INSET_PX),
-        clientY: Math.round(rect.top + rect.height / 2),
-      }),
-    );
+    openContextMenuFromKey(menuTarget);
   }
 
   const armMenuKeyFollowUp = useMenuKeyFollowUpCanceller();
@@ -470,6 +483,7 @@ export function RepoList({
     (settings.data?.externalEditorName ?? "").trim() || "editor";
 
   const sectionProps = {
+    idBase,
     currentPath: currentPath ?? null,
     highlightedPath,
     openingPath,
@@ -498,10 +512,10 @@ export function RepoList({
           // The listbox is always rendered (the empty state lives inside it), and
           // aria-expanded reflects popup visibility, not result count.
           aria-expanded={true}
-          aria-controls={REPO_LISTBOX_ID}
+          aria-controls={repoListboxId(idBase)}
           aria-autocomplete="list"
           aria-activedescendant={
-            highlightedPath ? repoOptionId(highlightedPath) : undefined
+            highlightedPath ? repoOptionId(idBase, highlightedPath) : undefined
           }
           className={FILTER_INPUT_CLASS}
         />
@@ -530,7 +544,7 @@ export function RepoList({
               <div
                 onContextMenuCapture={handleContextMenu}
                 role="listbox"
-                id={REPO_LISTBOX_ID}
+                id={repoListboxId(idBase)}
                 aria-label="Repositories"
               />
             }
@@ -573,6 +587,7 @@ export function RepoList({
                     ? () => handleOpen(menuRepo.path, { preferMain: true })
                     : null
                 }
+                openInNewTab={() => handleOpen(menuRepo.path, { newTab: true })}
                 busy={menuOpen && openingPath !== null}
               />
             )}
@@ -584,6 +599,8 @@ export function RepoList({
 }
 
 interface RepoRowsProps {
+  /** The list instance's DOM id base. */
+  idBase: string;
   currentPath: string | null;
   highlightedPath: string | null;
   openingPath: string | null;
@@ -630,6 +647,7 @@ function visibilityBadge(
 
 function RepoRow({
   repo,
+  idBase,
   currentPath,
   highlightedPath,
   openingPath,
@@ -667,11 +685,11 @@ function RepoRow({
     >
       <button
         type="button"
-        id={repoOptionId(repo.path)}
+        id={repoOptionId(idBase, repo.path)}
         role="option"
         aria-selected={highlighted}
         className="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-left"
-        aria-describedby={hint ? reopenDescId(repo.path) : undefined}
+        aria-describedby={hint ? reopenDescId(idBase, repo.path) : undefined}
         onClick={(e) => onOpen(repo.path, { preferMain: e.shiftKey })}
         // Shift+click is the main-workspace escape; keep it from selecting text.
         onMouseDown={(e) => {
@@ -730,7 +748,7 @@ function RepoRow({
       {/* `hidden`, not sr-only: a describedby reference still reads it, and it
           stays out of the listbox's browse-mode content. */}
       {hint && (
-        <span id={reopenDescId(repo.path)} hidden>
+        <span id={reopenDescId(idBase, repo.path)} hidden>
           {REOPEN_ESCAPE_DESC}
         </span>
       )}
@@ -804,6 +822,7 @@ function RepoMenuItems({
   onAlias,
   onRemove,
   openMainWorkspace,
+  openInNewTab,
   busy,
 }: {
   repo: RecentRepo;
@@ -819,26 +838,34 @@ function RepoMenuItems({
   onRemove: (repo: RecentRepo) => void;
   /** The main-workspace escape for a hinted row; null renders no item. */
   openMainWorkspace: (() => void) | null;
-  /** An open is in flight while the menu is open; the escape item holds with
-   *  its reason, and a closing menu keeps the label the user clicked. */
+  /** Adds the row's repository as a tab and opens it. */
+  openInNewTab: () => void;
+  /** An open is in flight while the menu is open; the opening items hold with
+   *  their reason, and a closing menu keeps the label the user clicked. */
   busy: boolean;
 }) {
   return (
     <>
       {openMainWorkspace && (
-        <>
-          <ContextMenuItem
-            className={MENU_HELD_ROW_CLASS}
-            disabled={busy}
-            onClick={openMainWorkspace}
-          >
-            {/* A disabled item's tooltip never shows, so the reason rides the
-                label. */}
-            Open in main workspace{busy && " (a repository is opening)"}
-          </ContextMenuItem>
-          <ContextMenuSeparator />
-        </>
+        <ContextMenuItem
+          className={MENU_HELD_ROW_CLASS}
+          disabled={busy}
+          onClick={openMainWorkspace}
+        >
+          {/* A disabled item's tooltip never shows, so the reason rides the
+              label. */}
+          Open in main workspace{busy && " (a repository is opening)"}
+        </ContextMenuItem>
       )}
+      <ContextMenuItem
+        className={MENU_HELD_ROW_CLASS}
+        disabled={busy}
+        onClick={openInNewTab}
+        onKeyDown={dropHeldActivation}
+      >
+        {busy ? OPEN_IN_NEW_TAB_HELD : OPEN_IN_NEW_TAB}
+      </ContextMenuItem>
+      <ContextMenuSeparator />
       <ContextMenuItem onClick={() => onAlias(repo)}>
         {repo.alias ? "Change alias…" : "Create alias…"}
       </ContextMenuItem>

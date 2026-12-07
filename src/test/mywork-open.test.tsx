@@ -111,6 +111,19 @@ vi.mock("@/features/repository/useOpenRepoByPath", async (importOriginal) => ({
     return () => true;
   },
 }));
+// Every departure captured, with the folder it was captured from.
+const minted = vi.hoisted(() => [] as { cell: unknown; at: string | null }[]);
+vi.mock("@/lib/repo-tabs/store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/repo-tabs/store")>();
+  return {
+    ...real,
+    captureDeparture: (fromPath: string | null) => {
+      const cell = real.captureDeparture(fromPath);
+      minted.push({ cell, at: fromPath });
+      return cell;
+    },
+  };
+});
 // `isWindows` and `isMac` are read once at import, and jsdom's empty platform
 // reads as neither: getters let a case pick the platform.
 const platformIs = vi.hoisted(() => ({ windows: false, mac: false }));
@@ -340,6 +353,47 @@ describe("My work open", () => {
     await advance(1500);
     expect(spoken()).toBe("");
     expect(opened).not.toHaveBeenCalled();
+  });
+
+  describe("the departure", () => {
+    afterEach(() => {
+      useUiStore.setState({ repoPath: null, repoName: null });
+    });
+
+    it.each([
+      ["T1", "pull request", true, openPr],
+      ["T2", "issue", false, openIssue],
+    ] as const)(
+      "%s: a slow %s lands with the departure captured at the press",
+      async (_id, _label, isPullRequest, navigator) => {
+        data.items = [
+          item("widgets", 12, isPullRequest, "2026-01-02T00:00:00Z"),
+        ];
+        data.recents = [recent("widgets")];
+        let settle: (info: RepoInfo) => void = () => undefined;
+        validate.mockImplementation(
+          () =>
+            new Promise<RepoInfo>((resolve) => {
+              settle = resolve;
+            }),
+        );
+        useUiStore.setState({ repoPath: "C:/src/home", repoName: "home" });
+        const input = renderScreen();
+        const before = minted.length;
+        openNext(input);
+        const atPress = minted.slice(before);
+        expect(atPress.map((m) => m.at)).toEqual(["C:/src/home"]);
+        await advance(300);
+        expect(navigator).not.toHaveBeenCalled();
+        await act(async () => {
+          settle({ root: "C:/src/widgets", name: "widgets" });
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(minted).toHaveLength(before + 1);
+        expect(navigator).toHaveBeenCalledTimes(1);
+        expect(navigator.mock.calls[0][0].departure).toBe(atPress[0].cell);
+      },
+    );
   });
 
   it("S4b: a GitLab subgroup row proves its clone against the full project path", async () => {

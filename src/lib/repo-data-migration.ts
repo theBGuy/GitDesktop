@@ -4,6 +4,11 @@ import { repoIdentity } from "@/lib/git/repo-identity";
 import { storeLoadOptions } from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { norm } from "@/lib/repo-key";
+import {
+  getRepoTabs,
+  rehomeRepoTabs,
+  repoTabsRead,
+} from "@/lib/repo-tabs/store";
 import { rehomeTaskScopes } from "@/lib/scripts/store";
 import { storeName } from "@/lib/test-mode";
 
@@ -36,7 +41,8 @@ import { storeName } from "@/lib/test-mode";
 // plans.json / research.json are handled separately: their items carry a RAW
 // checkout `repoPath`, rewritten in place. scripts.json likewise: its tasks are one
 // flat list carrying a per-repo `scope` plus per-repo run confirmations, re-homed
-// by `rehomeTaskScopes`.
+// by `rehomeTaskScopes`. repo-tabs.json too: each tab holds its main folder's path
+// beside the identity, re-homed by `rehomeRepoTabs` on the tab store's own queue.
 //
 // Deliberately excluded: settings.json (already moved — its MCP per-repo keys too, re-homed
 // by `relocateRecentRepo` in settings/api.ts), sessions/*.jsonl (Rust-owned
@@ -289,6 +295,10 @@ async function migrateRawPathStore(
   });
 }
 
+/** How long a relocate's open waits on the tab re-home while the tab list is
+ *  unread and empty; the figure of the tab store's own bounded waits. */
+export const TAB_REHOME_BOUND_MS = 1000;
+
 /**
  * Re-home every per-repo app-data store from `oldPath` to `newPath` after a repo
  * was relocated on disk. Best-effort and never throws: each store is migrated in
@@ -323,6 +333,24 @@ export async function migrateRepoData(
     try {
       // Task scopes are identity keys, so they re-home onto newKey, not newPath.
       await rehomeTaskScopes(oldPath, newKey);
+    } catch {
+      // Unreadable/corrupt store — skip it, migrate the rest.
+    }
+    try {
+      // Bounded only while the tab list is unread and empty, since its launch read
+      // may be pending; the re-home then lands on the disk list later by itself.
+      // Otherwise it is awaited: a late re-home could drop a tab the open re-points.
+      const bounded = !repoTabsRead() && getRepoTabs().length === 0;
+      const rehome = rehomeRepoTabs(oldPath, newPath, newKey);
+      if (!bounded) await rehome;
+      else {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const bound = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, TAB_REHOME_BOUND_MS);
+        });
+        await Promise.race([rehome, bound]);
+        clearTimeout(timer);
+      }
     } catch {
       // Unreadable/corrupt store — skip it, migrate the rest.
     }

@@ -1,29 +1,58 @@
 import { create } from "zustand";
 import { normPath } from "@/lib/git/path";
 import type { CommitAuthor, RemoteLens, RepoInfo } from "@/lib/git/types";
+import { isMac, isWindows } from "@/lib/hotkeys/binding";
 import type { PrSection } from "@/lib/pulls/pr-section";
+import {
+  type DepartureCell,
+  planRetarget,
+  type RetargetPlan,
+  tabForPath,
+  tabKnownForPath,
+} from "@/lib/repo-tabs/store";
 import { retargetAmendPin } from "@/lib/stores/draft-pin";
 import {
+  type AnchorReader,
+  armAnchorReader,
   armCarry,
   armLinkHop,
   type BoardReturnRequest,
+  currentEntry,
+  currentSegment,
   dropRepository,
   EMPTY_NAV_HISTORY,
   type NavHistory,
   type NavRestoreOptions,
   type NavSegmentTarget,
+  type NavSelectionKey,
   type NavTargetCheck,
+  navLensHooks,
+  onceAnchorReader,
   pruneHiddenTabs,
   readNavAnchor,
   readNavLens,
   recordNavigation,
+  registerNavTabProbe,
+  replaceCurrentStop,
+  respellTrail,
   restoreStep,
   restoreTarget,
+  sameFolder,
   syncLens,
+  takeAnchorReader,
   takeCarry,
   takeLinkHop,
 } from "@/lib/stores/nav-history";
 import { holdNavigation } from "@/lib/stores/navigator-hold";
+import {
+  capturePlace,
+  placeLandingTab,
+  placePatch,
+  placeSelectionPatch,
+  type RepoPlace,
+  saveRepoPlace,
+  takeRepoPlace,
+} from "@/lib/stores/repo-place";
 import { startViewTransition } from "@/lib/view-transition";
 
 export type AppView =
@@ -230,33 +259,40 @@ const EMPTY_COMMIT_DRAFT: CommitDraft = {
   amendingBranch: null,
 };
 
-/** Selections cleared when a navigation switches to a *different* repo — the
- *  same set openRepo / openPr reset, hoisted so the run/agent navigations
- *  stay in lockstep. Staying in the same repo keeps the user's other selections. */
-const CROSS_REPO_RESET: Partial<UiState> = {
-  // Absent on purpose: `queuedMerges` keys embed the repoPath (and lens), so
-  // entries can't leak across repos, and clearing here would kill the queued-merge
-  // chip's promised session persistence on any repo round-trip.
+/** The part of a repository change a tabbed repository keeps as its place
+ *  (repo-place.ts): saved when it is left, restored by a plain return. A new
+ *  selection key fails `tsc -b` here until it is classed. */
+const PLACE_RESET = {
   compareBranch: null,
-  localPrCreate: null,
-  commitDialogOpen: false,
   selectedPr: null,
-  pendingPrSection: null,
-  pendingReviewId: null,
-  pendingPrAlign: false,
   selectedIssue: null,
   selectedDiscussion: null,
-  pendingIssueDraft: null,
-  pendingCreate: null,
   selectedRunId: null,
   selectedFinding: null,
   findingsLimits: DEFAULT_FINDINGS_LIMITS,
-  repoSettingsRequest: null,
   selectedTag: null,
   selectedTodo: null,
   selectedFile: null,
   selectedCommitHash: null,
   compareCommitHash: null,
+  navHistory: EMPTY_NAV_HISTORY,
+} satisfies Pick<UiState, NavSelectionKey | "findingsLimits" | "navHistory">;
+
+/** The part every repository change resets, tabbed or not: open dialogs,
+ *  one-shots, and the commit box's mirrors of `commitDrafts`, which reload
+ *  for the arriving repository and branch. */
+const TRANSIENT_RESET: Partial<UiState> = {
+  // Absent on purpose: `queuedMerges` keys embed the repoPath (and lens), so
+  // entries can't leak across repos, and clearing here would kill the queued-merge
+  // chip's promised session persistence on any repo round-trip.
+  localPrCreate: null,
+  commitDialogOpen: false,
+  pendingPrSection: null,
+  pendingReviewId: null,
+  pendingPrAlign: false,
+  pendingIssueDraft: null,
+  pendingCreate: null,
+  repoSettingsRequest: null,
   commitTitle: "",
   commitBody: "",
   commitCoAuthors: [],
@@ -265,8 +301,15 @@ const CROSS_REPO_RESET: Partial<UiState> = {
   amendingBranch: null,
   activeDraftKey: null,
   draftKeyRemaps: {},
-  navHistory: EMPTY_NAV_HISTORY,
   boardReturn: null,
+};
+
+/** What every repository-changing set spreads first; a restored place and the
+ *  landing's own fields are spread after it. Staying in the same repository
+ *  keeps the user's other selections. */
+const CROSS_REPO_RESET: Partial<UiState> = {
+  ...TRANSIENT_RESET,
+  ...PLACE_RESET,
 };
 
 /** Key a queued merge by the SAME identity the PR view uses — repo + number +
@@ -460,17 +503,18 @@ export interface UiState {
    *  (goBack, goForward, syncNavLens, setNavHiddenTabs) and by CROSS_REPO_RESET, which
    *  every repository-changing set spreads, carried ones included: the recorder
    *  rebuilds the trail of a landing with `carryHistory` from the departing state, and
-   *  a cross-repository restore overrides the reset with its own history in the same
-   *  set. Rules live in nav-history.ts. */
+   *  a cross-repository restore or a tabbed repository's plain return overrides the
+   *  reset with its own trail in the same set. Rules live in nav-history.ts. */
   navHistory: NavHistory;
   /** Tabs whose panel does not render now (the Agent tab under Hide AI). Written only by
    *  setNavHiddenTabs; the history keeps no entry on one except the current entry. */
   navHiddenTabs: readonly RepoTab[];
-  /** One-shot: the Projects panel should return to this anchor. Armed only by goBack and
-   *  goForward, with the epoch of the press's own bump (a cross-repository restore arms it
-   *  in the same set as its CROSS_REPO_RESET); cleared by the panel's consume while it is the
-   *  active tab, by a later restore to an entry without an anchor, by a syncNavLens
-   *  re-seed and by CROSS_REPO_RESET (a carried landing included). */
+  /** One-shot: the Projects panel should return to this anchor. Armed only by goBack,
+   *  goForward and a tabbed repository's plain return (openRepo), with the epoch of
+   *  the request's own bump, in the same set as any CROSS_REPO_RESET; cleared by the
+   *  panel's consume while it is the active tab, by a later restore to an entry
+   *  without an anchor, by a syncNavLens re-seed and by CROSS_REPO_RESET (a carried
+   *  landing included). */
   boardReturn: BoardReturnRequest | null;
   /** Monotonic count of user navigation/selection actions; an async continuation
    *  snapshots it and strands when it moved. Bumped by every action a USER reaches that
@@ -494,7 +538,11 @@ export interface UiState {
   settingsLeaveGuard: ((resume: () => void) => void) | null;
   setSettingsLeaveGuard: (guard: ((resume: () => void) => void) | null) => void;
 
-  /** `bypassLeaveGuard` is for the worktree promote's landing only (it moves off
+  /** Opening a tabbed repository restores the place its tab was left in, when
+   *  it was saved in this folder; opening it again while it is open keeps that
+   *  place and resets only dialogs and one-shots. Any other open lands on
+   *  Changes with a fresh trail.
+   *  `bypassLeaveGuard` is for the worktree promote's landing only (it moves off
    *  a folder it is about to delete), never a user's gesture. `onApplied` runs
    *  inside the transition callback after the set: every call reaching that
    *  callback applies (a skipped transition still runs its update), so only a
@@ -503,7 +551,14 @@ export interface UiState {
    *  never bumps the epoch; the request's bump counted the move. */
   openRepo: (
     info: RepoInfo,
-    opts?: { bypassLeaveGuard?: boolean; onApplied?: () => void },
+    opts?: {
+      bypassLeaveGuard?: boolean;
+      onApplied?: () => void;
+      /** A plain open's plan for `info.root`, read by the landing when it runs.
+       *  Only with it can the landing re-point the tab the request captured to
+       *  `info.root`, keeping that tab's trail with the arrival as a new segment. */
+      retarget?: RetargetPlan;
+    },
   ) => void;
   closeRepo: () => void;
   /** `closeRepo` that Settings' leave guard never holds, for the
@@ -546,6 +601,9 @@ export interface UiState {
      *  correct only against it — against any snapshot taken before the call, the
      *  request-time bump makes the check always refuse. */
     stillValid?: (epochAtRequest: number) => boolean;
+    /** The caller's capture at its own request, for a caller that awaits before this
+     *  call: the landing re-points only that tab. Without it the request is this call. */
+    departure?: DepartureCell;
     /** Side effect that counts only if this landing applies (a read-mark), run
      *  inside the transition callback after `stillValid` passed, `beforeSelect`
      *  ran and the set applied: a refused landing, a cross-repo one superseded
@@ -570,6 +628,8 @@ export interface UiState {
     beforeSelect?: () => void;
     /** Deferred-apply re-check; openPr's field of the same name carries the contract. */
     stillValid?: (epochAtRequest: number) => boolean;
+    /** The caller's earlier capture; openPr's field of the same name carries the contract. */
+    departure?: DepartureCell;
   }) => void;
   /** Open a repo (if not already) and land on a workflow run in the Actions tab —
    *  used by a notification's click-through. Atomic, like openPr. */
@@ -581,6 +641,8 @@ export interface UiState {
     carryHistory?: boolean;
     /** Deferred-apply re-check; openPr's field of the same name carries the contract. */
     stillValid?: (epochAtRequest: number) => boolean;
+    /** The caller's earlier capture; openPr's field of the same name carries the contract. */
+    departure?: DepartureCell;
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
@@ -592,6 +654,8 @@ export interface UiState {
     carryHistory?: boolean;
     /** Deferred-apply re-check; openPr's field of the same name carries the contract. */
     stillValid?: (epochAtRequest: number) => boolean;
+    /** The caller's earlier capture; openPr's field of the same name carries the contract. */
+    departure?: DepartureCell;
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
@@ -606,6 +670,8 @@ export interface UiState {
     carryHistory?: boolean;
     /** Deferred-apply re-check; openPr's field of the same name carries the contract. */
     stillValid?: (epochAtRequest: number) => boolean;
+    /** The caller's earlier capture; openPr's field of the same name carries the contract. */
+    departure?: DepartureCell;
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
@@ -779,7 +845,8 @@ export interface UiState {
    *  re-seeding the current segment alone at the current location on a mismatch. Never
    *  bumps the epoch. */
   syncNavLens: (repoPath: string, lens: RemoteLens) => void;
-  /** Records which tabs do not render and prunes their entries. Never bumps. */
+  /** Records which tabs do not render and prunes their entries; a user on a newly hidden
+   *  tab moves to Changes in the same set. Never bumps. */
   setNavHiddenTabs: (tabs: readonly RepoTab[]) => void;
   clearBoardReturn: () => void;
 }
@@ -808,12 +875,89 @@ export function registerRepoShellWarmup(fn: RepoShellWarmup): () => void {
   };
 }
 
+// Each claim's retarget plan, keyed by the claim object `claimWarmRepoShell`
+// returned: only the landing holding that object takes it, once, in its repository,
+// even after a newer claim retired it, since the plan re-points only the tab its
+// request captured. A claim with no plan has none.
+const claimedRetargets = new WeakMap<
+  ReturnType<RepoShellWarmup>,
+  { root: string; plan: RetargetPlan }
+>();
+
+// Set on the line before restoreNav's claim and consumed by that claim: a restore
+// plans its own lookup, and only over a re-pointed boundary.
+let skipNextRetargetPlan = false;
+function skipRetargetPlan(): void {
+  skipNextRetargetPlan = true;
+}
+
 /** The registered warm-up for `root`, or null before registration —
- *  callers land immediately then (fail open). */
+ *  callers land immediately then (fail open), and no retarget lookup starts.
+ *  With a provider it also starts the lookup a re-point of the open repository's
+ *  tab needs, unless {@link skipRetargetPlan} ran first, and `settled` waits for
+ *  both. */
 export function claimWarmRepoShell(
   root: string,
 ): ReturnType<RepoShellWarmup> | null {
-  return repoShellWarmup ? repoShellWarmup.warm(root) : null;
+  const skipPlan = skipNextRetargetPlan;
+  skipNextRetargetPlan = false;
+  if (!repoShellWarmup) return null;
+  const warm = repoShellWarmup.warm(root);
+  const plan = skipPlan
+    ? null
+    : planRetarget(useUiStore.getState().repoPath, { path: root }, "open");
+  if (!plan) return warm;
+  const claim = {
+    settled: Promise.all([warm.settled, plan.settled]).then(() => undefined),
+    stillCurrent: warm.stillCurrent,
+  };
+  claimedRetargets.set(claim, { root, plan });
+  return claim;
+}
+
+/** Takes `claim`'s plan when it was planned for `root`, whether or not that claim is
+ *  still current; null for no claim or one with no plan. */
+function takeClaimedRetarget(
+  root: string,
+  claim: ReturnType<RepoShellWarmup> | null,
+): RetargetPlan | null {
+  const slot = claim === null ? undefined : claimedRetargets.get(claim);
+  if (claim === null || slot === undefined || slot.root !== root) return null;
+  claimedRetargets.delete(claim);
+  return slot.plan;
+}
+
+// Back/Forward presses that took effect, so a pin answers only for its own press.
+let navPresses = 0;
+// A destination whose tab state was unknown at its press reads as having no tab of its
+// own for that press alone: the lookup that warms the memo must not retire the press
+// at its own settle. Dropped on any epoch change (the recorder at the end of this
+// file), by the press's arms that return, and inside its landing. A press its settle
+// refuses with no epoch move keeps it until the next bump, since the hold callback
+// must open with that refusal; a later press's own walk sets it aside.
+let retargetPin: { repoPath: string; epoch: number; press: number } | null =
+  null;
+
+function dropRetargetPin(press: number): void {
+  if (retargetPin?.press === press) retargetPin = null;
+}
+
+/** From memory alone: the identity of `repoPath`'s tab when that tab is not the open
+ *  repository's, false when it has none or that one, undefined when memory cannot
+ *  tell. */
+function ownTabIdentity(repoPath: string): string | false | undefined {
+  const tab = tabKnownForPath(repoPath);
+  if (tab === undefined) return undefined;
+  if (tab === null) return false;
+  return tab.identity === tabForPath(useUiStore.getState().repoPath)?.identity
+    ? false
+    : tab.identity;
+}
+
+/** {@link ownTabIdentity} as a yes or no. */
+function hasOwnTab(repoPath: string): boolean | undefined {
+  const identity = ownTabIdentity(repoPath);
+  return identity === undefined ? undefined : identity !== false;
 }
 
 export const useUiStore = create<UiState>()((set, get) => {
@@ -936,18 +1080,122 @@ export const useUiStore = create<UiState>()((set, get) => {
   // any store write in between would spend it. Every `openPr` and `openIssue` landing
   // reports, since its `beforeSelect` may clear the departing selection; `carryHistory`
   // alone opts a landing into `recordNavigation`'s rule C.
+  // `retargets` marks the arrival segment as reached by re-pointing the departing tab.
   const armCarryTo = (
     repoPath: string,
     departure: Departure | null,
     keepsHistory: boolean,
+    retargets: boolean,
   ) => {
     if (departure === null) return;
     armCarry({
       keepsHistory,
+      ...(retargets ? { retargets: true as const } : {}),
       lensFrom: departure.lensFrom,
       lens: readNavLens(repoPath),
       live: departure.state,
     });
+  };
+
+  // The one place a landing decides whether it re-points a tab: `plan.land` re-points
+  // only the tab its request captured, and only while that tab (and `given`, a caller's
+  // own earlier capture) is the departing repository's. Called only by a landing that
+  // moves to another folder, before its arms and set (a tab-list listener may write a
+  // store), with the departure read before `beforeSelect`. true: the tab now shows the
+  // target.
+  const retabAt = (
+    departure: Departure | null,
+    plan: RetargetPlan | null,
+    given?: DepartureCell,
+  ): boolean =>
+    plan !== null &&
+    departure !== null &&
+    plan.land(departure.state.repoPath, given);
+
+  // Tab places (repo-place.ts). Called only inside a landing's transition callback,
+  // before its arms and set, and never when the departing and arriving paths are one
+  // folder (`oneFolder`): that hop takes the ordinary same-folder reset, never a place.
+  // Neither writes the store.
+  const oneFolder = (from: string | null, to: string) =>
+    from !== null && normPath(from) === normPath(to);
+  // Takes the arriving tab's place; it is restored only into the folder it was saved
+  // in, and taken (so discarded) either way when the tab is known.
+  const takePlace = (to: string): RepoPlace | null => {
+    const tab = tabForPath(to);
+    if (tab == null) return null;
+    const place = takeRepoPlace(tab.identity);
+    return place && sameFolder(place.path, to, isWindows || isMac)
+      ? place
+      : null;
+  };
+  // Saves the departing repository's place when it is tabbed. `departure` was read
+  // before any `beforeSelect` or lens apply; the anchor read runs now, after them.
+  const savePlace = (departure: Departure, anchorFor: AnchorReader) => {
+    const tab = tabForPath(departure.state.repoPath);
+    if (departure.state.repoPath === null || tab == null) return;
+    saveRepoPlace(
+      tab.identity,
+      capturePlace(departure.state, departure.lensFrom, anchorFor),
+    );
+  };
+  // A place's lens step, restoreNav's crossing rule: the lens it was left under is
+  // applied session-only before the set (clearing the live remote selections, which
+  // are the departing repository's), unless the hooks know it gone. Returns lensGone.
+  const placeLensGone = (place: RepoPlace, repoPath: string): boolean => {
+    const lens = currentSegment(place.navHistory)?.lens ?? null;
+    const hooks = navLensHooks();
+    if (lens === null || hooks === null) return false;
+    const lensGone = hooks.gone(repoPath, lens);
+    if (!lensGone) runBeforeSelect(() => hooks.apply(repoPath, lens));
+    return lensGone;
+  };
+  // Beneath a target that owns the lens, a place's remote items stay only under the
+  // lens they were minted in, a null stamp counting as "origin"; an unanswered reader
+  // passes for "origin" only on proof that no `upstream` remote exists.
+  const keepsRemote = (
+    place: RepoPlace,
+    repoPath: string,
+    landed: RemoteLens | null,
+  ): boolean => {
+    const minted = currentSegment(place.navHistory)?.lens ?? "origin";
+    if (landed !== null) return landed === minted;
+    return (
+      minted === "origin" && navLensHooks()?.gone(repoPath, "upstream") === true
+    );
+  };
+  // The plain return: the place whole, its trail re-spelled to `repoPath` so the
+  // recorder keeps it. A gone lens drops the remote items and re-seeds the current
+  // segment as "origin", as restoreNav does, and then arms no board return.
+  const restoredPlace = (
+    place: RepoPlace,
+    repoPath: string,
+    lensGone: boolean,
+    epoch: number,
+  ): Partial<UiState> => {
+    const s = get();
+    const navHistory = respellTrail(
+      place.navHistory,
+      repoPath,
+      s.navHiddenTabs,
+      isWindows || isMac,
+    );
+    const patch = placePatch(
+      { ...place, navHistory },
+      !lensGone,
+      s.navHiddenTabs,
+    );
+    const trail = patch.navHistory ?? EMPTY_NAV_HISTORY;
+    const reseed = lensGone
+      ? syncLens({ ...s, ...CROSS_REPO_RESET, ...patch, repoPath }, "origin")
+      : null;
+    const entry = currentEntry(trail);
+    const anchor =
+      !reseed?.reseeded && entry?.tab === "projects" ? entry.anchor : null;
+    return {
+      ...patch,
+      navHistory: reseed ? reseed.navHistory : trail,
+      boardReturn: anchor ? { anchor, epoch } : null,
+    };
   };
 
   // Whether a cross-segment restore still stands, at its settle and again at its
@@ -972,17 +1220,28 @@ export const useUiStore = create<UiState>()((set, get) => {
   // warm-up at the press and holds on the warm-up and validation, and a press made
   // during that hold replaces the pending one. At the settle an "unknown" check sets
   // nothing, and "gone" and "refused" share one non-bumping drop of the repository's
-  // stops; only "open" lands. No Settings re-check: opening Settings bumps the epoch,
-  // which retires it. The view is tested by comparison so no view key is spelled here
-  // (the leave-guard scan fails a view write outside the store's members).
+  // stops; only "open" lands. Over a re-pointed boundary nothing lands in a
+  // destination memory places in a tab of its own, at the settle or at a queued
+  // landing; one whose tab state is still unknown lands un-kept. No Settings re-check:
+  // opening Settings bumps the epoch, which retires it. The view is tested by
+  // comparison so no view key is spelled here (the leave-guard scan fails a view write
+  // outside the store's members).
   const restoreNav = (delta: -1 | 1, opts?: NavRestoreOptions) => {
     const s = get();
+    // This press walks without an older press's pin, which would read that press's
+    // destination as free for this one too. The pin is back once the walk has read,
+    // and a press that bumps then drops it with the epoch. Off the repo view nothing
+    // walks, so nothing is set aside.
+    const olderPin = retargetPin;
+    if (s.view === "repo") retargetPin = null;
     if (s.view !== "repo") return;
     const target = restoreTarget(s, delta);
+    retargetPin = olderPin;
     if (target === null) return;
     if (target.kind === "entry") {
       const step = restoreStep(s, delta, readNavAnchor);
       if (step === null) return;
+      navPresses += 1;
       const epoch = s.interactionEpoch + 1;
       set({
         ...step.patch,
@@ -998,16 +1257,67 @@ export const useUiStore = create<UiState>()((set, get) => {
       lens: target.lens,
     };
     const epochAtRequest = bumpEpochNow();
+    navPresses += 1;
+    const press = navPresses;
+    // Over a re-pointed boundary only: the lookup the tab's re-point needs, and the
+    // pin while the destination's tab state is unknown. The pin follows the bump,
+    // which dropped any older one.
+    if (target.retargets && hasOwnTab(dest.repoPath) === undefined)
+      retargetPin = { repoPath: dest.repoPath, epoch: epochAtRequest, press };
+    const plan = target.retargets
+      ? planRetarget(
+          s.repoPath,
+          { path: dest.repoPath, name: dest.repoName ?? undefined },
+          "history",
+        )
+      : null;
+    // Over a re-pointed boundary, a destination memory now places in a tab of its own
+    // refuses the landing.
+    const ownTabNow = () =>
+      target.retargets === true && hasOwnTab(dest.repoPath) === true;
+    // Reads nothing until the landing, which lands once: its one provider read serves
+    // the step and the departing tab's saved place. A landing the own-tab test refuses
+    // reads nothing, since a read spends the departing board's opener. The test is
+    // asked on every call, so nothing may read through this reader after the landing's
+    // own re-point, which makes the test true for a landing that lands.
+    const readOnce = onceAnchorReader();
+    const reader: AnchorReader = (tab) =>
+      ownTabNow() ? undefined : readOnce(tab);
     // The departing entry and the anchor are read from live state here, at the
     // landing: they describe the stop being left, whatever happened during the hold.
     const land = () =>
       startViewTransition(
         () => {
           if (!restoreIsCurrent(epochAtRequest, delta, dest.repoPath)) return;
-          const step = restoreStep(get(), delta, readNavAnchor);
+          const step = restoreStep(get(), delta, reader);
+          // The step has read the pin; a queued landing still needed it.
+          dropRetargetPin(press);
           const crossing = step?.crossing;
           if (!step || crossing?.repoPath !== dest.repoPath) return;
+          // A stop of the same repository behind a boundary marked otherwise than the
+          // press's (the walk changed during the hold) is another target: nothing
+          // changes, silently, as for a tab-list change that moves the target.
+          if ((crossing.retargets === true) !== (target.retargets === true))
+            return;
+          // A queued landing whose destination memory now places in a tab of its own
+          // changes nothing, as the hold's own-tab arm.
+          if (ownTabNow()) {
+            opts?.onOwnTab?.(dest, delta);
+            return;
+          }
+          // The state the step read: nothing has written the store since.
+          const departure = departureNow();
           const { lens } = crossing;
+          const moving =
+            get().repoPath !== crossing.repoPath &&
+            !oneFolder(get().repoPath, crossing.repoPath);
+          // Undoing a re-point re-points the tab back; the departing place goes with
+          // its identity, so nothing is taken or saved then.
+          const retabbed =
+            moving && crossing.retargets === true && retabAt(departure, plan);
+          const place =
+            moving && !retabbed ? takePlace(crossing.repoPath) : null;
+          if (moving && !retabbed) savePlace(departure, reader);
           // A lens whose remote is known gone is not applied, and the remote item
           // minted under it is dropped, as a lens flip drops it: its number would
           // resolve against the other repository.
@@ -1016,12 +1326,23 @@ export const useUiStore = create<UiState>()((set, get) => {
           // Inside the landing, before its set, so no commit sees the restored
           // selection under the lens it was not recorded in.
           const applyLens = opts?.applyLens;
-          if (lens !== null && applyLens && !lensGone)
+          const applied = lens !== null && applyLens !== undefined && !lensGone;
+          if (applied)
             runBeforeSelect(() => applyLens(crossing.repoPath, lens));
+          // The lens the stop lands under; the place beneath it keeps its remote items
+          // only under the lens they were minted in.
+          let landed = applied ? lens : readNavLens(crossing.repoPath);
+          if (lensGone) landed = "origin";
           const patch = {
             repoPath: crossing.repoPath,
             repoName: crossing.repoName,
             ...(get().repoPath !== crossing.repoPath ? CROSS_REPO_RESET : {}),
+            ...(place
+              ? placeSelectionPatch(
+                  place,
+                  keepsRemote(place, crossing.repoPath, landed),
+                )
+              : {}),
             ...step.patch,
             ...(lensGone && step.patch.selectedPr?.kind === "remote"
               ? { selectedPr: null, pendingPrAlign: false }
@@ -1056,30 +1377,37 @@ export const useUiStore = create<UiState>()((set, get) => {
       return;
     }
     // The claim reads the epoch, so it follows the bump; validation runs beside the
-    // warm-up, never after it.
+    // warm-up, never after it. The claim plans no lookup of its own.
+    skipRetargetPlan();
     const warm = claimWarmRepoShell(dest.repoPath);
     let check: NavTargetCheck = "open";
     const validating = opts?.validate?.(dest).then((answer) => {
       check = answer;
     });
-    if (!warm && !validating) {
+    if (!warm && !validating && !plan) {
       land();
       return;
     }
     holdNavigation(
       {
-        settled: Promise.all([warm?.settled, validating]),
+        settled: Promise.all([warm?.settled, validating, plan?.settled]),
         stillCurrent: () => warm?.stillCurrent() ?? true,
       },
       () => {
         if (!restoreIsCurrent(epochAtRequest, delta, dest.repoPath)) return;
         if (check === "unknown") {
           // A check that could not tell keeps every stop, so the same press can
-          // be tried again; no set at all.
-          opts?.onUnchecked?.(dest, delta);
+          // be tried again; no set at all. Over a marked boundary whose destination
+          // is now known to have a tab of its own, the next press passes over it
+          // instead, so that is what it says.
+          dropRetargetPin(press);
+          if (target.retargets && hasOwnTab(dest.repoPath) === true)
+            opts?.onOwnTab?.(dest, delta);
+          else opts?.onUnchecked?.(dest, delta);
           return;
         }
         if (check !== "open") {
+          dropRetargetPin(press);
           // Never bumps: the user stays put, and the next press resolves against
           // the pruned history.
           const { navHistory, navHiddenTabs } = get();
@@ -1091,6 +1419,13 @@ export const useUiStore = create<UiState>()((set, get) => {
             ),
           });
           opts?.onDead?.(dest, delta, check);
+          return;
+        }
+        if (target.retargets && hasOwnTab(dest.repoPath) === true) {
+          // Learned only at the settle: nothing changes, and the memo now warm makes
+          // the next press pass over it.
+          dropRetargetPin(press);
+          opts?.onOwnTab?.(dest, delta);
           return;
         }
         land();
@@ -1155,19 +1490,54 @@ export const useUiStore = create<UiState>()((set, get) => {
         interceptSettingsLeave(() => get().openRepo(info, opts))
       )
         return;
-      bumpEpochNow();
+      const epochAtRequest = bumpEpochNow();
       startViewTransition(() => {
-        set({
-          view: "repo",
-          previousView: "repo",
-          repoPath: info.root,
-          repoName: info.name,
-          repoTab: "changes",
-          // Clear the live fields; the previous repo's draft stays in
-          // commitDrafts (keyed by repo+branch) and CommitBox reloads the new
-          // repo's draft once its branch is known.
-          ...CROSS_REPO_RESET,
-        });
+        const departure = departureNow();
+        const from = departure.state.repoPath;
+        if (from === info.root && tabForPath(from) != null) {
+          // The live state is this tab's place, so it stays, trail and commit box
+          // included: nothing would reload the commit mirrors, since neither the
+          // path nor the branch moves. Dialogs and one-shots close as on any open.
+          set({
+            view: "repo",
+            previousView: "repo",
+            repoPath: info.root,
+            repoName: info.name,
+            localPrCreate: null,
+            commitDialogOpen: false,
+            pendingIssueDraft: null,
+            pendingCreate: null,
+            repoSettingsRequest: null,
+            boardReturn: null,
+          });
+        } else {
+          const moving = !oneFolder(from, info.root);
+          // A re-point takes and saves no place: the departing identity leaves the
+          // list, its place with it, and the arrival has none.
+          const retabbed = moving && retabAt(departure, opts?.retarget ?? null);
+          const place = moving && !retabbed ? takePlace(info.root) : null;
+          const lensGone = place !== null && placeLensGone(place, info.root);
+          const reader = onceAnchorReader();
+          if (moving && !retabbed) savePlace(departure, reader);
+          // The re-pointed tab keeps its trail, a return to a tab's saved place
+          // restores that place's trail, and any other open starts over.
+          if (retabbed) armCarryTo(info.root, departure, true, true);
+          armAnchorReader(reader);
+          set({
+            view: "repo",
+            previousView: "repo",
+            repoPath: info.root,
+            repoName: info.name,
+            repoTab: "changes",
+            // Clear the live fields; the previous repo's draft stays in
+            // commitDrafts (keyed by repo+branch) and CommitBox reloads the new
+            // repo's draft once its branch is known.
+            ...CROSS_REPO_RESET,
+            ...(place
+              ? restoredPlace(place, info.root, lensGone, epochAtRequest)
+              : {}),
+          });
+        }
         opts?.onApplied?.();
       }, repoViewMotion());
     },
@@ -1177,7 +1547,8 @@ export const useUiStore = create<UiState>()((set, get) => {
     },
     closeRepoUnguarded: () => {
       bumpEpochNow();
-      startViewTransition(() =>
+      startViewTransition(() => {
+        savePlace(departureNow(), readNavAnchor);
         set({
           view: "welcome",
           previousView: "welcome",
@@ -1185,8 +1556,8 @@ export const useUiStore = create<UiState>()((set, get) => {
           repoName: null,
           repoTab: "changes",
           ...CROSS_REPO_RESET,
-        }),
-      );
+        });
+      });
     },
     openPr: (target) => {
       if (interceptSettingsLeave(() => get().openPr(target))) return;
@@ -1206,9 +1577,30 @@ export const useUiStore = create<UiState>()((set, get) => {
           runBeforeSelect(target.beforeSelect);
           const departure = beforeSelectDeparture;
           const switchingRepo = get().repoPath !== target.repoPath;
+          // The caller's `beforeSelect` owns the lens, so the place's is never applied.
+          const moving =
+            switchingRepo && !oneFolder(get().repoPath, target.repoPath);
+          // As in openRepo, with the plan this navigator's claim made.
+          const retabbed =
+            moving &&
+            retabAt(
+              departure,
+              takeClaimedRetarget(target.repoPath, warm),
+              target.departure,
+            );
+          const place = moving && !retabbed ? takePlace(target.repoPath) : null;
+          const reader = onceAnchorReader();
+          if (moving && !retabbed && departure) savePlace(departure, reader);
+          const landed = readNavLens(target.repoPath);
           // After `beforeSelect`, which can write the store and would spend the marks.
           armLinkHop();
-          armCarryTo(target.repoPath, departure, target.carryHistory === true);
+          armCarryTo(
+            target.repoPath,
+            departure,
+            target.carryHistory === true || retabbed,
+            retabbed,
+          );
+          armAnchorReader(reader);
           set({
             view: "repo",
             previousView: "repo",
@@ -1217,8 +1609,15 @@ export const useUiStore = create<UiState>()((set, get) => {
             repoTab: "pulls",
             // Switching repos clears the rest the way openRepo does; staying in
             // the same repo keeps your other selections and just retargets the PR.
-            // The explicit PR keys come AFTER the spread so it can't null them.
+            // The explicit PR keys come AFTER the spread so it can't null them,
+            // nor a tab's place restored beneath them.
             ...(switchingRepo ? CROSS_REPO_RESET : {}),
+            ...(place
+              ? placeSelectionPatch(
+                  place,
+                  keepsRemote(place, target.repoPath, landed),
+                )
+              : {}),
             selectedPr: { kind: target.kind, id: target.ref },
             pendingPrSection: target.section,
             // In THIS set, not a follow-up one: a second set() would be clobbered
@@ -1265,8 +1664,28 @@ export const useUiStore = create<UiState>()((set, get) => {
           runBeforeSelect(target.beforeSelect);
           const departure = beforeSelectDeparture;
           const switchingRepo = get().repoPath !== target.repoPath;
+          // As in openPr: the caller's `beforeSelect` owns the lens.
+          const moving =
+            switchingRepo && !oneFolder(get().repoPath, target.repoPath);
+          const retabbed =
+            moving &&
+            retabAt(
+              departure,
+              takeClaimedRetarget(target.repoPath, warm),
+              target.departure,
+            );
+          const place = moving && !retabbed ? takePlace(target.repoPath) : null;
+          const reader = onceAnchorReader();
+          if (moving && !retabbed && departure) savePlace(departure, reader);
+          const landed = readNavLens(target.repoPath);
           armLinkHop();
-          armCarryTo(target.repoPath, departure, target.carryHistory === true);
+          armCarryTo(
+            target.repoPath,
+            departure,
+            target.carryHistory === true || retabbed,
+            retabbed,
+          );
+          armAnchorReader(reader);
           set({
             view: "repo",
             previousView: "repo",
@@ -1275,8 +1694,14 @@ export const useUiStore = create<UiState>()((set, get) => {
             repoTab: "issues",
             // Switching repos clears the rest the way openRepo does; the issue
             // comes AFTER the spread so the reset can't null the very selection
-            // this navigation is landing on.
+            // this navigation is landing on, nor a place restored beneath it.
             ...(switchingRepo ? CROSS_REPO_RESET : {}),
+            ...(place
+              ? placeSelectionPatch(
+                  place,
+                  keepsRemote(place, target.repoPath, landed),
+                )
+              : {}),
             selectedIssue: { kind: "remote", id: String(target.number) },
           });
         }, motion);
@@ -1304,8 +1729,26 @@ export const useUiStore = create<UiState>()((set, get) => {
           if (target.stillValid?.(epochAtRequest) === false) return;
           const departure = departureNow();
           const switchingRepo = get().repoPath !== target.repoPath;
+          // Nothing else picks a lens here, so the place's is applied as on a plain
+          // return.
+          const moving =
+            switchingRepo && !oneFolder(get().repoPath, target.repoPath);
+          const retabbed =
+            moving &&
+            retabAt(
+              departure,
+              takeClaimedRetarget(target.repoPath, warm),
+              target.departure,
+            );
+          const place = moving && !retabbed ? takePlace(target.repoPath) : null;
+          const lensGone =
+            place !== null && placeLensGone(place, target.repoPath);
+          const reader = onceAnchorReader();
+          if (moving && !retabbed) savePlace(departure, reader);
           armLinkHop();
-          if (target.carryHistory) armCarryTo(target.repoPath, departure, true);
+          if (target.carryHistory || retabbed)
+            armCarryTo(target.repoPath, departure, true, retabbed);
+          armAnchorReader(reader);
           set({
             view: "repo",
             previousView: "repo",
@@ -1313,6 +1756,7 @@ export const useUiStore = create<UiState>()((set, get) => {
             repoName: target.repoName,
             repoTab: "actions",
             ...(switchingRepo ? CROSS_REPO_RESET : {}),
+            ...(place ? placeSelectionPatch(place, !lensGone) : {}),
             // After the reset (which nulls it) so the run stays selected.
             selectedRunId: target.runId,
           });
@@ -1342,7 +1786,24 @@ export const useUiStore = create<UiState>()((set, get) => {
           if (target.stillValid?.(epochAtRequest) === false) return;
           const departure = departureNow();
           const switchingRepo = get().repoPath !== target.repoPath;
-          if (target.carryHistory) armCarryTo(target.repoPath, departure, true);
+          // As in openRun: the place's lens is applied.
+          const moving =
+            switchingRepo && !oneFolder(get().repoPath, target.repoPath);
+          const retabbed =
+            moving &&
+            retabAt(
+              departure,
+              takeClaimedRetarget(target.repoPath, warm),
+              target.departure,
+            );
+          const place = moving && !retabbed ? takePlace(target.repoPath) : null;
+          const lensGone =
+            place !== null && placeLensGone(place, target.repoPath);
+          const reader = onceAnchorReader();
+          if (moving && !retabbed) savePlace(departure, reader);
+          if (target.carryHistory || retabbed)
+            armCarryTo(target.repoPath, departure, true, retabbed);
+          armAnchorReader(reader);
           set({
             view: "repo",
             previousView: "repo",
@@ -1350,6 +1811,7 @@ export const useUiStore = create<UiState>()((set, get) => {
             repoName: target.repoName,
             repoTab: "agent",
             ...(switchingRepo ? CROSS_REPO_RESET : {}),
+            ...(place ? placeSelectionPatch(place, !lensGone) : {}),
           });
           target.onApplied?.();
         }, motion);
@@ -1377,7 +1839,24 @@ export const useUiStore = create<UiState>()((set, get) => {
           if (target.stillValid?.(epochAtRequest) === false) return;
           const departure = departureNow();
           const switchingRepo = get().repoPath !== target.repoPath;
-          if (target.carryHistory) armCarryTo(target.repoPath, departure, true);
+          // As in openRun: the place's lens is applied.
+          const moving =
+            switchingRepo && !oneFolder(get().repoPath, target.repoPath);
+          const retabbed =
+            moving &&
+            retabAt(
+              departure,
+              takeClaimedRetarget(target.repoPath, warm),
+              target.departure,
+            );
+          const place = moving && !retabbed ? takePlace(target.repoPath) : null;
+          const lensGone =
+            place !== null && placeLensGone(place, target.repoPath);
+          const reader = onceAnchorReader();
+          if (moving && !retabbed) savePlace(departure, reader);
+          if (target.carryHistory || retabbed)
+            armCarryTo(target.repoPath, departure, true, retabbed);
+          armAnchorReader(reader);
           set({
             view: "repo",
             previousView: "repo",
@@ -1385,6 +1864,11 @@ export const useUiStore = create<UiState>()((set, get) => {
             repoName: target.repoName,
             ...(target.tab ? { repoTab: target.tab } : {}),
             ...(switchingRepo ? CROSS_REPO_RESET : {}),
+            ...(place ? placeSelectionPatch(place, !lensGone) : {}),
+            // With no tab named, the place's tab is the destination, Changes when hidden.
+            ...(place && !target.tab
+              ? { repoTab: placeLandingTab(place, get().navHiddenTabs) }
+              : {}),
           });
           target.onApplied?.();
         }, motion);
@@ -1782,12 +2266,23 @@ export const useUiStore = create<UiState>()((set, get) => {
       else set({ navHistory });
     },
     setNavHiddenTabs: (tabs) => {
-      const { navHiddenTabs, navHistory } = get();
+      const s = get();
+      const { navHiddenTabs, navHistory } = s;
       const next = new Set(tabs);
       const same =
         next.size === new Set(navHiddenTabs).size &&
         navHiddenTabs.every((tab) => next.has(tab));
       if (same) return;
+      // A hidden tab renders no panel, so the user on it moves to Changes, whose stop takes
+      // the hidden one's place in the trail (placePatch's rule on a restore); under any view.
+      if (next.has(s.repoTab)) {
+        set({
+          navHiddenTabs: tabs,
+          repoTab: "changes",
+          navHistory: replaceCurrentStop(navHistory, tabs, "changes", s),
+        });
+        return;
+      }
       set({
         navHiddenTabs: tabs,
         navHistory: pruneHiddenTabs(navHistory, tabs),
@@ -1805,8 +2300,31 @@ export const useUiStore = create<UiState>()((set, get) => {
 // listener registered after it must react to a field change, never to the call itself.
 // The outer pass reads the live state, so `navHistory` itself reads as changed in both.
 useUiStore.subscribe((next, prev) => {
+  if (next.interactionEpoch !== prev.interactionEpoch) retargetPin = null;
   const hop = takeLinkHop();
   const carry = takeCarry();
-  const navHistory = recordNavigation(next, prev, hop, readNavAnchor, carry);
+  const navHistory = recordNavigation(
+    next,
+    prev,
+    hop,
+    takeAnchorReader(),
+    carry,
+  );
   if (navHistory !== next.navHistory) useUiStore.setState({ navHistory });
+});
+
+// The tab probe Back and Forward's walk asks about a stop behind a re-pointed
+// boundary, and about a stop next to one it passed over. It names the tab by its
+// identity, one name for every folder of the repository, and never names one for a
+// path memory cannot place: a stop it cannot tell about stays reachable.
+registerNavTabProbe((repoPath) => {
+  const pin = retargetPin;
+  if (
+    pin !== null &&
+    pin.repoPath === repoPath &&
+    pin.press === navPresses &&
+    pin.epoch === useUiStore.getState().interactionEpoch
+  )
+    return false;
+  return ownTabIdentity(repoPath);
 });
