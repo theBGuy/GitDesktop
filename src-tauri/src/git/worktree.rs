@@ -1018,11 +1018,13 @@ fn parse_worktree_dirs(text: &str) -> Option<WorktreeDirs> {
     }
 }
 
-/// The worktree path git itself removes, read from `<admin>/gitdir` the way
-/// `get_linked_worktree` (worktree.c, v2.51.1) does: trailing whitespace trimmed, one
-/// `/.git` suffix stripped, a relative path resolved against the admin dir. `None` when
-/// the file can't be read or names nothing, where git finds no worktree to remove.
-fn registered_path(admin: &Path) -> Option<String> {
+/// The worktree path git records for a linked worktree (the one it removes), read from
+/// `<admin>/gitdir` the way `get_linked_worktree` (worktree.c, v2.51.1) does: trailing
+/// whitespace trimmed, one `/.git` suffix stripped, a relative path resolved against the
+/// admin dir. `None` when the file can't be read, names nothing, or names a relative
+/// path that doesn't resolve to an existing one (git, which resolves it forgivingly,
+/// may still list that worktree).
+pub(crate) fn registered_path(admin: &Path) -> Option<String> {
     let text = std::fs::read_to_string(admin.join("gitdir")).ok()?;
     let recorded = registered_path_text(&text)?;
     if git_path_is_absolute(recorded) {

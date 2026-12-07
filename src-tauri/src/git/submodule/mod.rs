@@ -319,8 +319,9 @@ mod child_repo {
     /// folder (stopped at the folder's parent, so git's ownership and format checks
     /// apply) and accepted only when it is not the parent's repository (another common
     /// dir), git takes the folder as its work tree, and the repository names the folder
-    /// itself: its git dir is the folder's `.git` directory in place, or its own
-    /// `core.worktree` points back. A gitfile alone is the folder's claim, which any
+    /// itself: its git dir is the folder's `.git` directory in place, its own
+    /// `core.worktree` points back, or it is a linked worktree's admin dir whose `gitdir`
+    /// record names the folder. A gitfile alone is the folder's claim, which any
     /// folder can make about any repository. Every child-side git then runs pinned
     /// (`--git-dir=<dir>/`, `--work-tree`) and never discovers. The trailing slash is
     /// the guard: with a file at the pinned path git exits 128 instead of following it
@@ -337,6 +338,18 @@ mod child_repo {
         git_dir: String,
         git_dir_arg: String,
         work_tree_arg: String,
+        linked: Option<LinkedAdmin>,
+    }
+
+    /// The module repo whose linked worktree the folder is.
+    #[derive(Debug)]
+    struct LinkedAdmin {
+        /// The repo's common dir, as git printed it.
+        common: String,
+        /// The worktree path git lists for the admin dir, when its `gitdir` record names
+        /// the folder; `None` when the folder resolved through `core.worktree` (arm (b))
+        /// instead, so the registration isn't confirmed as the folder's.
+        listed: Option<String>,
     }
 
     impl ChildRepo {
@@ -347,12 +360,12 @@ mod child_repo {
         /// the folder (V3), is `Unreadable` with its line. The git dir, common dir and
         /// work tree are three discovering reads, each less exactly one trailing newline,
         /// since a folder path may hold or end in CR or LF. V3 costs a gitfile layout one
-        /// more spawn; the own `.git` directory and a linked worktree's admin dir need
-        /// none. A link or junction at any component between the parent's root and the
-        /// folder is `Replaced`, as one at the folder is: either way the path doesn't
-        /// reach a folder of the parent, and git run through it reads the link's target.
-        /// A path git prints that holds the lossy decode's marker is `Unreadable`, never
-        /// compared.
+        /// more spawn; the own `.git` directory, and a linked worktree's admin dir whose
+        /// record names the folder, need none. A link or junction at any component
+        /// between the parent's root and the folder is `Replaced`, as one at the folder
+        /// is: either way the path doesn't reach a folder of the parent, and git run
+        /// through it reads the link's target. A path git prints that holds the lossy
+        /// decode's marker is `Unreadable`, never compared.
         pub(super) async fn resolve(
             repo_path: &str,
             worktree: &Path,
@@ -425,9 +438,15 @@ mod child_repo {
             let git_dir_arg = format!("--git-dir={}/", git_dir.trim_end_matches('/'));
             // V3: the repository names the folder back. Arms (a) and (c) read the disk;
             // arm (b), asked without the folder's `.git` entry from the parent's root and
-            // pinned to the git dir alone, gets the folder only when `core.worktree` names
-            // it, and the cwd otherwise.
-            if !own_git_dir(git_dir, &folder)? && !linked_back_link(git_dir, common_dir, &folder)? {
+            // pinned to the git dir alone, gets the folder only when the `core.worktree` git
+            // applies to that git dir names it, and the cwd otherwise.
+            let linked = listed_admin(git_dir, common_dir)?;
+            let listed = if linked {
+                linked_listing(git_dir, &folder)?
+            } else {
+                None
+            };
+            if !(own_git_dir(git_dir, &folder)? || listed.is_some()) {
                 let args = [
                     git_dir_arg.as_str(),
                     "rev-parse",
@@ -450,9 +469,45 @@ mod child_repo {
             Ok(ChildRepo {
                 git_dir_arg,
                 work_tree_arg: format!("--work-tree={folder}"),
+                linked: linked.then(|| LinkedAdmin {
+                    common: common_dir.to_string(),
+                    listed,
+                }),
                 git_dir: git_dir.to_string(),
                 folder,
             })
+        }
+
+        /// Whether the folder resolved as a linked worktree of its module repo.
+        pub(super) fn is_linked_worktree(&self) -> bool {
+            self.linked.is_some()
+        }
+
+        /// For a folder that is a linked worktree of its module repo, deletes that
+        /// worktree, the folder and its admin dir together, through the repo's own `git
+        /// worktree remove`, which keeps a locked one and (without `force`) one with local
+        /// changes, and resolves its own registration. `None` when the folder isn't a
+        /// linked worktree; otherwise whether git deleted it, or why the data stays.
+        pub(super) async fn remove_linked_worktree(
+            &self,
+            force: bool,
+            timeout: Duration,
+        ) -> Option<Result<(), String>> {
+            let linked = self.linked.as_ref()?;
+            let Some(listed) = linked.listed.as_deref() else {
+                return Some(Err(
+                    "its worktree registration couldn't be confirmed".to_string()
+                ));
+            };
+            let pin = format!("--git-dir={}/", linked.common.trim_end_matches('/'));
+            let mut argv = vec![pin.as_str(), "worktree", "remove"];
+            if force {
+                argv.push("--force");
+            }
+            argv.extend(["--", listed]);
+            // The module repo as cwd: the folder is what this deletes.
+            let run = run_git_raw(Some(&linked.common), &argv, timeout).await;
+            Some(linked_removal_result(run, admin_gone(&self.git_dir)))
         }
 
         /// The folder as the parent joined it: a lock key, a credential lookup's cwd,
@@ -546,33 +601,66 @@ mod child_repo {
         Ok(named && dir.parent() == Some(canonical(folder)?.as_path()))
     }
 
-    /// V3's arm (c): the git dir is a linked worktree's admin dir, directly under the
-    /// common dir's `worktrees/` as git lists them, and its `gitdir` file names
-    /// `<folder>/.git`. git ignores `core.worktree` for a linked admin dir, so that file is
-    /// the back-link. A relative entry is joined to the git dir as git printed it: a
-    /// canonical (verbatim) Windows path resolves neither `..` nor `/`.
-    fn linked_back_link(git_dir: &str, common_dir: &str, folder: &str) -> Result<bool, Unusable> {
-        let listed = canonical(common_dir)?.join("worktrees");
-        if canonical(git_dir)?.parent() != Some(listed.as_path()) {
+    /// Whether the git dir is a linked worktree's admin dir: directly under the common
+    /// dir's `worktrees/`, as git lists them, and neither the common dir nor one of its
+    /// ancestors (which a linked `worktrees` could make it). That directory is resolved
+    /// whole, so a junction or the on-disk spelling of `worktrees` compares as the admin
+    /// dir's parent does.
+    fn listed_admin(git_dir: &str, common_dir: &str) -> Result<bool, Unusable> {
+        let Ok(listed) = std::fs::canonicalize(format!("{common_dir}/worktrees")) else {
             return Ok(false);
+        };
+        let dir = canonical(git_dir)?;
+        Ok(dir.parent() == Some(listed.as_path()) && !canonical(common_dir)?.starts_with(&dir))
+    }
+
+    /// V3's arm (c), for a [`listed_admin`] git dir: the worktree path its `gitdir` record
+    /// names, when that is the folder. Without `extensions.worktreeConfig`, git ignores
+    /// the shared config's `core.worktree` for a linked admin dir; whatever `core.worktree`
+    /// git does apply is arm (b)'s. A record that can't be read, doesn't resolve, or
+    /// isn't [`fully_qualified`] leaves the verdict to arm (b).
+    fn linked_listing(git_dir: &str, folder: &str) -> Result<Option<String>, Unusable> {
+        // The git dir as git printed it: a relative record joined to a canonical
+        // (verbatim) Windows path resolves neither `..` nor `/`.
+        let Some(recorded) = crate::git::worktree::registered_path(Path::new(git_dir)) else {
+            return Ok(None);
+        };
+        if !fully_qualified(&recorded) {
+            return Ok(None);
         }
-        let file = Path::new(git_dir).join("gitdir");
-        let bytes = std::fs::read(&file)
-            .map_err(|e| unreadable(format!("couldn't read {}: {e}", file.display())))?;
-        let text = String::from_utf8(bytes).map_err(|_| unreadable(NOT_UTF8_PATH.into()))?;
-        if text.contains(LOSSY) {
-            return Err(unreadable(NOT_UTF8_PATH.into()));
+        let folder = canonical(folder)?;
+        let names_folder = std::fs::canonicalize(&recorded).is_ok_and(|path| path == folder);
+        Ok(names_folder.then_some(recorded))
+    }
+
+    /// `worktree remove`'s outcome as Remove reports it. git still deletes the admin dir
+    /// after failing on the folder, and the runner can fail after git did, so any failure
+    /// with the admin dir gone is a deletion: the data's state is read, never inferred.
+    pub(super) fn linked_removal_result(
+        run: AppResult<GitOutput>,
+        admin_gone: bool,
+    ) -> Result<(), String> {
+        match run {
+            Ok(out) if out.code == 0 => Ok(()),
+            _ if admin_gone => Ok(()),
+            Ok(out) => Err(unreadable_reason(&out.stderr, out.code)),
+            Err(e) => Err(nonempty_reason(e.to_string())),
         }
-        // git writes the path and a line ending; never `trim`, which could bend a path.
-        let dot_git = Path::new(git_dir).join(text.trim_end_matches(['\r', '\n']));
-        // As in arm (a): the name compared exactly, and `.git` itself never canonicalized.
-        if dot_git.file_name().is_none_or(|name| name != ".git") {
-            return Ok(false);
-        }
-        match dot_git.parent() {
-            Some(checkout) => same_dir(&checkout.to_string_lossy(), folder),
-            None => Ok(false),
-        }
+    }
+
+    /// Whether a linked worktree's admin dir no longer exists (an lstat; a read failure is
+    /// not "gone").
+    fn admin_gone(git_dir: &str) -> bool {
+        matches!(
+            std::fs::symlink_metadata(git_dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    }
+
+    /// Whether a recorded path names one place wherever the app runs: Windows `C:x` and
+    /// `\x` resolve against the process's current directory or drive.
+    pub(super) fn fully_qualified(path: &str) -> bool {
+        Path::new(path).is_absolute()
     }
 
     /// Whether a component between the parent's root and the folder, the folder itself
@@ -1357,7 +1445,7 @@ mod tests {
     /// The paired layout: `<dir>/<name>`, a linked worktree of the host, whose `libs/dep`
     /// is a linked worktree of the host's own `libs/dep` module repo. Returns the
     /// superproject worktree, the folder and the folder's admin dir as git prints it.
-    async fn paired_layout(
+    pub(super) async fn paired_layout(
         dir: &Path,
         host: &str,
         name: &str,
@@ -1380,26 +1468,37 @@ mod tests {
         std::fs::canonicalize(path).unwrap_or_else(|e| panic!("{path}: {e}"))
     }
 
+    /// Whether this git writes relative worktree paths on request: 2.48 and later.
+    async fn git_writes_relative_worktrees(cwd: &str) -> bool {
+        let version = git(cwd, &["version"]).await;
+        let mut parts = version.trim().trim_start_matches("git version ").split('.');
+        let mut next = || parts.next().and_then(|part| part.parse::<u32>().ok());
+        matches!((next(), next()), (Some(major), Some(minor)) if (major, minor) >= (2, 48))
+    }
+
     #[tokio::test]
     async fn child_repo_accepts_a_linked_worktree_of_the_module_repo() {
         let (dir, host, _dep) = host_with_submodule("child-repo-paired").await;
         let module = abs_git_path(&sub_dir(&host), "--git-dir").await;
+        let writes_relative = git_writes_relative_worktrees(&host).await;
         for (name, relative) in [("wt-abs", false), ("wt-rel", true)] {
+            if relative && !writes_relative {
+                eprintln!("{name} skipped: git before 2.48 writes only absolute worktree paths");
+                continue;
+            }
             let (wt, folder, admin) = paired_layout(dir.path(), &host, name, relative).await;
             assert!(
                 admin.starts_with(&format!("{module}/worktrees/")),
                 "fixture: {admin}"
             );
             let written = std::fs::read_to_string(Path::new(&admin).join("gitdir")).unwrap();
-            if relative && Path::new(written.trim_end()).is_absolute() {
-                continue; // git before 2.48 ignores `worktree.useRelativePaths`.
-            }
             assert_eq!(
                 Path::new(written.trim_end()).is_relative(),
                 relative,
                 "{written}"
             );
-            // Arm (b) can't name the folder: git ignores core.worktree for a linked admin dir.
+            // Arm (b) can't name the folder: git ignores the shared config's core.worktree
+            // for a linked admin dir.
             let pin = format!("--git-dir={admin}/");
             let args = [
                 pin.as_str(),
@@ -1439,34 +1538,60 @@ mod tests {
         point_gitfile(&folder, &admin);
 
         let gitdir = Path::new(&admin).join("gitdir");
+        std::fs::create_dir(Path::new(&folder).join("below")).unwrap();
         let cases = [
             (format!("{folder_b}/.git\n"), "another folder"),
-            (format!("{folder}/notgit\n"), "not a .git entry"),
+            (format!("{folder}/below/.git\n"), "a folder below this one"),
         ];
         for (text, case) in cases {
             std::fs::write(&gitdir, text).unwrap();
             assert_eq!(resolve_refusal(&wt, &folder).await, v3, "{case}");
         }
-
+        // Root-relative (`\x`) resolves against the process's current drive, so it names
+        // this folder only by accident of where the app runs; checked where it does.
+        #[cfg(windows)]
+        if let Some(rooted) = folder.get(2..).filter(|_| folder.get(1..2) == Some(":")) {
+            if std::fs::canonicalize(rooted).is_ok_and(|p| p == canonical_test_path(&folder)) {
+                std::fs::write(&gitdir, format!("{rooted}/.git\n")).unwrap();
+                assert_eq!(
+                    resolve_refusal(&wt, &folder).await,
+                    v3,
+                    "root-relative record"
+                );
+            }
+        }
         std::fs::remove_file(&gitdir).unwrap();
-        let (checkout, reason) = resolve_refusal(&wt, &folder).await;
-        assert_eq!(checkout, SubmoduleCheckout::Unreadable);
-        let reason = reason.unwrap();
-        assert!(reason.starts_with("couldn't read "), "{reason}");
+        assert_eq!(resolve_refusal(&wt, &folder).await, v3, "no gitdir file");
 
         // Restored, the layout resolves: each refusal above is its one change.
         std::fs::write(&gitdir, format!("{folder}/.git\n")).unwrap();
         ChildRepo::resolve(&wt, Path::new(&folder)).await.unwrap();
 
-        // The same admin dir, moved out of the module repo's `worktrees/`.
+        // The same admin dir moved under another `worktrees/`, outside the module repo,
+        // its `commondir` still naming the module repo.
         let module = abs_git_path(&sub_dir(&host), "--git-dir").await;
-        let elsewhere = Path::new(&module).join("elsewhere");
-        std::fs::create_dir(&elsewhere).unwrap();
+        let elsewhere = dir.path().join("outside/worktrees");
+        std::fs::create_dir_all(&elsewhere).unwrap();
         let moved = elsewhere.join("dep").to_string_lossy().into_owned();
         std::fs::rename(&admin, &moved).unwrap();
+        std::fs::write(Path::new(&moved).join("commondir"), format!("{module}\n")).unwrap();
         point_gitfile(&folder, &moved);
         assert_eq!(abs_git_path(&folder, "--git-common-dir").await, module);
         assert_eq!(resolve_refusal(&wt, &folder).await, v3);
+    }
+
+    /// A `worktrees` entry linked to the module repo's own parent puts the repo itself
+    /// "under `worktrees/`"; it must still read as the module repo, never as a linked
+    /// admin dir that Remove's cleanup could delete whole.
+    #[tokio::test]
+    async fn child_repo_never_reads_its_module_repo_as_a_linked_admin_dir() {
+        let f = gitlink_fixture("child-repo-common-admin").await;
+        let module = abs_git_path(&f.sub, "--git-dir").await;
+        let parent = Path::new(&module).parent().unwrap().to_path_buf();
+        link_dir(&Path::new(&module).join("worktrees"), &parent);
+        let child = child_at(&f.sub).await;
+        assert_eq!(child.git_dir(), module);
+        assert!(!child.is_linked_worktree());
     }
 
     #[tokio::test]
@@ -1691,16 +1816,19 @@ mod tests {
     }
 
     /// Runner calls inside `mod child_repo` whose argv isn't `&self.argv(..)`, bar
-    /// `resolve`'s discovering reads (the only source of a pin, named in full), and how
-    /// many runner calls the scan read, over the module's code view, a call counting only
-    /// when its callee is code. A source that does not lex, or whose module
-    /// `child_repo_span` refuses, yields that error as the stray.
+    /// `resolve`'s discovering reads (the only source of a pin, named in full) and
+    /// `remove_linked_worktree`'s module-repo call (pinned to the common dir, since the
+    /// worktree it removes is the folder), and how many runner calls the scan read, over
+    /// the module's code view, a call counting only when its callee is code. A source
+    /// that does not lex, or whose module `child_repo_span` refuses, yields that error as
+    /// the stray.
     fn unpinned_child_calls(source: &str) -> (usize, Vec<String>) {
         const DISCOVERING: [&str; 3] = [
             "run_git_raw_env(Some(&folder),&args,&env,DEFAULT_TIMEOUT",
             "run_git_raw(Some(repo_path),&parent_args,DEFAULT_TIMEOUT",
             "run_git_raw(Some(repo_path),&args,DEFAULT_TIMEOUT",
         ];
+        const MODULE_REPO: &str = "run_git_raw(Some(&linked.common),&argv,timeout";
         let source = source.replace("\r\n", "\n");
         let lexed = match lex_rust(&source) {
             Ok(lexed) => lexed,
@@ -1733,7 +1861,9 @@ mod tests {
                 &rest[..rest.bytes().position(|b| !ident(b)).unwrap_or(rest.len())]
             });
             let call = format!("{name}({}", args.join(","));
-            if !(within == "resolve" && DISCOVERING.contains(&call.as_str())) {
+            let named = (within == "resolve" && DISCOVERING.contains(&call.as_str()))
+                || (within == "remove_linked_worktree" && call == MODULE_REPO);
+            if !named {
                 stray.push(format!("{within}: {call}"));
             }
         }
@@ -2972,6 +3102,54 @@ mod tests {
             "[ -n \"$GD_REENTRY\" ] && exit 0\n\
              GD_REENTRY=1 git update-index --cacheinfo 160000,{sha},libs/dep\nexit 1\n"
         )
+    }
+
+    /// A failed `worktree remove`, or a runner failure after git ran, reports the
+    /// deletion when the admin dir is gone, and git's line or the runner's error when not.
+    #[test]
+    fn a_failed_linked_removal_reads_whether_the_admin_dir_is_gone() {
+        let refused = || {
+            Ok(GitOutput {
+                stdout: Vec::new(),
+                stderr: "error: failed to delete 'x'\n".into(),
+                code: 1,
+            })
+        };
+        let runner = || Err(AppError::Command("timed out".into()));
+        assert_eq!(child_repo::linked_removal_result(refused(), true), Ok(()));
+        assert_eq!(child_repo::linked_removal_result(runner(), true), Ok(()));
+        assert_eq!(
+            child_repo::linked_removal_result(refused(), false),
+            Err("error: failed to delete 'x'".into())
+        );
+        assert_eq!(
+            child_repo::linked_removal_result(runner(), false),
+            Err("timed out".into())
+        );
+        let removed = GitOutput {
+            stdout: Vec::new(),
+            stderr: String::new(),
+            code: 0,
+        };
+        assert_eq!(
+            child_repo::linked_removal_result(Ok(removed), false),
+            Ok(())
+        );
+    }
+
+    /// Pins the qualification a linked record needs on every drive layout; the
+    /// resolver test's root-relative case runs only where the fixture's drive is the
+    /// process's own.
+    #[test]
+    fn a_linked_record_must_be_fully_qualified() {
+        #[cfg(windows)]
+        let (qualified, unqualified) = (r"C:\x", [r"\x", "C:x", "x"]);
+        #[cfg(not(windows))]
+        let (qualified, unqualified) = ("/x", ["x", "./x", "../x"]);
+        assert!(child_repo::fully_qualified(qualified));
+        for path in unqualified {
+            assert!(!child_repo::fully_qualified(path), "{path}");
+        }
     }
 
     /// Arm (a) takes only the on-disk name `.git`: a `.Git` directory inside the folder
