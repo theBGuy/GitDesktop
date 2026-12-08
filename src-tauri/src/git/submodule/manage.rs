@@ -115,7 +115,8 @@ fn inferred_added_path(
 /// couldn't roll back, a failure once git linked the folder, or a `.git` Remove can't check.
 /// `delete_embedded_repo`, the user's accepted deletion of that repository, needs `force`
 /// and skips the move, so deinit then clears the folder with its repository; its data is
-/// that `.git` directory, never the module dir for its name.
+/// that `.git` directory. The module dir for its name is never touched, only read to
+/// report a repository still stored there.
 /// `delete_module_data` additionally erases the submodule's repository data, which
 /// git otherwise keeps; for a submodule that is a linked worktree of a module repo, only
 /// that worktree, through git's own `worktree remove`, which keeps a locked one, since
@@ -375,11 +376,15 @@ pub(crate) async fn git_submodule_remove_core(
             Err(why) => outcome.module_data_error = Some(why),
         }
     } else if delete_module_data && delete_embedded_repo {
-        // The data is the folder's own `.git`, which no move took; the module dir
-        // for its name may hold another submodule's repository, so it is never touched.
+        // The data is the folder's own `.git`, which no move took. The module dir for its
+        // name may hold another submodule's repository: never touched, only read to report
+        // a repository still stored there.
         match home {
             Some(DataHome::At(kept)) => match left_at(&kept) {
-                None => outcome.module_data_deleted = true,
+                None => match stored_under_name(&repo_path, name.as_deref()).await {
+                    None => outcome.module_data_deleted = true,
+                    why => outcome.module_data_error = why,
+                },
                 why => outcome.module_data_error = why,
             },
             _ => outcome.module_data_error = Some(UNKNOWN_MODULE_DATA.to_string()),
@@ -723,6 +728,31 @@ fn left_at(kept: &Path) -> Option<String> {
         Err(e) if absent(&e) => None,
         seen => Some(kept_at(kept, seen.is_ok_and(|meta| meta.is_dir()))),
     }
+}
+
+/// After a deletion of the embedded repository, a repository at the module dir for `name`,
+/// which git reuses for that name, is reported, never touched. `None` when there is none or
+/// no name to trust (absent or holding [`LOSSY`]); otherwise the reason.
+async fn stored_under_name(repo_path: &str, name: Option<&str>) -> Option<String> {
+    let name = name.filter(|name| !name.contains(LOSSY))?;
+    match module_data_dir(repo_path, name).await {
+        Ok(Some(dir)) => match is_git_dir(&dir) {
+            Ok(false) => None,
+            Ok(true) => Some(stored_at(&dir)),
+            Err(_) => Some(UNKNOWN_MODULE_DATA.to_string()),
+        },
+        _ => Some(UNKNOWN_MODULE_DATA.to_string()),
+    }
+}
+
+/// The reason for a repository kept at `kept`, the module dir for the name, in one spelling:
+/// rev-parse and join mix separators on Windows.
+fn stored_at(kept: &Path) -> String {
+    let kept = dunce::canonicalize(kept).unwrap_or_else(|_| kept.to_path_buf());
+    format!(
+        "a repository is still stored under its name at {}",
+        kept.display()
+    )
 }
 
 /// The reason when Remove couldn't place the data. Worded for a submodule that never had
@@ -3477,7 +3507,10 @@ mod tests {
     /// Sets `extensions.submodulePathConfig` to `value` in `repo`. Format 1 goes first: a
     /// git that implements the extension refuses it at format 0, while one that doesn't
     /// refuses it at format 1, where the format drops back to 0. Every write names the
-    /// config file, since a plain `git config` dies in a refused repository.
+    /// config file, since a plain `git config` dies in a refused repository. Each name's
+    /// `gitdir` spells `/` as `%2f`: with the extension on, git refuses a configured gitdir
+    /// whose part after the last `/modules/` holds `/` (2.56.1
+    /// `validate_submodule_encoded_git_dir`).
     async fn set_path_config(repo: &str, value: &str, names: &[&str]) {
         let file = Path::new(repo).join(".git").join("config");
         let file = file.to_string_lossy();
@@ -3498,7 +3531,7 @@ mod tests {
         } else {
             for name in names {
                 let key = format!("submodule.{name}.gitdir");
-                set(key, format!(".git/modules/{name}")).await;
+                set(key, format!(".git/modules/{}", name.replace('/', "%2f"))).await;
             }
         }
         let premise = run_git_raw(Some(repo), &probe, TEST_GIT_HANG_GUARD)
@@ -4206,6 +4239,55 @@ mod tests {
         assert!(!folder.exists(), "folder gone");
     }
 
+    /// A repository stored at the module dir for the name, which git reuses for it, keeps
+    /// the data from counting as deleted after a deletion of the embedded repository; the
+    /// dir itself is never touched.
+    /// NC: drop the lookup → "not counted as deleted".
+    #[tokio::test]
+    async fn remove_deleting_an_embedded_repository_reports_one_stored_under_its_name() {
+        let path = ".github/dep";
+        let (_dir, host, folder, _local, dep) =
+            embedded_with("rm-embedded-stored", path, Prep::Plain).await;
+        let stored = modules_of(&host).await.join(path);
+        bare_clone_at(&dep, &stored).await;
+        let dep_head = head_of(&dep).await;
+        let state = AppState::default();
+        let refused =
+            git_submodule_remove_core(&state, host.clone(), path.into(), false, true, false)
+                .await
+                .unwrap();
+        assert_eq!(
+            refused.refused_embedded,
+            Some(taken(path)),
+            "fixture: taken"
+        );
+
+        let outcome =
+            git_submodule_remove_core(&state, host.clone(), path.into(), true, true, true)
+                .await
+                .unwrap();
+        assert!(!outcome.module_data_deleted, "not counted as deleted");
+        let shown = dunce::canonicalize(&stored).unwrap();
+        let want = format!(
+            "a repository is still stored under its name at {}",
+            shown.display()
+        );
+        assert_eq!(outcome.module_data_error, Some(want));
+        assert!(!folder.join(".git").exists(), "embedded .git gone");
+        assert!(stored.join("HEAD").is_file(), "stored survives");
+        assert!(
+            holds_commit(&stored, &dep_head).await,
+            "stored holds its commit"
+        );
+    }
+
+    async fn bare_clone_at(source: &str, dir: &Path) {
+        let parent = dir.parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        let (parent, dir) = (parent.to_string_lossy(), dir.to_string_lossy());
+        git(&parent, &["clone", "-q", "--bare", source, &dir]).await;
+    }
+
     /// A held parent index lock stops a deletion of the embedded repository before deinit
     /// deletes it: `git rm` would refuse only afterwards.
     /// NC: drop the dry run → "repository kept".
@@ -4312,9 +4394,10 @@ mod tests {
 
     /// Under `extensions.submodulePathConfig` git keeps the repository at a configured path,
     /// so Remove of the deinitialized `libs/dep` proves no module dir by name and keeps
-    /// `.git/modules/libs/dep`. The extension is set after deinit; a git that doesn't
-    /// implement it (2.51.1 here, 2.47.3 in the container) runs at format 0 with the value
-    /// still set, so only a git that does (CI's) runs deinit and rm with it live.
+    /// `.git/modules/libs/dep`, which the configured path no longer names. The extension is
+    /// set after deinit; a git that doesn't implement it (2.51.1 here, 2.47.3 in the
+    /// container) runs at format 0 with the value still set, so only a git that does (CI's)
+    /// runs deinit and rm with it live.
     /// NC: drop the guard → "module dir kept".
     #[tokio::test]
     async fn remove_keeps_module_data_under_submodule_path_config() {
