@@ -1,4 +1,6 @@
 import { create } from "zustand";
+import type { IssueStateFilter } from "@/lib/git/api/issues";
+import type { PrStateFilter } from "@/lib/git/api/prs";
 import { normPath } from "@/lib/git/path";
 import type { CommitAuthor, RemoteLens, RepoInfo } from "@/lib/git/types";
 import { isMac, isWindows } from "@/lib/hotkeys/binding";
@@ -219,6 +221,128 @@ const DEFAULT_FINDINGS_LIMITS: FindingsLimits = {
   bitbucket: 100,
 };
 
+/** The Changes list's kind chips. */
+export type ChangesFilterKind =
+  | "included"
+  | "excluded"
+  | "new"
+  | "modified"
+  | "deleted";
+
+/** Which bucket the agent session list shows. */
+export type SessionListTab = "active" | "kept" | "archived";
+
+/** The repository view's list filters. Part of a tab's place (repo-place.ts), so each
+ *  repository tab keeps its own; a Back/Forward entry carries none of them. A list
+ *  value holds each item once, in the order it was picked. */
+export interface ListFilters {
+  prState: PrStateFilter;
+  prSearch: string;
+  prArchived: boolean;
+  prAuthors: readonly string[];
+  prLabels: readonly string[];
+  prLimit: number;
+  issueState: IssueStateFilter;
+  issueSearch: string;
+  issueArchived: boolean;
+  issueAuthors: readonly string[];
+  issueLabels: readonly string[];
+  issueLimit: number;
+  actionsSearch: string;
+  discussionsSearch: string;
+  discussionsCategory: string | null;
+  discussionsLimit: number;
+  historySearch: string;
+  historySearchAll: boolean;
+  changesSearch: string;
+  changesKinds: readonly ChangesFilterKind[];
+  tagsSearch: string;
+  findingsSearch: string;
+  todosSearch: string;
+  /** The markers turned off, so the default (every marker on) is empty. */
+  todoMarkersOff: readonly string[];
+  projectsArchived: boolean;
+  sessionsTab: SessionListTab;
+  sessionsSearch: string;
+  depsSearch: string;
+  depsDirectOnly: boolean;
+}
+
+/** Every key but `prState`, which moves only through `setPrListState` and `settlePrAlign`. */
+export type ListFilterKey = Exclude<keyof ListFilters, "prState">;
+/** The keys holding a list of picks. */
+type ListFilterValuesKey = {
+  [K in keyof ListFilters]: ListFilters[K] extends readonly unknown[]
+    ? K
+    : never;
+}[keyof ListFilters];
+/** The on/off keys. */
+type ListFilterFlagKey = {
+  [K in keyof ListFilters]: ListFilters[K] extends boolean ? K : never;
+}[keyof ListFilters];
+/** A patch of several keys; `prState` is refused. */
+type ListFiltersPatch = Partial<Pick<ListFilters, ListFilterKey>> & {
+  prState?: never;
+};
+
+/** Depths are one page per list — matches the shared LoadMoreRow PAGE_SIZE. */
+export const DEFAULT_LIST_FILTERS: ListFilters = {
+  prState: "open",
+  prSearch: "",
+  prArchived: false,
+  prAuthors: [],
+  prLabels: [],
+  prLimit: 100,
+  issueState: "open",
+  issueSearch: "",
+  issueArchived: false,
+  issueAuthors: [],
+  issueLabels: [],
+  issueLimit: 100,
+  actionsSearch: "",
+  discussionsSearch: "",
+  discussionsCategory: null,
+  discussionsLimit: 100,
+  historySearch: "",
+  historySearchAll: false,
+  changesSearch: "",
+  changesKinds: [],
+  tagsSearch: "",
+  findingsSearch: "",
+  todosSearch: "",
+  todoMarkersOff: [],
+  projectsArchived: false,
+  sessionsTab: "active",
+  sessionsSearch: "",
+  depsSearch: "",
+  depsDirectOnly: false,
+};
+
+function sameListValue(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+  }
+  return Object.is(a, b);
+}
+
+/** `live` with `patch` applied, list values deduped. `live` itself when nothing would
+ *  change, and every key the patch leaves equal keeps its stored reference. */
+function mergeListFilters(
+  live: ListFilters,
+  patch: Partial<ListFilters>,
+): ListFilters {
+  const changed: Record<string, unknown> = {};
+  let any = false;
+  for (const [key, raw] of Object.entries(patch)) {
+    if (raw === undefined) continue;
+    const value = Array.isArray(raw) ? [...new Set(raw)] : raw;
+    if (sameListValue(live[key as keyof ListFilters], value)) continue;
+    changed[key] = value;
+    any = true;
+  }
+  return any ? { ...live, ...(changed as Partial<ListFilters>) } : live;
+}
+
 export interface SelectedFile {
   path: string;
   staged: boolean;
@@ -270,13 +394,17 @@ const PLACE_RESET = {
   selectedRunId: null,
   selectedFinding: null,
   findingsLimits: DEFAULT_FINDINGS_LIMITS,
+  listFilters: DEFAULT_LIST_FILTERS,
   selectedTag: null,
   selectedTodo: null,
   selectedFile: null,
   selectedCommitHash: null,
   compareCommitHash: null,
   navHistory: EMPTY_NAV_HISTORY,
-} satisfies Pick<UiState, NavSelectionKey | "findingsLimits" | "navHistory">;
+} satisfies Pick<
+  UiState,
+  NavSelectionKey | "findingsLimits" | "listFilters" | "navHistory"
+>;
 
 /** The part every repository change resets, tabbed or not: open dialogs,
  *  one-shots, and the commit box's mirrors of `commitDrafts`, which reload
@@ -406,13 +534,12 @@ export interface UiState {
    *  state rather than reading it per render. */
   pendingReviewId: string | null;
   /** One-shot: the Pulls list should align its state tab with the opened PR's
-   *  ACTUAL state once that state is known. Raised by `openPr`, the one door every
-   *  navigation from outside the list goes through (and `selectPrWithAlign`, its
-   *  in-view twin for stack hops and body links), because that tab is panel state
-   *  no navigation can reach, and the event behind one (a review posted on a PR
-   *  that merged later) can't name the state either. Consumed by the panel once
-   *  the state lands; a list reselection clears it, so it can only ever align the
-   *  PR it opened. */
+   *  ACTUAL state once that state is known. Raised only by `openPr` and
+   *  `selectPrWithAlign`, the opens from outside the list, since the event behind
+   *  one (a review posted on a PR that merged later) can't name the state. A
+   *  restored place and a Back/Forward step leave it down: the tab is the user's.
+   *  Consumed by the panel once the state lands (`settlePrAlign`); a list
+   *  reselection clears it, so it can only ever align the PR it opened. */
   pendingPrAlign: boolean;
   /** Selected issue on the Issues tab. */
   selectedIssue: SelectedIssue | null;
@@ -447,6 +574,8 @@ export interface UiState {
   selectedFinding: SelectedFinding | null;
   /** Per-category row limits on the Findings tab; "Load more" bumps one. */
   findingsLimits: FindingsLimits;
+  /** The open repository tab's list filters. */
+  listFilters: ListFilters;
   /** A one-shot request to open Repository Settings at a section, raised by
    *  another surface (the Findings tab's "Dependabot is off" card, the
    *  description-ready toast). Stamped with the {@link normPath} repo it was
@@ -720,8 +849,6 @@ export interface UiState {
   selectPrWithAlign: (pr: SelectedPr) => void;
   setPendingPrSection: (section: PrSection | null) => void;
   setPendingReviewId: (reviewId: string | null) => void;
-  /** Retire the pending tab align (consumed, or overridden by an explicit tab pick). */
-  clearPendingPrAlign: () => void;
   selectIssue: (issue: SelectedIssue | null) => void;
   selectDiscussion: (discussion: { number: number } | null) => void;
   setPendingIssueDraft: (
@@ -742,6 +869,38 @@ export interface UiState {
   selectRun: (id: number | null) => void;
   selectFinding: (finding: SelectedFinding | null) => void;
   setFindingsLimits: (limits: FindingsLimits) => void;
+  // The list-filter writers. Each is stamped with the repository it was issued for and
+  // sets nothing while another one is live (a departing tab's late render or effect must
+  // not land on the arriving tab) or when nothing would change. None bumps the epoch.
+  /** One key. */
+  setListFilter: <K extends ListFilterKey>(
+    repoPath: string,
+    key: K,
+    value: ListFilters[K],
+  ) => void;
+  /** Several keys moved by one gesture, in one set. */
+  patchListFilters: (repoPath: string, patch: ListFiltersPatch) => void;
+  /** Adds (`on` true) or removes `value` in the live list; `on` omitted flips it. Built
+   *  from the live value, so several toggles in one batch all land. */
+  toggleListFilterValue: <K extends ListFilterValuesKey>(
+    repoPath: string,
+    key: K,
+    value: ListFilters[K][number],
+    on?: boolean,
+  ) => void;
+  /** Sets the negation of the live value. */
+  flipListFilter: (repoPath: string, key: ListFilterFlagKey) => void;
+  /** The user's Pulls state-tab pick: back to the first page, and any pending align
+   *  retired, in one set. */
+  setPrListState: (repoPath: string, state: PrStateFilter) => void;
+  /** Consumes the pending align, only while it is armed for `expect.pr` in
+   *  `expect.repoPath`. A null outcome only disarms; otherwise the state tab moves to
+   *  `tab` (back to the first page when it moves) and the archived toggle turns on for
+   *  `revealArchived`. `acted` is whether it set anything, `moved` whether the tab moved. */
+  settlePrAlign: (
+    expect: { repoPath: string; pr: SelectedPr },
+    outcome: { tab: PrStateFilter; revealArchived: boolean } | null,
+  ) => { acted: boolean; moved: boolean };
   /** Ask whichever surface owns the Repository Settings dialog to open it at
    *  `section`, for the repo `repoPath` names. Cleared by that surface as it
    *  opens (one-shot). */
@@ -1460,6 +1619,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     selectedRunId: null,
     selectedFinding: null,
     findingsLimits: DEFAULT_FINDINGS_LIMITS,
+    listFilters: DEFAULT_LIST_FILTERS,
     repoSettingsRequest: null,
     selectedTag: null,
     selectedTodo: null,
@@ -1934,7 +2094,6 @@ export const useUiStore = create<UiState>()((set, get) => {
         pendingPrAlign: true,
         interactionEpoch: s.interactionEpoch + 1,
       })),
-    clearPendingPrAlign: () => set({ pendingPrAlign: false }),
     selectIssue: (issue) =>
       set((s) => ({
         selectedIssue: issue,
@@ -1969,6 +2128,72 @@ export const useUiStore = create<UiState>()((set, get) => {
         interactionEpoch: s.interactionEpoch + 1,
       })),
     setFindingsLimits: (limits) => set({ findingsLimits: limits }),
+    setListFilter: (repoPath, key, value) => {
+      const s = get();
+      if (s.repoPath !== repoPath) return;
+      const next = mergeListFilters(s.listFilters, { [key]: value });
+      if (next !== s.listFilters) set({ listFilters: next });
+    },
+    patchListFilters: (repoPath, patch) => {
+      const s = get();
+      if (s.repoPath !== repoPath) return;
+      const next = mergeListFilters(s.listFilters, patch);
+      if (next !== s.listFilters) set({ listFilters: next });
+    },
+    toggleListFilterValue: (repoPath, key, value, on) => {
+      const s = get();
+      if (s.repoPath !== repoPath) return;
+      const live: readonly unknown[] = s.listFilters[key];
+      const add = on ?? !live.includes(value);
+      const list = add ? [...live, value] : live.filter((v) => v !== value);
+      const next = mergeListFilters(s.listFilters, { [key]: list });
+      if (next !== s.listFilters) set({ listFilters: next });
+    },
+    flipListFilter: (repoPath, key) => {
+      const s = get();
+      if (s.repoPath !== repoPath) return;
+      set({
+        listFilters: { ...s.listFilters, [key]: !s.listFilters[key] },
+      });
+    },
+    setPrListState: (repoPath, state) => {
+      const s = get();
+      if (s.repoPath !== repoPath) return;
+      const next = mergeListFilters(s.listFilters, {
+        prState: state,
+        prLimit: DEFAULT_LIST_FILTERS.prLimit,
+      });
+      if (next !== s.listFilters || s.pendingPrAlign)
+        set({ listFilters: next, pendingPrAlign: false });
+    },
+    // The flag and the selection are re-checked here, at the settle: the effect that
+    // calls this can run after a reselection, a list pick or a repository move.
+    settlePrAlign: (expect, outcome) => {
+      const s = get();
+      const pr = s.selectedPr;
+      if (
+        s.repoPath !== expect.repoPath ||
+        !s.pendingPrAlign ||
+        pr?.kind !== expect.pr.kind ||
+        pr.id !== expect.pr.id
+      )
+        return { acted: false, moved: false };
+      if (outcome === null) {
+        set({ pendingPrAlign: false });
+        return { acted: true, moved: false };
+      }
+      const live = s.listFilters;
+      const moved = live.prState !== outcome.tab;
+      set({
+        pendingPrAlign: false,
+        listFilters: mergeListFilters(live, {
+          prState: outcome.tab,
+          prArchived: live.prArchived || outcome.revealArchived,
+          ...(moved ? { prLimit: DEFAULT_LIST_FILTERS.prLimit } : {}),
+        }),
+      });
+      return { acted: true, moved };
+    },
     requestRepoSettings: (section, repoPath) =>
       set({ repoSettingsRequest: { section, repo: normPath(repoPath) } }),
     clearRepoSettingsRequest: () => set({ repoSettingsRequest: null }),

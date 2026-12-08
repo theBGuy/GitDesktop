@@ -779,7 +779,10 @@ export function InsightsBoard({
                   <ChartSkeleton />,
                 )
               ) : (
-                <DependenciesCard data={dependencies.data} />
+                <DependenciesCard
+                  data={dependencies.data}
+                  repoPath={repoPath}
+                />
               )}
             </InsightCard>
           )}

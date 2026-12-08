@@ -68,6 +68,7 @@ import { focusRefetchPredicate } from "@/lib/git/queries/board-writes";
 import { peekRepoIdentity } from "@/lib/git/repo-identity";
 import type { ForgeStatus } from "@/lib/git/types";
 import { queryClient as appQueryClient } from "@/lib/query-client";
+import { useUiStore } from "@/lib/stores/ui";
 import { mockChartSize } from "./chart-size";
 import { unmockedCommands } from "./setup";
 
@@ -265,8 +266,10 @@ function renderBoard(
   const view = render(ui(repo, false));
   return {
     client,
-    rerender: (repoPath: string, hidden = false) =>
-      view.rerender(ui(repoPath, hidden)),
+    rerender: (repoPath: string, hidden = false) => {
+      act(() => useUiStore.setState({ repoPath }));
+      view.rerender(ui(repoPath, hidden));
+    },
   };
 }
 
@@ -303,6 +306,10 @@ const partialLine = (oldestIndex: number) =>
   `Showing since ${monthYearLabel(NEWEST - oldestIndex * WEEK)} — couldn't load older weeks.`;
 
 beforeEach(() => {
+  useUiStore.setState({
+    repoPath: REPO,
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   vi.mocked(ghStarHistoryPage).mockReset();
   vi.mocked(peekRepoIdentity).mockImplementation(() => undefined);
   vi.mocked(forgeStatus).mockReset();

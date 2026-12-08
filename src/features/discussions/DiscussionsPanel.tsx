@@ -49,6 +49,7 @@ import {
 } from "@/lib/git/queries";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { useListFilter } from "@/lib/stores/list-filters";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -111,10 +112,16 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
         return "Discussions aren't enabled for this repository";
     }
   };
-  const [categoryId, setCategoryId] = useState<string | null>(null);
+  // The category, depth and search are the repository tab's list state, kept in its
+  // place.
+  const [categoryId] = useListFilter(repoPath, "discussionsCategory");
   // How many discussions to load; "Load more" bumps it by PAGE_SIZE. A category
   // switch resets it so a filtered view starts from the first page again.
-  const [requestedLimit, setLimit] = useState(PAGE_SIZE);
+  const [requestedLimit, setLimit] = useListFilter(
+    repoPath,
+    "discussionsLimit",
+  );
+  const patchListFilters = useUiStore((s) => s.patchListFilters);
   // A failed "Load more" rolls the list back to the rows it had; `limit` is
   // the guarded one, so every reader below keys on what the list really shows.
   const more = useLoadMoreGuard({
@@ -129,7 +136,10 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
   const selectDiscussion = useUiStore((s) => s.selectDiscussion);
   const prefetch = usePrefetchDiscussion(repoPath);
   const hoverPrefetch = useHoverPrefetch();
-  const [filterText, setFilterText] = useState("");
+  const [filterText, setFilterText] = useListFilter(
+    repoPath,
+    "discussionsSearch",
+  );
   const filterRef = useRef<HTMLInputElement>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const pendingCreate = useUiStore((s) => s.pendingCreate);
@@ -147,10 +157,11 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
 
   // Switching category resets to the first page (a filtered view shouldn't
   // inherit an inflated limit from another category).
-  const chooseCategory = (id: string | null) => {
-    setCategoryId(id);
-    setLimit(PAGE_SIZE);
-  };
+  const chooseCategory = (id: string | null) =>
+    patchListFilters(repoPath, {
+      discussionsCategory: id,
+      discussionsLimit: PAGE_SIZE,
+    });
 
   const categories = meta.data?.categories ?? [];
   const activeCat = categories.find((c) => c.id === categoryId);
@@ -554,7 +565,12 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
               rescueRef={loadMoreRescue.retryRef}
               count={discussions.length}
               loading={list.isFetching || loadMore.growing}
-              onLoadMore={() => setLimit((n) => n + PAGE_SIZE)}
+              onLoadMore={() =>
+                setLimit(
+                  useUiStore.getState().listFilters.discussionsLimit +
+                    PAGE_SIZE,
+                )
+              }
             />
           )}
         </div>

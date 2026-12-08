@@ -178,6 +178,7 @@ import { useLensState, useRemoteSlug } from "@/lib/repo-lens/queries";
 import type { RecentRepo } from "@/lib/settings/api";
 import { useSaveSettings, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
+import { useListFilter } from "@/lib/stores/list-filters";
 import {
   type BoardAnchor,
   registerNavAnchorProvider,
@@ -1319,10 +1320,13 @@ export function ProjectsBoardPanel({
     if (!views.data.views.some((v) => v.id === activeViewId)) retireStaleView();
   }, [activeViewId, views.data]);
 
-  // Transient like the grouping and the view above it: what a user looked at once
-  // doesn't become a stored preference. An identity axis on the read, so the board
-  // on screen stays put while the both-states read lands.
-  const [showArchived, setShowArchived] = useState(false);
+  // Kept per repository tab with the sidebar lists' filters, never saved as a
+  // preference. An identity axis on the read, so the board on screen stays put
+  // while the both-states read lands.
+  const [showArchived, setShowArchived] = useListFilter(
+    repoPath,
+    "projectsArchived",
+  );
   const items = useProjectItems(
     repoPath,
     projectId ?? "",

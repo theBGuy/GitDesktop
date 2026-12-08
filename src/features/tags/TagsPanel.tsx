@@ -38,6 +38,7 @@ import {
 import type { ForgeStatus, ReleaseInfo } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { useListFilter } from "@/lib/stores/list-filters";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
@@ -91,7 +92,7 @@ export function TagsPanel({ repoPath }: { repoPath: string }) {
   const prefetchRelease = usePrefetchRelease(repoPath);
   const hoverPrefetch = useHoverPrefetch();
 
-  const [filterText, setFilterText] = useState("");
+  const [filterText, setFilterText] = useListFilter(repoPath, "tagsSearch");
   const [createReleaseOpen, setCreateReleaseOpen] = useState(false);
   const [newTagOpen, setNewTagOpen] = useState(false);
   const [newTagName, setNewTagName] = useState("");

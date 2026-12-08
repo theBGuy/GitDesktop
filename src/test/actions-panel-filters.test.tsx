@@ -29,6 +29,7 @@ import type { RunFilters, WorkflowRun } from "@/lib/github/actions";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { ACTIONS } from "@/lib/hotkeys/registry";
 import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
+import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
 /** What the fake run read answers for one call: undefined = pending. */
@@ -238,12 +239,14 @@ function renderPanel(repo = REPO) {
   );
   return {
     ...view,
-    switchTo: (next: string) =>
+    switchTo: (next: string) => {
+      act(() => useUiStore.setState({ repoPath: next }));
       view.rerender(
         <QueryClientProvider client={client}>
           <ActionsPanel repoPath={next} active />
         </QueryClientProvider>,
-      ),
+      );
+    },
   };
 }
 
@@ -267,6 +270,10 @@ async function pickOption(
 }
 
 beforeEach(() => {
+  useUiStore.setState({
+    repoPath: REPO,
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   fake.calls.length = 0;
   fake.read = () => ({ runs: rows(40), totalCount: 312, hasMore: true });
   fake.base = () => ({ runs: rows(3), totalCount: 3 });

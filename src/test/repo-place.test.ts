@@ -542,6 +542,11 @@ describe("placeSelectionPatch and placePatch", () => {
     "boardReturn",
     "interactionEpoch",
   ];
+  const LIST_FILTERS = {
+    ...useUiStore.getInitialState().listFilters,
+    prState: "merged",
+    prSearch: "kept",
+  } as const;
 
   function placeOf(over: Partial<RepoPlace> = {}): RepoPlace {
     return {
@@ -549,33 +554,37 @@ describe("placeSelectionPatch and placePatch", () => {
       repoTab: "issues",
       selection: SELECTIONS,
       findingsLimits: LIMITS,
+      listFilters: LIST_FILTERS,
       navHistory: trail(),
       ...over,
     };
   }
 
-  it("restores the eleven selections and the limits, aligning a kept pull request", () => {
+  it("restores the eleven selections, the limits and the list filters, aligning nothing", () => {
     const patch = placeSelectionPatch(placeOf(), true);
     expect(patch).toEqual({
       ...SELECTIONS,
       findingsLimits: LIMITS,
-      pendingPrAlign: true,
+      listFilters: LIST_FILTERS,
+      pendingPrAlign: false,
     });
+    expect(patch.listFilters).toBe(LIST_FILTERS);
     for (const key of [...LANDING_KEYS, "repoTab", "navHistory"]) {
       expect(patch).not.toHaveProperty(key);
     }
   });
 
-  it("drops the remote pull request and issue without keepRemote, aligning nothing", () => {
+  it("drops the remote pull request and issue without keepRemote, keeping the list filters", () => {
     const patch = placeSelectionPatch(placeOf(), false);
     expect(patch.selectedPr).toBeNull();
     expect(patch.selectedIssue).toBeNull();
     expect(patch.pendingPrAlign).toBe(false);
     expect(patch.selectedDiscussion).toEqual({ number: 3 });
     expect(patch.findingsLimits).toBe(LIMITS);
+    expect(patch.listFilters).toBe(LIST_FILTERS);
   });
 
-  it("keeps local and Jira items without keepRemote", () => {
+  it("keeps local and Jira items without keepRemote, aligning nothing", () => {
     const patch = placeSelectionPatch(
       placeOf({
         selection: {
@@ -588,10 +597,10 @@ describe("placeSelectionPatch and placePatch", () => {
     );
     expect(patch.selectedPr).toEqual({ kind: "local", id: "lp1" });
     expect(patch.selectedIssue).toEqual({ kind: "jira", id: "PROJ-1" });
-    expect(patch.pendingPrAlign).toBe(true);
+    expect(patch.pendingPrAlign).toBe(false);
   });
 
-  it("aligns nothing when no pull request was selected", () => {
+  it("leaves the align down when no pull request was selected", () => {
     const patch = placeSelectionPatch(
       placeOf({ selection: { ...SELECTIONS, selectedPr: null } }),
       true,
@@ -628,6 +637,7 @@ describe("placeSelectionPatch and placePatch", () => {
       [
         ...NAV_SELECTION_KEYS,
         "findingsLimits",
+        "listFilters",
         "pendingPrAlign",
         "repoTab",
         "navHistory",

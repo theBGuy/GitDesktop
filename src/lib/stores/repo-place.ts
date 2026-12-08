@@ -24,6 +24,7 @@ export interface RepoPlace {
   /** All eleven NavSelectionKey fields, each present (null when unset). */
   selection: Pick<UiState, NavSelectionKey>;
   findingsLimits: FindingsLimits;
+  listFilters: UiState["listFilters"];
   /** The tab's own trail, current on the stop that was left. */
   navHistory: NavHistory;
 }
@@ -52,15 +53,16 @@ export function capturePlace(
     repoTab: from.repoTab,
     selection,
     findingsLimits: from.findingsLimits,
+    listFilters: from.listFilters,
     navHistory,
   };
 }
 
-/** The 12 non-trail place fields (the eleven selections, findingsLimits) plus `pendingPrAlign`.
- *  With `keepRemote` false, a remote `selectedPr` and a remote `selectedIssue` come back null.
- *  `pendingPrAlign` is computed after that drop: true only when a pull request is kept,
- *  whatever sidebar tab lands, since a place brings its pull request back on any of them.
- *  What a targeted landing spreads. */
+/** The 13 non-trail place fields (the eleven selections, findingsLimits, listFilters) plus
+ *  `pendingPrAlign`, always false: a restored pull request comes back under the list
+ *  filters the tab was left with, which only an open from outside the list may move.
+ *  With `keepRemote` false, a remote `selectedPr` and a remote `selectedIssue` come back
+ *  null. What a targeted landing spreads. */
 export function placeSelectionPatch(
   place: RepoPlace,
   keepRemote: boolean,
@@ -74,7 +76,8 @@ export function placeSelectionPatch(
     selectedPr: pr,
     selectedIssue: issue,
     findingsLimits: place.findingsLimits,
-    pendingPrAlign: pr !== null,
+    listFilters: place.listFilters,
+    pendingPrAlign: false,
   };
 }
 

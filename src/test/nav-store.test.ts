@@ -776,7 +776,7 @@ describe("overlays", () => {
 });
 
 describe("PR restore align", () => {
-  it("arms the align and clears the reveal one-shots for a PR entry", () => {
+  it("Back onto a PR entry leaves the align unarmed and clears the reveal one-shots", () => {
     enterRepo();
     st().setRepoTab("pulls");
     st().selectPr(pr(1));
@@ -786,14 +786,16 @@ describe("PR restore align", () => {
       pendingPrSection: "files",
       pendingReviewId: "r1",
     });
+    const filters = st().listFilters;
     st().goBack();
     expect(st().selectedPr).toEqual(pr(1));
-    expect(st().pendingPrAlign).toBe(true);
+    expect(st().pendingPrAlign).toBe(false);
     expect(st().pendingPrSection).toBeNull();
     expect(st().pendingReviewId).toBeNull();
+    expect(st().listFilters).toBe(filters);
   });
 
-  it("leaves the align off for a PR-less entry, and the three alone off Pulls", () => {
+  it("retires an armed align on any entry, and leaves the reveal one-shots alone off Pulls", () => {
     enterRepo();
     st().setRepoTab("pulls");
     st().setRepoTab("issues");
@@ -807,9 +809,31 @@ describe("PR restore align", () => {
     });
     st().goForward();
     expect(st().repoTab).toBe("issues");
-    expect(st().pendingPrAlign).toBe(true);
+    expect(st().pendingPrAlign).toBe(false);
     expect(st().pendingPrSection).toBe("files");
     expect(st().pendingReviewId).toBe("r1");
+  });
+
+  it("an open's unanswered align is retired by a cross-segment step", () => {
+    readLenses({ [REPO]: "origin", [OTHER]: "origin" });
+    enterRepo();
+    st().setRepoTab("issues");
+    st().openPr({
+      kind: "remote",
+      repoPath: OTHER,
+      repoName: "other",
+      ref: "4",
+      section: null,
+      carryHistory: true,
+    });
+    expect(st().pendingPrAlign).toBe(true);
+    st().goBack();
+    expect(st().repoPath).toBe(REPO);
+    expect(st().pendingPrAlign).toBe(false);
+    st().goForward();
+    expect(st().repoPath).toBe(OTHER);
+    expect(st().selectedPr).toEqual(pr(4));
+    expect(st().pendingPrAlign).toBe(false);
   });
 });
 
@@ -2417,7 +2441,7 @@ describe("a restore whose recorded lens is gone", () => {
       repoPath: REPO,
       repoTab: "pulls",
       selectedPr: local,
-      pendingPrAlign: true,
+      pendingPrAlign: false,
     });
   });
 
@@ -2534,7 +2558,7 @@ describe("a restore whose recorded lens is gone", () => {
     expect(st()).toMatchObject({
       repoTab: "pulls",
       selectedPr: pr(1),
-      pendingPrAlign: true,
+      pendingPrAlign: false,
     });
   });
 

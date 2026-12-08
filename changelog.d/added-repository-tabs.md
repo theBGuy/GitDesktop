@@ -9,5 +9,6 @@
   task rows in the Activity bell offer **Open in new tab** too, and a
   middle-click on one of those does the same, except on a board's table rows
   and roadmap bars. While the app stays open, each tab returns to the place you
-  left it in. Close a tab with its button, a middle-click, or Delete or
-  Backspace while it has focus, and reorder by dragging or from the tab's menu.
+  left it in, with its own list filters, searches and loaded pages. Close a tab
+  with its button, a middle-click, or Delete or Backspace while it has focus,
+  and reorder by dragging or from the tab's menu.

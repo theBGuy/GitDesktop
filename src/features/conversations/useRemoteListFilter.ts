@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo } from "react";
 import {
   useConversationFilterPrefs,
   useSaveConversationFilterPrefs,
@@ -9,6 +9,7 @@ import {
 } from "@/lib/conversation-filters/store";
 import { useMyTeams } from "@/lib/git/queries";
 import type { RemoteLens, RemoteListFilter, TeamRef } from "@/lib/git/types";
+import { type ListFilterKey, useUiStore } from "@/lib/stores/ui";
 import type { ConversationFeature } from "./useCollapsedSections";
 
 /** The toolbar's one-click scopes. "needs-review" is the PR panel's only — it adds
@@ -20,6 +21,15 @@ export type ConversationPreset = "all" | "mine" | "needs-review";
  *  from yet and a click would do nothing. One sentence for all three surfaces —
  *  the segments, the popover trigger, and the palette actions. */
 const PREFS_LOADING_REASON = "Loading saved filters";
+
+/** The store keys each list's author and label picks live under. */
+const PICK_KEYS = {
+  pulls: { author: "prAuthors", label: "prLabels" },
+  issues: { author: "issueAuthors", label: "issueLabels" },
+} as const satisfies Record<
+  ConversationFeature,
+  Record<"author" | "label", ListFilterKey>
+>;
 
 /** A provider's ceiling on how many values ONE filter axis may carry, with the
  *  copy that explains it to the user. */
@@ -105,25 +115,20 @@ export function useRemoteListFilter(opts: {
   const prefsReady = prefsQuery.data !== undefined;
 
   // Author/label choices are deliberately not persisted — they name people and
-  // labels this page happened to load — and their session ENDS AT A REPO SWITCH:
-  // they're server constraints now, and one repo's logins mean nothing in the next.
-  const [authorFilter, setAuthorFilter] = useState<Set<string>>(new Set());
-  const [labelFilter, setLabelFilter] = useState<Set<string>>(new Set());
-
-  // Reset DURING RENDER (React's adjust-state-on-prop-change pattern), not in an
-  // effect: the panels take a new `repoPath` without remounting, and an effect runs
-  // only after a render has COMMITTED — by which point the list query for the new
-  // repo has already been created under the old repo's authors and subscribed.
-  // `scopeReady` doesn't cover the window either: on a repo the user has already
-  // visited, both the identity and the prefs entry are cached (staleTime Infinity),
-  // so the gate is open on the very first render after the switch. Setting state
-  // here makes React discard this pass and re-run before children or effects see it.
-  const [seenRepo, setSeenRepo] = useState(repoPath);
-  if (seenRepo !== repoPath) {
-    setSeenRepo(repoPath);
-    setAuthorFilter(new Set());
-    setLabelFilter(new Set());
-  }
+  // labels this page happened to load — and they live in the repository tab's place,
+  // so they end with it: a landing moves `repoPath` and the tab's picks in one set, so
+  // no render reads one repository's logins under another.
+  const storedAuthors = useUiStore(
+    (s) => s.listFilters[PICK_KEYS[feature].author],
+  );
+  const storedLabels = useUiStore(
+    (s) => s.listFilters[PICK_KEYS[feature].label],
+  );
+  const patchListFilters = useUiStore((s) => s.patchListFilters);
+  const toggleListFilterValue = useUiStore((s) => s.toggleListFilterValue);
+  // One Set per stored array, for identity: consumers compare the Set they were handed.
+  const authorFilter = useMemo(() => new Set(storedAuthors), [storedAuthors]);
+  const labelFilter = useMemo(() => new Set(storedLabels), [storedLabels]);
 
   const assignedToMe =
     canFilterMine &&
@@ -254,12 +259,12 @@ export function useRemoteListFilter(opts: {
   }
 
   function setPreset(next: ConversationPreset) {
-    // "All" is the true clear-all: the session author/label picks are server axes
+    // "All" is the true clear-all: the tab's author/label picks are server axes
     // too, so leaving them set would light a segment titled "show every …" over a
     // filtered list, with no control left that clears them.
     if (next === "all") {
-      setAuthorFilter(new Set());
-      setLabelFilter(new Set());
+      const keys = PICK_KEYS[feature];
+      patchListFilters(repoPath, { [keys.author]: [], [keys.label]: [] });
     }
     if (!isPulls) {
       writePrefs({ ...prefs, issues: { assignedToMe: next !== "all" } });
@@ -298,15 +303,10 @@ export function useRemoteListFilter(opts: {
   }
 
   function toggleValue(which: "author" | "label", value: string, on: boolean) {
-    const update = which === "author" ? setAuthorFilter : setLabelFilter;
-    // Functional update: several toggles fired in one event batch must each build
-    // on the previous one — cloning the render-time Set would drop all but the last.
-    update((prev) => {
-      const next = new Set(prev);
-      if (on) next.add(value);
-      else next.delete(value);
-      return next;
-    });
+    // The store builds the next list from the live one: several toggles fired in one
+    // event batch must each build on the previous one, and the Set this render holds
+    // would drop all but the last.
+    toggleListFilterValue(repoPath, PICK_KEYS[feature][which], value, on);
   }
 
   /** A chosen team's display name; falls back to the slug's own team part while

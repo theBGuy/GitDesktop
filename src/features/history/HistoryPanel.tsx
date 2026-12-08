@@ -109,6 +109,7 @@ import {
   useOfflineHold,
 } from "@/lib/offline-writes";
 import { useConfirm } from "@/lib/stores/confirm";
+import { useListFilter } from "@/lib/stores/list-filters";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { type HistoryDatesHold, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
@@ -568,28 +569,51 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   const [mergePick, setMergePick] = useState<
     (MergePickTarget & { repo: string }) | null
   >(null);
-  const [filterText, setFilterText] = useState("");
+  const [filterText, setFilterText] = useListFilter(repoPath, "historySearch");
   // "Search all history" mode: a server-side message grep plus a SHA-prefix
   // lookup across every commit, not just the loaded pages. Kept separate from
   // the operational log so the rewrite/amend actions still see contiguous
   // recent history.
-  const [searchMode, setSearchMode] = useState(false);
+  const [searchMode, setSearchMode] = useListFilter(
+    repoPath,
+    "historySearchAll",
+  );
+  const patchListFilters = useUiStore((s) => s.patchListFilters);
+  const clearSearch = () =>
+    patchListFilters(repoPath, { historySearch: "", historySearchAll: false });
   // Search all reads a debounced query so typing spawns no git per keystroke.
+  // The debounce runs over (repo, text): until it settles on the live repo,
+  // the query reads the text this tab's place restored at the switch, never
+  // the departing tab's text or a per-keystroke one.
+  const debouncedPair = useDebouncedValue(`${repoPath}\n${filterText}`, 300);
+  const pairCut = debouncedPair.lastIndexOf("\n");
+  const [landed, setLanded] = useState({ repoPath, text: filterText });
+  const restored =
+    landed.repoPath === repoPath ? landed : { repoPath, text: filterText };
+  if (restored !== landed) setLanded(restored);
+  const debouncedText =
+    debouncedPair.slice(0, pairCut) === repoPath
+      ? debouncedPair.slice(pairCut + 1)
+      : restored.text;
   // The CTA stamps the text it was pressed on, so a press runs at once on the
   // live text. The stamp holds until the debounce settles on a newer value,
   // since the value it last settled on can be older than the stamp, or until
   // the live text returns to the settled value, which no new settle reports.
-  const debouncedText = useDebouncedValue(filterText, 300);
+  // A stamp minted in another repository is dropped.
   const [ctaStamp, setCtaStamp] = useState<{
+    repoPath: string;
     text: string;
     settled: string;
   } | null>(null);
-  if (
-    ctaStamp &&
-    (debouncedText !== ctaStamp.settled || debouncedText === filterText)
-  )
-    setCtaStamp(null);
-  const debouncedQuery = (ctaStamp ? ctaStamp.text : debouncedText).trim();
+  const stampLive =
+    ctaStamp !== null &&
+    ctaStamp.repoPath === repoPath &&
+    debouncedText === ctaStamp.settled &&
+    debouncedText !== filterText;
+  if (ctaStamp && !stampLive) setCtaStamp(null);
+  const debouncedQuery = (
+    ctaStamp && stampLive ? ctaStamp.text : debouncedText
+  ).trim();
   const filterRef = useRef<HTMLInputElement>(null);
   // The native scroll container that hosts the virtualized list. Kept in STATE
   // (not a ref) so attaching it re-renders and the child's virtualizer
@@ -2215,8 +2239,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
                 size="sm"
                 className="text-muted-foreground"
                 onClick={() => {
-                  setFilterText("");
-                  setSearchMode(false);
+                  clearSearch();
                   filterRef.current?.focus();
                 }}
               >
@@ -2238,8 +2261,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
                 size="xs"
                 className="mt-2 text-muted-foreground"
                 onClick={() => {
-                  setFilterText("");
-                  setSearchMode(false);
+                  clearSearch();
                   filterRef.current?.focus();
                 }}
               >
@@ -2370,7 +2392,11 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
                     size="xs"
                     className="text-primary"
                     onClick={() => {
-                      setCtaStamp({ text: filterText, settled: debouncedText });
+                      setCtaStamp({
+                        repoPath,
+                        text: filterText,
+                        settled: debouncedText,
+                      });
                       setSearchMode(true);
                     }}
                   >
@@ -2571,9 +2597,13 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
         ref={filterRef}
         value={filterText}
         onChange={(e) => {
-          setFilterText(e.target.value);
           // Clearing the box returns to filtering the loaded pages.
-          if (!e.target.value.trim()) setSearchMode(false);
+          if (e.target.value.trim()) setFilterText(e.target.value);
+          else
+            patchListFilters(repoPath, {
+              historySearch: e.target.value,
+              historySearchAll: false,
+            });
         }}
         placeholder={FILTER_PLACEHOLDER}
         className="h-7"

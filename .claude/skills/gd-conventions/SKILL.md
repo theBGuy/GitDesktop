@@ -1188,6 +1188,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   press a surface spends on something else (cancelling a drag) calls
   `vetoSideButtonNavigation` from its mousedown, so the release doesn't also
   navigate.
+- **Sidebar list state per tab** — a sidebar list's filter, search, scope,
+  picks or Load-more depth lives in `UiState.listFilters`
+  (`src/lib/stores/ui.ts`) and is carried per repository tab by the place.
+  Panels read it with `useListFilter(repoPath, key)`
+  (`src/lib/stores/list-filters.ts`) or a selector, and write it only through
+  the repoPath-stamped store actions (`setListFilter`, `patchListFilters`,
+  `toggleListFilterValue`, `flipListFilter`, `setPrListState`,
+  `settlePrAlign`), a flip or toggle computed from the live value, never a
+  render-time copy. A new key goes in `ListFilters`, `DEFAULT_LIST_FILTERS` and
+  `scripts/list-filters-roster.test.mjs`. `<RepositoryView>` is one instance
+  across tabs, so a panel `useState` for such state leaks into every tab.
 - **Repo-identity keying** — per-repo state keys on the repo IDENTITY
   (`useRepoIdentity` / the shared `--git-common-dir` resolver), never a raw
   checkout path; a raw-path key diverges across worktrees of one repo.

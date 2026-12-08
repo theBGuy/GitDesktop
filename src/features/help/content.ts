@@ -163,9 +163,12 @@ offers it, but a middle-click doesn't.
 
 **Where each tab was.** While the app stays open, each tab comes back to the sidebar tab,
 item and trail you left it on, so {{kbd:go-back}} carries on from there; switching tabs adds
-nothing to go back through. Your tabs and their order are kept across restarts, and after a
-restart each tab opens on **Changes** in the checkout it last used. At launch nothing opens
-until you pick a tab.
+nothing to go back through. Each tab's lists keep their own filters as well: the **Open**,
+**Merged** or **Closed** choice, searches, author and label picks and how far a list has
+loaded stay with the tab you set them in, while a repository without a tab starts its lists
+unfiltered each time it opens. Your tabs and their order are kept across restarts, and after
+a restart each tab opens on **Changes** in the checkout it last used, with its lists
+unfiltered. At launch nothing opens until you pick a tab.
 
 **Closing and arranging.** Close a tab with its close button, a middle-click, or
 {{key:delete}} or {{key:backspace}} while it has focus; its {{secondaryclick}} menu
@@ -2024,7 +2027,8 @@ can need more of the list than GitDesktop searches, and the list says so rather 
 guessing. Type any author or label name and the funnel offers to filter by exactly
 that, whether or not the list has shown it. Several picks within one group widen the
 list (any of them matches), while picks in different groups narrow it. The **Mine**
-rows are remembered per repository; author and label picks last for the session.
+rows are remembered per repository; author and label picks stay with the repository's tab
+until the app closes.
 **Refresh pull requests** (**Refresh merge requests** on GitLab), beside the search
 box, re-reads the list you're looking at along with its checks, conflict chips,
 review-state grouping, your local pull requests and the pull request you have open (its

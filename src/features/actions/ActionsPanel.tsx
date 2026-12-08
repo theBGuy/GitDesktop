@@ -67,6 +67,7 @@ import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { pendingItemReason } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
 import { useSettings } from "@/lib/settings/queries";
+import { useListFilter } from "@/lib/stores/list-filters";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
@@ -249,7 +250,7 @@ export function ActionsPanel({
   const live = liveFacets(facets, currentBranch);
   const [workflowsCollapsed, setWorkflowsCollapsed] = useState(false);
   const [workflowsShowAll, setWorkflowsShowAll] = useState(false);
-  const [filterText, setFilterText] = useState("");
+  const [filterText, setFilterText] = useListFilter(repoPath, "actionsSearch");
   const [runOpen, setRunOpen] = useState(false);
   // The workflow the dialog opens preselected on, when a caller asked for one
   // ("Run workflow again…"); null is the plain "pick a workflow" open.
