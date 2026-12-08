@@ -267,14 +267,17 @@ what's inside.
   branches, and remote. The submodule has to be initialized first.
 - **Remove…** deletes a submodule from the working tree and \`.gitmodules\`. Its cached
   repository data under \`.git/modules\` is kept so the submodule can be restored — tick
-  **Also delete cached repository data** in the confirmation to erase that too. For a
-  submodule whose folder is a linked Git worktree, Git removes just that worktree and
-  the shared repository stays. A repository that another worktree is registered to is
-  kept as well. When data stays, the message says where it is or why it was kept (a
-  locked worktree, for example); when Remove can't tell whether any is left, it says so.
-  A submodule with local changes, or one at a different commit than this repository
-  records, asks a second time before that state is discarded, and so does one git
-  can't read, since its local changes can't be checked.
+  **Also delete cached repository data** in the confirmation to erase that too. Remove
+  erases only data it can confirm belongs to that submodule. For a submodule whose
+  folder is a linked Git worktree, Git removes just that worktree and the shared
+  repository stays. A repository that another worktree is registered to is kept as well.
+  When data stays, the message says where it is or why it was kept (a locked worktree,
+  for example); when Remove can't tell whether any is left, it says so. A submodule that
+  keeps its repository inside its own folder has that repository moved into
+  \`.git/modules\` first. When Remove can't move it, it says why, and it deletes that
+  repository only after you confirm. A submodule with local changes, or one at a
+  different commit than this repository records, asks a second time before that state is
+  discarded, and so does one git can't read, since its local changes can't be checked.
 
 Updating fetches over the network; adding, removing, editing, and choosing a commit stage
 their change for you to commit. When you clone a repository, the **Clone submodules** checkbox initializes

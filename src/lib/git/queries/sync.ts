@@ -663,6 +663,7 @@ async function certainSubmoduleRemoveAnswer(
         outcome: {
           refusedDirty: true,
           refusedUnreadable: null,
+          refusedEmbedded: null,
           moduleDataDeleted: false,
           moduleDataError: null,
         },
@@ -671,7 +672,11 @@ async function certainSubmoduleRemoveAnswer(
 }
 
 /** Resolves to the removal's outcome — callers must read it: a `refusedDirty`
- *  or `refusedUnreadable` result mutated nothing and is not an error. */
+ *  or `refusedUnreadable` result mutated nothing and is not an error. A
+ *  `refusedEmbedded` result is no error either: nothing was deleted and the
+ *  folder's repository stayed in its folder; git's own absorb may have moved
+ *  nested submodules' repositories into it, and nothing else was left behind
+ *  (empty folders can remain under .git/modules when the cleanup fails). */
 export function useRemoveSubmodule(repo: string) {
   return useRepoMutation(
     repo,
@@ -679,6 +684,7 @@ export function useRemoveSubmodule(repo: string) {
       path: string;
       force: boolean;
       deleteModuleData: boolean;
+      deleteEmbeddedRepo: boolean;
     }) => {
       // An unforced remove the backend is certain to refuse never runs and
       // stops nothing: the predicted refusal answers it in the backend's words,
@@ -699,8 +705,13 @@ export function useRemoveSubmodule(repo: string) {
           args.path,
           args.force,
           args.deleteModuleData,
+          args.deleteEmbeddedRepo,
         );
-        if (!outcome.refusedDirty && outcome.refusedUnreadable === null)
+        if (
+          !outcome.refusedDirty &&
+          outcome.refusedUnreadable === null &&
+          outcome.refusedEmbedded === null
+        )
           await release.forget();
         return outcome;
       } finally {

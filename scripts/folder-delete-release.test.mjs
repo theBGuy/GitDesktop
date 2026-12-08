@@ -310,7 +310,7 @@ const DISCARD_RELEASE =
 const DISCARD_CALL_END = "          true,\n        ));\n";
 const SUBMODULE_RELEASE =
   "      const release = await releaseFolder(folder);\n";
-const SUBMODULE_CALL_END = "          args.deleteModuleData,\n        );\n";
+const SUBMODULE_CALL_END = "          args.deleteEmbeddedRepo,\n        );\n";
 
 /** In-memory edits that must each produce exactly the listed problems. */
 const MUTANTS = {

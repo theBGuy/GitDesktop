@@ -12,7 +12,11 @@ import {
 } from "@/lib/git/api";
 import { useRemoveSubmodule } from "@/lib/git/queries";
 import type { SubmoduleChanges, SubmoduleRemoveOutcome } from "@/lib/git/types";
-import { forgetSpy, releaseHandle } from "./folder-release-handle";
+import {
+  forgetSpy,
+  releaseHandle,
+  releaseHandles,
+} from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
 // `isWindows` is read once at import, and jsdom's empty platform reads as
@@ -59,6 +63,7 @@ const outcome = (
 ): SubmoduleRemoveOutcome => ({
   refusedDirty: false,
   refusedUnreadable: null,
+  refusedEmbedded: null,
   moduleDataDeleted: false,
   moduleDataError: null,
   ...over,
@@ -109,7 +114,12 @@ function renderRemove() {
   return renderHook(() => useRemoveSubmodule(REPO), { wrapper }).result;
 }
 
-const ARGS = { path: SUB, force: false, deleteModuleData: true };
+const ARGS = {
+  path: SUB,
+  force: false,
+  deleteModuleData: true,
+  deleteEmbeddedRepo: false,
+};
 
 beforeEach(() => {
   vi.mocked(releaseFolder).mockImplementation(async (f) => releaseHandle(f));
@@ -144,6 +154,7 @@ describe("removing a submodule stops what runs in its folder first", () => {
       SUB,
       false,
       true,
+      false,
     );
     expect(releaseFolder).toHaveBeenCalledOnce();
     expect(forgetSpy).toHaveBeenCalledExactlyOnceWith(FOLDER);
@@ -165,6 +176,19 @@ describe("removing a submodule stops what runs in its folder first", () => {
     await expect(renderRemove().current.mutateAsync(ARGS)).resolves.toEqual(
       refused,
     );
+    expect(forgetSpy).not.toHaveBeenCalled();
+  });
+
+  it("forgets nothing when the folder's own repository couldn't be moved", async () => {
+    const refused = outcome({
+      refusedEmbedded: "something is already stored there as .github/dep",
+    });
+    vi.mocked(gitSubmoduleRemove).mockResolvedValue(refused);
+    await expect(renderRemove().current.mutateAsync(ARGS)).resolves.toEqual(
+      refused,
+    );
+    expect(releaseFolder).toHaveBeenCalledExactlyOnceWith(FOLDER);
+    expect(releaseHandles.at(-1)?.done).toHaveBeenCalledOnce();
     expect(forgetSpy).not.toHaveBeenCalled();
   });
 
@@ -197,7 +221,13 @@ describe("removing a submodule stops what runs in its folder first", () => {
     expect(forgetSpy).not.toHaveBeenCalled();
     await result.current.mutateAsync({ ...ARGS, force: true });
     expect(releaseFolder).toHaveBeenCalledTimes(2);
-    expect(gitSubmoduleRemove).toHaveBeenLastCalledWith(REPO, SUB, true, true);
+    expect(gitSubmoduleRemove).toHaveBeenLastCalledWith(
+      REPO,
+      SUB,
+      true,
+      true,
+      false,
+    );
     expect(forgetSpy).toHaveBeenCalledExactlyOnceWith(FOLDER);
   });
 });
