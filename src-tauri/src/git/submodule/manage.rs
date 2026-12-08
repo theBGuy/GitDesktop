@@ -120,8 +120,9 @@ fn inferred_added_path(
 /// git otherwise keeps; for a submodule that is a linked worktree of a module repo, only
 /// that worktree, through git's own `worktree remove`, which keeps a locked one, since
 /// the module repo may be another checkout's. Otherwise the module dir for its name is
-/// deleted only when exactly one `.gitmodules` section names the submodule and the dir,
-/// read before deinit, proves this submodule's repository (`module_dir_proof`), and then
+/// deleted only when exactly one `.gitmodules` section names the submodule, the parent
+/// keeps no submodule repositories at configured paths (`submodule_path_config`), and the
+/// dir, read before deinit, proves this submodule's repository (`module_dir_proof`), and then
 /// only while no worktree is registered anywhere in it and no other repository is stored
 /// inside it (`why_kept_inside`), since the delete would take either with it. A module dir
 /// that is absent or not proved stays, and the data counts as deleted only when the
@@ -301,10 +302,16 @@ pub(crate) async fn git_submodule_remove_core(
     };
     // The module dir for the name is deleted only once it proves this submodule's, before
     // deinit, which unsets `core.worktree` in whatever repository that dir resolves to.
+    // Under `extensions.submodulePathConfig` git keeps the repository at a configured path
+    // instead, so no dir is proved by name and the data counts by `home`.
     let proof = match name.as_deref() {
         Some(name) if read_home && !delete_embedded_repo && !name.contains(LOSSY) => {
-            let others = sections.into_keys().filter(|other| other != name).collect();
-            prove_module_data(&repo_path, name, others, folder).await
+            if submodule_path_config(&repo_path).await? {
+                None
+            } else {
+                let others = sections.into_keys().filter(|other| other != name).collect();
+                prove_module_data(&repo_path, name, others, folder).await
+            }
         }
         _ => None,
     };
@@ -1098,7 +1105,8 @@ fn taken(name: &str) -> String {
 
 /// Whether the parent keeps submodule repositories at configured paths
 /// (`extensions.submodulePathConfig`), which git reads from the repository's own config
-/// only. A value git can't read as a boolean is git's error.
+/// only. Remove then neither moves a repository into, nor deletes, the module dir for a
+/// name, which isn't where git keeps it. A value git can't read as a boolean is git's error.
 async fn submodule_path_config(repo_path: &str) -> AppResult<bool> {
     let args = [
         "config",
@@ -4300,6 +4308,22 @@ mod tests {
         let (_dir, host, _folder, local) = embedded_fixture("rm-move-h", path).await;
         set_path_config(&host, "true", &["libs/dep", path]).await;
         refused_both_ways(&host, path, &local, PATH_CONFIG, true, false).await;
+    }
+
+    /// Under `extensions.submodulePathConfig` git keeps the repository at a configured path,
+    /// so Remove of the deinitialized `libs/dep` proves no module dir by name and keeps
+    /// `.git/modules/libs/dep`. The extension is set after deinit; a git that doesn't
+    /// implement it (2.51.1 here, 2.47.3 in the container) runs at format 0 with the value
+    /// still set, so only a git that does (CI's) runs deinit and rm with it live.
+    /// NC: drop the guard → "module dir kept".
+    #[tokio::test]
+    async fn remove_keeps_module_data_under_submodule_path_config() {
+        let (_dir, host, _dep) = host_with_submodule("rm-path-config-data").await;
+        git(&host, &["submodule", "deinit", "-q", "-f", "libs/dep"]).await;
+        set_path_config(&host, "true", &["libs/dep"]).await;
+        let module = modules_of(&host).await.join("libs/dep");
+        let outcome = remove_with_data(&host, "libs/dep").await;
+        assert_kept(&module, &outcome, "path config");
     }
 
     /// The extension read: unset and `false` proceed, `true` refuses, a value git can't
