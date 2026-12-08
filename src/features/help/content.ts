@@ -2140,6 +2140,13 @@ surface's own actions stay on the strip and a saved draft shows its first line t
 the choice is remembered across every conversation surface and across restarts, and the
 command palette's **Collapse or expand the comment box** toggles it too.
 
+A description box grows with what you write, and its corner drags it taller, up to most
+of the window's height. In a dialog that creates or edits an issue, pull request,
+discussion, Jira issue, project draft or status update, **Expand editor** (the arrows
+button at the right end of the Write / Preview row) or {{kbd:toggle-editor-expand}} grows
+the dialog to nearly the whole window and gives the description all its spare height;
+the same button or shortcut shrinks it back, and every dialog opens at its usual size.
+
 On **GitHub** and **GitLab**, images go in the comment box of a pull request, merge
 request or issue, in the description of a new pull request or issue (a sub-issue created
 from an issue's relations included), and in the **Edit** dialog for an issue's, pull
@@ -2981,8 +2988,10 @@ to it — no default shortcut, so give it one in **Settings → Keyboard**. It f
 one-line strip and completes **@** mentions and **#** references the same way it does on
 the Pull Requests tab. On a GitHub or GitLab issue it also takes pasted or attached
 images, just as a pull request's comment box does, and so do the description fields of
-the **Create issue** and **Edit** dialogs. On a long thread (local and Jira
-issues included), the arrow buttons by the scrollbar jump to its top or bottom, and the
+the **Create issue** and **Edit** dialogs. In those dialogs, and in the local and Jira
+issue create dialogs, **Expand editor** or {{kbd:toggle-editor-expand}} grows the dialog
+to nearly the whole window, with the description taking its spare height. On a long
+thread (local and Jira issues included), the arrow buttons by the scrollbar jump to its top or bottom, and the
 command palette's **Jump to the top of the thread** and **Jump to the bottom of the
 thread** do the same.
 
@@ -3240,7 +3249,9 @@ as **Add issue or pull request to board…** and **New board draft…**.
   add still in flight is fine, the board finishes it and says so in the toolbar.
 - **New draft…** writes a note that lives on this board and nowhere else. It takes a
   title and **Markdown** notes, kept exactly as you write them — the card's own popover
-  renders them. {{key:mod+enter}} creates it from anywhere in the dialog.
+  renders them. {{key:mod+enter}} creates it from anywhere in the dialog, and
+  **Expand editor** or {{kbd:toggle-editor-expand}} grows the dialog (and **Edit draft…**)
+  to nearly the whole window, with the notes taking its spare height.
 
 While any of this is on its way, a spinner in the toolbar, just left of **View
 options**, says what the board is waiting on (the count, when there's more than one thing; the spinner alone, in a
@@ -3274,7 +3285,8 @@ GitHub**. The history starts folded each time you pick a project.
 **Post project status update…**. Pick a status (**Post update** says it's waiting on
 one until you do), write a Markdown note if you like, and set a start or target date
 with the date fields; **Clear** beside each empties it. {{key:mod+enter}} posts from
-anywhere in the dialog. The new update leads the strip straight away while GitHub takes
+anywhere in the dialog, and **Expand editor** or {{kbd:toggle-editor-expand}} grows it to
+nearly the whole window, with the note taking its spare height. The new update leads the strip straight away while GitHub takes
 it.
 
 The updates **you** posted carry a menu, from the **⋯** button on the entry or
@@ -3778,7 +3790,9 @@ part in GitHub Discussions for the repo. (Discussions must be enabled on the rep
   the command palette's **Jump to the top of the thread** and **Jump to the bottom of
   the thread**.
 - **Create a discussion**, or **create an issue from a discussion** when a thread turns
-  into actionable work (the new issue links back to it).
+  into actionable work (the new issue links back to it). For a long write-up,
+  **Expand editor** or {{kbd:toggle-editor-expand}} grows the New discussion dialog to
+  nearly the whole window, with the body taking its spare height.
 - If GitDesktop can see that your GitHub sign-in can't write discussions, the
   discussion list, the New discussion dialog, and the thread all say so up front and
   offer an in-app reconnect (or a copyable refresh command) before a write fails.

@@ -179,8 +179,6 @@ function Harness({
       onOpenChange={edit.setOpen}
       title="Edit issue"
       description="Updates the issue."
-      contentClassName={undefined}
-      bodyTextareaClassName=""
       attachments={attach ? handle : undefined}
       generating={generating}
       onGenerate={onGenerate}

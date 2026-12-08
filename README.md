@@ -1429,6 +1429,10 @@ review via its subscription login. The full list is under
   release-notes field, rendered to match GitHub's own styling for task
   lists and heading hierarchy, with code blocks syntax-highlighted in ~190
   languages using the same colors as diffs and blame (light and dark).
+  Description boxes grow and drag taller up to most of the window, and
+  **Expand editor** (`Ctrl`/`⌘`+`Shift`+`E`) grows an issue, pull request,
+  discussion, Jira issue, project draft or status update dialog to nearly full
+  screen for a long write-up.
 - **Mention & reference autocomplete**: on GitHub and GitLab repos, type
   `@` in a comment box, reply, edit, diff line comment, release notes, or a
   local PR or issue's description and comments to pick a person and `#` to

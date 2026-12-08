@@ -579,8 +579,6 @@ export function LocalIssueView({
         onOpenChange={edit.setOpen}
         title="Edit issue"
         description="Updates the title and description of this local issue."
-        contentClassName={undefined}
-        bodyTextareaClassName="max-h-72"
         mentions={mentions}
       />
 

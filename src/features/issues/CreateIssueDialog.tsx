@@ -27,6 +27,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { LABELS_PICKER_COPY } from "@/features/conversations/LabelsPopover";
 import {
   NO_ACCESS_REASON,
@@ -753,11 +754,15 @@ export function CreateIssueDialog({
     })(),
   });
 
+  const expand = useExpandableEditor(open);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="flex max-h-[85vh] flex-col sm:max-w-2xl"
-        onKeyDown={generateChord.onKeyDown}
+        className={cn(
+          "flex max-h-[85vh] flex-col sm:max-w-2xl",
+          expand.contentClass,
+        )}
+        onKeyDown={expand.composeKeyDown(generateChord.onKeyDown)}
       >
         <form
           className="flex min-h-0 min-w-0 flex-col gap-4"
@@ -788,7 +793,13 @@ export function CreateIssueDialog({
 
           {/* Fields scroll; the header and submit footer stay pinned so a long
               body or many metadata pickers can't push the dialog off-screen. */}
-          <div className={cn(DIALOG_SCROLL, "min-h-0 flex-1 space-y-4")}>
+          <div
+            className={cn(
+              DIALOG_SCROLL,
+              "min-h-0 flex-1 space-y-4",
+              expand.bodyClass,
+            )}
+          >
             {isUpstream && !subIssueParentId && (
               <p className="text-xs text-muted-foreground">
                 This opens an issue on the upstream repository, not your fork.
@@ -899,7 +910,8 @@ export function CreateIssueDialog({
                   attachments={descAttachments}
                   hostedImages={descHostedImages}
                   rows={8}
-                  textareaClassName="max-h-72 min-h-24 resize-y font-mono"
+                  longForm
+                  expand={expand.editor}
                   actions={
                     !aiEnabled ? undefined : generating ? (
                       <Button

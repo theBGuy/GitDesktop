@@ -15,6 +15,7 @@ import {
   useConfirmSwapFocus,
 } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { LONG_FORM_MAX_H } from "@/components/long-form-size";
 import { Markdown } from "@/components/markdown/markdown";
 import { RelativeTime } from "@/components/relative-time";
 import { Badge } from "@/components/ui/badge";
@@ -455,7 +456,7 @@ export function ReviewHistory({
                           value={draft}
                           onChange={(e) => setDraft(e.target.value)}
                           rows={8}
-                          className="max-h-72 min-h-24 resize-y font-mono text-xs"
+                          className={`${LONG_FORM_MAX_H} min-h-24 resize-y font-mono text-xs`}
                           aria-label="Edit the previous review's findings"
                         />
                         <div className="flex items-center gap-2">

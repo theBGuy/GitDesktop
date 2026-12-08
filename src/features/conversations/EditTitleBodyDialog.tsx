@@ -21,6 +21,7 @@ import {
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
+import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import type { MarkdownHostedImages } from "@/components/markdown/markdown";
 import { Button } from "@/components/ui/button";
 import {
@@ -31,6 +32,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useExpandableEditor } from "@/components/use-expandable-editor";
 import {
   type ItemKind,
   partialEditNotice,
@@ -579,8 +581,6 @@ interface EditTitleBodyDialogProps {
   onOpenChange: (open: boolean) => void;
   title: string;
   description: ReactNode;
-  contentClassName: string | undefined;
-  bodyTextareaClassName: string;
   /** Optional actions rendered in the description field header (e.g. an AI
    *  "Generate" button). Absent ⇒ the field renders exactly as before. */
   bodyActions?: ReactNode;
@@ -620,8 +620,6 @@ export const EditTitleBodyDialog = withForm({
     },
     title: "",
     description: null as ReactNode,
-    contentClassName: undefined as string | undefined,
-    bodyTextareaClassName: "max-h-72",
     bodyActions: undefined as ReactNode,
     onGenerate: undefined as (() => void) | undefined,
     generating: undefined as boolean | undefined,
@@ -637,8 +635,6 @@ export const EditTitleBodyDialog = withForm({
     onOpenChange,
     title,
     description,
-    contentClassName,
-    bodyTextareaClassName,
     bodyActions,
     onGenerate,
     generating,
@@ -765,17 +761,21 @@ export const EditTitleBodyDialog = withForm({
       if (attachments) focusAtSubmitRef.current = document.activeElement;
       form.handleSubmit();
     }
+    const expand = useExpandableEditor(open);
     return (
       <Dialog open={open} onOpenChange={onOpenChange}>
         <DialogContent
-          className={contentClassName}
+          className={cn(
+            "flex max-h-[85vh] flex-col sm:max-w-2xl",
+            expand.contentClass,
+          )}
           // Captured on DialogContent (the Popup), not the <form>: the X close is
           // a form SIBLING, so only a Popup-level handler lets mod+enter submit
           // and, when the consumer has a Generate, the generate chord run from
           // every field and the X (parity with CreateLocalPrDialog). A consumer
           // without `onGenerate` (the issue views) lets the generate chord through;
           // under this modal the listener reaches only the modal's own entries.
-          onKeyDown={(e) => {
+          onKeyDown={expand.composeKeyDown((e) => {
             if (eventToBinding(e) === "mod+enter") {
               if (fromOtherModal(e.target, e.currentTarget)) return;
               e.preventDefault();
@@ -786,13 +786,13 @@ export const EditTitleBodyDialog = withForm({
               return;
             }
             generateChord.onKeyDown(e);
-          }}
+          })}
         >
-          {/* min-w-0: DialogContent is a grid; without this the form's content
-              (long titles, code in the editor) can't shrink and overflows. */}
+          {/* min-w-0: without it the form's content (long titles, code in the
+              editor) can't shrink and overflows. */}
           <form
             ref={formRef}
-            className="min-w-0 space-y-4"
+            className="flex min-h-0 min-w-0 flex-col gap-4"
             onSubmit={(e) => {
               e.preventDefault();
               submit();
@@ -816,39 +816,50 @@ export const EditTitleBodyDialog = withForm({
                 {notice}
               </span>
             )}
-            <form.AppField
-              name="title"
-              validators={{ onChange: ({ value }) => required(value) }}
-              listeners={
-                attachments
-                  ? { onChange: () => attachments.noteEdited() }
-                  : undefined
-              }
-            >
-              {(field) => <field.TextField label="Title" id={titleId} />}
-            </form.AppField>
-            <form.AppField name="body">
-              {(field) => (
-                <field.MarkdownField
-                  label="Description"
-                  rows={8}
-                  textareaClassName={bodyTextareaClassName}
-                  actions={bodyActions}
-                  mentions={mentions}
-                  attachments={descAttachments}
-                  hostedImages={hostedImages}
-                  // Locked while this session's own save carries images, whose
-                  // partial outcome re-seeds it. Text typed during a save without
-                  // images is dropped when it lands, as the title's always was.
-                  disabled={
-                    attachments
-                      ? shownSave.own && attachments.posting > 0
-                      : undefined
-                  }
-                />
+            {/* Fields scroll; the header, notice and footer stay pinned so a
+                long description can't push Save off-screen. */}
+            <div
+              className={cn(
+                DIALOG_SCROLL,
+                "min-h-0 flex-1 space-y-4",
+                expand.bodyClass,
               )}
-            </form.AppField>
-            {belowBody}
+            >
+              <form.AppField
+                name="title"
+                validators={{ onChange: ({ value }) => required(value) }}
+                listeners={
+                  attachments
+                    ? { onChange: () => attachments.noteEdited() }
+                    : undefined
+                }
+              >
+                {(field) => <field.TextField label="Title" id={titleId} />}
+              </form.AppField>
+              <form.AppField name="body">
+                {(field) => (
+                  <field.MarkdownField
+                    label="Description"
+                    rows={8}
+                    longForm
+                    expand={expand.editor}
+                    actions={bodyActions}
+                    mentions={mentions}
+                    attachments={descAttachments}
+                    hostedImages={hostedImages}
+                    // Locked while this session's own save carries images, whose
+                    // partial outcome re-seeds it. Text typed during a save without
+                    // images is dropped when it lands, as the title's always was.
+                    disabled={
+                      attachments
+                        ? shownSave.own && attachments.posting > 0
+                        : undefined
+                    }
+                  />
+                )}
+              </form.AppField>
+              {belowBody}
+            </div>
             <DialogFooter>
               <Button
                 type="button"

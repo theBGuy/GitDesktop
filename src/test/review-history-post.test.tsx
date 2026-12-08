@@ -576,6 +576,24 @@ describe("row layout and isolation", () => {
     expect(wrapper?.parentElement?.firstElementChild).toBe(wrapper);
   });
 
+  it("sizes the trim box to the window like the long-form editors", async () => {
+    state.done = [rec("a")];
+    const { user } = await renderOpen("a");
+    await user.click(
+      screen.getByRole("button", { name: /Trim before re-running/ }),
+    );
+    const box = screen.getByRole("textbox", {
+      name: "Edit the previous review's findings",
+    });
+    expect(box).toHaveClass(
+      "max-h-[60vh]",
+      "min-h-24",
+      "resize-y",
+      "font-mono",
+    );
+    expect(box).not.toHaveClass("max-h-72");
+  });
+
   it("imports nothing from the live review store", () => {
     const source = readFileSync("src/features/pulls/ReviewHistory.tsx", "utf8");
     expect(source).not.toMatch(/["']@\/lib\/stores\/reviews["']/);

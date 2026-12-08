@@ -1,4 +1,6 @@
 import {
+  ArrowsInSimpleIcon,
+  ArrowsOutSimpleIcon,
   CodeIcon,
   type Icon,
   ImageIcon,
@@ -31,6 +33,7 @@ import {
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ImageLightbox } from "@/components/image-lightbox";
+import { LONG_FORM_MAX_H } from "@/components/long-form-size";
 import {
   Markdown,
   type MarkdownHostedImages,
@@ -38,6 +41,7 @@ import {
 import { useMentionAutocomplete } from "@/components/mention-autocomplete";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import type { EditorExpand } from "@/components/use-expandable-editor";
 import type { MentionSource } from "@/features/conversations/useMentionCandidates";
 import type { StagedRecord } from "@/lib/attachments/draft-attachments";
 import {
@@ -377,6 +381,8 @@ function AttachmentStatusLine({
   );
 }
 
+const LONG_FORM_TEXTAREA_CLASS = `${LONG_FORM_MAX_H} min-h-24 resize-y font-mono`;
+
 /**
  * A description editor with GitHub-style Write/Preview tabs and a formatting
  * toolbar. Preview renders through the same Markdown component PR bodies use,
@@ -394,6 +400,8 @@ export function MarkdownEditor({
   disabled,
   autoFocus,
   fill,
+  longForm,
+  expand,
   textareaClassName,
   actions,
   mentions,
@@ -417,6 +425,13 @@ export function MarkdownEditor({
    *  `textareaClassName`); Preview's stays fixed at `min-h-24`, so a call site that
    *  raises the textarea's floor gets a slightly shorter minimum in Preview. */
   fill?: boolean;
+  /** Size the box for a long-form description (issue, pull request, discussion
+   *  and draft bodies): it grows and drag-resizes up to a share of the window's
+   *  height, Preview capped the same, where a composer keeps the fixed cap. */
+  longForm?: boolean;
+  /** The hosting dialog's expand toggle (`useExpandableEditor`), drawn at the
+   *  end of the Write/Preview row. Pair it with `fill` while expanded. */
+  expand?: EditorExpand;
   textareaClassName?: string;
   actions?: ReactNode;
   /** Opt in to `@`/`#`/`!` autocomplete. Omitted — as it is on every surface whose
@@ -433,7 +448,31 @@ export function MarkdownEditor({
   "aria-label"?: string;
 }) {
   const [mode, setMode] = useState<"write" | "preview">("write");
+  const previewCap = longForm ? LONG_FORM_MAX_H : "max-h-72";
+  // Expanded, the textarea and Preview take a 0px flex basis: `flex-1`'s 0%
+  // basis resolves to their content height while the column sizes intrinsically,
+  // which puts the draft's length into the field's minimum and grows the box.
+  const expandedFill = fill && expand?.expanded === true;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // A resize keeps the textarea's scroll, which can leave the caret out of view.
+  // WebView2 ignores a same-range setSelectionRange; only focus() scrolls a
+  // textarea's content to its caret, so a toggle made from the textarea re-focuses
+  // it once the new size has laid out, then brings it into the body's view.
+  const expandedNow = expand?.expanded;
+  const lastExpanded = useRef(expandedNow);
+  useLayoutEffect(() => {
+    if (lastExpanded.current === expandedNow) return;
+    lastExpanded.current = expandedNow;
+    const el = textareaRef.current;
+    if (!el || el !== document.activeElement) return;
+    const frame = requestAnimationFrame(() => {
+      if (!el.isConnected || el !== document.activeElement) return;
+      el.blur();
+      el.focus();
+      el.scrollIntoView({ block: "nearest" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [expandedNow]);
   // Selection to restore after a controlled-value update from a format action.
   const pendingSelection = useRef<[number, number] | null>(null);
   // A focus() requested while in Preview mode, honored once Write remounts.
@@ -831,8 +870,9 @@ export function MarkdownEditor({
     <div
       ref={rootRef}
       // No `min-h-0` on the fill root: `min-height: auto` floors it at its content
-      // minimum, so a short window scrolls the parent instead of shrinking the
-      // editor past the textarea's floor and painting it over the fields below.
+      // minimum (rows, chips, status line, and the textarea's floor while
+      // expanded), so a short window scrolls the parent instead of shrinking the
+      // editor and painting it over the fields below.
       className={fill ? "flex flex-1 flex-col gap-1.5" : "space-y-1.5"}
       onFocus={
         attachments
@@ -862,11 +902,21 @@ export function MarkdownEditor({
         >
           Preview
         </Button>
-        {actions && (
-          <>
-            <span className="flex-1" />
-            {actions}
-          </>
+        {(actions || expand) && <span className="flex-1" />}
+        {actions}
+        {expand && (
+          <Button
+            type="button"
+            variant={expand.expanded ? "secondary" : "ghost"}
+            size="icon-xs"
+            aria-label={expand.expanded ? "Collapse editor" : "Expand editor"}
+            title={`${expand.expanded ? "Collapse editor" : "Expand editor"}${expand.hint}`}
+            // Keeps focus and the selection in the textarea, like the toolbar.
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={expand.toggle}
+          >
+            {expand.expanded ? <ArrowsInSimpleIcon /> : <ArrowsOutSimpleIcon />}
+          </Button>
         )}
       </div>
       {mode === "write" && (
@@ -955,6 +1005,10 @@ export function MarkdownEditor({
         disabled={disabled}
         className={cn(
           fill && "min-h-24 flex-1",
+          expandedFill && "flex-[1_1_0px]",
+          // Filling, the box takes the column's spare height: no window cap,
+          // and no drag handle, whose height a flex basis would override.
+          longForm && (fill ? "font-mono" : LONG_FORM_TEXTAREA_CLASS),
           textareaClassName,
           mode === "preview" && "hidden",
         )}
@@ -966,7 +1020,9 @@ export function MarkdownEditor({
       {mode === "preview" && (
         <div
           className={cn(
-            fill ? "min-h-24 flex-1" : "max-h-72 min-h-24",
+            "min-h-24",
+            fill ? "flex-1" : previewCap,
+            expandedFill && "flex-[1_1_0px]",
             "overflow-y-auto border border-input px-3 py-2",
           )}
         >

@@ -825,6 +825,22 @@ chords).
   a filter moves only the bottom edge and the input never shifts under typing.
   The caller adds its own width and lets the list be the member that shrinks
   (`min-h-* flex-1`); `scripts/palette-dialog.test.mjs` covers the adopters.
+- A long-form description box (an issue, pull request, discussion, Jira issue,
+  project draft or status update body) passes `longForm` to `MarkdownField` /
+  `MarkdownEditor`, whose cap is `LONG_FORM_MAX_H`
+  (`src/components/long-form-size.ts`); another long-form box imports that
+  value, never a hand-written `max-h`. A dialog hosting one wires
+  `useExpandableEditor(open)` (`src/components/use-expandable-editor.ts`):
+  `contentClass` on its DialogContent (both states: it carries
+  `transition-none`), `bodyClass` on its scroll body, `composeKeyDown` around
+  its existing DialogContent keydown handler, and `editor` as the field's
+  `expand`. The `toggle-editor-expand` chord is that dialog-local matcher on
+  the registry's effective binding and deliberately has no `useHotkeyAction`
+  handler: the palette lists only registered handlers, and an open modal
+  blocks the palette anyway. The expand state resets on the open edge during
+  render (`wasOpen`), not through `useSeedOnOpen`: an effect reset paints one
+  expanded frame, and an `<Activity>` show leaves `open` unchanged, so it never
+  resets.
 
 **Layout gotchas.** `DialogContent` is a grid — truncating flex content needs
 `min-w-0` on the grid item; cap tall dialogs at `max-h-[85vh]`. A Dialog/Sheet

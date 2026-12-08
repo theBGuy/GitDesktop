@@ -6124,8 +6124,6 @@ export function RemotePrView({
         }}
         title={`Edit ${prNoun}`}
         description={`Updates the title, description, and base branch of #${number} on ${remoteLabel}.`}
-        contentClassName="sm:max-w-lg"
-        bodyTextareaClassName="max-h-72 min-h-24 resize-y font-mono"
         mentions={mentions}
         hostedImages={hostedImagesFor(mentions.refs?.repoPath, mentions.ghHost)}
         onGenerate={aiEnabled ? runGenerate : undefined}
