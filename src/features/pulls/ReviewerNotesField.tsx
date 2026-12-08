@@ -75,6 +75,10 @@ export function ReviewerNotesField({
   // only show for a prefilled (not hand-typed) value. Cleared the moment the user
   // diverges from the seed.
   const [seededAt, setSeededAt] = useState<string | null>(null);
+  // The head whose deposit that seed was. Clear shows and consumes only for it:
+  // a new head's pending read leaves the old seed in the field, and Clear must
+  // never delete the new head's deposit it hasn't shown. State, as render reads it.
+  const [seededHead, setSeededHead] = useState<string | null>(null);
 
   const queryClient = useQueryClient();
   const note = useReviewNote(repoPath, head);
@@ -96,6 +100,7 @@ export function ReviewerNotesField({
           lastSeedRef.current = body;
         }
         setSeededAt(savedAt);
+        setSeededHead(head);
         setOpen(true);
       } else if (
         lastSeedRef.current !== null &&
@@ -137,18 +142,21 @@ export function ReviewerNotesField({
   }, [head, value, owned]);
 
   // Seed whenever a deposit is (or becomes) available. A head-branch switch
-  // re-keys `useReviewNote`, so `note.isSuccess`/`note.data` already reflect the
+  // re-keys `useReviewNote`, so `note.data`/`note.isError` already reflect the
   // new branch — no separate `head` dep needed. `applyDeposit` is a stable
   // effect event, so it's intentionally not a dependency. The pristine guard
-  // lives inside `applyDeposit`. A read that failed with nothing loaded seeds
-  // as no deposit, so a pristine seed from the previous head never stays to be
-  // posted as this head's note.
+  // lives inside `applyDeposit`. Cached data seeds whatever the read's status
+  // (a failed refetch keeps it under `isError`, which is no dependency, so that
+  // failure never re-seeds or reopens the field); a read that failed with
+  // nothing loaded seeds as no deposit, so a pristine seed from the previous
+  // head never stays to be posted as this head's note.
+  const hasData = note.data !== undefined;
   const failedEmpty = note.isError && note.data === undefined;
   useEffect(() => {
-    if (note.isSuccess)
+    if (hasData)
       applyDeposit(note.data?.body ?? "", note.data?.savedAt ?? null);
     else if (failedEmpty) applyDeposit("", null);
-  }, [note.isSuccess, note.data?.body, note.data?.savedAt, failedEmpty]);
+  }, [hasData, note.data?.body, note.data?.savedAt, failedEmpty]);
 
   // Once the user edits away from the seeded value, drop the provenance affordance
   // (it no longer reflects what's in the box).
@@ -184,7 +192,7 @@ export function ReviewerNotesField({
     setOpen(false);
     // Consume the deposit so it won't re-seed: the cached copy outlives this
     // field, and a remount (the dialog's reopen) seeds from it.
-    if (head) consumeReviewNote(queryClient, repoPath, head);
+    if (seededHead) consumeReviewNote(queryClient, repoPath, seededHead);
   }
 
   return (
@@ -211,7 +219,7 @@ export function ReviewerNotesField({
             rows={4}
             textareaClassName="ph-no-capture max-h-48 min-h-20 resize-y font-mono"
           />
-          {seededAt && (
+          {seededAt !== null && seededHead === head && (
             <div className="flex items-center justify-between gap-2 text-muted-foreground">
               {/* The span stays so `justify-between` keeps Clear on the right;
                   only the phrase depends on a readable stamp — "saved" with no

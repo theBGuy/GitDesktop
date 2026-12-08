@@ -72,3 +72,16 @@ export function consumeReviewNote(
       emptyCachedReviewNote(queryClient, path, branch);
   }
 }
+
+/** Whether the branch's note query holds a note, possibly stale and possibly
+ *  under a refetch in flight. A create consumes the deposit only on yes: an
+ *  unanswered read or a cached "no note" gives it nothing to consume, and a note
+ *  deposited after that answer was never in the dialog. */
+export function reviewNoteWasRead(
+  queryClient: QueryClient,
+  repo: string,
+  branch: string,
+): boolean {
+  const { queryKey } = reviewNoteOptions(repo, branch);
+  return queryClient.getQueryData(queryKey) != null;
+}

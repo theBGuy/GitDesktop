@@ -40,7 +40,10 @@ import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import { updateLocalPr } from "@/lib/pulls/local";
 import { useCreateLocalPr } from "@/lib/pulls/queries";
-import { consumeReviewNote } from "@/lib/review-notes/queries";
+import {
+  consumeReviewNote,
+  reviewNoteWasRead,
+} from "@/lib/review-notes/queries";
 import { useAiEnabled } from "@/lib/settings/queries";
 import { originNoteFor } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
@@ -190,6 +193,9 @@ export function CreateLocalPrDialog({
     onSubmit: async ({ value }) => {
       const run = createHold.begin();
       setSentPair({ repo: repoPath, head: value.head, base: value.base });
+      // Decided before the first await, so a read landing or evicted mid-create
+      // can't change whether the create consumes the head's note.
+      const noteRead = reviewNoteWasRead(queryClient, repoPath, value.head);
       let created = false;
       try {
         // Append the linked-issue chips as their exact keyword lines via the
@@ -244,8 +250,8 @@ export function CreateLocalPrDialog({
               });
             }
           }
-          // Consume the deposit — the create consumed the note.
-          consumeReviewNote(queryClient, repoPath, value.head);
+          // Consume the deposit only when the cache held this head's note at submit.
+          if (noteRead) consumeReviewNote(queryClient, repoPath, value.head);
         }
         // This dialog is retained across repo switches, so a create settling
         // after one would aim the tab, the selection, and the close at whatever

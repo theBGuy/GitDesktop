@@ -9,7 +9,15 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { CREATE_PENDING_GENERATE_REASON } from "@/features/conversations/useAiStream";
 import { CreateLocalPrDialog } from "@/features/pulls/CreateLocalPrDialog";
 import { triggerAutomations } from "@/lib/automations/runner";
@@ -17,6 +25,8 @@ import { gitBranchAhead, gitBranches } from "@/lib/git/api";
 import type { Branch, CommitSummary } from "@/lib/git/types";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import { createLocalPr } from "@/lib/pulls/local";
+import { reviewNoteOptions } from "@/lib/review-notes/queries";
+import { deleteReviewNote, getReviewNote } from "@/lib/review-notes/store";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
@@ -942,5 +952,74 @@ describe("Create local PR: a reopen during a create", () => {
       await pause();
       expect(keptOldSince(from)).toBe(false);
     });
+  });
+});
+
+describe("Create local PR: the reviewer note its create consumes", () => {
+  const NOTE = { body: "Seeded note", savedAt: "2026-01-01T00:00:00Z" };
+  const noteKey = reviewNoteOptions(REPO, "feat").queryKey;
+  const settle = () => act(() => new Promise((r) => setTimeout(r, 0)));
+
+  /** Holds the create until the returned release runs. */
+  function holdCreate() {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const create = vi.mocked(createLocalPr).getMockImplementation();
+    vi.mocked(createLocalPr).mockImplementation(async (repo, input) => {
+      await gate;
+      return create!(repo, input);
+    });
+    return async () => {
+      await act(async () => release());
+      await settle();
+      await settle();
+    };
+  }
+
+  async function submit(during: () => void) {
+    const user = userEvent.setup();
+    await fillTitle(user);
+    expect(await screen.findByText("3 commits to merge.")).toBeInTheDocument();
+    const release = holdCreate();
+    await user.click(createButton());
+    await waitFor(() => expect(createLocalPr).toHaveBeenCalledTimes(1));
+    act(() => during());
+    await release();
+  }
+
+  beforeEach(() => {
+    vi.mocked(gitBranchAhead).mockResolvedValue([COMMIT, COMMIT, COMMIT]);
+    vi.mocked(deleteReviewNote).mockClear();
+  });
+
+  afterEach(() => {
+    vi.mocked(getReviewNote).mockImplementation(async () => null);
+  });
+
+  // Control: decide at the consume, after the create's await; first failure A1.
+  it("leaves a note whose read lands after the submit", async () => {
+    vi.mocked(getReviewNote).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    const client = renderDialog();
+    await submit(() => client.setQueryData(noteKey, NOTE));
+    // A1
+    expect(deleteReviewNote).not.toHaveBeenCalled();
+  });
+
+  // Same control; first failure A1.
+  it("consumes a note it read even when the read is evicted mid-create", async () => {
+    vi.mocked(getReviewNote)
+      .mockResolvedValueOnce(NOTE)
+      .mockImplementation(() => new Promise(() => undefined));
+    const client = renderDialog();
+    await waitFor(() => expect(client.getQueryData(noteKey)).toEqual(NOTE));
+    await submit(() =>
+      client.removeQueries({ queryKey: noteKey, exact: true }),
+    );
+    // A1
+    expect(deleteReviewNote).toHaveBeenCalledWith(REPO, "feat");
   });
 });

@@ -9,6 +9,7 @@ import { startInputWait } from "@/lib/ai/generate-inputs";
 import {
   consumeReviewNote,
   reviewNoteOptions,
+  reviewNoteWasRead,
 } from "@/lib/review-notes/queries";
 import { deleteReviewNote, getReviewNote } from "@/lib/review-notes/store";
 import { unmockedCommands } from "./setup";
@@ -299,6 +300,138 @@ describe("reviewer notes: an emptied or cleared note stays out", () => {
     await macrotask();
     expect(notesValue()).toBe("Note for feat typed");
     expect(view.owned.current).toBe(true);
+  });
+
+  // Control: seed only on `isSuccess` or a data-less failure; first failure
+  // A1.
+  it("seeds a new head's cached note whose refetch failed", async () => {
+    let failOther = false;
+    vi.mocked(getReviewNote).mockImplementation(async (_repo, branch) => {
+      if (branch === "other" && failOther) throw new Error("sharing violation");
+      return byHead(branch);
+    });
+    const view = mount();
+    await waitFor(() => expect(notesValue()).toBe("Note for feat"));
+    const other = reviewNoteOptions(REPO, "other");
+    await view.client.fetchQuery(other);
+    failOther = true;
+    await view.client
+      .fetchQuery({ ...other, staleTime: 0 })
+      .catch(() => undefined);
+    expect(view.client.getQueryState(other.queryKey)).toMatchObject({
+      status: "error",
+      data: byHead("other"),
+    });
+    view.switchHead("other");
+    await macrotask();
+    // A1
+    expect(notesValue()).toBe("Note for other");
+    expect(view.owned.current).toBe(false);
+  });
+
+  // Controls: gate the row on a truthy `seededAt`, first failure A1; drop the
+  // phrase's `parseableDate` check, first failure A2.
+  it("offers Clear for a seeded note whose saved time is empty", async () => {
+    vi.mocked(getReviewNote).mockResolvedValue({
+      body: "Seeded note",
+      savedAt: "",
+    } as never);
+    const user = userEvent.setup();
+    mount();
+    await waitFor(() => expect(notesValue()).toBe("Seeded note"));
+    // A1
+    const clear = screen.getByRole("button", { name: "Clear" });
+    // A2
+    expect(screen.queryByText(/Prefilled from a note saved/)).toBeNull();
+    await user.click(clear);
+    expect(notesValue()).toBe("");
+    expect(deleteReviewNote).toHaveBeenCalledWith(REPO, "feat");
+  });
+
+  // Control: drop the row's seeded-head check; first failure A1.
+  it("offers no Clear for an old head's seed while the new head's read is pending", async () => {
+    vi.mocked(getReviewNote).mockImplementation((_repo, branch) =>
+      branch === "feat"
+        ? Promise.resolve(byHead(branch))
+        : new Promise(() => undefined),
+    );
+    const view = mount();
+    await waitFor(() => expect(notesValue()).toBe("Note for feat"));
+    expect(screen.getByRole("button", { name: "Clear" })).toBeInTheDocument();
+    view.switchHead("other");
+    await waitFor(() =>
+      expect(getReviewNote).toHaveBeenCalledWith(REPO, "other"),
+    );
+    await macrotask();
+    expect(notesValue()).toBe("Note for feat");
+    // A1
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
+    expect(deleteReviewNote).not.toHaveBeenCalled();
+  });
+
+  // Control: depend on `note.isError` instead of a data-less failure; first
+  // failure A1.
+  it("keeps a collapsed seeded field closed when a refetch fails over it", async () => {
+    vi.mocked(getReviewNote).mockResolvedValueOnce(SEEDED as never);
+    const user = userEvent.setup();
+    const view = mount();
+    await waitFor(() => expect(notesValue()).toBe("Seeded note"));
+    const toggle = screen.getByRole("button", { name: "Notes for reviewers" });
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    vi.mocked(getReviewNote).mockRejectedValue(new Error("sharing violation"));
+    const { queryKey } = reviewNoteOptions(REPO, "feat");
+    await act(() => view.client.refetchQueries({ queryKey }));
+    expect(view.client.getQueryState(queryKey)).toMatchObject({
+      status: "error",
+      data: SEEDED,
+    });
+    await macrotask();
+    // A1
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(notesValue()).toBe("Seeded note");
+  });
+});
+
+describe("reviewNoteWasRead: what a create may consume", () => {
+  // Control: answer true for any cached entry; first failure A1.
+  it("is false for a failed or pending first read", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    vi.mocked(getReviewNote)
+      .mockRejectedValueOnce(new Error("sharing violation"))
+      .mockImplementation(() => new Promise(() => undefined));
+    await client
+      .fetchQuery(reviewNoteOptions(REPO, "feat"))
+      .catch(() => undefined);
+    void client
+      .fetchQuery(reviewNoteOptions(REPO, "other"))
+      .catch(() => undefined);
+    // A1
+    expect(reviewNoteWasRead(client, REPO, "feat")).toBe(false);
+    expect(reviewNoteWasRead(client, REPO, "other")).toBe(false);
+    expect(reviewNoteWasRead(client, REPO, "never")).toBe(false);
+  });
+
+  // Control: count a cached "no note" as read; first failure A1.
+  it("is true for a cached note, under a failed refetch too, and false for none", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    vi.mocked(getReviewNote).mockImplementation(async (_repo, branch) =>
+      branch === "feat" ? (SEEDED as never) : null,
+    );
+    await client.fetchQuery(reviewNoteOptions(REPO, "feat"));
+    await client.fetchQuery(reviewNoteOptions(REPO, "other"));
+    expect(reviewNoteWasRead(client, REPO, "feat")).toBe(true);
+    // A1
+    expect(reviewNoteWasRead(client, REPO, "other")).toBe(false);
+    vi.mocked(getReviewNote).mockRejectedValue(new Error("sharing violation"));
+    await client
+      .fetchQuery({ ...reviewNoteOptions(REPO, "feat"), staleTime: 0 })
+      .catch(() => undefined);
+    expect(reviewNoteWasRead(client, REPO, "feat")).toBe(true);
   });
 });
 

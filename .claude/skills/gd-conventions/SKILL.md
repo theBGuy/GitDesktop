@@ -2037,13 +2037,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   deposit counts as owned. Every deposit delete (`consumeReviewNote` /
   `emptyCachedReviewNote`) empties its cached copy too, under each checkout
   path known to share the repo's identity, and the store answers a read only
-  after the writes queued before it (`getReviewNote` reads in the store's write
-  queue). Adopters take no such value as a plain argument:
-  `useGeneratePrDescription` and `useGenerateReleaseNotes` through a required
-  `inputs` resolver, `useGenerateBranchName` by reading the branch list and the
-  committed-work lookup (`resolveCommittedNameSource`) itself, the linked-issue
-  hooks through `pinCandidates()`, called in the press handler so a reseed that
-  lands before the run's first read cannot mix two cycles.
+  after the writes queued before it (`getReviewNote` runs in the store's queue;
+  outside cold-start it is a Rust read under the writers' locks). Adopters take
+  no such value as a plain argument: `useGeneratePrDescription` and
+  `useGenerateReleaseNotes` through a required `inputs` resolver,
+  `useGenerateBranchName` by reading the branch list and the committed-work
+  lookup (`resolveCommittedNameSource`) itself, the linked-issue hooks through
+  `pinCandidates()`, called in the press handler so a reseed that lands before
+  the run's first read cannot mix two cycles.
 - **In-diff editor keep** — an editor that can open in a diff row (the line
   composer, and in an anchor row a comment edit, a thread Reply or a pending
   draft's edit) keeps its text through `useKeptDraft`
@@ -2438,11 +2439,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   their own in-process guards — `oplog.rs` its `OPLOG_LOCK` mutex,
   `review_notes.rs` its `notes_lock()` mutex — with the atomic whole-file
   replace underneath both (torn-file safety, not lost-update safety). The GUI's
-  review-notes writes route through the locked `review_notes_set_branch` /
-  `review_notes_delete_branch` Tauri commands rather than the plugin store
-  (cold-start test mode is the one exception: it aliases the store file and
-  has no second writer). A NEW store module with more than one process
-  writing adopts `store_lock` — don't assume last-writer-wins is acceptable.
+  review-notes reads, writes and relocate all route through the locked
+  `review_notes_*` Tauri commands, so the plugin store, which saves every store
+  it has open at exit, holds no copy to write back (cold-start test mode is the
+  one exception: it aliases the store file and has no second writer). A NEW
+  store module with more than one process writing adopts `store_lock` — don't
+  assume last-writer-wins is acceptable.
 - **A journal entry a record names is finished through a claim:** a finish
   or merge abort of an entry whose handles left its start (a local PR's
   paused merge or branch update) takes `oplog::claim_finish` before it

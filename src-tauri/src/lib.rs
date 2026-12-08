@@ -331,6 +331,8 @@ pub fn run() {
             oplog::git_oplog_dismiss,
             review_notes::review_notes_set_branch,
             review_notes::review_notes_delete_branch,
+            review_notes::review_notes_get_branch,
+            review_notes::review_notes_relocate,
             store_lock_commands::app_store_lock_acquire,
             store_lock_commands::app_store_lock_release,
             automation_claims::claim_automation_run,
