@@ -788,11 +788,9 @@ export const EditTitleBodyDialog = withForm({
             generateChord.onKeyDown(e);
           })}
         >
-          {/* min-w-0: without it the form's content (long titles, code in the
-              editor) can't shrink and overflows. */}
           <form
             ref={formRef}
-            className="flex min-h-0 min-w-0 flex-col gap-4"
+            className="flex min-h-0 flex-col gap-4"
             onSubmit={(e) => {
               e.preventDefault();
               submit();

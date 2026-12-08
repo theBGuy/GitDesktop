@@ -576,7 +576,7 @@ describe("row layout and isolation", () => {
     expect(wrapper?.parentElement?.firstElementChild).toBe(wrapper);
   });
 
-  it("sizes the trim box to the window like the long-form editors", async () => {
+  it("keeps the trim box at its fixed cap, under the panel's header", async () => {
     state.done = [rec("a")];
     const { user } = await renderOpen("a");
     await user.click(
@@ -585,13 +585,8 @@ describe("row layout and isolation", () => {
     const box = screen.getByRole("textbox", {
       name: "Edit the previous review's findings",
     });
-    expect(box).toHaveClass(
-      "max-h-[60vh]",
-      "min-h-24",
-      "resize-y",
-      "font-mono",
-    );
-    expect(box).not.toHaveClass("max-h-72");
+    expect(box).toHaveClass("max-h-72", "min-h-24", "resize-y", "font-mono");
+    expect(box).not.toHaveClass("max-h-[60vh]");
   });
 
   it("imports nothing from the live review store", () => {

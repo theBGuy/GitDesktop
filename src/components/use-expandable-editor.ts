@@ -8,6 +8,7 @@ import {
   isEditableTarget,
   isTypeaheadKey,
   isTypeaheadTarget,
+  preventedByControl,
 } from "@/lib/hotkeys/binding";
 import { useEffectiveBindings, useOwnsChord } from "@/lib/hotkeys/hotkeys";
 import { fromOtherModal } from "@/lib/hotkeys/open-modal";
@@ -20,11 +21,18 @@ export interface EditorExpand {
   hint: string;
 }
 
-// The dialog grows past its create width and 85vh cap while expanded; the
-// sm: twin is needed because tw-merge keeps each breakpoint's max-width apart.
-// The form child stretches so its scroll body gets the height the dialog gains.
-const EXPANDED_CONTENT_CLASS =
-  "h-[90vh] max-h-[90vh] max-w-[min(90vw,1100px)] sm:max-w-[min(90vw,1100px)] [&>form]:flex-1";
+/** The expanded dialog's max-width at `sm:` and up: the collapsed box
+ *  (`w-full` under `sm:max-w-2xl`, so min(100%, 42rem)) or 90vw capped at
+ *  1100px, whichever is wider; neither term passes the viewport. */
+export const EXPANDED_MAX_WIDTH = "max(min(100%,42rem),min(90vw,1100px))";
+/** Below `sm:` (a zoomed window), the same over the primitive's collapsed
+ *  `max-w-[calc(100%-2rem)]`, keeping its side margin. */
+export const EXPANDED_MAX_WIDTH_BASE = "max(calc(100%-2rem),min(90vw,1100px))";
+// The class string spells both out literally, since Tailwind only sees literal
+// class names; the sm: twin is needed because tw-merge keeps each breakpoint's
+// max-width apart. The form child stretches so its scroll body gets the height.
+export const EXPANDED_CONTENT_CLASS =
+  "h-[90vh] max-h-[90vh] max-w-[max(calc(100%-2rem),min(90vw,1100px))] sm:max-w-[max(min(100%,42rem),min(90vw,1100px))] [&>form]:flex-1";
 const EXPANDED_BODY_CLASS = "flex flex-col";
 // The primitive's duration-100 would transition every property (max-width and
 // max-height included) a toggle changes; keyframe open and close effects stay.
@@ -37,10 +45,14 @@ const CONTENT_BASE_CLASS = "transition-none";
  * DialogContent keydown with `composeKeyDown`. Expanded is per open: every open
  * starts collapsed.
  *
- * The `toggle-editor-expand` chord follows `useGenerateChord`'s guards: the
- * effective binding (null = inert), first-holder ownership, no auto-repeat, no
- * nested modal, and the global listener's text-field and typeahead declines.
- * An input-method keydown never matches, since `eventToBinding` answers null.
+ * The `toggle-editor-expand` chord answers the effective binding (null =
+ * inert) while this action is the chord's first holder, never from a nested
+ * modal, and declines where the global listener would (a text field, a
+ * typeahead list) and on any key a control already prevented
+ * ({@link preventedByControl}). A held chord's auto-repeat is swallowed
+ * without toggling. An input-method keydown
+ * never matches, since `eventToBinding` answers null. The dialog's own handler
+ * runs first, and a key it prevents is never the chord's.
  */
 export function useExpandableEditor(open: boolean): {
   expanded: boolean;
@@ -67,7 +79,7 @@ export function useExpandableEditor(open: boolean): {
     if (fromOtherModal(e.target, e.currentTarget)) return false;
     if (binding === null || eventToBinding(e) !== binding) return false;
     if (!ownsChord("toggle-editor-expand", binding)) return false;
-    if (e.defaultPrevented && !hasModifier(binding)) return false;
+    if (preventedByControl(e, binding)) return false;
     if (isEditableTarget(e.target) && !firesInEditable(binding)) return false;
     if (
       !hasModifier(binding) &&
@@ -92,8 +104,12 @@ export function useExpandableEditor(open: boolean): {
       : CONTENT_BASE_CLASS,
     bodyClass: expanded && EXPANDED_BODY_CLASS,
     composeKeyDown: (handler) => (e) => {
-      if (onChord(e)) return;
+      // A key the dialog's own handler prevents is the dialog's, even a chord a
+      // control below yields; one prevented below is judged by onChord.
+      const prevented = e.defaultPrevented;
       handler?.(e);
+      if (!prevented && e.defaultPrevented) return;
+      onChord(e);
     },
   };
 }

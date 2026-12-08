@@ -182,6 +182,16 @@ const ITALIC: FormatAction = {
 };
 const LINK: FormatAction = { kind: "link" };
 
+/** Ctrl/Cmd + key, with no Shift or Alt, formats the selection. */
+const FORMAT_CHORDS: ReadonlyMap<string, FormatAction> = new Map<
+  string,
+  FormatAction
+>([
+  ["b", BOLD],
+  ["i", ITALIC],
+  ["k", LINK],
+]);
+
 /** Toolbar buttons, grouped (a divider renders between groups). */
 const TOOLBAR_GROUPS: {
   id: string;
@@ -427,7 +437,9 @@ export function MarkdownEditor({
   fill?: boolean;
   /** Size the box for a long-form description (issue, pull request, discussion
    *  and draft bodies): it grows and drag-resizes up to a share of the window's
-   *  height, Preview capped the same, where a composer keeps the fixed cap. */
+   *  height, Preview capped the same, where a composer keeps the fixed cap.
+   *  With `fill` the box neither caps nor drag-resizes: it takes the column's
+   *  spare height. */
   longForm?: boolean;
   /** The hosting dialog's expand toggle (`useExpandableEditor`), drawn at the
    *  end of the Write/Preview row. Pair it with `fill` while expanded. */
@@ -627,20 +639,12 @@ export function MarkdownEditor({
       return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
-      const key = e.key.toLowerCase();
-      if (key === "b") {
+      const action = FORMAT_CHORDS.get(e.key.toLowerCase());
+      if (action !== undefined) {
+        // Prevented, the chord is the editor's: a dialog's matchers decline a
+        // key a control already handled (preventedByControl).
         e.preventDefault();
-        runAction(BOLD);
-        return;
-      }
-      if (key === "i") {
-        e.preventDefault();
-        runAction(ITALIC);
-        return;
-      }
-      if (key === "k") {
-        e.preventDefault();
-        runAction(LINK);
+        runAction(action);
         return;
       }
     }
@@ -1007,8 +1011,10 @@ export function MarkdownEditor({
           fill && "min-h-24 flex-1",
           expandedFill && "flex-[1_1_0px]",
           // Filling, the box takes the column's spare height: no window cap,
-          // and no drag handle, whose height a flex basis would override.
-          longForm && (fill ? "font-mono" : LONG_FORM_TEXTAREA_CLASS),
+          // and no drag handle (Preflight gives every textarea one), whose
+          // height a flex basis would override.
+          longForm &&
+            (fill ? "resize-none font-mono" : LONG_FORM_TEXTAREA_CLASS),
           textareaClassName,
           mode === "preview" && "hidden",
         )}

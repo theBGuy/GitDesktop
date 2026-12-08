@@ -15,7 +15,6 @@ import {
   useConfirmSwapFocus,
 } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
-import { LONG_FORM_MAX_H } from "@/components/long-form-size";
 import { Markdown } from "@/components/markdown/markdown";
 import { RelativeTime } from "@/components/relative-time";
 import { Badge } from "@/components/ui/badge";
@@ -452,11 +451,14 @@ export function ReviewHistory({
                   <div className="ph-no-capture border-t p-2">
                     {editing ? (
                       <div className="space-y-2">
+                        {/* A fixed cap, not the long-form one: the box sits
+                            in the panel's non-scrolling header, where a
+                            taller box pushes Save out of view. */}
                         <Textarea
                           value={draft}
                           onChange={(e) => setDraft(e.target.value)}
                           rows={8}
-                          className={`${LONG_FORM_MAX_H} min-h-24 resize-y font-mono text-xs`}
+                          className="max-h-72 min-h-24 resize-y font-mono text-xs"
                           aria-label="Edit the previous review's findings"
                         />
                         <div className="flex items-center gap-2">

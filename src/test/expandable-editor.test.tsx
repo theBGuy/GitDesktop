@@ -15,17 +15,23 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { MarkdownEditor } from "@/components/markdown-editor";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { useExpandableEditor } from "@/components/use-expandable-editor";
+import {
+  EXPANDED_MAX_WIDTH,
+  useExpandableEditor,
+} from "@/components/use-expandable-editor";
 import {
   EditTitleBodyDialog,
   useEditTitleBody,
 } from "@/features/conversations/EditTitleBodyDialog";
 import { CreateLocalIssueDialog } from "@/features/issues/CreateLocalIssueDialog";
-import { loadSettings } from "@/lib/settings/api";
+import { formatBinding } from "@/lib/hotkeys/binding";
+import { type AppSettings, loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
@@ -48,7 +54,7 @@ vi.mock("@/features/issues/useGenerateIssueDraft", () => ({
 
 const REPO = "C:/repo";
 const LONG_FORM_CAP = "max-h-[60vh]";
-const EXPANDED_WIDTH = "sm:max-w-[min(90vw,1100px)]";
+const EXPANDED_WIDTH = `sm:max-w-[${EXPANDED_MAX_WIDTH}]`;
 
 // The modifier flags of user-event's own Control chord, so the platform
 // modifier is never spelled here.
@@ -70,9 +76,15 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   useUiStore.setState({ repoPath: REPO });
+  // jsdom has no scrollIntoView, and a toggle's caret rescue can run its frame
+  // after its test ends (an uncaught TypeError under a loaded run).
+  Element.prototype.scrollIntoView = vi.fn();
 });
 
-afterAll(() => expect(unmockedCommands).toEqual([]));
+afterAll(() => {
+  Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  expect(unmockedCommands).toEqual([]);
+});
 
 /** The default `toggle-editor-expand` chord, mod+shift+e. */
 const chord = (target: Element, init: KeyboardEventInit = {}) =>
@@ -101,20 +113,33 @@ function expectExpanded(expanded: boolean) {
   expect(dialog).toHaveClass("transition-none");
   const root = desc().parentElement;
   const field = root?.parentElement;
+  // The form's child holding the description: the dialog's scroll body.
+  const form = desc().closest("form");
+  const body = [...(form?.children ?? [])].find((c) => c.contains(desc()));
+  expect(body).toBeDefined();
   if (expanded) {
     expect(dialog).toHaveClass("h-[90vh]", "max-h-[90vh]", EXPANDED_WIDTH);
-    expect(dialog).not.toHaveClass("sm:max-w-2xl", "max-h-[85vh]");
+    // The form stretches, so the scroll body gets the height the dialog gains.
+    expect(dialog).toHaveClass("[&>form]:flex-1");
+    expect(dialog).not.toHaveClass("sm:max-w-2xl");
+    expect(dialog).not.toHaveClass("max-h-[85vh]");
+    expect(body).toHaveClass("flex", "flex-col");
     // A 0px basis keeps the draft's length out of the field's minimum, so a
     // long draft scrolls inside the box.
     expect(desc()).toHaveClass("flex-[1_1_0px]", "min-h-24", "font-mono");
-    expect(desc()).not.toHaveClass("flex-1", "h-0");
+    expect(desc()).toHaveClass("resize-none");
+    expect(desc()).not.toHaveClass("flex-1");
+    expect(desc()).not.toHaveClass("h-0");
     expect(desc()).not.toHaveClass(LONG_FORM_CAP);
     // The root and field keep `min-height: auto`: no fixed or zero floor.
     expect(root).toHaveClass("flex-1");
     expect(field).toHaveClass("flex-1");
   } else {
     expect(dialog).toHaveClass("sm:max-w-2xl", "max-h-[85vh]");
-    expect(dialog).not.toHaveClass("h-[90vh]", EXPANDED_WIDTH);
+    expect(dialog).not.toHaveClass("h-[90vh]");
+    expect(dialog).not.toHaveClass(EXPANDED_WIDTH);
+    expect(body).not.toHaveClass("flex");
+    expect(body).not.toHaveClass("flex-col");
     expect(desc()).toHaveClass(LONG_FORM_CAP, "resize-y");
     expect(desc()).not.toHaveClass("flex-[1_1_0px]");
   }
@@ -221,8 +246,13 @@ describe("the edit dialog's expand toggle", () => {
 
   it("an input-method keydown never toggles", () => {
     mountEdit();
-    chord(desc(), { isComposing: true });
+    // The title field: the description's own IME branch stops the event first.
+    chord(titleBox(), { isComposing: true });
     expectExpanded(false);
+    chord(titleBox(), { keyCode: 229 });
+    expectExpanded(false);
+    chord(titleBox());
+    expectExpanded(true);
   });
 
   it("a chord from a nested modal is that modal's, never a toggle", () => {
@@ -317,6 +347,166 @@ describe("the edit dialog's expand toggle", () => {
   });
 });
 
+describe("a rebound expand chord", () => {
+  /** Mounts the edit dialog under `hotkeys` and waits for the rebinding to
+   *  reach the toggle's hint, so a declined chord is never the default's. */
+  async function mountRebound(
+    hotkeys: AppSettings["hotkeys"],
+    belowBody?: ReactNode,
+  ) {
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      hotkeys,
+    } as AppSettings);
+    const mounted = mountEdit(belowBody);
+    const binding = hotkeys["toggle-editor-expand"];
+    if (typeof binding !== "string") throw new Error("no expand binding");
+    const hint = ` (${formatBinding(binding)})`;
+    await waitFor(() => expect(toggle().title.endsWith(hint)).toBe(true));
+    return mounted;
+  }
+  const key = (target: Element, init: KeyboardEventInit) =>
+    fireEvent.keyDown(target, init);
+
+  it("a bare key binding is declined in a text field", async () => {
+    await mountRebound({ "toggle-editor-expand": "e" });
+    key(titleBox(), { key: "e", code: "KeyE" });
+    expectExpanded(false);
+    // Positive control: the same key from the dialog itself toggles.
+    key(screen.getByRole("dialog"), { key: "e", code: "KeyE" });
+    expectExpanded(true);
+  });
+
+  it("a chord an earlier action also holds stays that action's", async () => {
+    // Both rebound: Show branches comes first in the registry, so it owns it.
+    await mountRebound({
+      "show-branches": "mod+shift+y",
+      "toggle-editor-expand": "mod+shift+y",
+    });
+    key(titleBox(), { key: "Y", code: "KeyY", ...mod, shiftKey: true });
+    expectExpanded(false);
+  });
+
+  it("a rebinding takes the chord from another action's default", async () => {
+    // mod+b is Show branches' default, which the override displaces.
+    await mountRebound({ "toggle-editor-expand": "mod+b" });
+    key(titleBox(), { key: "b", code: "KeyB", ...mod });
+    expectExpanded(true);
+  });
+
+  it("a key something already prevented is declined; unprevented, it toggles", async () => {
+    await mountRebound(
+      { "toggle-editor-expand": "e" },
+      <button type="button" onKeyDown={(e) => e.preventDefault()}>
+        Held
+      </button>,
+    );
+    const held = screen.getByRole("button", { name: "Held" });
+    key(held, { key: "e", code: "KeyE" });
+    expectExpanded(false);
+    key(screen.getByRole("dialog"), { key: "e", code: "KeyE" });
+    expectExpanded(true);
+  });
+
+  it("a held button lets the chord through", async () => {
+    await mountRebound(
+      { "toggle-editor-expand": "mod+shift+e" },
+      <DisabledReasonButton disabled reason="Offline">
+        Held
+      </DisabledReasonButton>,
+    );
+    const held = screen.getByRole("button", { name: "Held" });
+    expect(held).toHaveAttribute("aria-disabled", "true");
+    chord(held);
+    expectExpanded(true);
+  });
+
+  it("a held row whose list takes the chord never toggles", async () => {
+    const moved = vi.fn();
+    await mountRebound(
+      { "toggle-editor-expand": "mod+down" },
+      // A list moving its rows on Ctrl+Down, a held row focused in it.
+      <div
+        role="listbox"
+        aria-label="Rows"
+        tabIndex={-1}
+        onKeyDown={(e) => {
+          if (e.key !== "ArrowDown") return;
+          e.preventDefault();
+          moved();
+        }}
+      >
+        <button type="button" aria-disabled="true">
+          Held row
+        </button>
+      </div>,
+    );
+    key(screen.getByRole("button", { name: "Held row" }), {
+      key: "ArrowDown",
+      code: "ArrowDown",
+      ...mod,
+    });
+    expect(moved).toHaveBeenCalledTimes(1);
+    expectExpanded(false);
+  });
+
+  it("a chord a chip handles does the chip's job and never toggles", async () => {
+    const removed = vi.fn();
+    await mountRebound(
+      { "toggle-editor-expand": "mod+delete" },
+      // The project chips' handler shape: Delete removes the chip, modifiers
+      // or not.
+      <button
+        type="button"
+        onKeyDown={(e) => {
+          if (e.key !== "Delete") return;
+          e.preventDefault();
+          removed();
+        }}
+      >
+        Chip
+      </button>,
+    );
+    key(screen.getByRole("button", { name: "Chip" }), {
+      key: "Delete",
+      code: "Delete",
+      ...mod,
+    });
+    expect(removed).toHaveBeenCalledTimes(1);
+    expectExpanded(false);
+    // Positive control: the same chord from the title field toggles.
+    key(titleBox(), { key: "Delete", code: "Delete", ...mod });
+    expectExpanded(true);
+  });
+
+  it("rebound to a formatting chord, the description formats and never toggles", async () => {
+    await mountRebound({ "toggle-editor-expand": "mod+i" });
+    // jsdom has no execCommand: the edit takes the controlled rewrite.
+    document.execCommand = vi.fn(() => false);
+    onTestFinished(() => {
+      Reflect.deleteProperty(document, "execCommand");
+    });
+    const box = desc() as HTMLTextAreaElement;
+    box.focus();
+    box.setSelectionRange(0, 6);
+    key(box, { key: "i", code: "KeyI", ...mod });
+    expect(box.value).toBe("_Before_ the edit");
+    expectExpanded(false);
+    // Positive control: the same chord from the title field toggles.
+    key(titleBox(), { key: "i", code: "KeyI", ...mod });
+    expectExpanded(true);
+  });
+
+  it("rebound to the dialog's submit chord, mod+enter saves and never toggles", async () => {
+    const { onSave } = await mountRebound({
+      "toggle-editor-expand": "mod+enter",
+    });
+    key(desc(), { key: "Enter", code: "Enter", ...mod });
+    expectExpanded(false);
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+  });
+});
+
 describe("composeKeyDown", () => {
   it("hands every other key to the dialog's handler untouched", () => {
     const seen: [key: string, prevented: boolean, stopped: boolean][] = [];
@@ -405,6 +595,37 @@ describe("a create dialog's expand toggle", () => {
     chord(titleBox());
     expectExpanded(false);
   });
+
+  it("a mod+enter rebinding a control already prevented never toggles", async () => {
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      hotkeys: { "toggle-editor-expand": "mod+enter" },
+    } as AppSettings);
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <Host />
+      </QueryClientProvider>,
+    );
+    const hint = ` (${formatBinding("mod+enter")})`;
+    await waitFor(() => expect(toggle().title.endsWith(hint)).toBe(true));
+    // This dialog has no submit chord of its own. A library control's own
+    // listener (a picker option taking Enter) prevents the key before it
+    // reaches the dialog.
+    const prevent = (e: KeyboardEvent) => {
+      if (e.key === "Enter") e.preventDefault();
+    };
+    titleBox().addEventListener("keydown", prevent);
+    fireEvent.keyDown(titleBox(), { key: "Enter", code: "Enter", ...mod });
+    expectExpanded(false);
+    // Positive control: unprevented, the same chord toggles.
+    titleBox().removeEventListener("keydown", prevent);
+    fireEvent.keyDown(titleBox(), { key: "Enter", code: "Enter", ...mod });
+    expectExpanded(true);
+  });
 });
 
 describe("a filling long-form editor", () => {
@@ -424,8 +645,9 @@ describe("a filling long-form editor", () => {
   it("drops the window cap and the drag handle, keeping its floor and font", () => {
     render(<Editor />);
     const box = screen.getByRole("textbox", { name: "Body" });
-    expect(box).toHaveClass("min-h-24", "flex-1", "font-mono");
-    expect(box).not.toHaveClass(LONG_FORM_CAP, "resize-y");
+    expect(box).toHaveClass("min-h-24", "flex-1", "font-mono", "resize-none");
+    expect(box).not.toHaveClass(LONG_FORM_CAP);
+    expect(box).not.toHaveClass("resize-y");
   });
 
   it("keeps the content height outside the expand path", async () => {
@@ -487,6 +709,7 @@ describe("a filling long-form editor", () => {
     await userEvent.click(screen.getByRole("button", { name: "Preview" }));
     const pane = screen.getByText("Nothing to preview").parentElement;
     expect(pane).toHaveClass("flex-[1_1_0px]", "min-h-24");
-    expect(pane).not.toHaveClass("flex-1", "h-0");
+    expect(pane).not.toHaveClass("flex-1");
+    expect(pane).not.toHaveClass("h-0");
   });
 });

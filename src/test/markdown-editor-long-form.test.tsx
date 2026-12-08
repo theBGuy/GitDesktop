@@ -60,7 +60,8 @@ describe("long-form description editors size to the window", () => {
   it("a composer keeps its own cap and Preview's fixed one", async () => {
     render(<Editor textareaClassName={COMPOSER_CLASS} />);
     expect(textarea()).toHaveClass("max-h-32", "min-h-12", "resize-y");
-    expect(textarea()).not.toHaveClass(LONG_FORM_CAP, "font-mono");
+    expect(textarea()).not.toHaveClass(LONG_FORM_CAP);
+    expect(textarea()).not.toHaveClass("font-mono");
     const pane = await previewPane();
     expect(pane).toHaveClass("max-h-72", "min-h-24");
     expect(pane).not.toHaveClass(LONG_FORM_CAP);
