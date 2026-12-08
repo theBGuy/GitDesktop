@@ -43,6 +43,40 @@ export const stillAddingNotice = (name: string) =>
 export const opensInWorktreeLabel = (worktree: string) =>
   `Opens in worktree ${worktree}`;
 export const worktreeLabel = (worktree: string) => `Worktree ${worktree}`;
+export const changedFilesLabel = (n: number) =>
+  n === 1 ? "1 changed file" : `${n} changed files`;
+export const unreadNotificationsLabel = (n: number) =>
+  n === 1 ? "1 unread notification" : `${n} unread notifications`;
+export const tasksFinishedLabel = (n: number) =>
+  n === 1 ? "Task finished" : `${n} tasks finished`;
+/** The 8 is HIDDEN_TAB_WATCH_CAP (src/lib/repo-tabs/watch.ts); a test pins it. */
+export const NOT_WATCHED = "Not watched in the background (more than 8 tabs)";
+/** The dot's text: its unread rows, then its finished tasks; null for no dot. */
+export function tabDotText(
+  unread: number,
+  tasksFinished: number,
+): string | null {
+  const parts = [
+    ...(unread > 0 ? [unreadNotificationsLabel(unread)] : []),
+    ...(tasksFinished > 0 ? [tasksFinishedLabel(tasksFinished)] : []),
+  ];
+  return parts.length === 0 ? null : parts.join(", ");
+}
+/** A tab's marks as one description: the count (above 0), then the dot's text;
+ *  null when it shows neither. */
+export function tabMarksText(
+  mark: { count: number | null; unread: number; tasksFinished: number } | null,
+): string | null {
+  if (mark === null) return null;
+  const dot = tabDotText(mark.unread, mark.tasksFinished);
+  const parts = [
+    ...(mark.count !== null && mark.count > 0
+      ? [changedFilesLabel(mark.count)]
+      : []),
+    ...(dot === null ? [] : [dot]),
+  ];
+  return parts.length === 0 ? null : parts.join(", ");
+}
 /** Spoken through `announceApp` when a tab changes repository; never a toast. */
 export const retargetedNotice = (from: string, to: string) =>
   `The ${from} tab now shows ${to}.`;

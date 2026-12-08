@@ -49,26 +49,41 @@ import {
 // the patches a landing spreads, the trail helpers in nav-history.ts, and the in-memory
 // map with its tab-list listener. No landing runs here; the store wiring has its own files.
 
-const tabListeners = vi.hoisted(
-  () => new Set<(tabs: readonly RepoTabEntry[]) => void>(),
-);
+type Delivery = { rollback: boolean; change?: number };
+type TabsListener = (
+  tabs: readonly RepoTabEntry[],
+  delivery?: Delivery,
+) => void;
+const tabListeners = vi.hoisted(() => new Set<TabsListener>());
+// The store's answer to whether a parked removal is undone, and every question.
+const undone = vi.hoisted(() => ({
+  answer: false,
+  asked: [] as [string, number | undefined][],
+}));
 vi.mock("@/lib/repo-tabs/store", () => ({
   tabForPath: () => null,
-  onRepoTabsChange: (listener: (tabs: readonly RepoTabEntry[]) => void) => {
+  onRepoTabsChange: (listener: TabsListener) => {
     tabListeners.add(listener);
     return () => {
       tabListeners.delete(listener);
     };
   },
+  removalUndone: (identity: string, change: number | undefined) => {
+    undone.asked.push([identity, change]);
+    return undone.answer;
+  },
 }));
 
-function deliver(identities: readonly string[]) {
+function deliver(
+  identities: readonly string[],
+  delivery: Delivery = { rollback: false },
+) {
   const tabs = identities.map((identity) => ({
     identity,
     path: `C:/repos/${identity}`,
     name: identity,
   }));
-  for (const listener of [...tabListeners]) listener(tabs);
+  for (const listener of [...tabListeners]) listener(tabs, delivery);
 }
 
 const REPO = "C:/repos/alpha";
@@ -738,6 +753,11 @@ describe("the place map", () => {
   const place = (path = REPO): RepoPlace =>
     capturePlace(stateOf({ repoPath: path }), null, () => undefined);
 
+  beforeEach(() => {
+    undone.answer = false;
+    undone.asked = [];
+  });
+
   it("takes a saved place once", () => {
     expect(takeRepoPlace("alpha-id")).toBeNull();
     const p = place();
@@ -746,11 +766,102 @@ describe("the place map", () => {
     expect(takeRepoPlace("alpha-id")).toBeNull();
   });
 
+  it("takes a place saved under another spelling of the identity", () => {
+    const p = place();
+    saveRepoPlace("C:/Repos/Alpha/.git", p);
+    expect(takeRepoPlace("c:\\repos\\alpha\\.git")).toBe(p);
+    expect(takeRepoPlace("C:/Repos/Alpha/.git")).toBeNull();
+  });
+
+  it("a rollback that lists the identity under another spelling restores its place", () => {
+    undone.answer = true;
+    const p = place();
+    saveRepoPlace("C:/Repos/Alpha/.git", p);
+    deliver(["beta-id"], { rollback: false, change: 1 });
+    deliver(["C:\\REPOS\\alpha\\.git", "beta-id"], {
+      rollback: true,
+      change: 1,
+    });
+    expect(takeRepoPlace("C:/Repos/Alpha/.git")).toBe(p);
+  });
+
   it("keeps one place per identity, the latest save", () => {
     saveRepoPlace("alpha-id", place());
     const later = place("C:/repos/alpha-wt");
     saveRepoPlace("alpha-id", later);
     expect(takeRepoPlace("alpha-id")).toBe(later);
+  });
+
+  it("a rollback restores a left tab's place when the store says its removal is undone", () => {
+    undone.answer = true;
+    const alpha = place();
+    saveRepoPlace("alpha-id", alpha);
+    deliver(["beta-id"], { rollback: false, change: 1 });
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 2 });
+    expect(takeRepoPlace("alpha-id")).toBe(alpha);
+    // Asked about the change that parked the place, not the one rolling back.
+    expect(undone.asked).toEqual([["alpha-id", 1]]);
+  });
+
+  it("a rollback restores nothing when the store says the removal stands", () => {
+    saveRepoPlace("alpha-id", place());
+    deliver(["beta-id"], { rollback: false, change: 1 });
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 1 });
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+    expect(undone.asked).toEqual([["alpha-id", 1]]);
+    // The refused park is gone: leaving again with no place, then another
+    // rollback re-list, restores nothing and asks nothing more.
+    deliver(["beta-id"], { rollback: false, change: 2 });
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 2 });
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+    expect(undone.asked).toEqual([["alpha-id", 1]]);
+  });
+
+  it("any other re-list discards a left tab's place", () => {
+    undone.answer = true;
+    saveRepoPlace("alpha-id", place());
+    deliver(["beta-id"], { rollback: false, change: 1 });
+    deliver(["alpha-id", "beta-id"], { rollback: false, change: 2 });
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+    // The park is gone: leaving again with no place, then a rollback re-list,
+    // restores nothing.
+    deliver(["beta-id"], { rollback: false, change: 4 });
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 4 });
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+    saveRepoPlace("alpha-id", place());
+    deliver(["beta-id"], { rollback: false, change: 3 });
+    deliver(["alpha-id", "beta-id"]);
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+    // A non-rollback re-list never asks the store.
+    expect(undone.asked).toEqual([]);
+    // The re-list with no change discarded the park as well.
+    deliver(["beta-id"], { rollback: false, change: 5 });
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 5 });
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+  });
+
+  it("a rollback asks with no id about a place a delivery with no change parked", () => {
+    saveRepoPlace("alpha-id", place());
+    deliver(["beta-id"]);
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 5 });
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+    expect(undone.asked).toEqual([["alpha-id", undefined]]);
+  });
+
+  it("a place the identity holds when its change rolls back wins over the parked one", () => {
+    undone.answer = true;
+    saveRepoPlace("alpha-id", place());
+    deliver(["beta-id"], { rollback: false, change: 1 });
+    const newer = place("C:/repos/alpha-wt");
+    saveRepoPlace("alpha-id", newer);
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 1 });
+    expect(takeRepoPlace("alpha-id")).toBe(newer);
+  });
+
+  it("a left tab's parked place is out of takeRepoPlace's reach", () => {
+    saveRepoPlace("alpha-id", place());
+    deliver(["beta-id"]);
+    expect(takeRepoPlace("alpha-id")).toBeNull();
   });
 
   it("deletes the places of identities a delivery omits, and nothing else", () => {

@@ -1351,15 +1351,17 @@ export function RenameBranchDialog({
             // A held Enter's repeats never submit: only a fresh press does. With
             // open requests at stake only the destructive button renames: every
             // Enter from the field, chorded or not, since a chorded Enter can
-            // still submit implicitly. A generate chord rebound to Enter with
-            // Ctrl, Alt or Meta still runs; a bare-Enter one stays with the
-            // field while the confirm is up.
+            // still submit implicitly. A fresh press of Generate's chord that
+            // fires in a text field is left to it: the generate chord prevents
+            // it on DialogContent, enabled or not, which blocks the submit too.
+            // A bare-Enter binding stays with the field while the confirm is up.
             if (
               (confirmNeeded || e.repeat) &&
               e.key === "Enter" &&
               e.target instanceof HTMLElement &&
               e.target.id === nameFieldId &&
-              !isImeKeydown(e)
+              !isImeKeydown(e) &&
+              !generateChord.takesFromField(e)
             )
               e.preventDefault();
           }}

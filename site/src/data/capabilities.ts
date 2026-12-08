@@ -583,7 +583,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Repository tabs — keep the repositories you work in as tabs above every screen, switch with a click or a shortcut, and open a My work row, board card, task run or notification in its repository's tab; while the app stays open, each tab comes back to where you left it",
+      "Repository tabs — keep the repositories you work in as tabs above every screen, switch with a click or a shortcut, and open a My work row, board card, task run or notification in its repository's tab; while the app stays open, each tab comes back to where you left it, and the first eight tabs you aren't on show how many files changed there and a dot for new notifications or finished tasks",
     highlight: true,
   },
   {
@@ -673,7 +673,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Tasks — register a repo script or write one inline and run it in an interactive terminal, kept to one repository or available in all; a run keeps going across tab and repository switches, one per folder (a worktree is its own), listed in the Activity dock with Stop and a click to its Tasks tab, a run that finished unseen kept there until you see or dismiss it, and a prompt before quitting from the app or updating",
+      "Tasks — register a repo script or write one inline and run it in an interactive terminal, kept to one repository or available in all; a run keeps going across tab and repository switches, one per folder (a worktree is its own), listed in the Activity dock with Stop and a click to its Tasks tab, a run that finished unseen kept there until you see or dismiss it and counted by a check on the bell, and a prompt before quitting from the app or updating",
     highlight: true,
   },
   { group: "Repository & workspace", label: "Manage tracked & ignored files" },
@@ -808,6 +808,11 @@ export const capabilities: Capability[] = [
     group: "Keyboard & Markdown",
     label:
       "Collapsible comment box — reclaim reading space, actions stay docked",
+  },
+  {
+    group: "Keyboard & Markdown",
+    label:
+      "Expandable description editor — grow an issue, PR, discussion, Jira, draft or status update dialog to nearly full height",
   },
   {
     group: "Keyboard & Markdown",

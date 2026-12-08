@@ -20,6 +20,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useExpandableEditor } from "@/components/use-expandable-editor";
 import {
   CREATE_PENDING_GENERATE_REASON,
   useFinishAndSurface,
@@ -578,10 +579,14 @@ export function CreateLocalPrDialog({
   const titleId = useId();
   useLandStrandedFocus(titleId);
 
+  const expand = useExpandableEditor(open);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="flex max-h-[85vh] flex-col sm:max-w-2xl"
+        className={cn(
+          "flex max-h-[85vh] flex-col sm:max-w-2xl",
+          expand.contentClass,
+        )}
         // mod+enter submits from anywhere in the dialog, the X close included:
         // it's captured on DialogContent (the Popup), since the X renders as a
         // sibling of the <form>. The page-level `commit` action can't answer
@@ -589,7 +594,7 @@ export function CreateLocalPrDialog({
         // nested modal's keys, which React bubbles here across portals, are
         // ignored. Submit only when the SubmitButton would be enabled
         // (handleSubmit still enforces the field validators).
-        onKeyDown={(e) => {
+        onKeyDown={expand.composeKeyDown((e) => {
           if (fromOtherModal(e.target, e.currentTarget)) return;
           if (eventToBinding(e) === "mod+enter") {
             e.preventDefault();
@@ -605,7 +610,7 @@ export function CreateLocalPrDialog({
           // listener, where the page-level generate-commit-message can't
           // answer under an open dialog.
           generateChord.onKeyDown(e);
-        }}
+        })}
       >
         <form
           className="flex min-h-0 min-w-0 flex-col gap-4"
@@ -625,7 +630,13 @@ export function CreateLocalPrDialog({
           </DialogHeader>
 
           {/* Fields scroll; header and submit footer stay pinned. */}
-          <div className={cn(DIALOG_SCROLL, "min-h-0 flex-1 space-y-4")}>
+          <div
+            className={cn(
+              DIALOG_SCROLL,
+              "min-h-0 flex-1 space-y-4",
+              expand.bodyClass,
+            )}
+          >
             <div className="flex items-end gap-2">
               <div className="min-w-0 flex-initial" ref={attachHeadPicker}>
                 <form.AppField name="head">
@@ -729,7 +740,8 @@ export function CreateLocalPrDialog({
                   label="Description"
                   placeholder="Describe what changed and why"
                   rows={7}
-                  textareaClassName="max-h-72 min-h-24 resize-y font-mono"
+                  longForm
+                  expand={expand.editor}
                   actions={
                     !aiEnabled ? undefined : generating ? (
                       <Button

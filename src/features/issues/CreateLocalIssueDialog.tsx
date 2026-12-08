@@ -13,6 +13,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useExpandableEditor } from "@/components/use-expandable-editor";
 import {
   CREATE_PENDING_GENERATE_REASON,
   useFinishAndSurface,
@@ -185,11 +186,15 @@ export function CreateLocalIssueDialog({
       reason: isSubmitting ? ACT_PENDING_REASON : null,
     });
 
+  const expand = useExpandableEditor(open);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="flex max-h-[85vh] flex-col sm:max-w-2xl"
-        onKeyDown={generateChord.onKeyDown}
+        className={cn(
+          "flex max-h-[85vh] flex-col sm:max-w-2xl",
+          expand.contentClass,
+        )}
+        onKeyDown={expand.composeKeyDown(generateChord.onKeyDown)}
       >
         <form
           className="flex min-h-0 min-w-0 flex-col gap-4"
@@ -209,7 +214,13 @@ export function CreateLocalIssueDialog({
           </DialogHeader>
 
           {/* Fields scroll; header and submit footer stay pinned. */}
-          <div className={cn(DIALOG_SCROLL, "min-h-0 flex-1 space-y-4")}>
+          <div
+            className={cn(
+              DIALOG_SCROLL,
+              "min-h-0 flex-1 space-y-4",
+              expand.bodyClass,
+            )}
+          >
             <form.AppField
               name="title"
               validators={{ onChange: ({ value }) => required(value) }}
@@ -227,7 +238,8 @@ export function CreateLocalIssueDialog({
                   label="Description"
                   placeholder="Jot down rough notes, then draft with AI"
                   rows={8}
-                  textareaClassName="max-h-72 min-h-24 resize-y font-mono"
+                  longForm
+                  expand={expand.editor}
                   actions={
                     !aiEnabled ? undefined : generating ? (
                       <Button

@@ -11,6 +11,7 @@ import {
   refreshFailed,
   resolveDetailPane,
 } from "@/features/conversations/remote-section-state";
+import { clipTitleFromText } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
 import { formatBytes } from "@/lib/format-bytes";
 import {
@@ -191,8 +192,10 @@ export function InsightsPanel({
                 key={c.name}
                 className="flex items-baseline justify-between gap-3 text-xs"
               >
-                <span className="truncate">{c.name}</span>
-                <span className="tabular-nums text-muted-foreground">
+                <span className="truncate" onMouseEnter={clipTitleFromText}>
+                  {c.name}
+                </span>
+                <span className="shrink-0 whitespace-nowrap tabular-nums text-muted-foreground">
                   {fmt(c.commits)} {c.commits === 1 ? "commit" : "commits"}
                 </span>
               </li>

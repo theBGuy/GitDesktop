@@ -28,6 +28,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import {
   DEGRADED_ACTION_CLASS,
@@ -277,11 +278,15 @@ export function CreateJiraIssueDialog({
   const { blockedReason, reasonId, wrapperTitle, describedBy } =
     useDisabledReason({ disabled: submitBlocked, reason: submitReason });
 
+  const expand = useExpandableEditor(open);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="flex max-h-[85vh] flex-col sm:max-w-2xl"
-        onKeyDown={generateChord.onKeyDown}
+        className={cn(
+          "flex max-h-[85vh] flex-col sm:max-w-2xl",
+          expand.contentClass,
+        )}
+        onKeyDown={expand.composeKeyDown(generateChord.onKeyDown)}
       >
         <form
           className="flex min-h-0 min-w-0 flex-col gap-4"
@@ -301,7 +306,13 @@ export function CreateJiraIssueDialog({
           </DialogHeader>
 
           {/* Fields scroll; header and submit footer stay pinned. */}
-          <div className={cn(DIALOG_SCROLL, "min-h-0 flex-1 space-y-4")}>
+          <div
+            className={cn(
+              DIALOG_SCROLL,
+              "min-h-0 flex-1 space-y-4",
+              expand.bodyClass,
+            )}
+          >
             <form.AppField
               name="summary"
               validators={{ onChange: ({ value }) => required(value) }}
@@ -397,7 +408,8 @@ export function CreateJiraIssueDialog({
                   placeholder="Jot down rough notes, then draft with AI"
                   disabled={creating}
                   rows={8}
-                  textareaClassName="max-h-72 min-h-24 resize-y font-mono"
+                  longForm
+                  expand={expand.editor}
                   actions={
                     !aiEnabled ? undefined : generating ? (
                       <Button

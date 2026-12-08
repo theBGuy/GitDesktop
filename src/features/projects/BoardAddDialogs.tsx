@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { StateIcon } from "@/features/issues/IssueRelations";
 import { PINNED_DIALOG_CLASS } from "@/features/shortcuts/palette-dialog";
 import { clipTitleFromText } from "@/lib/clip-title";
@@ -473,23 +474,27 @@ export function NewDraftDialog({
     form.reset({ title: "", body: "" }, { keepDefaultValues: true }),
   );
 
+  const expand = useExpandableEditor(open);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="flex max-h-[85vh] flex-col sm:max-w-2xl"
+        className={cn(
+          "flex max-h-[85vh] flex-col sm:max-w-2xl",
+          expand.contentClass,
+        )}
         // mod+enter submits from anywhere in the dialog, the Notes textarea
         // included. Captured on DialogContent (the Popup) rather than the <form>:
         // the X close renders as a SIBLING of the form inside the Popup, so a chord
         // pressed with focus on X would bypass a form-level handler and reach the
         // global mod+enter action. ALWAYS swallow the chord here; submit only under
         // the gate the button takes.
-        onKeyDown={(e) => {
+        onKeyDown={expand.composeKeyDown((e) => {
           if (fromOtherModal(e.target, e.currentTarget)) return;
           if (eventToBinding(e) === "mod+enter") {
             e.preventDefault();
             if (!pending) form.handleSubmit();
           }
-        }}
+        })}
       >
         <form
           className="flex min-h-0 min-w-0 flex-col gap-4"
@@ -507,7 +512,12 @@ export function NewDraftDialog({
               from the {noun}'s menu whenever it earns one.
             </DialogDescription>
           </DialogHeader>
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
+          <div
+            className={cn(
+              "min-h-0 flex-1 space-y-4 overflow-y-auto pr-1",
+              expand.bodyClass,
+            )}
+          >
             <form.AppField
               name="title"
               validators={{ onChange: ({ value }) => required(value) }}
@@ -522,7 +532,8 @@ export function NewDraftDialog({
                   label="Notes"
                   placeholder={NOTES_PLACEHOLDER[noun]}
                   rows={8}
-                  textareaClassName="max-h-72 min-h-24 resize-y font-mono"
+                  longForm
+                  expand={expand.editor}
                 />
               )}
             </form.AppField>

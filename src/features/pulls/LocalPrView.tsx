@@ -2134,8 +2134,6 @@ export function LocalPrView({
         }}
         title="Edit pull request"
         description="Updates the title and description of this local pull request."
-        contentClassName={undefined}
-        bodyTextareaClassName="max-h-72"
         mentions={mentions}
         onGenerate={aiEnabled ? runGenerate : undefined}
         generating={prGen.generating}

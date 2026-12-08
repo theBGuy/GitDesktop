@@ -5,6 +5,7 @@ import {
   CaretUpIcon,
   ChatCircleIcon,
   CheckCircleIcon,
+  CheckIcon,
   EyeIcon,
   GitMergeIcon,
   GitPullRequestIcon,
@@ -254,6 +255,18 @@ function ActivityBell({ variant }: { variant: "header" | "strip" }) {
         {unread > 0 && (
           <span className="min-w-4 rounded-full bg-primary px-1 text-center text-[10px] font-semibold text-primary-foreground leading-4 tabular-nums">
             {unread > 99 ? "99+" : unread}
+          </span>
+        )}
+        {/* Outlined, never the mint fill, so it can't read as unread; the
+            trigger's label already says "N finished", so it stays hidden. */}
+        {finished > 0 && (
+          <span
+            data-finished-chip
+            aria-hidden="true"
+            className="inline-flex min-w-4 items-center gap-0.5 rounded-full border border-border px-1 text-center text-[10px] font-semibold text-muted-foreground leading-4 tabular-nums"
+          >
+            <CheckIcon className="size-2.5" weight="bold" aria-hidden />
+            {finished > 99 ? "99+" : finished}
           </span>
         )}
         {variant === "strip" && <CaretUpIcon className="size-3" />}

@@ -15,6 +15,7 @@ import { ExploreScreen } from "@/features/explore/ExploreScreen";
 import { HelpScreen } from "@/features/help/HelpScreen";
 import { MyWorkScreen } from "@/features/mywork/MyWorkScreen";
 import { RepoNotificationsDialogHost } from "@/features/notifications/RepoNotificationsDialog";
+import { HiddenTabWatchers } from "@/features/repo-tabs/HiddenTabWatchers";
 import { RepoTabActions } from "@/features/repo-tabs/RepoTabActions";
 import { RepoTabStrip } from "@/features/repo-tabs/RepoTabStrip";
 import { OpenRepoLensKeeper } from "@/features/repository/OpenRepoLensKeeper";
@@ -364,6 +365,7 @@ function App() {
       <AppAnnouncer />
       <OpenRepoLensKeeper />
       <RepoTabActions />
+      <HiddenTabWatchers />
       <ReconnectDialog />
       <UpdateChecker />
       <WhatsNew />

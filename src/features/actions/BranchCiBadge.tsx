@@ -32,21 +32,24 @@ export function BranchCiBadge({ repoPath }: { repoPath: string }) {
   const selectRun = useUiStore((s) => s.selectRun);
   const markLinkHop = useUiStore((s) => s.markLinkHop);
 
+  // Runs are listed by branch name, so a run counts only for a branch that exists
+  // on a remote (a live upstream of the same name, or a same-named branch in the
+  // cached remote list). A closed gate disables the read but keeps its last
+  // answer cached, which would show a frozen run.
+  const onRemoteBranch = branch !== null && onRemote;
+  const reserveSlot = <span aria-hidden className="w-6.5 shrink-0" />;
   // Under a placeholder the data is another branch's run: it only decides
-  // whether to reserve, never what renders. Runs are listed by branch name, so
-  // the slot is held only for a branch that exists on a remote (an upstream, or
-  // a same-named branch in the cached remote list), while the fetch will still
-  // run (forge ready or resolving); it holds while the read is parked offline.
+  // whether to reserve, never what renders; the slot holds while the read is
+  // parked offline.
   if (latest.isPlaceholderData) {
     const reserve =
-      latest.data != null &&
-      branch !== null &&
-      onRemote &&
-      (ciReady || gh.isPending);
-    return reserve ? <span aria-hidden className="w-6.5 shrink-0" /> : null;
+      latest.data != null && onRemoteBranch && (ciReady || gh.isPending);
+    return reserve ? reserveSlot : null;
   }
   const run = latest.data;
-  if (!run) return null;
+  if (!run || !onRemoteBranch) return null;
+  // A cached run waits in the slot until the forge status answers.
+  if (!ciReady) return gh.isPending ? reserveSlot : null;
 
   return (
     <button

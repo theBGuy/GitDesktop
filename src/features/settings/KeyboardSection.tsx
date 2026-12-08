@@ -320,7 +320,8 @@ export const KeyboardSection = withForm({
           <p className="text-xs text-muted-foreground">
             Click a shortcut to record a new one — Esc cancels, Backspace
             unbinds. Unbound actions stay available in the command palette,
-            which opens when no dialog is open. Changes apply when you save.
+            which opens when no dialog is open; the description editor's expand
+            toggle keeps its button instead. Changes apply when you save.
           </p>
           {visibleNote && (
             <p className="mt-1 text-xs text-warning">{visibleNote}</p>

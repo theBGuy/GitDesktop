@@ -17,7 +17,8 @@ export interface Submodule {
 }
 
 /** What a submodule removal actually did. Every field matters to the user: the
- *  removal only ever stages, and a refusal means nothing changed at all. */
+ *  removal only ever stages, and a dirty or unreadable refusal means nothing
+ *  changed at all. */
 export interface SubmoduleRemoveOutcome {
   /** The submodule has local changes and nothing was mutated — retry with force. */
   refusedDirty: boolean;
@@ -25,9 +26,18 @@ export interface SubmoduleRemoveOutcome {
    *  its local changes can't be checked, so a retry with force is confirmed
    *  first. The clause completes "Git couldn't read <path>: <clause>". */
   refusedUnreadable: string | null;
+  /** The folder has its own repository that Remove couldn't move into the module
+   *  data, and `deleteEmbeddedRepo` was off. Nothing was deleted and the repository
+   *  stayed in its folder; git's own absorb may have moved nested submodules'
+   *  repositories into it, and nothing else was left behind (empty folders can
+   *  remain under .git/modules when the cleanup fails). The clause completes
+   *  "… Remove couldn't move it into .git/modules: <clause>". */
+  refusedEmbedded: string | null;
   moduleDataDeleted: boolean;
-  /** Deleting the cached `.git/modules` data failed; the removal itself is still
-   *  staged, so this is a disclosure rather than an error. */
+  /** Why the requested data deletion didn't happen or couldn't be confirmed. The
+   *  removal itself is still staged, so this is a disclosure rather than an error. It
+   *  follows "Its cached repository data was not deleted: ", which Remove's own reasons
+   *  are worded for; other errors appear as they are. */
   moduleDataError: string | null;
 }
 
