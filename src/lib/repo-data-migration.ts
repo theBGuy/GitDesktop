@@ -350,9 +350,9 @@ export async function migrateRepoData(
           newKey: notesKey,
         });
     } catch (error) {
-      // Best-effort: a failed relocation (an unreadable store, an identity lookup
-      // with no key to fall back on, a lock or IO error) leaves the notes under
-      // the old key, and the remaining stores still migrate.
+      // Best-effort: a failed relocation (an unreadable or malformed store, an
+      // identity lookup with no key to fall back on, an IO error) leaves the
+      // notes under the old key, and the remaining stores still migrate.
       console.warn(
         "[repo-data-migration] couldn't relocate reviewer notes",
         error,
