@@ -9,6 +9,7 @@ import {
   useRepoIdentity,
   useRepoStatus,
 } from "@/lib/git/queries";
+import type { RepoStatus } from "@/lib/git/types";
 import { runNotifyOptions, type WorkflowRun } from "@/lib/github/actions";
 import { emitNotification } from "@/lib/notifications/emit";
 import { anyChannelOn } from "@/lib/notifications/overrides";
@@ -54,14 +55,15 @@ export function useRunNotifyEnabled(repoPath: string): boolean | undefined {
 }
 
 /**
- * Whether `branch` exists on a remote — an upstream, or a same-named branch in the
- * remote list. Runs are listed by branch name, so neither the run poll nor the
- * badge fetches without it. The list is read through an ENABLED observer only
- * while the branch has no upstream and the caller `needed` it (CI ready, or the
- * forge status still resolving); otherwise it serves whatever list is cached. A
- * branch pushed without tracking opens the gate as soon as the app's own push,
- * fetch or pull refreshes the list; a push from a terminal, on the first window
- * focus at least 30 s (`REMOTE_BRANCHES_STALE_TIME`) after the list's last read.
+ * Whether `branch` exists on a remote — a live upstream of the same name (see
+ * {@link ciHeadOf}), or a same-named branch in the remote list. Runs are listed by
+ * branch name, so neither the run poll nor the badge fetches without it. The list
+ * is read through an ENABLED observer only while the branch has no such upstream
+ * and the caller `needed` it (CI ready, or the forge status still resolving);
+ * otherwise it serves whatever list is cached. A branch pushed without tracking
+ * opens the gate as soon as the app's own push, fetch or pull refreshes the list;
+ * a push from a terminal, on the first window focus at least 30 s
+ * (`REMOTE_BRANCHES_STALE_TIME`) after the list's last read.
  */
 export function useBranchOnRemote(
   repoPath: string,
@@ -72,11 +74,25 @@ export function useBranchOnRemote(
   return useRemoteBranchGate(
     repoPath,
     branch,
-    status.data === undefined
-      ? undefined
-      : Boolean(status.data.branch.upstream),
+    status.data === undefined ? undefined : ciHeadOf(status.data).upstream,
     needed,
   );
+}
+
+/** The CI gates' head: an upstream counts only as this branch's own name on a
+ *  remote whose tracking branch git still has (a pruning fetch drops it). */
+export function ciHeadOf(s: RepoStatus): {
+  branch: string | null;
+  upstream: boolean;
+} {
+  const name = s.branch.name ?? null;
+  return {
+    branch: name,
+    upstream:
+      name !== null &&
+      s.branch.upstreamBranch === name &&
+      !s.branch.upstreamGone,
+  };
 }
 
 /** The remote-branch gate behind {@link useBranchOnRemote}, over a status read the
@@ -126,16 +142,9 @@ export function useRunNotifications(repoPath: string, watch?: RunNotifyWatch) {
     ...repoStatusPoll,
     enabled: watch === undefined,
   });
+  const own = status.data === undefined ? undefined : ciHeadOf(status.data);
   // Fields only: a watcher hands a new `watch` object every render.
-  const head =
-    watch !== undefined
-      ? watch.head
-      : status.data === undefined
-        ? undefined
-        : {
-            branch: status.data.branch.name ?? null,
-            upstream: Boolean(status.data.branch.upstream),
-          };
+  const head = watch !== undefined ? watch.head : own;
   const branch = head?.branch ?? null;
   const pollMs = watch?.pollMs;
   const ciReady = forgeFeatureReady(gh.data, "ci");

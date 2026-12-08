@@ -1,6 +1,9 @@
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { useRunNotifications } from "@/features/actions/useRunNotifications";
+import {
+  ciHeadOf,
+  useRunNotifications,
+} from "@/features/actions/useRunNotifications";
 import { usePrNotifications } from "@/features/repository/usePrNotifications";
 import { forgeStatusOptions, repoStatusOptions } from "@/lib/git/queries";
 import { repoIdentityQueryOptions } from "@/lib/git/repo-identity-query";
@@ -37,8 +40,7 @@ function countAndHead(s: RepoStatus) {
     // A path listed twice (a staged deletion beside its untracked copy) is one
     // changed file.
     count: new Set(s.entries.map((entry) => entry.path)).size,
-    branch: s.branch.name,
-    upstream: Boolean(s.branch.upstream),
+    ...ciHeadOf(s),
   };
 }
 

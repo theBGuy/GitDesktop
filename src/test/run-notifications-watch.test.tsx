@@ -3,11 +3,13 @@ import {
   QueryClient,
   QueryClientProvider,
 } from "@tanstack/react-query";
-import { act, renderHook } from "@testing-library/react";
+import { act, render, renderHook, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BranchCiBadge } from "@/features/actions/BranchCiBadge";
 import {
   type RunNotifyWatch,
+  useBranchOnRemote,
   useRunNotifications,
 } from "@/features/actions/useRunNotifications";
 import { usePrNotifications } from "@/features/repository/usePrNotifications";
@@ -21,6 +23,7 @@ import { getTransport, installTransport } from "@/lib/transport";
 const FOLDER = "C:/Repos/demo-wt";
 const fake = vi.hoisted(() => ({
   forgeReady: true,
+  forgePending: false,
   aiEnabled: false,
   automations: undefined as AutomationsConfigV2 | undefined,
 }));
@@ -28,10 +31,13 @@ const fake = vi.hoisted(() => ({
 vi.mock("@/lib/git/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/queries")>()),
   forgeFeatureReady: () => fake.forgeReady,
-  useForgeStatus: () => ({
-    data: { provider: "github", login: "me" } as ForgeStatus,
-    isPending: false,
-  }),
+  useForgeStatus: () =>
+    fake.forgePending
+      ? { data: undefined, isPending: true }
+      : {
+          data: { provider: "github", login: "me" } as ForgeStatus,
+          isPending: false,
+        },
   useRepoIdentity: () => ({ data: "C:/Repos/demo/.git", isError: false }),
 }));
 vi.mock("@/lib/settings/queries", async (importOriginal) => ({
@@ -59,19 +65,32 @@ vi.mock("@/lib/automations/sync", () => ({
 
 /** Backend answers per command; `calls` records every command with its folder. */
 const backend = {
-  status: (): RepoStatus => statusOf("feat", "origin/feat"),
-  remoteBranches: (): { name: string }[] => [],
+  status: (): RepoStatus => statusOf("feat", ORIGIN_FEAT),
+  remoteBranches: (): { name: string }[] => [{ name: "main" }],
   runs: (): WorkflowRun[] => [],
   prPoll: (): unknown[] => [],
   calls: [] as { cmd: string; repoPath: unknown }[],
 };
 
-function statusOf(branch: string | null, upstream: string | null): RepoStatus {
+/** A status read as the backend sends it: a live upstream on `upstream.remote`
+ *  named `upstream.branch`, or none. A remote name may hold slashes. */
+function statusOf(
+  branch: string | null,
+  upstream: { remote: string; branch: string } | null,
+): RepoStatus {
   return {
-    branch: { name: branch, upstream },
+    branch: {
+      name: branch,
+      upstream:
+        upstream === null ? null : `${upstream.remote}/${upstream.branch}`,
+      upstreamGone: false,
+      upstreamRemote: upstream?.remote ?? null,
+      upstreamBranch: upstream?.branch ?? null,
+    },
     entries: [],
   } as unknown as RepoStatus;
 }
+const ORIGIN_FEAT = { remote: "origin", branch: "feat" };
 
 function run(id: number, status: string, conclusion = ""): WorkflowRun {
   return {
@@ -100,10 +119,12 @@ let previous: ReturnType<typeof getTransport>;
 beforeEach(() => {
   vi.useFakeTimers();
   fake.forgeReady = true;
+  fake.forgePending = false;
   fake.aiEnabled = false;
   fake.automations = undefined;
-  backend.status = () => statusOf("feat", "origin/feat");
-  backend.remoteBranches = () => [];
+  backend.status = () => statusOf("feat", ORIGIN_FEAT);
+  // Another branch only: a gate the list keeps closed proves an exact-name match.
+  backend.remoteBranches = () => [{ name: "main" }];
   backend.runs = () => [];
   backend.prPoll = () => [];
   backend.calls = [];
@@ -275,7 +296,7 @@ describe("useRunNotifications without a watch", () => {
   });
 
   it("reads no remote branch list for a branch with an upstream", async () => {
-    backend.status = () => statusOf("feat", "origin/feat");
+    backend.status = () => statusOf("feat", ORIGIN_FEAT);
     backend.remoteBranches = () => [{ name: "feat" }];
     renderHook(() => useRunNotifications(FOLDER), {
       wrapper: wrapperFor(newClient()),
@@ -283,6 +304,169 @@ describe("useRunNotifications without a watch", () => {
     await advance(1_000);
     expect(count("git_remote_branches")).toBe(0);
     expect(count("forge_ci_run_list")).toBe(1);
+  });
+});
+
+describe("the CI gates over a gone upstream", () => {
+  /** The live upstream's read with its remote-tracking branch gone. */
+  const goneStatus = (): RepoStatus => {
+    const live = statusOf("feat", ORIGIN_FEAT);
+    return { ...live, branch: { ...live.branch, upstreamGone: true } };
+  };
+  /** `feat` tracking a live `origin/main`. */
+  const trackingMain = (): RepoStatus =>
+    statusOf("feat", { remote: "origin", branch: "main" });
+  /** The notifier and the header badge's gate, each under its own cold client so
+   *  neither answers from the other's remote-list read. The notifier's gate shows
+   *  in its runs reads (it alone reads runs); the badge gate is the result. */
+  const mountGates = () => {
+    renderHook(() => useRunNotifications(FOLDER), {
+      wrapper: wrapperFor(newClient()),
+    });
+    return renderHook(() => useBranchOnRemote(FOLDER, "feat", true), {
+      wrapper: wrapperFor(newClient()),
+    });
+  };
+
+  it("closes the badge gate and reads no runs while the remote list lacks the branch", async () => {
+    backend.status = goneStatus;
+    const { result } = mountGates();
+    await advance(1_000);
+    expect(result.current).toBe(false);
+    expect(count("forge_ci_run_list")).toBe(0);
+    // Each gate read the list for itself.
+    expect(count("git_remote_branches")).toBe(2);
+  });
+
+  it("opens both through a same-named branch in the remote list", async () => {
+    backend.status = goneStatus;
+    backend.remoteBranches = () => [{ name: "feat" }];
+    const { result } = mountGates();
+    await advance(1_000);
+    expect(result.current).toBe(true);
+    expect(count("forge_ci_run_list")).toBe(1);
+    expect(count("git_remote_branches")).toBe(2);
+  });
+
+  it("a live upstream opens both with no remote-list read", async () => {
+    const { result } = mountGates();
+    await advance(1_000);
+    expect(result.current).toBe(true);
+    expect(count("git_remote_branches")).toBe(0);
+    expect(count("forge_ci_run_list")).toBe(1);
+  });
+
+  it("a live upstream on a slash-named remote opens both with no remote-list read", async () => {
+    backend.status = () =>
+      statusOf("feat", { remote: "team/fork", branch: "feat" });
+    const { result } = mountGates();
+    await advance(1_000);
+    expect(result.current).toBe(true);
+    expect(count("git_remote_branches")).toBe(0);
+    expect(count("forge_ci_run_list")).toBe(1);
+  });
+
+  it("a local upstream keeps both closed and reads no runs", async () => {
+    backend.status = () =>
+      ({
+        branch: {
+          name: "feat",
+          upstream: "main",
+          upstreamGone: false,
+          upstreamRemote: null,
+          upstreamBranch: null,
+        },
+        entries: [],
+      }) as unknown as RepoStatus;
+    const { result } = mountGates();
+    await advance(1_000);
+    expect(result.current).toBe(false);
+    expect(count("forge_ci_run_list")).toBe(0);
+  });
+
+  it("another branch's live upstream keeps both closed and reads no runs", async () => {
+    backend.status = trackingMain;
+    const { result } = mountGates();
+    await advance(1_000);
+    expect(result.current).toBe(false);
+    expect(count("forge_ci_run_list")).toBe(0);
+  });
+
+  it("another branch's live upstream opens both through a same-named remote branch", async () => {
+    backend.status = trackingMain;
+    backend.remoteBranches = () => [{ name: "feat" }];
+    const { result } = mountGates();
+    await advance(1_000);
+    expect(result.current).toBe(true);
+    expect(count("git_remote_branches")).toBe(2);
+    expect(count("forge_ci_run_list")).toBe(1);
+  });
+
+  it("the header badge keeps a cached run in its slot until the forge status answers", async () => {
+    backend.runs = () => [run(1, "in_progress")];
+    const client = newClient();
+    const first = render(<BranchCiBadge repoPath={FOLDER} />, {
+      wrapper: wrapperFor(client),
+    });
+    await advance(1_000);
+    expect(screen.getByRole("button")).toBeTruthy();
+    first.unmount();
+    // The forge status loading again over the cached run: not CI-ready yet.
+    fake.forgeReady = false;
+    fake.forgePending = true;
+    const view = render(<BranchCiBadge repoPath={FOLDER} />, {
+      wrapper: wrapperFor(client),
+    });
+    await advance(1_000);
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(
+      view.container.querySelector(":scope > span[aria-hidden]"),
+    ).not.toBeNull();
+    fake.forgeReady = true;
+    fake.forgePending = false;
+    view.rerender(<BranchCiBadge repoPath={FOLDER} />);
+    await advance(1_000);
+    expect(screen.getByRole("button")).toBeTruthy();
+  });
+
+  it("the header badge renders nothing once the forge status settles not CI-ready", async () => {
+    backend.runs = () => [run(1, "in_progress")];
+    const client = newClient();
+    const first = render(<BranchCiBadge repoPath={FOLDER} />, {
+      wrapper: wrapperFor(client),
+    });
+    await advance(1_000);
+    expect(screen.getByRole("button")).toBeTruthy();
+    first.unmount();
+    fake.forgeReady = false;
+    fake.forgePending = true;
+    const view = render(<BranchCiBadge repoPath={FOLDER} />, {
+      wrapper: wrapperFor(client),
+    });
+    await advance(1_000);
+    expect(
+      view.container.querySelector(":scope > span[aria-hidden]"),
+    ).not.toBeNull();
+    // Signed out, or a forge whose CI read isn't built: no badge, no slot.
+    fake.forgePending = false;
+    view.rerender(<BranchCiBadge repoPath={FOLDER} />);
+    await advance(1_000);
+    expect(view.container.innerHTML).toBe("");
+  });
+
+  it("the header badge leaves once its branch's upstream is gone", async () => {
+    backend.runs = () => [run(1, "in_progress")];
+    const client = newClient();
+    const view = render(<BranchCiBadge repoPath={FOLDER} />, {
+      wrapper: wrapperFor(client),
+    });
+    await advance(1_000);
+    expect(screen.getByRole("button").getAttribute("title")).toMatch(/^CI: /);
+    backend.status = goneStatus;
+    await act(() => client.invalidateQueries());
+    await advance(1_000);
+    // No button and no reserved slot.
+    expect(view.container.innerHTML).toBe("");
   });
 });
 

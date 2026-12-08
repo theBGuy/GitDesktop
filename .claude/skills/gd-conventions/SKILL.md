@@ -1248,13 +1248,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   resolves to a `TabSaveFailure` (null when saved or when nothing changes)
   and never rejects; features call them only through `useTabCommands`
   (use-tab-open.ts), which owns the failed-save notice, since the store
-  imports no toast. Hidden tabs are watched by `HiddenTabWatchers` (App
-  level beside `RepoTabActions`, outside every `<Activity>`): the first
-  `HIDDEN_TAB_WATCH_CAP` non-current tabs in strip order, through
-  `useLatchedWatchedTabs` given the store's own array (it compares tab
-  objects by reference). A tab's watch folder is its reopen hint held to the
-  tab's identity, else its main folder; both are re-checked every
-  `WATCH_IDENTITY_RECHECK_MS` whether the page is hidden or not; while
+  imports no toast. `onRepoTabsChange`'s second argument carries a change's
+  id on its optimistic delivery and again, with `rollback: true`, on the
+  undo of its failed save, so a per-tab store that parks state when a tab
+  leaves restores only what that same change parked (`tab-marks.ts` dot
+  boundaries, `repo-place.ts` places). Hidden tabs are watched by
+  `HiddenTabWatchers` (App level beside `RepoTabActions`, outside every
+  `<Activity>`): the first `HIDDEN_TAB_WATCH_CAP` non-current tabs in strip
+  order, through `useLatchedWatchedTabs` given the store's own array (it
+  compares tab objects by reference). A tab's watch folder is its reopen
+  hint held to the tab's identity, else its main folder; both are re-checked
+  every `WATCH_IDENTITY_RECHECK_MS` whether the page is hidden or not; while
   re-checks fail, the last confirmed answer holds until the first re-check
   after the identity read's grace (two memo windows) runs out. Marks
   (`tab-marks.ts`) exist only under a mounted watcher, each write pinned to

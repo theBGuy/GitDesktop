@@ -15,6 +15,11 @@ export interface TabBoundary {
 // snapshot read is one reference between changes.
 let marks: ReadonlyMap<string, TabMark> = new Map();
 let boundaries: ReadonlyMap<string, TabBoundary> = new Map();
+// The boundaries of identities no tab has, each with the id of the change whose
+// delivery parked it (none when no change made it), kept until the identity is
+// listed again. Read by nothing that renders, so changing it publishes nothing.
+let parked: ReadonlyMap<string, { boundary: TabBoundary; change?: number }> =
+  new Map();
 const listeners = new Set<() => void>();
 
 function publish(): void {
@@ -39,11 +44,33 @@ function without<V>(
   return next.size === map.size ? map : next;
 }
 
-// A mark or boundary never outlives its tab, whichever writer missed the close.
-const stopListening = onRepoTabsChange((tabs) => {
+// A mark never outlives its tab, whichever writer missed the close. A boundary
+// whose identity leaves the list is parked with the delivering change's id, or
+// none when no change made the delivery (a load, a save bringing in another
+// instance's list). Only the rollback of that same change restores it (unless
+// the tab has a boundary); any other re-list discards it, so a deliberate re-add
+// starts fresh and an earlier change's park stays gone.
+const stopListening = onRepoTabsChange((tabs, delivery) => {
   const listed = new Set(tabs.map((tab) => normPath(tab.identity)));
   const nextMarks = without(marks, (key) => listed.has(key));
-  const nextBoundaries = without(boundaries, (key) => listed.has(key));
+  let nextBoundaries = without(boundaries, (key) => listed.has(key));
+  const nextParked = new Map(parked);
+  for (const [key, boundary] of boundaries)
+    if (!listed.has(key))
+      nextParked.set(key, { boundary, change: delivery?.change });
+  for (const key of listed) {
+    const kept = nextParked.get(key);
+    if (kept === undefined) continue;
+    nextParked.delete(key);
+    if (
+      delivery?.rollback === true &&
+      kept.change !== undefined &&
+      kept.change === delivery.change &&
+      !nextBoundaries.has(key)
+    )
+      nextBoundaries = new Map(nextBoundaries).set(key, kept.boundary);
+  }
+  parked = nextParked;
   if (nextMarks === marks && nextBoundaries === boundaries) return;
   marks = nextMarks;
   boundaries = nextBoundaries;
@@ -146,10 +173,16 @@ export function ensureTabBoundary(
   publish();
 }
 
-/** Replaces the boundary of a listed identity. */
+/** Replaces the boundary of a listed identity, or the parked one of an identity
+ *  no tab has: closing the current tab moves its boundary after it left the list. */
 export function moveTabBoundary(identity: string, boundary: TabBoundary): void {
   const key = normPath(identity);
-  if (!isListed(key)) return;
+  if (!isListed(key)) {
+    const kept = parked.get(key);
+    if (kept !== undefined && !sameBoundary(kept.boundary, boundary))
+      parked = new Map(parked).set(key, { ...kept, boundary });
+    return;
+  }
   const prior = boundaries.get(key);
   if (prior !== undefined && sameBoundary(prior, boundary)) return;
   boundaries = new Map(boundaries).set(key, boundary);
@@ -159,5 +192,6 @@ export function moveTabBoundary(identity: string, boundary: TabBoundary): void {
 export function __resetTabMarksForTests(): void {
   marks = new Map();
   boundaries = new Map();
+  parked = new Map();
   publish();
 }

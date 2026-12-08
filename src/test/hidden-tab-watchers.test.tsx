@@ -9,6 +9,8 @@ import type { StoreApi, UseBoundStore } from "zustand";
 import type { RepoStatus } from "@/lib/git/types";
 import type { ReopenHint } from "@/lib/last-checkout/hint";
 import type { RepoTabEntry } from "@/lib/repo-tabs/list";
+import type { TabsDelivery } from "@/lib/repo-tabs/store";
+import type { RepoPlace } from "@/lib/stores/repo-place";
 import type { ActiveRun } from "@/lib/stores/taskRun";
 
 // The host over the real tab store, marks module, coverage registry and watcher.
@@ -19,6 +21,11 @@ import type { ActiveRun } from "@/lib/stores/taskRun";
 const h = vi.hoisted(() => ({
   disk: new Map<string, unknown>(),
   failWrite: false,
+  // When set, a store write waits on it, so a case can render between a change
+  // showing and its save settling.
+  gate: null as Promise<void> | null,
+  // Fails this many store writes, then lets the rest through.
+  failNext: 0,
   identity: new Map<string, string>(),
   held: new Set<string>(),
   // When set, identity reads go through this case's real module (its memo, over
@@ -38,7 +45,12 @@ vi.mock("@/lib/plugin-store", () => {
   const store = {
     get: async (key: string) => structuredClone(h.disk.get(key)),
     set: async (key: string, value: unknown) => {
+      if (h.gate !== null) await h.gate;
       if (h.failWrite) throw new Error("disk full");
+      if (h.failNext > 0) {
+        h.failNext--;
+        throw new Error("disk full");
+      }
       h.disk.set(key, structuredClone(value));
     },
     save: async () => undefined,
@@ -91,7 +103,10 @@ vi.mock("@/lib/stores/notifications", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/stores/notifications")>()),
   useNotifications: () => h.noRows,
 }));
-vi.mock("@/features/actions/useRunNotifications", () => ({
+vi.mock("@/features/actions/useRunNotifications", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/actions/useRunNotifications")
+  >()),
   useRunNotifications: () => undefined,
 }));
 vi.mock("@/features/repository/usePrNotifications", () => ({
@@ -130,9 +145,18 @@ const PENDING = "C:/R/resolving";
 
 const statusOf = (): RepoStatus =>
   ({
-    branch: { name: "main", upstream: "origin/main" },
+    branch: {
+      name: "main",
+      upstream: "origin/main",
+      upstreamGone: false,
+      upstreamRemote: "origin",
+      upstreamBranch: "main",
+    },
     entries: [{ path: "a.txt", staged: null, unstaged: "modified" }],
   }) as unknown as RepoStatus;
+
+/** A saved place for B, compared by reference only. */
+const PLACE_B = { path: "C:/R/tb" } as unknown as RepoPlace;
 
 const statusCalls = (folder: string) =>
   h.calls.filter((c) => c.cmd === "git_status" && c.repoPath === folder).length;
@@ -217,7 +241,17 @@ async function setup(opts: { load?: boolean } = {}) {
     act(() => {
       ui.useUiStore.setState({ repoPath });
     });
-  return { store, marks, watch, ui, taskRuns, view, markKeys, open };
+  /** One tab's mark as the strip reads it. */
+  const markOf = (t: RepoTabEntry) => {
+    let snapshot: ReturnType<typeof marks.useTabMarks> = new Map();
+    const Probe = () => {
+      snapshot = marks.useTabMarks();
+      return null;
+    };
+    render(<Probe />).unmount();
+    return snapshot.get(t.identity.toLowerCase());
+  };
+  return { store, marks, watch, ui, taskRuns, view, markKeys, markOf, open };
 }
 
 const key = (t: RepoTabEntry) => t.identity.toLowerCase();
@@ -227,6 +261,8 @@ beforeEach(() => {
   vi.setSystemTime(T0);
   h.disk.clear();
   h.failWrite = false;
+  h.gate = null;
+  h.failNext = 0;
   h.identity.clear();
   h.held.clear();
   h.realMemo = null;
@@ -564,7 +600,7 @@ describe("HiddenTabWatchers: list and focus events", () => {
     seed([A]);
     const E = tab("e");
     h.identity.set(E.path, E.identity);
-    const { store, marks } = await setup();
+    const { store, marks, markOf } = await setup();
     await advance(2_000);
     await act(async () => {
       await store.addRepoTab({ path: E.path, name: E.name });
@@ -572,6 +608,8 @@ describe("HiddenTabWatchers: list and focus events", () => {
     expect(marks.getTabBoundary(E.identity)?.at).toBe(T0 + 2_000);
     await advance(100);
     expect(statusCalls(E.path)).toBe(1);
+    // The watcher's status read answered: its count is the one changed file.
+    expect(markOf(E)?.count).toBe(1);
   });
 
   it("a close whose write fails restores the tab's watcher", async () => {
@@ -589,6 +627,184 @@ describe("HiddenTabWatchers: list and focus events", () => {
     const atRollback = statusCalls(B.path);
     await advance(30_000);
     expect(statusCalls(B.path)).toBeGreaterThan(atRollback);
+  });
+
+  it("a close whose write fails keeps the tab's dot boundary and place", async () => {
+    seed([A, B]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { store, marks } = await setup();
+    const places = await import("@/lib/stores/repo-place");
+    await advance(2_000);
+    act(() =>
+      marks.moveTabBoundary(B.identity, {
+        at: T0 - 5_000,
+        ackedRuns: new Set([4]),
+      }),
+    );
+    places.saveRepoPlace(B.identity, PLACE_B);
+    await advance(1_000);
+    h.failWrite = true;
+    await act(async () => {
+      await store.closeRepoTab(B.identity);
+    });
+    await advance(1_000);
+    const kept = marks.getTabBoundary(B.identity);
+    expect(kept?.at).toBe(T0 - 5_000);
+    expect([...(kept?.ackedRuns ?? [])]).toEqual([4]);
+    expect(places.takeRepoPlace(B.identity)).toBe(PLACE_B);
+  });
+
+  it("a failed close's rollback restores nothing an earlier change parked", async () => {
+    seed([A, B]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { store, marks } = await setup();
+    const places = await import("@/lib/stores/repo-place");
+    await advance(2_000);
+    act(() =>
+      marks.moveTabBoundary(B.identity, {
+        at: T0 - 5_000,
+        ackedRuns: new Set([4]),
+      }),
+    );
+    places.saveRepoPlace(B.identity, PLACE_B);
+    // B's close saves, which parks B's boundary and place under that change.
+    await act(async () => {
+      await store.closeRepoTab(B.identity);
+    });
+    const deliveries: { ids: string[]; delivery?: TabsDelivery }[] = [];
+    const stopRecording = store.onRepoTabsChange((tabs, delivery) => {
+      deliveries.push({ ids: tabs.map((t) => t.identity), delivery });
+    });
+    let release: () => void = () => undefined;
+    h.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.failNext = 1;
+    let closing: Promise<unknown> = Promise.resolve();
+    act(() => {
+      closing = store.closeRepoTab(A.identity);
+    });
+    await advance(100);
+    // Re-keys A's tab to B's identity. The view no longer lists A, so this
+    // re-lists B only when A's failed close is taken back out beneath it.
+    let rehoming: Promise<unknown> = Promise.resolve();
+    act(() => {
+      rehoming = store.rehomeRepoTabs(A.path, A.path, B.identity);
+    });
+    await advance(100);
+    // Only `advance` moves the clock, so the rollback re-lists B at this time.
+    const relistAt = Date.now();
+    await act(async () => {
+      release();
+      await closing;
+      await rehoming;
+    });
+    await advance(100);
+    stopRecording();
+    // B is first re-listed by the rollback of A's close, under that close's id.
+    const closeA = deliveries[0]?.delivery;
+    expect(closeA?.rollback).toBe(false);
+    expect(closeA?.change).toBeDefined();
+    const relist = deliveries.find((d) => d.ids.includes(B.identity));
+    expect(relist?.delivery).toEqual({
+      rollback: true,
+      change: closeA?.change,
+    });
+    expect(store.getRepoTabs().map((t) => t.identity)).toEqual([B.identity]);
+    // B's park is discarded, so the host gives it a fresh boundary at the re-list.
+    const fresh = marks.getTabBoundary(B.identity);
+    expect(fresh?.at).toBe(relistAt);
+    expect(fresh?.ackedRuns.size).toBe(0);
+    expect(places.takeRepoPlace(B.identity)).toBeNull();
+  });
+
+  it("a saved close and a deliberate re-add start the tab's boundary fresh", async () => {
+    seed([A, B]);
+    const { store, marks } = await setup();
+    await advance(2_000);
+    act(() =>
+      marks.moveTabBoundary(B.identity, {
+        at: T0 - 5_000,
+        ackedRuns: new Set([4]),
+      }),
+    );
+    await act(async () => {
+      await store.closeRepoTab(B.identity);
+    });
+    await advance(1_000);
+    const addedAt = Date.now();
+    await act(async () => {
+      await store.addRepoTab({ path: B.path, name: B.name });
+    });
+    const fresh = marks.getTabBoundary(B.identity);
+    expect(fresh?.at).toBe(addedAt);
+    expect([...(fresh?.ackedRuns ?? [])]).toEqual([]);
+  });
+
+  it("closing the current tab with a failed write restores its boundary at the close", async () => {
+    seed([A, B]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { store, marks, open } = await setup();
+    await advance(2_000);
+    await open(A.path);
+    await advance(5_000);
+    expect(marks.getTabBoundary(A.identity)?.at).toBe(T0);
+    let release: () => void = () => undefined;
+    h.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.failWrite = true;
+    const closedAt = Date.now();
+    let closing: Promise<unknown> = Promise.resolve();
+    act(() => {
+      closing = store.closeRepoTab(A.identity);
+    });
+    await advance(100);
+    await act(async () => {
+      release();
+      await closing;
+    });
+    expect(store.getRepoTabs()).toEqual([A, B]);
+    expect(marks.getTabBoundary(A.identity)?.at).toBe(closedAt);
+  });
+
+  it("a failed add restores no boundary, and a later add starts fresh", async () => {
+    seed([A]);
+    const E = tab("e");
+    h.identity.set(E.path, E.identity);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { store, marks } = await setup();
+    await advance(2_000);
+    const aBefore = marks.getTabBoundary(A.identity);
+    let release: () => void = () => undefined;
+    h.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.failWrite = true;
+    let adding: Promise<unknown> = Promise.resolve();
+    act(() => {
+      adding = store
+        .addRepoTab({ path: E.path, name: E.name })
+        .catch(() => undefined);
+    });
+    await advance(100);
+    // The optimistic add rendered, so the host gave E a boundary.
+    expect(store.getRepoTabs().map((t) => t.identity)).toContain(E.identity);
+    expect(marks.getTabBoundary(E.identity)).toBeDefined();
+    await act(async () => {
+      release();
+      await adding;
+    });
+    expect(store.getRepoTabs()).toEqual([A]);
+    expect(marks.getTabBoundary(E.identity)).toBeUndefined();
+    expect(marks.getTabBoundary(A.identity)).toBe(aBefore);
+    await advance(1_000);
+    h.failWrite = false;
+    const addedAt = Date.now();
+    await act(async () => {
+      await store.addRepoTab({ path: E.path, name: E.name });
+    });
+    expect(marks.getTabBoundary(E.identity)?.at).toBe(addedAt);
   });
 
   it("a tab list that loads after the host mounted gets its watchers", async () => {

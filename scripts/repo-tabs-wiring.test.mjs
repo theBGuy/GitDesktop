@@ -474,16 +474,20 @@ const mutate = (text, from, to) => {
   assert.equal(text.split(from).length - 1, 1, from);
   return text.split(from).join(to);
 };
-/** The offset of the `return` keyword of the last `return (` in App's body,
- *  found by position so a mutant never anchors on comment text. */
+/** The offset of the `return` keyword of the last `return (` standing directly
+ *  in App's body (no bracket open before it, so a callback's return inside the
+ *  tree is skipped), found by position so a mutant never anchors on comment
+ *  text. */
 function finalReturnAt(text) {
   const masked = maskNonCode(text, true);
   const body = fnBody(masked, /\bfunction App\s*\(\s*\)\s*\{/);
   assert.ok(body !== null, "no readable App body");
   const code = masked.slice(body.from, body.to);
-  const hits = [...code.matchAll(/\breturn\s*\(/g)];
-  assert.ok(hits.length > 0, "App has no `return (`");
-  return body.from + (hits.at(-1)?.index ?? 0);
+  const hits = [...code.matchAll(/\breturn\s*\(/g)]
+    .map((m) => body.from + m.index)
+    .filter((at) => bracketsOpenAt(masked, body, at).length === 0);
+  assert.ok(hits.length > 0, "App has no `return (` in its body");
+  return hits.at(-1) ?? -1;
 }
 /** `text` with `insert` placed directly before App's final `return`. */
 const beforeFinalReturn = (text, insert) => {
@@ -767,6 +771,29 @@ test("each App wiring loss fails the pin", () => {
       /<HiddenTabWatchers \/> is not in the tree App's own `return \(` opens/,
     ],
   ]);
+});
+
+test("the mutant locator lands on App's own return, past a callback's", () => {
+  const text = [
+    "function App() {",
+    "  if (x) {",
+    "    return (",
+    "      <div />",
+    "    );",
+    "  }",
+    "  return (",
+    "    <>",
+    "      {items.map((item) => {",
+    "        return (",
+    "          <Row key={item} />",
+    "        );",
+    "      })}",
+    "    </>",
+    "  );",
+    "}",
+    "",
+  ].join("\n");
+  assert.equal(finalReturnAt(text), text.indexOf("return (\n    <>"));
 });
 
 test("an unreadable or empty source fails closed", () => {

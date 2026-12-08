@@ -64,12 +64,23 @@ const mintCell = () => ++lastCell;
 // Set only for the synchronous publish inside retargetRepoTab, so the replacing tab
 // takes the replaced tab's cell.
 let move: { from: string; to: string } | null = null;
-const listeners = new Set<(tabs: readonly RepoTabEntry[]) => void>();
+/** How a delivered list came about. `change` names the tab change whose view this
+ *  is: its optimistic publish, and its undo after a failed save, which also sets
+ *  `rollback`. Every other publish carries no `change`. */
+export interface TabsDelivery {
+  rollback: boolean;
+  change?: number;
+}
+// Each mutate call's id, so a store keyed on deliveries can tell its changes apart.
+let lastChange = 0;
+const listeners = new Set<
+  (tabs: readonly RepoTabEntry[], delivery?: TabsDelivery) => void
+>();
 
 /** Recomputes the view and delivers it when it differs from the last one, so
  *  React keeps one reference between changes. The cells follow before any
  *  listener runs. */
-function publish(): void {
+function publish(delivery: TabsDelivery = { rollback: false }): void {
   const next = pending.reduce<readonly RepoTabEntry[]>(
     (tabs, p) => p.change(tabs),
     base,
@@ -79,7 +90,7 @@ function publish(): void {
   snapshot = next;
   for (const listener of [...listeners]) {
     try {
-      listener(next);
+      listener(next, delivery);
     } catch (error) {
       console.error("[repo-tabs] a change listener threw", error);
     }
@@ -138,10 +149,12 @@ export function tabKnownForPath(
     : (tabWithIdentity(snapshot, matched) ?? null);
 }
 
-/** Called with the new list after every change, never at subscribe time. A delivery
- *  omits an identity only when no tab has that identity any more. */
+/** Called with the new list after every change, never at subscribe time. A change's
+ *  optimistic delivery carries its `change` id, and the undo of its failed save
+ *  carries the same id with `rollback: true`. A delivery omits an identity only
+ *  when no tab has that identity any more. */
 export function onRepoTabsChange(
-  listener: (tabs: readonly RepoTabEntry[]) => void,
+  listener: (tabs: readonly RepoTabEntry[], delivery?: TabsDelivery) => void,
 ): () => void {
   listeners.add(listener);
   return () => {
@@ -225,9 +238,10 @@ export function loadRepoTabs(): Promise<void> {
 /** Applies `change` to the view now, then to the list on disk. Resolves with the
  *  saved list; a failed write takes the change back out and rejects. */
 function mutate(change: TabChange): Promise<readonly RepoTabEntry[]> {
+  const id = ++lastChange;
   const token = { change };
   pending.push(token);
-  publish();
+  publish({ rollback: false, change: id });
   return serialize(async () => {
     try {
       const store = await getStore();
@@ -254,7 +268,7 @@ function mutate(change: TabChange): Promise<readonly RepoTabEntry[]> {
       return saved;
     } catch (error) {
       pending.splice(pending.indexOf(token), 1);
-      publish();
+      publish({ rollback: true, change: id });
       throw error;
     }
   });

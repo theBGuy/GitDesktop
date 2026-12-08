@@ -150,7 +150,13 @@ function entries(n: number): FileEntry[] {
 
 function statusOf(list: FileEntry[]): RepoStatus {
   return {
-    branch: { name: "feat", upstream: "origin/feat" },
+    branch: {
+      name: "feat",
+      upstream: "origin/feat",
+      upstreamGone: false,
+      upstreamRemote: "origin",
+      upstreamBranch: "feat",
+    },
     entries: list,
   } as unknown as RepoStatus;
 }
@@ -186,7 +192,7 @@ async function setup() {
         case "forge_status":
           return backend.forgeStatus();
         case "git_remote_branches":
-          return [];
+          return [{ name: "main" }];
         case "forge_ci_run_list":
           return backend.runs();
         case "forge_pr_poll":
@@ -368,6 +374,20 @@ describe("HiddenTabWatcher: notifiers", () => {
     expect(callsOf("forge_ci_run_list")).toBe(1);
     await advance(2_000);
     expect(callsOf("forge_ci_run_list")).toBe(2);
+  });
+
+  it("hands the notifier no upstream once its remote branch is gone", async () => {
+    const live = statusOf([]);
+    backend.status = () => ({
+      ...live,
+      branch: { ...live.branch, upstreamGone: true },
+    });
+    const { ui } = await setup();
+    render(ui());
+    await advance(1_000);
+    // The gate falls back to the remote list, which holds only another branch.
+    expect(callsOf("git_remote_branches")).toBe(1);
+    expect(callsOf("forge_ci_run_list")).toBe(0);
   });
 
   it("mounts the PR notifier on its folder and never the head watcher", async () => {
