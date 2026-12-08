@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import {
@@ -28,6 +34,7 @@ import {
   gitRemoteUrl,
   gitStatus,
 } from "@/lib/git/api";
+import { BRANCH_PUSH_ACTIVE_MESSAGE, usePush } from "@/lib/git/queries";
 import type { Branch, BranchHead } from "@/lib/git/types";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -66,6 +73,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitPull: vi.fn(),
   gitPullRebaseDecided: vi.fn(),
   gitPullRebaseDecidedAutostash: vi.fn(),
+  gitPush: vi.fn(() => new Promise(() => undefined)),
 }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
@@ -82,11 +90,13 @@ const URL_ = "https://example.test/sync.git";
 // The refusals error.rs pins, verbatim.
 const wire = (s: string) => JSON.parse(s) as Record<string, unknown>;
 const REPLAY_12 = wire(
-  '{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 12 local commits onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":12}',
+  '{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 12 local commits onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":12,"shallow":false}',
 );
 const REPLAY_1 = wire(
-  '{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 1 local commit onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":1}',
+  '{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 1 local commit onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":1,"shallow":false}',
 );
+const REPLAY_12_BODY =
+  "origin/main (https://github.com/acme/app.git) has no commit in common with main. Pulling with rebase replays all 12 local commits onto it.";
 const SHAS = {
   branch: "main",
   decision: "keep",
@@ -95,6 +105,8 @@ const SHAS = {
   dropBase: "3333333333333333333333333333333333333333",
   expectedTip: "1111111111111111111111111111111111111111",
 };
+const SHALLOW =
+  "This is a shallow clone, which can hide shared history. Run git fetch --unshallow in a terminal, then try again.";
 const OTHER_QUESTION =
   "Didn't pull — that question was for another repository. Switch back to it and try again.";
 
@@ -167,7 +179,7 @@ async function renderBar() {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  render(
+  const view = render(
     <QueryClientProvider client={queryClient}>
       <SyncControls repoPath={REPO} />
       <ConfirmDialogHost />
@@ -179,7 +191,69 @@ async function renderBar() {
       screen.getByRole("button", { name: "Pull options" }),
     ).not.toHaveAttribute("aria-disabled"),
   );
-  return { user, queryClient };
+  return { user, queryClient, view };
+}
+
+/** A real push left pending by the never-settling `gitPush` mock, so the hold
+ *  reads the key the push family files. */
+function PushHarness() {
+  const push = usePush(REPO);
+  return (
+    <button
+      type="button"
+      onClick={() =>
+        void push.mutateAsync({ setUpstream: false, branch: "main" })
+      }
+    >
+      start main push
+    </button>
+  );
+}
+
+/** Starts a push of `main` in the bar's cache, left pending. */
+async function startPush(client: QueryClient) {
+  const before = client.getMutationCache().findAll({ status: "pending" });
+  render(
+    <QueryClientProvider client={client}>
+      <PushHarness />
+    </QueryClientProvider>,
+  );
+  // Not user-event: the open confirm makes the page behind it inert.
+  fireEvent.click(
+    screen.getByRole("button", { name: "start main push", hidden: true }),
+  );
+  await waitFor(() =>
+    expect(
+      client.getMutationCache().findAll({ status: "pending" }),
+    ).toHaveLength(before.length + 1),
+  );
+}
+
+/** Opens Pull options and holds every animation frame, so the menu's
+ *  close-settled frame waits for `flush`. */
+async function holdMenuClose(user: ReturnType<typeof userEvent.setup>) {
+  const frames: FrameRequestCallback[] = [];
+  await user.click(pullOptions());
+  const item = await screen.findByRole("menuitem", {
+    name: /^Pull with rebase/,
+  });
+  const raf = vi
+    .spyOn(window, "requestAnimationFrame")
+    .mockImplementation((cb) => {
+      frames.push(cb);
+      return frames.length;
+    });
+  await user.click(item);
+  await waitFor(() => expect(gitPull).toHaveBeenCalled());
+  await act(() => Promise.resolve());
+  return {
+    flush: async () => {
+      raf.mockRestore();
+      await act(async () => {
+        for (const cb of frames.splice(0)) cb(performance.now());
+      });
+    },
+  };
 }
 
 const pullOptions = () => screen.getByRole("button", { name: "Pull options" });
@@ -258,14 +332,78 @@ describe("the replay confirm", () => {
     act(() => useConfirm.getState().answer(true));
     await waitFor(() => expect(gitPullRebaseDecided).toHaveBeenCalledTimes(1));
     expect(gitPullRebaseDecided).toHaveBeenCalledWith(REPO, SHAS);
-    expect(document.activeElement).not.toBe(document.body);
+    await waitFor(() => expect(pullOptions()).toHaveFocus());
     await act(async () => pending.resolve());
     await waitFor(() =>
       expect(toast.success).toHaveBeenCalledWith("Pulled with rebase", {
-        description: "Replayed 12 commits onto origin/main",
+        description: "Replayed your commits onto origin/main",
       }),
     );
-    expect(document.activeElement).not.toBe(document.body);
+    expect(pullOptions()).toHaveFocus();
+  });
+
+  it.each([
+    [true, `${REPLAY_12_BODY} ${SHALLOW}`],
+    [false, REPLAY_12_BODY],
+  ])(
+    "a shallow refusal (%s) appends the shallow next step",
+    async (shallow, body) => {
+      vi.mocked(gitPull).mockRejectedValue({ ...REPLAY_12, shallow });
+      await askedReplay();
+      expect(useConfirm.getState().request?.body).toBe(body);
+    },
+  );
+
+  it("a push of the branch running at Replay refuses and rebases nothing", async () => {
+    const { queryClient } = await askedReplay();
+    await startPush(queryClient);
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() =>
+      expect(toast.info).toHaveBeenCalledWith(BRANCH_PUSH_ACTIVE_MESSAGE),
+    );
+    await act(() => Promise.resolve());
+    expect(gitPullRebaseDecided).not.toHaveBeenCalled();
+  });
+
+  it("asks once the menu's close completes, never on the fallback timer", async () => {
+    const caps: unknown[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const { user } = await renderBar();
+    // Holds useCloseSettled's 500 ms fallback, so only the close-complete
+    // frame can release the ask.
+    const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: () => void,
+      ms?: number,
+      ...rest: unknown[]
+    ) => {
+      if (ms === 500) {
+        caps.push(fn);
+        return 0;
+      }
+      return realSetTimeout(fn, ms, ...rest);
+    }) as typeof setTimeout);
+    const { flush } = await holdMenuClose(user);
+    await waitFor(() => expect(caps).toHaveLength(1));
+    expect(useConfirm.getState().request).toBeNull();
+    await flush();
+    await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
+    timer.mockRestore();
+    await waitFor(() =>
+      expect(document.activeElement).toHaveTextContent(/^Cancel$/),
+    );
+  });
+
+  it("an unmount while the menu closes asks nothing and toasts the refusal", async () => {
+    const { user, view } = await renderBar();
+    const { flush } = await holdMenuClose(user);
+    view.unmount();
+    await flush();
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1), {
+      timeout: 1500,
+    });
+    expect(vi.mocked(toast.error).mock.calls[0]?.[0]).toBe(REPLAY_12.message);
+    expect(useConfirm.getState().request).toBeNull();
+    expect(gitPullRebaseDecided).not.toHaveBeenCalled();
   });
 
   it("a stale decision toasts the branch-moved line", async () => {

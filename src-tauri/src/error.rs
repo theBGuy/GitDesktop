@@ -416,6 +416,7 @@ impl Serialize for AppError {
                 map.serialize_entry("branchTip", &r.branch_tip)?;
                 map.serialize_entry("newTip", &r.new_tip)?;
                 map.serialize_entry("count", &r.count)?;
+                map.serialize_entry("shallow", &r.shallow)?;
             }
             AppError::UnrelatedHistories {
                 branch,
@@ -586,12 +587,12 @@ mod tests {
 
     /// The confirmed replay hands `branchTip` and `newTip` back to the decided rebase,
     /// so a casing slip would pin nothing. Pinned for one commit, for twelve, and with
-    /// no remote URL; the snake_case spellings must never reach the wire.
+    /// no remote URL in a shallow clone; the snake_case spellings must never reach the wire.
     #[test]
     fn pull_rebase_would_replay_serializes_to_the_pinned_wire_shape() {
         use crate::git::pull_guard::{would_replay_message, WouldReplay};
 
-        let err = |count: usize, remote_url: Option<&str>| {
+        let err = |count: usize, remote_url: Option<&str>, shallow: bool| {
             AppError::PullRebaseWouldReplay(Box::new(WouldReplay {
                 message: would_replay_message(count, "origin/main", "main"),
                 branch: "main".to_string(),
@@ -600,20 +601,21 @@ mod tests {
                 branch_tip: "1111111111111111111111111111111111111111".to_string(),
                 new_tip: "3333333333333333333333333333333333333333".to_string(),
                 count,
+                shallow,
             }))
         };
         let cases = [
             (
-                err(12, Some("https://github.com/acme/app.git")),
-                r#"{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 12 local commits onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":12}"#,
+                err(12, Some("https://github.com/acme/app.git"), false),
+                r#"{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 12 local commits onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":12,"shallow":false}"#,
             ),
             (
-                err(1, Some("https://github.com/acme/app.git")),
-                r#"{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 1 local commit onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":1}"#,
+                err(1, Some("https://github.com/acme/app.git"), false),
+                r#"{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 1 local commit onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":1,"shallow":false}"#,
             ),
             (
-                err(12, None),
-                r#"{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 12 local commits onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":null,"branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":12}"#,
+                err(12, None, true),
+                r#"{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 12 local commits onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":null,"branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":12,"shallow":true}"#,
             ),
         ];
         for (err, wire) in cases {

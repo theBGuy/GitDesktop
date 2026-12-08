@@ -165,6 +165,20 @@ export interface BranchMergePreview {
   conflicts: string[];
   replayCount?: number;
   shallow?: boolean;
+  /** Sent only with "unrelated", and only when its read answered: whether
+   *  HEAD's `branch.<name>.mergeoptions` lets a plain `git merge` join the
+   *  two histories. Readers test `mergeAllowed === true`. */
+  mergeAllowed?: boolean;
+}
+
+/** `git_merge_ancestry`'s answer for the picker's Rebase: whether HEAD and the
+ *  branch share a commit, read without predicting a merge. "unknown" is any
+ *  read that answered neither way. `replayCount` (HEAD's non-merge commits) and
+ *  `shallow` ride only "unrelated", each absent when its own read failed. */
+export interface BranchAncestry {
+  status: "unrelated" | "related" | "unknown";
+  replayCount?: number;
+  shallow?: boolean;
 }
 
 export interface BranchComparison {

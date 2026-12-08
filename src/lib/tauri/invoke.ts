@@ -44,8 +44,9 @@ export type AppError =
    *  narrows to `PullWouldReplay` (lib/git/api/sync.ts). */
   | { kind: "pullRebaseWouldReplay"; message: string }
   /** A merge, pull or branch update refused because the two histories share no
-   *  commit. `remote` names the remote `other` lives on (null for a local
-   *  branch); `shallow` is whether the repository is a shallow clone. */
+   *  commit. `remote` is null unless `other` is a configured remote's
+   *  tracking ref; `shallow` is whether the repository is a shallow clone,
+   *  false when that read failed. */
   | {
       kind: "unrelatedHistories";
       message: string;

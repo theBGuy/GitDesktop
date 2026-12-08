@@ -2168,8 +2168,8 @@ for (const { kind, name, causes } of MERGE_GUARD_CASES) {
   }
 }
 
-// No shared history. The payloads are the wire strings error.rs pins, verbatim,
-// so a field rename on either side of the boundary goes red here.
+// No shared history. The payloads are the wire strings error.rs pins, verbatim:
+// this suite pins the TS side of the boundary, and Rust's wire tests the other.
 const noShared = await import("@/lib/error-summary");
 const wire = (s) => JSON.parse(s);
 const UNRELATED_ORIGIN = wire(
@@ -2179,7 +2179,7 @@ const UNRELATED_SHALLOW_LOCAL = wire(
   String.raw`{"kind":"unrelatedHistories","message":"feature and alien share no history\nfatal: refusing to merge unrelated histories","branch":"feature","other":"alien","remote":null,"shallow":true,"stderr":"fatal: refusing to merge unrelated histories"}`,
 );
 const REPLAY_12 = wire(
-  String.raw`{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 12 local commits onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":12}`,
+  String.raw`{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 12 local commits onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":12,"shallow":false}`,
 );
 const JOIN =
   "To join two histories on purpose, merge in a terminal with --allow-unrelated-histories.";
@@ -2245,7 +2245,7 @@ test("the replay refusal presents Rust's sentence under Pull blocked", () => {
 
 test("isPullWouldReplay accepts the pinned payloads", () => {
   const one = wire(
-    String.raw`{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 1 local commit onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":1}`,
+    String.raw`{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 1 local commit onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":1,"shallow":true}`,
   );
   assert.equal(noShared.isPullWouldReplay(one), true);
   assert.equal(noShared.isPullWouldReplay(REPLAY_12), true);
@@ -2257,13 +2257,16 @@ test("isPullWouldReplay accepts the pinned payloads", () => {
 
 test("isPullWouldReplay rejects what the confirm can't act on", () => {
   const { newTip: _gone, ...noNewTip } = REPLAY_12;
+  const { shallow: _unread, ...noShallow } = REPLAY_12;
   for (const bad of [
     { ...REPLAY_12, kind: "pullRebaseWouldDrop" },
     { ...REPLAY_12, count: 0 },
     { ...REPLAY_12, count: "12" },
     { ...REPLAY_12, count: 1.5 },
     { ...REPLAY_12, remoteUrl: 3 },
+    { ...REPLAY_12, shallow: "false" },
     noNewTip,
+    noShallow,
     null,
   ]) {
     assert.equal(noShared.isPullWouldReplay(bad), false);

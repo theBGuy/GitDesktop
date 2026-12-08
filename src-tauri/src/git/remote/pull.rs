@@ -96,10 +96,9 @@ pub(crate) async fn git_pull_core(
     Ok(())
 }
 
-/// git's refusal of a `--no-rebase` merge with no common commit. The runner pins
-/// `LC_ALL=C`, so the text is git's untranslated one (measured, git 2.51.1).
-const UNRELATED_MERGE_REFUSAL: &str = "refusing to merge unrelated histories";
-/// git's refusal of an `--ff-only` pull that cannot fast-forward; same pin as above.
+/// git's refusal of an `--ff-only` pull that cannot fast-forward, which pull prints in
+/// place of the merge's own refusal. The runner pins `LC_ALL=C`, so the text is git's
+/// untranslated one (measured, git 2.51.1).
 const FF_ONLY_REFUSAL: &str = "Not possible to fast-forward";
 
 /// Names a bare non-rebase pull's unrelated-histories refusal. Bare pull runs its own
@@ -112,11 +111,8 @@ async fn name_fallthrough_refusal(repo: &str, ff_only: bool, err: AppError) -> A
     let marker = if ff_only {
         FF_ONLY_REFUSAL
     } else {
-        UNRELATED_MERGE_REFUSAL
+        crate::git::ops::UNRELATED_MERGE_REFUSAL
     };
-    if !matches!(&err, AppError::Git { stderr, .. } if stderr.contains(marker)) {
-        return err;
-    }
     let Ok(Some(branch)) = crate::git::branches::current_branch_name(repo).await else {
         return err;
     };
@@ -147,11 +143,11 @@ async fn name_fallthrough_refusal(repo: &str, ff_only: bool, err: AppError) -> A
         .to_string();
     crate::git::ops::name_unrelated(
         repo,
-        "HEAD",
         &upstream_ref,
         &branch,
         &upstream,
         crate::git::ops::UnrelatedRemote::Rev(&upstream_ref),
+        marker,
         err,
     )
     .await
@@ -1289,10 +1285,13 @@ mod tests {
                 replay.remote_url.as_deref(),
                 Some(run(&mine, &["remote", "get-url", "origin"]).await.trim())
             );
-            assert_eq!(
-                replay.message,
-                crate::git::pull_guard::would_replay_message(expected, "origin/main", "main")
-            );
+            let want_message = if with_merge {
+                "Pulling with rebase would replay 4 local commits onto origin/main, which shares no history with main."
+            } else {
+                "Pulling with rebase would replay 1 local commit onto origin/main, which shares no history with main."
+            };
+            assert_eq!(replay.message, want_message);
+            assert!(!replay.shallow);
             assert_untouched(&mine, &head).await;
         }
     }
@@ -1455,12 +1454,7 @@ mod tests {
         let stale = decide(replay.branch_tip.clone(), replay.new_tip.clone())
             .await
             .expect_err("a moved branch is stale");
-        assert!(
-            stale
-                .to_string()
-                .contains(crate::git::pull_guard::PULL_DECISION_STALE),
-            "{stale}"
-        );
+        assert!(stale.to_string().contains("PULL_DECISION_STALE"), "{stale}");
     }
 
     /// The split path names the refusal in both plain modes and moves nothing.
@@ -1565,5 +1559,144 @@ mod tests {
                 "{mode}: git's fetch error rides along: {stderr}"
             );
         }
+    }
+
+    /// `merge.verifySignatures` refuses the unsigned upstream before git looks at the
+    /// histories, so both the split path and the bare fall-through keep that report.
+    #[tokio::test]
+    async fn an_unsigned_unrelated_upstream_keeps_the_signature_refusal() {
+        for bare in [false, true] {
+            let (_guard, _work, mine) =
+                wrong_remote_clone(&format!("unrelated-unsigned-{bare}"), 1, false).await;
+            run(&mine, &["config", "merge.verifySignatures", "true"]).await;
+            if bare {
+                run(&mine, &["config", "submodule.recurse", "true"]).await;
+            }
+            let err = git_pull_core(&AppState::default(), mine.clone(), "merge".into())
+                .await
+                .expect_err("git refuses the unsigned tip");
+            let AppError::Git { stderr, .. } = &err else {
+                panic!("bare={bare}: expected git's own report, got {err:?}");
+            };
+            assert!(
+                stderr.contains("does not have a GPG signature"),
+                "bare={bare}: {stderr}"
+            );
+        }
+    }
+
+    /// Whether the rebase guard's probe stands down to bare pull.
+    async fn probe_stands_down(repo: &str) -> bool {
+        let target = crate::git::pull_guard::resolve(repo)
+            .await
+            .unwrap()
+            .expect("the fixture tracks an upstream");
+        matches!(
+            crate::git::pull_guard::probe(&AppState::default(), repo, &target, &[]).await,
+            Ok(None)
+        )
+    }
+
+    /// Several `branch.<b>.merge` entries: bare pull refuses to rebase onto them all, so
+    /// neither the replay ask nor the would-drop plan is made for the first one alone.
+    #[tokio::test]
+    async fn a_rebase_pull_with_two_merge_entries_stands_down_to_git() {
+        let (_guard, work, mine) = wrong_remote_clone("replay-two-merges", 1, false).await;
+        assert!(!probe_stands_down(&mine).await, "one entry: the guard asks");
+        run(&work, &["push", "-q", "origin", "main:other"]).await;
+        run(
+            &mine,
+            &["config", "--add", "branch.main.merge", "refs/heads/other"],
+        )
+        .await;
+        assert!(probe_stands_down(&mine).await);
+        let err = git_pull_core(&AppState::default(), mine.clone(), "rebase".into())
+            .await
+            .expect_err("git refuses");
+        let AppError::Git { stderr, .. } = &err else {
+            panic!("expected git's own report, got {err:?}");
+        };
+        assert!(
+            stderr.contains("Cannot rebase onto multiple branches"),
+            "{stderr}"
+        );
+
+        let (_guard, clone, _victim, _rewritten) = vaporize_clone("drop-two-merges").await;
+        assert!(
+            !probe_stands_down(&clone).await,
+            "one entry: a plan is made"
+        );
+        run(
+            &clone,
+            &["config", "--add", "branch.main.merge", "refs/heads/main"],
+        )
+        .await;
+        assert!(probe_stands_down(&clone).await);
+    }
+
+    /// A commit recording a gitlink, with `.gitmodules` naming it and an unpopulated
+    /// (empty) submodule directory, so the tree stays clean.
+    async fn commit_gitlink(repo: &str) {
+        let dir = std::path::Path::new(repo);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(
+            dir.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n",
+        )
+        .unwrap();
+        let head = head_of(repo, "HEAD").await;
+        run(repo, &["add", ".gitmodules"]).await;
+        run(
+            repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},sub"),
+            ],
+        )
+        .await;
+        run(repo, &["commit", "-qm", "record a submodule"]).await;
+    }
+
+    /// With `submodule.recurse` on, bare pull refuses to rebase a range recording a
+    /// gitlink, so both the replay ask and the would-drop plan stand down to that
+    /// refusal; with it off, both proceed as before.
+    #[tokio::test]
+    async fn a_rebase_pull_git_refuses_for_submodule_changes_stands_down_to_git() {
+        let (_guard, _work, mine) = wrong_remote_clone("replay-gitlink", 1, false).await;
+        commit_gitlink(&mine).await;
+        assert!(
+            !probe_stands_down(&mine).await,
+            "recurse off: the guard asks"
+        );
+        run(&mine, &["config", "submodule.recurse", "true"]).await;
+        assert!(probe_stands_down(&mine).await);
+        let err = git_pull_core(&AppState::default(), mine.clone(), "rebase".into())
+            .await
+            .expect_err("git refuses");
+        let AppError::Git { stderr, .. } = &err else {
+            panic!("expected git's own report, got {err:?}");
+        };
+        assert!(
+            stderr.contains("cannot rebase with locally recorded submodule modifications"),
+            "{stderr}"
+        );
+
+        let (_guard, clone, _victim, _rewritten) = vaporize_clone("drop-gitlink").await;
+        commit_gitlink(&clone).await;
+        assert!(
+            !probe_stands_down(&clone).await,
+            "recurse off: a plan is made"
+        );
+        run(&clone, &["config", "submodule.recurse", "true"]).await;
+        assert!(probe_stands_down(&clone).await);
+        let err = git_pull_core(&AppState::default(), clone.clone(), "rebase".into())
+            .await
+            .expect_err("git refuses");
+        assert!(
+            format!("{err:?}").contains("cannot rebase with locally recorded submodule"),
+            "{err:?}"
+        );
     }
 }

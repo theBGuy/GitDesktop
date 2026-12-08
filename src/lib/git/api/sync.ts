@@ -146,6 +146,8 @@ export interface PullWouldReplay {
   /** Non-merge commits on the branch, at least one. It can exceed what git
    *  replays: a commit whose patch the upstream already holds is skipped. */
   count: number;
+  /** Whether the repository is a shallow clone, false when that read failed. */
+  shallow: boolean;
 }
 
 /** The user's answer to the pull guard. Mirrors the two words Rust's

@@ -3842,11 +3842,11 @@ pub(crate) async fn git_merge_core(
             .unwrap_or_else(|| "HEAD".to_string());
         return Err(name_unrelated(
             &repo_path,
-            "HEAD",
             &rev,
             &current,
             &branch,
             UnrelatedRemote::Rev(&rev),
+            UNRELATED_MERGE_REFUSAL,
             err,
         )
         .await);
@@ -3870,6 +3870,10 @@ pub struct BranchMergePreview {
     /// only with "unrelated", and only when the read answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shallow: Option<bool>,
+    /// Whether HEAD's branch's `branch.<name>.mergeoptions` lets a plain `git merge` join
+    /// the two histories anyway. Sent only with "unrelated", and only when it was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_allowed: Option<bool>,
 }
 
 impl BranchMergePreview {
@@ -3879,8 +3883,60 @@ impl BranchMergePreview {
             conflicts,
             replay_count: None,
             shallow: None,
+            merge_allowed: None,
         }
     }
+}
+
+/// `git_merge_ancestry`'s answer: whether HEAD and a branch share a commit, all a
+/// rebase needs, without the in-memory merge [`git_merge_preview`] runs.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchAncestry {
+    /// "unrelated" | "related" | "unknown".
+    pub status: String,
+    /// The non-merge commits on HEAD, which a rebase onto an unrelated branch replays.
+    /// Sent only with "unrelated", and only when the count was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_count: Option<usize>,
+    /// Whether this clone is shallow, which can hide the shared commit. Sent only with
+    /// "unrelated", and only when the read answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shallow: Option<bool>,
+}
+
+/// Whether HEAD and `branch` share a commit: `merge-base` exit 0 is "related", exit 1
+/// "unrelated", and any other outcome "unknown". The count and the merge-base both read
+/// the HEAD commit resolved once, so a checkout between them cannot mix two HEADs.
+#[tauri::command]
+pub async fn git_merge_ancestry(repo_path: String, branch: String) -> AppResult<BranchAncestry> {
+    validate_branch_arg(&branch)?;
+    let answer = |status: &str| BranchAncestry {
+        status: status.to_string(),
+        replay_count: None,
+        shallow: None,
+    };
+    let branch = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
+    let head_sha =
+        match run_git_raw(Some(&repo_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await {
+            Ok(out) if out.code == 0 => out.stdout_lossy().trim().to_string(),
+            _ => return Ok(answer("unknown")),
+        };
+    let base = run_git_raw(
+        Some(&repo_path),
+        &["merge-base", &head_sha, &branch],
+        DEFAULT_TIMEOUT,
+    )
+    .await;
+    Ok(match base.map(|out| out.code) {
+        Ok(0) => answer("related"),
+        Ok(1) => BranchAncestry {
+            status: "unrelated".to_string(),
+            replay_count: non_merge_count(&repo_path, &head_sha).await,
+            shallow: is_shallow_repository(&repo_path).await,
+        },
+        _ => answer("unknown"),
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -3919,9 +3975,11 @@ pub async fn git_merge_preview(
     let head_sha = head.stdout_lossy().trim().to_string();
     let tip = tip.stdout_lossy().trim().to_string();
 
+    // The HEAD commit resolved above, never `HEAD` again: the verdicts below compare
+    // against `head_sha`, and a checkout between two reads would mix two HEADs.
     let base_out = run_git_raw(
         Some(&repo_path),
-        &["merge-base", "HEAD", &branch],
+        &["merge-base", &head_sha, &branch],
         DEFAULT_TIMEOUT,
     )
     .await?;
@@ -3936,20 +3994,12 @@ pub async fn git_merge_preview(
     }
     // Only git's own exit 1 says the two share no commit; a related pair pays nothing more.
     if base_out.code == 1 {
-        let replay_count = run_git_raw(
-            Some(&repo_path),
-            &["rev-list", "--count", "--no-merges", &head_sha],
-            DEFAULT_TIMEOUT,
-        )
-        .await
-        .ok()
-        .filter(|out| out.code == 0)
-        .and_then(|out| out.stdout_lossy().trim().parse::<usize>().ok());
         return Ok(BranchMergePreview {
             status: "unrelated".to_string(),
             conflicts: Vec::new(),
-            replay_count,
+            replay_count: non_merge_count(&repo_path, &head_sha).await,
             shallow: is_shallow_repository(&repo_path).await,
+            merge_allowed: merge_options_allow_unrelated(&repo_path).await,
         });
     }
 
@@ -4213,17 +4263,30 @@ pub(crate) struct UnrelatedVerdict {
     pub shallow: bool,
 }
 
-/// Whether `ours` and `theirs` share no commit, read in `dir`: `Some` only when
-/// `merge-base` itself answered exit 1. Every other outcome (a found base, exit 128, a
-/// runner error) is `None`, so a refusal is renamed only on git's own verdict and never
-/// on doubt. The shallow and remote reads run only after that verdict, so the many
-/// related failures pay for one `merge-base` alone.
+/// git's refusal of a merge whose two sides share no commit. Every `git merge` form
+/// (plain, `--ff-only`, `--no-ff`, `--squash`) prints it, while a refusal git raises
+/// first for another reason (`merge.verifySignatures`) does not; the runner pins
+/// `LC_ALL=C` (measured, git 2.51.1).
+pub(crate) const UNRELATED_MERGE_REFUSAL: &str = "refusing to merge unrelated histories";
+
+/// Whether `ours` and `theirs` share no commit, read in `dir` after a command failed
+/// with `failure`: `Some` only when that text carries git's own refusal `marker` AND
+/// `merge-base` answered exit 1. Every other outcome (another refusal, a found base,
+/// exit 128, a runner error) is `None`, so a refusal is renamed only on git's own
+/// verdict: a pair with no common commit can still fail for another reason first. The
+/// shallow and remote reads run only after both, so related failures pay one
+/// `merge-base` at most.
 pub(crate) async fn unrelated_verdict(
     dir: &str,
     ours: &str,
     theirs: &str,
     remote: UnrelatedRemote<'_>,
+    failure: &str,
+    marker: &str,
 ) -> Option<UnrelatedVerdict> {
+    if !failure.contains(marker) {
+        return None;
+    }
     let out = run_git_raw(Some(dir), &["merge-base", ours, theirs], DEFAULT_TIMEOUT)
         .await
         .ok()?;
@@ -4242,24 +4305,26 @@ pub(crate) async fn unrelated_verdict(
     Some(UnrelatedVerdict { remote, shallow })
 }
 
-/// Renames a merge-family refusal git raised for two unrelated histories into
+/// Renames a refusal git raised for two unrelated histories into
 /// [`AppError::UnrelatedHistories`], keeping git's report as `stderr`; every other
-/// error passes through unchanged. `ours` / `theirs` are rev positions: `HEAD`, a full
-/// ref, a sha or a `branch_first_rev` result, never a bare branch name. Callers skip it
-/// when an unfinished operation blocked the merge, which git refuses for first.
+/// error passes through unchanged. `marker` is git's own refusal line for the command
+/// that ran ([`UNRELATED_MERGE_REFUSAL`] for any `git merge`). The verdict compares
+/// `HEAD` with `theirs`, a full ref, a sha or a `branch_first_rev` result, never a bare
+/// branch name. Callers skip it when an unfinished operation blocked the merge, which
+/// git refuses for first.
 pub(crate) async fn name_unrelated(
     repo: &str,
-    ours: &str,
     theirs: &str,
     branch: &str,
     other: &str,
     remote: UnrelatedRemote<'_>,
+    marker: &str,
     err: AppError,
 ) -> AppError {
     let AppError::Git { stderr, .. } = &err else {
         return err;
     };
-    match unrelated_verdict(repo, ours, theirs, remote).await {
+    match unrelated_verdict(repo, "HEAD", theirs, remote, stderr, marker).await {
         Some(verdict) => AppError::UnrelatedHistories {
             branch: branch.to_string(),
             other: other.to_string(),
@@ -4269,6 +4334,99 @@ pub(crate) async fn name_unrelated(
         },
         None => err,
     }
+}
+
+/// `rev-list --count --no-merges <head_sha>`: every commit a rebase onto an unrelated
+/// branch replays. `None` when the count was not read.
+async fn non_merge_count(dir: &str, head_sha: &str) -> Option<usize> {
+    run_git_raw(
+        Some(dir),
+        &["rev-list", "--count", "--no-merges", head_sha],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()
+    .filter(|out| out.code == 0)
+    .and_then(|out| out.stdout_lossy().trim().parse::<usize>().ok())
+}
+
+/// Whether HEAD's branch's `branch.<name>.mergeoptions` makes a plain `git merge` join
+/// two unrelated histories. `Some(false)` on a detached HEAD (git reads no branch key
+/// then) or with the key unset; `None` when a read fails. `config --get` answers the
+/// LAST value, which is the one git applies.
+async fn merge_options_allow_unrelated(dir: &str) -> Option<bool> {
+    let Some(branch) = crate::git::branches::current_branch_name(dir).await.ok()? else {
+        return Some(false);
+    };
+    let out = run_git_raw(
+        Some(dir),
+        &["config", "--get", &format!("branch.{branch}.mergeoptions")],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    match out.code {
+        0 => Some(merge_options_allow(&out.stdout_lossy())),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
+/// The `--allow-unrelated-histories` verdict of a `branch.<name>.mergeoptions` value,
+/// read the way `git merge` parses it: split by [`split_merge_options`], the last of the
+/// flag and its `--no-` form wins, an abbreviation down to `--al` counts (git's option
+/// parser takes any unique prefix), and nothing after `--` is an option (measured, git
+/// 2.51.1). A value git cannot split reads as not allowing.
+fn merge_options_allow(value: &str) -> bool {
+    const FLAG: &str = "allow-unrelated-histories";
+    let Some(words) = split_merge_options(value) else {
+        return false;
+    };
+    let mut allowed = false;
+    for word in words.iter().take_while(|word| *word != "--") {
+        let Some(name) = word.strip_prefix("--") else {
+            continue;
+        };
+        let (name, on) = match name.strip_prefix("no-") {
+            Some(rest) => (rest, false),
+            None => (name, true),
+        };
+        if name.len() >= 2 && FLAG.starts_with(name) {
+            allowed = on;
+        }
+    }
+    allowed
+}
+
+/// git's `split_cmdline` (alias.c), which `git merge` applies to a branch's
+/// mergeoptions: words split on whitespace outside quotes, `'…'` and `"…"` quote, and a
+/// backslash outside single quotes takes the next character as is. `None` for an
+/// unclosed quote or a trailing backslash, which git refuses.
+fn split_merge_options(value: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted: Option<char> = None;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match (quoted, c) {
+            (None, c) if c.is_ascii_whitespace() => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            (None, '\'' | '"') => quoted = Some(c),
+            (Some(q), c) if c == q => quoted = None,
+            (q, '\\') if q != Some('\'') => word.push(chars.next()?),
+            (_, c) => word.push(c),
+        }
+    }
+    if quoted.is_some() {
+        return None;
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    Some(words)
 }
 
 /// `rev-parse --is-shallow-repository` from a run that exited 0, or `None` when the
@@ -20500,7 +20658,7 @@ mod tests {
             assert_eq!(preview.shallow, Some(false));
             assert_eq!(
                 serde_json::to_string(&preview).unwrap(),
-                r#"{"status":"unrelated","conflicts":[],"replayCount":3,"shallow":false}"#
+                r#"{"status":"unrelated","conflicts":[],"replayCount":3,"shallow":false,"mergeAllowed":false}"#
             );
         }
         let related = git_merge_preview(repo.clone(), "side".into(), "none".into())
@@ -20515,18 +20673,23 @@ mod tests {
     /// The three wire shapes the picker reads, byte for byte.
     #[test]
     fn branch_merge_preview_wire_shapes_are_pinned() {
-        let unrelated = |shallow| BranchMergePreview {
+        let unrelated = |shallow, merge_allowed| BranchMergePreview {
             status: "unrelated".to_string(),
             conflicts: Vec::new(),
             replay_count: Some(12),
             shallow: Some(shallow),
+            merge_allowed,
         };
         assert_eq!(
-            serde_json::to_string(&unrelated(true)).unwrap(),
-            r#"{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":true}"#
+            serde_json::to_string(&unrelated(true, Some(true))).unwrap(),
+            r#"{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":true,"mergeAllowed":true}"#
         );
         assert_eq!(
-            serde_json::to_string(&unrelated(false)).unwrap(),
+            serde_json::to_string(&unrelated(false, Some(false))).unwrap(),
+            r#"{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":false,"mergeAllowed":false}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&unrelated(false, None)).unwrap(),
             r#"{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":false}"#
         );
         assert_eq!(
@@ -20601,6 +20764,130 @@ mod tests {
             serde_json::to_string(&related).unwrap(),
             r#"{"status":"up-to-date","conflicts":[]}"#
         );
+    }
+
+    /// `merge.verifySignatures` refuses an unsigned tip before git looks at the
+    /// histories, so that report survives against an unrelated branch.
+    #[tokio::test]
+    async fn an_unsigned_unrelated_tip_keeps_the_signature_refusal() {
+        let (_dir, repo, _main) = unrelated_repo("unrelated-unsigned").await;
+        git(&repo, &["config", "merge.verifySignatures", "true"]).await;
+        let err = merge(&repo, "alien", false, false).await.unwrap_err();
+        let AppError::Git { stderr, .. } = &err else {
+            panic!("expected git's own report, got {err:?}");
+        };
+        assert!(stderr.contains("does not have a GPG signature"), "{stderr}");
+    }
+
+    /// The rebase check answers ancestry alone, byte for byte: an unrelated branch, local
+    /// or remote, with the replay count and the shallow read; a related one; and a name
+    /// that resolves to nothing.
+    #[tokio::test]
+    async fn merge_ancestry_answers_the_three_verdicts() {
+        let (dir, repo, main) = unrelated_repo("ancestry").await;
+        git(&repo, &["switch", "-qc", "side"]).await;
+        commit_file(&repo, dir.path(), "side.txt", "s\n", "side").await;
+        git(&repo, &["switch", "-q", &main]).await;
+        commit_file(&repo, dir.path(), "main.txt", "m\n", "main").await;
+        git(
+            &repo,
+            &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+        )
+        .await;
+        let alien = rev(&repo, "refs/heads/alien").await;
+        git(&repo, &["update-ref", "refs/remotes/origin/x", &alien]).await;
+        git(&repo, &["remote", "add", "origin", "../nowhere-origin"]).await;
+
+        let cases = [
+            (
+                "alien",
+                r#"{"status":"unrelated","replayCount":3,"shallow":false}"#,
+            ),
+            (
+                "origin/x",
+                r#"{"status":"unrelated","replayCount":3,"shallow":false}"#,
+            ),
+            ("side", r#"{"status":"related"}"#),
+            ("nosuch", r#"{"status":"unknown"}"#),
+        ];
+        for (branch, wire) in cases {
+            let answer = git_merge_ancestry(repo.clone(), branch.into())
+                .await
+                .unwrap();
+            assert_eq!(serde_json::to_string(&answer).unwrap(), wire, "{branch}");
+        }
+    }
+
+    /// An unrelated preview says whether HEAD's branch's mergeoptions let a plain merge
+    /// join the histories: the last of the flag and its negation wins, a detached HEAD
+    /// reads no branch key, and every other status keeps its old shape.
+    #[tokio::test]
+    async fn merge_preview_reads_the_branch_merge_options() {
+        let (dir, repo, main) = unrelated_repo("unrelated-mergeoptions").await;
+        let key = format!("branch.{main}.mergeoptions");
+        let allowed = |repo: String| async move {
+            git_merge_preview(repo, "alien".into(), "none".into())
+                .await
+                .unwrap()
+                .merge_allowed
+        };
+        assert_eq!(allowed(repo.clone()).await, Some(false), "unset");
+        for (value, want) in [
+            ("--no-ff", false),
+            ("--allow-unrelated-histories", true),
+            (
+                "--allow-unrelated-histories --no-allow-unrelated-histories",
+                false,
+            ),
+            (
+                "--no-allow-unrelated-histories --allow-unrelated-histories",
+                true,
+            ),
+        ] {
+            git(&repo, &["config", &key, value]).await;
+            assert_eq!(allowed(repo.clone()).await, Some(want), "{value}");
+        }
+
+        git(&repo, &["switch", "-qc", "side"]).await;
+        commit_file(&repo, dir.path(), "side.txt", "s\n", "side").await;
+        git(&repo, &["switch", "-q", &main]).await;
+        commit_file(&repo, dir.path(), "main.txt", "m\n", "main").await;
+        let clean = git_merge_preview(repo.clone(), "side".into(), "none".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_string(&clean).unwrap(),
+            r#"{"status":"clean","conflicts":[]}"#
+        );
+
+        git(&repo, &["switch", "-q", "--detach"]).await;
+        assert_eq!(allowed(repo.clone()).await, Some(false), "detached");
+        git(&repo, &["switch", "-q", &main]).await;
+        merge(&repo, "alien", false, false)
+            .await
+            .expect("the allowing mergeoptions join the histories");
+    }
+
+    /// The mergeoptions tokens, split and read as `git merge` does (measured, git 2.51.1).
+    #[test]
+    fn merge_options_follow_gits_own_parse() {
+        let rows = [
+            ("", false),
+            ("--allow-unrelated-histories", true),
+            ("--no-ff --allow-unrelated-histories --log", true),
+            ("--allow-unrelated-histories --no-al", false),
+            ("--al", true),
+            ("'--allow-unrelated-histories'", true),
+            (r#""--allow-unrelated-"histories"#, true),
+            (r"--allow\-unrelated-histories", true),
+            ("-- --allow-unrelated-histories", false),
+            ("--a", false),
+            ("--allow-unrelated-histories '", false),
+            ("--allow-unrelated-histories \\", false),
+        ];
+        for (value, want) in rows {
+            assert_eq!(merge_options_allow(value), want, "{value:?}");
+        }
     }
 
     #[tokio::test]

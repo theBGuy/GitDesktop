@@ -1005,8 +1005,9 @@ export function otherChangesSaved(e: unknown): boolean {
   return isAppError(e) && savedDisclosure(e.kind, e.message ?? "") !== null;
 }
 
-/** The `git` kind is the only one carrying a stderr blob distinct from its
- *  message; every other kind folds its detail into `message` itself. */
+/** The `git` kind's stderr blob, distinct from its message. `unrelatedHistories`
+ *  carries one too, read by its own arm; every other kind folds its detail into
+ *  `message` itself. */
 function gitStderr(e: AppError): string {
   return e.kind === "git" ? (e.stderr?.trim() ?? "") : "";
 }
@@ -1092,6 +1093,7 @@ export function isPullWouldReplay(e: unknown): e is PullWouldReplay {
   if (!PULL_WOULD_REPLAY_STRINGS.every((k) => typeof r[k] === "string"))
     return false;
   if (typeof r.remoteUrl !== "string" && r.remoteUrl !== null) return false;
+  if (typeof r.shallow !== "boolean") return false;
   return (
     typeof r.count === "number" && Number.isInteger(r.count) && r.count >= 1
   );

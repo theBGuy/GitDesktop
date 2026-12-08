@@ -1,6 +1,7 @@
 import { invoke } from "@/lib/tauri/invoke";
 import type {
   Branch,
+  BranchAncestry,
   BranchDivergence,
   BranchMergePreview,
   BranchRewriteStatus,
@@ -189,6 +190,9 @@ export const gitMergePreview = (
     branch,
     strategy,
   });
+
+export const gitMergeAncestry = (repoPath: string, branch: string) =>
+  invoke<BranchAncestry>("git_merge_ancestry", { repoPath, branch });
 
 export const gitRebase = (repoPath: string, branch: string) =>
   invoke<void>("git_rebase", { repoPath, branch });

@@ -75,6 +75,9 @@ pub struct WouldReplay {
     pub branch_tip: String,
     pub new_tip: String,
     pub count: usize,
+    /// Whether this clone is shallow, which can hide the shared commit; false when the
+    /// read failed.
+    pub shallow: bool,
 }
 
 /// Human summary carried by [`AppError::PullRebaseWouldReplay`]'s `message`, and so by
@@ -508,8 +511,10 @@ async fn merge_base_verdict(repo: &str, args: &[&str]) -> MergeBase {
 /// and bare pull replays only the local work, so the guard stands down as before.
 /// With none, bare pull rebases with the upstream itself as the base and so replays
 /// every commit on the branch onto an unrelated history: that refuses, naming the
-/// count, before anything the user owns is touched. Any read that answers neither
-/// way stands down, as the rest of the guard does on doubt.
+/// count, before anything the user owns is touched. A fork-point read that answers
+/// neither way stands down, as the rest of the guard does on doubt; a count it cannot
+/// read refuses instead, since standing down would run that replay unasked. Nothing to
+/// replay, and a pull git refuses for recorded submodule changes, stand down too.
 async fn replay_refusal(
     repo: &str,
     target: &PullTarget,
@@ -519,6 +524,10 @@ async fn replay_refusal(
     match merge_base_verdict(repo, &["--fork-point", &target.upstream_ref, "HEAD"]).await {
         MergeBase::Absent => {}
         MergeBase::Found(_) | MergeBase::Unknown => return Ok(None),
+    }
+    // With no fork point git's range is `new_tip..HEAD`, all of HEAD's history.
+    if pull_refuses_submodule_changes(repo, &branch_tip, &[new_tip.as_str()]).await {
+        return Ok(None);
     }
     // Every non-merge commit is a candidate with nothing shared; the replay-exact
     // `--cherry-pick` walk would patch-id both whole histories.
@@ -540,14 +549,22 @@ async fn replay_refusal(
         return Ok(None);
     }
     ensure_branch_current(repo, &target.branch).await?;
+    // Read past `git_remote_url`'s few-second cache: a `git remote set-url` run just
+    // before this pull is what the confirm must name.
     let remote_url = if target.remote == "." {
         None
     } else {
-        crate::git::remote::git_remote_url(repo.to_string(), target.remote.clone())
-            .await
-            .ok()
-            .filter(|url| !url.is_empty())
-            .map(|url| crate::git::remote::redact_url_userinfo(&url))
+        run_git_raw(
+            Some(repo),
+            &["remote", "get-url", &target.remote],
+            DEFAULT_TIMEOUT,
+        )
+        .await
+        .ok()
+        .filter(|out| out.code == 0)
+        .map(|out| out.stdout_lossy().trim().to_string())
+        .filter(|url| !url.is_empty())
+        .map(|url| crate::git::remote::redact_url_userinfo(&url))
     };
     Err(AppError::PullRebaseWouldReplay(Box::new(WouldReplay {
         message: would_replay_message(count, &target.upstream, &target.branch),
@@ -557,7 +574,95 @@ async fn replay_refusal(
         branch_tip,
         new_tip,
         count,
+        shallow: crate::git::ops::is_shallow_repository(repo)
+            .await
+            .unwrap_or(false),
     })))
+}
+
+/// Whether bare `git pull --rebase` takes more than one merge head: it fetches every
+/// `branch.<b>.merge` entry for merge and refuses "Cannot rebase onto multiple
+/// branches.", while `HEAD@{upstream}` names only the first (measured, git 2.51.1). A
+/// failed read counts as more, so the guard stands down to git.
+async fn several_merge_entries(repo: &str, branch: &str) -> bool {
+    let Ok(out) = run_git_raw(
+        Some(repo),
+        &["config", "--get-all", &format!("branch.{branch}.merge")],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    else {
+        return true;
+    };
+    out.code != 0
+        || out
+            .stdout_lossy()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count()
+            > 1
+}
+
+/// Whether bare `git pull --rebase` refuses "cannot rebase with locally recorded
+/// submodule modifications". builtin/pull.c (git v2.51.1) dies when `submodule.recurse`
+/// (or `--recurse-submodules`, which the app never passes) is on and
+/// `submodule_touches_in_range(upstream, HEAD)` finds a commit recording a gitlink, its
+/// `upstream` being the fork point or else the merge head (submodule.c). This scans
+/// `<each of upstream_shas>..head_sha`, merges against every parent and root commits included,
+/// and reads an unreadable config or scan as a refusal: an over-read only stands the
+/// guard down to git, which then decides. Not `submodule_recurse`, whose doubt reads off.
+async fn pull_refuses_submodule_changes(
+    repo: &str,
+    head_sha: &str,
+    upstream_shas: &[&str],
+) -> bool {
+    let recurse = match run_git_raw(
+        Some(repo),
+        &["config", "--bool", "submodule.recurse"],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    {
+        Ok(out) if out.code == 0 => out.stdout_lossy().trim() == "true",
+        Ok(out) if out.code == 1 => false,
+        _ => true,
+    };
+    if !recurse {
+        return false;
+    }
+    for upstream_sha in upstream_shas {
+        let Ok(out) = run_git_raw(
+            Some(repo),
+            &[
+                "log",
+                "--format=",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                "--no-color",
+                "--diff-merges=separate",
+                "--root",
+                "--ignore-submodules=none",
+                head_sha,
+                "--not",
+                upstream_sha,
+                "--",
+            ],
+            DEFAULT_TIMEOUT,
+        )
+        .await
+        else {
+            return true;
+        };
+        let gitlink = out.stdout_lossy().lines().any(|line| {
+            line.strip_prefix(':')
+                .is_some_and(|raw| raw.split(' ').take(2).any(|mode| mode == "160000"))
+        });
+        if out.code != 0 || gitlink {
+            return true;
+        }
+    }
+    false
 }
 
 /// The commits in `merge_base..fork_point` — reachable from the fork point the
@@ -626,11 +731,15 @@ fn parse_dropped(stdout: &str) -> Vec<DroppedCommit> {
 /// Phase A: fetch, then compute the fork-point verdict. Touches nothing the user
 /// owns — no stash, no ref of theirs — so a would-drop refusal leaves the tree
 /// exactly as it found it. `None` stands the guard down: the branch was switched
-/// since `resolve` saw it, the remote's fetch refspec writes outside `refs/remotes/`,
-/// HEAD or the upstream ref fails to rev-parse, or there is no fork point to decide
-/// anything from. A switch DURING the fetch errors instead — see the two-read
-/// paragraph below — and so does an upstream sharing no commit with the branch and
-/// holding no fork point, which [`replay_refusal`] names.
+/// since `resolve` saw it, it has several `branch.<b>.merge` entries or bare pull would
+/// refuse its recorded submodule changes (git's own refusal then reaches the user), the
+/// remote's fetch refspec writes outside `refs/remotes/`, HEAD or the upstream ref
+/// fails to rev-parse, the merge-base read answers neither 0 nor 1, or there is no fork
+/// point to decide anything from. With no merge base it also stands down when a fork
+/// point is present, when that read answers neither way, or when the branch has nothing
+/// to replay. A switch DURING the fetch errors instead — see the two-read paragraph
+/// below — and so does an upstream sharing no commit with the branch and holding no
+/// fork point, which [`replay_refusal`] names.
 ///
 /// The fetch PRUNES, which the stand-down below depends on: without it, an
 /// upstream branch deleted on the forge leaves its tracking ref behind, every
@@ -692,6 +801,11 @@ pub(crate) async fn probe(
     {
         return Ok(None);
     }
+    // Bare pull refuses several merge heads before it rebases anything; standing down
+    // lets that refusal reach the user instead of a plan for the first entry alone.
+    if several_merge_entries(repo, &target.branch).await {
+        return Ok(None);
+    }
     // ONE network hold spanning the fetch AND every read below it: the verdict is
     // only sound on the refs this fetch produced, and the background auto-fetch runs
     // in this same domain — released in between, it can move
@@ -743,6 +857,11 @@ pub(crate) async fn probe(
     else {
         return Ok(None);
     };
+    // git's range starts at the fork point, or at the merge head when the fork point
+    // is an ancestor of it, so both are scanned.
+    if pull_refuses_submodule_changes(repo, &branch_tip, &[new_tip.as_str(), &fork_point]).await {
+        return Ok(None);
+    }
     // A fork point equal to the merge base drops nothing — the overwhelmingly
     // common case, and the one that must stay promptless.
     let dropped = if fork_point == merge_base {
@@ -1098,11 +1217,11 @@ pub(crate) async fn merge_pinned(state: &AppState, repo: &str, plain: &PlainPull
         }
         return Err(crate::git::ops::name_unrelated(
             repo,
-            "HEAD",
             &plain.pinned.new_tip,
             &plain.target.branch,
             &plain.target.upstream,
             crate::git::ops::UnrelatedRemote::Known(Some(plain.target.remote.clone())),
+            crate::git::ops::UNRELATED_MERGE_REFUSAL,
             err,
         )
         .await);
@@ -2824,6 +2943,55 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fork.code, 1, "and the reflog holds no fork point");
+    }
+
+    /// The replay refusal names the remote's URL as it is now, read past the URL cache
+    /// a moment-old `set-url` would still be hidden behind, with the login masked.
+    #[tokio::test]
+    async fn the_replay_refusal_reads_a_fresh_masked_remote_url() {
+        let (_dir, clone, _work, _tip) = behind_fixture("replay-fresh-url").await;
+        let tree = rev(&clone, "HEAD^{tree}").await;
+        let orphan = git(&clone, &["commit-tree", "-m", "unrelated", &tree])
+            .await
+            .trim()
+            .to_string();
+        git(&clone, &["config", "core.logAllRefUpdates", "false"]).await;
+        git(&clone, &["reflog", "expire", "--expire=now", "--all"]).await;
+        git(&clone, &["update-ref", "refs/remotes/origin/main", &orphan]).await;
+        let target = resolve(&clone).await.unwrap().expect("tracks origin/main");
+
+        let cached = crate::git::remote::git_remote_url(clone.clone(), "origin".into())
+            .await
+            .unwrap();
+        git(
+            &clone,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://octo:s3cret@example.invalid/acme/app.git",
+            ],
+        )
+        .await;
+        assert_eq!(
+            crate::git::remote::git_remote_url(clone.clone(), "origin".into())
+                .await
+                .unwrap(),
+            cached,
+            "the cache still serves the old URL"
+        );
+
+        let head = rev(&clone, "HEAD").await;
+        let replay = match replay_refusal(&clone, &target, head, orphan).await {
+            Err(AppError::PullRebaseWouldReplay(replay)) => replay,
+            Err(err) => panic!("expected a would-replay refusal, got {err:?}"),
+            Ok(_) => panic!("expected a would-replay refusal, got a stand-down or plan"),
+        };
+        assert_eq!(
+            replay.remote_url.as_deref(),
+            Some("https://***@example.invalid/acme/app.git")
+        );
+        assert!(!replay.shallow);
     }
 
     /// The same switch landing DURING the fetch, which is the long window — the

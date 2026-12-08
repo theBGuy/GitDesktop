@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   isPullWouldDrop,
@@ -8,6 +8,7 @@ import {
   noSharedHistoryTitle,
   PULL_DECISION_STALE_MESSAGE,
   replayCommitsLabel,
+  SHALLOW_HISTORY_HINT,
 } from "@/lib/error-summary";
 import type {
   PullDecision,
@@ -80,6 +81,14 @@ export function usePullDropGuard(
   // one render frame apart. Taking either as busy closes that window, in which
   // the buttons would still be live and a close still honored.
   const busy = decided.isPending || running !== null;
+  // Read only from async continuations, never in render.
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   /** Take `e` if it's one of the rebase-pull refusals; `false` means the caller
    *  still owns the error and should present it normally. A refusal settling
@@ -109,14 +118,19 @@ export function usePullDropGuard(
     return handleError(e);
   }
 
-  // Asked once the menu's close has settled. A repo switch during that wait is
-  // reported the way the caller reports a refusal from a repo the user has
-  // left: no question was on screen yet, so nothing is asked.
+  // Asked once the menu's close has settled. A repo switch or an unmount during
+  // that wait (opening Settings, Help or Explore unmounts the repo view and
+  // leaves the repo open) is reported the way the caller reports a refusal it
+  // can no longer answer: no question was on screen yet, so nothing is asked.
   async function askReplay(refusal: PullWouldReplay, repo: string) {
     await waitClosed?.();
     const note = originNoteFor(repo);
     if (note) {
       toastErrorWithNote(refusal, note);
+      return;
+    }
+    if (!mounted.current) {
+      toastError(refusal);
       return;
     }
     const { branch, upstream, remoteUrl, count } = refusal;
@@ -125,9 +139,10 @@ export function usePullDropGuard(
       count === 1
         ? "Pulling with rebase replays your 1 local commit onto it."
         : `Pulling with rebase replays all ${count} local commits onto it.`;
+    const body = `${source} has no commit in common with ${branch}. ${replays}`;
     const ok = await useConfirm.getState().ask({
       title: noSharedHistoryTitle(branch, upstream),
-      body: `${source} has no commit in common with ${branch}. ${replays}`,
+      body: refusal.shallow ? `${body} ${SHALLOW_HISTORY_HINT}` : body,
       confirmLabel: replayCommitsLabel(count),
       confirmVariant: "default",
     });
@@ -146,7 +161,6 @@ export function usePullDropGuard(
         ?.find((b) => b.isCurrent)?.name ?? null;
     if (refuseWhileBranchPushes(queryClient, repoPath, branch, currentName))
       return;
-    const commits = count === 1 ? "1 commit" : `${count} commits`;
     setRunning("keep");
     try {
       await runDecided(
@@ -159,8 +173,8 @@ export function usePullDropGuard(
           expectedTip: refusal.branchTip,
         },
         upstream,
-        `replayed ${commits} onto ${upstream}`,
-        `Replayed ${commits} onto ${upstream}`,
+        `replayed your commits onto ${upstream}`,
+        `Replayed your commits onto ${upstream}`,
       );
     } finally {
       setRunning(null);

@@ -304,12 +304,12 @@ const PINS = [
       "toast.info(PROMOTION_BLOCKS_CHECKOUT);",
       "repoKeys.branches(repoPath)",
       "b.isCurrent",
-      "refuseWhileBranchPushes(queryClient, repoPath, branch, currentName)",
+      "if (refuseWhileBranchPushes(queryClient, repoPath, branch, currentName))\n      return;",
       'setRunning("keep");',
       "await runDecided(",
     ],
     mutate: [
-      "refuseWhileBranchPushes(queryClient, repoPath, branch, currentName)",
+      "if (refuseWhileBranchPushes(queryClient, repoPath, branch, currentName))\n      return;",
     ],
   },
   {

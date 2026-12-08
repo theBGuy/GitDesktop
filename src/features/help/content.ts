@@ -1417,8 +1417,11 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
 - The **Merge** dialog previews the result before you commit to it — *fast-forward*, *already
   up to date*, *clean merge*, or *which files will conflict* — worked out in memory without
   touching your files. When the picked branch shares no history with yours, the dialog says
-  so and holds **Merge**, with the reason on the button. **Rebase** onto such a branch warns
-  the same way and asks before it replays every commit, with **Cancel** focused.
+  so and holds **Merge**, with the reason on the button, unless your branch's merge options
+  (\`branch.<name>.mergeoptions\`) already let Git join the two, which the dialog says
+  instead. **Rebase** onto such a branch warns the same way and asks before it replays every
+  commit, with **Cancel** focused. A **Rebase** whose history check can't answer runs
+  nothing and asks you to try again.
   Two options sit alongside: **Always create a merge commit** (no fast-forward), and an **On
   conflict** strategy — *Stop and let me resolve* (default), or *Prefer current* / *Prefer
   incoming* to auto-resolve conflicting changes in one branch's favor (the other side's
@@ -1747,10 +1750,12 @@ leaves ignored files where they are.
 
 ## Branches with no shared history
 
-A pull, a merge or **Update branch** between two histories with no commit in common stops
-with a toast naming both branches and one next step. When it's the wrong repository, fix
-\`origin\` under the repository menu's **Change remote URL…**, or check any other remote's
-URL with \`git remote -v\`. To join two histories on purpose, merge in a terminal with
+When Git refuses a pull without rebase, a merge or **Update from** another branch because
+the two histories have no commit in common, a toast names both branches and one next step.
+A merge picked in the **Merge** dialog is held there instead, before it runs, unless your
+branch's merge options let Git join the two. When it's the wrong repository, fix \`origin\`
+under the repository menu's **Change remote URL…**, or check any other remote's URL with
+\`git remote -v\`. To join two histories on purpose, merge in a terminal with
 \`--allow-unrelated-histories\`. In a shallow clone the toast points to
 \`git fetch --unshallow\` first, because the missing history can hold the shared commit.
 Git's own message stays under **Details**.
@@ -1770,9 +1775,9 @@ branch moves while the question is open (a commit made in another window, say), 
 is refused so you can pull again and see where things stand.
 
 When the upstream shares no history with your branch and Git has no record of where your
-work started on it, the pull stops before anything moves and asks, naming the upstream, its
-remote URL and how many local commits would be replayed. The count takes in every commit on
-the branch except merges, so Git may skip some the upstream already holds. **Cancel** has
+work started on it, the pull stops before your branch changes and asks, naming the upstream,
+its remote URL and how many local commits would be replayed. The count takes in every commit
+on the branch except merges, so Git may skip some the upstream already holds. **Cancel** has
 the focus. A rewritten upstream that Git can still trace your work from pulls without
 asking.
 
