@@ -1252,14 +1252,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   level beside `RepoTabActions`, outside every `<Activity>`): the first
   `HIDDEN_TAB_WATCH_CAP` non-current tabs in strip order, through
   `useLatchedWatchedTabs` given the store's own array (it compares tab
-  objects by reference). A tab's watch folder is its reopen hint held to
-  the tab's identity, else its main folder, re-checked every
-  `WATCH_IDENTITY_RECHECK_MS` whether the page is hidden or not. Marks
+  objects by reference). A tab's watch folder is its reopen hint held to the
+  tab's identity, else its main folder; both are re-checked every
+  `WATCH_IDENTITY_RECHECK_MS` whether the page is hidden or not; while
+  re-checks fail, the last confirmed answer holds until the first re-check
+  after the identity read's grace (two memo windows) runs out. Marks
   (`tab-marks.ts`) exist only under a mounted watcher, each write pinned to
-  the tab instance listed at mount (`tabInstanceListed`). Background PR
-  sync stands down per action on `watcherCovers`
-  (`src/lib/repo-tabs/watch.ts`) and keeps any action whose rule the
-  watcher's lookup missed.
+  the tab instance listed at mount (`tabInstanceListed`). Background PR sync
+  reads `watcherCovers` (`src/lib/repo-tabs/watch.ts`) and stands down for a
+  lifecycle only when the covering watcher's folder resolves to the row's
+  own automations entry, keeping any lifecycle whose rule the watcher's
+  lookup missed.
 - **Terminal processes** — every terminal process (task runs, agent session
   shells) lives in the session registry (`src/features/terminal/sessions.ts`);
   a view only attaches and detaches, so no mount or unmount starts or kills

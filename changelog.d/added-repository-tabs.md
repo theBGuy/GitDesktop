@@ -11,8 +11,8 @@
   and roadmap bars. While the app stays open, each tab returns to the place you
   left it in. Close a tab with its button, a middle-click, or Delete or
   Backspace while it has focus, and reorder by dragging or from the tab's menu.
-  A tab you aren't on keeps you posted: it shows how many files have changed in
-  its repository and a dot for an unread notification or a task that finished
-  there, and that repository's pull request and CI notifications keep arriving
-  (for the first eight such tabs). The Activity bell shows a check with the
-  number of tasks that have finished.
+  The first eight tabs you aren't on keep you posted: each shows how many files
+  have changed in its repository and a dot for an unread notification or a task
+  that finished there, and that repository's pull request and CI notifications
+  keep arriving. The Activity bell shows a check with the number of finished
+  task runs you haven't seen yet.

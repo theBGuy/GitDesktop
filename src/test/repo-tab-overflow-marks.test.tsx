@@ -19,6 +19,8 @@ import {
 } from "@/features/repo-tabs/tab-marks";
 import type { TabMark } from "@/features/repo-tabs/tab-model";
 import {
+  beginOpening,
+  clearOpening,
   clearTabOpenState,
   markMissing,
 } from "@/features/repo-tabs/tab-open-state";
@@ -113,8 +115,9 @@ beforeEach(() => {
   h.current = null;
 });
 
+// The strip is still mounted here, and the reset notifies its marks subscriber.
 afterEach(() => {
-  __resetTabMarksForTests();
+  act(() => __resetTabMarksForTests());
 });
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
@@ -145,6 +148,18 @@ function renderStrip(n: number) {
 
 function seed(tab: RepoTabEntry, mark: TabMark) {
   act(() => setTabMark(tab.identity, () => true, mark));
+}
+
+/** Starts a pick of `tab` that stands until cleared; returns its token. */
+function opening(tab: RepoTabEntry): object {
+  let token: object = {};
+  act(() => {
+    token = beginOpening(tab.identity, () => true, {
+      path: tab.path,
+      preferMain: false,
+    });
+  });
+  return token;
 }
 
 async function openMenu() {
@@ -214,6 +229,27 @@ describe("a folded watched tab's menu row", () => {
     expect(description(third)).toBe("100 changed files");
   });
 
+  it("a row whose open is in flight hides its marks until the open fails or is retired", async () => {
+    renderStrip(5);
+    const fourth = tabAt(4);
+    seed(fourth, MARK);
+    const token = opening(fourth);
+    await openMenu();
+    expect(countOf(fourth)).toBeNull();
+    expect(dotOf(fourth)).toBeNull();
+    expect(row(fourth)).not.toHaveAttribute("aria-describedby");
+    // The open fails: its slot clears and the marks come back.
+    act(() => clearOpening(token));
+    expect(countOf(fourth)?.textContent).toBe("3");
+    expect(description(fourth)).toBe("3 changed files, 1 unread notification");
+    // A newer pick of another tab retires this one's.
+    opening(fourth);
+    expect(countOf(fourth)).toBeNull();
+    opening(tabAt(3));
+    expect(countOf(fourth)?.textContent).toBe("3");
+    expect(dotOf(fourth)).not.toBeNull();
+  });
+
   it("a row with no marks has no description", async () => {
     renderStrip(5);
     const third = tabAt(3);
@@ -253,6 +289,17 @@ describe("a folded tab past the cap", () => {
     // Tab 8 is the last watched one.
     expect(row(tabAt(8))).not.toHaveAttribute("title");
   });
+
+  it("an opening past-cap row keeps the not-watched description", async () => {
+    renderStrip(12);
+    const ninth = tabAt(9);
+    seed(ninth, MARK);
+    opening(ninth);
+    await openMenu();
+    expect(countOf(ninth)).toBeNull();
+    expect(description(ninth)).toBe(NOT_WATCHED);
+    expect(row(ninth)).toHaveAttribute("title", NOT_WATCHED);
+  });
 });
 
 describe("a folded tab whose folder is missing", () => {
@@ -260,8 +307,10 @@ describe("a folded tab whose folder is missing", () => {
     renderStrip(12);
     const fourth = tabAt(4);
     const tenth = tabAt(10);
-    markMissing(fourth.identity, fourth.path, () => true);
-    markMissing(tenth.identity, tenth.path, () => true);
+    act(() => {
+      markMissing(fourth.identity, fourth.path, () => true);
+      markMissing(tenth.identity, tenth.path, () => true);
+    });
     seed(fourth, MARK);
     await openMenu();
     for (const tab of [fourth, tenth]) {
@@ -271,5 +320,16 @@ describe("a folded tab whose folder is missing", () => {
       expect(description(tab)).toBe(MISSING_FOLDER);
       expect(row(tab)).not.toHaveAttribute("title");
     }
+  });
+
+  it("an opening row whose folder is missing keeps the missing description", async () => {
+    renderStrip(5);
+    const fourth = tabAt(4);
+    act(() => markMissing(fourth.identity, fourth.path, () => true));
+    seed(fourth, MARK);
+    opening(fourth);
+    await openMenu();
+    expect(countOf(fourth)).toBeNull();
+    expect(description(fourth)).toBe(MISSING_FOLDER);
   });
 });

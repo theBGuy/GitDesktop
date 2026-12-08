@@ -171,12 +171,15 @@ until you pick a tab.
 the checkout it would open in. A number shows how many files have changed there (staged,
 unstaged, untracked or conflicted, each file once), checked every 30 seconds, and a dot
 shows an unread notification for that repository or a task that finished there since you
-last had the tab open; reading the notification or opening the tab clears it. Hover the
-number or the dot to see what it stands for. Pull request and CI notifications for that
-repository arrive as they do for the one you're on. The first eight tabs you aren't on are
-watched, in strip order; a tab past them shows no marks and says it isn't watched. Folded
-tabs show the same marks in the **more** menu, and a tab whose folder has gone missing
-shows only its warning.
+last left the tab (or, for a tab you haven't been on yet, since it appeared). Opening the
+tab clears the dot, and so does reading those notifications and, for each finished task,
+showing its folder's **Tasks** tab or dismissing the task. Hover the number or the dot to
+see what it stands for. Pull request and CI notifications for that repository keep
+arriving, the same kinds as for the tab you're on, with its CI checked every 45 seconds.
+The first eight tabs you aren't on are watched, in strip order; a tab past them shows no
+marks and says it isn't watched. Folded tabs show the same marks in the **more** menu. A
+tab whose folder has gone missing, past the first eight or not, shows no marks and says
+only that its folder is missing.
 
 **Closing and arranging.** Close a tab with its close button, a middle-click, or
 {{key:delete}} or {{key:backspace}} while it has focus; its {{secondaryclick}} menu

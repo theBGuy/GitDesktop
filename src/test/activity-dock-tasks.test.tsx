@@ -1,3 +1,4 @@
+import { CheckIcon } from "@phosphor-icons/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -248,6 +249,15 @@ const bellLabel = () =>
 const bell = () =>
   screen.getByRole("button", { name: /^Activity & notifications/ });
 const chip = () => document.querySelector<HTMLElement>("[data-finished-chip]");
+/** The path data of a bold Phosphor check icon rendered alone. */
+function boldCheckPaths(): (string | null)[] {
+  const { container, unmount } = render(<CheckIcon weight="bold" />);
+  const paths = [...container.querySelectorAll("path")].map((p) =>
+    p.getAttribute("d"),
+  );
+  unmount();
+  return paths;
+}
 const follows = (a: Node, b: Node) =>
   (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
 const zoneCount = () =>
@@ -462,6 +472,11 @@ describe("the bell's finished chip", () => {
     const el = chip();
     expect(el?.textContent).toBe("1");
     expect(el?.querySelectorAll("svg")).toHaveLength(1);
+    const drawn = [...(el?.querySelectorAll("svg path") ?? [])].map((p) =>
+      p.getAttribute("d"),
+    );
+    expect(drawn.length).toBeGreaterThan(0);
+    expect(drawn).toEqual(boldCheckPaths());
     expect(el?.getAttribute("aria-hidden")).toBe("true");
     expect(el?.classList.contains("border")).toBe(true);
     expect(el?.classList.contains("text-muted-foreground")).toBe(true);

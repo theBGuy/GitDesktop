@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StoreApi, UseBoundStore } from "zustand";
 import type { AutomationsConfigV2 } from "@/lib/automations/types";
 import type { FileEntry, RepoStatus } from "@/lib/git/types";
+import type { WorkflowRun } from "@/lib/github/actions";
 import type { RepoTabEntry } from "@/lib/repo-tabs/list";
 import type { AppNotification } from "@/lib/stores/notifications";
 import type { ActiveRun } from "@/lib/stores/taskRun";
@@ -135,6 +136,7 @@ const KEY = "c:/repos/demo/.git";
 const backend = {
   status: (_repo: string): RepoStatus => statusOf(entries(1)),
   forgeStatus: (): unknown => ({ provider: "github", login: "me" }),
+  runs: (): WorkflowRun[] => [],
   calls: [] as { cmd: string; repoPath: unknown }[],
 };
 
@@ -186,7 +188,7 @@ async function setup() {
         case "git_remote_branches":
           return [];
         case "forge_ci_run_list":
-          return [];
+          return backend.runs();
         case "forge_pr_poll":
           return [];
         default:
@@ -249,6 +251,7 @@ beforeEach(() => {
   h.notif?.setState({ items: [] });
   backend.status = () => statusOf(entries(1));
   backend.forgeStatus = () => ({ provider: "github", login: "me" });
+  backend.runs = () => [];
   backend.calls = [];
 });
 
@@ -299,6 +302,15 @@ describe("HiddenTabWatcher: the count", () => {
       ] as FileEntry[],
       3,
     ],
+    [
+      "a staged deletion beside its untracked copy, and another file",
+      [
+        { path: "a", staged: "deleted", unstaged: null },
+        { path: "a", staged: null, unstaged: "untracked" },
+        { path: "b", staged: null, unstaged: "modified" },
+      ] as FileEntry[],
+      2,
+    ],
     ["99 entries", entries(99), 99],
     ["100 entries", entries(100), 100],
   ])("counts each changed file once: %s", async (_name, list, expected) => {
@@ -326,14 +338,35 @@ describe("HiddenTabWatcher: the count", () => {
 });
 
 describe("HiddenTabWatcher: notifiers", () => {
-  it("polls its folder's run list at 45 s", async () => {
+  it("polls its folder's run list at 45 s while a run is in progress", async () => {
+    // An active run would put the run-age ladder at 8 s.
+    backend.runs = () => [
+      {
+        id: 1,
+        number: 1,
+        displayTitle: "Run 1",
+        status: "in_progress",
+        conclusion: "",
+        workflowName: "CI",
+        headBranch: "feat",
+        event: "push",
+        createdAt: new Date(Date.now()).toISOString(),
+        startedAt: "",
+        updatedAt: "",
+        url: "",
+        headSha: "abc",
+        workflowDatabaseId: 1,
+        actor: null,
+      },
+    ];
     const { ui } = await setup();
     render(ui());
     await advance(1_000);
     expect(callsOf("forge_ci_run_list")).toBe(1);
-    await advance(8_000);
+    // Shortly before and just after the second read is due, 45 s after the first.
+    await advance(43_000);
     expect(callsOf("forge_ci_run_list")).toBe(1);
-    await advance(37_000);
+    await advance(2_000);
     expect(callsOf("forge_ci_run_list")).toBe(2);
   });
 
@@ -366,6 +399,7 @@ describe("HiddenTabWatcher: notifiers", () => {
     expect(watch.watcherCovers(IDENT_ALT, Date.now())).toEqual({
       prSync: true,
       prOpen: false,
+      folder: FOLDER,
     });
     h.automations = {
       schemaVersion: 2,
@@ -379,16 +413,27 @@ describe("HiddenTabWatcher: notifiers", () => {
     expect(watch.watcherCovers(IDENT_ALT, Date.now())).toEqual({
       prSync: true,
       prOpen: true,
+      folder: FOLDER,
     });
   });
 
-  it("a closed tab's coverage ends", async () => {
+  it("an unmounted watcher's coverage ends", async () => {
     const { ui, watch } = await setup();
     const view = render(ui());
     await advance(1_000);
     expect(callsOf("forge_pr_poll")).toBe(1);
     expect(watch.watcherCovers(IDENT, Date.now())).not.toBeNull();
     view.unmount();
+    expect(watch.watcherCovers(IDENT, Date.now())).toBeNull();
+  });
+
+  it("a watcher whose PR poll turns disabled stops covering at once", async () => {
+    const { ui, watch } = await setup();
+    const view = render(ui());
+    await advance(1_000);
+    expect(watch.watcherCovers(IDENT, Date.now())).not.toBeNull();
+    h.forgeReady = false;
+    view.rerender(ui());
     expect(watch.watcherCovers(IDENT, Date.now())).toBeNull();
   });
 

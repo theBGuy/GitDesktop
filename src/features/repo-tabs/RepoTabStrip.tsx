@@ -203,7 +203,9 @@ function TabCell({
   current: boolean;
   busy: boolean;
   missing: boolean;
-  /** The watcher's marks; null on the current tab and a missing one. */
+  /** The watcher's marks; null for a tab with none to show, such as the current
+   *  tab, an opening one, a missing one, one past the cap, or a watched one
+   *  before its watcher's first write. */
   mark: TabMark | null;
   /** Hidden and past the watch cap: described by the strip's shared span. */
   unwatched: boolean;
@@ -226,7 +228,7 @@ function TabCell({
   const count = mark?.count ?? 0;
   const dot =
     mark === null ? null : tabDotText(mark.unread, mark.tasksFinished);
-  // Exactly one description, in this order: the missing folder, past the cap,
+  // At most one description, in this order: the missing folder, past the cap,
   // the marks. The first and last use the cell's own span.
   const ownText = missing ? MISSING_FOLDER : tabMarksText(mark);
   const describedBy = (() => {
@@ -286,7 +288,7 @@ function TabCell({
             {" "}
             <span
               key={view.identity}
-              className="max-w-16 shrink-0 truncate font-normal text-muted-foreground"
+              className="max-w-16 min-w-0 truncate font-normal text-muted-foreground"
               onMouseEnter={clipTitle(view.suffix)}
             >
               {view.suffix}
@@ -428,8 +430,10 @@ function TabRow({
   const current = useCurrentTab();
   const settled = useCurrentTabSettled();
   const marks = useTabMarks();
-  // The watcher host's own latch, so "not watched" agrees with the watcher set
-  // while an open resolves.
+  // The same latch hook as the watcher host (an instance of its own), so "not
+  // watched" agrees with the watcher set while an open resolves, unless this
+  // mounts mid-open: its latch then takes its own first answer while the host's
+  // keeps its earlier set.
   const { watched, excluded } = useLatchedWatchedTabs(
     tabs,
     current?.identity ?? null,
@@ -908,15 +912,16 @@ function TabRow({
             const isCurrent = current?.identity === view.identity;
             const isMissing = missing.has(view.identity);
             const unwatched = isUnwatched(view.identity);
+            const busy = opening?.identity === view.identity;
             return (
               <TabCell
                 key={cellKey(view.identity)}
                 view={view}
                 current={isCurrent}
-                busy={opening?.identity === view.identity}
+                busy={busy}
                 missing={isMissing}
                 mark={
-                  isCurrent || isMissing || unwatched
+                  isCurrent || isMissing || unwatched || busy
                     ? null
                     : (marks.get(normPath(view.identity)) ?? null)
                 }

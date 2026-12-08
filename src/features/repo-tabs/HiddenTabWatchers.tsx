@@ -82,7 +82,12 @@ function answers(
  *  repository, else the tab's main folder while that does, else none. Both reads
  *  re-check every WATCH_IDENTITY_RECHECK_MS, page hidden or not, so a folder that
  *  changed hands stops being read under this tab within one identity memo window
- *  plus one re-check. */
+ *  plus one re-check while re-checks answer. A failing re-check keeps the last
+ *  confirmed answer until the first re-check after the read's grace (two memo
+ *  windows) runs out. A folder whose common git directory is now elsewhere
+ *  answers its re-check with the new one, so the grace only carries a folder
+ *  whose reads fail; a repository replaced in place at the same path keeps the
+ *  identity, which is that directory's path. */
 function TabWatch({
   tab,
   rowPath,
@@ -95,7 +100,8 @@ function TabWatch({
   const hint = useReopenHint(rowPath, repoPath, false);
   const hintPath = hint?.path ?? null;
   // A cached answer naming another repository re-reads on mount: a tab healed
-  // to a new identity mounts here anew, and must not wait out a memo window.
+  // to a new identity mounts here anew, and its re-read skips the query's stale
+  // window (the resolver's memo can still answer it).
   const recheck = (query: { state: { data?: string } }) =>
     query.state.data !== undefined &&
     normPath(query.state.data) !== normPath(tab.identity)
@@ -133,10 +139,12 @@ function TabWatch({
 /**
  * The background watchers of the hidden repository tabs: the first
  * HIDDEN_TAB_WATCH_CAP tabs that aren't the open repository's, in strip order,
- * started one per WATCH_START_STAGGER_MS. Also keeps each tab's dot boundary:
- * set when the tab is first listed, moved to now whenever it stops being
- * current. Mounted at App level, outside every `<Activity>` boundary, since a
- * hidden panel runs no effects. Renders only watchers.
+ * one tab's watch (its folder resolution) admitted per WATCH_START_STAGGER_MS;
+ * tabs admitted earlier whose identity reads settle together start their
+ * watchers together. Also keeps each tab's dot boundary: set when the tab is
+ * first listed, moved to now whenever it stops being current. Mounted at App
+ * level, outside every `<Activity>` boundary, since a hidden panel runs no
+ * effects. Renders only watchers.
  */
 export function HiddenTabWatchers(): ReactNode {
   const tabs = useRepoTabs();

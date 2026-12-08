@@ -19,19 +19,27 @@
 //   `const tabsLoaded = useRepoTabsLoaded();` sits in App's body ahead of it;
 //   `<RepoTabStrip />` is the root column's first child, directly before the
 //   `view === "welcome"` line; `<RepoTabActions />` and `<HiddenTabWatchers />` each
-//   appear once in the file, inside App's body with only the `return (` paren open
-//   around them, so no `{…}` holds either.
+//   appear once in the file, and the only bracket open around each is the `(` of
+//   App's final return: a `return` that starts a statement in App's body itself
+//   (the code before it ends in `;`, `{` or `}`), with its `(` on the same line
+//   and nothing but an optional `;` after the matching `)` before the body
+//   closes. That paren opens with a `<>` fragment, and no JSX element is open
+//   between that fragment and either mount, so no wrapper such as `<Activity>`
+//   holds them.
 // Code is read with comments and string text blanked (ids are read back from the
 // raw text at the same offsets), CRLF folded to LF. Not covered: what the pinned
 // code does once more is written around it (a conjunct that is always false, a
-// `return` that a wrapper drops, a ternary written straight after `return`), and a
-// decoy `useRepoTabsLoaded` defined in App.tsx. Each check fails closed on a shape
-// it can't find, and each has an in-memory mutant below that must turn it red.
+// `return` that a wrapper drops, a ternary written straight after `return`), a
+// decoy `useRepoTabsLoaded` defined in App.tsx, and a mount reached through any
+// other code shape: the pin reads App's text with the repo's masker, not a
+// parser, since the guards job runs installless on node built-ins only. Each
+// check fails closed on a shape it can't find, and each has an in-memory mutant
+// below that must turn it red.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { maskNonCode, matchBrace } from "./lib/ts-mask.mjs";
+import { maskNonCode, matchBrace, tagEnd } from "./lib/ts-mask.mjs";
 
 const PANEL = "src/features/projects/ProjectsBoardPanel.tsx";
 const APP = "src/App.tsx";
@@ -281,6 +289,67 @@ function openAt(masked, body, at) {
   return stack.join("");
 }
 
+/** Offsets of the brackets still open at `at`, counted from the start of `body`. */
+function bracketsOpenAt(masked, body, at) {
+  const open = [];
+  for (let i = body.from; i < at; i++) {
+    const c = masked[i];
+    if (c === "(" || c === "[" || c === "{") open.push(i);
+    else if (c === ")" || c === "]" || c === "}") open.pop();
+  }
+  return open;
+}
+
+/** Whether the only bracket open at `at` is the `(` of the final return in
+ *  `body`: a `return` that starts a statement there (the code before it ends in
+ *  `;`, `{` or `}`, so no `if (…)` or `else` head), with no line break before
+ *  its `(`, since one would end the statement, and only an optional `;` after the
+ *  matching `)` before the body closes. */
+function inBodyReturn(masked, body, at) {
+  const open = bracketsOpenAt(masked, body, at);
+  if (open.length !== 1 || masked[open[0]] !== "(") return false;
+  const head = /(?<![\w$.])return[ \t]*$/.exec(
+    masked.slice(body.from, open[0]),
+  );
+  if (head === null) return false;
+  const before = masked.slice(body.from, body.from + head.index).trimEnd();
+  if (before !== "" && !/[;{}]$/.test(before)) return false;
+  const close = matchBrace(masked, open[0]);
+  return close >= 0 && /^\s*;?\s*$/.test(masked.slice(close + 1, body.to));
+}
+
+/** The JSX elements open at `at`, innermost last (`""` for a fragment), walked
+ *  from the `<>` fragment that must open the tree right after the bracket still
+ *  open at `at`; null when no such fragment encloses `at`. A `{…}` child is
+ *  skipped whole, and `tagEnd` skips any `{…}` inside an opening tag. */
+function elementsOpenAt(masked, body, at) {
+  const brackets = bracketsOpenAt(masked, body, at);
+  if (brackets.length === 0) return null;
+  let i = nextCode(masked, brackets.at(-1) + 1);
+  if (!masked.startsWith("<>", i)) return null;
+  const open = [];
+  for (i += 2; i < at; i++) {
+    const c = masked[i];
+    if (c === "{") {
+      i = matchBrace(masked, i);
+      if (i < 0 || i >= at) return null;
+    } else if (c === "<" && masked[i + 1] === "/") {
+      // An empty stack here is the opening fragment closing before `at`.
+      if (open.length === 0) return null;
+      open.pop();
+      i = masked.indexOf(">", i);
+      if (i < 0 || i >= at) return null;
+    } else if (c === "<") {
+      const end = tagEnd(masked, i);
+      if (end < 0 || end >= at) return null;
+      if (masked[end - 1] !== "/")
+        open.push(/^<\s*([\w.:-]*)/.exec(masked.slice(i, end))[1]);
+      i = end;
+    }
+  }
+  return open;
+}
+
 function appProblems(raw) {
   const { masked, problem } = mask(APP, raw);
   if (problem) return [problem];
@@ -369,6 +438,21 @@ function appProblems(raw) {
         problems.push(
           `${APP}: <${name} /> is not a plain child of App's returned tree`,
         );
+      else if (!inBodyReturn(masked, body, at))
+        problems.push(
+          `${APP}: <${name} /> is not in the tree App's own \`return (\` opens`,
+        );
+      else {
+        const inside = elementsOpenAt(masked, body, at);
+        if (inside === null)
+          problems.push(
+            `${APP}: <${name} /> is not inside a <> fragment that opens App's returned tree`,
+          );
+        else if (inside.length > 0)
+          problems.push(
+            `${APP}: <${name} /> sits inside <${inside.at(-1)}> in App's returned tree`,
+          );
+      }
     }
   }
   return problems;
@@ -389,6 +473,30 @@ test("App wires the tab subscriber, the startup gate, the strip and the actions"
 const mutate = (text, from, to) => {
   assert.equal(text.split(from).length - 1, 1, from);
   return text.split(from).join(to);
+};
+/** The offset of the `return` keyword of the last `return (` in App's body,
+ *  found by position so a mutant never anchors on comment text. */
+function finalReturnAt(text) {
+  const masked = maskNonCode(text, true);
+  const body = fnBody(masked, /\bfunction App\s*\(\s*\)\s*\{/);
+  assert.ok(body !== null, "no readable App body");
+  const code = masked.slice(body.from, body.to);
+  const hits = [...code.matchAll(/\breturn\s*\(/g)];
+  assert.ok(hits.length > 0, "App has no `return (`");
+  return body.from + (hits.at(-1)?.index ?? 0);
+}
+/** `text` with `insert` placed directly before App's final `return`. */
+const beforeFinalReturn = (text, insert) => {
+  const at = finalReturnAt(text);
+  return text.slice(0, at) + insert + text.slice(at);
+};
+/** `text` with `insert` placed directly after the `;` that ends App's final
+ *  return, found from the `)` matching its `(`. */
+const afterFinalReturn = (text, insert) => {
+  const masked = maskNonCode(text, true);
+  const close = matchBrace(masked, masked.indexOf("(", finalReturnAt(text)));
+  assert.ok(close >= 0 && masked[close + 1] === ";", "no `);` ends the return");
+  return text.slice(0, close + 2) + insert + text.slice(close + 2);
 };
 const expectRed = (check, cases) => {
   for (const [name, mutant, expected] of cases) {
@@ -601,6 +709,62 @@ test("each App wiring loss fails the pin", () => {
         "      {false && (\n        <HiddenTabWatchers />\n      )}\n",
       ),
       /<HiddenTabWatchers \/> is not a plain child of App's returned tree/,
+    ],
+    [
+      "the actions inside an element",
+      mutate(
+        app,
+        ACTIONS,
+        '      <Activity mode="hidden">\n        <RepoTabActions />\n      </Activity>\n',
+      ),
+      /<RepoTabActions \/> sits inside <Activity> in App's returned tree/,
+    ],
+    [
+      "the watchers inside an element with a braced attribute",
+      mutate(
+        app,
+        WATCHERS,
+        '      <Activity mode={hidden ? "hidden" : "visible"}>\n        <HiddenTabWatchers />\n      </Activity>\n',
+      ),
+      /<HiddenTabWatchers \/> sits inside <Activity> in App's returned tree/,
+    ],
+    [
+      "the watchers in a const the tree renders under a hidden Activity",
+      beforeFinalReturn(
+        mutate(
+          app,
+          WATCHERS,
+          '      <Activity mode="hidden">{background}</Activity>\n',
+        ),
+        "const background = (\n    <>\n      <HiddenTabWatchers />\n    </>\n  );\n  ",
+      ),
+      /<HiddenTabWatchers \/> is not in the tree App's own `return \(` opens/,
+    ],
+    [
+      "the watchers in an unbraced if's return before the final one",
+      beforeFinalReturn(
+        mutate(app, WATCHERS, ""),
+        'if (view === "welcome") return (\n    <>\n      <HiddenTabWatchers />\n    </>\n  );\n  ',
+      ),
+      /<HiddenTabWatchers \/> is not in the tree App's own `return \(` opens/,
+    ],
+    [
+      "an if head on the final return",
+      beforeFinalReturn(app, 'if (view !== "settings") '),
+      /<HiddenTabWatchers \/> is not in the tree App's own `return \(` opens/,
+    ],
+    [
+      "a statement after the final return",
+      afterFinalReturn(app, "\n  void 0;"),
+      /<HiddenTabWatchers \/> is not in the tree App's own `return \(` opens/,
+    ],
+    [
+      "a line break between the final return and its paren",
+      (() => {
+        const at = finalReturnAt(app);
+        return `${app.slice(0, at)}return\n  ${app.slice(at + "return ".length)}`;
+      })(),
+      /<HiddenTabWatchers \/> is not in the tree App's own `return \(` opens/,
     ],
   ]);
 });

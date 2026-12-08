@@ -34,7 +34,9 @@ const FORGE_STATUS_RETRY_MS = 60_000;
 // Module-level, so the narrowed result keeps its reference between polls.
 function countAndHead(s: RepoStatus) {
   return {
-    count: s.entries.length,
+    // A path listed twice (a staged deletion beside its untracked copy) is one
+    // changed file.
+    count: new Set(s.entries.map((entry) => entry.path)).size,
     branch: s.branch.name,
     upstream: Boolean(s.branch.upstream),
   };
@@ -80,13 +82,17 @@ export function HiddenTabWatcher({
   });
 
   const { polledAt, hasPrSync, hasPrOpen } = usePrNotifications(folder);
+  // A disabled poll (polledAt 0) proves nothing, so its coverage ends at once.
   useEffect(() => {
     if (polledAt > 0)
-      noteWatcherPoll(identity, polledAt, {
-        prSync: hasPrSync,
-        prOpen: hasPrOpen,
-      });
-  }, [identity, polledAt, hasPrSync, hasPrOpen]);
+      noteWatcherPoll(
+        identity,
+        polledAt,
+        { prSync: hasPrSync, prOpen: hasPrOpen },
+        folder,
+      );
+    else dropWatcher(identity);
+  }, [identity, polledAt, hasPrSync, hasPrOpen, folder]);
   useEffect(() => () => dropWatcher(identity), [identity]);
 
   useQuery({

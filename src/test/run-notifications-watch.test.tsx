@@ -273,6 +273,17 @@ describe("useRunNotifications without a watch", () => {
     expect(count("git_remote_branches")).toBe(1);
     expect(count("forge_ci_run_list")).toBe(1);
   });
+
+  it("reads no remote branch list for a branch with an upstream", async () => {
+    backend.status = () => statusOf("feat", "origin/feat");
+    backend.remoteBranches = () => [{ name: "feat" }];
+    renderHook(() => useRunNotifications(FOLDER), {
+      wrapper: wrapperFor(newClient()),
+    });
+    await advance(1_000);
+    expect(count("git_remote_branches")).toBe(0);
+    expect(count("forge_ci_run_list")).toBe(1);
+  });
 });
 
 describe("usePrNotifications' return", () => {

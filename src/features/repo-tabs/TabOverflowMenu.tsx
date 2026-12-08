@@ -40,7 +40,8 @@ function OverflowItem({
   view: TabView;
   busy: boolean;
   missing: boolean;
-  /** The watcher's marks; null on a missing or past-cap row. */
+  /** The watcher's marks; null for a row with none to show, such as an opening,
+   *  missing or past-cap one, or a watched one before its watcher's first write. */
   mark: TabMark | null;
   /** Past the watch cap: described by the menu's shared span. */
   unwatched: boolean;
@@ -55,8 +56,8 @@ function OverflowItem({
   const count = mark?.count ?? 0;
   const dot =
     mark === null ? null : tabDotText(mark.unread, mark.tasksFinished);
-  // The strip cell's one-of rule: the missing folder, past the cap, the marks.
-  // The first and last use the row's own span.
+  // At most one description, in the strip cell's order: the missing folder,
+  // past the cap, the marks. The first and last use the row's own span.
   const ownText = missing ? MISSING_FOLDER : tabMarksText(mark);
   const describedBy = (() => {
     switch (true) {
@@ -186,14 +187,15 @@ export function TabOverflowMenu({
         {views.map((view) => {
           const isMissing = missing.has(view.identity);
           const isUnwatched = !isMissing && unwatched.has(view.identity);
+          const busy = openingId === view.identity;
           return (
             <OverflowItem
               key={view.identity}
               view={view}
-              busy={openingId === view.identity}
+              busy={busy}
               missing={isMissing}
               mark={
-                isMissing || isUnwatched
+                isMissing || isUnwatched || busy
                   ? null
                   : (marks.get(view.identity) ?? null)
               }

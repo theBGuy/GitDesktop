@@ -62,6 +62,19 @@ const BOTH: AutomationsConfigV2["repos"][string] = {
   lifecycles: { "pr-sync": ON, "pr-open": ON },
 };
 const ALL: WatchRules = { prSync: true, prOpen: true };
+/** An override cell that differs from the global `{ actions: ON }`. */
+const SECURITY = {
+  general: { enabled: false },
+  security: { enabled: true },
+};
+const GENERAL = {
+  general: { enabled: true },
+  security: { enabled: false },
+};
+const BOTH_MODES = {
+  general: { enabled: true },
+  security: { enabled: true },
+};
 
 const openPr: PrPollInfo = {
   number: 7,
@@ -149,6 +162,7 @@ afterEach(() => __resetWatchForTests());
 describe("background PR sync beside hidden-tab watchers", () => {
   it("a covered repository is skipped", async () => {
     identities.set("C:\\Repos\\Demo", "C:\\Repos\\Demo\\.git");
+    identities.set("C:\\Repos\\Demo-wt", "C:\\Repos\\Demo\\.git");
     identities.set("/other", "/other/.git");
     recents("C:\\Repos\\Demo", "/other");
     automations({
@@ -156,8 +170,14 @@ describe("background PR sync beside hidden-tab watchers", () => {
       lifecycles: {},
       repos: { "C:\\Repos\\Demo\\.git": BOTH, "/other/.git": BOTH },
     });
-    // The watcher keys its poll under another spelling of the same identity.
-    noteWatcherPoll("c:/repos/demo/.git", Date.now() - 1_000, ALL);
+    // The watcher keys its poll under another spelling of the same identity and
+    // reads a linked worktree; the identity-keyed entry is the row's own.
+    noteWatcherPoll(
+      "c:/repos/demo/.git",
+      Date.now() - 1_000,
+      ALL,
+      "C:\\Repos\\Demo-wt",
+    );
 
     await tick();
 
@@ -180,7 +200,7 @@ describe("background PR sync beside hidden-tab watchers", () => {
       lifecycles: {},
       repos: { "/demo/.git": BOTH },
     });
-    noteWatcherPoll("/demo/.git", Date.now() - 129_000, ALL);
+    noteWatcherPoll("/demo/.git", Date.now() - 129_000, ALL, "/demo");
 
     await tick();
 
@@ -194,12 +214,12 @@ describe("background PR sync beside hidden-tab watchers", () => {
     ["never polled", () => undefined],
     [
       "polled 131 s ago",
-      () => noteWatcherPoll("/demo/.git", Date.now() - 131_000, ALL),
+      () => noteWatcherPoll("/demo/.git", Date.now() - 131_000, ALL, "/demo"),
     ],
     [
       "dropped",
       () => {
-        noteWatcherPoll("/demo/.git", Date.now() - 1_000, ALL);
+        noteWatcherPoll("/demo/.git", Date.now() - 1_000, ALL, "/demo");
         dropWatcher("/demo/.git");
       },
     ],
@@ -230,9 +250,9 @@ describe("background PR sync beside hidden-tab watchers", () => {
     );
   });
 
-  it("a pr-sync rule only sync finds still fires", async () => {
-    // A legacy pr-sync rule keyed by the main folder's raw path: the watcher,
-    // reading a linked worktree, finds only the global pr-open rule.
+  it("on the row's own entry, a pr-sync rule the watcher's lookup missed still fires", async () => {
+    // The watcher reads the main folder, whose legacy path-keyed entry is the
+    // row's own, but its lookup (an older config read) found only pr-open.
     identities.set("/main", "/main/.git");
     recents("/main");
     automations({
@@ -240,10 +260,12 @@ describe("background PR sync beside hidden-tab watchers", () => {
       lifecycles: { "pr-open": { actions: ON } },
       repos: { "/main": { lifecycles: { "pr-sync": ON } } },
     });
-    noteWatcherPoll("/main/.git", Date.now() - 1_000, {
-      prSync: false,
-      prOpen: true,
-    });
+    noteWatcherPoll(
+      "/main/.git",
+      Date.now() - 1_000,
+      { prSync: false, prOpen: true },
+      "/main",
+    );
 
     await tick();
 
@@ -264,16 +286,139 @@ describe("background PR sync beside hidden-tab watchers", () => {
       lifecycles: { "pr-sync": { actions: ON } },
       repos: { "/main": { lifecycles: { "pr-open": ON } } },
     });
-    noteWatcherPoll("/main/.git", Date.now() - 1_000, {
-      prSync: true,
-      prOpen: false,
-    });
+    noteWatcherPoll(
+      "/main/.git",
+      Date.now() - 1_000,
+      { prSync: true, prOpen: false },
+      "/main",
+    );
 
     await tick();
 
     expect(polledPaths()).toEqual(["/main"]);
     expect(maybeCatchUpMissedOpen).toHaveBeenCalledTimes(1);
     expect(maybeFireSync).not.toHaveBeenCalled();
+  });
+
+  it("a watcher on the row's own legacy entry masks the row", async () => {
+    identities.set("/main", "/main/.git");
+    recents("/main");
+    automations({ schemaVersion: 2, lifecycles: {}, repos: { "/main": BOTH } });
+    noteWatcherPoll("/main/.git", Date.now() - 1_000, ALL, "/main");
+
+    await tick();
+
+    expect(forgeBackgroundStatuses).not.toHaveBeenCalled();
+    expect(forgePrPoll).not.toHaveBeenCalled();
+    expect(maybeFireSync).not.toHaveBeenCalled();
+    expect(maybeCatchUpMissedOpen).not.toHaveBeenCalled();
+  });
+
+  it("a watcher whose folder resolves to another entry leaves the row both lifecycles", async () => {
+    // The main folder's legacy override differs from the global rules; the
+    // watcher reads a linked worktree, which resolves to no entry at all.
+    identities.set("/main", "/main/.git");
+    identities.set("/main-wt", "/main/.git");
+    recents("/main");
+    automations({
+      schemaVersion: 2,
+      lifecycles: { "pr-sync": { actions: ON }, "pr-open": { actions: ON } },
+      repos: {
+        "/main": { lifecycles: { "pr-sync": SECURITY, "pr-open": SECURITY } },
+      },
+    });
+    noteWatcherPoll("/main/.git", Date.now() - 1_000, ALL, "/main-wt");
+
+    await tick();
+
+    expect(batchPaths()).toEqual(["/main"]);
+    expect(polledPaths()).toEqual(["/main"]);
+    expect(maybeFireSync).toHaveBeenCalledTimes(1);
+    expect(maybeFireSync).toHaveBeenCalledWith(
+      expect.objectContaining({ repoPath: "/main", ref: "7" }),
+    );
+    expect(maybeCatchUpMissedOpen).toHaveBeenCalledTimes(1);
+    expect(maybeCatchUpMissedOpen).toHaveBeenCalledWith(
+      "/main",
+      [expect.objectContaining({ ref: "7" })],
+      "me",
+      false,
+    );
+  });
+
+  it("a worktree with a legacy override of its own leaves the row both lifecycles", async () => {
+    // Both folders resolve one identity that keys nothing; each carries a
+    // different legacy override, and the global rules differ from both.
+    identities.set("/main", "/main/.git");
+    identities.set("/main-wt", "/main/.git");
+    recents("/main");
+    automations({
+      schemaVersion: 2,
+      lifecycles: {
+        "pr-sync": { actions: BOTH_MODES },
+        "pr-open": { actions: BOTH_MODES },
+      },
+      repos: {
+        "/main": { lifecycles: { "pr-sync": SECURITY, "pr-open": SECURITY } },
+        "/main-wt": { lifecycles: { "pr-sync": GENERAL, "pr-open": GENERAL } },
+      },
+    });
+    noteWatcherPoll("/main/.git", Date.now() - 1_000, ALL, "/main-wt");
+
+    await tick();
+
+    expect(batchPaths()).toEqual(["/main"]);
+    expect(polledPaths()).toEqual(["/main"]);
+    expect(maybeFireSync).toHaveBeenCalledTimes(1);
+    expect(maybeFireSync).toHaveBeenCalledWith(
+      expect.objectContaining({ repoPath: "/main", ref: "7" }),
+    );
+    expect(maybeCatchUpMissedOpen).toHaveBeenCalledTimes(1);
+    expect(maybeCatchUpMissedOpen).toHaveBeenCalledWith(
+      "/main",
+      [expect.objectContaining({ ref: "7" })],
+      "me",
+      false,
+    );
+  });
+
+  it("a worktree whose identity git spells differently leaves the row both lifecycles", async () => {
+    // The row's override is keyed under the main folder's spelling of the
+    // identity; the worktree resolves another spelling, which keys nothing.
+    identities.set("C:\\Repos\\Demo", "C:\\Repos\\Demo\\.git");
+    identities.set("C:\\Repos\\Demo-wt", "c:/repos/demo/.git");
+    recents("C:\\Repos\\Demo");
+    automations({
+      schemaVersion: 2,
+      lifecycles: { "pr-sync": { actions: ON }, "pr-open": { actions: ON } },
+      repos: {
+        "C:\\Repos\\Demo\\.git": {
+          lifecycles: { "pr-sync": SECURITY, "pr-open": SECURITY },
+        },
+      },
+    });
+    noteWatcherPoll(
+      "c:/repos/demo/.git",
+      Date.now() - 1_000,
+      ALL,
+      "C:\\Repos\\Demo-wt",
+    );
+
+    await tick();
+
+    expect(batchPaths()).toEqual(["C:\\Repos\\Demo"]);
+    expect(polledPaths()).toEqual(["C:\\Repos\\Demo"]);
+    expect(maybeFireSync).toHaveBeenCalledTimes(1);
+    expect(maybeFireSync).toHaveBeenCalledWith(
+      expect.objectContaining({ repoPath: "C:\\Repos\\Demo", ref: "7" }),
+    );
+    expect(maybeCatchUpMissedOpen).toHaveBeenCalledTimes(1);
+    expect(maybeCatchUpMissedOpen).toHaveBeenCalledWith(
+      "C:\\Repos\\Demo",
+      [expect.objectContaining({ ref: "7" })],
+      "me",
+      false,
+    );
   });
 
   it("the open repository and its worktree stay skipped", async () => {

@@ -22,6 +22,8 @@ import {
 } from "@/features/repo-tabs/tab-marks";
 import type { TabMark } from "@/features/repo-tabs/tab-model";
 import {
+  beginOpening,
+  clearOpening,
   clearTabOpenState,
   markMissing,
 } from "@/features/repo-tabs/tab-open-state";
@@ -132,8 +134,9 @@ beforeEach(() => {
   useUiStore.setState({ repoPath: null, repoName: null, view: "repo" });
 });
 
+// The strip is still mounted here, and the reset notifies its marks subscriber.
 afterEach(() => {
-  __resetTabMarksForTests();
+  act(() => __resetTabMarksForTests());
 });
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
@@ -177,6 +180,18 @@ const dotOf = (key: string) =>
 
 function seed(tab: RepoTabEntry, mark: TabMark) {
   act(() => setTabMark(tab.identity, () => true, mark));
+}
+
+/** Starts a pick of `tab` that stands until cleared; returns its token. */
+function opening(tab: RepoTabEntry): object {
+  let token: object = {};
+  act(() => {
+    token = beginOpening(tab.identity, () => true, {
+      path: tab.path,
+      preferMain: false,
+    });
+  });
+  return token;
 }
 
 describe("a watched hidden tab's marks", () => {
@@ -265,6 +280,39 @@ describe("a watched hidden tab's marks", () => {
     expect(item(B.identity)).not.toHaveAttribute("title");
   });
 
+  it("a tab whose open is in flight hides its marks until the open fails or is retired", () => {
+    const C = tabAt(3);
+    h.tabs = [A, B, C];
+    renderStrip();
+    seed(B, MARK);
+    const token = opening(B);
+    expect(countText(B.identity)).toBeNull();
+    expect(dotOf(B.identity)).toBeNull();
+    expect(item(B.identity)).not.toHaveAttribute("aria-describedby");
+    // The open fails: its slot clears and the marks come back.
+    act(() => clearOpening(token));
+    expect(countText(B.identity)).toBe("3");
+    expect(description(B.identity)).toBe(
+      "3 changed files, 1 unread notification",
+    );
+    // A newer pick of another tab retires this one's.
+    opening(B);
+    expect(countText(B.identity)).toBeNull();
+    opening(C);
+    expect(countText(B.identity)).toBe("3");
+    expect(dotOf(B.identity)).not.toBeNull();
+  });
+
+  it("an opening tab whose folder is missing keeps the missing description", () => {
+    h.tabs = [A, B];
+    markMissing(B.identity, B.path, () => true);
+    renderStrip();
+    seed(B, MARK);
+    opening(B);
+    expect(countText(B.identity)).toBeNull();
+    expect(description(B.identity)).toBe(MISSING_FOLDER);
+  });
+
   it("the provisional slot shows no marks", () => {
     h.tabs = [A, B];
     useUiStore.setState({ repoPath: UNTABBED, repoName: "untabbed" });
@@ -314,6 +362,17 @@ describe("past the cap", () => {
     for (const tab of h.tabs.slice(0, 9))
       expect(item(tab.identity)).not.toHaveAttribute("title");
     expect(item(ninth.identity)).not.toHaveAttribute("aria-describedby");
+  });
+
+  it("an opening past-cap tab keeps the not-watched description", () => {
+    h.tabs = tabs(10);
+    renderStrip();
+    const tenth = h.tabs[9] as RepoTabEntry;
+    seed(tenth, MARK);
+    opening(tenth);
+    expect(countText(tenth.identity)).toBeNull();
+    expect(description(tenth.identity)).toBe(NOT_WATCHED);
+    expect(item(tenth.identity)).toHaveAttribute("title", NOT_WATCHED);
   });
 
   it("every past-cap tab references one shared span outside every cell", () => {

@@ -38,10 +38,12 @@ import { COLD_START_AUTOMATIONS_OFF } from "@/lib/test-mode";
  * notifications this hook deliberately omits).
  *
  * Hidden-tab hand-off: a repo whose hidden-tab watcher's PR poll answered within
- * `WATCH_COVER_MS` keeps here only the actions whose rule the watcher's own lookup
- * did not find (a legacy path-keyed rule under the main folder while the watcher
- * reads a worktree), so no action runs on both paths and none is dropped. A row
- * the watcher covers entirely is neither polled nor sent to the readiness batch.
+ * `WATCH_COVER_MS` stands down here only when the watcher's folder, looked up as
+ * the watcher looks it up, resolves to the row's own automations entry, and then
+ * keeps only the lifecycles the watcher's lookup did not find; a watcher whose
+ * folder resolves to another entry (a worktree beside a legacy path-keyed rule)
+ * leaves the row both lifecycles. A row the watcher covers entirely is neither
+ * polled nor sent to the readiness batch.
  *
  * Double-fire safety: even on an overlap tick (a repo switch mid-poll, where a
  * repo is briefly seen by both pollers), `maybeFireSync`'s shared module-level
@@ -103,7 +105,12 @@ export function useBackgroundPrSync(): void {
           // path (usePrNotifications already polls that identity).
           if (identity === activeIdentity) continue;
           const cover = watcherCovers(identity, now);
-          if (cover) {
+          // A watcher on another entry runs that entry's actions, not this row's.
+          // Its folder resolves its own identity, which git may spell differently.
+          if (
+            cover &&
+            (await repoAutomationsFor(config, cover.folder)) === entry
+          ) {
             hasPrSync = hasPrSync && !cover.prSync;
             hasPrOpen = hasPrOpen && !cover.prOpen;
             if (!hasPrSync && !hasPrOpen) continue;

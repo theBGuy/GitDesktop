@@ -64,8 +64,8 @@ instead, see [Development](#development).
   (`⌘`+`⌥` on macOS), and use **Open in new tab** on a repository, or on a
   My work row, a board card or a notification that opens one, to keep the
   repository you're on as a tab. While the app stays open, each tab comes
-  back to where you left it, and a tab you aren't on shows how many files
-  changed there and a dot when something new arrives.
+  back to where you left it, and the first eight tabs you aren't on show
+  how many files changed there and a dot when something new arrives.
 - **A [GitHub Actions cockpit](#github-actions)**: runs you can filter by
   workflow, event, status, branch, or actor; their jobs and steps; re-run /
   cancel / dispatch (from the run or a right-click on its row); failed-step
@@ -140,11 +140,11 @@ publish to GitHub, GitLab, or Bitbucket, and fork.
   **Close other repository tabs**, **Move repository tab left** and
   **Move repository tab right**. A tab you aren't on shows how many files
   have changed in its repository and a dot for an unread notification or a
-  task that finished there since you last had it open, and that
-  repository's pull request and CI notifications keep arriving; the first
-  eight such tabs are watched, and folded tabs show the same marks in the
-  **more** menu. A tab whose folder has gone missing says so and stays
-  until you close it.
+  task that finished there since you last left it (or, for a tab you haven't
+  been on yet, since it appeared), and that repository's pull request and CI
+  notifications keep arriving; the first eight such tabs are watched, and
+  folded tabs show the same marks in the **more** menu. A tab whose folder
+  has gone missing says so and stays until you close it.
 - **Locate a moved repository**: when a repo's folder moves on disk, point
   GitDesktop at its new home from the "no longer a git repository" notice.
   The entry keeps its alias and badges, and its local PRs, issues, review
@@ -1534,17 +1534,17 @@ review via its subscription login. The full list is under
   folder of its own), and shows in the **Activity** bell's **In progress**
   list with **Stop**; a click opens its folder on the **Tasks** tab
   (**Open in new tab** on its right-click menu, or a middle-click, opens
-  it in its repository's tab, adding that tab if it has none), and a
-  run that finished while you were elsewhere stays listed until you see it
-  or dismiss it, with a check and their count on the bell. Quitting from
-  GitDesktop (its menu or Cmd+Q on macOS, the tray, or the window's close
-  button with the tray option off) or
-  installing an update **asks first** while a task runs; quitting from the
-  macOS Dock or logging out stops running tasks without asking, and
-  removing or renaming a worktree, moving a repository folder to the trash,
-  or removing a submodule stops a task running inside it first and names it
-  in the dialog. When git is certain to refuse a removal (such as
-  uncommitted changes, a lock or a submodule inside), the task keeps
+  it in its repository's tab, adding that tab if it has none), and runs that
+  finished while you were elsewhere stay listed until you see or dismiss
+  them (a new run in the same folder takes its row), and the Activity bell
+  shows a check with the number of those runs. Quitting from GitDesktop (its
+  menu or Cmd+Q on macOS, the tray, or the window's close button with the
+  tray option off) or installing an update **asks first** while a task runs;
+  quitting from the macOS Dock or logging out stops running tasks without
+  asking, and removing or renaming a worktree, moving a repository folder to
+  the trash, or removing a submodule stops a task running inside it first
+  and names it in the dialog. When git is certain to refuse a removal (such
+  as uncommitted changes, a lock or a submodule inside), the task keeps
   running; when the app can't tell, it stops the task first. A forced
   remove, where the dialog offers one, stops it first too. If a task can't
   be stopped, the folder stays as it is and the app says why. Pick the

@@ -89,7 +89,7 @@ describe("tab marks", () => {
     expect(view.result.current.get("c:/repos/alpha/.git")).toEqual(MARK);
   });
 
-  it("an unchanged write publishes nothing", async () => {
+  it("an unchanged write keeps the snapshot's identity, so nothing re-renders", async () => {
     const { marks } = await setup();
     const view = renderHook(() => marks.useTabMarks());
     act(() => marks.setTabMark(A.identity, yes, MARK));
@@ -173,7 +173,7 @@ describe("tab boundaries", () => {
     expect(marks.getTabBoundary("C:/Repos/Alpha/.git")?.at).toBe(30);
   });
 
-  it("an unchanged move publishes nothing", async () => {
+  it("an unchanged move keeps the boundary's identity, so nothing re-renders", async () => {
     const { marks } = await setup();
     marks.moveTabBoundary(A.identity, { at: 30, ackedRuns: new Set([2]) });
     const view = renderHook(() => marks.useTabBoundary(A.identity));
