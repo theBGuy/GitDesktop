@@ -48,7 +48,10 @@ vi.mock("@/lib/git/queries", async (importOriginal) => {
         gitDirBytes: 8192,
         firstCommitDate: null,
         lastCommitDate: null,
-        languages: [{ name: "TypeScript", files: 40, lines: 900, bytes: 4096 }],
+        // Above 1,000 so the cells show fmt()'s grouping, not raw numbers.
+        languages: [
+          { name: "TypeScript", files: 1_024, lines: 12_345, bytes: 4096 },
+        ],
       }),
     useRepoStatus: () => read({ branch: { name: "feat/x" } }),
     useDefaultBranch: () => read("master"),
@@ -189,7 +192,7 @@ describe("Insights accessible names", () => {
       within(row)
         .getAllByRole("cell")
         .map((c) => c.textContent),
-    ).toEqual(["100.0%", (900).toLocaleString(), (40).toLocaleString()]);
+    ).toEqual(["100.0%", (12_345).toLocaleString(), (1_024).toLocaleString()]);
   });
 
   it.each([
