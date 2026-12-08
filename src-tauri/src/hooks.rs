@@ -1010,7 +1010,7 @@ const LINKED_HOOK_READ_CAP: u64 = 64 * 1024;
 /// longer than `cap` bytes is None too, and the read stops one byte past it, so a file
 /// growing under the handle stays bounded. Unix opens with `O_NONBLOCK`, because a
 /// FIFO's open otherwise waits for a writer (it doesn't change regular-file reads).
-fn read_if_regular(path: &Path, cap: Option<u64>) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_if_regular(path: &Path, cap: Option<u64>) -> std::io::Result<Option<Vec<u8>>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
