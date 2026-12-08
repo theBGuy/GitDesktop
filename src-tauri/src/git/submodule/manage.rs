@@ -244,15 +244,18 @@ pub(crate) async fn git_submodule_remove_core(
     };
     // Read before deinit clears the folder, `.git` included: a retry finds nothing there.
     // Only from a folder that resolved or that git couldn't read: one replaced by a link
-    // would name the link target's data.
+    // would name the link target's data. The read's path lookups and record reads run off
+    // the async task; a task that fails leaves no known place, as a failed read does.
     let read_home = delete_module_data && linked_removal.is_none();
-    let home = match child.as_ref() {
-        Some(child) if read_home => data_home(&worktree, Some(child), None),
-        None if read_home && unreadable => {
-            let parent = parent_common_dir(&repo_path).await;
-            data_home(&worktree, None, parent.as_deref())
-        }
+    let parent = match child {
+        None if read_home && unreadable => parent_common_dir(&repo_path).await,
         _ => None,
+    };
+    let home = if read_home && (child.is_some() || unreadable) {
+        let read = move || data_home(&worktree, child.as_ref(), parent.as_deref());
+        tokio::task::spawn_blocking(read).await.ok().flatten()
+    } else {
+        None
     };
 
     // deinit before `git rm`, or `submodule.<name>.*` is orphaned in `.git/config`.
@@ -1904,10 +1907,12 @@ mod tests {
     /// A submodule with its own `.git` directory, named in bytes that aren't UTF-8: deinit
     /// absorbs the repository into `modules/<those bytes>`, which the lossy name can't
     /// spell, so the `.git` directory's absence afterwards is no sign of deletion and Remove
-    /// can't tell.
-    #[cfg(unix)]
+    /// can't tell. Linux only: macOS's file system refuses such a name, so git's absorb
+    /// there fails with "Illegal byte sequence" (measured on CI's macos-26 leg).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn remove_cant_tell_where_git_absorbed_a_repo_under_a_name_that_isnt_utf8() {
+        use crate::git::runner::TestGitEnv;
         use std::os::unix::ffi::OsStrExt;
         let (dir, host, dep) = host_with_submodule("rm-non-utf8-name").await;
         let folder = Path::new(&host).join("libs/odd");
@@ -1915,6 +1920,7 @@ mod tests {
         git(&root, &["clone", "-q", &dep, &folder.to_string_lossy()]).await;
         let name = std::ffi::OsStr::from_bytes(b"dep\xff");
         let added = tokio::process::Command::new("git")
+            .test_git_env()
             .current_dir(&host)
             .args(["submodule", "add", "-q", "--name"])
             .arg(name)
