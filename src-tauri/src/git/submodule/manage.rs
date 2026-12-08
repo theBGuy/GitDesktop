@@ -122,10 +122,11 @@ fn inferred_added_path(
 /// the module repo may be another checkout's. Otherwise the module dir for its name is
 /// deleted only when exactly one `.gitmodules` section names the submodule and the dir,
 /// read before deinit, proves this submodule's repository (`module_dir_proof`), and then
-/// only while no worktree is registered anywhere in it. A module dir that is absent or not
-/// proved stays, and the data counts as deleted only when the folder's `.git`, read first,
-/// placed it there or verifiably elsewhere and nothing is left; otherwise the outcome names
-/// where it may still be, or says that Remove can't tell.
+/// only while no worktree is registered anywhere in it and no other repository is stored
+/// inside it (`why_kept_inside`), since the delete would take either with it. A module dir
+/// that is absent or not proved stays, and the data counts as deleted only when the
+/// folder's `.git`, read first, placed it there or verifiably elsewhere and nothing is left;
+/// otherwise the outcome names where it may still be, or says that Remove can't tell.
 #[tauri::command]
 pub async fn git_submodule_remove(
     state: State<'_, AppState>,
@@ -303,7 +304,7 @@ pub(crate) async fn git_submodule_remove_core(
     let proof = match name.as_deref() {
         Some(name) if read_home && !delete_embedded_repo && !name.contains(LOSSY) => {
             let others = sections.into_keys().filter(|other| other != name).collect();
-            Some(prove_module_data(&repo_path, name, others, folder).await)
+            prove_module_data(&repo_path, name, others, folder).await
         }
         _ => None,
     };
@@ -393,11 +394,12 @@ pub(crate) async fn git_submodule_remove_core(
                 None => outcome.module_data_deleted = true,
                 why => outcome.module_data_error = why,
             },
-            // A worktree registered anywhere in what the delete removes reads from it, so the
-            // data stays. This also covers a retried linked removal: once git deleted that
-            // worktree, nothing marks the folder linked, and the module repo may be shared.
+            // A worktree registered anywhere in what the delete removes reads from it, and a
+            // repository stored inside it would go with it, so either keeps the data. This also
+            // covers a retried linked removal: once git deleted that worktree, nothing marks
+            // the folder linked, and the module repo may be shared.
             Some(Ok((_, Some(own)))) => {
-                let delete = move || match walk_verdict(worktrees_registered(&own)) {
+                let delete = move || match walk_verdict(why_kept_inside(&own)) {
                     Some(why) => Err(why),
                     None => std::fs::remove_dir_all(&own).map_err(|e| e.to_string()),
                 };
@@ -436,28 +438,31 @@ const NESTED_SHARED_MODULE_DATA: &str =
 /// Whether the module data for `name` is this submodule's to delete, proved before deinit
 /// from git's own records by [`module_dir_proof`]: `(dir, Some(its canonical path))` when it
 /// is, `(dir, None)` when it is absent or not this submodule's, Err(why) when a lookup or
-/// read failed. `others` names every other valid `.gitmodules` section, `folder` the
-/// submodule's own.
+/// read failed. `None` when the git dir has no exact spelling, so no dir is proved or named.
+/// `others` names every other valid `.gitmodules` section, `folder` the submodule's own.
 async fn prove_module_data(
     repo_path: &str,
     name: &str,
     others: Vec<String>,
     folder: PathBuf,
-) -> Result<(PathBuf, Option<PathBuf>), String> {
-    let dir = module_data_dir(repo_path, name)
-        .await
-        .map_err(|e| e.to_string())?;
+) -> Option<Result<(PathBuf, Option<PathBuf>), String>> {
+    let dir = match module_data_dir(repo_path, name).await {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return None,
+        Err(e) => return Some(Err(e.to_string())),
+    };
     // Read before deinit unsets it. `dir` is built from strings, so its spelling is exact.
-    let worktree = child_repo::configured_worktree(repo_path, &dir)
-        .await
-        .map_err(|e| e.to_string())?;
+    let worktree = match child_repo::configured_worktree(repo_path, &dir).await {
+        Ok(worktree) => worktree,
+        Err(e) => return Some(Err(e.to_string())),
+    };
     let (checked, name) = (dir.clone(), name.to_string());
-    let prove = move || module_dir_proof(&checked, &name, &others, worktree.as_deref(), &folder);
-    match tokio::task::spawn_blocking(prove).await {
+    let prove = move || module_dir_proof(&checked, &name, &others, &worktree, &folder);
+    Some(match tokio::task::spawn_blocking(prove).await {
         Ok(Ok(own)) => Ok((dir, own)),
         Ok(Err(e)) => Err(e.to_string()),
         Err(e) => Err(e.to_string()),
-    }
+    })
 }
 
 /// The module dir `dir` for `name`, canonical, when every part of the ownership proof holds;
@@ -470,13 +475,17 @@ async fn prove_module_data(
 ///   ([`inside_a_git_dir`]), and no other section's module dir that exists resolves to
 ///   `dir`, into it, or to a directory between `modules` and it;
 /// - repository: [`is_git_dir`]; git keeps a submodule's repository nowhere else;
-/// - checkout: its `core.worktree`, read as `worktree`, is unset or resolves from `dir`, as
-///   git resolves it, to `folder`, each side as far as it exists.
+/// - checkout: each `core.worktree` git could apply, read as `worktrees`
+///   ([`child_repo::configured_worktree`]), resolves from `dir`, as git resolves it, to
+///   `folder`, each side as far as it exists; none set passes. Git applies at most one, and
+///   which depends on the format version, so every one must name the folder;
+/// - the folder's own: `folder` names no other repository ([`folder_reads_from`]), so the
+///   data of a checkout that reads elsewhere never takes this dir's place.
 fn module_dir_proof(
     dir: &Path,
     name: &str,
     others: &[String],
-    worktree: Option<&str>,
+    worktrees: &[String],
     folder: &Path,
 ) -> std::io::Result<Option<PathBuf>> {
     match std::fs::symlink_metadata(dir) {
@@ -516,7 +525,7 @@ fn module_dir_proof(
     if !is_git_dir(&own)? {
         return Ok(None);
     }
-    if let Some(set) = worktree {
+    for set in worktrees {
         if set.contains(LOSSY) {
             return Ok(None);
         }
@@ -526,7 +535,42 @@ fn module_dir_proof(
             return Ok(None);
         }
     }
+    if !folder_reads_from(folder, &own)? {
+        return Ok(None);
+    }
     Ok(Some(own))
+}
+
+/// Whether `folder` reads its repository from `own` or from none: `folder` isn't a link, and
+/// its `.git` is absent (deinitialized, or no folder) or a regular git file naming `own`, read
+/// as [`data_home`] reads one ([`gitfile_named`]) and compared `std::fs::canonicalize`d. A
+/// `.git` directory, a link, or a file that names nothing, or names a place missing or
+/// elsewhere, reads false; Err when a lookup or read fails other than as absent.
+fn folder_reads_from(folder: &Path, own: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(folder) {
+        Ok(meta) if meta.file_type().is_symlink() => return Ok(false),
+        Ok(_) => {}
+        Err(e) if absent(&e) => return Ok(true),
+        Err(e) => return Err(e),
+    }
+    let dot_git = folder.join(".git");
+    match std::fs::symlink_metadata(&dot_git) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(e) if absent(&e) => return Ok(true),
+        Err(e) => return Err(e),
+    }
+    let Some(text) = crate::hooks::read_if_regular(&dot_git, Some(MAX_GITFILE))? else {
+        return Ok(false);
+    };
+    let Some(named) = gitfile_named(folder, &text) else {
+        return Ok(false);
+    };
+    match std::fs::canonicalize(&named) {
+        Ok(named) => Ok(named == own),
+        Err(e) if absent(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Where git keeps the repository for the section `name` under `modules`: the name's parts
@@ -564,33 +608,42 @@ fn inside_a_git_dir(modules: &Path, name: &str) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// Why the module data stays, from the walk's answer; `None` lets the delete go on. A walk
-/// that couldn't check keeps the data.
+/// Why the module data stays, from the walk's answer ([`why_kept_inside`]); `None` lets the
+/// delete go on. A walk that couldn't check keeps the data.
 fn walk_verdict(walked: std::io::Result<Option<&'static str>>) -> Option<String> {
     match walked {
         Ok(why) => why.map(str::to_string),
-        Err(e) => Some(format!(
-            "Remove couldn't check whether another worktree uses it: {e}"
-        )),
+        Err(e) => Some(format!("Remove couldn't check what's inside it: {e}")),
     }
 }
 
-/// Why the module data at `module` must stay: a worktree registered anywhere in what its
-/// delete removes. The walk enters every real directory under `module` and never a link
-/// (a delete removes a link, never what it names). A registration is a `worktrees` entry,
-/// in any letter case, holding an admin dir as [`holds_admin_dir`] reads one: at
-/// `<module>/worktrees` it is [`SHARED_MODULE_DATA`], anywhere deeper
-/// [`NESTED_SHARED_MODULE_DATA`]. A `worktrees` that is a link is read through, since its
-/// worktrees name it by its path inside `module`, but never walked. `None` when there is no
-/// registration; Err when a read failed.
-fn worktrees_registered(module: &Path) -> std::io::Result<Option<&'static str>> {
-    let mut pending = vec![(module.to_path_buf(), true)];
-    while let Some((dir, top)) = pending.pop() {
+/// Why module data keeps another repository stored inside it.
+const HOLDS_A_REPOSITORY: &str = "another repository is stored inside it";
+
+/// Why the module data at `module` must stay, from what its delete would remove: its first
+/// finding of either kind. The walk enters every real directory under `module` and never a
+/// link (a delete removes a link, never what it names).
+/// - A registration: a `worktrees` entry, in any letter case, holding an admin dir as
+///   [`holds_admin_dir`] reads one: at `<module>/worktrees` [`SHARED_MODULE_DATA`], anywhere
+///   deeper [`NESTED_SHARED_MODULE_DATA`]. A `worktrees` that is a link is read through,
+///   since its worktrees name it by its path inside `module`, but never walked.
+/// - Another repository: a real directory that [`is_git_dir`] reads as one,
+///   [`HOLDS_A_REPOSITORY`], except below `module`'s own stores, [`OWN_STORES`] (those exact
+///   names): its nested submodules' data, its worktrees' admin dirs, and directories named
+///   after its refs, where a ref named `objects/x` or `refs/y` beside a `HEAD` reads as a
+///   repository. The stores themselves are checked, since a submodule named `<x>/modules`
+///   keeps its repository at `modules/<x>/modules`.
+///
+/// `None` when there is neither; Err when a read failed.
+fn why_kept_inside(module: &Path) -> std::io::Result<Option<&'static str>> {
+    // (dir, whether it is `module`, whether it is below one of its stores)
+    let mut pending = vec![(module.to_path_buf(), true, false)];
+    while let Some((dir, top, stored)) = pending.pop() {
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let kind = entry.file_type()?;
-            let path = entry.path();
-            let named = entry.file_name().eq_ignore_ascii_case("worktrees");
+            let (path, name) = (entry.path(), entry.file_name());
+            let named = name.eq_ignore_ascii_case("worktrees");
             if named && (kind.is_dir() || kind.is_symlink()) && holds_admin_dir(&path)? {
                 return Ok(Some(if top {
                     SHARED_MODULE_DATA
@@ -598,13 +651,22 @@ fn worktrees_registered(module: &Path) -> std::io::Result<Option<&'static str>> 
                     NESTED_SHARED_MODULE_DATA
                 }));
             }
-            if kind.is_dir() {
-                pending.push((path, false));
+            if !kind.is_dir() {
+                continue;
             }
+            if !stored && is_git_dir(&path)? {
+                return Ok(Some(HOLDS_A_REPOSITORY));
+            }
+            let store = top && OWN_STORES.iter().any(|own| name == *own);
+            pending.push((path, false, stored || store));
         }
     }
     Ok(None)
 }
+
+/// The top-level directories of a git dir whose contents [`why_kept_inside`] never reads as
+/// repositories: what git keeps there is its own, named after submodules, worktrees or refs.
+const OWN_STORES: [&str; 4] = ["modules", "worktrees", "refs", "logs"];
 
 /// Whether `worktrees` holds a linked worktree's admin dir: an entry that is a directory, or
 /// a link, holding `gitdir` (what `get_worktrees` lists by) or `commondir`. A `HEAD` alone
@@ -704,12 +766,7 @@ fn data_home(
         return owned.then_some(DataHome::At(home));
     }
     let text = crate::hooks::read_if_regular(&dot_git, Some(MAX_GITFILE)).ok()??;
-    // A relative path is the folder's, as git resolves it; a drive-relative `C:x` resolves
-    // against this process's directory, not git's.
-    let named = folder.join(std::str::from_utf8(gitfile_target(&text)?).ok()?);
-    if !named.is_absolute() {
-        return None;
-    }
+    let named = gitfile_named(folder, &text)?;
     let owned = |home: &Path| match (child, parent_common) {
         (Some(child), _) => child.is_git_dir(home),
         (None, Some(parent)) => child_repo::records_folder(&named, folder, parent),
@@ -789,6 +846,15 @@ const MAX_GITFILE: u64 = 1 << 20;
 fn gitfile_target(text: &[u8]) -> Option<&[u8]> {
     let named = record_value(text.strip_prefix(b"gitdir: ")?);
     (!named.is_empty()).then_some(named)
+}
+
+/// The place `<folder>/.git`, holding `text`, names as a git file: its [`gitfile_target`] in
+/// strict UTF-8, joined onto `folder` (a relative path is the folder's, as git resolves it).
+/// `None` when it names nothing or isn't absolute once joined: a drive-relative `C:x`
+/// resolves against this process's directory, not git's.
+fn gitfile_named(folder: &Path, text: &[u8]) -> Option<PathBuf> {
+    let named = folder.join(std::str::from_utf8(gitfile_target(text)?).ok()?);
+    named.is_absolute().then_some(named)
 }
 
 /// Whether `<git_dir>/worktrees` lists any linked worktree admin dir. A stale entry counts
@@ -953,7 +1019,9 @@ async fn take_in_own_git_dir(
     if submodule_path_config(repo_path).await? {
         return Ok(Some(PATH_CONFIG.to_string()));
     }
-    let target = module_data_dir(repo_path, name).await?;
+    let Some(target) = module_data_dir(repo_path, name).await? else {
+        return Ok(Some(LOSSY_GIT_DIR.to_string()));
+    };
     let cant_check = |e: std::io::Error| format!("{name} there couldn't be checked: {e}");
     let emptied = match std::fs::symlink_metadata(&target) {
         Err(e) if absent(&e) => false,
@@ -1016,6 +1084,7 @@ fn own_git_dir(seen: std::io::Result<std::fs::Metadata>, path: &str) -> AppResul
 const NO_ENTRY: &str = ".gitmodules has no entry for it, so there is no name to store it under";
 const TWO_ENTRIES: &str = "more than one .gitmodules entry names it, so its name can't be told";
 const LOSSY_NAME: &str = "its name in .gitmodules can't be read exactly";
+const LOSSY_GIT_DIR: &str = "the path to the parent repository's .git can't be read exactly";
 const NOT_ITS_OWN: &str = "git doesn't read the folder as a repository of its own";
 const HAS_WORKTREES: &str = "other worktrees are checked out from it, and a move would break them";
 const PATH_CONFIG: &str = "this repository keeps submodule repositories at paths set in its \
@@ -1255,8 +1324,9 @@ fn last_line_reason(stderr: &str, code: i32) -> String {
 /// `<git-dir>/modules/<name>` — the submodule's repository data, which survives
 /// removal. Resolved through `rev-parse` rather than `<repo>/.git`, because the
 /// parent can itself be a linked worktree whose git dir (and modules directory)
-/// lives under `.git/worktrees/<name>/` (measured, git 2.51.1).
-async fn module_data_dir(repo_path: &str, name: &str) -> AppResult<PathBuf> {
+/// lives under `.git/worktrees/<name>/` (measured, git 2.51.1). `None` when the git dir
+/// has no exact spelling here ([`printed_git_dir`]).
+async fn module_data_dir(repo_path: &str, name: &str) -> AppResult<Option<PathBuf>> {
     // The name comes from `.gitmodules`, i.e. repo content: validate it like any
     // other untrusted path before it becomes a delete target.
     validate_repo_relative(name, "submodule name")?;
@@ -1267,10 +1337,9 @@ async fn module_data_dir(repo_path: &str, name: &str) -> AppResult<PathBuf> {
     )
     .await?;
     let stdout = out.stdout_lossy();
-    let git_dir = single_value(&stdout);
-    if git_dir.is_empty() {
-        return Err(AppError::NotARepo(repo_path.to_string()));
-    }
+    let Some(git_dir) = printed_git_dir(repo_path, &stdout)? else {
+        return Ok(None);
+    };
     let modules = Path::new(git_dir).join("modules");
     let dir = modules.join(name);
     // Structural containment, independent of the validator above: `join` REPLACES the
@@ -1281,7 +1350,18 @@ async fn module_data_dir(repo_path: &str, name: &str) -> AppResult<PathBuf> {
             "Invalid submodule name \"{name}\" — it escapes the repository's module data."
         )));
     }
-    Ok(dir)
+    Ok(Some(dir))
+}
+
+/// The git dir `rev-parse --git-dir` printed, decoded lossily as `stdout`: Ok(None) when the
+/// decode holds [`LOSSY`], since a path whose bytes aren't UTF-8 would be spelled as another
+/// directory; Err when it printed nothing.
+fn printed_git_dir<'a>(repo_path: &str, stdout: &'a str) -> AppResult<Option<&'a str>> {
+    let git_dir = single_value(stdout);
+    if git_dir.is_empty() {
+        return Err(AppError::NotARepo(repo_path.to_string()));
+    }
+    Ok((!git_dir.contains(LOSSY)).then_some(git_dir))
 }
 
 /// Points the submodule at `path` at a new `url`, syncing `.git/config` so the
@@ -2470,6 +2550,186 @@ mod tests {
         assert_eq!(outcome.module_data_error.as_deref(), Some(CANT_TELL));
     }
 
+    /// `core.worktree` relative to `.git/modules/libs/dep`: another folder, and `libs/dep`.
+    const OTHER_FOLDER: &str = "../../../../other";
+    const THIS_FOLDER: &str = "../../../../libs/dep";
+
+    /// `libs/dep` deinitialized, then each `(file, key, value)` set in its module dir's
+    /// `file` with `git config --file`, and removed with its cached data. Returns
+    /// `(tempdir, that module dir, the outcome)`.
+    async fn remove_deinitialized_with(
+        marker: &str,
+        sets: &[(&str, &str, &str)],
+    ) -> (tempfile::TempDir, PathBuf, SubmoduleRemoveOutcome) {
+        let (dir, host, _dep) = host_with_submodule(marker).await;
+        git(&host, &["submodule", "deinit", "-q", "-f", "libs/dep"]).await;
+        std::fs::create_dir(Path::new(&host).join("other")).unwrap();
+        let module = modules_of(&host).await.join("libs/dep");
+        for (file, key, value) in sets {
+            let file = module.join(file).to_string_lossy().into_owned();
+            git(&host, &["config", "--file", &file, key, value]).await;
+        }
+        let outcome = remove_with_data(&host, "libs/dep").await;
+        (dir, module, outcome)
+    }
+
+    fn assert_kept(module: &Path, outcome: &SubmoduleRemoveOutcome, case: &str) {
+        assert!(module.join("HEAD").is_file(), "{case}: module dir kept");
+        assert!(!outcome.module_data_deleted, "{case}: {outcome:?}");
+        let why = outcome.module_data_error.as_deref();
+        assert_eq!(why, Some(CANT_TELL), "{case}");
+    }
+
+    fn assert_deleted(module: &Path, outcome: &SubmoduleRemoveOutcome, case: &str) {
+        assert_eq!(outcome.module_data_error, None, "{case}");
+        assert!(outcome.module_data_deleted, "{case}: {outcome:?}");
+        assert!(!module.exists(), "{case}: module dir deleted");
+    }
+
+    /// With `extensions.worktreeConfig` on, git takes `core.worktree` from
+    /// `config.worktree`: naming another folder only there keeps the module dir.
+    /// NC: skip the config.worktree read → "extension on".
+    #[tokio::test]
+    async fn remove_keeps_a_module_dir_whose_worktree_config_names_another_folder() {
+        let sets = [
+            ("config", "extensions.worktreeConfig", "true"),
+            ("config.worktree", "core.worktree", OTHER_FOLDER),
+        ];
+        let (_dir, module, outcome) = remove_deinitialized_with("rm-wt-config", &sets).await;
+        assert_kept(&module, &outcome, "extension on");
+    }
+
+    /// With the extension absent or off, git never reads `config.worktree`, so its
+    /// `core.worktree` names no checkout and the deinitialized submodule's data goes; this
+    /// is also the deinitialized folder (no `.git`) still deleting.
+    /// NC: read config.worktree regardless of the extension → "extension absent".
+    #[tokio::test]
+    async fn remove_deletes_a_module_dir_whose_worktree_config_git_ignores() {
+        let absent = [("config.worktree", "core.worktree", OTHER_FOLDER)];
+        let (_dir, module, outcome) = remove_deinitialized_with("rm-wt-off-a", &absent).await;
+        assert_deleted(&module, &outcome, "extension absent");
+        let off = [
+            ("config", "extensions.worktreeConfig", "false"),
+            ("config.worktree", "core.worktree", OTHER_FOLDER),
+        ];
+        let (_dir, module, outcome) = remove_deinitialized_with("rm-wt-off-f", &off).await;
+        assert_deleted(&module, &outcome, "extension off");
+    }
+
+    /// Git's repository setup follows no include, so a `core.worktree` only an included
+    /// file sets names no checkout.
+    /// NC: read with `--includes` → "included".
+    #[tokio::test]
+    async fn remove_deletes_a_module_dir_whose_worktree_only_an_include_sets() {
+        let sets = [
+            ("config", "include.path", "inc.cfg"),
+            ("inc.cfg", "core.worktree", OTHER_FOLDER),
+        ];
+        let (_dir, module, outcome) = remove_deinitialized_with("rm-wt-include", &sets).await;
+        assert_deleted(&module, &outcome, "included");
+    }
+
+    /// With the extension on and both files setting `core.worktree`, git applies one value
+    /// or the other by the format version, so each must name this folder for the delete.
+    /// NC: let config.worktree's value replace config's → "config names another folder".
+    #[tokio::test]
+    async fn remove_needs_every_worktree_value_git_could_apply_to_name_this_folder() {
+        for (marker, in_config, in_worktree_config, case) in [
+            (
+                "rm-wt-config-other",
+                OTHER_FOLDER,
+                THIS_FOLDER,
+                "config names another folder",
+            ),
+            (
+                "rm-wt-wt-other",
+                THIS_FOLDER,
+                OTHER_FOLDER,
+                "config.worktree names another folder",
+            ),
+        ] {
+            let sets = [
+                ("config", "extensions.worktreeConfig", "true"),
+                ("config", "core.worktree", in_config),
+                ("config.worktree", "core.worktree", in_worktree_config),
+            ];
+            let (_dir, module, outcome) = remove_deinitialized_with(marker, &sets).await;
+            assert_kept(&module, &outcome, case);
+        }
+        let sets = [
+            ("config", "extensions.worktreeConfig", "true"),
+            ("config", "core.worktree", THIS_FOLDER),
+            ("config.worktree", "core.worktree", THIS_FOLDER),
+        ];
+        let (_dir, module, outcome) = remove_deinitialized_with("rm-wt-both", &sets).await;
+        assert_deleted(&module, &outcome, "both name this folder");
+    }
+
+    /// A checkout whose `.git` names a separate git dir reads nothing from an older
+    /// repository at `.git/modules/<name>` whose `core.worktree` is unset and which has no
+    /// worktrees: Remove keeps it and says the checkout's own data is still where it was.
+    /// NC: drop the folder check → "older repository survives".
+    #[tokio::test]
+    async fn remove_keeps_an_older_module_dir_a_checkout_reading_elsewhere_left() {
+        let (dir, host, dep) = host_with_submodule("rm-older-module").await;
+        separate_git_dir(dir.path(), &host).await;
+        let module = modules_of(&host).await.join("libs/dep");
+        let root = dir.path().to_string_lossy().into_owned();
+        let older = module.to_string_lossy().into_owned();
+        git(&root, &["clone", "-q", "--bare", &dep, &older]).await;
+        let sha = head_of(&dep).await;
+
+        let outcome = remove_with_data(&host, "libs/dep").await;
+        assert!(module.join("HEAD").is_file(), "older repository survives");
+        assert!(holds_commit(&module, &sha).await, "it holds its commit");
+        assert!(!outcome.module_data_deleted, "{outcome:?}");
+        let why = outcome.module_data_error.unwrap_or_default();
+        assert!(why.starts_with("it's still at "), "{why}");
+    }
+
+    /// Points the module dir `a` of [`host_with_named`] back at its checkout `x`, as git
+    /// leaves it, so git reads the folder again, and commits the add.
+    async fn checked_out_from(host: &str, module: &Path) {
+        let config = module.join("config").to_string_lossy().into_owned();
+        let set = ["config", "--file", &config, "core.worktree", "../../../x"];
+        git(host, &set).await;
+        git(host, &["commit", "-qm", "add a"]).await;
+    }
+
+    /// An older git's `a/b` repository inside `a`'s stays once `a/b`'s section is gone (its
+    /// cache kept), so no other section names it: Remove of `x`, named `a`, keeps the module
+    /// dir that holds it.
+    /// NC: drop the walk's repository check → "a survives".
+    #[tokio::test]
+    async fn remove_keeps_a_module_dir_holding_a_repository_no_section_names() {
+        let (dir, host, module, sha) = host_with_named(temp("rm-inside-unnamed"), "a", "x").await;
+        checked_out_from(&host, &module).await;
+        let inner = module.join("b");
+        let (inner_s, root) = (inner.to_string_lossy(), dir.path().to_string_lossy());
+        let dep = dir.path().join("dep").to_string_lossy().into_owned();
+        git(&root, &["clone", "-q", "--bare", &dep, &inner_s]).await;
+
+        let outcome = remove_with_data(&host, "x").await;
+        assert!(module.join("HEAD").is_file(), "a survives");
+        assert!(inner.join("HEAD").is_file(), "a/b survives");
+        assert!(holds_commit(&inner, &sha).await, "a/b holds its commit");
+        assert!(!outcome.module_data_deleted, "{outcome:?}");
+        let why = outcome.module_data_error.as_deref();
+        assert_eq!(why, Some(HOLDS_A_REPOSITORY));
+    }
+
+    /// The module dir's own nested submodule data, a repository under its `modules`, goes
+    /// with it.
+    /// NC: check below `modules` too → "deleted".
+    #[tokio::test]
+    async fn remove_deletes_a_module_dir_with_its_nested_submodules_data() {
+        let (_dir, host, module, _sha) = host_with_named(temp("rm-nested-data"), "a", "x").await;
+        checked_out_from(&host, &module).await;
+        bare_at(&module.join("modules/n")).await;
+        let outcome = remove_with_data(&host, "x").await;
+        assert_deleted(&module, &outcome, "deleted");
+    }
+
     /// A linked removal that fails after git deleted the worktree leaves nothing that
     /// marks the folder linked, so the retry takes the ordinary path, which still keeps a
     /// module repo another worktree uses.
@@ -2985,6 +3245,57 @@ mod tests {
         );
     }
 
+    /// A parent whose git dir sits at a path that isn't UTF-8: the lossy spelling of that
+    /// path names another directory, here holding a repository under the module dir's place,
+    /// which Remove of the deinitialized `libs/dep` never deletes. Linux only, as above.
+    /// NC: drop the LOSSY check → "the lossy spelling's repository survives".
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn remove_deletes_nothing_where_a_git_dir_path_that_isnt_utf8_reads_lossily() {
+        use crate::git::runner::TestGitEnv;
+        use std::os::unix::ffi::OsStrExt;
+        allow_file_submodules();
+        let dir = temp("rm-non-utf8-git-dir");
+        let dep = seed_repo(dir.path(), "dep").await;
+        let sep = dir.path().join(std::ffi::OsStr::from_bytes(b"sep\xff"));
+        let host = dir.path().join("host");
+        let made = tokio::process::Command::new("git")
+            .test_git_env()
+            .current_dir(dir.path())
+            .args(["init", "-q", "-b", "main", "--separate-git-dir"])
+            .args([sep.as_os_str(), host.as_os_str()])
+            .status()
+            .await
+            .unwrap();
+        assert!(made.success(), "fixture: init");
+        let host = host.to_string_lossy().into_owned();
+        git(&host, &["config", "user.email", "t@t"]).await;
+        git(&host, &["config", "user.name", "t"]).await;
+        std::fs::write(Path::new(&host).join("host.txt"), "v0\n").unwrap();
+        git(&host, &["add", "-A"]).await;
+        git(&host, &["commit", "-qm", "base"]).await;
+        git(&host, &["submodule", "add", "-q", "../dep", "libs/dep"]).await;
+        git(&host, &["commit", "-qm", "add dep"]).await;
+        git(&host, &["submodule", "deinit", "-q", "-f", "libs/dep"]).await;
+        let lossy = dir.path().join(format!("sep{LOSSY}/modules/libs/dep"));
+        let root = dir.path().to_string_lossy().into_owned();
+        git(
+            &root,
+            &["clone", "-q", "--bare", &dep, &lossy.to_string_lossy()],
+        )
+        .await;
+
+        let outcome = remove_with_data(&host, "libs/dep").await;
+        assert!(
+            lossy.join("HEAD").is_file(),
+            "the lossy spelling's repository survives"
+        );
+        assert!(!outcome.module_data_deleted, "{outcome:?}");
+        assert_eq!(outcome.module_data_error.as_deref(), Some(CANT_TELL));
+        let own = sep.join("modules/libs/dep");
+        assert!(own.join("HEAD").is_file(), "git's own module dir stays");
+    }
+
     /// A host whose submodule at `path` keeps its own `.git` directory: a clone of `dep`
     /// with a commit made inside it before the add, so the submodule is clean and that
     /// commit exists nowhere else. Returns `(tempdir, host, folder, that commit)`.
@@ -3365,13 +3676,13 @@ mod tests {
         std::os::unix::fs::symlink("../elsewhere", team.join("HEAD")).unwrap();
         bare_at(&team.join("member")).await;
         admin_dir_at(&team.join("member/worktrees/wt"));
-        let registered = worktrees_registered(&module).unwrap();
+        let registered = why_kept_inside(&module).unwrap();
         assert_eq!(registered, Some(NESTED_SHARED_MODULE_DATA), "nested");
     }
 
     /// A `modules` that is a link to a directory outside holds nothing of the git dir: a
     /// delete removes the link, never what it names, so no worktree registered there keeps
-    /// the data.
+    /// the data. The cache there lacks its `HEAD`, so only its registration counts.
     /// NC: walk links → "none".
     #[cfg(unix)]
     #[tokio::test]
@@ -3381,18 +3692,20 @@ mod tests {
         bare_at(&module).await;
         let elsewhere = dir.path().join("elsewhere");
         bare_at(&elsewhere.join("used")).await;
+        std::fs::remove_file(elsewhere.join("used/HEAD")).unwrap();
         admin_dir_at(&elsewhere.join("used/worktrees/wt"));
         assert_eq!(
-            worktrees_registered(&elsewhere).unwrap(),
+            why_kept_inside(&elsewhere).unwrap(),
             Some(NESTED_SHARED_MODULE_DATA),
             "premise: registered there"
         );
         std::os::unix::fs::symlink(&elsewhere, module.join("modules")).unwrap();
-        assert_eq!(worktrees_registered(&module).unwrap(), None, "none");
+        assert_eq!(why_kept_inside(&module).unwrap(), None, "none");
     }
 
     /// A link inside the module dir to a directory also inside it is passed over, and that
     /// directory is walked as itself, so the delete never reaches an unwalked registration.
+    /// The cache there lacks its `HEAD`, so only its registration counts.
     /// NC: enter no directory at the top but through `modules` → "nested".
     #[cfg(unix)]
     #[tokio::test]
@@ -3401,9 +3714,10 @@ mod tests {
         let module = dir.path().join("module");
         bare_at(&module).await;
         bare_at(&module.join("store/b")).await;
+        std::fs::remove_file(module.join("store/b/HEAD")).unwrap();
         admin_dir_at(&module.join("store/b/worktrees/wt"));
         std::os::unix::fs::symlink("store", module.join("modules")).unwrap();
-        let registered = worktrees_registered(&module).unwrap();
+        let registered = why_kept_inside(&module).unwrap();
         assert_eq!(registered, Some(NESTED_SHARED_MODULE_DATA), "nested");
     }
 
@@ -3424,14 +3738,14 @@ mod tests {
         admin_dir_at(&admin);
         std::fs::write(admin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(admin.join("commondir"), "../..\n").unwrap();
-        let registered = worktrees_registered(&module).unwrap();
+        let registered = why_kept_inside(&module).unwrap();
         assert_eq!(registered, Some(NESTED_SHARED_MODULE_DATA), "nested");
 
         let other = dir.path().join("other");
         bare_at(&other).await;
         std::fs::create_dir(other.join("worktrees")).unwrap();
         std::fs::write(other.join("worktrees/.DS_Store"), "").unwrap();
-        assert_eq!(worktrees_registered(&other).unwrap(), None, "file only");
+        assert_eq!(why_kept_inside(&other).unwrap(), None, "file only");
 
         // A nested submodule repository named `worktrees` keeps its reflog in `logs/HEAD`.
         let third = dir.path().join("third");
@@ -3440,8 +3754,115 @@ mod tests {
         bare_at(&named).await;
         std::fs::create_dir_all(named.join("logs/refs/heads")).unwrap();
         std::fs::write(named.join("logs/HEAD"), "").unwrap();
-        let walked = worktrees_registered(&third).unwrap();
+        let walked = why_kept_inside(&third).unwrap();
         assert_eq!(walked, None, "a repository named worktrees");
+    }
+
+    /// Another repository anywhere the delete reaches keeps the data, except below the
+    /// module's own stores: `modules` and `worktrees` hold its nested submodules' data and its
+    /// worktrees' admin dirs, and `refs` and `logs` hold directories named after refs, which
+    /// a remote's branches `objects/x` and `refs/y` beside its `HEAD` shape as a repository
+    /// (a symref `HEAD` under `refs`, a reflog `HEAD` under `logs`). A repository AT a store
+    /// is checked, since a submodule named `<x>/modules` keeps its repository there. On a
+    /// case-sensitive disk `Modules` is not git's store.
+    /// NC: drop the repository check → "store/b"; check below `modules` too → "modules/n";
+    /// skip the `modules` dir itself → "modules"; no skip below `refs` and `logs` →
+    /// "refs/remotes/o".
+    #[tokio::test]
+    async fn walk_finds_a_repository_outside_the_stores() {
+        let dir = temp("walk-repository");
+        std::fs::write(dir.path().join("probe"), "").unwrap();
+        let case_sensitive = !dir.path().join("PROBE").exists();
+        let mut cases = vec![
+            ("store/b", Some(HOLDS_A_REPOSITORY)),
+            ("modules", Some(HOLDS_A_REPOSITORY)),
+            ("worktrees", Some(HOLDS_A_REPOSITORY)),
+            ("modules/n", None),
+            ("modules/a/modules", None),
+            ("worktrees/x", None),
+            ("refs/remotes/o", None),
+            ("logs/refs/remotes/o", None),
+            ("refs", Some(HOLDS_A_REPOSITORY)),
+            ("logs", Some(HOLDS_A_REPOSITORY)),
+        ];
+        if case_sensitive {
+            cases.push(("Modules/n", Some(HOLDS_A_REPOSITORY)));
+        }
+        let reflog = format!(
+            "{} {} t <t@t> 0 +0000\tfetch\n",
+            "0".repeat(40),
+            "a1".repeat(20)
+        );
+        for (at, (inner, want)) in cases.into_iter().enumerate() {
+            let module = dir.path().join(format!("m{at}"));
+            bare_at(&module).await;
+            bare_at(&module.join(inner)).await;
+            if inner.starts_with("logs/") {
+                std::fs::write(module.join(inner).join("HEAD"), &reflog).unwrap();
+            }
+            assert!(is_git_dir(&module.join(inner)).unwrap(), "premise: {inner}");
+            assert_eq!(why_kept_inside(&module).unwrap(), want, "{inner}");
+        }
+    }
+
+    /// A folder reads its repository from `own`, or from none, only while it isn't a link and
+    /// its `.git` is absent or a regular git file naming `own`.
+    /// NC: pass a folder that is a link → "folder link"; pass a `.git` that isn't a file →
+    /// ".git directory"; pass a target that is missing → "missing target".
+    #[test]
+    fn folder_reads_from_only_a_git_file_naming_its_repository() {
+        let dir = temp("folder-reads-from");
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir_all(at("own")).unwrap();
+        std::fs::create_dir_all(at("other")).unwrap();
+        let own = std::fs::canonicalize(at("own")).unwrap();
+        let folder = |name: &str, dot_git: Option<&str>| {
+            let made = at(name);
+            std::fs::create_dir_all(&made).unwrap();
+            if let Some(text) = dot_git {
+                std::fs::write(made.join(".git"), text).unwrap();
+            }
+            made
+        };
+        let reads = |folder: &Path| folder_reads_from(folder, &own).unwrap();
+        assert!(reads(&at("absent")), "folder absent");
+        assert!(reads(&folder("bare", None)), ".git absent");
+        let relative = folder("relative", Some("gitdir: ../own\n"));
+        assert!(reads(&relative), "relative git file");
+        let absolute = format!("gitdir: {}\n", at("own").display());
+        assert!(
+            reads(&folder("absolute", Some(&absolute))),
+            "absolute git file"
+        );
+        let other = folder("other-dir", Some("gitdir: ../other\n"));
+        assert!(!reads(&other), "another directory");
+        let missing = folder("missing", Some("gitdir: ../gone\n"));
+        assert!(!reads(&missing), "missing target");
+        assert!(!reads(&folder("junk", Some("junk\n"))), "not a git file");
+        let dir_git = folder("dir-git", None);
+        std::fs::create_dir(dir_git.join(".git")).unwrap();
+        assert!(!reads(&dir_git), ".git directory");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&relative, at("link")).unwrap();
+            assert!(!reads(&at("link")), "folder link");
+            let linked = folder("linked", None);
+            std::os::unix::fs::symlink(relative.join(".git"), linked.join(".git")).unwrap();
+            assert!(!reads(&linked), ".git link");
+        }
+    }
+
+    /// The git dir `rev-parse` printed has an exact spelling only while its decode holds no
+    /// U+FFFD: a path whose bytes aren't UTF-8 would be spelled as another directory.
+    /// NC: drop the LOSSY check → "lossy".
+    #[test]
+    fn printed_git_dir_refuses_a_lossy_path() {
+        let plain = printed_git_dir("r", "/x/.git\n").unwrap();
+        assert_eq!(plain, Some("/x/.git"), "plain");
+        let lossy = format!("/x{LOSSY}/.git\n");
+        assert_eq!(printed_git_dir("r", &lossy).unwrap(), None, "lossy");
+        let empty = printed_git_dir("r", "\n");
+        assert!(matches!(empty, Err(AppError::NotARepo(_))), "{empty:?}");
     }
 
     /// A link at `.git`, even to an empty file, is never Remove's placeholder: it stays.
@@ -3471,14 +3892,14 @@ mod tests {
         assert_eq!(shared.as_deref(), Some(SHARED_MODULE_DATA), "registered");
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let why = walk_verdict(Err(denied)).unwrap_or_default();
-        let lead = "Remove couldn't check whether another worktree uses it: ";
+        let lead = "Remove couldn't check what's inside it: ";
         assert!(why.starts_with(lead), "couldn't check: {why}");
         // A `worktrees` that loops fails other than as absent, which even root can't skip.
         #[cfg(unix)]
         {
             let dir = temp("walk-loop");
             std::os::unix::fs::symlink("worktrees", dir.path().join("worktrees")).unwrap();
-            let walked = worktrees_registered(dir.path());
+            let walked = why_kept_inside(dir.path());
             assert!(walked.is_err(), "a looping worktrees: {walked:?}");
         }
     }
@@ -4041,7 +4462,7 @@ mod tests {
         for emptied in [false, true] {
             let marker = format!("rm-move-rollback-{emptied}");
             let (_dir, host, folder, local) = embedded_fixture(&marker, path).await;
-            let target = module_data_dir(&host, path).await.unwrap();
+            let target = module_data_dir(&host, path).await.unwrap().unwrap();
             if emptied {
                 std::fs::create_dir_all(&target).unwrap();
             }

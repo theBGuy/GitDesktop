@@ -679,30 +679,57 @@ mod child_repo {
         Ok(names_folder.then_some(recorded))
     }
 
-    /// The `core.worktree` that `<dir>/config` sets, read from the parent's runner: the dir
-    /// may hold no repository git would open, so nothing runs against it. Includes are
-    /// followed, which only finds more than git's own worktree setup does (it reads the key
-    /// without them); `<dir>/config.worktree` is not read. `None` when unset or the file is
-    /// missing; Err when git can't read it.
-    pub(super) async fn configured_worktree(
-        repo_path: &str,
-        dir: &Path,
-    ) -> AppResult<Option<String>> {
-        let config = dir.join("config");
+    /// Every `core.worktree` git's repository setup could apply for `<dir>`, read from the
+    /// parent's runner: the dir may hold no repository git would open, so nothing runs
+    /// against it. That is `<dir>/config`'s value and, while that file's
+    /// `extensions.worktreeConfig` is true, `<dir>/config.worktree`'s, each when set and read
+    /// without includes, which setup never follows. Git applies at most one, and which depends
+    /// on `core.repositoryformatversion` (setup.c, git 2.56.1 :750-800, :866-875: below -1
+    /// config's, absent or -1 neither, 0 or 1 config.worktree's over config's), so a caller
+    /// must accept every value returned. Empty when neither sets it (a missing file sets
+    /// nothing); Err when git can't read one.
+    pub(super) async fn configured_worktree(repo_path: &str, dir: &Path) -> AppResult<Vec<String>> {
+        let (config, worktree_config) = (dir.join("config"), dir.join("config.worktree"));
         let config = config.to_string_lossy();
+        let worktree_config = worktree_config.to_string_lossy();
         let args = [
             "config",
-            "--includes",
+            "--no-includes",
             "--file",
             &config,
             "--get",
             "core.worktree",
         ];
         let read = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
-        Ok(super::config_answer(read)?.map(|out| {
+        let mut set: Vec<_> = super::config_answer(read)?.into_iter().collect();
+        let args = [
+            "config",
+            "--no-includes",
+            "--type=bool",
+            "--file",
+            &config,
+            "--get",
+            "extensions.worktreeConfig",
+        ];
+        let read = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+        let enabled = super::config_answer(read)?;
+        if enabled.is_some_and(|out| out.stdout_lossy().trim() == "true") {
+            let args = [
+                "config",
+                "--no-includes",
+                "--file",
+                &worktree_config,
+                "--get",
+                "core.worktree",
+            ];
+            let read = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+            set.extend(super::config_answer(read)?);
+        }
+        let values = set.into_iter().map(|out| {
             let value = out.stdout_lossy();
             value.strip_suffix('\n').unwrap_or(&value).to_string()
-        }))
+        });
+        Ok(values.collect())
     }
 
     /// Whether `admin` is a linked worktree admin dir that names `folder` back: its `gitdir`
@@ -1939,7 +1966,7 @@ mod tests {
     /// Runner calls inside `mod child_repo` whose argv isn't `&self.argv(..)`, bar
     /// `resolve`'s discovering reads (the only source of a pin, named in full),
     /// `remove_linked_worktree`'s module-repo call (pinned to the common dir, since the
-    /// worktree it removes is the folder) and `configured_worktree`'s `--file` read (run
+    /// worktree it removes is the folder) and `configured_worktree`'s `--file` reads (run
     /// from the parent, since its dir may hold no repository), and how many runner calls
     /// the scan read, over the module's code view, a call counting only when its callee is
     /// code. A source that does not lex, or whose module `child_repo_span` refuses, yields
