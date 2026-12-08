@@ -64,9 +64,11 @@ export function raceInput<T>(
 
 /** A query's answer for a prompt. Never rejects. Cached data at any age answers
  *  at once; a failed, paused or would-pause read answers undefined without a
- *  request; anything else joins or starts the read under the run's wait. The
- *  type names only what this reads; the factory's whole object (its tagged key
- *  and timings) still reaches `fetchQuery`. */
+ *  request; anything else joins or starts the read under the run's wait. A read
+ *  would pause offline only under the "online" mode the client's defaults
+ *  resolve for it, as query-core's own `canFetch` decides. The type names only
+ *  what this reads; the factory's whole object (its tagged key and timings)
+ *  still reaches `fetchQuery`. */
 export function awaitQueryInput<T, TError, TKey extends QueryKey>(
   queryClient: QueryClient,
   options: Pick<
@@ -79,9 +81,11 @@ export function awaitQueryInput<T, TError, TKey extends QueryKey>(
   if (state && state.data !== undefined) return Promise.resolve(state.data);
   if (state?.status === "error" && state.fetchStatus === "idle")
     return Promise.resolve(undefined);
+  const networkMode =
+    queryClient.defaultQueryOptions(options).networkMode ?? "online";
   if (
     state?.fetchStatus === "paused" ||
-    (!onlineManager.isOnline() && options.networkMode !== "always")
+    (!onlineManager.isOnline() && networkMode === "online")
   )
     return Promise.resolve(undefined);
   if (wait.isEnded()) return Promise.resolve(undefined);

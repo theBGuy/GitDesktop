@@ -30,6 +30,7 @@ import {
   gitWorkingLineStats,
   readRepoInstructions,
 } from "@/lib/git/api";
+import { tagListOptions } from "@/lib/git/queries";
 import type { ForgeStatus } from "@/lib/git/types";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -143,9 +144,11 @@ afterAll(() => {
   expect(unmockedCommands).toEqual([]);
 });
 
+let client = new QueryClient();
+
 function mount() {
   const user = userEvent.setup();
-  const client = new QueryClient({
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   render(
@@ -291,4 +294,173 @@ describe("release notes: the tag list and provider are read inside the run (T5)"
     "leaves no read and no stream after Cancel during the wait (d, %s)",
     cancelsDuringWait,
   );
+});
+
+describe("release notes: a range edit during the run drops its notes", () => {
+  const notesBox = () => screen.getByRole("textbox", { name: "Release notes" });
+
+  /** A new tag with its target picker shown, the branch list answered. */
+  async function mountNewTag() {
+    vi.mocked(gitBranches).mockResolvedValue(
+      ["main", "dev"].map((name) => ({ name })) as never,
+    );
+    const user = mount();
+    await waitFor(() => expect(gitListTags).toHaveBeenCalled());
+    typeTag("v2.0.0");
+    fireEvent.blur(screen.getByRole("combobox", { name: "Tag" }));
+    await screen.findByRole("button", { name: /Choose a target/ });
+    return user;
+  }
+
+  /** Holds the run's own settings read, the AI run's first await. */
+  function holdRunSettings() {
+    const settings = deferred<typeof DEFAULT_SETTINGS>();
+    vi.mocked(loadSettings).mockReturnValueOnce(settings.promise);
+    return settings;
+  }
+
+  async function pickTarget(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole("button", { name: /Choose a target/ }));
+    await user.click(await screen.findByRole("button", { name: "dev" }));
+  }
+
+  /** Past the stream and its settle. */
+  async function runEnded() {
+    await waitFor(() => expect(prompts).toHaveLength(1));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /Generate notes/ }),
+      ).toBeInTheDocument(),
+    );
+    await macrotask();
+  }
+
+  // The positive twin: with no edit the notes land, so A1 below reads a drop.
+  it("keeps AI notes when the range stands", async () => {
+    const user = await mountNewTag();
+    await press(user, "menu");
+    await waitFor(() => expect(notesBox()).toHaveValue("Release notes body"));
+  });
+
+  // Control: drop the target clause of `sameRunRange`; first failure A1.
+  it("drops AI notes after a target pick", async () => {
+    const user = await mountNewTag();
+    const settings = holdRunSettings();
+    await press(user, "menu");
+    await pickTarget(user);
+    await act(async () => settings.resolve(DEFAULT_SETTINGS));
+    await runEnded();
+    // A1
+    expect(notesBox()).toHaveValue("");
+  });
+
+  // Control: drop the previous-tag clause of `sameRunRange`; first failure A1.
+  it("drops AI notes after a previous-tag edit", async () => {
+    const user = await mountNewTag();
+    const settings = holdRunSettings();
+    await press(user, "menu");
+    fireEvent.change(screen.getByPlaceholderText("Automatic"), {
+      target: { value: "v1.0.0" },
+    });
+    await act(async () => settings.resolve(DEFAULT_SETTINGS));
+    await runEnded();
+    // A1
+    expect(notesBox()).toHaveValue("");
+  });
+
+  // Control: drop the target clause of `sameRunRange`; first failure A1.
+  it("drops From-GitHub notes after a target pick", async () => {
+    const notes = deferred<{ body: string; name: string | null }>();
+    vi.mocked(ghReleaseGenerateNotes).mockReturnValue(notes.promise as never);
+    const user = await mountNewTag();
+    await user.click(menuTrigger());
+    await user.click(
+      await screen.findByRole("menuitem", { name: /From GitHub/ }),
+    );
+    await waitFor(() => expect(ghReleaseGenerateNotes).toHaveBeenCalled());
+    await pickTarget(user);
+    await act(async () =>
+      notes.resolve({ body: "## What's Changed\n* thing", name: null }),
+    );
+    await macrotask();
+    // A1
+    expect(notesBox()).toHaveValue("");
+  });
+
+  /** Moves the cached tag list as a refresh would, adding `name`. Beside
+   *  v1.0.0 and v1.1.0, v1.2.0 becomes v2.0.0's automatic previous tag and
+   *  v0.9.0 leaves it where it was. */
+  function refreshTags(name: string) {
+    act(() => {
+      client.setQueryData(tagListOptions(REPO).queryKey, [...TAGS, { name }]);
+    });
+  }
+
+  /** A stream that answers only once released. */
+  function holdStream() {
+    const gate = deferred<void>();
+    vi.mocked(createAiClient).mockResolvedValue({
+      stream: (req: { system?: string; prompt: string }) => {
+        prompts.push(`${req.system ?? ""}\n${req.prompt}`);
+        return (async function* () {
+          await gate.promise;
+          yield "Release notes body";
+        })();
+      },
+      testConnection: async () => ({ ok: true }),
+    } as never);
+    return gate;
+  }
+
+  async function aiAcrossRefresh(added: string) {
+    const gate = holdStream();
+    const user = await mountNewTag();
+    await press(user, "menu");
+    await waitFor(() => expect(prompts).toHaveLength(1));
+    refreshTags(added);
+    await act(async () => gate.resolve());
+    await runEnded();
+  }
+
+  // Control: drop the previous-tag clause of `sameRunRange`; first failure A1.
+  it("drops AI notes once a tag-list refresh moves the previous tag", async () => {
+    await aiAcrossRefresh("v1.2.0");
+    // A1
+    expect(notesBox()).toHaveValue("");
+  });
+
+  it("keeps AI notes across a tag-list refresh that leaves the range", async () => {
+    await aiAcrossRefresh("v0.9.0");
+    expect(notesBox()).toHaveValue("Release notes body");
+  });
+
+  async function githubAcrossRefresh(added: string) {
+    const notes = deferred<{ body: string; name: string | null }>();
+    vi.mocked(ghReleaseGenerateNotes).mockReturnValue(notes.promise as never);
+    const user = await mountNewTag();
+    await user.click(menuTrigger());
+    await user.click(
+      await screen.findByRole("menuitem", { name: /From GitHub/ }),
+    );
+    await waitFor(() => expect(ghReleaseGenerateNotes).toHaveBeenCalled());
+    // The request carried the range the dialog showed at the press.
+    expect(vi.mocked(ghReleaseGenerateNotes).mock.calls[0]?.[3]).toBe("v1.1.0");
+    refreshTags(added);
+    await act(async () =>
+      notes.resolve({ body: "## What's Changed\n* thing", name: null }),
+    );
+    await macrotask();
+  }
+
+  // Control: as above; first failure A1.
+  it("drops From-GitHub notes once a tag-list refresh moves the previous tag", async () => {
+    await githubAcrossRefresh("v1.2.0");
+    // A1
+    expect(notesBox()).toHaveValue("");
+  });
+
+  it("keeps From-GitHub notes across a tag-list refresh that leaves the range", async () => {
+    await githubAcrossRefresh("v0.9.0");
+    expect(notesBox()).toHaveValue("## What's Changed\n* thing");
+  });
 });

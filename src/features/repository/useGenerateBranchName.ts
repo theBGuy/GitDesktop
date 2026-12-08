@@ -27,6 +27,10 @@ import type { FileEntry } from "@/lib/git/types";
 import { branchNameEmptyMessage } from "./branch-name-empty";
 import { resolveCommittedNameSource } from "./committed-name-source";
 
+/** What a generated name was built from: the in-progress changes, or the named
+ *  ref's committed work. */
+export type BranchNameSource = "working-tree" | "committed";
+
 /** Raw diff bytes requested from the backend; prompt budgeting trims further. */
 const RAW_DIFF_MAX_BYTES = 200_000;
 
@@ -77,8 +81,11 @@ export function useGenerateBranchName(repoPath: string) {
        *  (renaming the checked-out branch) — in the create dialog they describe
        *  the parent branch and would bias the name away from the new work. */
       subjectsDescribeTree: boolean;
-      onName: (name: string) => void;
+      /** `source` names what the prompt described, so a host can tell a name
+       *  that follows HEAD's commits from one that follows the working tree. */
+      onName: (name: string, source: BranchNameSource) => void;
     }) => {
+      const used: { source: BranchNameSource } = { source: "working-tree" };
       const buildRequest = async (
         settings: Settings,
         signal: AbortSignal,
@@ -177,6 +184,7 @@ export function useGenerateBranchName(repoPath: string) {
         ) {
           const recentBranches = await branchNames;
           if (signal.aborted) return null;
+          used.source = "committed";
           return buildBranchNamePrompt({
             diffText: committed.text,
             diffTruncated: committed.truncated,
@@ -243,7 +251,7 @@ export function useGenerateBranchName(repoPath: string) {
 
       if (buffer === null) return;
       const name = sanitizeRefName(extractBranchName(buffer));
-      if (name) opts.onName(name);
+      if (name) opts.onName(name, used.source);
       else toast.error("Couldn't generate a branch name — try again.");
     },
     [repoPath, run, queryClient],

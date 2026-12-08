@@ -2604,14 +2604,16 @@ export function RemotePrView({
     commitSubjects: details.data?.commits.map((c) => c.headline) ?? [],
     link: jiraLink.data ?? null,
   });
-  /** Resets `cluster`'s chips from a stored body's parts. Either hook's reset
-   *  is safe while it is disabled: it skips its title probes then. */
-  function resetEditChips(
+  /** Follows `cluster`'s chips to a stored body's parts inside the same edit
+   *  session, so a run pressed before it still lands its proposals. Either
+   *  hook's reset is safe while it is disabled: it skips its title probes then. */
+  function followEditChips(
     parts: { refs: BodyRef[]; jiraRefs: string[] },
     cluster: EditCluster,
   ) {
-    if (cluster === "native") resetLinkedIssues(parts.refs);
-    else if (cluster === "jira") resetJiraChips(parts.jiraRefs);
+    if (cluster === "native") resetLinkedIssues(parts.refs, { follow: true });
+    else if (cluster === "jira")
+      resetJiraChips(parts.jiraRefs, { follow: true });
   }
   // Marks the active cluster changed by the user, so no follow resets it.
   function markEditChipsTouched() {
@@ -2651,7 +2653,7 @@ export function RemotePrView({
         if (baseline === "seeded") {
           const parts = editBodyParts(stored, cluster);
           record.refsKey = editRefsKey(parts);
-          resetEditChips(parts, cluster);
+          followEditChips(parts, cluster);
           return;
         }
         // A re-seed holds the stored block in the text itself, which the text
@@ -2665,7 +2667,7 @@ export function RemotePrView({
               dontRunListeners: true,
             });
             record.refsKey = editRefsKey(parts);
-            resetEditChips(parts, cluster);
+            followEditChips(parts, cluster);
             return;
           }
         }
@@ -2676,7 +2678,7 @@ export function RemotePrView({
       const refsKey = editRefsKey(parts);
       if (record.chipsTouched || refsKey === record.refsKey) return;
       record.refsKey = refsKey;
-      resetEditChips(parts, cluster);
+      followEditChips(parts, cluster);
     },
   );
   const followBase = detailsStale ? undefined : details.data?.baseRefName;

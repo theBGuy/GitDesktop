@@ -810,12 +810,8 @@ function checkRemoteListState(raw) {
       problems.push(
         `${CHIPS} deriveIssueCandidates: the ranking does not read openRows`,
       );
-    // The declaration plus the ranking: the number lookups only name an issue,
-    // so they stay on the raw page.
-    if ((n.match(/\bopenRows\b/g) ?? []).length !== 2)
-      problems.push(
-        `${CHIPS} deriveIssueCandidates: openRows is read outside the ranking`,
-      );
+    // That the number lookups stay on the raw page is behaviour, pinned by
+    // src/test/linked-issue-candidates-raw-page.test.tsx.
   }
   // The probe list skips only numbers on the raw page: a closed issue already
   // on it is never probed again.
@@ -1497,16 +1493,6 @@ test("chips that rank off the raw page, or filter an enrichment lookup, fail", (
     ),
     "deriveIssueCandidates",
     "ranking",
-  );
-  assertFlags(
-    mutate(realSources(), CHIPS, (t) =>
-      t.replace(
-        "const hit = page?.find((i) => i.number === n);",
-        "const hit = openRows?.find((i) => i.number === n);",
-      ),
-    ),
-    "deriveIssueCandidates",
-    "outside the ranking",
   );
   assertFlags(
     mutate(realSources(), CHIPS, (t) =>

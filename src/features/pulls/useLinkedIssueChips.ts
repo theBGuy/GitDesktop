@@ -570,6 +570,11 @@ function deriveJiraCandidates(input: {
   return [...pinned, ...ranked].slice(0, 8);
 }
 
+/** A chip reset; `follow` keeps the edit session (see `sessionRef`). */
+export interface ResetOpts {
+  follow?: boolean;
+}
+
 /** Resolves one run's issue candidates; see `pinCandidates`. */
 export type ResolveIssueCandidates = (
   usable: boolean,
@@ -606,7 +611,9 @@ export function useLinkedIssueChips(opts: {
   commitSubjects: string[];
 }): {
   chips: LinkedIssueChip[];
-  resetWith: (refs: BodyRef[]) => void;
+  /** `follow` keeps the edit session: a run pinned before it still records
+   *  the candidates it fed. */
+  resetWith: (refs: BodyRef[], opts?: ResetOpts) => void;
   toggleKeyword: (n: number) => void;
   remove: (n: number) => void;
   pick: (n: number) => void;
@@ -656,6 +663,10 @@ export function useLinkedIssueChips(opts: {
   const lastCandidatesRef = useRef<Map<string, Map<number, IssueCandidate>>>(
     new Map(),
   );
+  // The edit session a run's fed set belongs to. A reset that only follows the
+  // stored record keeps it, so a run pressed before that reset still records
+  // what it fed; any other reset starts a new session and drops the record.
+  const sessionRef = useRef(0);
   // `enabled` as of the last commit, for landings that settle after it: a
   // caller may compose chips while the field is hidden, so a chip that lands
   // then would write a line nobody saw.
@@ -693,13 +704,16 @@ export function useLinkedIssueChips(opts: {
   // author's existing content must never be silently dropped; contrast
   // extraction seeds, which drop when unverified). Resolves titles/states
   // lazily from the open page or a one-shot probe.
-  const resetWith = useEffectEvent((refs: BodyRef[]) => {
+  const resetWith = useEffectEvent((refs: BodyRef[], opts?: ResetOpts) => {
     // Advance first, then seed with that value: the counter and the applied
     // generation must stay in lockstep.
     generationRef.current += 1;
     const gen = generationRef.current;
     probedRef.current = new Map();
-    lastCandidatesRef.current = new Map();
+    if (!opts?.follow) {
+      sessionRef.current += 1;
+      lastCandidatesRef.current = new Map();
+    }
     // Seed a chip per body ref, keyword preserved, source "manual"; title/state
     // fill in lazily below. A repeated number keeps its first appearance.
     const seen = new Set<number>();
@@ -860,12 +874,12 @@ export function useLinkedIssueChips(opts: {
     renderedGeneration,
   ]);
 
-  // Pins this render's buckets with their own generation. The resolver reads the
-  // hook again only to compare `generationRef` before recording the fed set, so
-  // a reset after the press records nothing for the old cycle.
+  // Pins this render's buckets and edit session. The resolver reads the hook
+  // again only to compare `sessionRef` before recording the fed set, so a new
+  // session after the press records nothing for the old one.
   function pinCandidates(): ResolveIssueCandidates {
     const pinnedBuckets = buckets;
-    const pinnedGeneration = buckets.generation;
+    const pinnedSession = sessionRef.current;
     const pinnedTarget = { repoPath, lens };
     const pinnedHead = headBranch;
     const pinnedSubjects = commitSubjects;
@@ -873,7 +887,7 @@ export function useLinkedIssueChips(opts: {
       const sig = run?.sig ?? pinnedTarget;
       const key = linkedIssueTargetKey(sig);
       if (!usable) {
-        if (generationRef.current === pinnedGeneration)
+        if (sessionRef.current === pinnedSession)
           lastCandidatesRef.current.delete(key);
         return [];
       }
@@ -914,7 +928,7 @@ export function useLinkedIssueChips(opts: {
         headBranch: pinnedHead,
         commitSubjects: subjects,
       });
-      if (generationRef.current === pinnedGeneration)
+      if (sessionRef.current === pinnedSession)
         lastCandidatesRef.current.set(
           key,
           new Map(candidates.map((c) => [c.number, c])),
@@ -989,7 +1003,8 @@ export function useJiraMentionChips(opts: {
   link: JiraLink | null;
 }): {
   chips: JiraMentionChip[];
-  resetWith: (keys: string[]) => void;
+  /** `follow` keeps the edit session; see useLinkedIssueChips. */
+  resetWith: (keys: string[], opts?: ResetOpts) => void;
   remove: (key: string) => void;
   pick: (key: string) => void;
   /** Pins the press render's chips, dismissals and generation for one run;
@@ -1024,6 +1039,8 @@ export function useJiraMentionChips(opts: {
   // The exact candidate set last fed to the AI generate — `upsertFromDraft`
   // resolves an AI-proposed key's summary/status from here.
   const lastCandidatesRef = useRef<Map<string, JiraCandidate>>(new Map());
+  // The edit session the fed set belongs to; see useLinkedIssueChips.
+  const sessionRef = useRef(0);
   // `active` as of the last commit; see `enabledRef` in useLinkedIssueChips.
   const activeRef = useRef(active);
   useLayoutEffect(() => {
@@ -1054,14 +1071,17 @@ export function useJiraMentionChips(opts: {
   // Reset and seed from body-parsed keys. An unresolvable key KEEPS its chip with
   // summary "" (author content is never silently dropped; contrast extraction seeds,
   // which drop when unverified); summary/status resolve lazily.
-  const resetWith = useEffectEvent((keys: string[]) => {
+  const resetWith = useEffectEvent((keys: string[], opts?: ResetOpts) => {
     // Advance first: every write below, and every probe fired from here, carries
     // the new generation.
     generationRef.current += 1;
     const gen = generationRef.current;
     dismissedRef.current = new Set();
     probedRef.current = new Set();
-    lastCandidatesRef.current = new Map();
+    if (!opts?.follow) {
+      sessionRef.current += 1;
+      lastCandidatesRef.current = new Map();
+    }
     const seen = new Set<string>();
     const seeded: JiraMentionChip[] = [];
     for (const key of keys) {
@@ -1233,19 +1253,18 @@ export function useJiraMentionChips(opts: {
     seedExtractedKeys(keys, issueList.data, chipsGeneration);
   }, [active, link, headBranch, subjectsText, issueList.data, chipsGeneration]);
 
-  // Pins the rendered chips with their own generation and a copy of the
-  // dismissals. The fed map is keyed by UPPERCASED key: AI mention keys arrive
+  // Pins the rendered chips, the edit session and a copy of the dismissals. The fed map is keyed by UPPERCASED key: AI mention keys arrive
   // uppercased from `extractPrDraft`, while candidate keys come raw from Jira.
   function pinCandidates(): ResolveJiraCandidates {
     const pinnedChips = chips;
-    const pinnedGeneration = chipsGeneration;
+    const pinnedSession = sessionRef.current;
     const pinnedDismissed = new Set(dismissedRef.current);
     const pinnedRepo = repoPath;
     const pinnedHead = headBranch;
     const pinnedSubjects = commitSubjects;
     return async (runLink, wait) => {
       if (!runLink) {
-        if (generationRef.current === pinnedGeneration)
+        if (sessionRef.current === pinnedSession)
           lastCandidatesRef.current = new Map();
         return [];
       }
@@ -1262,7 +1281,7 @@ export function useJiraMentionChips(opts: {
         headBranch: pinnedHead,
         commitSubjects: pinnedSubjects,
       });
-      if (generationRef.current === pinnedGeneration)
+      if (sessionRef.current === pinnedSession)
         lastCandidatesRef.current = new Map(
           candidates.map((c) => [c.key.toUpperCase(), c]),
         );

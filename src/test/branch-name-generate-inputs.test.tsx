@@ -18,9 +18,12 @@ import {
   it,
   vi,
 } from "vitest";
+import { useAiStream } from "@/features/conversations/useAiStream";
+import { CreateBranchDialog } from "@/features/repository/CreateBranchDialog";
 import { RenameBranchDialog } from "@/features/repository/RenameBranchDialog";
 import { useGenerateBranchName } from "@/features/repository/useGenerateBranchName";
 import { createAiClient } from "@/lib/ai/client";
+import { EMPTY_BRANCH_RULES } from "@/lib/branch-rules/types";
 import {
   gitBranchAhead,
   gitBranches,
@@ -60,6 +63,11 @@ vi.mock("@/lib/ai/ignore", async (importOriginal) => ({
     excluded: 0,
     unreadable: 0,
   })),
+}));
+// The create dialog's reads include the worktree list.
+vi.mock("@/lib/git/worktree", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
+  listUserWorktrees: vi.fn(async () => []),
 }));
 // The rename dialog's pending-push holds key on the repo identity.
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
@@ -189,7 +197,7 @@ describe("branch name: the branch list is read inside the run", () => {
     expect(prompts[0]).toMatch(/^fix\/ 1$/m);
     // A3
     expect(prompts[0]).not.toMatch(/^gd\/ \d+$/m);
-    expect(onName).toHaveBeenCalledWith("feat/new-thing");
+    expect(onName).toHaveBeenCalledWith("feat/new-thing", "working-tree");
   });
 
   // Control: skip the branch-list read; first failure the list-requested
@@ -371,4 +379,235 @@ describe("rename dialog: a dirty-tree rename waits for the committed lookup (e)"
     "names the branch from its commits once the lookup answers (%s)",
     namesFromCommits,
   );
+});
+
+describe("create dialog: a name never lands after the host closes it or the repo moves", () => {
+  beforeEach(() => {
+    useUiStore.setState({ repoPath: REPO });
+    vi.mocked(gitBranches).mockResolvedValue(BRANCHES);
+    vi.mocked(gitRemoteBranches).mockResolvedValue([]);
+    vi.mocked(gitDefaultBranch).mockResolvedValue("main");
+  });
+
+  /** A stream that answers only when released, recording its abort signal. */
+  function heldStream() {
+    const release = deferred<void>();
+    const signals: AbortSignal[] = [];
+    vi.mocked(createAiClient).mockResolvedValue({
+      stream: (req: { abortSignal: AbortSignal }) => {
+        signals.push(req.abortSignal);
+        return (async function* () {
+          await release.promise;
+          yield "feat/stale-name";
+        })();
+      },
+      testConnection: async () => ({ ok: true }),
+    } as never);
+    return { release, signals };
+  }
+
+  function renderCreate() {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const ui = (open: boolean, repoPath: string) => (
+      <QueryClientProvider client={client}>
+        <CreateBranchDialog
+          repoPath={repoPath}
+          open={open}
+          onOpenChange={() => undefined}
+          rulesConfig={EMPTY_BRANCH_RULES}
+          aiEnabled
+          aiConfigured
+          hasChanges
+          headExists
+          entries={[]}
+          allBranchNames={["main"]}
+          committedFallback={null}
+          committedStatus="ready"
+          committedRev={null}
+          currentName="main"
+          defaultName="main"
+          onOpenSettings={() => undefined}
+        />
+      </QueryClientProvider>
+    );
+    const view = render(ui(true, REPO));
+    return {
+      rerender: (open: boolean, repoPath = REPO) =>
+        view.rerender(ui(open, repoPath)),
+    };
+  }
+
+  // Control: drop the cancel effect and the repo identity-cancel; first
+  // failure A1. An aborted stream never calls `onName`, so dropping the
+  // session check there alone stays green here.
+  it.each<"reopen" | "repo">(["reopen", "repo"])(
+    "drops a name that arrives after a host-side %s",
+    async (move) => {
+      const { release, signals } = heldStream();
+      const user = userEvent.setup();
+      const view = renderCreate();
+      await user.click(
+        await screen.findByRole("button", { name: /Generate from changes/ }),
+      );
+      await waitFor(() => expect(signals).toHaveLength(1));
+      if (move === "reopen") {
+        view.rerender(false);
+        view.rerender(true);
+      } else {
+        view.rerender(true, "C:/other");
+      }
+      await act(async () => release.resolve());
+      await macrotask();
+      // A1
+      expect(signals[0]?.aborted).toBe(true);
+      // A2
+      expect(screen.getByRole("textbox", { name: "Branch name" })).toHaveValue(
+        "",
+      );
+    },
+  );
+});
+
+describe("create dialog: a committed-work name lands only while the base is HEAD", () => {
+  const COMMITTED = {
+    base: "main",
+    baseRev: "refs/remotes/origin/main",
+    compare: "refs/heads/main",
+    subjects: ["Add parser"],
+  };
+
+  beforeEach(async () => {
+    useUiStore.setState({ repoPath: REPO });
+    vi.mocked(gitBranches).mockResolvedValue(BRANCHES);
+    vi.mocked(gitRemoteBranches).mockResolvedValue([
+      { name: "main", remote: "origin" } as RemoteBranch,
+    ]);
+    vi.mocked(gitDefaultBranch).mockResolvedValue("main");
+    vi.mocked(gitBranchAhead).mockResolvedValue([
+      { subject: "Add parser" },
+    ] as never);
+    const { gitBranchDiff } = await import("@/lib/git/api");
+    vi.mocked(gitBranchDiff).mockResolvedValue(DIFF as never);
+  });
+
+  /** A stream that names the branch only once released. */
+  function heldName() {
+    const release = deferred<void>();
+    vi.mocked(createAiClient).mockResolvedValue({
+      stream: (req: { system?: string; prompt: string }) => {
+        prompts.push(`${req.system ?? ""}\n${req.prompt}`);
+        return (async function* () {
+          await release.promise;
+          yield "feat/held-name";
+        })();
+      },
+      testConnection: async () => ({ ok: true }),
+    } as never);
+    return release;
+  }
+
+  /** The dialog over HEAD `main`: a clean tree names from committed work, a
+   *  dirty one from the working tree. */
+  function renderOver(tree: "clean" | "dirty") {
+    if (tree === "clean")
+      vi.mocked(gitStagedDiff).mockResolvedValue(EMPTY_DIFF as never);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <CreateBranchDialog
+          repoPath={REPO}
+          open
+          onOpenChange={() => undefined}
+          rulesConfig={EMPTY_BRANCH_RULES}
+          aiEnabled
+          aiConfigured
+          hasChanges={tree === "dirty"}
+          headExists
+          entries={[]}
+          allBranchNames={["main"]}
+          committedFallback={tree === "clean" ? COMMITTED : null}
+          committedStatus="ready"
+          committedRev={tree === "clean" ? "refs/heads/main" : null}
+          currentName="main"
+          defaultName="main"
+          onOpenSettings={() => undefined}
+        />
+      </QueryClientProvider>,
+    );
+  }
+
+  async function nameAcrossBase(tree: "clean" | "dirty", move: boolean) {
+    const release = heldName();
+    const user = userEvent.setup();
+    renderOver(tree);
+    await user.click(
+      await screen.findByRole("button", { name: /Generate from changes/ }),
+    );
+    await waitFor(() => expect(prompts).toHaveLength(1));
+    if (move) {
+      await user.click(screen.getByRole("combobox", { name: "Base it on" }));
+      await user.click(
+        await screen.findByRole("option", { name: /^origin\/main/ }),
+      );
+    }
+    await act(async () => release.resolve());
+    await macrotask();
+    return screen.getByRole("textbox", { name: "Branch name" });
+  }
+
+  it("lands a committed-work name while the base stays HEAD", async () => {
+    expect(await nameAcrossBase("clean", false)).toHaveValue("feat/held-name");
+  });
+
+  // Control: drop the committed-source check in `onName`; first failure A1.
+  it("drops a committed-work name once the base moves off HEAD", async () => {
+    // A1
+    expect(await nameAcrossBase("clean", true)).toHaveValue("");
+  });
+
+  // The dialog's own rule: uncommitted changes come along whatever the base.
+  // Control: apply the committed check to every source; first failure A1.
+  it("lands a working-tree name after the base moves", async () => {
+    // A1
+    expect(await nameAcrossBase("dirty", true)).toHaveValue("feat/held-name");
+  });
+});
+
+describe("useAiStream: nothing reaches the caller after an abort", () => {
+  // Control: drop the abort break in the stream loop; first failure A1.
+  it("never hands a chunk yielded after the abort to onChunk", async () => {
+    const gate = deferred<void>();
+    vi.mocked(createAiClient).mockResolvedValue({
+      stream: () =>
+        (async function* () {
+          yield "first";
+          await gate.promise;
+          yield " second";
+        })(),
+      testConnection: async () => ({ ok: true }),
+    } as never);
+    const onChunk = vi.fn();
+    const { result } = renderHook(() => useAiStream(REPO));
+    let run: Promise<string | null> = Promise.resolve(null);
+    act(() => {
+      run = result.current.run(async () => ({ system: "", prompt: "p" }), {
+        onChunk,
+      });
+    });
+    await waitFor(() => expect(onChunk).toHaveBeenCalledWith("first"));
+    act(() => result.current.cancel());
+    let final: string | null = "unset";
+    await act(async () => {
+      gate.resolve();
+      final = await run;
+    });
+    // A1
+    expect(onChunk).toHaveBeenCalledTimes(1);
+    // A2
+    expect(final).toBeNull();
+  });
 });

@@ -8,12 +8,18 @@ import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  type CreatePrIdentityInput,
+  createPrIdentity,
   createPrParentBranchesOptions,
   parentTargetBase,
+  sameCreatePrIdentity,
 } from "@/features/pulls/create-pr-parent";
 import {
+  type CreatePrDialogState,
+  type CreatePrPress,
+  cachedCreatePrIdentity,
   createPrRunInputs,
-  resolveParentRange,
+  resolveIdentityRange,
   resolvePrLens,
 } from "@/features/pulls/pr-generate-inputs";
 import {
@@ -37,9 +43,13 @@ import {
 import {
   branchAheadOptions,
   forgeStatusOptions,
+  remoteBranchesOptions,
   remotesOptions,
+  repoLabelsOptions,
 } from "@/lib/git/queries";
-import type { ForgeStatus, RepoLabel } from "@/lib/git/types";
+import type { ForgeStatus, RemoteLens, RepoLabel } from "@/lib/git/types";
+import { jiraLinkOptions } from "@/lib/jira/queries";
+import { reviewNoteKey } from "@/lib/review-notes/queries";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 
@@ -167,6 +177,35 @@ describe("awaitQueryInput", () => {
     stop();
   });
 
+  // Control: park offline on any mode but a literal "always"; first failure:
+  // the offlineFirst call assertion.
+  it("reads offline under a mode that doesn't park, its own or the client's", async () => {
+    onlineManager.setOnline(false);
+    const { wait, stop } = startInputWait(new AbortController().signal);
+    const own = client();
+    const first = vi.fn(() => Promise.resolve("first"));
+    expect(
+      await awaitQueryInput(
+        own,
+        { queryKey: KEY, queryFn: first, networkMode: "offlineFirst" },
+        wait,
+      ),
+    ).toBe("first");
+    expect(first).toHaveBeenCalledTimes(1);
+    const defaulted = client();
+    defaulted.setQueryDefaults(KEY, { networkMode: "always" });
+    const always = vi.fn(() => Promise.resolve("always"));
+    expect(
+      await awaitQueryInput(
+        defaulted,
+        { queryKey: KEY, queryFn: always },
+        wait,
+      ),
+    ).toBe("always");
+    expect(always).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
   it("starts no request once the wait ended", async () => {
     const qc = client();
     const answer = vi.fn(() => Promise.resolve("x"));
@@ -278,6 +317,7 @@ describe("resolvePrLens", () => {
   it("follows the gate once remotes and forge status answer", async () => {
     const qc = client();
     qc.setQueryData(remotesOptions(REPO).queryKey, ["origin", "upstream"]);
+    qc.setQueryData(forgeStatusOptions(REPO).queryKey, github);
     const { wait, stop } = startInputWait(new AbortController().signal);
     const forge = () => Promise.resolve(github);
     expect(await resolvePrLens(qc, REPO, "upstream", wait, forge)).toBe(
@@ -340,109 +380,221 @@ describe("resolvePrLens", () => {
   });
 });
 
-describe("resolveParentRange", () => {
-  const pressed = { base: "main", head: "feat" };
-  const aheadKey = (base: string) =>
-    branchAheadOptions(REPO, `refs/remotes/upstream/${base}`, "refs/heads/feat")
-      .queryKey;
-  const parentKey = createPrParentBranchesOptions(REPO).queryKey;
+describe("createPrIdentity", () => {
+  const input = (
+    over: Partial<CreatePrIdentityInput> = {},
+  ): CreatePrIdentityInput => ({
+    lens: "upstream",
+    base: "main",
+    head: "feat",
+    draft: 1,
+    parent: { pending: false, names: ["dev", "rel"], base: "dev" },
+    forkNames: ["main", "feat"],
+    forkBase: () => "main",
+    presetBase: null,
+    ...over,
+  });
 
-  it("gives the whole parent range", async () => {
-    const qc = client();
-    qc.setQueryData(parentKey, {
-      names: ["main", "dev"],
+  it("maps a base the parent lacks to its default, the reconcile's write", () => {
+    expect(createPrIdentity(input())).toEqual({
+      identity: {
+        lens: "upstream",
+        baseRef: "refs/remotes/upstream/dev",
+        head: "feat",
+        draft: 1,
+      },
+      base: "dev",
+      reseed: "dev",
+    });
+  });
+
+  it("keeps a base the parent has, and the seed while its read is pending", () => {
+    expect(createPrIdentity(input({ base: "rel" }))).toMatchObject({
+      identity: { baseRef: "refs/remotes/upstream/rel" },
+      reseed: null,
+    });
+    const pending = createPrIdentity(
+      input({ parent: { pending: true, names: [], base: "" } }),
+    );
+    expect(pending.reseed).toBeNull();
+    expect(pending.identity.baseRef).toBeNull();
+  });
+
+  it("reseeds a fork base that isn't local, and keeps a local one", () => {
+    expect(createPrIdentity(input({ lens: "origin", base: "dev" }))).toEqual({
+      identity: {
+        lens: "origin",
+        baseRef: "refs/heads/main",
+        head: "feat",
+        draft: 1,
+      },
+      base: "main",
+      reseed: "main",
+    });
+    expect(createPrIdentity(input({ lens: "origin" }))).toMatchObject({
+      identity: { baseRef: "refs/heads/main" },
+      reseed: null,
+    });
+  });
+
+  it("reads a selected preset's own ref on either side", () => {
+    const presetBase = { name: "x", ref: "refs/remotes/upstream/x" };
+    for (const lens of ["upstream", "origin"] as const)
+      expect(
+        createPrIdentity(input({ lens, base: "x", presetBase })),
+      ).toMatchObject({
+        identity: { baseRef: "refs/remotes/upstream/x" },
+        reseed: null,
+      });
+  });
+
+  it("matches only a decided identity, on every axis", () => {
+    const a = createPrIdentity(input()).identity;
+    expect(sameCreatePrIdentity(a, { ...a })).toBe(true);
+    expect(sameCreatePrIdentity(a, { ...a, lens: "origin" })).toBe(false);
+    expect(sameCreatePrIdentity(a, { ...a, baseRef: "refs/heads/dev" })).toBe(
+      false,
+    );
+    expect(sameCreatePrIdentity(a, { ...a, head: "x" })).toBe(false);
+    expect(sameCreatePrIdentity(a, { ...a, draft: 2 })).toBe(false);
+    const undecided = { ...a, baseRef: null };
+    expect(sameCreatePrIdentity(undecided, { ...undecided })).toBe(false);
+  });
+});
+
+describe("cachedCreatePrIdentity", () => {
+  const state: CreatePrDialogState = {
+    target: "upstream",
+    base: "main",
+    head: "feat",
+    draft: 1,
+    forkNames: ["main", "feat"],
+    forkBase: () => "main",
+    preset: undefined,
+  };
+  const seedGate = (qc: QueryClient, remotes: string[]) => {
+    qc.setQueryData(remotesOptions(REPO).queryKey, remotes);
+    qc.setQueryData(forgeStatusOptions(REPO).queryKey, github);
+  };
+
+  // Control: compute the lens from `state.target` alone; first failure: the
+  // closed-gate assertion.
+  it("follows the gate both ways, the reconcile applied", () => {
+    const open = client();
+    seedGate(open, ["origin", "upstream"]);
+    open.setQueryData(createPrParentBranchesOptions(REPO).queryKey, {
+      names: ["dev"],
       defaultBase: "dev",
       fetchError: null,
     });
-    qc.setQueryData(aheadKey("main"), [
-      { subject: "up one" },
-      { subject: "up two" },
-    ] as never);
-    const { wait, stop } = startInputWait(new AbortController().signal);
-    expect(await resolveParentRange(qc, REPO, pressed, wait)).toEqual({
-      base: "main",
-      commitSubjects: ["up one", "up two"],
-      baseDiffRef: "refs/remotes/upstream/main",
+    expect(cachedCreatePrIdentity(open, REPO, state).identity).toEqual({
+      lens: "upstream",
+      baseRef: "refs/remotes/upstream/dev",
+      head: "feat",
+      draft: 1,
     });
-    stop();
+    const closed = client();
+    seedGate(closed, ["origin"]);
+    expect(
+      cachedCreatePrIdentity(closed, REPO, { ...state, base: "dev" }).identity,
+    ).toEqual({
+      lens: "origin",
+      baseRef: "refs/heads/main",
+      head: "feat",
+      draft: 1,
+    });
   });
 
-  it("moves a base the parent lacks to its default, empty ahead included", async () => {
+  // Control: read the parent as answered; first failure: the reseed.
+  it("holds the seed undecided while the parent's read is pending", () => {
     const qc = client();
-    qc.setQueryData(parentKey, {
-      names: ["trunk"],
-      defaultBase: "trunk",
-      fetchError: null,
+    seedGate(qc, ["origin", "upstream"]);
+    expect(cachedCreatePrIdentity(qc, REPO, state)).toMatchObject({
+      identity: { lens: "upstream", baseRef: null },
+      reseed: null,
     });
-    qc.setQueryData(aheadKey("trunk"), [] as never);
-    const { wait, stop } = startInputWait(new AbortController().signal);
-    expect(await resolveParentRange(qc, REPO, pressed, wait)).toEqual({
-      base: "trunk",
-      commitSubjects: [],
-      baseDiffRef: "refs/remotes/upstream/trunk",
-    });
-    stop();
+  });
+});
+
+describe("resolveIdentityRange", () => {
+  const aheadKey = (base: string) =>
+    branchAheadOptions(REPO, base, "refs/heads/feat").queryKey;
+  const subjects = [{ subject: "one" }, { subject: "two" }] as never;
+  const identity = (lens: RemoteLens, baseRef: string | null) => ({
+    lens,
+    baseRef,
+    head: "feat",
+    draft: 1,
   });
 
-  it("keeps the pressed range on a failed parent read or an empty base", async () => {
-    const failed = client();
-    await failed
-      .fetchQuery({
-        queryKey: parentKey,
-        queryFn: () => Promise.reject(new Error("no upstream")),
-      })
-      .catch(() => undefined);
-    const empty = client();
-    empty.setQueryData(parentKey, {
-      names: [],
-      defaultBase: "",
-      fetchError: null,
-    });
+  it("reads the parent's range from its remote-tracking ref", async () => {
+    const qc = client();
+    qc.setQueryData(aheadKey("refs/remotes/upstream/dev"), subjects);
     const { wait, stop } = startInputWait(new AbortController().signal);
     expect(
-      await resolveParentRange(failed, REPO, pressed, wait),
-    ).toBeUndefined();
-    expect(
-      await resolveParentRange(empty, REPO, pressed, wait),
-    ).toBeUndefined();
+      await resolveIdentityRange(
+        qc,
+        REPO,
+        {
+          identity: identity("upstream", "refs/remotes/upstream/dev"),
+          base: "dev",
+        },
+        wait,
+      ),
+    ).toEqual({
+      base: "dev",
+      commitSubjects: ["one", "two"],
+      baseDiffRef: "refs/remotes/upstream/dev",
+    });
     stop();
   });
 
-  it("keeps the pressed range when the ahead read fails", async () => {
-    // Control: return { base, baseDiffRef } with the pressed subjects when the
-    // ahead read fails; first failure: this case.
+  it("reads origin's copy on the fork when the remote-branch read lists it", async () => {
     const qc = client();
-    qc.setQueryData(parentKey, {
-      names: ["main"],
-      defaultBase: "main",
-      fetchError: null,
-    });
+    qc.setQueryData(remoteBranchesOptions(REPO).queryKey, [
+      { name: "main", remote: "origin", lastCommitDate: "" },
+    ]);
+    qc.setQueryData(aheadKey("refs/remotes/origin/main"), subjects);
+    const { wait, stop } = startInputWait(new AbortController().signal);
+    expect(
+      await resolveIdentityRange(
+        qc,
+        REPO,
+        { identity: identity("origin", "refs/heads/main"), base: "main" },
+        wait,
+      ),
+    ).toMatchObject({ baseDiffRef: "refs/remotes/origin/main" });
+    stop();
+  });
+
+  it("answers undefined for an undecided base or a failed commits read", async () => {
+    const qc = client();
     await qc
       .fetchQuery({
-        queryKey: aheadKey("main"),
+        queryKey: aheadKey("refs/remotes/upstream/dev"),
         queryFn: () => Promise.reject(new Error("no ref")),
       })
       .catch(() => undefined);
     const { wait, stop } = startInputWait(new AbortController().signal);
-    expect(await resolveParentRange(qc, REPO, pressed, wait)).toBeUndefined();
-    stop();
-  });
-
-  it("keeps the pressed range when the parent read never answers", async () => {
-    vi.useFakeTimers();
-    const qc = client();
-    const held = deferred<never>();
-    void qc
-      .fetchQuery({ queryKey: parentKey, queryFn: () => held.promise })
-      .catch(() => undefined);
-    const { wait, stop } = startInputWait(new AbortController().signal);
-    let range: unknown = "unset";
-    void resolveParentRange(qc, REPO, pressed, wait).then((r) => {
-      range = r;
-    });
-    await vi.advanceTimersByTimeAsync(GENERATE_INPUT_WAIT_MS);
-    expect(range).toBeUndefined();
-    held.reject(new Error("late"));
+    expect(
+      await resolveIdentityRange(
+        qc,
+        REPO,
+        { identity: identity("upstream", null), base: "" },
+        wait,
+      ),
+    ).toBeUndefined();
+    expect(
+      await resolveIdentityRange(
+        qc,
+        REPO,
+        {
+          identity: identity("upstream", "refs/remotes/upstream/dev"),
+          base: "dev",
+        },
+        wait,
+      ),
+    ).toBeUndefined();
     stop();
   });
 });
@@ -486,31 +638,163 @@ describe("createPrRunInputs", () => {
       color: "ededed",
     }) as RepoLabel;
 
-  // Control: start the labels read after the range resolves; first failure:
-  // the availableLabels assertion.
-  it("reads the parent's labels while the parent range is still pending", async () => {
-    vi.useFakeTimers();
-    // No observer caches anything: only the run's own reads can answer.
-    const qc = client();
-    qc.setQueryData(remotesOptions(REPO).queryKey, ["origin", "upstream"]);
-    qc.setQueryData(forgeStatusOptions(REPO).queryKey, github);
-    const fetch = deferred<void>();
-    vi.mocked(gitFetchRemote).mockReturnValue(fetch.promise);
-    vi.mocked(forgeRepoLabels).mockImplementation(async (_repo, lens) => [
-      label(lens === "upstream" ? "parent-area" : "fork-only"),
-    ]);
-    const issues = vi.fn<ResolveIssueCandidates>(async () => []);
-    const run = createPrRunInputs(
-      qc,
-      {
-        repoPath: REPO,
-        target: "upstream",
-        lens: "origin",
+  /** A press on `main` → `feat`, shown under `lens`. */
+  const pressOf = (
+    over: {
+      target?: RemoteLens;
+      lens?: RemoteLens;
+      notes?: string;
+      notesOwned?: boolean;
+    } = {},
+  ): CreatePrPress => {
+    const lens = over.lens ?? "origin";
+    return {
+      repoPath: REPO,
+      state: {
+        target: over.target ?? "upstream",
         base: "main",
         head: "feat",
-        rangeFixed: false,
+        draft: 1,
+        forkNames: ["main", "feat"],
+        forkBase: () => "main",
+        preset: undefined,
       },
-      { issues, jira: vi.fn(async () => []) },
+      identity: {
+        lens,
+        baseRef:
+          lens === "upstream"
+            ? "refs/remotes/upstream/main"
+            : "refs/heads/main",
+        head: "feat",
+        draft: 1,
+      },
+      notes: over.notes ?? "",
+      notesOwned: over.notesOwned ?? false,
+    };
+  };
+  const lensesRead = () =>
+    vi.mocked(forgeRepoLabels).mock.calls.map(([, lens]) => lens);
+  const noCandidates = () => ({
+    issues: vi.fn<ResolveIssueCandidates>(async () => []),
+    jira: vi.fn(async () => []),
+  });
+
+  beforeEach(() => {
+    vi.mocked(forgeRepoLabels).mockReset();
+  });
+
+  // Control: in `resolvePrLens`, decide the gate over `forge()`'s answer in
+  // place of the cache; first failure A1.
+  it("awaits the parent's range when a sign-in lands before remotes answer", async () => {
+    const qc = client();
+    qc.setQueryData(forgeStatusOptions(REPO).queryKey, {
+      ...github,
+      authenticated: false,
+    });
+    const remotes = deferred<string[]>();
+    void qc.fetchQuery({
+      queryKey: remotesOptions(REPO).queryKey,
+      queryFn: () => remotes.promise,
+    });
+    const parent = deferred<{
+      names: string[];
+      defaultBase: string;
+      fetchError: string | null;
+    }>();
+    void qc.fetchQuery({
+      queryKey: createPrParentBranchesOptions(REPO).queryKey,
+      queryFn: () => parent.promise,
+    });
+    qc.setQueryData(
+      branchAheadOptions(REPO, "refs/remotes/upstream/main", "refs/heads/feat")
+        .queryKey,
+      [{ subject: "parent one" }] as never,
+    );
+    qc.setQueryData(repoLabelsOptions(REPO, "upstream").queryKey, []);
+    qc.setQueryData(repoLabelsOptions(REPO, "origin").queryKey, []);
+    const run = createPrRunInputs(qc, pressOf(), noCandidates());
+    const { wait, stop } = startInputWait(new AbortController().signal);
+    // The run's forge read answers at once, signed out.
+    const inputs = run.inputs(wait);
+    await macrotask();
+    qc.setQueryData(forgeStatusOptions(REPO).queryKey, github);
+    remotes.resolve(["origin", "upstream"]);
+    await macrotask();
+    parent.resolve({ names: ["main"], defaultBase: "main", fetchError: null });
+    // A1
+    expect(await run.range(wait)).toEqual({
+      base: "main",
+      commitSubjects: ["parent one"],
+      baseDiffRef: "refs/remotes/upstream/main",
+    });
+    expect(run.fellBackFrom()).toBeNull();
+    expect(run.target()).toEqual({ repoPath: REPO, lens: "upstream" });
+    await inputs;
+    stop();
+  });
+
+  // Control: drop the decided lens from the run's `cachedCreatePrIdentity`
+  // call; first failure A1.
+  it("keeps its decided lens when the gate closes during the parent read", async () => {
+    const qc = client();
+    qc.setQueryData(forgeStatusOptions(REPO).queryKey, github);
+    qc.setQueryData(remotesOptions(REPO).queryKey, ["origin", "upstream"]);
+    const parent = deferred<{
+      names: string[];
+      defaultBase: string;
+      fetchError: string | null;
+    }>();
+    void qc.fetchQuery({
+      queryKey: createPrParentBranchesOptions(REPO).queryKey,
+      queryFn: () => parent.promise,
+    });
+    qc.setQueryData(
+      branchAheadOptions(REPO, "refs/remotes/upstream/main", "refs/heads/feat")
+        .queryKey,
+      [{ subject: "parent one" }] as never,
+    );
+    const run = createPrRunInputs(qc, pressOf(), noCandidates());
+    const { wait, stop } = startInputWait(new AbortController().signal);
+    const range = run.range(wait);
+    await macrotask();
+    // The run decided upstream; the gate closes before the parent answers.
+    qc.setQueryData(forgeStatusOptions(REPO).queryKey, {
+      ...github,
+      authenticated: false,
+    });
+    parent.resolve({ names: ["main"], defaultBase: "main", fetchError: null });
+    // A1
+    expect(await range).toMatchObject({
+      baseDiffRef: "refs/remotes/upstream/main",
+    });
+    expect(run.identity().lens).toBe("upstream");
+    stop();
+  });
+
+  // Control: start the label read after `await range(wait)`; first failure A1.
+  it("reads labels while a slow range is still pending", async () => {
+    vi.useFakeTimers();
+    const qc = client();
+    qc.setQueryData(forgeStatusOptions(REPO).queryKey, github);
+    // The gate is closed, so a parent press moves to the fork's range.
+    qc.setQueryData(remotesOptions(REPO).queryKey, ["origin"]);
+    qc.setQueryData(remoteBranchesOptions(REPO).queryKey, []);
+    void qc.fetchQuery({
+      queryKey: branchAheadOptions(REPO, "refs/heads/main", "refs/heads/feat")
+        .queryKey,
+      queryFn: () =>
+        new Promise((r) =>
+          setTimeout(() => r([{ subject: "fork one" }] as never), 4_000),
+        ),
+    });
+    vi.mocked(forgeRepoLabels).mockImplementation(
+      (_repo, lens) =>
+        new Promise((r) => setTimeout(() => r([label(`${lens}-late`)]), 2_000)),
+    );
+    const run = createPrRunInputs(
+      qc,
+      pressOf({ lens: "upstream" }),
+      noCandidates(),
     );
     const { wait, stop } = startInputWait(new AbortController().signal);
     let inputs: Awaited<ReturnType<typeof run.inputs>> | undefined;
@@ -518,19 +802,131 @@ describe("createPrRunInputs", () => {
       inputs = v;
     });
     await vi.advanceTimersByTimeAsync(GENERATE_INPUT_WAIT_MS);
+    expect(run.target()).toEqual({ repoPath: REPO, lens: "origin" });
+    // A1
     expect(inputs?.availableLabels).toEqual([
-      { name: "parent-area", description: "parent-area desc" },
+      { name: "origin-late", description: "origin-late desc" },
     ]);
+    stop();
+  });
+
+  // Control: keep the upstream target when the parent range is undefined;
+  // first failure: the target assertion.
+  it("falls back to origin whole when the parent range never answers", async () => {
+    vi.useFakeTimers();
+    const qc = client();
+    qc.setQueryData(remotesOptions(REPO).queryKey, ["origin", "upstream"]);
+    qc.setQueryData(forgeStatusOptions(REPO).queryKey, github);
+    qc.setQueryData(repoLabelsOptions(REPO, "origin").queryKey, [
+      label("fork-only"),
+    ]);
+    const fetch = deferred<void>();
+    vi.mocked(gitFetchRemote).mockReturnValue(fetch.promise);
+    vi.mocked(forgeRepoLabels).mockImplementation(async (_repo, lens) => [
+      label(`${lens}-read`),
+    ]);
+    const issues = vi.fn<ResolveIssueCandidates>(async () => []);
+    const press = pressOf();
+    const run = createPrRunInputs(qc, press, {
+      issues,
+      jira: vi.fn(async () => []),
+    });
+    const { wait, stop } = startInputWait(new AbortController().signal);
+    let inputs: Awaited<ReturnType<typeof run.inputs>> | undefined;
+    void run.inputs(wait).then((v) => {
+      inputs = v;
+    });
+    await vi.advanceTimersByTimeAsync(GENERATE_INPUT_WAIT_MS);
     // The parent range was asked for and never answered within the wait.
     expect(gitFetchRemote).toHaveBeenCalledTimes(1);
     expect(await run.range(wait)).toBeUndefined();
-    expect(run.target()).toEqual({ repoPath: REPO, lens: "upstream" });
+    expect(run.target()).toEqual({ repoPath: REPO, lens: "origin" });
+    expect(run.fellBackFrom()).toBe("upstream");
+    expect(run.identity()).toEqual(press.identity);
+    expect(inputs?.availableLabels).toEqual([
+      { name: "fork-only", description: "fork-only desc" },
+    ]);
+    // The decided lens's labels were read too, and the fallback left them.
+    expect(lensesRead()).toEqual(["upstream"]);
     expect(issues).toHaveBeenCalledWith(expect.anything(), wait, {
-      sig: { repoPath: REPO, lens: "upstream" },
+      sig: { repoPath: REPO, lens: "origin" },
       commitSubjects: undefined,
     });
-    expect(inputs?.targetAcceptsLabels).toBe(false);
     fetch.resolve();
+    stop();
+  });
+
+  // Control: start the Jira read after the lens resolves; first failure: the
+  // first `jira` assertion.
+  it("reads Jira candidates while the lens gate is still pending", async () => {
+    const qc = client();
+    const remotes = deferred<string[]>();
+    void qc.fetchQuery({
+      queryKey: remotesOptions(REPO).queryKey,
+      queryFn: () => remotes.promise,
+    });
+    qc.setQueryData(forgeStatusOptions(REPO).queryKey, {
+      provider: "bitbucket",
+      authenticated: true,
+    } as ForgeStatus);
+    const link = {
+      siteHost: "acme.atlassian.net",
+      projectKey: "KEY",
+      projectName: "Key",
+    };
+    qc.setQueryData(jiraLinkOptions(REPO).queryKey, link);
+    qc.setQueryData(repoLabelsOptions(REPO, "origin").queryKey, []);
+    // The closed gate moves the run to the fork's range.
+    qc.setQueryData(
+      branchAheadOptions(REPO, "refs/heads/main", "refs/heads/feat").queryKey,
+      [],
+    );
+    const jira = vi.fn(async () => []);
+    const run = createPrRunInputs(qc, pressOf({ lens: "upstream" }), {
+      issues: vi.fn(async () => []),
+      jira,
+    });
+    const { wait, stop } = startInputWait(new AbortController().signal);
+    const inputs = run.inputs(wait);
+    await macrotask();
+    expect(jira).toHaveBeenCalledWith(link, wait);
+    remotes.resolve(["origin"]);
+    expect((await inputs).jiraCandidates).toEqual([]);
+    stop();
+  });
+
+  // Control: pin the pressed field's value whenever a deposit read answered at
+  // the press; first failure: the `after` assertion.
+  it("pins an owned field's value, else the pressed head's deposit", async () => {
+    const qc = client();
+    qc.setQueryData(forgeStatusOptions(REPO).queryKey, github);
+    qc.setQueryData(repoLabelsOptions(REPO, "origin").queryKey, []);
+    const note = deferred<{ body: string; savedAt: string } | null>();
+    void qc.fetchQuery({
+      queryKey: reviewNoteKey(REPO, "feat"),
+      queryFn: () => note.promise,
+    });
+    const runWith = (over: { notes?: string; notesOwned?: boolean }) =>
+      createPrRunInputs(qc, pressOf({ target: "origin", ...over }), {
+        issues: vi.fn(async () => []),
+        jira: vi.fn(async () => []),
+      });
+    const { wait, stop } = startInputWait(new AbortController().signal);
+    const typed = runWith({ notes: "Typed note", notesOwned: true }).inputs(
+      wait,
+    );
+    const cleared = runWith({ notesOwned: true }).inputs(wait);
+    const empty = runWith({}).inputs(wait);
+    // Another head's seed still showing never stands in for this head's.
+    const otherSeed = runWith({ notes: "Seed of another head" }).inputs(wait);
+    note.resolve({ body: "Deposited note", savedAt: "" });
+    expect((await typed).reviewNotes).toBe("Typed note");
+    expect((await cleared).reviewNotes).toBeUndefined();
+    expect((await empty).reviewNotes).toBe("Deposited note");
+    expect((await otherSeed).reviewNotes).toBe("Deposited note");
+    // An answered deposit the field hasn't seeded yet still reaches the run.
+    const after = runWith({}).inputs(wait);
+    expect((await after).reviewNotes).toBe("Deposited note");
     stop();
   });
 });
@@ -564,8 +960,9 @@ describe("useGeneratePrDescription waits for its inputs inside the run", () => {
     vi.mocked(createAiClient)
       .mockReset()
       .mockResolvedValue({
-        stream: (req: { prompt: string }) => {
-          prompts.push(req.prompt);
+        // Labels and issue candidates ride the system part, so both are kept.
+        stream: (req: { system?: string; prompt: string }) => {
+          prompts.push(`${req.system ?? ""}\n${req.prompt}`);
           return (async function* () {
             yield "Title: T\n\nBody";
           })();
@@ -599,6 +996,31 @@ describe("useGeneratePrDescription waits for its inputs inside the run", () => {
     expect(prompts[0]).not.toContain("## Labels");
   });
 
+  it("streams the labels and candidates its resolver answers", async () => {
+    const { result } = renderGenerator();
+    act(() => {
+      void result.current.generate(
+        "main",
+        "feat",
+        ["work"],
+        vi.fn(),
+        async () => ({
+          availableLabels: [{ name: "bug", description: "" }],
+          issueCandidates: [
+            { number: 12, title: "Parser crash on save", state: "OPEN" },
+          ],
+        }),
+      );
+    });
+    await waitFor(() => expect(prompts).toHaveLength(1));
+    expect(prompts[0]).toContain("## Labels");
+    expect(prompts[0]).toContain("bug");
+    // A candidate line; the prompt's own examples spell `#123`.
+    expect(prompts[0]).toMatch(/^- #12 /m);
+  });
+
+  // Control: answer a leaked label when the resolver rejects; first failure:
+  // the "## Labels" assertion.
   it("streams without labels or candidates when the resolver rejects (c)", async () => {
     const { result } = renderGenerator();
     act(() => {
@@ -608,7 +1030,8 @@ describe("useGeneratePrDescription waits for its inputs inside the run", () => {
     });
     await waitFor(() => expect(prompts).toHaveLength(1));
     expect(prompts[0]).not.toContain("## Labels");
-    expect(prompts[0]).not.toMatch(/#\d+/);
+    // No candidate line; the system part's own examples spell `#123`.
+    expect(prompts[0]).not.toMatch(/^- #\d+ /m);
   });
 
   // Control: await the inputs ahead of the bail on every scope; first failure:

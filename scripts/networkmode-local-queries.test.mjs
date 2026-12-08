@@ -185,9 +185,11 @@ const INVOKE_COMMAND_RE = /^invoke\s*(?:<[^()]*?>)?\s*\(\s*(["'])([\w-]+)\1/;
 /** A brace that opens a TYPE body, read from the masked text before it: an
  *  interface's, a `type X =` alias's, or an `&` / `|` operand's (no options
  *  object follows a single `&` or `|`). Any other type position (`o: { … }`)
- *  is read as an object, so a member there still fails as a non-key. */
+ *  is read as an object, so a member there still fails as a non-key. An
+ *  alias's type parameters hold no declaration keyword: without a semicolon
+ *  the alias's statement would otherwise run on to the next one's `= {`. */
 const TYPE_BODY_RE =
-  /(?:\binterface\s+[\w$]+[^{};=]*|\btype\s+[\w$]+\s*(?:<[^{};]*>)?\s*=\s*|(?<![&|])[&|]\s*)$/;
+  /(?:\binterface\s+[\w$]+[^{};=]*|\btype\s+[\w$]+\s*(?:<(?:(?!\b(?:const|let|var)\b)[^{};])*>)?\s*=\s*|(?<![&|])[&|]\s*)$/;
 
 /** Whether `index` sits at nesting depth zero between `from` and itself. */
 function atTopLevel(masked, from, index) {
@@ -541,6 +543,8 @@ test("a type member is no options object, and only type bodies are skipped", () 
     "after &&": "const o = on && { queryFn: () => gitLog(r) };",
     "after ||": "const o = given || { queryFn: () => gitLog(r) };",
     "after =": "const o = { queryFn: () => gitLog(r) };",
+    "after a semicolon-free generic alias":
+      "type Id<T> = T\nconst opts: QueryOptions<Data> = { queryFn: () => gitLog(r) };",
   };
   for (const [name, src] of Object.entries(objects)) {
     const r = scanSource(src, "fixture.ts");

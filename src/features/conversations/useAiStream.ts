@@ -33,8 +33,9 @@ export interface AiStreamRequest {
  *
  * `buildRequest` does its own context fetch + prompt build (handed the run's
  * abort signal) and may return null to bail silently (after toasting itself).
- * `onChunk` fires with the cumulative buffer per delta for live previews. `run` resolves with the final buffer, or
- * null if it bailed / aborted / errored, so the caller can parse the result.
+ * `onChunk` fires with the cumulative buffer per delta for live previews. `run`
+ * resolves with the final buffer, or null if it bailed / aborted / errored, so
+ * the caller can parse the result.
  *
  * The one-shot generator path (`createAiClient`): HTTP providers stream over the
  * AI SDK, CLI providers stream from an agent-CLI subprocess through
@@ -72,10 +73,14 @@ export function useAiStream(repoPath: string) {
           abortSignal: abort.signal,
           repoPath,
         })) {
+          // A stream may keep yielding after its abort (a provider that ignores
+          // the signal), and the caller has moved on by then: nothing past the
+          // abort reaches it, the final buffer included.
+          if (abort.signal.aborted) break;
           buffer += chunk;
           opts?.onChunk?.(buffer);
         }
-        return buffer;
+        return abort.signal.aborted ? null : buffer;
       } catch (e) {
         if (!abort.signal.aborted) {
           // The surface that started this run may be off-screen by now, so a

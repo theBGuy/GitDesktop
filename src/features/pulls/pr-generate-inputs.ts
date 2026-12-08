@@ -4,6 +4,7 @@ import {
   branchAheadOptions,
   forgeFeatureReady,
   forgeStatusOptions,
+  remoteBranchesOptions,
   remotesOptions,
   repoLabelsOptions,
 } from "@/lib/git/queries";
@@ -11,10 +12,14 @@ import type { ForgeStatus, RemoteLens } from "@/lib/git/types";
 import { jiraLinkOptions } from "@/lib/jira/queries";
 import type { JiraLink } from "@/lib/jira/store";
 import { lensFromReads } from "@/lib/repo-lens/queries";
+import { reviewNoteOptions } from "@/lib/review-notes/queries";
 import {
+  type CreatePrIdentity,
+  createPrIdentity,
   createPrParentBranchesOptions,
   parentDefaultBase,
-  parentTargetBase,
+  presetBaseFor,
+  sameCreatePrIdentity,
 } from "./create-pr-parent";
 import type { LabelTargetSig } from "./pr-label-selection";
 import type { PrRange, ResolvePrInputs } from "./useGeneratePrDescription";
@@ -62,8 +67,10 @@ export async function resolvePrForgeInputs(
 }
 
 /** The Create dialog's run target, decided as the dialog's lens gate decides
- *  it once its reads answer. A gate that doesn't answer within the wait, or
- *  fails, reads closed, so the run pins "origin" as the dialog shows then. */
+ *  it once its reads answer: over the caches as they read after `forge` (the
+ *  run's forge read) settles, so an answer that landed during the wait, such
+ *  as a sign-in, counts. A gate that doesn't answer within the wait, or fails,
+ *  reads closed, so the run pins "origin" as the dialog shows then. */
 export async function resolvePrLens(
   queryClient: QueryClient,
   repoPath: string,
@@ -79,38 +86,106 @@ export async function resolvePrLens(
   );
   // Without an upstream remote the gate is closed whatever forge status says.
   if (!remotes?.includes("upstream")) return "origin";
-  return lensFromReads(await forge(), remotes, undefined).gate
+  await forge();
+  return lensFromReads(
+    queryClient.getQueryData<ForgeStatus>(
+      forgeStatusOptions(repoPath).queryKey,
+    ),
+    queryClient.getQueryData<string[]>(remotesOptions(repoPath).queryKey),
+    undefined,
+  ).gate
     ? "upstream"
     : "origin";
 }
 
-/** The parent-side range a press on the fork's range moves to once the run's
- *  target resolved to the parent. Whole or undefined: an unanswered or failed
- *  read, or no parent base, keeps the whole pressed range. */
-export async function resolveParentRange(
+/** The Create dialog's side of its content identity, which no cache holds. */
+export interface CreatePrDialogState {
+  /** The "Create in" choice. */
+  target: RemoteLens;
+  base: string;
+  head: string;
+  draft: number;
+  forkNames: readonly string[];
+  forkBase: () => string;
+  /** The preset the dialog applied. */
+  preset: { target: RemoteLens; base: string; baseRef?: string } | undefined;
+}
+
+const answered = (state: { status: string } | undefined) =>
+  state !== undefined && state.status !== "pending";
+
+/** The Create dialog's content identity over the caches as they read now: the
+ *  gate and the parent's branches the dialog's reconcile settles on, whether
+ *  or not its observers have rendered them yet. A run passes the lens it
+ *  already decided (`decided`), so its identity never takes a second gate
+ *  decision from a newer cache. */
+export function cachedCreatePrIdentity(
   queryClient: QueryClient,
   repoPath: string,
-  pressed: { base: string; head: string },
+  state: CreatePrDialogState,
+  decided?: RemoteLens,
+): ReturnType<typeof createPrIdentity> {
+  const forge = queryClient.getQueryState<ForgeStatus>(
+    forgeStatusOptions(repoPath).queryKey,
+  );
+  const remotes = queryClient.getQueryState<string[]>(
+    remotesOptions(repoPath).queryKey,
+  );
+  const parent = queryClient.getQueryState(
+    createPrParentBranchesOptions(repoPath).queryKey,
+  );
+  const lens: RemoteLens =
+    decided ??
+    (lensFromReads(forge?.data, remotes?.data, undefined).gate &&
+    state.target === "upstream"
+      ? "upstream"
+      : "origin");
+  return createPrIdentity({
+    lens,
+    base: state.base,
+    head: state.head,
+    draft: state.draft,
+    parent: {
+      pending: !answered(parent),
+      names: parent?.data?.names ?? [],
+      base: parentDefaultBase(parent?.data),
+    },
+    forkNames: state.forkNames,
+    forkBase: state.forkBase,
+    presetBase: presetBaseFor(
+      state.preset,
+      state.target,
+      lens,
+      answered(forge) && answered(remotes),
+    ),
+  });
+}
+
+/** The range an identity describes, read as the dialog's count reads it: the
+ *  identity's base ref, or on origin without a preset ref, origin's copy when
+ *  the remote-branch read lists one. Undefined when the base is undecided or
+ *  the commits read failed or didn't answer within the wait. */
+export async function resolveIdentityRange(
+  queryClient: QueryClient,
+  repoPath: string,
+  resolved: { identity: CreatePrIdentity; base: string },
   wait: InputWait,
 ): Promise<PrRange | undefined> {
-  const parent = await awaitQueryInput(
-    queryClient,
-    createPrParentBranchesOptions(repoPath),
-    wait,
-  );
-  if (!parent) return undefined;
-  const base =
-    parentTargetBase({
-      base: pressed.base,
-      parentNames: parent.names,
-      parentBase: parentDefaultBase(parent),
-      presetActive: false,
-    }) ?? pressed.base;
-  if (!base) return undefined;
-  const baseDiffRef = `refs/remotes/upstream/${base}`;
+  const { identity, base } = resolved;
+  if (identity.baseRef === null) return undefined;
+  let baseDiffRef = identity.baseRef;
+  if (identity.lens === "origin" && baseDiffRef === `refs/heads/${base}`) {
+    const remote = await awaitQueryInput(
+      queryClient,
+      remoteBranchesOptions(repoPath),
+      wait,
+    );
+    if (remote?.some((b) => b.remote === "origin" && b.name === base))
+      baseDiffRef = `refs/remotes/origin/${base}`;
+  }
   const ahead = await awaitQueryInput(
     queryClient,
-    branchAheadOptions(repoPath, baseDiffRef, `refs/heads/${pressed.head}`),
+    branchAheadOptions(repoPath, baseDiffRef, `refs/heads/${identity.head}`),
     wait,
   );
   if (!ahead) return undefined;
@@ -121,42 +196,110 @@ export async function resolveParentRange(
   };
 }
 
+/** Pins a run's reviewer notes at the press. A field the user owns (typed in,
+ *  or cleared) gives its own value. Otherwise it shows a deposit or waits for
+ *  one, so the run takes the pressed head's deposit: cached at any age, else
+ *  read under the run's wait. */
+export function pinReviewNotes(
+  queryClient: QueryClient,
+  repoPath: string,
+  head: string,
+  pressed: string,
+  owned: boolean,
+): (wait: InputWait) => Promise<string | undefined> {
+  if (owned) {
+    const typed = pressed.trim() || undefined;
+    return async () => typed;
+  }
+  if (!head) return async () => undefined;
+  const options = reviewNoteOptions(repoPath, head);
+  const cached = queryClient.getQueryData(options.queryKey);
+  if (cached !== undefined) {
+    const body = cached?.body.trim() || undefined;
+    return async () => body;
+  }
+  return async (wait) =>
+    (await awaitQueryInput(queryClient, options, wait))?.body.trim() ||
+    undefined;
+}
+
+/** What a local pull request draft describes: two local branches and the
+ *  form draft. */
+export interface LocalPrIdentity {
+  baseRef: string;
+  head: string;
+  draft: number;
+}
+
+export function localPrIdentity(
+  base: string,
+  head: string,
+  draft: number,
+): LocalPrIdentity {
+  return { baseRef: `refs/heads/${base}`, head, draft };
+}
+
+export function sameLocalPrIdentity(
+  a: LocalPrIdentity,
+  b: LocalPrIdentity,
+): boolean {
+  return a.baseRef === b.baseRef && a.head === b.head && a.draft === b.draft;
+}
+
 /** What a Create dialog press pins for its run. */
 export interface CreatePrPress {
   repoPath: string;
-  /** The dialog's `target` state at the press. */
-  target: RemoteLens;
-  /** The lens the press render showed. */
-  lens: RemoteLens;
-  base: string;
-  head: string;
-  /** A preset base is selected: its ref already names the range. */
-  rangeFixed: boolean;
+  state: CreatePrDialogState;
+  /** What the pressed range describes: the press render's lens and the shown
+   *  base's identity ref, which the reconcile may not have settled yet. */
+  identity: CreatePrIdentity;
+  /** The "Notes for reviewers" field at the press. */
+  notes: string;
+  /** The user owns the notes field's value. */
+  notesOwned: boolean;
 }
 
-/** One Create dialog run: its range and inputs, sharing one forge read, one
- *  lens decision and one range per run. */
+/** One Create dialog run: its range and inputs over one forge read and one
+ *  lens decision. The forge inputs (issue linking, the Jira link, whether the
+ *  target takes labels) come from that forge read as it first answered, while
+ *  the lens is decided over the caches once its reads settle. */
 export interface CreatePrRun {
-  /** The target the run validates against: the press render's until the lens
-   *  resolves, before the first chunk. */
+  /** The target the run's proposals are stamped with (labels, issue chips):
+   *  the pressed lens until the range resolves, before the first chunk. */
   target: () => LabelTargetSig;
-  /** A press on the fork whose run resolves to the parent moves the whole
-   *  range to the parent's base; undefined keeps the pressed range. */
+  /** What the run describes, which delivery and the label pick compare with
+   *  the dialog's: the pressed identity, or the one the run resolved for its
+   *  decided lens once it read that range. */
+  identity: () => CreatePrIdentity;
+  /** The lens whose range the run couldn't read in time, so it describes the
+   *  pressed range instead; null otherwise. */
+  fellBackFrom: () => RemoteLens | null;
+  /** Undefined keeps the pressed range. */
   range: (wait: InputWait) => Promise<PrRange | undefined>;
   inputs: ResolvePrInputs;
 }
 
 /** Composes a Create dialog run's inputs. Each read starts once what it needs
- *  has answered: labels right after the lens, forge inputs beside the range,
- *  Jira after the forge inputs, and only the issue candidates after the range,
- *  so a slow parent range never starves a read that doesn't need it. */
+ *  has answered: forge inputs, Jira and the notes at once, labels once the
+ *  run's lens is decided (that lens's and, for a fallback, the pressed one's),
+ *  the issue candidates after the range, which decides the run's target, so a
+ *  slow read never starves one that doesn't need it. */
 export function createPrRunInputs(
   queryClient: QueryClient,
   press: CreatePrPress,
   candidates: { issues: ResolveIssueCandidates; jira: ResolveJiraCandidates },
 ): CreatePrRun {
-  const { repoPath } = press;
-  let runTarget: LabelTargetSig = { repoPath, lens: press.lens };
+  const { repoPath, state } = press;
+  const notes = pinReviewNotes(
+    queryClient,
+    repoPath,
+    state.head,
+    press.notes,
+    press.notesOwned,
+  );
+  let identity = press.identity;
+  let runTarget: LabelTargetSig = { repoPath, lens: press.identity.lens };
+  let fellBackFrom: RemoteLens | null = null;
   let forgeRead: Promise<ForgeStatus | undefined> | undefined;
   const forgeOnce = (wait: InputWait) => {
     forgeRead ??= awaitQueryInput(
@@ -166,54 +309,82 @@ export function createPrRunInputs(
     );
     return forgeRead;
   };
+  // The run's one gate decision: its identity, range and labels all take it.
   let lensRead: Promise<RemoteLens> | undefined;
   const lensOnce = (wait: InputWait) => {
-    lensRead ??= resolvePrLens(queryClient, repoPath, press.target, wait, () =>
+    lensRead ??= resolvePrLens(queryClient, repoPath, state.target, wait, () =>
       forgeOnce(wait),
-    ).then((lens) => {
-      runTarget = { repoPath, lens };
-      return lens;
-    });
+    );
     return lensRead;
   };
   let rangeRead: Promise<PrRange | undefined> | undefined;
   const range = (wait: InputWait) => {
-    rangeRead ??= lensOnce(wait).then((lens) =>
-      lens === "upstream" && press.lens === "origin" && !press.rangeFixed
-        ? resolveParentRange(
-            queryClient,
-            repoPath,
-            { base: press.base, head: press.head },
-            wait,
-          )
-        : undefined,
-    );
+    rangeRead ??= (async () => {
+      // The reads the dialog's reconcile settles on: the gate's, then the
+      // parent's branches once it opened.
+      const lens = await lensOnce(wait);
+      if (lens === "upstream")
+        await awaitQueryInput(
+          queryClient,
+          createPrParentBranchesOptions(repoPath),
+          wait,
+        );
+      const resolved = cachedCreatePrIdentity(
+        queryClient,
+        repoPath,
+        state,
+        lens,
+      );
+      if (sameCreatePrIdentity(resolved.identity, press.identity))
+        return undefined;
+      const moved = await resolveIdentityRange(
+        queryClient,
+        repoPath,
+        resolved,
+        wait,
+      );
+      if (moved) {
+        identity = resolved.identity;
+        runTarget = { repoPath, lens: resolved.identity.lens };
+      } else fellBackFrom = resolved.identity.lens;
+      return moved;
+    })();
     return rangeRead;
   };
   const inputs: ResolvePrInputs = async (wait) => {
+    const notesP = notes(wait);
     const forgeInputs = resolvePrForgeInputs(queryClient, repoPath, wait, {
       withJira: true,
       forge: () => forgeOnce(wait),
     });
-    const rangeP = range(wait);
-    await lensOnce(wait);
+    // Needs only the forge inputs, so it starts before the range settles.
+    const jiraP = forgeInputs
+      .then(({ jiraLink }) => candidates.jira(jiraLink, wait))
+      .catch(() => undefined);
+    // The run's target is the decided lens, or the pressed one after a
+    // fallback, so both start before the range settles.
+    const labelReads = lensOnce(wait).then((lens) => {
+      const read = (l: RemoteLens) =>
+        awaitQueryInput(queryClient, repoLabelsOptions(repoPath, l), wait);
+      const reads = new Map([[lens, read(lens)]]);
+      const pressed = press.identity.lens;
+      if (pressed !== lens) reads.set(pressed, read(pressed));
+      return reads;
+    });
+    const moved = await range(wait);
     const target = runTarget;
-    const labelsP = awaitQueryInput(
-      queryClient,
-      repoLabelsOptions(target.repoPath, target.lens),
-      wait,
-    );
+    const labelsP = labelReads.then((reads) => reads.get(target.lens));
     const { forge, canLinkIssues, jiraLink } = await forgeInputs;
-    const jiraP = candidates.jira(jiraLink, wait);
-    const moved = await rangeP;
-    const [issueCandidates, jiraCandidates, labels] = await Promise.all([
-      candidates.issues(canLinkIssues, wait, {
-        sig: target,
-        commitSubjects: moved?.commitSubjects,
-      }),
-      jiraP,
-      labelsP,
-    ]);
+    const [issueCandidates, jiraCandidates, labels, reviewNotes] =
+      await Promise.all([
+        candidates.issues(canLinkIssues, wait, {
+          sig: target,
+          commitSubjects: moved?.commitSubjects,
+        }),
+        jiraP,
+        labelsP,
+        notesP,
+      ]);
     return {
       provider: forge?.provider ?? undefined,
       availableLabels:
@@ -225,7 +396,14 @@ export function createPrRunInputs(
       // path.
       targetAcceptsLabels:
         target.lens !== "upstream" && forgeFeatureReady(forge, "mrLabels"),
+      reviewNotes,
     };
   };
-  return { target: () => runTarget, range, inputs };
+  return {
+    target: () => runTarget,
+    identity: () => identity,
+    fellBackFrom: () => fellBackFrom,
+    range,
+    inputs,
+  };
 }

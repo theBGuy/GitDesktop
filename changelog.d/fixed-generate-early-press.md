@@ -1,1 +1,4 @@
-- Pressing Generate right after opening a dialog now gives the same result as waiting: a new pull request's description proposes labels and linked issues, release notes cover the range since the previous tag, and a branch name follows the repository's prefixes. Generation waits up to a few seconds for those lists to load.
+- Pressing Generate right after opening a dialog now waits a few seconds for
+  the lists it needs: a new pull request's description proposes labels and
+  linked issues, release notes cover the range since the previous tag, and a
+  branch name follows the repository's prefixes.

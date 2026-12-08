@@ -2004,15 +2004,41 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `.data` snapshot read at the press: cached data at any age answers at once, a
   read still loading is waited for under ONE deadline per run
   (`GENERATE_INPUT_WAIT_MS`) and the run's abort signal, and a failed, paused or
-  unanswered read leaves the input out. Each run fixes its target once, before
+  unanswered read leaves the input out. Each run pins its inputs once, before
   the first chunk (at the press, or for CreatePrDialog inside the run after its
-  lens gate), and reads nothing live afterwards. Adopters take no such value as
-  a plain argument: `useGeneratePrDescription` and `useGenerateReleaseNotes`
-  through a required `inputs` resolver, `useGenerateBranchName` by reading the
-  branch list and the committed-work lookup (`resolveCommittedNameSource`)
-  itself, the linked-issue hooks through `pinCandidates()`, called in the press
-  handler so a reseed that lands before the run's first read cannot mix two
-  cycles.
+  lens gate). Delivery then checks the dialog's live identity (CreatePrDialog's
+  lens, base, head and draft; the local dialog's branch pair and draft; the
+  release dialog's tag and range; New Branch's base and committed-work source)
+  and drops a result whose identity moved, cancelling the run where it can. A
+  repo switch aborts the run instead. CreatePrDialog's identity is one
+  function, `createPrIdentity` (`src/features/pulls/create-pr-parent.ts`): lens,
+  full base ref, head and form draft, with the dialog's base reconcile applied.
+  The reconcile writes its `reseed`. The run decides its lens once, over the
+  gate's caches as they read after its forge and remotes reads settle; its
+  identity takes that lens (`cachedCreatePrIdentity` given the decided lens),
+  after the parent's read when the gate opened, and the run reads that range
+  (either direction). Its labels start once the lens is decided, so a slow
+  range never starves them. Each delivery (chunk, label pick, settle) compares
+  the run's identity with the dialog's, read over the same caches
+  (`cachedCreatePrIdentity` with no lens), so its lens never waits on a render
+  and no timing allowance is needed; the dialog's own side (fork names, default
+  base, preset) is the last committed render's. A run that couldn't read its
+  new range in time describes the pressed one and lands nothing while the
+  dialog shows the target it couldn't read, with one toast to press Generate
+  again. The local dialog compares `localPrIdentity`. Reviewer notes pin the
+  field's value only while the user owns it (any edit in the editor, emptying
+  it included, or Clear: ReviewerNotesField's `ownedRef`), and a deposit never
+  seeds an owned field; otherwise the run takes the pressed head's deposit. An
+  emptied field's ownership lapses on a head change, so it takes the new head's
+  deposit, while typed text stays owned; a remount over kept text that isn't
+  the head's cached deposit counts as owned. Every deposit delete empties its
+  cached copy too (`consumeReviewNote` / `emptyCachedReviewNote`). Adopters
+  take no such value as a plain argument: `useGeneratePrDescription` and
+  `useGenerateReleaseNotes` through a required `inputs` resolver,
+  `useGenerateBranchName` by reading the branch list and the committed-work
+  lookup (`resolveCommittedNameSource`) itself, the linked-issue hooks through
+  `pinCandidates()`, called in the press handler so a reseed that lands before
+  the run's first read cannot mix two cycles.
 - **In-diff editor keep** — an editor that can open in a diff row (the line
   composer, and in an anchor row a comment edit, a thread Reply or a pending
   draft's edit) keeps its text through `useKeptDraft`

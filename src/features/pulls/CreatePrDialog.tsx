@@ -116,7 +116,7 @@ import {
   useLensGate,
   useRemoteSlug,
 } from "@/lib/repo-lens/queries";
-import { deleteReviewNote } from "@/lib/review-notes/store";
+import { consumeReviewNote } from "@/lib/review-notes/queries";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import {
   landedIn,
@@ -150,9 +150,12 @@ import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import { AddUpstreamOfferCard, useAddUpstreamOffer } from "./AddUpstreamOffer";
 import {
+  createPrBaseRef,
+  createPrIdentity,
   createPrParentBranchesOptions,
   parentDefaultBase,
-  parentTargetBase,
+  presetBaseFor,
+  sameCreatePrIdentity,
 } from "./create-pr-parent";
 import { LinkedIssuesField } from "./LinkedIssuesField";
 import {
@@ -169,7 +172,11 @@ import {
   UNCHOSEN_COPY,
   unchosenSide,
 } from "./pr-branch-defaults";
-import { createPrRunInputs } from "./pr-generate-inputs";
+import {
+  type CreatePrDialogState,
+  cachedCreatePrIdentity,
+  createPrRunInputs,
+} from "./pr-generate-inputs";
 import {
   type AiLabelProposal,
   applyAiProposal,
@@ -177,7 +184,6 @@ import {
   type LabelTargetSig,
   namesForTarget,
   type StampedLabels,
-  sameLabelTarget,
   toggleLabelSets,
 } from "./pr-label-selection";
 import { ReviewerNotesField } from "./ReviewerNotesField";
@@ -207,6 +213,23 @@ function droppedLabelsHint(names: string[]): string {
     return `Suggested label ${quoted[0]} isn't a repo label.`;
   const list = `${quoted.slice(0, -1).join(", ")} and ${quoted[quoted.length - 1]}`;
   return `Suggested labels ${list} aren't repo labels.`;
+}
+
+/** A run that couldn't read its target's range in time described the pressed
+ *  range instead, so it lands nothing while the dialog shows that target. */
+const FELL_BACK_COPY: Record<RemoteLens, string> = {
+  upstream:
+    "The parent's changes couldn't be read in time. Press Generate again.",
+  origin: "The fork's changes couldn't be read in time. Press Generate again.",
+};
+
+/** The dialog state a generation's identity reads that no cache holds. */
+interface IdentityState {
+  target: RemoteLens;
+  forkNames: readonly string[];
+  defaultBase: string | undefined;
+  defaultBranch: string | null | undefined;
+  preset: CreatePrPreset | undefined;
 }
 
 /** Why the submit is held, per lane phase: the lane now survives the forge's
@@ -325,12 +348,12 @@ export function CreatePrDialog({
   const remotes = useRemotes(repoPath);
   const gateAnswered = !forge.isPending && !remotes.isPending;
   const [appliedPreset, setAppliedPreset] = useState(preset);
-  const presetBase =
-    appliedPreset?.baseRef !== undefined &&
-    target === appliedPreset.target &&
-    (createLens === appliedPreset.target || !gateAnswered)
-      ? { name: appliedPreset.base, ref: appliedPreset.baseRef }
-      : null;
+  const presetBase = presetBaseFor(
+    appliedPreset,
+    target,
+    createLens,
+    gateAnswered,
+  );
 
   // Fork without an `upstream` remote (plain `git clone`): offer to add it, so the
   // parent-target path returns — the "Create in" picker then appears (default
@@ -429,6 +452,9 @@ export function CreatePrDialog({
   // Counts drafts, not opens: bumped only where the seed actually resets the
   // form, so a reopen that skips the seed keeps the number its submit captured.
   const seedGenRef = useRef(0);
+  // ReviewerNotesField's answer to whether the user owns the notes' value;
+  // reset with the draft's notes.
+  const notesOwnedRef = useRef(false);
   // Mirrors the failed-create latch this mount set for its own draft: set with
   // it, cleared wherever this mount spends it. A reopen keeps that draft.
   const createFailedRef = useRef(false);
@@ -710,8 +736,8 @@ export function CreatePrDialog({
             }
           }
           // Consume the deposit regardless of whether the comment posted — the
-          // create itself consumed the note. Best-effort; app-data, not the PR.
-          void deleteReviewNote(repoPath, value.head).catch(() => undefined);
+          // create itself consumed the note.
+          consumeReviewNote(queryClient, repoPath, value.head);
         }
         // Creating on the parent means the PR lives under the upstream lens — flip
         // the persisted lens so the PRs tab shows it (no-op when already "upstream").
@@ -1023,6 +1049,7 @@ export function CreatePrDialog({
     setAppliedPreset(preset);
     setTarget(preset?.target ?? "upstream");
     endDraftAttachments(attachDraftKey);
+    notesOwnedRef.current = false;
     form.reset(
       {
         head: h,
@@ -1150,30 +1177,35 @@ export function CreatePrDialog({
   // a user-picked base survives a target toggle where it still fits — this never
   // fights the user's own edit. Held while submitting: the create already sent
   // its base, which stays on screen until the submit settles.
+  // The rule is `createPrIdentity`'s, which generation runs and their
+  // deliveries also read. On the parent it waits for the parent refs (else it
+  // would clear the seed mid-fetch); on the fork it re-seeds only a base that
+  // no longer fits (e.g. a parent branch that isn't a local one).
   useEffect(() => {
     if (!open || isSubmitting) return;
-    if (targetIsParent) {
-      // Wait for the parent refs before touching the base — otherwise we'd clear
-      // it to "" mid-fetch and lose the seed.
-      if (parentBranches.isPending) return;
-      // Set whenever the rule fires, an equal value included: the set re-runs
-      // the form validator, which clears a stale fork-side error.
-      const reseed = parentTargetBase({
-        base,
-        parentNames,
-        parentBase,
-        presetActive: activeBaseRef !== null,
-      });
-      if (reseed !== null) form.setFieldValue("base", reseed);
-    } else if (base && !names.includes(base) && activeBaseRef === null) {
-      // Back on the fork target: re-seed only when the current value (e.g. a
-      // parent branch that isn't a local one) no longer fits.
-      form.setFieldValue("base", defaultBase ?? forkFallbackBase());
-    }
+    const { reseed } = createPrIdentity({
+      lens: createLens,
+      base,
+      head: form.state.values.head,
+      draft: seedGenRef.current,
+      parent: {
+        pending: parentBranches.isPending,
+        names: parentNames,
+        base: parentBase,
+      },
+      forkNames: names,
+      forkBase: () => defaultBase ?? forkFallbackBase(),
+      // The rule reads only the selected preset's ref.
+      presetBase:
+        activeBaseRef === null ? null : { name: base, ref: activeBaseRef },
+    });
+    // Set whenever the rule fires, an equal value included: the set re-runs
+    // the form validator, which clears a stale fork-side error.
+    if (reseed !== null) form.setFieldValue("base", reseed);
   }, [
     open,
     isSubmitting,
-    targetIsParent,
+    createLens,
     parentBranches.isPending,
     parentBase,
     base,
@@ -1191,13 +1223,12 @@ export function CreatePrDialog({
   // and the upstream ref may not exist yet → yield null so the compare query stays
   // idle rather than erroring. A selected preset base reads its own ref instead.
   // This is the base's IDENTITY ref, the one "same branch" compares.
-  const identityBaseRef = (() => {
-    if (!base || (targetIsParent && parentBranches.isPending)) return null;
-    if (activeBaseRef !== null) return activeBaseRef;
-    return targetIsParent
-      ? `refs/remotes/upstream/${base}`
-      : `refs/heads/${base}`;
-  })();
+  const identityBaseRef = createPrBaseRef({
+    lens: createLens,
+    base,
+    parentPending: parentBranches.isPending,
+    activeRef: activeBaseRef,
+  });
   const compareHeadRef = head ? `refs/heads/${head}` : null;
   // Full refs on both sides: a head equal to the parent's base name is still a
   // distinct ref (local branch vs. upstream's), so only identical refs are "same".
@@ -1418,12 +1449,24 @@ export function CreatePrDialog({
   // The DERIVED lens, never raw `target`: adding the upstream remote moves
   // `createLens` without touching `target`.
   const labelTarget: LabelTargetSig = { repoPath, lens: createLens };
-  // Read by a finished run's label pick, which settles long after the render
-  // that started it.
-  const labelTargetRef = useRef(labelTarget);
+  // The dialog side of a delivery's live identity, read by a run that settles
+  // long after the render that started it.
+  const identityStateRef = useRef<IdentityState>({
+    target,
+    forkNames: names,
+    defaultBase,
+    defaultBranch: defaultBranch.data,
+    preset: appliedPreset,
+  });
   useLayoutEffect(() => {
-    labelTargetRef.current = { repoPath, lens: createLens };
-  }, [repoPath, createLens]);
+    identityStateRef.current = {
+      target,
+      forkNames: names,
+      defaultBase,
+      defaultBranch: defaultBranch.data,
+      preset: appliedPreset,
+    };
+  }, [target, names, defaultBase, defaultBranch.data, appliedPreset]);
 
   function toggleLabel(name: string, on: boolean) {
     setLabelEdits((prev) =>
@@ -1451,19 +1494,66 @@ export function CreatePrDialog({
     // Pinned here, in the handler: a reseed landing before the run's first read
     // must not pair one cycle's chips with another's generation.
     // Every query-backed input is read inside the run, for the target it
-    // resolves. Stamps, the label pick and the settle read `run.target()`.
+    // resolves. Proposals are stamped with `run.target()`; each delivery and
+    // the label pick compare `run.identity()` with the dialog's.
+    const stateOf = (
+      values: { base: string; head: string },
+      s: IdentityState,
+    ): CreatePrDialogState => ({
+      target: s.target,
+      base: values.base,
+      head: values.head,
+      draft: seedGenRef.current,
+      forkNames: s.forkNames,
+      forkBase: () =>
+        s.defaultBase ?? defaultBaseFor(values.head, s.defaultBranch),
+      preset: s.preset,
+    });
     const run = createPrRunInputs(
       queryClient,
       {
         repoPath,
-        target,
-        lens: createLens,
-        base,
-        head,
-        rangeFixed: activeBaseRef !== null,
+        state: stateOf(
+          { base, head },
+          {
+            target,
+            forkNames: names,
+            defaultBase,
+            defaultBranch: defaultBranch.data,
+            preset: appliedPreset,
+          },
+        ),
+        identity: {
+          lens: createLens,
+          baseRef: identityBaseRef,
+          head,
+          draft: seedGenRef.current,
+        },
+        notes,
+        notesOwned: notesOwnedRef.current,
       },
       { issues: pinIssueCandidates(), jira: pinJiraCandidates() },
     );
+    // A result lands only while the dialog's identity equals the run's. The
+    // dialog's is read over the caches its reconcile settles on, so a gate or
+    // parent read the run already saw counts before the dialog renders it.
+    // Any other identity cancels the run and writes nothing; one on the target
+    // whose range the run couldn't read in time says so, once.
+    let toldFellBack = false;
+    const identityMoved = () => {
+      const live = cachedCreatePrIdentity(
+        queryClient,
+        repoPath,
+        stateOf(form.state.values, identityStateRef.current),
+      ).identity;
+      if (sameCreatePrIdentity(live, run.identity())) return false;
+      cancel();
+      if (!toldFellBack && run.fellBackFrom() === live.lens) {
+        toldFellBack = true;
+        toast.error(FELL_BACK_COPY[live.lens]);
+      }
+      return true;
+    };
     // The returned promise resolves with the COMPLETE draft (null on bail/abort/
     // error), which is what keeps the dropped-label hint off mid-stream partials.
     generate(
@@ -1471,6 +1561,7 @@ export function CreatePrDialog({
       head,
       ahead.map((c) => c.subject),
       (d) => {
+        if (identityMoved()) return;
         form.setFieldValue("title", d.title);
         form.setFieldValue("body", d.body);
         // Flagged on delivery, not on start: a run that writes nothing (bailed,
@@ -1487,14 +1578,14 @@ export function CreatePrDialog({
         // Union the model's proposed Jira mentions into the mention cluster.
         upsertAiJira({ jiraMentions: d.jiraMentions });
       },
+      // Carries the author's reviewer notes, pinned at the press.
       run.inputs,
-      // Author's reviewer notes — reflected into the generated description.
-      notes.trim() || undefined,
-      // Skipped once the dialog has moved off the run's target.
-      {
-        stillCurrent: () =>
-          sameLabelTarget(run.target(), labelTargetRef.current),
-      },
+      undefined,
+      // Skipped once the dialog has moved off the run's target. The identity
+      // carries the target's lens over the caches, which a render's lens lags
+      // after a gate change. A repo switch aborts the run from an effect, so a
+      // pick that starts before it runs is aborted with nothing landing.
+      { stillCurrent: () => !identityMoved() },
       // Diffs the remote-tracking base the count reads (a preset's, origin's
       // copy, or the parent's); the prompt still names the bare base.
       {
@@ -1505,6 +1596,10 @@ export function CreatePrDialog({
       },
     ).then(
       (final) => {
+        if (final && identityMoved()) {
+          surface.noteRunSettled(false);
+          return;
+        }
         if (final) {
           setDroppedLabels({ names: final.droppedLabels, sig: run.target() });
           // The post-stream label pick arrives only here, so title and body the
@@ -2041,6 +2136,7 @@ export function CreatePrDialog({
                     repoPath={repoPath}
                     head={head || null}
                     field={field}
+                    ownedRef={notesOwnedRef}
                     hostedImages={descHostedImages}
                   />
                 )}

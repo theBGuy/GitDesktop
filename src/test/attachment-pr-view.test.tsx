@@ -2212,5 +2212,100 @@ describe("RemotePrView's edit generation reads its candidates inside the run (T4
       "KEY",
       "open",
     );
+    // The link's answer turns the cluster on, and that follow reset stays in
+    // the run's edit session, so the proposal resolves against what it fed.
+    // The run's link read can settle before the observer's render commits, and
+    // a proposal before that commit finds no cluster on screen.
+    // Control: start a new session on every reset; first failure: the body
+    // assertion.
+    await screen.findByRole("group", { name: "Linked issues" });
+    proposeKey5();
+    expect(await saveBody()).toContain("KEY-5");
   });
+
+  // Control: keep the edit session across a reopen; first failure: the body
+  // assertion.
+  it("drops a run's Jira proposal once a new edit session started", async () => {
+    const link = jiraLinkPendingAtPress();
+    mount();
+    await screen.findByText("Merge request seven", undefined, {
+      timeout: 3000,
+    });
+    await waitFor(() => expect(getJiraLink).toHaveBeenCalled());
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit" })[0]);
+    await waitFor(() => expect(editBox()).toBeInTheDocument());
+    await pressGenerate();
+    fireEvent.click(button("Cancel"));
+    await waitFor(() => expect(screen.queryByLabelText("Title")).toBeNull());
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit" })[0]);
+    await waitFor(() => expect(editBox()).toBeInTheDocument());
+    const resolved = startInputs();
+    await act(async () =>
+      link.resolve({
+        siteHost: "acme.atlassian.net",
+        projectKey: "KEY",
+        projectName: "Key",
+      }),
+    );
+    const fed = await resolved;
+    expect(fed.jiraCandidates?.map((c) => c.key)).toEqual(["KEY-5"]);
+    // The reopened draft is the pull request's own text, whole.
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue(
+      "Merge request seven",
+    );
+    expect(editBox()).toHaveValue("");
+    proposeKey5();
+    expect(await saveBody()).not.toContain("KEY-5");
+  });
+
+  /** A Bitbucket repo whose Jira link answers only when the test resolves it,
+   *  with KEY-5 on its open page. */
+  function jiraLinkPendingAtPress() {
+    vi.mocked(jiraIssueList).mockResolvedValue([
+      {
+        key: "KEY-5",
+        summary: "Five",
+        statusCategory: "new",
+        updatedAt: "",
+      } as JiraIssueInfo,
+    ]);
+    const link = deferred<{
+      siteHost: string;
+      projectKey: string;
+      projectName: string;
+    } | null>();
+    vi.mocked(getJiraLink).mockImplementation(() => link.promise);
+    vi.mocked(forgeStatus).mockResolvedValue({
+      ...GITLAB,
+      provider: "bitbucket",
+      host: "bitbucket.org",
+      implemented: { mrEdit: true },
+    } as unknown as ForgeStatus);
+    return link;
+  }
+
+  /** The first run's stream proposes `Relates: KEY-5`. */
+  function proposeKey5() {
+    const onUpdate = generateFromDiff.mock.calls[0][4] as (d: object) => void;
+    act(() =>
+      onUpdate({
+        title: "Generated",
+        body: "Generated body",
+        closes: [],
+        relates: [],
+        jiraMentions: ["KEY-5"],
+      }),
+    );
+  }
+
+  /** Saves the edit and answers the description it sent. */
+  async function saveBody() {
+    vi.mocked(forgePrEdit).mockResolvedValueOnce({
+      failedAttachments: [],
+      body: null,
+    } as never);
+    fireEvent.click(button("Save"));
+    await waitFor(() => expect(forgePrEdit).toHaveBeenCalledTimes(1));
+    return vi.mocked(forgePrEdit).mock.calls[0][3] as string;
+  }
 });

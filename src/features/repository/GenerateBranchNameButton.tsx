@@ -5,6 +5,7 @@ import { Spinner } from "@/components/ui/spinner";
 import type { FileEntry } from "@/lib/git/types";
 import type {
   BranchNameGenerator,
+  BranchNameSource,
   CommittedNameSource,
 } from "./useGenerateBranchName";
 
@@ -68,7 +69,7 @@ export function useBranchNameGenerateAction({
   /** The ref being named, in rev form; null when the host suppresses its
    *  committed work. */
   committedRev: string | null;
-  onName: (name: string) => void;
+  onName: (name: string, source: BranchNameSource) => void;
 }): BranchNameGenerateAction {
   const useWorkingTree = usesWorkingTree(nameTarget);
   return {

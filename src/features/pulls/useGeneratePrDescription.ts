@@ -88,6 +88,9 @@ export interface PrInputs {
   /** Whether the run's target takes labels; absent, the structured label pick
    *  may run. */
   targetAcceptsLabels?: boolean;
+  /** The author's "Notes for reviewers" as the run resolved them; absent, the
+   *  press's own `reviewNotes` argument. */
+  reviewNotes?: string;
 }
 
 /** Resolves a run's inputs under its one wait. Required on every press, so no
@@ -317,7 +320,7 @@ export function useGeneratePrDescription(repoPath: string) {
               headBranch: head,
               repoInstructions,
               globalInstructions: settings.globalInstructions,
-              reviewNotes,
+              reviewNotes: resolved.reviewNotes ?? reviewNotes,
               availableLabels: resolved.availableLabels,
               issueCandidates: resolved.issueCandidates,
               jiraCandidates: resolved.jiraCandidates,

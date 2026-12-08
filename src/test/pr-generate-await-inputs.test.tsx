@@ -1,6 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { toast } from "sonner";
 import {
   afterAll,
   afterEach,
@@ -24,10 +32,12 @@ import {
   gitBranches,
   gitDefaultBranch,
   gitRemoteBranches,
+  gitRemoteDefaultBranch,
   gitRemotes,
   gitRemoteUrl,
   gitStatus,
 } from "@/lib/git/api";
+import { remotesOptions } from "@/lib/git/queries";
 import type {
   Branch,
   CommitSummary,
@@ -40,6 +50,8 @@ import type {
 } from "@/lib/git/types";
 import { listUserWorktrees } from "@/lib/git/worktree";
 import { loadRepoLens } from "@/lib/repo-lens/store";
+import { reviewNoteOptions } from "@/lib/review-notes/queries";
+import { getReviewNote } from "@/lib/review-notes/store";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { usePrCreateStore } from "@/lib/stores/pr-create";
@@ -423,8 +435,8 @@ describe.each(PRESSES)("CreatePrDialog input wait (%s)", (how) => {
     expect(createAiClient).not.toHaveBeenCalled();
   });
 
-  // Control: inside the resolver, take the run's target from
-  // `labelTargetRef.current` in place of `runTarget`; first failure A1.
+  // Control: inside the resolver, take the run's target from the dialog's
+  // live lens in place of `runTarget`; first failure A1.
   it("keeps the pressed target's inputs across a flip to Fork (d)", async () => {
     vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);
     draft = "Parser fix\n\nBody text\n\nLabels: bug\nCloses: #31";
@@ -458,12 +470,14 @@ describe.each(PRESSES)("CreatePrDialog input wait (%s)", (how) => {
     expect(prompts[0]).not.toContain("#77");
     expect(prompts[0]).not.toContain("fork-only");
     await runSettled();
-    // A3
+    // A3: the flip moved the dialog off the run's identity, so nothing landed.
+    expect(screen.getByLabelText("Title")).not.toHaveValue("Parser fix");
     expect(screen.queryByText("bug")).toBeNull();
     expect(issueChip(31)).toBeNull();
     // A4
     await user.click(targetButton("Parent"));
-    await waitFor(() => expect(issueChip(31)).not.toBeNull());
+    await settle();
+    expect(issueChip(31)).toBeNull();
   });
 
   // Controls: seed `runTarget` from the press-time `labelTarget` and never
@@ -547,5 +561,385 @@ describe("CreateLocalPrDialog Generate waits for its inputs", () => {
     expect(prompts[0]).toMatch(/^- #12 /m);
     expect(prompts[0]).toContain("Parser crash on save");
     await runSettled();
+  });
+});
+
+describe("Generate delivers only to the pair it ran for", () => {
+  // `clearAllMocks` keeps implementations, so the defaults are restored.
+  afterEach(() => {
+    vi.mocked(gitRemoteDefaultBranch).mockImplementation(async () => "main");
+    vi.mocked(getReviewNote).mockImplementation(async () => null);
+  });
+
+  /** Holds the run's own settings read, the run's first await. */
+  function holdRunSettings() {
+    const settings = deferred<typeof DEFAULT_SETTINGS>();
+    vi.mocked(loadSettings).mockReturnValueOnce(settings.promise);
+    return settings;
+  }
+
+  async function pickHead(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole("combobox", { name: "Merge" }));
+    await user.click(await screen.findByRole("option", { name: /aaa-old/ }));
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "Merge" })).toHaveTextContent(
+        "aaa-old",
+      ),
+    );
+  }
+
+  const titleBox = () => screen.getByLabelText("Title");
+  const bodyBox = () => screen.getByRole("textbox", { name: "Description" });
+
+  // Control: compare the live pair in `pairMoved` against nothing (always
+  // false); first failure A1.
+  it("drops a draft once the head moved (Create)", async () => {
+    draft = "Parser fix\n\nBody text\n\nLabels: bug";
+    const user = userEvent.setup();
+    await openCreate();
+    expect(await screen.findByText("1 commit to merge.")).toBeInTheDocument();
+    const settings = holdRunSettings();
+    await press(user, "button");
+    await pickHead(user);
+    await act(async () => settings.resolve(DEFAULT_SETTINGS));
+    await waitFor(() => expect(prompts).toHaveLength(1));
+    await runSettled();
+    // A1
+    expect(titleBox()).not.toHaveValue("Parser fix");
+    expect(bodyBox()).not.toHaveValue("Body text");
+    // A2
+    expect(screen.queryByText("bug")).toBeNull();
+  });
+
+  /** A press on the fork whose gate answers after it, moving the range to the
+   *  parent's default `develop`; `release` is another parent branch. */
+  async function pressThenOpenGate(user: ReturnType<typeof userEvent.setup>) {
+    const status = deferred<ForgeStatus>();
+    vi.mocked(forgeStatus).mockReturnValue(status.promise);
+    vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);
+    vi.mocked(gitRemoteBranches).mockResolvedValue([
+      { name: "develop", remote: "upstream", lastCommitDate: "" },
+      { name: "release", remote: "upstream", lastCommitDate: "" },
+    ] as RemoteBranch[]);
+    vi.mocked(gitRemoteDefaultBranch).mockResolvedValue("develop");
+    await openCreate();
+    expect(await screen.findByText("1 commit to merge.")).toBeInTheDocument();
+    await press(user, "button");
+    await settle();
+    await act(async () => status.resolve(GITHUB));
+  }
+
+  const baseBox = () => screen.getByRole("combobox", { name: "Base" });
+
+  // Control: read the live identity off the rendered form base, without the
+  // reconcile; first failure A1.
+  it("delivers after the gate moved the base to the parent's", async () => {
+    const user = userEvent.setup();
+    await pressThenOpenGate(user);
+    await waitFor(() => expect(prompts).toHaveLength(1));
+    await runSettled();
+    await waitFor(() => expect(baseBox()).toHaveTextContent("develop"));
+    expect(vi.mocked(gitBranchDiff).mock.calls[0][1]).toBe(
+      "refs/remotes/upstream/develop",
+    );
+    // A1
+    expect(titleBox()).toHaveValue("Parser fix");
+  });
+
+  // Control: leave the base out of the identity compare; first failure A1.
+  it("drops a draft once a third base is picked after the move", async () => {
+    const release = deferred<void>();
+    const signals: AbortSignal[] = [];
+    vi.mocked(createAiClient).mockResolvedValue({
+      stream: (req: { abortSignal: AbortSignal }) => {
+        signals.push(req.abortSignal);
+        prompts.push("");
+        return (async function* () {
+          await release.promise;
+          yield draft;
+        })();
+      },
+      testConnection: async () => ({ ok: true }),
+    } as never);
+    const user = userEvent.setup();
+    await pressThenOpenGate(user);
+    await waitFor(() => expect(signals).toHaveLength(1));
+    await waitFor(() => expect(baseBox()).toHaveTextContent("develop"));
+    await user.click(baseBox());
+    await user.click(await screen.findByRole("option", { name: /release/ }));
+    await waitFor(() => expect(baseBox()).toHaveTextContent("release"));
+    await act(async () => release.resolve());
+    await runSettled();
+    // A1
+    expect(titleBox()).not.toHaveValue("Parser fix");
+    expect(bodyBox()).not.toHaveValue("Body text");
+    // A2
+    expect(signals[0]?.aborted).toBe(true);
+  });
+
+  /** Holds every stream until `release`, recording its abort signal. */
+  function holdStreams() {
+    const release = deferred<void>();
+    const signals: AbortSignal[] = [];
+    vi.mocked(createAiClient).mockResolvedValue({
+      stream: (req: {
+        system?: string;
+        prompt: string;
+        abortSignal: AbortSignal;
+      }) => {
+        signals.push(req.abortSignal);
+        prompts.push(`${req.system ?? ""}\n${req.prompt}`);
+        return (async function* () {
+          await release.promise;
+          yield draft;
+        })();
+      },
+      testConnection: async () => ({ ok: true }),
+    } as never);
+    return { release, signals };
+  }
+
+  // Control: accept the pressed pair again once the range moved; first
+  // failure A1.
+  it("drops a moved run once Fork is clicked before the first chunk", async () => {
+    const { release, signals } = holdStreams();
+    const user = userEvent.setup();
+    await pressThenOpenGate(user);
+    await waitFor(() => expect(signals).toHaveLength(1));
+    await waitFor(() => expect(baseBox()).toHaveTextContent("develop"));
+    await user.click(targetButton("Fork"));
+    await waitFor(() => expect(baseBox()).toHaveTextContent("main"));
+    await act(async () => release.resolve());
+    await runSettled();
+    // A1
+    expect(titleBox()).not.toHaveValue("Parser fix");
+    expect(bodyBox()).not.toHaveValue("Body text");
+    expect(signals[0]?.aborted).toBe(true);
+  });
+
+  // Control: compare base names and the head only; first failure A1.
+  it("drops later chunks once Fork is clicked over a shared base name", async () => {
+    vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);
+    const second = deferred<void>();
+    const signals: AbortSignal[] = [];
+    vi.mocked(createAiClient).mockResolvedValue({
+      stream: (req: { abortSignal: AbortSignal }) => {
+        signals.push(req.abortSignal);
+        prompts.push("");
+        return (async function* () {
+          yield "Parser fix\n\nBody text";
+          await second.promise;
+          yield " and more";
+        })();
+      },
+      testConnection: async () => ({ ok: true }),
+    } as never);
+    const user = userEvent.setup();
+    await openCreate();
+    await waitFor(() =>
+      expect(targetButton("Parent")).toHaveAttribute("aria-pressed", "true"),
+    );
+    expect(await screen.findByText("2 commits to merge.")).toBeInTheDocument();
+    await press(user, "button");
+    await waitFor(() => expect(bodyBox()).toHaveValue("Body text"));
+    await user.click(targetButton("Fork"));
+    await waitFor(() =>
+      expect(targetButton("Fork")).toHaveAttribute("aria-pressed", "true"),
+    );
+    // The fork has its own `main`, so the reconcile keeps the name.
+    expect(baseBox()).toHaveTextContent("main");
+    await act(async () => second.resolve());
+    await runSettled();
+    // A1
+    expect(bodyBox()).toHaveValue("Body text");
+    // A2
+    expect(signals[0]?.aborted).toBe(true);
+  });
+
+  // Control: keep the pressed range when the run's lens resolves to the fork
+  // (the target alone moves); first failure A1.
+  it("reads the fork's range and labels together when the gate closes under a parent press", async () => {
+    vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);
+    const client = await openCreate();
+    await waitFor(() =>
+      expect(targetButton("Parent")).toHaveAttribute("aria-pressed", "true"),
+    );
+    expect(await screen.findByText("2 commits to merge.")).toBeInTheDocument();
+    vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
+    // The cache answers before the dialog renders it, so the press is still
+    // the parent's.
+    client.setQueryData(remotesOptions(REPO).queryKey, ["origin"]);
+    fireEvent.click(generateButton());
+    await waitFor(() => expect(prompts).toHaveLength(1));
+    await runSettled();
+    // A1
+    expect(vi.mocked(gitBranchDiff).mock.calls[0][1]).toBe("refs/heads/main");
+    expect(prompts[0]).toContain("fork only tweak");
+    expect(prompts[0]).not.toContain("upstream parser fix");
+    // A2: the labels read the diff's lens.
+    expect(prompts[0]).toContain("fork-only");
+    expect(prompts[0]).not.toContain("parent-area");
+    // A3
+    expect(titleBox()).toHaveValue("Parser fix");
+  });
+
+  /** The parent's range can't be read, so the run falls back to origin. */
+  function failParentRange() {
+    vi.mocked(gitBranchAhead).mockImplementation(async (_repo, base) => {
+      if (base.startsWith("refs/remotes/upstream/")) throw new Error("no ref");
+      return FORK_COMMITS;
+    });
+  }
+
+  const FELL_BACK =
+    "The parent's changes couldn't be read in time. Press Generate again.";
+
+  // Control: land a fell-back run under any identity; first failure A1.
+  it("drops a fallback run on the parent and says to press again", async () => {
+    failParentRange();
+    const toastError = vi.spyOn(toast, "error");
+    const { release, signals } = holdStreams();
+    const user = userEvent.setup();
+    await pressThenOpenGate(user);
+    await waitFor(() => expect(signals).toHaveLength(1));
+    await waitFor(() => expect(baseBox()).toHaveTextContent("develop"));
+    await act(async () => release.resolve());
+    await runSettled();
+    expect(vi.mocked(gitBranchDiff).mock.calls[0][1]).toBe("main");
+    expect(prompts[0]).toContain("fork only tweak");
+    // A1
+    expect(titleBox()).not.toHaveValue("Parser fix");
+    expect(bodyBox()).not.toHaveValue("Body text");
+    expect(signals[0]?.aborted).toBe(true);
+    // A2
+    expect(toastError.mock.calls.filter(([m]) => m === FELL_BACK)).toHaveLength(
+      1,
+    );
+    toastError.mockRestore();
+  });
+
+  // Control: drop a fell-back run whatever the dialog shows; first failure A1.
+  it("lands a fallback run once the dialog is back on the fork", async () => {
+    draft = "Parser fix\n\nBody text\n\nLabels: bug";
+    failParentRange();
+    const toastError = vi.spyOn(toast, "error");
+    const { release, signals } = holdStreams();
+    const user = userEvent.setup();
+    await pressThenOpenGate(user);
+    await waitFor(() => expect(signals).toHaveLength(1));
+    await waitFor(() => expect(baseBox()).toHaveTextContent("develop"));
+    await user.click(targetButton("Fork"));
+    await waitFor(() => expect(baseBox()).toHaveTextContent("main"));
+    await act(async () => release.resolve());
+    await runSettled();
+    // A1
+    expect(titleBox()).toHaveValue("Parser fix");
+    expect(signals[0]?.aborted).toBe(false);
+    expect(toastError).not.toHaveBeenCalledWith(FELL_BACK);
+    // A2: the proposal is stamped origin, which the dialog shows.
+    expect(await screen.findByText("bug")).toBeInTheDocument();
+    toastError.mockRestore();
+  });
+
+  // Controls: leave the field unowned on Clear, first failure A1; let a
+  // deposit seed an owned empty field, first failure A1.
+  it("keeps a cleared note out when a later read still answers it", async () => {
+    vi.mocked(getReviewNote).mockResolvedValue({
+      body: "Old reviewer note",
+      savedAt: "2026-01-01T00:00:00Z",
+    });
+    const user = userEvent.setup();
+    const client = await openCreate();
+    expect(await screen.findByText("1 commit to merge.")).toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: "Clear" }));
+    // The store's delete failed silently, so the re-read answers the note.
+    await act(() =>
+      client.refetchQueries({
+        queryKey: reviewNoteOptions(REPO, "feat").queryKey,
+      }),
+    );
+    await settle();
+    await press(user, "button");
+    await waitFor(() => expect(prompts).toHaveLength(1));
+    // A1
+    expect(prompts[0]).not.toContain("Old reviewer note");
+    expect(screen.queryByDisplayValue("Old reviewer note")).toBeNull();
+    await runSettled();
+  });
+
+  // Control: pin the field's value at the press; first failure A1.
+  it("takes the pressed head's deposit over another head's seed still shown", async () => {
+    const other = deferred<{ body: string; savedAt: string } | null>();
+    vi.mocked(getReviewNote).mockImplementation(async (_repo, branch) =>
+      branch === "feat"
+        ? { body: "Note for feat", savedAt: "2026-01-01T00:00:00Z" }
+        : other.promise,
+    );
+    const user = userEvent.setup();
+    await openCreate();
+    expect(await screen.findByText("1 commit to merge.")).toBeInTheDocument();
+    expect(
+      await screen.findByDisplayValue("Note for feat"),
+    ).toBeInTheDocument();
+    await pickHead(user);
+    await settle();
+    await press(user, "button");
+    await act(async () =>
+      other.resolve({ body: "Note for aaa-old", savedAt: "" }),
+    );
+    await waitFor(() => expect(prompts).toHaveLength(1));
+    // A1
+    expect(prompts[0]).not.toContain("Note for feat");
+    expect(prompts[0]).toContain("Note for aaa-old");
+    await runSettled();
+  });
+
+  // Control: pass the pressed field's value alone; first failure A1.
+  it("reflects a reviewer-note deposit that answers after the press", async () => {
+    const note = deferred<{ body: string; savedAt: string } | null>();
+    vi.mocked(getReviewNote).mockReturnValue(note.promise);
+    const user = userEvent.setup();
+    await openCreate();
+    expect(await screen.findByText("1 commit to merge.")).toBeInTheDocument();
+    await press(user, "button");
+    await act(async () =>
+      note.resolve({ body: "Deposited reviewer context", savedAt: "" }),
+    );
+    await waitFor(() => expect(prompts).toHaveLength(1));
+    // A1
+    expect(prompts[0]).toContain("Deposited reviewer context");
+    await runSettled();
+  });
+
+  // Control: as the first case, in the local dialog; first failure A1.
+  it("drops a draft once the head moved (local)", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const ui = (open: boolean) => (
+      <QueryClientProvider client={client}>
+        <CreateLocalPrDialog
+          repoPath={REPO}
+          open={open}
+          onOpenChange={() => undefined}
+        />
+      </QueryClientProvider>
+    );
+    const view = render(ui(false));
+    await waitFor(() => expect(gitBranches).toHaveBeenCalled());
+    await settle();
+    view.rerender(ui(true));
+    await settle();
+    const user = userEvent.setup();
+    expect(await screen.findByText("1 commit to merge.")).toBeInTheDocument();
+    const settings = holdRunSettings();
+    await user.click(generateButton());
+    await pickHead(user);
+    await act(async () => settings.resolve(DEFAULT_SETTINGS));
+    await waitFor(() => expect(prompts).toHaveLength(1));
+    await runSettled();
+    // A1
+    expect(titleBox()).not.toHaveValue("Parser fix");
+    expect(bodyBox()).not.toHaveValue("Body text");
   });
 });
