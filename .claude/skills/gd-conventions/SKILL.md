@@ -2093,17 +2093,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   otherwise the run takes the pressed head's deposit. An emptied field's
   ownership lapses on a head change, so it takes the new head's deposit, while
   typed text stays owned; a remount over kept text that isn't the head's cached
-  deposit counts as owned. Every deposit delete (`consumeReviewNote` /
-  `emptyCachedReviewNote`) empties its cached copy too, under each checkout
-  path known to share the repo's identity, and the store answers a read only
-  after the writes queued before it (`getReviewNote` runs in the store's queue;
-  outside cold-start it is a Rust read under the writers' locks). Adopters take
-  no such value as a plain argument: `useGeneratePrDescription` and
-  `useGenerateReleaseNotes` through a required `inputs` resolver,
-  `useGenerateBranchName` by reading the branch list and the committed-work
-  lookup (`resolveCommittedNameSource`) itself, the linked-issue hooks through
-  `pinCandidates()`, called in the press handler so a reseed that lands before
-  the run's first read cannot mix two cycles.
+  deposit counts as owned. A deposit delete (`consumeReviewNote`) empties its
+  cached copy too, under each checkout path known to share the repo's identity
+  (`emptyCachedReviewNote` alone clears one cache entry and deletes nothing),
+  and the store answers a read only after the writes queued before it
+  (`getReviewNote` runs in the store's queue; outside cold-start it is a Rust
+  read under the writers' locks). Adopters take no such value as a plain
+  argument: `useGeneratePrDescription` and `useGenerateReleaseNotes` through a
+  required `inputs` resolver, `useGenerateBranchName` by reading the branch
+  list and the committed-work lookup (`resolveCommittedNameSource`) itself, the
+  linked-issue hooks through `pinCandidates()`, called in the press handler so
+  a reseed that lands before the run's first read cannot mix two cycles.
 - **In-diff editor keep** — an editor that can open in a diff row (the line
   composer, and in an anchor row a comment edit, a thread Reply or a pending
   draft's edit) keeps its text through `useKeptDraft`
