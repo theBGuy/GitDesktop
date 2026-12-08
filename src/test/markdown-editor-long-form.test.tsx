@@ -3,6 +3,7 @@ import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterAll, describe, expect, it } from "vitest";
+import { LONG_FORM_MAX_H } from "@/components/long-form-size";
 import { MarkdownEditor } from "@/components/markdown-editor";
 import {
   EditTitleBodyDialog,
@@ -12,7 +13,7 @@ import { unmockedCommands } from "./setup";
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
-const LONG_FORM_CAP = "max-h-[60vh]";
+const LONG_FORM_CAP = LONG_FORM_MAX_H;
 // CommentComposer's own sizing, the shape every composer passes.
 const COMPOSER_CLASS = "max-h-32 min-h-12 resize-y";
 

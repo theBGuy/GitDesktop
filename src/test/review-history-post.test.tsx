@@ -17,6 +17,7 @@ import {
   type Mock,
   vi,
 } from "vitest";
+import { LONG_FORM_MAX_H } from "@/components/long-form-size";
 import { PR_SWITCH_LOADING_REASON } from "@/features/pulls/PrMergeabilityBanner";
 import { ReviewHistory } from "@/features/pulls/ReviewHistory";
 import type { RemoteLens } from "@/lib/git/types";
@@ -586,7 +587,7 @@ describe("row layout and isolation", () => {
       name: "Edit the previous review's findings",
     });
     expect(box).toHaveClass("max-h-72", "min-h-24", "resize-y", "font-mono");
-    expect(box).not.toHaveClass("max-h-[60vh]");
+    expect(box).not.toHaveClass(LONG_FORM_MAX_H);
   });
 
   it("imports nothing from the live review store", () => {

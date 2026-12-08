@@ -288,6 +288,31 @@ function PendingSurface({ run }: { run: () => void }) {
 }
 
 describe("a script box under a generator", () => {
+  it("a bare-key binding is never claimed from the box, so it still types", async () => {
+    const run = vi.fn();
+    await mount(
+      { "generate-commit-message": "g" },
+      <Surface run={run} script />,
+      "g",
+    );
+    expect(content()).not.toHaveAttribute("data-yields-chord");
+    // jsdom has no isContentEditable; the webview reports the editor's
+    // contenteditable content as a text field.
+    Object.defineProperty(content(), "isContentEditable", { value: true });
+    // fireEvent answers false when a handler prevented the default.
+    expect(fireEvent.keyDown(content(), { key: "g", code: "KeyG" })).toBe(true);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("an editing combo binding is never claimed from the box", async () => {
+    await mount(
+      { "generate-commit-message": "mod+z" },
+      <Surface run={() => undefined} script />,
+      "mod+z",
+    );
+    expect(content()).not.toHaveAttribute("data-yields-chord");
+  });
+
   it("while a generation runs, Ctrl+G and its repeats do nothing", async () => {
     const run = vi.fn();
     await mount({}, <PendingSurface run={run} />, "mod+g");

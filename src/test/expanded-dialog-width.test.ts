@@ -13,7 +13,7 @@ import {
 const SM = 640;
 const COLLAPSED_BASE = "calc(100%-2rem)";
 const COLLAPSED = "min(100%,42rem)";
-const R0C_EXPANDED = "min(calc(100%-2rem),max(42rem,90vw),1100px)";
+const CAPPED_AT_COLLAPSED_BASE = "min(calc(100%-2rem),max(42rem,90vw),1100px)";
 
 /** Evaluates the min/max/calc forms above, in px, for a viewport `vw` wide
  *  (100% is the viewport: the dialog is fixed). */
@@ -113,7 +113,7 @@ describe("the expanded dialog's width", () => {
     expect(failures(EXPANDED_MAX_WIDTH_BASE, EXPANDED_MAX_WIDTH)).toEqual([]);
   });
 
-  it("measures the table's widths", () => {
+  it("pins the expanded width at sample viewports", () => {
     const at = (vw: number) =>
       evaluate(vw < SM ? EXPANDED_MAX_WIDTH_BASE : EXPANDED_MAX_WIDTH, vw);
     expect([320, 600, 640, 672, 700, 704, 900, 1600].map(at)).toEqual([
@@ -121,8 +121,8 @@ describe("the expanded dialog's width", () => {
     ]);
   });
 
-  it("negative control: the previous expression is narrower below 704px", () => {
-    const bad = failures(R0C_EXPANDED, R0C_EXPANDED);
+  it("a candidate capped at calc(100%-2rem) is narrower from 640 to 703px", () => {
+    const bad = failures(CAPPED_AT_COLLAPSED_BASE, CAPPED_AT_COLLAPSED_BASE);
     expect(bad.filter((vw) => vw >= SM)).toEqual(
       Array.from({ length: 704 - SM }, (_, i) => SM + i),
     );

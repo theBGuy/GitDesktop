@@ -19,6 +19,7 @@ import {
   vi,
 } from "vitest";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { LONG_FORM_MAX_H } from "@/components/long-form-size";
 import { MarkdownEditor } from "@/components/markdown-editor";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import {
@@ -53,7 +54,7 @@ vi.mock("@/features/issues/useGenerateIssueDraft", () => ({
 }));
 
 const REPO = "C:/repo";
-const LONG_FORM_CAP = "max-h-[60vh]";
+const LONG_FORM_CAP = LONG_FORM_MAX_H;
 const EXPANDED_WIDTH = `sm:max-w-[${EXPANDED_MAX_WIDTH}]`;
 
 // The modifier flags of user-event's own Control chord, so the platform
@@ -404,6 +405,27 @@ describe("a rebound expand chord", () => {
     const held = screen.getByRole("button", { name: "Held" });
     key(held, { key: "e", code: "KeyE" });
     expectExpanded(false);
+    key(screen.getByRole("dialog"), { key: "e", code: "KeyE" });
+    expectExpanded(true);
+  });
+
+  it("a bare key on a typeahead control is declined", async () => {
+    await mountRebound(
+      { "toggle-editor-expand": "e" },
+      // A closed Select trigger's shape: a combobox button that types ahead.
+      <button
+        type="button"
+        role="combobox"
+        aria-expanded="false"
+        aria-label="Pick"
+      />,
+    );
+    key(screen.getByRole("combobox", { name: "Pick" }), {
+      key: "e",
+      code: "KeyE",
+    });
+    expectExpanded(false);
+    // Positive control: the same key on the dialog itself toggles.
     key(screen.getByRole("dialog"), { key: "e", code: "KeyE" });
     expectExpanded(true);
   });
