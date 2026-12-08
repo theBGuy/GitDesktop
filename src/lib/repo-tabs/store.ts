@@ -81,7 +81,8 @@ const failedChanges = new Set<number>();
 // never returns fails the still-saved check; one that leaves and returns, by any
 // write, is caught at the leaving; one another window adds is caught at its
 // arrival. The only unnoted return is this window's own write of a tab its saved
-// list lacked, so an own add followed by a failed close restores.
+// list lacked, so an own add followed by a failed close restores, unless a save
+// that landed after the close was made dropped the tab first.
 const membershipNotes = new Map<string, number>();
 
 /** Replaces the saved list with `next`, noting each identity in `read` that the
