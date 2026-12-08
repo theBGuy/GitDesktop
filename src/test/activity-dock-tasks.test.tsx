@@ -25,6 +25,7 @@ import {
 } from "@/features/terminal/sessions";
 import { validateRepo } from "@/lib/git/api";
 import type { RepoInfo } from "@/lib/git/types";
+import { emitNotification } from "@/lib/notifications/emit";
 import type { TaskDef } from "@/lib/scripts/types";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -244,6 +245,11 @@ const bellLabel = () =>
   screen
     .getByRole("button", { name: /^Activity & notifications/ })
     .getAttribute("title");
+const bell = () =>
+  screen.getByRole("button", { name: /^Activity & notifications/ });
+const chip = () => document.querySelector<HTMLElement>("[data-finished-chip]");
+const follows = (a: Node, b: Node) =>
+  (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
 const zoneCount = () =>
   screen.getByText("In progress").nextElementSibling?.textContent;
 const popup = () =>
@@ -418,11 +424,13 @@ describe("a task that finished unseen", () => {
       screen.queryByRole("button", { name: "Stop “build” in beta" }),
     ).toBeNull();
     expect(bellLabel()).toContain("· 1 finished");
+    expect(chip()?.textContent).toBe("1");
     await userEvent.click(
       screen.getByRole("button", { name: "Dismiss “build” in beta" }),
     );
     expect(queryBody("build", "beta")).toBeNull();
     expect(bellLabel()).not.toContain("finished");
+    expect(chip()).toBeNull();
   });
 
   it("a Stop the user pressed leaves no row once its close settles", async () => {
@@ -436,6 +444,93 @@ describe("a task that finished unseen", () => {
     expect(screen.queryByText(/Task · Stopped/)).toBeNull();
     expect(bellLabel()).not.toContain("finished");
     expect(bellLabel()).not.toContain("in progress");
+  });
+});
+
+describe("the bell's finished chip", () => {
+  it("is absent while nothing finished", async () => {
+    openAlpha();
+    seed(makeRun("build", BETA, "beta"));
+    await mountDock();
+    expect(chip()).toBeNull();
+  });
+
+  it("shows an outlined check and the count, hidden from assistive tech", async () => {
+    openAlpha();
+    seed(makeRun("build", BETA, "beta", exited(0)));
+    await mountDock();
+    const el = chip();
+    expect(el?.textContent).toBe("1");
+    expect(el?.querySelectorAll("svg")).toHaveLength(1);
+    expect(el?.getAttribute("aria-hidden")).toBe("true");
+    expect(el?.classList.contains("border")).toBe(true);
+    expect(el?.classList.contains("text-muted-foreground")).toBe(true);
+    expect(el?.classList.contains("bg-primary")).toBe(false);
+    expect(bell().contains(el)).toBe(true);
+  });
+
+  it("caps the count at 99+", async () => {
+    openAlpha();
+    seed(
+      ...Array.from({ length: 100 }, (_, i) =>
+        makeRun("build", `C:/repos/r${i}`, `r${i}`, exited(0)),
+      ),
+    );
+    await mountDock();
+    expect(chip()?.textContent).toBe("99+");
+  });
+
+  it("follows the unread pill", async () => {
+    openAlpha();
+    await act(async () => {
+      emitNotification({
+        source: "actionRuns",
+        outcome: "success",
+        row: {
+          kind: "ci-run",
+          tone: "success",
+          title: "CI passed",
+          repoPath: BETA,
+          repoName: "beta",
+        },
+      } as Parameters<typeof emitNotification>[0]);
+      // emit delivers after its settings and override reads settle.
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    seed(makeRun("build", BETA, "beta", exited(0)));
+    await mountDock();
+    const pill = bell().querySelector("span.bg-primary");
+    const el = chip();
+    expect(pill?.textContent).toBe("1");
+    expect(el).not.toBeNull();
+    expect(follows(pill as Node, el as Node)).toBe(true);
+  });
+
+  it("shows beside the spinner while another task runs", async () => {
+    openAlpha();
+    seed(
+      makeRun("build", BETA, "beta"),
+      makeRun("test", GAMMA, "gamma", exited(1)),
+    );
+    await mountDock();
+    expect(within(bell()).getByRole("status")).toBeTruthy();
+    expect(chip()?.textContent).toBe("1");
+  });
+
+  it("still shows with AI features hidden", async () => {
+    vi.mocked(loadSettings).mockImplementation(async () => ({
+      ...structuredClone(DEFAULT_SETTINGS),
+      hideAi: true,
+    }));
+    openAlpha();
+    h.reviews = [
+      { ...review("Fix things"), phase: "error", rerun: () => undefined },
+    ];
+    seed(makeRun("build", BETA, "beta", exited(0)));
+    await mountDock();
+    // A stopped automation row leaves the label only once Hide AI applies.
+    await waitFor(() => expect(bellLabel()).not.toContain("stopped"));
+    expect(chip()?.textContent).toBe("1");
   });
 });
 
@@ -810,6 +905,22 @@ describe("the bottom strip shows for tasks alone", () => {
       },
     ],
   ];
+
+  it("puts the finished chip before the caret, and none while nothing finished", () => {
+    seed(makeRun("build", BETA, "beta"));
+    const running = mountStrip();
+    expect(chip()).toBeNull();
+    running.unmount();
+
+    seed(makeRun("build", BETA, "beta", exited(0)));
+    mountStrip();
+    const el = chip();
+    const caret = bell().lastElementChild;
+    expect(el?.textContent).toBe("1");
+    expect(caret?.tagName.toLowerCase()).toBe("svg");
+    expect(el?.contains(caret as Node)).toBe(false);
+    expect(follows(el as Node, caret as Node)).toBe(true);
+  });
 
   describe.each([
     ["AI shown", false],

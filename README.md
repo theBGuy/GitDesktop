@@ -64,7 +64,8 @@ instead, see [Development](#development).
   (`⌘`+`⌥` on macOS), and use **Open in new tab** on a repository, or on a
   My work row, a board card or a notification that opens one, to keep the
   repository you're on as a tab. While the app stays open, each tab comes
-  back to where you left it.
+  back to where you left it, and a tab you aren't on shows how many files
+  changed there and a dot when something new arrives.
 - **A [GitHub Actions cockpit](#github-actions)**: runs you can filter by
   workflow, event, status, branch, or actor; their jobs and steps; re-run /
   cancel / dispatch (from the run or a right-click on its row); failed-step
@@ -137,8 +138,13 @@ publish to GitHub, GitLab, or Bitbucket, and fork.
   you have a tab, the command palette has **Open repository in new tab…**
   (the same list as **+**), and three commands for the tab you're on:
   **Close other repository tabs**, **Move repository tab left** and
-  **Move repository tab right**. A tab whose folder has gone missing says
-  so and stays until you close it.
+  **Move repository tab right**. A tab you aren't on shows how many files
+  have changed in its repository and a dot for an unread notification or a
+  task that finished there since you last had it open, and that
+  repository's pull request and CI notifications keep arriving; the first
+  eight such tabs are watched, and folded tabs show the same marks in the
+  **more** menu. A tab whose folder has gone missing says so and stays
+  until you close it.
 - **Locate a moved repository**: when a repo's folder moves on disk, point
   GitDesktop at its new home from the "no longer a git repository" notice.
   The entry keeps its alias and badges, and its local PRs, issues, review
@@ -1530,8 +1536,9 @@ review via its subscription login. The full list is under
   (**Open in new tab** on its right-click menu, or a middle-click, opens
   it in its repository's tab, adding that tab if it has none), and a
   run that finished while you were elsewhere stays listed until you see it
-  or dismiss it. Quitting from GitDesktop (its menu or Cmd+Q on macOS, the
-  tray, or the window's close button with the tray option off) or
+  or dismiss it, with a check and their count on the bell. Quitting from
+  GitDesktop (its menu or Cmd+Q on macOS, the tray, or the window's close
+  button with the tray option off) or
   installing an update **asks first** while a task runs; quitting from the
   macOS Dock or logging out stops running tasks without asking, and
   removing or renaming a worktree, moving a repository folder to the trash,

@@ -11,13 +11,17 @@ import { clipTitle } from "@/lib/clip-title";
 import { useReopenHint } from "@/lib/last-checkout/hint";
 import { cn } from "@/lib/utils";
 import {
+  changedFilesLabel,
   MISSING_FOLDER,
   moreTabsLabel,
   moreTabsText,
+  NOT_WATCHED,
   opensInWorktreeLabel,
+  tabDotText,
+  tabMarksText,
 } from "./strings";
 import { dropHeldActivation, FOCUS_RING } from "./strip-focus";
-import type { TabView } from "./tab-model";
+import { countMarkText, type TabMark, type TabView } from "./tab-model";
 import { WorktreeGlyph } from "./WorktreeGlyph";
 
 /** The "N more" button: tab-model's MORE_REM (5), which the fold reserves. */
@@ -27,12 +31,20 @@ function OverflowItem({
   view,
   busy,
   missing,
+  mark,
+  unwatched,
+  notWatchedId,
   repoPath,
   onPick,
 }: {
   view: TabView;
   busy: boolean;
   missing: boolean;
+  /** The watcher's marks; null on a missing or past-cap row. */
+  mark: TabMark | null;
+  /** Past the watch cap: described by the menu's shared span. */
+  unwatched: boolean;
+  notWatchedId: string;
   repoPath: string | null;
   onPick: () => void;
 }) {
@@ -40,11 +52,30 @@ function OverflowItem({
   // A folded tab is never the current one (the fold keeps that one visible), so
   // it previews where a pick lands, as an idle tab does.
   const hint = useReopenHint(view.rowPath, repoPath, busy);
+  const count = mark?.count ?? 0;
+  const dot =
+    mark === null ? null : tabDotText(mark.unread, mark.tasksFinished);
+  // The strip cell's one-of rule: the missing folder, past the cap, the marks.
+  // The first and last use the row's own span.
+  const ownText = missing ? MISSING_FOLDER : tabMarksText(mark);
+  const describedBy = (() => {
+    switch (true) {
+      case missing:
+        return descId;
+      case unwatched:
+        return notWatchedId;
+      case ownText !== null:
+        return descId;
+      default:
+        return undefined;
+    }
+  })();
   return (
     <DropdownMenuItem
       data-overflow-tab={view.identity}
       aria-busy={busy || undefined}
-      aria-describedby={missing ? descId : undefined}
+      aria-describedby={describedBy}
+      title={unwatched ? NOT_WATCHED : undefined}
       onClick={onPick}
       onKeyDown={dropHeldActivation}
       className="gap-1.5"
@@ -82,9 +113,25 @@ function OverflowItem({
           <WarningIcon className="size-3" weight="bold" aria-hidden />
         </span>
       )}
-      {missing && (
+      {count > 0 && (
+        <span
+          className="shrink-0 tabular-nums text-muted-foreground"
+          title={changedFilesLabel(count)}
+          aria-hidden
+        >
+          {countMarkText(count)}
+        </span>
+      )}
+      {dot !== null && (
+        <span
+          className="size-1.5 shrink-0 rounded-full bg-primary"
+          title={dot}
+          aria-hidden
+        />
+      )}
+      {ownText !== null && (
         <span id={descId} hidden>
-          {MISSING_FOLDER}
+          {ownText}
         </span>
       )}
     </DropdownMenuItem>
@@ -96,6 +143,8 @@ export function TabOverflowMenu({
   views,
   openingId,
   missing,
+  marks,
+  unwatched,
   repoPath,
   tabIndex,
   onPick,
@@ -104,11 +153,16 @@ export function TabOverflowMenu({
   views: readonly TabView[];
   openingId: string | null;
   missing: ReadonlyMap<string, string>;
+  /** Each folded watched row's marks, by identity; the strip decides who has one. */
+  marks: ReadonlyMap<string, TabMark>;
+  /** The folded identities past the watch cap. */
+  unwatched: ReadonlySet<string>;
   repoPath: string | null;
   tabIndex: number;
   onPick: (identity: string) => void;
   onOpenChange?: (open: boolean) => void;
 }) {
+  const notWatchedId = useId();
   return (
     <DropdownMenu onOpenChange={onOpenChange}>
       <DropdownMenuTrigger
@@ -129,16 +183,36 @@ export function TabOverflowMenu({
         {moreTabsText(views.length)}
       </DropdownMenuTrigger>
       <DropdownMenuContent className="w-64">
-        {views.map((view) => (
-          <OverflowItem
-            key={view.identity}
-            view={view}
-            busy={openingId === view.identity}
-            missing={missing.has(view.identity)}
-            repoPath={repoPath}
-            onPick={() => onPick(view.identity)}
-          />
-        ))}
+        {views.map((view) => {
+          const isMissing = missing.has(view.identity);
+          const isUnwatched = !isMissing && unwatched.has(view.identity);
+          return (
+            <OverflowItem
+              key={view.identity}
+              view={view}
+              busy={openingId === view.identity}
+              missing={isMissing}
+              mark={
+                isMissing || isUnwatched
+                  ? null
+                  : (marks.get(view.identity) ?? null)
+              }
+              unwatched={isUnwatched}
+              notWatchedId={notWatchedId}
+              repoPath={repoPath}
+              onPick={() => onPick(view.identity)}
+            />
+          );
+        })}
+        {/* One span for every past-cap row, outside them all, so a row's text
+            stays its label and a row keeps one description of its own. */}
+        {views.some(
+          (v) => !missing.has(v.identity) && unwatched.has(v.identity),
+        ) && (
+          <span id={notWatchedId} hidden>
+            {NOT_WATCHED}
+          </span>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

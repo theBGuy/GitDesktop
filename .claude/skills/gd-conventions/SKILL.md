@@ -1248,7 +1248,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   resolves to a `TabSaveFailure` (null when saved or when nothing changes)
   and never rejects; features call them only through `useTabCommands`
   (use-tab-open.ts), which owns the failed-save notice, since the store
-  imports no toast.
+  imports no toast. Hidden tabs are watched by `HiddenTabWatchers` (App
+  level beside `RepoTabActions`, outside every `<Activity>`): the first
+  `HIDDEN_TAB_WATCH_CAP` non-current tabs in strip order, through
+  `useLatchedWatchedTabs` given the store's own array (it compares tab
+  objects by reference). A tab's watch folder is its reopen hint held to
+  the tab's identity, else its main folder, re-checked every
+  `WATCH_IDENTITY_RECHECK_MS` whether the page is hidden or not. Marks
+  (`tab-marks.ts`) exist only under a mounted watcher, each write pinned to
+  the tab instance listed at mount (`tabInstanceListed`). Background PR
+  sync stands down per action on `watcherCovers`
+  (`src/lib/repo-tabs/watch.ts`) and keeps any action whose rule the
+  watcher's lookup missed.
 - **Terminal processes** — every terminal process (task runs, agent session
   shells) lives in the session registry (`src/features/terminal/sessions.ts`);
   a view only attaches and detaches, so no mount or unmount starts or kills

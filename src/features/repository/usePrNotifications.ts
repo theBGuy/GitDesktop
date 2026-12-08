@@ -37,8 +37,16 @@ import { mergePollBaseline } from "./pr-poll-baseline";
  * into — check rollups finishing, PRs opened/merged/closed, and review
  * decisions on their own PRs. The first poll after opening a repo only
  * primes the snapshot.
+ *
+ * Returns the proof a hidden tab's watcher hands background sync: `polledAt` is
+ * the poll's last answer time while the poll is enabled, else 0 (a disabled
+ * observer still serves a cached answer), with the rule flags it found.
  */
-export function usePrNotifications(repoPath: string) {
+export function usePrNotifications(repoPath: string): {
+  polledAt: number;
+  hasPrSync: boolean;
+  hasPrOpen: boolean;
+} {
   const settings = useSettings();
   const gh = useForgeStatus(repoPath);
   const automations = useAutomations();
@@ -382,4 +390,10 @@ export function usePrNotifications(repoPath: string) {
   useEffect(() => {
     if (poll.data && poll.dataUpdatedAt > 0) diff(poll.data);
   }, [poll.data, poll.dataUpdatedAt]);
+
+  return {
+    polledAt: enabled ? poll.dataUpdatedAt : 0,
+    hasPrSync,
+    hasPrOpen,
+  };
 }

@@ -18,8 +18,9 @@
 //   startup gate) has `!tabsLoaded` as one of its `||` terms, and
 //   `const tabsLoaded = useRepoTabsLoaded();` sits in App's body ahead of it;
 //   `<RepoTabStrip />` is the root column's first child, directly before the
-//   `view === "welcome"` line; `<RepoTabActions />` appears once in the file, inside
-//   App's body with only the `return (` paren open around it, so no `{…}` holds it.
+//   `view === "welcome"` line; `<RepoTabActions />` and `<HiddenTabWatchers />` each
+//   appear once in the file, inside App's body with only the `return (` paren open
+//   around them, so no `{…}` holds either.
 // Code is read with comments and string text blanked (ids are read back from the
 // raw text at the same offsets), CRLF folded to LF. Not covered: what the pinned
 // code does once more is written around it (a conjunct that is always false, a
@@ -351,21 +352,24 @@ function appProblems(raw) {
   }
   if ([...masked.matchAll(/<RepoTabStrip\b/g)].length !== 1)
     problems.push(`${APP}: <RepoTabStrip /> is not mounted once`);
-  const actions = [...masked.matchAll(/<RepoTabActions\s*\/>/g)];
-  if (
-    actions.length !== 1 ||
-    [...masked.matchAll(/<RepoTabActions\b/g)].length !== 1
-  )
-    problems.push(
-      `${APP}: <RepoTabActions /> is mounted ${actions.length} times, not once`,
-    );
-  else {
-    const at = actions[0].index;
-    const open = at > body.from && at < body.to ? openAt(masked, body, at) : "";
-    if (open !== "(")
+  for (const name of ["RepoTabActions", "HiddenTabWatchers"]) {
+    const mounts = [...masked.matchAll(new RegExp(`<${name}\\s*\\/>`, "g"))];
+    if (
+      mounts.length !== 1 ||
+      [...masked.matchAll(new RegExp(`<${name}\\b`, "g"))].length !== 1
+    )
       problems.push(
-        `${APP}: <RepoTabActions /> is not a plain child of App's returned tree`,
+        `${APP}: <${name} /> is mounted ${mounts.length} times, not once`,
       );
+    else {
+      const at = mounts[0].index;
+      const open =
+        at > body.from && at < body.to ? openAt(masked, body, at) : "";
+      if (open !== "(")
+        problems.push(
+          `${APP}: <${name} /> is not a plain child of App's returned tree`,
+        );
+    }
   }
   return problems;
 }
@@ -487,6 +491,7 @@ test("each App wiring loss fails the pin", () => {
   const STRIP = "        <RepoTabStrip />\n";
   const WELCOME = '        {view === "welcome" && <WelcomeScreen />}\n';
   const ACTIONS = "      <RepoTabActions />\n";
+  const WATCHERS = "      <HiddenTabWatchers />\n";
   expectRed(appProblems, [
     [
       "the subscriber import removed",
@@ -572,6 +577,30 @@ test("each App wiring loss fails the pin", () => {
         "      {false && (\n        <RepoTabActions />\n      )}\n",
       ),
       /<RepoTabActions \/> is not a plain child of App's returned tree/,
+    ],
+    [
+      "the watchers removed",
+      mutate(app, WATCHERS, ""),
+      /<HiddenTabWatchers \/> is mounted 0 times/,
+    ],
+    [
+      "the watchers mounted twice",
+      mutate(app, WATCHERS, `${WATCHERS}${WATCHERS}`),
+      /<HiddenTabWatchers \/> is mounted 2 times/,
+    ],
+    [
+      "the watchers inside a condition",
+      mutate(app, WATCHERS, "      {false && <HiddenTabWatchers />}\n"),
+      /<HiddenTabWatchers \/> is not a plain child of App's returned tree/,
+    ],
+    [
+      "the watchers inside a parenthesized condition",
+      mutate(
+        app,
+        WATCHERS,
+        "      {false && (\n        <HiddenTabWatchers />\n      )}\n",
+      ),
+      /<HiddenTabWatchers \/> is not a plain child of App's returned tree/,
     ],
   ]);
 });

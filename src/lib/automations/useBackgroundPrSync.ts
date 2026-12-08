@@ -4,6 +4,7 @@ import { maybeCatchUpMissedOpen, maybeFireSync } from "@/lib/automations/sync";
 import { effectiveActions } from "@/lib/automations/types";
 import { forgeBackgroundStatuses, forgePrPoll } from "@/lib/git/api";
 import { repoIdentity } from "@/lib/git/repo-identity";
+import { watcherCovers } from "@/lib/repo-tabs/watch";
 import { loadSettings } from "@/lib/settings/api";
 import { useUiStore } from "@/lib/stores/ui";
 import { COLD_START_AUTOMATIONS_OFF } from "@/lib/test-mode";
@@ -35,6 +36,12 @@ import { COLD_START_AUTOMATIONS_OFF } from "@/lib/test-mode";
  * Active-repo exclusion: the repo open in the app is SKIPPED, because
  * RepositoryView's `usePrNotifications` poller already covers it (with the OS
  * notifications this hook deliberately omits).
+ *
+ * Hidden-tab hand-off: a repo whose hidden-tab watcher's PR poll answered within
+ * `WATCH_COVER_MS` keeps here only the actions whose rule the watcher's own lookup
+ * did not find (a legacy path-keyed rule under the main folder while the watcher
+ * reads a worktree), so no action runs on both paths and none is dropped. A row
+ * the watcher covers entirely is neither polled nor sent to the readiness batch.
  *
  * Double-fire safety: even on an overlap tick (a repo switch mid-poll, where a
  * repo is briefly seen by both pollers), `maybeFireSync`'s shared module-level
@@ -68,6 +75,8 @@ export function useBackgroundPrSync(): void {
       // path compare would miss it and double-fire against usePrNotifications.
       const activeRepo = useUiStore.getState().repoPath;
       const activeIdentity = activeRepo ? await repoIdentity(activeRepo) : null;
+      // One clock read per tick, so every row's coverage is judged at one moment.
+      const now = Date.now();
 
       const targets: {
         path: string;
@@ -84,17 +93,21 @@ export function useBackgroundPrSync(): void {
           // worth a forge poll (pr-open earns the poll for the missed-open
           // catch-up, exactly as it does in usePrNotifications).
           const entry = await repoAutomationsFor(config, path);
-          const hasPrSync =
-            effectiveActions(config, entry, "pr-sync").length > 0;
-          const hasPrOpen =
-            effectiveActions(config, entry, "pr-open").length > 0;
+          let hasPrSync = effectiveActions(config, entry, "pr-sync").length > 0;
+          let hasPrOpen = effectiveActions(config, entry, "pr-open").length > 0;
           if (!hasPrSync && !hasPrOpen) continue;
+          // Resolved once, after the rule gate so only rule-bearing repos pay it;
+          // repoAutomationsFor above already warmed this path's memoized identity.
+          const identity = await repoIdentity(path);
           // Skip a worktree/alias of the active repo: same identity, different
-          // path (usePrNotifications already polls that identity). After the rule
-          // gate so only rule-bearing repos pay it — and repoAutomationsFor above
-          // already warmed this path's memoized identity, so it's a cache hit.
-          if (activeIdentity && (await repoIdentity(path)) === activeIdentity)
-            continue;
+          // path (usePrNotifications already polls that identity).
+          if (identity === activeIdentity) continue;
+          const cover = watcherCovers(identity, now);
+          if (cover) {
+            hasPrSync = hasPrSync && !cover.prSync;
+            hasPrOpen = hasPrOpen && !cover.prOpen;
+            if (!hasPrSync && !hasPrOpen) continue;
+          }
           targets.push({ path, hasPrSync, hasPrOpen });
         } catch {
           // One bad repo (deleted/moved path) must not sink the batch.
