@@ -2667,6 +2667,15 @@ block (`src/test/help-guide-markdown.test.tsx` fails on one).
   shapes reviewers actually threw) or ship the guard as its own PR — one
   cycle-3 PR (#425) paid 9+ consecutive reviewer rounds draining exactly those
   arms one at a time.
+- **A guard exemption resting on "X can't import Y: that would be a cycle"
+  is a claim to probe first.** In #784 such an exemption (toast.ts kept its
+  own opener) drew two bypasses in two passes: an exported forwarder, then a
+  call of the private holder. The cycle itself ran fine in the app, but it
+  split `@/lib/toast` mocks built with `importOriginal`: the other side got a
+  second, unmocked copy, and 4 test files went red. What removed both the
+  exemption and the cycle was passing the dependency in from the caller
+  (`toastComposedError`'s required `view.open`). Before ruling, run every test
+  file that mocks either module of the would-be cycle.
 
 ## Definition of done
 
