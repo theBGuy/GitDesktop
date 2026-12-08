@@ -118,7 +118,7 @@ import {
 } from "@/lib/repo-lens/queries";
 import {
   consumeReviewNote,
-  reviewNoteWasRead,
+  hasCachedReviewNote,
 } from "@/lib/review-notes/queries";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import {
@@ -549,7 +549,7 @@ export function CreatePrDialog({
       const submitGen = seedGenRef.current;
       // Decided before the first await, so a read landing or evicted mid-create
       // can't change whether the create consumes the head's note.
-      const noteRead = reviewNoteWasRead(queryClient, repoPath, value.head);
+      const noteCached = hasCachedReviewNote(queryClient, repoPath, value.head);
       // The probe speaks only for duplicates it has FRESHLY seen: a submit during
       // its first fetch, or on a page cached before the PR was opened on the forge,
       // would push a head the forge then refuses. One awaited re-check closes that
@@ -744,7 +744,7 @@ export function CreatePrDialog({
           }
           // Consume the deposit regardless of whether the comment posted, but
           // only when the cache held this head's note at submit.
-          if (noteRead) consumeReviewNote(queryClient, repoPath, value.head);
+          if (noteCached) consumeReviewNote(queryClient, repoPath, value.head);
         }
         // Creating on the parent means the PR lives under the upstream lens — flip
         // the persisted lens so the PRs tab shows it (no-op when already "upstream").

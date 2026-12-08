@@ -106,7 +106,8 @@ fn resolve_store_base(gd_review_notes_dir: Option<&str>, is_test: bool) -> AppRe
     }
 }
 
-/// Absolute path of the reviewer-notes store, `<store base>/review-notes.json`; see [`resolve_store_base`] for how the base is chosen.
+/// Absolute path of the reviewer-notes store, `<store base>/review-notes.json`; see
+/// [`resolve_store_base`] for how the base is chosen.
 /// Only non-test builds read the `GD_REVIEW_NOTES_DIR` override.
 pub(crate) fn store_path() -> AppResult<PathBuf> {
     if cfg!(test) {

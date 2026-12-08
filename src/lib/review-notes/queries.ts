@@ -77,7 +77,7 @@ export function consumeReviewNote(
  *  under a refetch in flight. A create consumes the deposit only on yes: an
  *  unanswered read or a cached "no note" gives it nothing to consume, and a note
  *  deposited after that answer was never in the dialog. */
-export function reviewNoteWasRead(
+export function hasCachedReviewNote(
   queryClient: QueryClient,
   repo: string,
   branch: string,

@@ -2439,7 +2439,7 @@ one grep away on the named symbol. Grows via Conventions-sync.
   their own in-process guards — `oplog.rs` its `OPLOG_LOCK` mutex,
   `review_notes.rs` its `notes_lock()` mutex — with the atomic whole-file
   replace underneath both (torn-file safety, not lost-update safety). The GUI's
-  review-notes reads, writes and relocate all route through the locked
+  review-notes reads, writes and relocation all route through the locked
   `review_notes_*` Tauri commands, so the plugin store, which saves every store
   it has open at exit, holds no copy to write back (cold-start test mode is the
   one exception: it aliases the store file and has no second writer). A NEW

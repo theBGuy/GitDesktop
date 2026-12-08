@@ -8,8 +8,8 @@ import { ReviewerNotesField } from "@/features/pulls/ReviewerNotesField";
 import { startInputWait } from "@/lib/ai/generate-inputs";
 import {
   consumeReviewNote,
+  hasCachedReviewNote,
   reviewNoteOptions,
-  reviewNoteWasRead,
 } from "@/lib/review-notes/queries";
 import { deleteReviewNote, getReviewNote } from "@/lib/review-notes/store";
 import { unmockedCommands } from "./setup";
@@ -393,7 +393,7 @@ describe("reviewer notes: an emptied or cleared note stays out", () => {
   });
 });
 
-describe("reviewNoteWasRead: what a create may consume", () => {
+describe("hasCachedReviewNote: what a create may consume", () => {
   // Control: answer true for any cached entry; first failure A1.
   it("is false for a failed or pending first read", async () => {
     const client = new QueryClient({
@@ -409,9 +409,9 @@ describe("reviewNoteWasRead: what a create may consume", () => {
       .fetchQuery(reviewNoteOptions(REPO, "other"))
       .catch(() => undefined);
     // A1
-    expect(reviewNoteWasRead(client, REPO, "feat")).toBe(false);
-    expect(reviewNoteWasRead(client, REPO, "other")).toBe(false);
-    expect(reviewNoteWasRead(client, REPO, "never")).toBe(false);
+    expect(hasCachedReviewNote(client, REPO, "feat")).toBe(false);
+    expect(hasCachedReviewNote(client, REPO, "other")).toBe(false);
+    expect(hasCachedReviewNote(client, REPO, "never")).toBe(false);
   });
 
   // Control: count a cached "no note" as read; first failure A1.
@@ -424,14 +424,14 @@ describe("reviewNoteWasRead: what a create may consume", () => {
     );
     await client.fetchQuery(reviewNoteOptions(REPO, "feat"));
     await client.fetchQuery(reviewNoteOptions(REPO, "other"));
-    expect(reviewNoteWasRead(client, REPO, "feat")).toBe(true);
+    expect(hasCachedReviewNote(client, REPO, "feat")).toBe(true);
     // A1
-    expect(reviewNoteWasRead(client, REPO, "other")).toBe(false);
+    expect(hasCachedReviewNote(client, REPO, "other")).toBe(false);
     vi.mocked(getReviewNote).mockRejectedValue(new Error("sharing violation"));
     await client
       .fetchQuery({ ...reviewNoteOptions(REPO, "feat"), staleTime: 0 })
       .catch(() => undefined);
-    expect(reviewNoteWasRead(client, REPO, "feat")).toBe(true);
+    expect(hasCachedReviewNote(client, REPO, "feat")).toBe(true);
   });
 });
 

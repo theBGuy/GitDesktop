@@ -349,8 +349,14 @@ export async function migrateRepoData(
           newPath,
           newKey: notesKey,
         });
-    } catch {
-      // Unreadable/corrupt store — skip it, migrate the rest.
+    } catch (error) {
+      // Best-effort: a failed relocation (an unreadable store, an identity lookup
+      // with no key to fall back on, a lock or IO error) leaves the notes under
+      // the old key, and the remaining stores still migrate.
+      console.warn(
+        "[repo-data-migration] couldn't relocate reviewer notes",
+        error,
+      );
     }
     for (const { file, key } of RAW_PATH_STORES) {
       try {
