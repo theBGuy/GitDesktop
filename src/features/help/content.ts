@@ -281,11 +281,11 @@ what's inside.
   **Also delete cached repository data** in the confirmation to erase that too. For a
   submodule whose folder is a linked Git worktree, Git removes just that worktree and
   the shared repository stays. A repository that another worktree is registered to is
-  kept as well. When data stays, for example because Git keeps a locked worktree, the
-  message says why. A submodule with local changes, or one at a
-  different commit than this repository records, asks a second time before that state
-  is discarded, and so does one git can't read, since its local changes can't be
-  checked.
+  kept as well. When data stays, the message says where it is or why it was kept (a
+  locked worktree, for example); when Remove can't tell whether any is left, it says so.
+  A submodule with local changes, or one at a different commit than this repository
+  records, asks a second time before that state is discarded, and so does one git
+  can't read, since its local changes can't be checked.
 
 Updating fetches over the network; adding, removing, editing, and choosing a commit stage
 their change for you to commit. When you clone a repository, the **Clone submodules** checkbox initializes

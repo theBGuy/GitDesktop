@@ -303,7 +303,7 @@ mod child_repo {
     use std::time::Duration;
 
     use super::{
-        checkout_from_probe, nonempty_reason, single_value, unreadable_reason, LOSSY,
+        checkout_from_probe, nonempty_reason, record_value, single_value, unreadable_reason, LOSSY,
         NOT_A_REPOSITORY, NOT_UTF8_PATH, NO_LAZY_FETCH,
     };
     use crate::error::AppResult;
@@ -527,6 +527,13 @@ mod child_repo {
             self.git_dir == other.git_dir
         }
 
+        /// Whether `path` is the resolved git dir, both canonicalized: a check, so this call
+        /// hands out no path.
+        pub(super) fn is_git_dir(&self, path: &Path) -> bool {
+            let ours = std::fs::canonicalize(&self.git_dir);
+            ours.is_ok_and(|ours| std::fs::canonicalize(path).is_ok_and(|path| path == ours))
+        }
+
         /// `args` behind the pin, one argv element each, so no path can read as an
         /// option. The git dir ends in a separator, so a file put where that directory
         /// was is refused (exit 128) rather than followed as a gitfile.
@@ -615,14 +622,16 @@ mod child_repo {
         Ok(dir.parent() == Some(listed.as_path()) && !canonical(common_dir)?.starts_with(&dir))
     }
 
-    /// V3's arm (c), for a [`listed_admin`] git dir: the worktree path its `gitdir` record
-    /// names, when that is the folder. Without `extensions.worktreeConfig`, git ignores
-    /// the shared config's `core.worktree` for a linked admin dir; whatever `core.worktree`
-    /// git does apply is arm (b)'s. A record that can't be read, doesn't resolve, or
-    /// isn't [`fully_qualified`] leaves the verdict to arm (b).
+    /// The worktree path an admin dir's `gitdir` record names, when that is the folder: V3's
+    /// arm (c) for a [`listed_admin`] git dir, and [`records_folder`]'s first check of an
+    /// admin dir a `.git` file names. Without `extensions.worktreeConfig`, git ignores the
+    /// shared config's `core.worktree` for a linked admin dir; whatever `core.worktree` git
+    /// does apply is arm (b)'s. A record that can't be read, doesn't resolve, or isn't
+    /// [`fully_qualified`] is `None`, which leaves V3's verdict to arm (b).
     fn linked_listing(git_dir: &str, folder: &str) -> Result<Option<String>, Unusable> {
-        // The git dir as git printed it: a relative record joined to a canonical
-        // (verbatim) Windows path resolves neither `..` nor `/`.
+        // The admin dir as git printed it or the `.git` file names it, never canonicalized:
+        // a relative record joined to a canonical (verbatim) Windows path resolves neither
+        // `..` nor `/`.
         let Some(recorded) = crate::git::worktree::registered_path(Path::new(git_dir)) else {
             return Ok(None);
         };
@@ -633,6 +642,45 @@ mod child_repo {
         let names_folder = std::fs::canonicalize(&recorded).is_ok_and(|path| path == folder);
         Ok(names_folder.then_some(recorded))
     }
+
+    /// Whether `admin` is a linked worktree admin dir that names `folder` back: its `gitdir`
+    /// record names the folder (read as [`linked_listing`] reads it, `admin` spelled as the
+    /// folder's `.git` file names it), its `commondir` record names the repository that
+    /// lists it under `worktrees/` ([`listed_admin`]), and that repository isn't
+    /// `parent_common`, whose worktrees the resolver refuses too. A folder's own `.git`
+    /// claim has none of these.
+    pub(super) fn records_folder(admin: &Path, folder: &Path, parent_common: &Path) -> bool {
+        let shown = (admin.to_string_lossy(), folder.to_string_lossy());
+        if !matches!(linked_listing(&shown.0, &shown.1), Ok(Some(_))) {
+            return false;
+        }
+        let Some(common) = recorded_common_dir(admin) else {
+            return false;
+        };
+        let common = common.to_string_lossy();
+        matches!(listed_admin(&shown.0, &common), Ok(true))
+            && matches!(
+                same_dir(&common, &parent_common.to_string_lossy()),
+                Ok(false)
+            )
+    }
+
+    /// The repository an admin dir belongs to, from its `commondir` record as git 2.51.1's
+    /// `get_common_dir_noenv` reads it: a relative path is joined to the admin dir's real
+    /// path, the git dir `read_gitfile_gently` hands it. `None` without a readable record,
+    /// which only a linked worktree admin dir has, and for a drive-relative `C:x`, which
+    /// would resolve against this process's directory rather than git's.
+    fn recorded_common_dir(admin: &Path) -> Option<PathBuf> {
+        let record = admin.join("commondir");
+        let text = crate::hooks::read_if_regular(&record, Some(MAX_COMMONDIR)).ok()??;
+        let named = std::str::from_utf8(record_value(&text)).ok()?;
+        let common = dunce::canonicalize(admin).ok()?.join(named);
+        (!named.is_empty() && common.is_absolute()).then_some(common)
+    }
+
+    /// The largest `commondir` record Remove reads; git reads it whole, so a larger one is
+    /// refused here, the safe side.
+    const MAX_COMMONDIR: u64 = 1 << 20;
 
     /// `worktree remove`'s outcome as Remove reports it. git still deletes the admin dir
     /// after failing on the folder, and the runner can fail after git did, so any failure
@@ -704,6 +752,16 @@ const LOSSY: char = '\u{FFFD}';
 
 /// The resolver's refusal for a printed path holding [`LOSSY`].
 const NOT_UTF8_PATH: &str = "git printed a path that isn't UTF-8";
+
+/// A one-path record (a `.git` file's or an admin dir's `commondir`) as git 2.51.1 reads it
+/// (setup.c): trailing CR and LF dropped, then up to any NUL, where git's C string ends.
+fn record_value(text: &[u8]) -> &[u8] {
+    let end = text
+        .iter()
+        .rposition(|b| !matches!(b, b'\r' | b'\n'))
+        .map_or(0, |last| last + 1);
+    text[..end].split(|b| *b == 0).next().unwrap_or_default()
+}
 
 /// A child-side read never fetches: a full id in a partial clone otherwise fetches from
 /// the promisor inside the read. Honoured from git 2.45.0 and the 2.39.4+ security
@@ -1969,6 +2027,8 @@ mod tests {
             "PathBuf::from",
         ];
         const STRING_RECEIVERS: [&str; 2] = ["scratch", "file_name()"];
+        // Display only: `kept` is the path Remove names in its report, never a cwd.
+        const DISPLAY_RECEIVERS: [&str; 1] = ["kept"];
         for (at, _) in outside.match_indices(".folder()") {
             let callee = enclosing_callee(&outside[..at]);
             if !callee.is_some_and(|callee| FOLDER_SINKS.contains(&callee)) {
@@ -2002,7 +2062,8 @@ mod tests {
                     .rposition(|b| !ident(b))
                     .map_or(0, |i| i + 1);
                 let receiver = &before[start..];
-                if !STRING_RECEIVERS.contains(&receiver) {
+                let shown = conversion == ".display()" && DISPLAY_RECEIVERS.contains(&receiver);
+                if !STRING_RECEIVERS.contains(&receiver) && !shown {
                     stray.push(format!("{conversion} on {receiver}"));
                 }
             }
@@ -2274,7 +2335,7 @@ mod tests {
         );
         let at = mod_rs.find(&line).unwrap();
         // What each splice below raises, in the same order, every diagnostic of it.
-        let raised: [&[&str]; 21] = [
+        let raised: [&[&str]; 24] = [
             &["run_git_raw(Some(dir)"],
             &[
                 "has_unmerged(child.folder()",
@@ -2302,8 +2363,11 @@ mod tests {
             &["run_git_raw(Some(dir)"],
             &["run_git_raw(Some(dir)"],
             &["run_git_raw(Some(dir)"],
+            &[],
+            &[".to_string_lossy() on kept", ".to_str() on kept"],
+            &[".display() on worktree"],
         ];
-        let splices: [&str; 21] = [
+        let splices: [&str; 24] = [
             "fn spliced() { run_git_raw(Some(dir), &[], DEFAULT_TIMEOUT); }",
             "fn spliced() { crate::git::ops::has_unmerged(child.folder()); }",
             "fn spliced(child: &ChildRepo) { let repo = child.folder(); \
@@ -2329,6 +2393,9 @@ mod tests {
             "fn spliced() { run_git_raw /* c */ (Some(dir), &[], DEFAULT_TIMEOUT); }",
             "fn spliced() {\n    run_git_raw\n    // c\n    (Some(dir), &[], DEFAULT_TIMEOUT);\n}",
             "fn spliced() {\n    'r#fn: loop {\n        break 'r#fn\n        run_git_raw(Some(dir), &[], DEFAULT_TIMEOUT)\n    }\n}",
+            "fn spliced(kept: &Path) -> String { format!(\"{}\", kept.display()) }",
+            "fn spliced(kept: &Path) { let _ = (kept.to_string_lossy(), kept.to_str()); }",
+            "fn spliced(worktree: &Path) -> String { format!(\"{}\", worktree.display()) }",
         ];
         for (splice, want) in splices.into_iter().zip(raised) {
             let planted = spliced(mod_rs, at..at, &format!("\n{splice}"));
