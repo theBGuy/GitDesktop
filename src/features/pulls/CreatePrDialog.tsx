@@ -31,6 +31,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
+import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { LABELS_PICKER_COPY } from "@/features/conversations/LabelsPopover";
 import {
   emptyPickerCopy,
@@ -1564,10 +1565,14 @@ export function CreatePrDialog({
   });
   const generateHint = generateChord.hint;
 
+  const expand = useExpandableEditor(open);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="flex max-h-[85vh] flex-col sm:max-w-2xl"
+        className={cn(
+          "flex max-h-[85vh] flex-col sm:max-w-2xl",
+          expand.contentClass,
+        )}
         // mod+enter submits from anywhere in the dialog, the X close included:
         // it's captured on DialogContent (the Popup), since the X renders as a
         // sibling of the <form>. A nested modal's keys (the attachment
@@ -1575,7 +1580,7 @@ export function CreatePrDialog({
         // Submit only under the SubmitButton's gates (handleSubmit then enforces
         // the field validators); the held look is retained through the close
         // fade, so the live gates add `open`.
-        onKeyDown={(e) => {
+        onKeyDown={expand.composeKeyDown((e) => {
           if (fromOtherModal(e.target, e.currentTarget)) return;
           if (eventToBinding(e) === "mod+enter") {
             e.preventDefault();
@@ -1589,7 +1594,7 @@ export function CreatePrDialog({
           // listener, where the page-level generate-commit-message can't
           // answer under an open dialog.
           generateChord.onKeyDown(e);
-        }}
+        })}
       >
         <form
           className="flex min-h-0 min-w-0 flex-col gap-4"
@@ -1610,7 +1615,13 @@ export function CreatePrDialog({
 
           {/* Fields scroll; the header and submit footer stay pinned so a long
               body can't push the dialog off-screen. */}
-          <div className={cn(DIALOG_SCROLL, "min-h-0 flex-1 space-y-4")}>
+          <div
+            className={cn(
+              DIALOG_SCROLL,
+              "min-h-0 flex-1 space-y-4",
+              expand.bodyClass,
+            )}
+          >
             {/* Fork PR-create: choose the repo the PR opens against. Hidden unless
                 this is a GitHub fork with an upstream remote. Default = parent. */}
             {shownGate && (
@@ -1995,7 +2006,9 @@ export function CreatePrDialog({
                   attachments={descAttachments}
                   hostedImages={descHostedImages}
                   rows={7}
-                  textareaClassName="ph-no-capture max-h-72 min-h-24 resize-y font-mono"
+                  longForm
+                  expand={expand.editor}
+                  textareaClassName="ph-no-capture"
                   actions={
                     !aiEnabled ? undefined : generating ? (
                       <Button

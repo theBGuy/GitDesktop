@@ -14,6 +14,7 @@ import {
   isEditableTarget,
   isTypeaheadKey,
   isTypeaheadTarget,
+  preventedByControl,
 } from "./binding";
 import { useEffectiveBindings, useOwnsChord } from "./hotkeys";
 import { fromOtherModal } from "./open-modal";
@@ -43,11 +44,13 @@ export interface GenerateAction {
  * Generate leaves it to the focused button, checkbox or scroller, and only
  * stops its propagation so no handler behind the dialog takes it either. A
  * shell whose sections come and go passes `enabled` as a function, read at
- * keydown, so that answer follows the section showing now. A key without
- * Ctrl/⌘/Alt that a focused control already took (a chip's or checkbox's Space
- * toggle) is that control's, neither run nor stopped, as it is for the global
- * listener; a Ctrl/⌘/Alt chord still fires past a preventDefault, since Base
- * UI's disabled-but-focusable buttons prevent every key but Tab.
+ * keydown, so that answer follows the section showing now. Any key a control
+ * below already prevented (a chip's arrows or Space, an option's Enter, a
+ * formatting chord, a Base UI checkbox's Space held with any modifier, a
+ * disabled Base UI tab or menu item) is that control's,
+ * neither run nor stopped, as it is for the global listener; only the chord a
+ * code editor yields through `chord` passes ({@link preventedByControl}). A
+ * held button never prevents a chord.
  *
  * Two kinds of rebind are declined rather than swallowed, mirroring the guards
  * the global listener applies to the same keystroke. In a text field: a binding
@@ -82,16 +85,33 @@ export function useGenerateChord({
   /** " (Ctrl+G)" — append to a Generate button's `title`; "" when unbound. */
   hint: string;
   binding: string | null;
+  /** The binding while this hook owns it and has a `run`, else null. Non-null
+   *  promises no visible generator (a hidden or idle one still passes `run`),
+   *  so a control yielding it (CodeEditor's `yieldChord`) also gates on the
+   *  surface's own `enabled`. */
+  chord: string | null;
+  /** Whether `onKeyDown` will prevent this keydown from a text field once it
+   *  reaches DialogContent unprevented, enabled or not: a fresh press of
+   *  `chord` that fires in a text field, from this dialog rather than a nested
+   *  modal (call it from a handler inside the same DialogContent). A field
+   *  handler blocking an implicit submit leaves such a key to the chord. */
+  takesFromField: (e: React.KeyboardEvent) => boolean;
 } {
   const binding = useEffectiveBindings().get("generate-commit-message") ?? null;
   const ownsChord = useOwnsChord();
+  const chord =
+    binding !== null &&
+    run !== undefined &&
+    ownsChord("generate-commit-message", binding)
+      ? binding
+      : null;
   return {
     onKeyDown: (e) => {
       if (fromOtherModal(e.target, e.currentTarget)) return;
       if (binding === null || run === undefined || e.repeat) return;
       if (eventToBinding(e) !== binding) return;
       if (!ownsChord("generate-commit-message", binding)) return;
-      if (e.defaultPrevented && !hasModifier(binding)) return;
+      if (preventedByControl(e, binding)) return;
       if (isEditableTarget(e.target) && !firesInEditable(binding)) return;
       if (
         !hasModifier(binding) &&
@@ -106,6 +126,13 @@ export function useGenerateChord({
     },
     hint: bindingHint(binding),
     binding,
+    chord,
+    takesFromField: (e) =>
+      !fromOtherModal(e.target, e.currentTarget) &&
+      !e.repeat &&
+      chord !== null &&
+      firesInEditable(chord) &&
+      eventToBinding(e) === chord,
   };
 }
 

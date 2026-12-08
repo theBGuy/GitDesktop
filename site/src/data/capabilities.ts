@@ -812,6 +812,11 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
+      "Expandable description editor — grow an issue, PR, discussion, Jira, draft or status update dialog to nearly full height",
+  },
+  {
+    group: "Keyboard & Markdown",
+    label:
       "Jump to either end of a long thread — scroll-aware buttons on PR, issue & discussion conversations",
   },
   {

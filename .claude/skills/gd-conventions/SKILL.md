@@ -471,11 +471,15 @@ chords).
   it only stops propagation, so the focused control's native press still
   happens), run only under the visible button's gate, swallow-don't-cancel while
   generating, handler mounted on `DialogContent` (the X close is a form
-  sibling). The hook returns the `hint` string so buttons can't forget it.
-  `enabled` may be a function read at keydown: a shell whose sections come and
-  go passes its sink's `canRun`, never `true`. A key without Ctrl/⌘/Alt that a
-  focused control already default-prevented stays that control's, neither run
-  nor stopped, matching the global listener's defaultPrevented skip.
+  sibling). The hook returns the `hint` string so buttons can't forget it, and
+  `chord`, the binding while the hook owns it and has a `run` (a control that
+  yields Generate's chord reads it). `enabled` may be a function read at
+  keydown: a shell whose sections come and go passes its sink's `canRun`,
+  never `true`. Any key a control below already default-prevented, chord or
+  not, stays that control's, neither run nor stopped, matching the global
+  listener's defaultPrevented skip (a Base UI checkbox keeps Space held with
+  any modifier); only a chord a control yields through `data-yields-chord`
+  passes (`preventedByControl`).
   Recorded exception: surfaces with several per-row generators and no
   focused-row concept (Edit history's reword buttons) carry no chord.
 - A generator dialog that stays mounted across its own close rides
@@ -825,6 +829,40 @@ chords).
   a filter moves only the bottom edge and the input never shifts under typing.
   The caller adds its own width and lets the list be the member that shrinks
   (`min-h-* flex-1`); `scripts/palette-dialog.test.mjs` covers the adopters.
+- A long-form description box (an issue, pull request, discussion, Jira issue,
+  project draft or status update body) passes `longForm` to `MarkdownField` /
+  `MarkdownEditor`, whose cap is `LONG_FORM_MAX_H`
+  (`src/components/long-form-size.ts`); another long-form box imports that
+  value, never a hand-written `max-h`. A dialog hosting one wires
+  `useExpandableEditor(open)` (`src/components/use-expandable-editor.ts`):
+  `contentClass` on its DialogContent (both states: it carries
+  `transition-none`), `bodyClass` on its scroll body, `composeKeyDown` around
+  its existing DialogContent keydown handler, and `editor` as the field's
+  `expand` (`scripts/expandable-editor-adopters.test.mjs` checks, per hook
+  call, that each use is present on the result: a member read for the two
+  classes, `composeKeyDown` on a `<DialogContent` tag, `editor` only as
+  `expand={…}`, the argument `open`; it targets accidental omissions, not
+  where the classes land). `composeKeyDown` runs the dialog's handler first,
+  and a key that handler prevents is never the chord's, so the dialog's own
+  keys (mod+enter submit) win over a rebinding. Both dialog-local chords
+  (Expand and `useGenerateChord`) decline any key a control inside the dialog
+  already prevented (a chip's arrows, an option's Enter, a formatting chord,
+  a Base UI checkbox's Space held with any modifier, a disabled Base
+  UI tab or menu item), except a chord a control yields through
+  `data-yields-chord` (`preventedByControl` and `YIELDS_CHORD_ATTR`,
+  `src/lib/hotkeys/binding.ts`); a held button never prevents a chord. A
+  `CodeEditor` that should give Generate its chord takes `yieldChord`: the
+  hook's `chord` while Generate's `enabled` holds, else null, as the Task
+  dialog's script box does (`chord` is the binding whenever Generate is
+  bound, owns it and has a `run`, a hidden or idle generator included);
+  every other CodeEditor keeps CodeMirror's full keymaps.
+  The `toggle-editor-expand` chord is that dialog-local matcher on the
+  registry's effective binding and deliberately has no `useHotkeyAction`
+  handler: the palette lists only registered handlers, and an open modal
+  blocks the palette anyway. The expand state resets on the open edge during
+  render (`wasOpen`), not through `useSeedOnOpen`: an effect reset paints one
+  expanded frame, and an `<Activity>` show leaves `open` unchanged, so it
+  never resets.
 
 **Layout gotchas.** `DialogContent` is a grid — truncating flex content needs
 `min-w-0` on the grid item; cap tall dialogs at `max-h-[85vh]`. A Dialog/Sheet

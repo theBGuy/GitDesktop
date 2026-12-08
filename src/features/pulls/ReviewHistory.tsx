@@ -451,6 +451,9 @@ export function ReviewHistory({
                   <div className="ph-no-capture border-t p-2">
                     {editing ? (
                       <div className="space-y-2">
+                        {/* A fixed cap, not the long-form one: the box sits
+                            in the panel's non-scrolling header, where a
+                            taller box pushes Save out of view. */}
                         <Textarea
                           value={draft}
                           onChange={(e) => setDraft(e.target.value)}
