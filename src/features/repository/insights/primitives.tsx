@@ -1,5 +1,6 @@
 import { createContext, use, useId } from "react";
 import { RelativeTime } from "@/components/relative-time";
+import { clipTitleFromText } from "@/lib/clip-title";
 import type { LanguageStat } from "@/lib/git/types";
 import { cn, PLACEHOLDER_FADE } from "@/lib/utils";
 
@@ -257,6 +258,8 @@ function makeupSlices(languages: LanguageStat[], max = 8): LanguageStat[] {
   return [...head, folded];
 }
 
+const MAKEUP_NUM = "whitespace-nowrap pl-3 text-right";
+
 export function LanguageMakeup({ languages }: { languages: LanguageStat[] }) {
   const slices = makeupSlices(languages);
   const totalLines = slices.reduce((n, l) => n + l.lines, 0);
@@ -281,24 +284,63 @@ export function LanguageMakeup({ languages }: { languages: LanguageStat[] }) {
           />
         ))}
       </div>
-      <ul className="space-y-0.5">
-        {slices.map((l) => (
-          <li key={l.name} className="flex items-center gap-2 text-xs">
-            <span
-              className="size-2 shrink-0 rounded-full"
-              style={{ backgroundColor: langColor(l.name) }}
-            />
-            <span className="font-medium">{l.name}</span>
-            <span className="tabular-nums text-muted-foreground">
-              {((l.lines / totalLines) * 100).toFixed(1)}%
-            </span>
-            <span className="ml-auto tabular-nums text-muted-foreground">
-              {fmt(l.lines)} lines · {fmt(l.files)}{" "}
-              {l.files === 1 ? "file" : "files"}
-            </span>
-          </li>
-        ))}
-      </ul>
+      {/* Units live in the header once, so a narrow panel never wraps a row.
+          Number columns size to their widest value; `w-full max-w-0` hands the
+          rest to the language column and lets its names truncate. */}
+      <table
+        aria-label="Code makeup by language"
+        className="w-full border-collapse text-xs"
+      >
+        <thead>
+          <tr className="text-muted-foreground">
+            <th
+              scope="col"
+              className="w-full max-w-0 pb-0.5 text-left font-medium"
+            >
+              Language
+            </th>
+            <th scope="col" className={cn(MAKEUP_NUM, "pb-0.5 font-medium")}>
+              Share
+            </th>
+            <th scope="col" className={cn(MAKEUP_NUM, "pb-0.5 font-medium")}>
+              Lines
+            </th>
+            <th scope="col" className={cn(MAKEUP_NUM, "pb-0.5 font-medium")}>
+              Files
+            </th>
+          </tr>
+        </thead>
+        <tbody className="tabular-nums">
+          {slices.map((l) => (
+            <tr key={l.name}>
+              <th
+                scope="row"
+                className="w-full max-w-0 py-px text-left font-medium"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <span
+                    aria-hidden
+                    className="size-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: langColor(l.name) }}
+                  />
+                  <span className="truncate" onMouseEnter={clipTitleFromText}>
+                    {l.name}
+                  </span>
+                </span>
+              </th>
+              <td className={cn(MAKEUP_NUM, "py-px text-muted-foreground")}>
+                {((l.lines / totalLines) * 100).toFixed(1)}%
+              </td>
+              <td className={cn(MAKEUP_NUM, "py-px text-muted-foreground")}>
+                {fmt(l.lines)}
+              </td>
+              <td className={cn(MAKEUP_NUM, "py-px text-muted-foreground")}>
+                {fmt(l.files)}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }

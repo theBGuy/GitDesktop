@@ -173,6 +173,26 @@ describe("Insights accessible names", () => {
     ).toBeTruthy();
   });
 
+  it("lays out code makeup as a table with units in its header", () => {
+    render(<InsightsPanel repoPath="C:/repo" active />);
+    const section = screen.getByRole("group", { name: "Code makeup" });
+    const table = within(section).getByRole("table", {
+      name: "Code makeup by language",
+    });
+    expect(
+      within(table)
+        .getAllByRole("columnheader")
+        .map((h) => h.textContent),
+    ).toEqual(["Language", "Share", "Lines", "Files"]);
+    const row = within(table).getByRole("row", { name: /TypeScript/ });
+    expect(within(row).getByRole("rowheader").textContent).toBe("TypeScript");
+    expect(
+      within(row)
+        .getAllByRole("cell")
+        .map((c) => c.textContent),
+    ).toEqual(["100.0%", "900", "40"]);
+  });
+
   it("names the traffic card's lists by their headings, inside the card", () => {
     const item = (name: string) => ({
       name,
