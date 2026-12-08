@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import {
   afterAll,
   afterEach,
@@ -48,7 +48,10 @@ vi.mock("@/lib/git/queries", async (importOriginal) => {
         gitDirBytes: 8192,
         firstCommitDate: null,
         lastCommitDate: null,
-        languages: [{ name: "TypeScript", files: 40, lines: 900, bytes: 4096 }],
+        // Above 1,000 so the cells show fmt()'s grouping, not raw numbers.
+        languages: [
+          { name: "TypeScript", files: 1_024, lines: 12_345, bytes: 4096 },
+        ],
       }),
     useRepoStatus: () => read({ branch: { name: "feat/x" } }),
     useDefaultBranch: () => read("master"),
@@ -171,6 +174,43 @@ describe("Insights accessible names", () => {
     expect(
       screen.getByRole("group", { name: "feat/x vs master" }),
     ).toBeTruthy();
+  });
+
+  it("lays out code makeup as a table with units in its header", () => {
+    render(<InsightsPanel repoPath="C:/repo" active />);
+    const section = screen.getByRole("group", { name: "Code makeup" });
+    // Outside a card a table stays unnamed; the section group carries the name.
+    const table = within(section).getByRole("table", { name: "" });
+    expect(
+      within(table)
+        .getAllByRole("columnheader")
+        .map((h) => h.textContent),
+    ).toEqual(["Language", "Share", "Lines", "Files"]);
+    const row = within(table).getByRole("row", { name: /TypeScript/ });
+    expect(within(row).getByRole("rowheader").textContent).toBe("TypeScript");
+    expect(
+      within(row)
+        .getAllByRole("cell")
+        .map((c) => c.textContent),
+    ).toEqual(["100.0%", (12_345).toLocaleString(), (1_024).toLocaleString()]);
+  });
+
+  it.each([
+    ["Code makeup", "TypeScript"],
+    ["Top contributors", "Ada"],
+  ])("titles a %s name only while it is clipped", (title, text) => {
+    render(<InsightsPanel repoPath="C:/repo" active />);
+    const section = screen.getByRole("group", { name: title });
+    const name = within(section).getByText(text);
+    const width = (prop: "scrollWidth" | "clientWidth", value: number) =>
+      Object.defineProperty(name, prop, { configurable: true, value });
+    width("clientWidth", 40);
+    width("scrollWidth", 72);
+    fireEvent.mouseEnter(name);
+    expect(name.getAttribute("title")).toBe(text);
+    width("scrollWidth", 40);
+    fireEvent.mouseEnter(name);
+    expect(name.hasAttribute("title")).toBe(false);
   });
 
   it("names the traffic card's lists by their headings, inside the card", () => {
