@@ -1253,9 +1253,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   undo of its failed save, and a per-tab store (`tab-marks.ts` dot boundaries,
   `repo-place.ts` places) that parks state when a tab leaves restores it on a
   rollback only while `removalUndone` holds for the change that parked it:
-  that change's save failed, the saved list, as this window last loaded or
-  saved it, still has the tab, and no load or successful save here saw the
-  tab come in from another window since that change. Hidden tabs are watched by
+  that change's save failed, the saved list (as this window last loaded or saved
+  it) still has the tab, and no load or successful save here saw it arrive from
+  another window or leave since that change. Hidden tabs are watched by
   `HiddenTabWatchers` (App level beside `RepoTabActions`, outside every
   `<Activity>`): the first `HIDDEN_TAB_WATCH_CAP` non-current tabs in strip
   order, through `useLatchedWatchedTabs` given the store's own array (it

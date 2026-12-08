@@ -75,16 +75,19 @@ export interface TabsDelivery {
 let lastChange = 0;
 // The ids of changes whose save failed, recorded before their undo publishes.
 const failedChanges = new Set<number>();
-// When a load or successful save last read each tab that the saved list before it
-// lacked (another window's), as the `lastChange` of that moment, keyed by
-// normPath. Such outside arrivals are all that need noting: a tab that leaves the
-// saved list and stays out is no longer saved, one that comes back is noted then,
-// and this window's own add delivers the tab, which discards any park on it.
-const outsideArrivals = new Map<string, number>();
+// When a load or successful save last read each tab from another window (one the
+// saved list before it lacked), or the saved list last dropped it for any cause,
+// as the `lastChange` of that moment, keyed by normPath. A tab that leaves and
+// never returns fails the still-saved check; one that leaves and returns, by any
+// write, is caught at the leaving; one another window adds is caught at its
+// arrival. The only unnoted return is this window's own write of a tab its saved
+// list lacked, so an own add followed by a failed close restores.
+const membershipNotes = new Map<string, number>();
 
 /** Replaces the saved list with `next`, noting each identity in `read` that the
- *  saved list lacks: a tab another window added. `read` is the disk list a load
- *  or a successful save read; a failed save's read notes nothing. */
+ *  saved list lacks (a tab another window added) and each one the saved list has
+ *  that `next` lacks (a tab that left). `read` is the disk list a load or a
+ *  successful save read; a failed save notes nothing. */
 function setBase(
   next: readonly RepoTabEntry[],
   read: readonly RepoTabEntry[],
@@ -92,23 +95,27 @@ function setBase(
   const had = new Set(base.map((tab) => normPath(tab.identity)));
   for (const tab of read) {
     const key = normPath(tab.identity);
-    if (!had.has(key)) outsideArrivals.set(key, lastChange);
+    if (!had.has(key)) membershipNotes.set(key, lastChange);
   }
+  const keeps = new Set(next.map((tab) => normPath(tab.identity)));
+  for (const key of had)
+    if (!keeps.has(key)) membershipNotes.set(key, lastChange);
   base = next;
 }
 
 /** True only when all of these hold: `change`'s save failed, the saved list, as
  *  this window last loaded or saved it, has `identity`, and no load or save here
- *  noted `identity` arriving from outside since `change` was made. A store that
- *  parked a tab's state under `change` asks this before a rollback restores it. */
+ *  noted `identity` arriving from another window or leaving the saved list since
+ *  `change` was made. A store that parked a tab's state under `change` asks this
+ *  before a rollback restores it. */
 export function removalUndone(
   identity: string,
   change: number | undefined,
 ): boolean {
   if (change === undefined || !failedChanges.has(change)) return false;
   const key = normPath(identity);
-  const arrived = outsideArrivals.get(key);
-  if (arrived !== undefined && arrived >= change) return false;
+  const noted = membershipNotes.get(key);
+  if (noted !== undefined && noted >= change) return false;
   return base.some((tab) => normPath(tab.identity) === key);
 }
 const listeners = new Set<
@@ -706,7 +713,7 @@ async function mainCheckoutOf(
 }
 
 /** Test-only: waits for every queued write, then forgets the list (base and its
- *  outside arrivals, pending and failed changes, the view and its cells, the
+ *  membership notes, pending and failed changes, the view and its cells, the
  *  matched checkouts, the load state). Keeps every listener and the cell counter,
  *  so no earlier capture matches again; delivers nothing, and leaves the bounded
  *  load signal as it is. */
@@ -719,7 +726,7 @@ export async function __resetRepoTabsForTests(): Promise<void> {
   base = [];
   pending.length = 0;
   failedChanges.clear();
-  outsideArrivals.clear();
+  membershipNotes.clear();
   snapshot = [];
   cells = [];
   matchedCheckouts.clear();

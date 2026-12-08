@@ -1014,6 +1014,73 @@ describe("removalUndone", () => {
     expect(store.removalUndone(B.identity, ids[0])).toBe(false);
   });
 
+  it("is false once a save dropped the tab, though this window's own relocation puts it back", async () => {
+    seed([A, B, C]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const gate = gated();
+    // The close of B fails; closing the others, which also hides B, saves.
+    const plan = [true, false];
+    const next = () => {
+      h.failSave = plan.shift() ?? false;
+      h.onReload = plan.length > 0 ? next : null;
+    };
+    h.onReload = next;
+    const ids = changeIds(store);
+    const closing = store.closeRepoTab(B.identity);
+    const others = store.closeOtherRepoTabs(A.identity);
+    gate.release();
+    await Promise.all([closing, others]);
+    expect(diskTabs()).toEqual([A]);
+    // A relocation re-keys A's tab onto B's identity: this window's own write.
+    await store.rehomeRepoTabs(A.path, A.path, B.identity);
+    const saved = diskTabs() as RepoTabEntry[];
+    expect(saved.map((t) => t.identity)).toEqual([B.identity]);
+    expect(store.getRepoTabs().map((t) => t.identity)).toEqual([B.identity]);
+    expect(ids).toHaveLength(3);
+    expect(store.removalUndone(B.identity, ids[0])).toBe(false);
+  });
+
+  it("is false once a save that writes nothing adopts a list without the tab, though this window's own relocation puts it back", async () => {
+    seed([A, B, C]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const gate = gated();
+    // The close of B fails. Another window then saves [A], so closing the
+    // others here finds nothing to write and adopts that list.
+    let before = { sets: 0, saves: 0 };
+    const plan: (() => void)[] = [
+      () => {
+        h.failSave = true;
+      },
+      () => {
+        h.failSave = false;
+        seed([A]);
+        before = { sets: h.sets, saves: h.saves };
+      },
+    ];
+    const next = () => {
+      plan.shift()?.();
+      h.onReload = plan.length > 0 ? next : null;
+    };
+    h.onReload = next;
+    const ids = changeIds(store);
+    const closing = store.closeRepoTab(B.identity);
+    const others = store.closeOtherRepoTabs(A.identity);
+    gate.release();
+    await Promise.all([closing, others]);
+    expect({ sets: h.sets, saves: h.saves }).toEqual(before);
+    expect(store.getRepoTabs()).toEqual([A]);
+    // A relocation re-keys A's tab onto B's identity: this window's own write.
+    await store.rehomeRepoTabs(A.path, A.path, B.identity);
+    const saved = diskTabs() as RepoTabEntry[];
+    expect(saved.map((t) => t.identity)).toEqual([B.identity]);
+    expect(ids).toHaveLength(3);
+    expect(store.removalUndone(B.identity, ids[0])).toBe(false);
+  });
+
   it("is false for no change", async () => {
     seed([A, B]);
     h.failSave = true;
