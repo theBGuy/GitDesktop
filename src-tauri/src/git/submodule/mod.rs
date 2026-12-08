@@ -116,6 +116,15 @@ struct ModuleEntry {
 /// status-derived list intact. Any other failure (a corrupt file) is an Err, never a
 /// map that reads as "no entries".
 async fn gitmodules_entries(repo_path: &str) -> AppResult<HashMap<String, ModuleEntry>> {
+    Ok(entries_by_path(gitmodules_sections(repo_path).await?))
+}
+
+/// One `.gitmodules` section's fields: path, url, branch, update.
+type SectionFields = (Option<String>, String, Option<String>, Option<String>);
+
+/// Every `.gitmodules` section by name, as [`gitmodules_entries`] reads them, before it
+/// keys them by path.
+async fn gitmodules_sections(repo_path: &str) -> AppResult<HashMap<String, SectionFields>> {
     let Some([flag, source]) = gitmodules_source(repo_path).await? else {
         return Ok(HashMap::new());
     };
@@ -138,8 +147,7 @@ async fn gitmodules_entries(repo_path: &str) -> AppResult<HashMap<String, Module
     // `-z` emits `key\nvalue\0` records, so a section name containing spaces or a
     // value containing newlines still parses unambiguously.
     let text = out.stdout_lossy();
-    type Fields = (Option<String>, String, Option<String>, Option<String>);
-    let mut by_name: HashMap<String, Fields> = HashMap::new();
+    let mut by_name: HashMap<String, SectionFields> = HashMap::new();
     for record in text.split('\0').filter(|r| !r.is_empty()) {
         let (key, value) = record.split_once('\n').unwrap_or((record, ""));
         let Some(rest) = key.strip_prefix("submodule.") else {
@@ -159,7 +167,13 @@ async fn gitmodules_entries(repo_path: &str) -> AppResult<HashMap<String, Module
             _ => {}
         }
     }
-    Ok(by_name
+    Ok(by_name)
+}
+
+/// The sections keyed by their `path`; of two sections naming one path, either may be
+/// the one kept.
+fn entries_by_path(by_name: HashMap<String, SectionFields>) -> HashMap<String, ModuleEntry> {
+    by_name
         .into_iter()
         .filter_map(|(name, (path, url, branch, update))| {
             Some((
@@ -172,7 +186,15 @@ async fn gitmodules_entries(repo_path: &str) -> AppResult<HashMap<String, Module
                 },
             ))
         })
-        .collect())
+        .collect()
+}
+
+/// The name of every section whose `path` is `path`.
+fn section_names_for(by_name: &HashMap<String, SectionFields>, path: &str) -> Vec<String> {
+    let named = by_name
+        .iter()
+        .filter(|(_, fields)| fields.0.as_deref() == Some(path));
+    named.map(|(name, _)| name.clone()).collect()
 }
 
 /// The `git config` source flag and value for `.gitmodules`, where git's own submodule

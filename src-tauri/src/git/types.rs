@@ -398,9 +398,10 @@ pub struct Submodule {
     pub unreadable_reason: Option<String>,
 }
 
-/// What `git_submodule_remove` actually did. A dirty-worktree or unreadable
-/// refusal is DATA, not an error, so the caller can offer the force retry without
-/// parsing stderr.
+/// What `git_submodule_remove` actually did. A refusal is DATA, not an error, so the
+/// caller can offer the force retry, or the repository's deletion, without parsing
+/// stderr. A dirty or unreadable refusal mutated nothing; an embedded one says what it
+/// left on its field.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmoduleRemoveOutcome {
@@ -411,6 +412,14 @@ pub struct SubmoduleRemoveOutcome {
     /// was mutated. The clause completes "Git couldn't read <path>: <clause>", with
     /// no trailing period.
     pub refused_unreadable: Option<String>,
+    /// The folder has its own repository that Remove couldn't move into the module data
+    /// and `delete_embedded_repo` was off, forced or not: nothing was deleted and the
+    /// repository stayed in its folder. git's own absorb may have moved nested
+    /// submodules' repositories into it, and nothing else was left behind, though empty
+    /// folders can remain under `.git/modules` when their best-effort cleanup fails. The
+    /// clause completes "… Remove couldn't move it into .git/modules: <clause>", with no
+    /// trailing period.
+    pub refused_embedded: Option<String>,
     pub module_data_deleted: bool,
     /// Why a requested deletion didn't happen or couldn't be confirmed; the removal itself
     /// is still staged. Shown after "Its cached repository data was not deleted: ", which

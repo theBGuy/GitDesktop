@@ -83,18 +83,26 @@ export const gitSubmoduleAdd = (
 ) => invoke<void>("git_submodule_add", { repoPath, url, path, branch });
 
 /** Removes a submodule, staging the deletion. Refuses a dirty one unless `force`;
- *  keeps its cached `.git/modules` data unless `deleteModuleData`. */
+ *  keeps its cached `.git/modules` data unless `deleteModuleData`. A folder that
+ *  holds its own repository has it moved into `.git/modules` first; when that
+ *  can't be done the outcome is `refusedEmbedded` (nothing deleted, the repository
+ *  still in its folder, nested submodules' repositories possibly moved into it,
+ *  nothing else left behind; empty folders can remain under .git/modules when
+ *  the cleanup fails), unless `deleteEmbeddedRepo`, which needs `force`
+ *  and deletes that repository with the folder. */
 export const gitSubmoduleRemove = (
   repoPath: string,
   path: string,
   force: boolean,
   deleteModuleData: boolean,
+  deleteEmbeddedRepo: boolean,
 ) =>
   invoke<SubmoduleRemoveOutcome>("git_submodule_remove", {
     repoPath,
     path,
     force,
     deleteModuleData,
+    deleteEmbeddedRepo,
   });
 
 export const gitSubmoduleSetUrl = (
