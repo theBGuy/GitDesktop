@@ -728,7 +728,10 @@ async fn move_own_git_dir(
             let _ = std::fs::create_dir(target);
         }
     };
-    let placed = std::fs::create_dir_all(parent).and_then(|()| std::fs::rename(&dot_git, target));
+    let placed = match std::fs::create_dir_all(parent) {
+        Ok(()) => rename_retrying(|| std::fs::rename(&dot_git, target)).await,
+        Err(e) => Err(e),
+    };
     if let Err(e) = placed {
         cleanup();
         return Ok(Some(format!("the move failed: {e}")));
@@ -742,17 +745,17 @@ async fn move_own_git_dir(
             kept.display()
         ))
     };
-    let put_back = || -> std::io::Result<()> {
+    let put_back = async || -> std::io::Result<()> {
         match std::fs::remove_file(&dot_git) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        std::fs::rename(&kept, &dot_git)?;
+        rename_retrying(|| std::fs::rename(&kept, &dot_git)).await?;
         cleanup();
         Ok(())
     };
     if let Err(e) = std::fs::write(&dot_git, PLACEHOLDER_GITFILE) {
-        put_back().map_err(moved_back)?;
+        put_back().await.map_err(moved_back)?;
         return Ok(Some(format!("the move failed: {e}")));
     }
 
@@ -775,7 +778,7 @@ async fn move_own_git_dir(
         Err(e) => return Err(unlinked(format!("its .git couldn't be read: {e}"))),
     };
     if now == PLACEHOLDER_GITFILE {
-        put_back().map_err(moved_back)?;
+        put_back().await.map_err(moved_back)?;
         return Ok(Some(match failed {
             Some(why) => format!("git couldn't link the folder to it there: {why}"),
             None => UNLINKED.to_string(),
@@ -797,6 +800,32 @@ async fn move_own_git_dir(
         }
         (false, None) => Err(unlinked(ELSEWHERE.to_string())),
     }
+}
+
+/// Delays before each retry of a rename another process briefly blocks, and the errors
+/// that count as blocked (ERROR_SHARING_VIOLATION, ERROR_ACCESS_DENIED): git for Windows'
+/// own rename retries on exactly these (compat/mingw.c `mingw_rename`, `retry_ask_yes_no`).
+#[cfg(windows)]
+const RENAME_RETRY_DELAYS_MS: [u64; 5] = [0, 1, 10, 20, 40];
+#[cfg(windows)]
+const RENAME_IN_USE_ERRORS: [i32; 2] = [32, 5];
+
+/// Runs the rename `op`, retrying on Windows while another process holds a file in it
+/// open; the last attempt's error is the result. Other platforms make one attempt.
+async fn rename_retrying(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    #[cfg(windows)]
+    for delay in RENAME_RETRY_DELAYS_MS {
+        match op() {
+            Err(e)
+                if e.raw_os_error()
+                    .is_some_and(|code| RENAME_IN_USE_ERRORS.contains(&code)) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            done => return done,
+        }
+    }
+    op()
 }
 
 /// git's summary line from a failed run: its last non-empty stderr line, capped, since git
@@ -2467,10 +2496,19 @@ mod tests {
             .count()
     }
 
-    /// Sets `extensions.submodulePathConfig` to `value` in `repo`, with the repository
-    /// format a git that implements the extension needs when it refuses it at version 0.
+    /// Sets `extensions.submodulePathConfig` to `value` in `repo`. Format 1 goes first: a
+    /// git that implements the extension refuses it at format 0, while one that doesn't
+    /// refuses it at format 1, where the format drops back to 0. Every write names the
+    /// config file, since a plain `git config` dies in a refused repository.
     async fn set_path_config(repo: &str, value: &str, names: &[&str]) {
-        git(repo, &["config", "extensions.submodulePathConfig", value]).await;
+        let file = Path::new(repo).join(".git").join("config");
+        let file = file.to_string_lossy();
+        let set = |key: String, value: String| {
+            let file = file.to_string();
+            async move { git(repo, &["config", "--file", &file, &key, &value]).await }
+        };
+        set("core.repositoryformatversion".into(), "1".into()).await;
+        set("extensions.submodulePathConfig".into(), value.into()).await;
         let probe = ["rev-parse", "--git-dir"];
         if run_git_raw(Some(repo), &probe, TEST_GIT_HANG_GUARD)
             .await
@@ -2478,16 +2516,62 @@ mod tests {
             .code
             != 0
         {
-            git(repo, &["config", "core.repositoryformatversion", "1"]).await;
+            set("core.repositoryformatversion".into(), "0".into()).await;
+        } else {
             for name in names {
                 let key = format!("submodule.{name}.gitdir");
-                git(repo, &["config", &key, &format!(".git/modules/{name}")]).await;
+                set(key, format!(".git/modules/{name}")).await;
             }
         }
         let premise = run_git_raw(Some(repo), &probe, TEST_GIT_HANG_GUARD)
             .await
             .unwrap();
         assert_eq!(premise.code, 0, "premise: readable: {}", premise.stderr);
+    }
+
+    /// Calls `rename_retrying` with an op answering `answer(call)` (1-based), returning the
+    /// result, the number of calls and the time it took.
+    async fn retried(
+        answer: impl Fn(usize) -> std::io::Result<()>,
+    ) -> (std::io::Result<()>, usize, Duration) {
+        let calls = std::cell::Cell::new(0);
+        let start = std::time::Instant::now();
+        let out = rename_retrying(|| {
+            calls.set(calls.get() + 1);
+            answer(calls.get())
+        })
+        .await;
+        (out, calls.get(), start.elapsed())
+    }
+
+    /// On Windows a rename another process blocks is retried on git for Windows' schedule,
+    /// for the in-use errors only, and the last attempt's error is the result.
+    /// NC: one attempt → "3 calls"; retry every error → "1 call"; a zero schedule → "elapsed".
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rename_retrying_retries_in_use_errors_on_windows() {
+        let raw = std::io::Error::from_raw_os_error;
+        let (out, calls, _) = retried(|call| if call <= 2 { Err(raw(32)) } else { Ok(()) }).await;
+        assert_eq!(calls, 3, "3 calls");
+        assert!(out.is_ok(), "{out:?}");
+
+        let (out, calls, elapsed) = retried(|_| Err(raw(5))).await;
+        assert_eq!(out.unwrap_err().raw_os_error(), Some(5));
+        assert_eq!(calls, 6, "6 calls");
+        assert!(elapsed >= Duration::from_millis(71), "elapsed {elapsed:?}");
+
+        let (out, calls, _) = retried(|_| Err(raw(2))).await;
+        assert_eq!(out.unwrap_err().raw_os_error(), Some(2));
+        assert_eq!(calls, 1, "1 call");
+    }
+
+    /// Off Windows a rename is tried once, as git does there.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn rename_retrying_makes_one_attempt_off_windows() {
+        let (out, calls, _) = retried(|_| Err(std::io::Error::from_raw_os_error(32))).await;
+        assert_eq!(out.unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(calls, 1, "1 call");
     }
 
     /// Whether `commit` is in the repository at `git_dir`, read by git there. The explicit
