@@ -718,6 +718,290 @@ describe("HiddenTabWatchers: list and focus events", () => {
     expect(places.takeRepoPlace(B.identity)).toBeNull();
   });
 
+  it("closing a tab and then the others, both saves failing, keeps both tabs' boundaries and places", async () => {
+    seed([A, B, C]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { store, marks } = await setup();
+    const places = await import("@/lib/stores/repo-place");
+    const PLACE_C = { path: "C:/R/tc" } as unknown as RepoPlace;
+    await advance(2_000);
+    act(() => {
+      marks.moveTabBoundary(B.identity, {
+        at: T0 - 5_000,
+        ackedRuns: new Set([4]),
+      });
+      marks.moveTabBoundary(C.identity, {
+        at: T0 - 7_000,
+        ackedRuns: new Set([6]),
+      });
+    });
+    places.saveRepoPlace(B.identity, PLACE_B);
+    places.saveRepoPlace(C.identity, PLACE_C);
+    let release: () => void = () => undefined;
+    h.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.failNext = 2;
+    // B's close parks B, then closing the others parks C; neither save lands.
+    let closingB: Promise<unknown> = Promise.resolve();
+    let closingOthers: Promise<unknown> = Promise.resolve();
+    act(() => {
+      closingB = store.closeRepoTab(B.identity);
+      closingOthers = store.closeOtherRepoTabs(A.identity);
+    });
+    await advance(100);
+    expect(store.getRepoTabs()).toEqual([A]);
+    await act(async () => {
+      release();
+      await closingB;
+      await closingOthers;
+    });
+    await advance(100);
+    expect(store.getRepoTabs()).toEqual([A, B, C]);
+    const keptB = marks.getTabBoundary(B.identity);
+    expect(keptB?.at).toBe(T0 - 5_000);
+    expect([...(keptB?.ackedRuns ?? [])]).toEqual([4]);
+    const keptC = marks.getTabBoundary(C.identity);
+    expect(keptC?.at).toBe(T0 - 7_000);
+    expect([...(keptC?.ackedRuns ?? [])]).toEqual([6]);
+    expect(places.takeRepoPlace(B.identity)).toBe(PLACE_B);
+    expect(places.takeRepoPlace(C.identity)).toBe(PLACE_C);
+  });
+
+  it("a failed close's park stays gone once another change saved the tab's removal", async () => {
+    // With C listed, closing the others still changes the view once B is hidden.
+    seed([A, B, C]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { store, marks } = await setup();
+    const places = await import("@/lib/stores/repo-place");
+    await advance(2_000);
+    act(() =>
+      marks.moveTabBoundary(B.identity, {
+        at: T0 - 5_000,
+        ackedRuns: new Set([4]),
+      }),
+    );
+    places.saveRepoPlace(B.identity, PLACE_B);
+    let release: () => void = () => undefined;
+    h.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.failNext = 1;
+    // B's close fails while closing the others also hides B, and that save lands.
+    let closingB: Promise<unknown> = Promise.resolve();
+    let closingOthers: Promise<unknown> = Promise.resolve();
+    act(() => {
+      closingB = store.closeRepoTab(B.identity);
+      closingOthers = store.closeOtherRepoTabs(A.identity);
+    });
+    await advance(100);
+    await act(async () => {
+      release();
+      await closingB;
+      await closingOthers;
+    });
+    expect(store.getRepoTabs()).toEqual([A]);
+    // A failed close of A under a re-home that re-keys A's tab to B: the close's
+    // rollback re-lists B.
+    const deliveries: { ids: string[]; delivery?: TabsDelivery }[] = [];
+    const stopRecording = store.onRepoTabsChange((tabs, delivery) => {
+      deliveries.push({ ids: tabs.map((t) => t.identity), delivery });
+    });
+    h.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.failNext = 1;
+    let closingA: Promise<unknown> = Promise.resolve();
+    act(() => {
+      closingA = store.closeRepoTab(A.identity);
+    });
+    await advance(100);
+    let rehoming: Promise<unknown> = Promise.resolve();
+    act(() => {
+      rehoming = store.rehomeRepoTabs(A.path, A.path, B.identity);
+    });
+    await advance(100);
+    const relistAt = Date.now();
+    await act(async () => {
+      release();
+      await closingA;
+      await rehoming;
+    });
+    await advance(100);
+    stopRecording();
+    const relist = deliveries.find((d) => d.ids.includes(B.identity));
+    expect(relist?.delivery?.rollback).toBe(true);
+    expect(store.getRepoTabs().map((t) => t.identity)).toEqual([B.identity]);
+    const fresh = marks.getTabBoundary(B.identity);
+    expect(fresh?.at).toBe(relistAt);
+    expect(fresh?.ackedRuns.size).toBe(0);
+    expect(places.takeRepoPlace(B.identity)).toBeNull();
+  });
+
+  it("a failed close's park stays gone when another window re-adds the tab after its removal saved", async () => {
+    seed([A, B, C]);
+    const D = tab("d");
+    h.identity.set(D.path, D.identity);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { store, marks } = await setup();
+    const places = await import("@/lib/stores/repo-place");
+    await advance(2_000);
+    act(() =>
+      marks.moveTabBoundary(B.identity, {
+        at: T0 - 5_000,
+        ackedRuns: new Set([4]),
+      }),
+    );
+    places.saveRepoPlace(B.identity, PLACE_B);
+    let release: () => void = () => undefined;
+    h.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.failNext = 1;
+    // B's close fails while closing the others hides B, and that save lands.
+    let closingB: Promise<unknown> = Promise.resolve();
+    let closingOthers: Promise<unknown> = Promise.resolve();
+    act(() => {
+      closingB = store.closeRepoTab(B.identity);
+      closingOthers = store.closeOtherRepoTabs(A.identity);
+    });
+    await advance(100);
+    await act(async () => {
+      release();
+      await closingB;
+      await closingOthers;
+    });
+    expect(store.getRepoTabs()).toEqual([A]);
+    // Another window adds B back. Adding D here saves the disk list with B in
+    // it, while closing the others again keeps B out of the view; then that
+    // close fails, and its rollback re-lists B.
+    h.disk.set("tabs", [A, B]);
+    const deliveries: { ids: string[]; delivery?: TabsDelivery }[] = [];
+    const stopRecording = store.onRepoTabsChange((tabs, delivery) => {
+      deliveries.push({ ids: tabs.map((t) => t.identity), delivery });
+    });
+    let releaseAdd: () => void = () => undefined;
+    h.gate = new Promise<void>((resolve) => {
+      releaseAdd = resolve;
+    });
+    let adding: Promise<unknown> = Promise.resolve();
+    act(() => {
+      adding = store.addRepoTab({ path: D.path, name: D.name });
+    });
+    await advance(100);
+    act(() => {
+      closingOthers = store.closeOtherRepoTabs(A.identity);
+    });
+    await advance(100);
+    let releaseClose: () => void = () => undefined;
+    h.gate = new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    await act(async () => {
+      releaseAdd();
+      await adding;
+    });
+    expect(h.disk.get("tabs")).toEqual([A, B, D]);
+    expect(store.getRepoTabs()).toEqual([A]);
+    h.failNext = 1;
+    const relistAt = Date.now();
+    await act(async () => {
+      releaseClose();
+      await closingOthers;
+    });
+    await advance(100);
+    stopRecording();
+    const relist = deliveries.find((d) => d.ids.includes(B.identity));
+    expect(relist?.delivery?.rollback).toBe(true);
+    expect(store.getRepoTabs()).toEqual([A, B, D]);
+    const fresh = marks.getTabBoundary(B.identity);
+    expect(fresh?.at).toBe(relistAt);
+    expect(fresh?.ackedRuns.size).toBe(0);
+    expect(places.takeRepoPlace(B.identity)).toBeNull();
+  });
+
+  it("a failed add's park stays gone when another window adds the tab and a save here merges it", async () => {
+    seed([A, C]);
+    const D = tab("d");
+    h.identity.set(B.path, B.identity);
+    h.identity.set(D.path, D.identity);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { store, marks } = await setup();
+    const places = await import("@/lib/stores/repo-place");
+    await advance(2_000);
+    // B's add shows, gets a boundary and a place, then its save fails.
+    let releaseFirst: () => void = () => undefined;
+    h.gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    h.failNext = 1;
+    let adding: Promise<unknown> = Promise.resolve();
+    act(() => {
+      adding = store
+        .addRepoTab({ path: B.path, name: B.name })
+        .catch(() => undefined);
+    });
+    await advance(100);
+    act(() =>
+      marks.moveTabBoundary(B.identity, {
+        at: T0 - 5_000,
+        ackedRuns: new Set([4]),
+      }),
+    );
+    places.saveRepoPlace(B.identity, PLACE_B);
+    await act(async () => {
+      releaseFirst();
+      await adding;
+    });
+    expect(store.getRepoTabs()).toEqual([A, C]);
+    // Another window adds B. Adding D here saves the disk list with B in it,
+    // while closing the others keeps B out of the view; then that close fails,
+    // and its rollback lists B.
+    h.disk.set("tabs", [A, C, B]);
+    const deliveries: { ids: string[]; delivery?: TabsDelivery }[] = [];
+    const stopRecording = store.onRepoTabsChange((tabs, delivery) => {
+      deliveries.push({ ids: tabs.map((t) => t.identity), delivery });
+    });
+    let releaseAdd: () => void = () => undefined;
+    h.gate = new Promise<void>((resolve) => {
+      releaseAdd = resolve;
+    });
+    act(() => {
+      adding = store.addRepoTab({ path: D.path, name: D.name });
+    });
+    await advance(100);
+    let closingOthers: Promise<unknown> = Promise.resolve();
+    act(() => {
+      closingOthers = store.closeOtherRepoTabs(A.identity);
+    });
+    await advance(100);
+    let releaseClose: () => void = () => undefined;
+    h.gate = new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    await act(async () => {
+      releaseAdd();
+      await adding;
+    });
+    expect(h.disk.get("tabs")).toEqual([A, C, B, D]);
+    expect(store.getRepoTabs()).toEqual([A]);
+    h.failNext = 1;
+    const relistAt = Date.now();
+    await act(async () => {
+      releaseClose();
+      await closingOthers;
+    });
+    await advance(100);
+    stopRecording();
+    const relist = deliveries.find((d) => d.ids.includes(B.identity));
+    expect(relist?.delivery?.rollback).toBe(true);
+    expect(store.getRepoTabs()).toEqual([A, C, B, D]);
+    const fresh = marks.getTabBoundary(B.identity);
+    expect(fresh?.at).toBe(relistAt);
+    expect(fresh?.ackedRuns.size).toBe(0);
+    expect(places.takeRepoPlace(B.identity)).toBeNull();
+  });
+
   it("a saved close and a deliberate re-add start the tab's boundary fresh", async () => {
     seed([A, B]);
     const { store, marks } = await setup();

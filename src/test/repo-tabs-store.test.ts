@@ -708,6 +708,226 @@ describe("failed writes", () => {
   });
 });
 
+describe("removalUndone", () => {
+  /** The ids of the changes whose optimistic deliveries arrived, in order. */
+  function changeIds(store: Store) {
+    const ids: number[] = [];
+    store.onRepoTabsChange((_tabs, delivery) => {
+      if (delivery?.change !== undefined && !delivery.rollback)
+        ids.push(delivery.change);
+    });
+    return ids;
+  }
+
+  it("is true for a failed change's removal while the saved list has the tab", async () => {
+    seed([A, B]);
+    h.failSave = true;
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const ids = changeIds(store);
+    await store.closeRepoTab(A.identity);
+    expect(store.removalUndone(A.identity, ids[0])).toBe(true);
+    // The saved list is compared by normPath.
+    const respelled = A.identity.replace(/\//g, "\\").toUpperCase();
+    expect(store.removalUndone(respelled, ids[0])).toBe(true);
+  });
+
+  it("is false for a failed change once a later save drops the tab", async () => {
+    seed([A, B]);
+    h.failSave = true;
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const ids = changeIds(store);
+    await store.closeRepoTab(A.identity);
+    h.failSave = false;
+    await store.closeRepoTab(A.identity);
+    expect(diskTabs()).toEqual([B]);
+    expect(ids).toHaveLength(2);
+    expect(store.removalUndone(A.identity, ids[0])).toBe(false);
+  });
+
+  it("is false for a change that saved, the tab still listed", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const ids = changeIds(store);
+    await store.moveRepoTab(B.identity, 0);
+    expect(diskTabs()).toEqual([B, A]);
+    expect(ids).toHaveLength(1);
+    expect(store.removalUndone(A.identity, ids[0])).toBe(false);
+  });
+
+  it("is false once the tab left the saved list after the change, even when it is back", async () => {
+    seed([A, B]);
+    h.failSave = true;
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const ids = changeIds(store);
+    await store.closeRepoTab(A.identity);
+    h.failSave = false;
+    await store.closeRepoTab(A.identity);
+    expect(diskTabs()).toEqual([B]);
+    // Another window puts A back; the next save here merges it in.
+    seed([B, A]);
+    await store.addRepoTab({ path: C.path, name: C.name });
+    expect(diskTabs()).toEqual([B, A, C]);
+    expect(store.getRepoTabs()).toEqual([B, A, C]);
+    expect(ids).toHaveLength(3);
+    expect(store.removalUndone(A.identity, ids[0])).toBe(false);
+  });
+
+  it("is true when the tab left the saved list before the change and came back", async () => {
+    seed([A, B]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const ids = changeIds(store);
+    await store.closeRepoTab(A.identity);
+    expect(diskTabs()).toEqual([B]);
+    seed([B, A]);
+    await store.addRepoTab({ path: C.path, name: C.name });
+    expect(store.getRepoTabs()).toEqual([B, A, C]);
+    h.failSave = true;
+    await store.closeRepoTab(A.identity);
+    expect(ids).toHaveLength(3);
+    expect(store.removalUndone(A.identity, ids[2])).toBe(true);
+  });
+
+  it("is false for a failed add, whose tab the saved list never had", async () => {
+    seed([A]);
+    h.failSave = true;
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const ids = changeIds(store);
+    await expect(
+      store.addRepoTab({ path: B.path, name: B.name }),
+    ).rejects.toThrow(/disk full/);
+    expect(ids).toHaveLength(1);
+    expect(store.removalUndone(B.identity, ids[0])).toBe(false);
+  });
+
+  it("is false once a save here dropped a tab only the disk list had, though it is back", async () => {
+    seed([A, C]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const ids = changeIds(store);
+    h.failSave = true;
+    await expect(
+      store.addRepoTab({ path: B.path, name: B.name }),
+    ).rejects.toThrow(/disk full/);
+    h.failSave = false;
+    // Another window adds B; closing the others here writes a list without it.
+    seed([A, C, B]);
+    await store.closeOtherRepoTabs(A.identity);
+    expect(diskTabs()).toEqual([A]);
+    // B comes back from another window, and the next save here merges it in.
+    seed([A, B]);
+    await store.addRepoTab({ path: D.path, name: D.name });
+    expect(store.getRepoTabs()).toEqual([A, B, D]);
+    expect(ids).toHaveLength(3);
+    expect(store.removalUndone(B.identity, ids[0])).toBe(false);
+  });
+
+  /** Close B, then two more changes, all three pending together: the first
+   *  and last saves fail, the middle one saves. */
+  async function closeAroundASave(store: Store, middle: () => unknown) {
+    const gate = gated();
+    // Each write's reload decides whether its save fails.
+    const plan = [true, false, true];
+    const next = () => {
+      h.failSave = plan.shift() ?? false;
+      h.onReload = plan.length > 0 ? next : null;
+    };
+    h.onReload = next;
+    const ids = changeIds(store);
+    const closing = store.closeRepoTab(B.identity);
+    const middling = middle();
+    await vi.waitFor(() => expect(ids).toHaveLength(2));
+    const others = store.closeOtherRepoTabs(A.identity);
+    gate.release();
+    await Promise.all([closing, middling, others]);
+    expect(ids).toHaveLength(3);
+    return ids;
+  }
+
+  it("stays true across a middle save that only reorders the saved list", async () => {
+    seed([A, B, C]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const ids = await closeAroundASave(store, () =>
+      store.moveRepoTab(C.identity, 0),
+    );
+    expect(diskTabs()).toEqual([C, A, B]);
+    expect(store.getRepoTabs()).toEqual([C, A, B]);
+    expect(store.removalUndone(B.identity, ids[0])).toBe(true);
+  });
+
+  it("is false after a middle save that changes the saved set, the accepted cost", async () => {
+    seed([A, B, C]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const ids = await closeAroundASave(store, () =>
+      store.addRepoTab({ path: D.path, name: D.name }),
+    );
+    expect(diskTabs()).toEqual([A, B, C, D]);
+    expect(store.getRepoTabs()).toEqual([A, B, C, D]);
+    expect(store.removalUndone(B.identity, ids[0])).toBe(false);
+  });
+
+  it("is false after a middle save that swaps one saved tab for another", async () => {
+    seed([A, B, C]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const ids = await closeAroundASave(store, () =>
+      store.retargetRepoTab(C.identity, D),
+    );
+    expect(diskTabs()).toEqual([A, B, D]);
+    expect(store.getRepoTabs()).toEqual([A, B, D]);
+    expect(store.removalUndone(B.identity, ids[0])).toBe(false);
+  });
+
+  it("is false once a save that writes nothing adopts a disk list with the tab", async () => {
+    seed([A, C]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const ids = changeIds(store);
+    h.failSave = true;
+    await expect(
+      store.addRepoTab({ path: B.path, name: B.name }),
+    ).rejects.toThrow(/disk full/);
+    h.failSave = false;
+    // Another window adds B and D, so adding D here finds it saved already.
+    seed([A, C, B, D]);
+    const sets = h.sets;
+    const saves = h.saves;
+    await store.addRepoTab({ path: D.path, name: D.name });
+    expect(h.sets).toBe(sets);
+    expect(h.saves).toBe(saves);
+    expect(store.getRepoTabs()).toEqual([A, C, B, D]);
+    expect(ids).toHaveLength(2);
+    expect(store.removalUndone(B.identity, ids[0])).toBe(false);
+  });
+
+  it("is false for no change", async () => {
+    seed([A, B]);
+    h.failSave = true;
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    await store.closeRepoTab(A.identity);
+    expect(store.removalUndone(A.identity, undefined)).toBe(false);
+  });
+});
+
 describe("the tab writes answer their save", () => {
   const WRITES: [string, (store: Store) => Promise<unknown>][] = [
     ["a close", (store) => store.closeRepoTab(A.identity)],

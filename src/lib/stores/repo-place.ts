@@ -1,5 +1,9 @@
 import type { RemoteLens } from "@/lib/git/types";
-import { onRepoTabsChange, type RepoTabEntry } from "@/lib/repo-tabs/store";
+import {
+  onRepoTabsChange,
+  type RepoTabEntry,
+  removalUndone,
+} from "@/lib/repo-tabs/store";
 import {
   type AnchorReader,
   departingTrail,
@@ -138,10 +142,10 @@ export function __resetRepoPlacesForTests(): void {
 
 // An identity a delivered list omits has no tab, so its place is parked with the
 // delivering change's id, or none when no change made the delivery (a load, a save
-// bringing in another instance's list). Only the rollback of that same change
-// restores it, unless the identity holds a place now; any other re-list discards
-// it, so a deliberate re-add opens fresh and an earlier change's park stays gone.
-// Writes nothing else, the UI store included.
+// bringing in another instance's list). A rollback that lists it again restores it
+// when `removalUndone` holds for that change, unless the identity holds a place now;
+// any other re-list discards it, so a deliberate re-add opens fresh and a saved
+// close's park stays gone. Writes nothing else, the UI store included.
 const unsubscribe = onRepoTabsChange(
   (tabs: readonly RepoTabEntry[], delivery) => {
     const kept = new Set(tabs.map((t) => t.identity));
@@ -155,9 +159,8 @@ const unsubscribe = onRepoTabsChange(
       parked.delete(identity);
       if (
         delivery?.rollback === true &&
-        entry.change !== undefined &&
-        entry.change === delivery.change &&
-        !places.has(identity)
+        !places.has(identity) &&
+        removalUndone(identity, entry.change)
       )
         places.set(identity, entry.place);
     }

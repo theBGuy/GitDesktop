@@ -73,6 +73,37 @@ export interface TabsDelivery {
 }
 // Each mutate call's id, so a store keyed on deliveries can tell its changes apart.
 let lastChange = 0;
+// Moves whenever a load or a save changes which tabs the saved list holds.
+// Another window's tabs reach this one only through a load or a save, so an
+// outside change moves it only if it changes the set a load or save here keeps.
+let savedSetEpoch = 0;
+// Each change whose save failed, with the epoch at that failure, recorded
+// before its undo publishes.
+const failedChanges = new Map<number, number>();
+
+/** Replaces the saved list; a different set of identities moves the epoch, while
+ *  a new order, name or path does not. */
+function setBase(next: readonly RepoTabEntry[]): void {
+  const was = new Set(base.map((tab) => normPath(tab.identity)));
+  const now = new Set(next.map((tab) => normPath(tab.identity)));
+  if (was.size !== now.size || [...now].some((key) => !was.has(key)))
+    savedSetEpoch++;
+  base = next;
+}
+
+/** True only for a removal no save made permanent: `change`'s save failed, no
+ *  load or save has changed which tabs this window's saved list holds since that
+ *  failure, and that list has `identity`. A store that parked a tab's state under
+ *  `change` asks this before a rollback restores it. */
+export function removalUndone(
+  identity: string,
+  change: number | undefined,
+): boolean {
+  if (change === undefined) return false;
+  if (failedChanges.get(change) !== savedSetEpoch) return false;
+  const key = normPath(identity);
+  return base.some((tab) => normPath(tab.identity) === key);
+}
 const listeners = new Set<
   (tabs: readonly RepoTabEntry[], delivery?: TabsDelivery) => void
 >();
@@ -151,8 +182,9 @@ export function tabKnownForPath(
 
 /** Called with the new list after every change, never at subscribe time. A change's
  *  optimistic delivery carries its `change` id, and the undo of its failed save
- *  carries the same id with `rollback: true`. A delivery omits an identity only
- *  when no tab has that identity any more. */
+ *  carries the same id with `rollback: true`, though an undo that leaves the list
+ *  as it was delivers nothing. A delivery omits an identity only when no tab has
+ *  that identity any more. */
 export function onRepoTabsChange(
   listener: (tabs: readonly RepoTabEntry[], delivery?: TabsDelivery) => void,
 ): () => void {
@@ -219,7 +251,7 @@ export function loadRepoTabs(): Promise<void> {
         const value = await store.get<unknown>(TABS_KEY);
         if (value !== undefined && !Array.isArray(value))
           console.warn("[repo-tabs] the stored tab list isn't a list", value);
-        base = parseTabs(value);
+        setBase(parseTabs(value));
         loaded = true;
         publish();
       } catch (error) {
@@ -260,13 +292,14 @@ function mutate(change: TabChange): Promise<readonly RepoTabEntry[]> {
         });
       });
       // One step and one delivery, so no intermediate list is ever published.
-      base = saved;
+      setBase(saved);
       loaded = true;
       pending.splice(pending.indexOf(token), 1);
       publish();
       settleLoad();
       return saved;
     } catch (error) {
+      failedChanges.set(id, savedSetEpoch);
       pending.splice(pending.indexOf(token), 1);
       publish({ rollback: true, change: id });
       throw error;
@@ -662,10 +695,11 @@ async function mainCheckoutOf(
   return { path, name: folderName(path) || path };
 }
 
-/** Test-only: waits for every queued write, then forgets the list (base, pending
- *  changes, the view and its cells, the matched checkouts, the load state). Keeps
- *  every listener and the cell counter, so no earlier capture matches again;
- *  delivers nothing, and leaves the bounded load signal as it is. */
+/** Test-only: waits for every queued write, then forgets the list (base and its
+ *  epoch, pending and failed changes, the view and its cells, the matched
+ *  checkouts, the load state). Keeps every listener and the cell counter, so no
+ *  earlier capture matches again; delivers nothing, and leaves the bounded load
+ *  signal as it is. */
 export async function __resetRepoTabsForTests(): Promise<void> {
   let tail: Promise<unknown>;
   do {
@@ -674,6 +708,8 @@ export async function __resetRepoTabsForTests(): Promise<void> {
   } while (tail !== opChain);
   base = [];
   pending.length = 0;
+  failedChanges.clear();
+  savedSetEpoch = 0;
   snapshot = [];
   cells = [];
   matchedCheckouts.clear();

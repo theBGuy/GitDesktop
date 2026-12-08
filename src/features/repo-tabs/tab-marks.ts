@@ -1,6 +1,10 @@
 import { useState, useSyncExternalStore } from "react";
 import { normPath } from "@/lib/git/path";
-import { getRepoTabs, onRepoTabsChange } from "@/lib/repo-tabs/store";
+import {
+  getRepoTabs,
+  onRepoTabsChange,
+  removalUndone,
+} from "@/lib/repo-tabs/store";
 import { watchedTabs } from "@/lib/repo-tabs/watch";
 import type { TabMark } from "./tab-model";
 
@@ -47,9 +51,10 @@ function without<V>(
 // A mark never outlives its tab, whichever writer missed the close. A boundary
 // whose identity leaves the list is parked with the delivering change's id, or
 // none when no change made the delivery (a load, a save bringing in another
-// instance's list). Only the rollback of that same change restores it (unless
-// the tab has a boundary); any other re-list discards it, so a deliberate re-add
-// starts fresh and an earlier change's park stays gone.
+// instance's list). A rollback that lists it again restores it when
+// `removalUndone` holds for that change (unless the tab has a boundary); any
+// other re-list discards it, so a deliberate re-add starts fresh and a saved
+// close's park stays gone.
 const stopListening = onRepoTabsChange((tabs, delivery) => {
   const listed = new Set(tabs.map((tab) => normPath(tab.identity)));
   const nextMarks = without(marks, (key) => listed.has(key));
@@ -64,9 +69,8 @@ const stopListening = onRepoTabsChange((tabs, delivery) => {
     nextParked.delete(key);
     if (
       delivery?.rollback === true &&
-      kept.change !== undefined &&
-      kept.change === delivery.change &&
-      !nextBoundaries.has(key)
+      !nextBoundaries.has(key) &&
+      removalUndone(key, kept.change)
     )
       nextBoundaries = new Map(nextBoundaries).set(key, kept.boundary);
   }
