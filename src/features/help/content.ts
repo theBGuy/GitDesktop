@@ -167,6 +167,20 @@ nothing to go back through. Your tabs and their order are kept across restarts, 
 restart each tab opens on **Changes** in the checkout it last used. At launch nothing opens
 until you pick a tab.
 
+**What a tab you aren't on shows.** A tab you aren't on keeps watching its repository, in
+the checkout it would open in. A number shows how many files have changed there (staged,
+unstaged, untracked or conflicted, each file once), checked every 30 seconds, and a dot
+shows an unread notification for that repository or a task that finished there since you
+last left the tab (or, for a tab you haven't been on yet, since it appeared). Opening the
+tab clears the dot, and so does reading those notifications and, for each finished task,
+showing its folder's **Tasks** tab or dismissing the task. Hover the number or the dot to
+see what it stands for. Pull request and CI notifications for that repository keep
+arriving, the same kinds as for the tab you're on, with its CI checked every 45 seconds.
+The first eight tabs you aren't on are watched, in strip order; a tab past them shows no
+marks and says it isn't watched. Folded tabs show the same marks in the **more** menu. A
+tab whose folder has gone missing, past the first eight or not, shows no marks and says
+only that its folder is missing.
+
 **Closing and arranging.** Close a tab with its close button, a middle-click, or
 {{key:delete}} or {{key:backspace}} while it has focus; its {{secondaryclick}} menu
 also has **Close tab**, **Close other tabs**, **Move left** and **Move right**, and for
@@ -4835,6 +4849,7 @@ tab menu, or from the command palette ({{kbd:command-palette}}).
   **Tasks** tab; its {{secondaryclick}} menu has **Open in new tab** (a middle-click does the
   same) and the row's **Stop** or **Dismiss**. A run that finishes while its Tasks tab isn't showing stays in the list,
   marked exited, failed or stopped, until you open that Tasks tab or dismiss the row.
+  While finished runs are listed, the bell shows a check with how many there are.
 - **Quitting and updating.** While a task is running, quitting from GitDesktop's tray, its
   macOS menu, or its window with the tray option off, or installing an update, asks first
   and names what is still running. Going ahead stops every running task and terminal. With

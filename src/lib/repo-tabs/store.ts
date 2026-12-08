@@ -64,12 +64,69 @@ const mintCell = () => ++lastCell;
 // Set only for the synchronous publish inside retargetRepoTab, so the replacing tab
 // takes the replaced tab's cell.
 let move: { from: string; to: string } | null = null;
-const listeners = new Set<(tabs: readonly RepoTabEntry[]) => void>();
+/** How a delivered list came about. `change` names the tab change whose view this
+ *  is: its optimistic publish, and its undo after a failed save, which also sets
+ *  `rollback`. Every other publish carries no `change`. */
+export interface TabsDelivery {
+  rollback: boolean;
+  change?: number;
+}
+// Each mutate call's id, so a store keyed on deliveries can tell its changes apart.
+let lastChange = 0;
+// The ids of changes whose save failed, recorded before their undo publishes.
+const failedChanges = new Set<number>();
+// When a load or successful save last read each tab from another window (one the
+// saved list before it lacked), or the saved list last dropped it for any cause,
+// as the `lastChange` of that moment, keyed by normPath. A tab that leaves and
+// never returns fails the still-saved check; one that leaves and returns, by any
+// write, is caught at the leaving; one another window adds is caught at its
+// arrival. The only unnoted return is this window's own write of a tab its saved
+// list lacked, so an own add followed by a failed close restores, unless a save
+// that landed after the close was made dropped the tab first.
+const membershipNotes = new Map<string, number>();
+
+/** Replaces the saved list with `next`, noting each identity in `read` that the
+ *  saved list lacks (a tab another window added) and each one the saved list has
+ *  that `next` lacks (a tab that left). `read` is the disk list a load or a
+ *  successful save read; a failed save notes nothing. */
+function setBase(
+  next: readonly RepoTabEntry[],
+  read: readonly RepoTabEntry[],
+): void {
+  const had = new Set(base.map((tab) => normPath(tab.identity)));
+  for (const tab of read) {
+    const key = normPath(tab.identity);
+    if (!had.has(key)) membershipNotes.set(key, lastChange);
+  }
+  const keeps = new Set(next.map((tab) => normPath(tab.identity)));
+  for (const key of had)
+    if (!keeps.has(key)) membershipNotes.set(key, lastChange);
+  base = next;
+}
+
+/** True only when all of these hold: `change`'s save failed, the saved list, as
+ *  this window last loaded or saved it, has `identity`, and no load or save here
+ *  noted `identity` arriving from another window or leaving the saved list since
+ *  `change` was made. A store that parked a tab's state under `change` asks this
+ *  before a rollback restores it. */
+export function removalUndone(
+  identity: string,
+  change: number | undefined,
+): boolean {
+  if (change === undefined || !failedChanges.has(change)) return false;
+  const key = normPath(identity);
+  const noted = membershipNotes.get(key);
+  if (noted !== undefined && noted >= change) return false;
+  return base.some((tab) => normPath(tab.identity) === key);
+}
+const listeners = new Set<
+  (tabs: readonly RepoTabEntry[], delivery?: TabsDelivery) => void
+>();
 
 /** Recomputes the view and delivers it when it differs from the last one, so
  *  React keeps one reference between changes. The cells follow before any
  *  listener runs. */
-function publish(): void {
+function publish(delivery: TabsDelivery = { rollback: false }): void {
   const next = pending.reduce<readonly RepoTabEntry[]>(
     (tabs, p) => p.change(tabs),
     base,
@@ -79,7 +136,7 @@ function publish(): void {
   snapshot = next;
   for (const listener of [...listeners]) {
     try {
-      listener(next);
+      listener(next, delivery);
     } catch (error) {
       console.error("[repo-tabs] a change listener threw", error);
     }
@@ -138,10 +195,13 @@ export function tabKnownForPath(
     : (tabWithIdentity(snapshot, matched) ?? null);
 }
 
-/** Called with the new list after every change, never at subscribe time. A delivery
- *  omits an identity only when no tab has that identity any more. */
+/** Called with the new list after every change, never at subscribe time. A change's
+ *  optimistic delivery carries its `change` id, and the undo of its failed save
+ *  carries the same id with `rollback: true`, though an undo that leaves the list
+ *  as it was delivers nothing. A delivery omits an identity only when no tab has
+ *  that identity any more. */
 export function onRepoTabsChange(
-  listener: (tabs: readonly RepoTabEntry[]) => void,
+  listener: (tabs: readonly RepoTabEntry[], delivery?: TabsDelivery) => void,
 ): () => void {
   listeners.add(listener);
   return () => {
@@ -206,7 +266,8 @@ export function loadRepoTabs(): Promise<void> {
         const value = await store.get<unknown>(TABS_KEY);
         if (value !== undefined && !Array.isArray(value))
           console.warn("[repo-tabs] the stored tab list isn't a list", value);
-        base = parseTabs(value);
+        const loadedTabs = parseTabs(value);
+        setBase(loadedTabs, loadedTabs);
         loaded = true;
         publish();
       } catch (error) {
@@ -225,16 +286,19 @@ export function loadRepoTabs(): Promise<void> {
 /** Applies `change` to the view now, then to the list on disk. Resolves with the
  *  saved list; a failed write takes the change back out and rejects. */
 function mutate(change: TabChange): Promise<readonly RepoTabEntry[]> {
+  const id = ++lastChange;
   const token = { change };
   pending.push(token);
-  publish();
+  publish({ rollback: false, change: id });
   return serialize(async () => {
     try {
       const store = await getStore();
+      let read: readonly RepoTabEntry[] = [];
       const saved = await withAppStoreLock(STORE_FILE, async () => {
         await reloadToleratingEmptyStore(store);
         return writeWithRollback(store, async () => {
           const disk = parseTabs(await store.get<unknown>(TABS_KEY));
+          read = disk;
           const next = change(disk);
           if (sameTabs(next, disk)) return disk;
           await store.set(
@@ -246,15 +310,16 @@ function mutate(change: TabChange): Promise<readonly RepoTabEntry[]> {
         });
       });
       // One step and one delivery, so no intermediate list is ever published.
-      base = saved;
+      setBase(saved, read);
       loaded = true;
       pending.splice(pending.indexOf(token), 1);
       publish();
       settleLoad();
       return saved;
     } catch (error) {
+      failedChanges.add(id);
       pending.splice(pending.indexOf(token), 1);
-      publish();
+      publish({ rollback: true, change: id });
       throw error;
     }
   });
@@ -648,10 +713,11 @@ async function mainCheckoutOf(
   return { path, name: folderName(path) || path };
 }
 
-/** Test-only: waits for every queued write, then forgets the list (base, pending
- *  changes, the view and its cells, the matched checkouts, the load state). Keeps
- *  every listener and the cell counter, so no earlier capture matches again;
- *  delivers nothing, and leaves the bounded load signal as it is. */
+/** Test-only: waits for every queued write, then forgets the list (base and its
+ *  membership notes, pending and failed changes, the view and its cells, the
+ *  matched checkouts, the load state). Keeps every listener and the cell counter,
+ *  so no earlier capture matches again; delivers nothing, and leaves the bounded
+ *  load signal as it is. */
 export async function __resetRepoTabsForTests(): Promise<void> {
   let tail: Promise<unknown>;
   do {
@@ -660,6 +726,8 @@ export async function __resetRepoTabsForTests(): Promise<void> {
   } while (tail !== opChain);
   base = [];
   pending.length = 0;
+  failedChanges.clear();
+  membershipNotes.clear();
   snapshot = [];
   cells = [];
   matchedCheckouts.clear();

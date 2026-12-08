@@ -1286,7 +1286,28 @@ one grep away on the named symbol. Grows via Conventions-sync.
   resolves to a `TabSaveFailure` (null when saved or when nothing changes)
   and never rejects; features call them only through `useTabCommands`
   (use-tab-open.ts), which owns the failed-save notice, since the store
-  imports no toast.
+  imports no toast. `onRepoTabsChange`'s second argument carries a change's
+  id on its optimistic delivery and again, with `rollback: true`, on the
+  undo of its failed save, and a per-tab store (`tab-marks.ts` dot boundaries,
+  `repo-place.ts` places) that parks state when a tab leaves restores it on a
+  rollback only while `removalUndone` holds for the change that parked it:
+  that change's save failed, the saved list (as this window last loaded or saved
+  it) still has the tab, and no load or successful save here saw it arrive from
+  another window or leave since that change. Hidden tabs are watched by
+  `HiddenTabWatchers` (App level beside `RepoTabActions`, outside every
+  `<Activity>`): the first `HIDDEN_TAB_WATCH_CAP` non-current tabs in strip
+  order, through `useLatchedWatchedTabs` given the store's own array (it
+  compares tab objects by reference). A tab's watch folder is its reopen
+  hint held to the tab's identity, else its main folder; both are re-checked
+  every `WATCH_IDENTITY_RECHECK_MS` whether the page is hidden or not; while
+  re-checks fail, the last confirmed answer holds until the first re-check
+  after the identity read's grace (two memo windows) runs out. Marks
+  (`tab-marks.ts`) exist only under a mounted watcher, each write pinned to
+  the tab instance listed at mount (`tabInstanceListed`). Background PR sync
+  reads `watcherCovers` (`src/lib/repo-tabs/watch.ts`) and stands down for a
+  lifecycle only when the covering watcher's folder resolves to the row's
+  own automations entry, keeping any lifecycle whose rule the watcher's
+  lookup missed.
 - **Terminal processes** — every terminal process (task runs, agent session
   shells) lives in the session registry (`src/features/terminal/sessions.ts`);
   a view only attaches and detaches, so no mount or unmount starts or kills

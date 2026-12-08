@@ -21,6 +21,59 @@ function fold(path: string): string {
   return path.replace(/\\/g, "/").toLowerCase();
 }
 
+/** A hidden tab's two marks as its watcher last wrote them. `count` is null
+ *  while the folder's status has no answer or its latest read failed. */
+export interface TabMark {
+  count: number | null;
+  unread: number;
+  tasksFinished: number;
+}
+
+/** The count as the tab shows it; past 99 the title and description carry the
+ *  exact number. */
+export function countMarkText(count: number): string {
+  return count > 99 ? "99+" : String(count);
+}
+
+/** The dot's two counts for one tab: unread inbox rows of its repository that
+ *  arrived after `since`, and its finished runs not acknowledged at the
+ *  boundary. A row with a `repoId` matches by identity alone; one without
+ *  matches when its `repoPath` is one of `folders`. Every compare is folded. */
+export function tabDotCounts(input: {
+  identity: string;
+  folders: readonly string[];
+  since: number;
+  ackedRuns: ReadonlySet<number>;
+  rows: readonly {
+    read: boolean;
+    ts: number;
+    kind: string;
+    repoPath: string;
+    repoId?: string;
+  }[];
+  hiddenKinds: ReadonlySet<string> | null;
+  runs: readonly { token: number; identity: string | undefined }[];
+}): { unread: number; tasksFinished: number } {
+  const own = fold(input.identity);
+  const folders = new Set(input.folders.map(fold));
+  let unread = 0;
+  for (const row of input.rows) {
+    if (row.read || !(row.ts > input.since)) continue;
+    if (input.hiddenKinds?.has(row.kind)) continue;
+    const mine =
+      row.repoId === undefined
+        ? folders.has(fold(row.repoPath))
+        : fold(row.repoId) === own;
+    if (mine) unread++;
+  }
+  let tasksFinished = 0;
+  for (const run of input.runs) {
+    if (run.identity === undefined || fold(run.identity) !== own) continue;
+    if (!input.ackedRuns.has(run.token)) tasksFinished++;
+  }
+  return { unread, tasksFinished };
+}
+
 /** The folders above the path's own, outermost first, as the path spells them. */
 function ancestorFolders(path: string): string[] {
   const parts = path.replace(/\\/g, "/").replace(/\/+$/, "").split("/");
