@@ -1,3 +1,4 @@
+import { normPath } from "@/lib/git/path";
 import type { RemoteLens } from "@/lib/git/types";
 import {
   onRepoTabsChange,
@@ -117,6 +118,8 @@ export function placePatch(
   };
 }
 
+// Both maps key by normPath(identity), so another spelling of a tab's identity
+// finds its place.
 const places = new Map<string, RepoPlace>();
 // The places of identities a delivery omitted, each with the id of the change whose
 // delivery parked it (none when no change made it), kept until the identity is
@@ -124,13 +127,14 @@ const places = new Map<string, RepoPlace>();
 const parked = new Map<string, { place: RepoPlace; change?: number }>();
 
 export function saveRepoPlace(identity: string, place: RepoPlace): void {
-  places.set(identity, place);
+  places.set(normPath(identity), place);
 }
 
 /** Reads and removes. */
 export function takeRepoPlace(identity: string): RepoPlace | null {
-  const place = places.get(identity) ?? null;
-  places.delete(identity);
+  const key = normPath(identity);
+  const place = places.get(key) ?? null;
+  places.delete(key);
   return place;
 }
 
@@ -148,21 +152,21 @@ export function __resetRepoPlacesForTests(): void {
 // close's park stays gone. Writes nothing else, the UI store included.
 const unsubscribe = onRepoTabsChange(
   (tabs: readonly RepoTabEntry[], delivery) => {
-    const kept = new Set(tabs.map((t) => t.identity));
-    for (const [identity, place] of places) {
-      if (kept.has(identity)) continue;
-      parked.set(identity, { place, change: delivery?.change });
-      places.delete(identity);
+    const kept = new Set(tabs.map((t) => normPath(t.identity)));
+    for (const [key, place] of places) {
+      if (kept.has(key)) continue;
+      parked.set(key, { place, change: delivery?.change });
+      places.delete(key);
     }
-    for (const [identity, entry] of parked) {
-      if (!kept.has(identity)) continue;
-      parked.delete(identity);
+    for (const [key, entry] of parked) {
+      if (!kept.has(key)) continue;
+      parked.delete(key);
       if (
         delivery?.rollback === true &&
-        !places.has(identity) &&
-        removalUndone(identity, entry.change)
+        !places.has(key) &&
+        removalUndone(key, entry.change)
       )
-        places.set(identity, entry.place);
+        places.set(key, entry.place);
     }
   },
 );

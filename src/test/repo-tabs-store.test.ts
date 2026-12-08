@@ -759,7 +759,7 @@ describe("removalUndone", () => {
     expect(store.removalUndone(A.identity, ids[0])).toBe(false);
   });
 
-  it("is false once the tab left the saved list after the change, even when it is back", async () => {
+  it("is false once the tab left the saved list after the change, even when another window puts it back", async () => {
     seed([A, B]);
     h.failSave = true;
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -868,7 +868,7 @@ describe("removalUndone", () => {
     expect(store.removalUndone(B.identity, ids[0])).toBe(true);
   });
 
-  it("is false after a middle save that changes the saved set, the accepted cost", async () => {
+  it("stays true across a middle save that adds another tab", async () => {
     seed([A, B, C]);
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const store = await fresh();
@@ -878,10 +878,10 @@ describe("removalUndone", () => {
     );
     expect(diskTabs()).toEqual([A, B, C, D]);
     expect(store.getRepoTabs()).toEqual([A, B, C, D]);
-    expect(store.removalUndone(B.identity, ids[0])).toBe(false);
+    expect(store.removalUndone(B.identity, ids[0])).toBe(true);
   });
 
-  it("is false after a middle save that swaps one saved tab for another", async () => {
+  it("stays true across a middle save that swaps another tab for a new one", async () => {
     seed([A, B, C]);
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const store = await fresh();
@@ -891,7 +891,104 @@ describe("removalUndone", () => {
     );
     expect(diskTabs()).toEqual([A, B, D]);
     expect(store.getRepoTabs()).toEqual([A, B, D]);
-    expect(store.removalUndone(B.identity, ids[0])).toBe(false);
+    expect(store.removalUndone(B.identity, ids[0])).toBe(true);
+  });
+
+  it("is false once another window took the tab away and put it back before the close's save", async () => {
+    seed([A, B, C]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const gate = gated();
+    // Each write's reload stages another window's disk list first: without B
+    // for the first reorder, with B again for the second; the close then fails.
+    const plan: (() => void)[] = [
+      () => seed([A, C]),
+      () => seed([C, A, B]),
+      () => {
+        h.failSave = true;
+      },
+    ];
+    const next = () => {
+      plan.shift()?.();
+      h.onReload = plan.length > 0 ? next : null;
+    };
+    h.onReload = next;
+    const ids = changeIds(store);
+    const reorders = [
+      store.moveRepoTab(C.identity, 0),
+      store.moveRepoTab(A.identity, 0),
+    ];
+    const closing = store.closeRepoTab(B.identity);
+    gate.release();
+    await Promise.all([...reorders, closing]);
+    expect(ids).toHaveLength(3);
+    expect(diskTabs()).toEqual([A, C, B]);
+    expect(store.getRepoTabs()).toEqual([A, C, B]);
+    expect(store.removalUndone(B.identity, ids[2])).toBe(false);
+  });
+
+  it("is true for this window's own add and then close, the close's save failing", async () => {
+    seed([A]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const gate = gated();
+    h.onReload = () => {
+      h.onReload = () => {
+        h.failSave = true;
+      };
+    };
+    const ids = changeIds(store);
+    const adding = store.addRepoTab({ path: B.path, name: B.name });
+    await vi.waitFor(() => expect(ids).toHaveLength(1));
+    const closing = store.closeRepoTab(B.identity);
+    gate.release();
+    await Promise.all([adding, closing]);
+    expect(diskTabs()).toEqual([A, B]);
+    expect(store.getRepoTabs()).toEqual([A, B]);
+    expect(store.removalUndone(B.identity, ids[1])).toBe(true);
+  });
+
+  it("stays true when only a failed save read the tab from another window", async () => {
+    seed([A]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const gate = gated();
+    // Another window adds B before the first save, which fails, and removes it
+    // before the second; this window then adds B itself and closes it.
+    const plan: (() => void)[] = [
+      () => {
+        seed([A, B]);
+        h.failSave = true;
+      },
+      () => {
+        seed([A]);
+        h.failSave = false;
+      },
+      () => {
+        h.failSave = true;
+      },
+    ];
+    const next = () => {
+      plan.shift()?.();
+      h.onReload = plan.length > 0 ? next : null;
+    };
+    h.onReload = next;
+    const ids = changeIds(store);
+    const failing = store
+      .addRepoTab({ path: C.path, name: C.name })
+      .catch(() => undefined);
+    await vi.waitFor(() => expect(ids).toHaveLength(1));
+    const adding = store.addRepoTab({ path: B.path, name: B.name });
+    await vi.waitFor(() => expect(ids).toHaveLength(2));
+    const closing = store.closeRepoTab(B.identity);
+    gate.release();
+    await Promise.all([failing, adding, closing]);
+    expect(diskTabs()).toEqual([A, B]);
+    expect(store.getRepoTabs()).toEqual([A, B]);
+    expect(store.removalUndone(B.identity, ids[2])).toBe(true);
   });
 
   it("is false once a save that writes nothing adopts a disk list with the tab", async () => {

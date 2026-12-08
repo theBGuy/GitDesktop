@@ -1002,6 +1002,61 @@ describe("HiddenTabWatchers: list and focus events", () => {
     expect(places.takeRepoPlace(B.identity)).toBeNull();
   });
 
+  it("this window's own add and then a failed close keep the tab's boundary and place", async () => {
+    seed([A]);
+    h.identity.set(B.path, B.identity);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { store, marks } = await setup();
+    const places = await import("@/lib/stores/repo-place");
+    await advance(2_000);
+    let releaseAdd: () => void = () => undefined;
+    h.gate = new Promise<void>((resolve) => {
+      releaseAdd = resolve;
+    });
+    let adding: Promise<unknown> = Promise.resolve();
+    act(() => {
+      adding = store.addRepoTab({ path: B.path, name: B.name });
+    });
+    await advance(100);
+    act(() =>
+      marks.moveTabBoundary(B.identity, {
+        at: T0 - 5_000,
+        ackedRuns: new Set([4]),
+      }),
+    );
+    places.saveRepoPlace(B.identity, PLACE_B);
+    let closing: Promise<unknown> = Promise.resolve();
+    act(() => {
+      closing = store.closeRepoTab(B.identity);
+    });
+    await advance(100);
+    // The close took B out of the view before either save ran.
+    expect(store.getRepoTabs()).toEqual([A]);
+    let releaseClose: () => void = () => undefined;
+    h.gate = new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    await act(async () => {
+      releaseAdd();
+      await adding;
+    });
+    expect(h.disk.get("tabs")).toEqual([A, B]);
+    h.failNext = 1;
+    let closed: unknown;
+    await act(async () => {
+      releaseClose();
+      closed = await closing;
+    });
+    // The close reports the injected write failure.
+    expect(closed).toMatchObject({ error: new Error("disk full") });
+    await advance(100);
+    expect(store.getRepoTabs()).toEqual([A, B]);
+    const kept = marks.getTabBoundary(B.identity);
+    expect(kept?.at).toBe(T0 - 5_000);
+    expect([...(kept?.ackedRuns ?? [])]).toEqual([4]);
+    expect(places.takeRepoPlace(B.identity)).toBe(PLACE_B);
+  });
+
   it("a saved close and a deliberate re-add start the tab's boundary fresh", async () => {
     seed([A, B]);
     const { store, marks } = await setup();

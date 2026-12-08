@@ -766,6 +766,25 @@ describe("the place map", () => {
     expect(takeRepoPlace("alpha-id")).toBeNull();
   });
 
+  it("takes a place saved under another spelling of the identity", () => {
+    const p = place();
+    saveRepoPlace("C:/Repos/Alpha/.git", p);
+    expect(takeRepoPlace("c:\\repos\\alpha\\.git")).toBe(p);
+    expect(takeRepoPlace("C:/Repos/Alpha/.git")).toBeNull();
+  });
+
+  it("a rollback that lists the identity under another spelling restores its place", () => {
+    undone.answer = true;
+    const p = place();
+    saveRepoPlace("C:/Repos/Alpha/.git", p);
+    deliver(["beta-id"], { rollback: false, change: 1 });
+    deliver(["C:\\REPOS\\alpha\\.git", "beta-id"], {
+      rollback: true,
+      change: 1,
+    });
+    expect(takeRepoPlace("C:/Repos/Alpha/.git")).toBe(p);
+  });
+
   it("keeps one place per identity, the latest save", () => {
     saveRepoPlace("alpha-id", place());
     const later = place("C:/repos/alpha-wt");
