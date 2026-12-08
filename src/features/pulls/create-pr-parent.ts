@@ -100,6 +100,13 @@ export function createPrBaseRef(input: {
     : `refs/heads/${base}`;
 }
 
+/** Whether a base identity ref is the head branch itself. Full refs on both
+ *  sides: a head equal to the parent's base name is still a distinct ref
+ *  (local branch vs. upstream's), so only identical refs are "same". */
+export function isSameBranchRef(baseRef: string | null, head: string): boolean {
+  return baseRef !== null && head !== "" && baseRef === `refs/heads/${head}`;
+}
+
 /** What a Create dialog's generated draft describes. */
 export interface CreatePrIdentity {
   lens: RemoteLens;

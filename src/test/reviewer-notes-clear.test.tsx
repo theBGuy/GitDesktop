@@ -6,10 +6,29 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { pinReviewNotes } from "@/features/pulls/pr-generate-inputs";
 import { ReviewerNotesField } from "@/features/pulls/ReviewerNotesField";
 import { startInputWait } from "@/lib/ai/generate-inputs";
-import { reviewNoteOptions } from "@/lib/review-notes/queries";
+import {
+  consumeReviewNote,
+  reviewNoteOptions,
+} from "@/lib/review-notes/queries";
 import { deleteReviewNote, getReviewNote } from "@/lib/review-notes/store";
 import { unmockedCommands } from "./setup";
 
+const SIBLING = "C:/repo-wt";
+const OTHER_REPO = "C:/other";
+const UNRESOLVED = "C:/unresolved";
+// The identities this session resolved; UNRESOLVED never resolved one.
+const IDENTITIES = vi.hoisted(
+  (): Record<string, string> => ({
+    "C:/repo": "C:/repo/.git",
+    "C:/repo-wt": "C:/repo/.git",
+    "C:/other": "C:/other/.git",
+  }),
+);
+
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  peekRepoIdentity: (path: string) => IDENTITIES[path],
+}));
 vi.mock("@/lib/review-notes/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/review-notes/store")>()),
   getReviewNote: vi.fn(),
@@ -243,5 +262,79 @@ describe("reviewer notes: an emptied or cleared note stays out", () => {
     expect(view.client.getQueryData(queryKey)).toBeNull();
     expect(notesValue()).toBe("");
     expect(await view.prompt("")).toBeUndefined();
+  });
+
+  const rejectOther = async (_repo: string, branch: string) => {
+    if (branch === "other") throw new Error("sharing violation");
+    return byHead(branch);
+  };
+
+  // Control: seed nothing on a read that failed with no data; first failure
+  // A1.
+  it("empties a seed from the old head when the new head's read fails", async () => {
+    vi.mocked(getReviewNote).mockImplementation(rejectOther);
+    const view = mount();
+    await waitFor(() => expect(notesValue()).toBe("Note for feat"));
+    view.switchHead("other");
+    await waitFor(() =>
+      expect(getReviewNote).toHaveBeenCalledWith(REPO, "other"),
+    );
+    await macrotask();
+    // A1
+    expect(notesValue()).toBe("");
+    expect(view.owned.current).toBe(false);
+    expect(await view.prompt("")).toBeUndefined();
+  });
+
+  it("keeps typed text when the new head's read fails", async () => {
+    vi.mocked(getReviewNote).mockImplementation(rejectOther);
+    const user = userEvent.setup();
+    const view = mount();
+    await waitFor(() => expect(notesValue()).toBe("Note for feat"));
+    await user.type(screen.getByLabelText("Reviewer notes"), " typed");
+    view.switchHead("other");
+    await waitFor(() =>
+      expect(getReviewNote).toHaveBeenCalledWith(REPO, "other"),
+    );
+    await macrotask();
+    expect(notesValue()).toBe("Note for feat typed");
+    expect(view.owned.current).toBe(true);
+  });
+});
+
+describe("consumeReviewNote: every cached checkout of the repo", () => {
+  // Control: drop the sibling-path loop; first failure A1.
+  it("empties the branch under each path known to share the identity", () => {
+    const client = new QueryClient();
+    const seed = (path: string, branch: string) =>
+      client.setQueryData(reviewNoteOptions(path, branch).queryKey, SEEDED);
+    const read = (path: string, branch: string) =>
+      client.getQueryData(reviewNoteOptions(path, branch).queryKey);
+    for (const path of [REPO, SIBLING, OTHER_REPO, UNRESOLVED]) {
+      seed(path, "feat");
+      seed(path, "other");
+    }
+    consumeReviewNote(client, REPO, "feat");
+    expect(deleteReviewNote).toHaveBeenCalledTimes(1);
+    expect(read(REPO, "feat")).toBeNull();
+    // A1
+    expect(read(SIBLING, "feat")).toBeNull();
+    expect(read(OTHER_REPO, "feat")).toEqual(SEEDED);
+    expect(read(UNRESOLVED, "feat")).toEqual(SEEDED);
+    for (const path of [REPO, SIBLING, OTHER_REPO, UNRESOLVED])
+      expect(read(path, "other")).toEqual(SEEDED);
+  });
+
+  it("empties only its own path when its identity is unresolved", () => {
+    const client = new QueryClient();
+    for (const path of [REPO, UNRESOLVED])
+      client.setQueryData(reviewNoteOptions(path, "feat").queryKey, SEEDED);
+    consumeReviewNote(client, UNRESOLVED, "feat");
+    expect(
+      client.getQueryData(reviewNoteOptions(UNRESOLVED, "feat").queryKey),
+    ).toBeNull();
+    expect(
+      client.getQueryData(reviewNoteOptions(REPO, "feat").queryKey),
+    ).toEqual(SEEDED);
   });
 });

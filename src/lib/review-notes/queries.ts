@@ -2,16 +2,17 @@ import {
   type QueryClient,
   queryOptions,
   useQuery,
-  useQueryClient,
 } from "@tanstack/react-query";
-import { useMutation } from "@/lib/started-mutation";
+import { peekRepoIdentity } from "@/lib/git/repo-identity";
 import { deleteReviewNote, getReviewNote } from "./store";
 
 export const reviewNoteKey = (repo: string, branch: string) =>
   ["review-notes", repo, branch] as const;
 
 /** The stored "Notes for reviewers" deposit for a branch, or null when none
- *  exists. Shared by the field's observer and a generation's input read. */
+ *  exists. Shared by the field's observer and a generation's input read. The
+ *  store reads behind its queued writes, so a read never sees a deposit a
+ *  delete queued before it removes. */
 export function reviewNoteOptions(repo: string, branch: string) {
   return queryOptions({
     queryKey: reviewNoteKey(repo, branch),
@@ -44,7 +45,10 @@ export function emptyCachedReviewNote(
 }
 
 /** Consumes a branch's deposit, best-effort: a failed store delete is silent
- *  (the note is app-data, not the PR), and the cached copy empties at once. */
+ *  (the note is app-data, not the PR). The delete is queued before any read
+ *  issued after this call, and the branch's cached copy empties at once under
+ *  this path and every cached checkout path known to share its identity; a path
+ *  whose identity this session never resolved keeps its entry. */
 export function consumeReviewNote(
   queryClient: QueryClient,
   repo: string,
@@ -52,19 +56,19 @@ export function consumeReviewNote(
 ): void {
   void deleteReviewNote(repo, branch).catch(() => undefined);
   emptyCachedReviewNote(queryClient, repo, branch);
-}
-
-/** Deletes a branch's reviewer note, invalidating every review-note query for
- *  the repo on settle (mirrors `useLocalPrMutation`'s invalidate-on-settle). */
-export function useDeleteReviewNote(repo: string) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (branch: string) => deleteReviewNote(repo, branch),
-    onMutate: (branch: string) =>
-      emptyCachedReviewNote(queryClient, repo, branch),
-    // Local review-notes write — never park it offline.
-    networkMode: "always",
-    onSettled: () =>
-      queryClient.invalidateQueries({ queryKey: ["review-notes", repo] }),
-  });
+  const identity = peekRepoIdentity(repo);
+  if (identity === undefined) return;
+  const cached = queryClient
+    .getQueryCache()
+    .findAll({ queryKey: ["review-notes"] });
+  for (const { queryKey } of cached) {
+    const [, path, key] = queryKey;
+    if (
+      typeof path === "string" &&
+      path !== repo &&
+      key === branch &&
+      peekRepoIdentity(path) === identity
+    )
+      emptyCachedReviewNote(queryClient, path, branch);
+  }
 }

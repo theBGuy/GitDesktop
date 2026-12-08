@@ -136,11 +136,17 @@ function isNothingToPreserve(e: unknown): boolean {
  * being swallowed. The one caller that reloads AFTER its write — review-notes'
  * `writeBranch`, refreshing the cache behind a Rust-side writer — swallows on its own
  * side instead, since there is no pending write left for a rejection to protect.
+ *
+ * Resolves true when the file was read, false when an empty one was tolerated.
  */
-export async function reloadToleratingEmptyStore(store: Store): Promise<void> {
+export async function reloadToleratingEmptyStore(
+  store: Store,
+): Promise<boolean> {
   try {
     await store.reload({ ignoreDefaults: true });
+    return true;
   } catch (e) {
     if (!isNothingToPreserve(e)) throw e;
+    return false;
   }
 }

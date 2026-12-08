@@ -22,6 +22,7 @@ import {
 import { CreateLocalPrDialog } from "@/features/pulls/CreateLocalPrDialog";
 import { CreatePrDialog } from "@/features/pulls/CreatePrDialog";
 import { createAiClient } from "@/lib/ai/client";
+import { aiExcludePatterns } from "@/lib/ai/ignore";
 import {
   forgeIssueList,
   forgeRepoLabels,
@@ -348,38 +349,52 @@ async function runSettled() {
 const PRESSES: Press[] = ["button", "chord"];
 
 describe.each(PRESSES)("CreatePrDialog input wait (%s)", (how) => {
-  // Control: make `runFromDiff` build the prompt without awaiting `inputs`;
-  // first failure A1.
-  it("streams once labels and the issue page answer (a)", async () => {
-    const labels = deferred<RepoLabel[]>();
-    const page = deferred<IssueInfo[]>();
-    vi.mocked(forgeRepoLabels).mockReturnValue(labels.promise);
-    vi.mocked(forgeIssueList).mockReturnValue(page.promise);
-    const user = userEvent.setup();
-    await openCreate();
-    expect(await screen.findByText("1 commit to merge.")).toBeInTheDocument();
-    await press(user, how);
-    await waitFor(() => expect(gitBranchDiff).toHaveBeenCalled());
-    await macrotask();
-    // A1
-    expect(runCancel()).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Generate" })).toBeNull();
-    expect(createAiClient).not.toHaveBeenCalled();
-    await act(async () => {
-      labels.resolve([label("area-parse")]);
-      page.resolve([issue(12, "Parser crash on save")]);
-    });
-    // A2
-    await waitFor(() => expect(prompts).toHaveLength(1));
-    expect(createAiClient).toHaveBeenCalledTimes(1);
-    // A3, A4
-    expect(prompts[0]).toContain("## Labels");
-    expect(prompts[0]).toContain("area-parse");
-    // A candidate line; the prompt's own examples spell `#123`.
-    expect(prompts[0]).toMatch(/^- #12 /m);
-    expect(prompts[0]).toContain("Parser crash on save");
-    await runSettled();
-  });
+  // Controls: make `runFromDiff` build the prompt without awaiting `inputs`,
+  // first failure A1; make the run read the issue page without awaiting it,
+  // first failure A1b in the labels-first case; make it read the labels
+  // without awaiting them, first failure A1b in the page-first case.
+  it.each([
+    ["labels", "issue page"],
+    ["issue page", "labels"],
+  ] as const)(
+    "streams once the %s, then the %s answer (a)",
+    async (first, second) => {
+      const labels = deferred<RepoLabel[]>();
+      const page = deferred<IssueInfo[]>();
+      vi.mocked(forgeRepoLabels).mockReturnValue(labels.promise);
+      vi.mocked(forgeIssueList).mockReturnValue(page.promise);
+      const answer = {
+        labels: () => labels.resolve([label("area-parse")]),
+        "issue page": () => page.resolve([issue(12, "Parser crash on save")]),
+      };
+      const user = userEvent.setup();
+      await openCreate();
+      expect(await screen.findByText("1 commit to merge.")).toBeInTheDocument();
+      await press(user, how);
+      await waitFor(() => expect(gitBranchDiff).toHaveBeenCalled());
+      await macrotask();
+      // A1
+      expect(runCancel()).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Generate" })).toBeNull();
+      expect(createAiClient).not.toHaveBeenCalled();
+      await act(async () => answer[first]());
+      await macrotask();
+      // A1b: the other list still holds the run.
+      expect(runCancel()).toBeInTheDocument();
+      expect(createAiClient).not.toHaveBeenCalled();
+      await act(async () => answer[second]());
+      // A2
+      await waitFor(() => expect(prompts).toHaveLength(1));
+      expect(createAiClient).toHaveBeenCalledTimes(1);
+      // A3, A4
+      expect(prompts[0]).toContain("## Labels");
+      expect(prompts[0]).toContain("area-parse");
+      // A candidate line; the prompt's own examples spell `#123`.
+      expect(prompts[0]).toMatch(/^- #12 /m);
+      expect(prompts[0]).toContain("Parser crash on save");
+      await runSettled();
+    },
+  );
 
   // Control: map a rejected read to a pending one in `awaitQueryInput`; first
   // failure: the wait for the stream call.
@@ -413,10 +428,12 @@ describe.each(PRESSES)("CreatePrDialog input wait (%s)", (how) => {
   });
 
   // Control: drop the supplier's `signal.aborted` check after the range
-  // await; first failure A2.
+  // await; first failure A1 (the run then waits on the held ignore read).
   it("starts no diff after a Cancel during the lens gate (c, gate pending)", async () => {
     const status = deferred<ForgeStatus>();
     vi.mocked(forgeStatus).mockReturnValue(status.promise);
+    const ignore = deferred<string[]>();
+    vi.mocked(aiExcludePatterns).mockReturnValueOnce(ignore.promise);
     vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);
     const user = userEvent.setup();
     await openCreate();
@@ -429,6 +446,7 @@ describe.each(PRESSES)("CreatePrDialog input wait (%s)", (how) => {
     // A2
     expect(gitBranchDiff).not.toHaveBeenCalled();
     await act(async () => status.resolve(GITHUB));
+    await act(async () => ignore.resolve([]));
     await settle();
     // A3
     expect(gitBranchDiff).not.toHaveBeenCalled();

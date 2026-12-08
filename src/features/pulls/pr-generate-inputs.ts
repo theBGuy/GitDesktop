@@ -17,12 +17,18 @@ import {
   type CreatePrIdentity,
   createPrIdentity,
   createPrParentBranchesOptions,
+  isSameBranchRef,
   parentDefaultBase,
   presetBaseFor,
   sameCreatePrIdentity,
 } from "./create-pr-parent";
 import type { LabelTargetSig } from "./pr-label-selection";
-import type { PrRange, ResolvePrInputs } from "./useGeneratePrDescription";
+import {
+  type PrRange,
+  type PrRangeAnswer,
+  REFUSED_RANGE,
+  type ResolvePrInputs,
+} from "./useGeneratePrDescription";
 import type {
   ResolveIssueCandidates,
   ResolveJiraCandidates,
@@ -163,8 +169,9 @@ export function cachedCreatePrIdentity(
 
 /** The range an identity describes, read as the dialog's count reads it: the
  *  identity's base ref, or on origin without a preset ref, origin's copy when
- *  the remote-branch read lists one. Undefined when the base is undecided or
- *  the commits read failed or didn't answer within the wait. */
+ *  the remote-branch read lists one, the local branch once it answered without
+ *  one or failed. Undefined when the base is undecided, the remote-branch read
+ *  didn't answer within the wait, or the commits read failed or didn't. */
 export async function resolveIdentityRange(
   queryClient: QueryClient,
   repoPath: string,
@@ -175,12 +182,12 @@ export async function resolveIdentityRange(
   if (identity.baseRef === null) return undefined;
   let baseDiffRef = identity.baseRef;
   if (identity.lens === "origin" && baseDiffRef === `refs/heads/${base}`) {
-    const remote = await awaitQueryInput(
-      queryClient,
-      remoteBranchesOptions(repoPath),
-      wait,
-    );
-    if (remote?.some((b) => b.remote === "origin" && b.name === base))
+    const options = remoteBranchesOptions(repoPath);
+    const remote = await awaitQueryInput(queryClient, options, wait);
+    if (remote === undefined) {
+      if (queryClient.getQueryState(options.queryKey)?.status !== "error")
+        return undefined;
+    } else if (remote.some((b) => b.remote === "origin" && b.name === base))
       baseDiffRef = `refs/remotes/origin/${base}`;
   }
   const ahead = await awaitQueryInput(
@@ -274,8 +281,8 @@ export interface CreatePrRun {
   /** The lens whose range the run couldn't read in time, so it describes the
    *  pressed range instead; null otherwise. */
   fellBackFrom: () => RemoteLens | null;
-  /** Undefined keeps the pressed range. */
-  range: (wait: InputWait) => Promise<PrRange | undefined>;
+  /** Undefined keeps the pressed range; `REFUSED_RANGE` ends the run. */
+  range: (wait: InputWait) => Promise<PrRangeAnswer>;
   inputs: ResolvePrInputs;
 }
 
@@ -317,7 +324,7 @@ export function createPrRunInputs(
     );
     return lensRead;
   };
-  let rangeRead: Promise<PrRange | undefined> | undefined;
+  let rangeRead: Promise<PrRangeAnswer> | undefined;
   const range = (wait: InputWait) => {
     rangeRead ??= (async () => {
       // The reads the dialog's reconcile settles on: the gate's, then the
@@ -337,6 +344,10 @@ export function createPrRunInputs(
       );
       if (sameCreatePrIdentity(resolved.identity, press.identity))
         return undefined;
+      // The dialog refuses a same-branch range, so the run ends without a
+      // draft, keeping its pressed identity, with no fallback notice.
+      if (isSameBranchRef(resolved.identity.baseRef, resolved.identity.head))
+        return REFUSED_RANGE;
       const moved = await resolveIdentityRange(
         queryClient,
         repoPath,
@@ -371,7 +382,8 @@ export function createPrRunInputs(
       if (pressed !== lens) reads.set(pressed, read(pressed));
       return reads;
     });
-    const moved = await range(wait);
+    const answer = await range(wait);
+    const moved = answer === REFUSED_RANGE ? undefined : answer;
     const target = runTarget;
     const labelsP = labelReads.then((reads) => reads.get(target.lens));
     const { forge, canLinkIssues, jiraLink } = await forgeInputs;

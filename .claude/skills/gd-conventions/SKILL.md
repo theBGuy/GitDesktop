@@ -2025,20 +2025,25 @@ one grep away on the named symbol. Grows via Conventions-sync.
   base, preset) is the last committed render's. A run that couldn't read its
   new range in time describes the pressed one and lands nothing while the
   dialog shows the target it couldn't read, with one toast to press Generate
-  again. The local dialog compares `localPrIdentity`. Reviewer notes pin the
-  field's value only while the user owns it (any edit in the editor, emptying
-  it included, or Clear: ReviewerNotesField's `ownedRef`), and a deposit never
-  seeds an owned field; otherwise the run takes the pressed head's deposit. An
-  emptied field's ownership lapses on a head change, so it takes the new head's
-  deposit, while typed text stays owned; a remount over kept text that isn't
-  the head's cached deposit counts as owned. Every deposit delete empties its
-  cached copy too (`consumeReviewNote` / `emptyCachedReviewNote`). Adopters
-  take no such value as a plain argument: `useGeneratePrDescription` and
-  `useGenerateReleaseNotes` through a required `inputs` resolver,
-  `useGenerateBranchName` by reading the branch list and the committed-work
-  lookup (`resolveCommittedNameSource`) itself, the linked-issue hooks through
-  `pinCandidates()`, called in the press handler so a reseed that lands before
-  the run's first read cannot mix two cycles.
+  again (a pressed range with nothing to describe ends sooner, with its own
+  toast); a new range that would be the head branch itself (the dialog's
+  same-branch hold) ends the run with no draft and no toast. The local dialog
+  compares `localPrIdentity`. Reviewer notes pin the field's value only while
+  the user owns it (any edit in the editor, emptying it included, or Clear:
+  ReviewerNotesField's `ownedRef`), and a deposit never seeds an owned field;
+  otherwise the run takes the pressed head's deposit. An emptied field's
+  ownership lapses on a head change, so it takes the new head's deposit, while
+  typed text stays owned; a remount over kept text that isn't the head's cached
+  deposit counts as owned. Every deposit delete (`consumeReviewNote` /
+  `emptyCachedReviewNote`) empties its cached copy too, under each checkout
+  path known to share the repo's identity, and the store answers a read only
+  after the writes queued before it (`getReviewNote` reads in the store's write
+  queue). Adopters take no such value as a plain argument:
+  `useGeneratePrDescription` and `useGenerateReleaseNotes` through a required
+  `inputs` resolver, `useGenerateBranchName` by reading the branch list and the
+  committed-work lookup (`resolveCommittedNameSource`) itself, the linked-issue
+  hooks through `pinCandidates()`, called in the press handler so a reseed that
+  lands before the run's first read cannot mix two cycles.
 - **In-diff editor keep** — an editor that can open in a diff row (the line
   composer, and in an anchor row a comment edit, a thread Reply or a pending
   draft's edit) keeps its text through `useKeptDraft`

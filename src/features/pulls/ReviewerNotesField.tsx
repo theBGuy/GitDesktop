@@ -140,11 +140,15 @@ export function ReviewerNotesField({
   // re-keys `useReviewNote`, so `note.isSuccess`/`note.data` already reflect the
   // new branch — no separate `head` dep needed. `applyDeposit` is a stable
   // effect event, so it's intentionally not a dependency. The pristine guard
-  // lives inside `applyDeposit`.
+  // lives inside `applyDeposit`. A read that failed with nothing loaded seeds
+  // as no deposit, so a pristine seed from the previous head never stays to be
+  // posted as this head's note.
+  const failedEmpty = note.isError && note.data === undefined;
   useEffect(() => {
-    if (!note.isSuccess) return;
-    applyDeposit(note.data?.body ?? "", note.data?.savedAt ?? null);
-  }, [note.isSuccess, note.data?.body, note.data?.savedAt]);
+    if (note.isSuccess)
+      applyDeposit(note.data?.body ?? "", note.data?.savedAt ?? null);
+    else if (failedEmpty) applyDeposit("", null);
+  }, [note.isSuccess, note.data?.body, note.data?.savedAt, failedEmpty]);
 
   // Once the user edits away from the seeded value, drop the provenance affordance
   // (it no longer reflects what's in the box).

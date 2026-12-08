@@ -1253,8 +1253,9 @@ export function useJiraMentionChips(opts: {
     seedExtractedKeys(keys, issueList.data, chipsGeneration);
   }, [active, link, headBranch, subjectsText, issueList.data, chipsGeneration]);
 
-  // Pins the rendered chips, the edit session and a copy of the dismissals. The fed map is keyed by UPPERCASED key: AI mention keys arrive
-  // uppercased from `extractPrDraft`, while candidate keys come raw from Jira.
+  // Pins the rendered chips, the edit session and a copy of the dismissals.
+  // The fed map is keyed by UPPERCASED key: AI mention keys arrive uppercased
+  // from `extractPrDraft`, while candidate keys come raw from Jira.
   function pinCandidates(): ResolveJiraCandidates {
     const pinnedChips = chips;
     const pinnedSession = sessionRef.current;

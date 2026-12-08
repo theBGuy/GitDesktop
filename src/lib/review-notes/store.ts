@@ -25,12 +25,12 @@ type BranchNotes = Record<string, ReviewNote>;
 // written into the repo itself.
 const getStore = memoizedStoreLoader("review-notes.json");
 
-// Serialize every read-modify-write on this store (and the reconcile reload)
-// through one in-process queue. Without it, two overlapping mutations each
-// reload the SAME disk snapshot before either saves, and the later write drops
-// the earlier one's change (a lost update; the settings-store write-race rule).
-// Running them one at a time, plus the force-save in `writeBranchToStore`,
-// guarantees each reload sees a current snapshot.
+// Serialize every read-modify-write on this store (the reconcile reload and the
+// reads too) through one in-process queue. Without it, two overlapping mutations
+// each reload the SAME disk snapshot before either saves, and the later write
+// drops the earlier one's change (a lost update; the settings-store write-race
+// rule). Running them one at a time, plus the force-save in
+// `writeBranchToStore`, guarantees each reload sees a current snapshot.
 let opChain: Promise<unknown> = Promise.resolve();
 function serialize<T>(op: () => Promise<T>): Promise<T> {
   const run = opChain.then(op, op);
@@ -39,8 +39,17 @@ function serialize<T>(op: () => Promise<T>): Promise<T> {
   return run;
 }
 
+// Set when a refresh after a Rust write failed, so memory may predate that write.
+// Reads reload first while it is set; every successful reload clears it.
+let memoryStale = false;
+
 async function reloadRaw(): Promise<void> {
-  await reloadToleratingEmptyStore(await getStore());
+  const store = await getStore();
+  // A tolerated missing or empty file leaves memory as it was. While memory is
+  // stale that copy predates the disk, which holds nothing, so drop it (unsaved).
+  if (!(await reloadToleratingEmptyStore(store)) && memoryStale)
+    await store.clear();
+  memoryStale = false;
 }
 
 /** Re-read `review-notes.json` from disk into the in-memory store. The MCP
@@ -96,12 +105,12 @@ async function writeBranch(
   // swallows every failure: the strict form exists to abort a read-modify-write before
   // it clobbers disk, and this is not one — the note is already committed by the Rust
   // writer above. Letting a refresh failure (a Windows sharing violation, say) reject
-  // here would toast an error for a save that succeeded; the stale cache instead
-  // self-corrects on the next reload or relaunch.
+  // here would toast an error for a save that succeeded; it sets `memoryStale`
+  // instead, so no read serves the old copy before a reload succeeds.
   try {
     await reloadRaw();
   } catch {
-    // Cache refresh only — the write already landed.
+    memoryStale = true;
   }
 }
 
@@ -131,15 +140,22 @@ async function writeBranchToStore(
   await store.save();
 }
 
-/** The reviewer note for `repo`'s `branch`, or null if none is stored. */
+/** The reviewer note for `repo`'s `branch`, or null if none is stored. Read in
+ *  the write queue, so it answers after every write queued before it from any
+ *  checkout of the repo; rejects when memory is stale and the reload fails. */
 export async function getReviewNote(
   repo: string,
   branch: string,
 ): Promise<ReviewNote | null> {
-  const store = await getStore();
+  // Resolved before queueing: a git spawn inside the queue would hold every
+  // write behind it, and a write queued meanwhile still runs first.
   const id = await repoIdentity(repo);
-  const branches = await store.get<BranchNotes>(id);
-  return branches?.[branch] ?? null;
+  return serialize(async () => {
+    if (memoryStale) await reloadRaw();
+    const store = await getStore();
+    const branches = await store.get<BranchNotes>(id);
+    return branches?.[branch] ?? null;
+  });
 }
 
 /** Removes the reviewer note for `repo`'s `branch` (no-op if absent). */

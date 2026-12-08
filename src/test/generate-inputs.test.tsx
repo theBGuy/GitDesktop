@@ -11,6 +11,7 @@ import {
   type CreatePrIdentityInput,
   createPrIdentity,
   createPrParentBranchesOptions,
+  isSameBranchRef,
   parentTargetBase,
   sameCreatePrIdentity,
 } from "@/features/pulls/create-pr-parent";
@@ -23,6 +24,7 @@ import {
   resolvePrLens,
 } from "@/features/pulls/pr-generate-inputs";
 import {
+  REFUSED_RANGE,
   type ResolvePrInputs,
   useGeneratePrDescription,
 } from "@/features/pulls/useGeneratePrDescription";
@@ -34,10 +36,12 @@ import {
   raceInput,
   startInputWait,
 } from "@/lib/ai/generate-inputs";
+import { aiExcludePatterns } from "@/lib/ai/ignore";
 import {
   forgeRepoLabels,
   gitBranchDiff,
   gitFetchRemote,
+  gitRemoteBranches,
   readRepoInstructions,
 } from "@/lib/git/api";
 import {
@@ -597,6 +601,64 @@ describe("resolveIdentityRange", () => {
     ).toBeUndefined();
     stop();
   });
+
+  const onOrigin = {
+    identity: identity("origin", "refs/heads/main"),
+    base: "main",
+  };
+
+  // Control: read an unanswered remote-branch read as "no origin copy" again;
+  // first failure A1.
+  it("answers undefined when the remote-branch read doesn't answer in time", async () => {
+    const qc = client();
+    vi.mocked(gitRemoteBranches).mockReturnValueOnce(
+      new Promise(() => undefined),
+    );
+    qc.setQueryData(aheadKey("refs/heads/main"), subjects);
+    const { wait, stop } = startInputWait(new AbortController().signal, 20);
+    // A1
+    expect(
+      await resolveIdentityRange(qc, REPO, onOrigin, wait),
+    ).toBeUndefined();
+    stop();
+  });
+
+  it("reads the local base once the remote-branch read failed", async () => {
+    const qc = client();
+    vi.mocked(gitRemoteBranches).mockRejectedValueOnce(new Error("no git"));
+    qc.setQueryData(aheadKey("refs/heads/main"), subjects);
+    const { wait, stop } = startInputWait(new AbortController().signal);
+    expect(await resolveIdentityRange(qc, REPO, onOrigin, wait)).toMatchObject({
+      baseDiffRef: "refs/heads/main",
+    });
+    stop();
+  });
+
+  it("reads the local base when the remote-branch read lists no origin copy", async () => {
+    const qc = client();
+    vi.mocked(gitRemoteBranches).mockResolvedValueOnce([
+      { name: "main", remote: "upstream", lastCommitDate: "" },
+    ] as never);
+    qc.setQueryData(aheadKey("refs/heads/main"), subjects);
+    const { wait, stop } = startInputWait(new AbortController().signal);
+    expect(await resolveIdentityRange(qc, REPO, onOrigin, wait)).toMatchObject({
+      baseDiffRef: "refs/heads/main",
+    });
+    stop();
+  });
+});
+
+describe("isSameBranchRef", () => {
+  it.each([
+    ["refs/heads/feat", "feat", true],
+    ["refs/heads/main", "feat", false],
+    ["refs/remotes/upstream/feat", "feat", false],
+    [null, "feat", false],
+    ["refs/heads/", "", false],
+    [null, "", false],
+  ] as const)("base ref %j, head %j gives %j", (baseRef, head, expected) => {
+    expect(isSameBranchRef(baseRef, head)).toBe(expected);
+  });
 });
 
 describe("parentTargetBase", () => {
@@ -768,6 +830,43 @@ describe("createPrRunInputs", () => {
       baseDiffRef: "refs/remotes/upstream/main",
     });
     expect(run.identity().lens).toBe("upstream");
+    stop();
+  });
+
+  // Control: drop the run's same-branch refusal in its range; first failure
+  // A1.
+  it("refuses a range the closing gate moves onto the head branch", async () => {
+    const qc = client();
+    // Pressed on the parent: main -> main is a real range there.
+    const press: CreatePrPress = {
+      ...pressOf({ lens: "upstream" }),
+      identity: {
+        lens: "upstream",
+        baseRef: "refs/remotes/upstream/main",
+        head: "main",
+        draft: 1,
+      },
+    };
+    press.state = { ...press.state, head: "main" };
+    // The gate has closed by the run's read: signed out, so the run decides
+    // origin, where the base settles on the head branch itself.
+    qc.setQueryData(forgeStatusOptions(REPO).queryKey, {
+      ...github,
+      authenticated: false,
+    });
+    qc.setQueryData(remotesOptions(REPO).queryKey, ["origin", "upstream"]);
+    qc.setQueryData(remoteBranchesOptions(REPO).queryKey, []);
+    qc.setQueryData(
+      branchAheadOptions(REPO, "refs/heads/main", "refs/heads/main").queryKey,
+      [],
+    );
+    const run = createPrRunInputs(qc, press, noCandidates());
+    const { wait, stop } = startInputWait(new AbortController().signal);
+    // A1
+    expect(await run.range(wait)).toBe(REFUSED_RANGE);
+    expect(run.fellBackFrom()).toBeNull();
+    expect(run.identity()).toEqual(press.identity);
+    expect(run.target()).toEqual({ repoPath: REPO, lens: "upstream" });
     stop();
   });
 
@@ -1032,6 +1131,193 @@ describe("useGeneratePrDescription waits for its inputs inside the run", () => {
     expect(prompts[0]).not.toContain("## Labels");
     // No candidate line; the system part's own examples spell `#123`.
     expect(prompts[0]).not.toMatch(/^- #\d+ /m);
+  });
+
+  // Control: make the branch-diff supplier ignore the refusal; first failure
+  // A1.
+  it("ends a refused range's run before the diff and the model", async () => {
+    vi.mocked(gitBranchDiff).mockResolvedValue(diffWith(0) as never);
+    const { result } = renderGenerator();
+    let final: Promise<unknown> = Promise.resolve();
+    act(() => {
+      final = result.current.generate(
+        "main",
+        "main",
+        [],
+        vi.fn(),
+        async () => ({ availableLabels: [] }),
+        undefined,
+        undefined,
+        { range: async () => REFUSED_RANGE },
+      );
+    });
+    expect(await act(() => final)).toBeNull();
+    // A1
+    expect(gitBranchDiff).not.toHaveBeenCalled();
+    expect(createAiClient).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  // Controls: await the instructions read in one `Promise.all` with the diff,
+  // first failure A1 on "instructions"; await the ignore read ahead of the
+  // range, first failure A1 on "ignore".
+  it.each([
+    [
+      "instructions",
+      () =>
+        vi
+          .mocked(readRepoInstructions)
+          .mockRejectedValue(new Error("unreadable")),
+    ],
+    [
+      "ignore",
+      () =>
+        vi
+          .mocked(aiExcludePatterns)
+          .mockRejectedValueOnce(new Error("unreadable")),
+    ],
+  ])(
+    "ends a refused range's run silently when its %s read fails",
+    async (_read, fail) => {
+      fail();
+      const { result } = renderGenerator();
+      let final: Promise<unknown> = Promise.resolve();
+      act(() => {
+        final = result.current.generate(
+          "main",
+          "main",
+          [],
+          vi.fn(),
+          async () => ({ availableLabels: [] }),
+          undefined,
+          undefined,
+          { range: async () => REFUSED_RANGE },
+        );
+      });
+      expect(await act(() => final)).toBeNull();
+      // A1
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(gitBranchDiff).not.toHaveBeenCalled();
+      expect(createAiClient).not.toHaveBeenCalled();
+    },
+  );
+
+  it("surfaces a normal run's failed instructions read", async () => {
+    vi.mocked(readRepoInstructions).mockRejectedValue(new Error("unreadable"));
+    const { result } = renderGenerator();
+    let final: Promise<unknown> = Promise.resolve();
+    act(() => {
+      final = result.current.generate(
+        "main",
+        "feat",
+        ["work"],
+        vi.fn(),
+        async () => ({
+          availableLabels: [],
+        }),
+      );
+    });
+    expect(await act(() => final)).toBeNull();
+    expect(gitBranchDiff).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(createAiClient).not.toHaveBeenCalled();
+  });
+
+  // Control: drop the abort check right after the diff; first failure A1 on
+  // "a ranged".
+  it.each([
+    ["a ranged", true],
+    ["an unranged", false],
+  ])(
+    "ends %s run cancelled during its empty diff without a toast",
+    async (_kind, ranged) => {
+      const diff = deferred<ReturnType<typeof diffWith>>();
+      vi.mocked(gitBranchDiff).mockReturnValue(diff.promise as never);
+      // A ranged run waits on the instructions only after the diff.
+      const instructions = deferred<string>();
+      if (ranged)
+        vi.mocked(readRepoInstructions).mockReturnValue(instructions.promise);
+      const { result } = renderGenerator();
+      let settled = false;
+      act(() => {
+        void result.current
+          .generate(
+            "main",
+            "feat",
+            [],
+            vi.fn(),
+            async () => ({ availableLabels: [] }),
+            undefined,
+            undefined,
+            ranged ? { range: async () => undefined } : undefined,
+          )
+          .then((r) => {
+            settled = r === null;
+          });
+      });
+      await waitFor(() => expect(gitBranchDiff).toHaveBeenCalledTimes(1));
+      act(() => result.current.cancel());
+      await act(async () => diff.resolve(diffWith(0)));
+      await act(macrotask);
+      // A1
+      expect(settled).toBe(true);
+      expect(toast.error).not.toHaveBeenCalled();
+      await act(async () => instructions.resolve(""));
+    },
+  );
+
+  // Control: drop the abort check after the instructions read; first failure
+  // A1.
+  it("ends a run cancelled while its instructions read is pending without a toast", async () => {
+    vi.mocked(gitBranchDiff).mockResolvedValue(diffWith(0) as never);
+    const instructions = deferred<string>();
+    vi.mocked(readRepoInstructions).mockReturnValue(instructions.promise);
+    const { result } = renderGenerator();
+    let final: Promise<unknown> = Promise.resolve();
+    act(() => {
+      final = result.current.generate(
+        "main",
+        "feat",
+        [],
+        vi.fn(),
+        async () => ({ availableLabels: [] }),
+        undefined,
+        undefined,
+        { range: async () => undefined },
+      );
+    });
+    await waitFor(() => expect(gitBranchDiff).toHaveBeenCalledTimes(1));
+    await act(macrotask);
+    act(() => result.current.cancel());
+    await act(async () => instructions.resolve(""));
+    expect(await act(() => final)).toBeNull();
+    // A1
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  // Control: hold the instructions failure on every run; first failure A1.
+  it("surfaces a failed instructions read while a supplied diff is still pending", async () => {
+    vi.mocked(readRepoInstructions).mockRejectedValue(new Error("unreadable"));
+    const supplied = deferred<ReturnType<typeof diffWith>>();
+    const supplier = vi.fn(() => supplied.promise);
+    const { result } = renderGenerator();
+    let final: Promise<unknown> = Promise.resolve();
+    act(() => {
+      final = result.current.generateFromDiff(
+        supplier as never,
+        "main",
+        "feat",
+        [],
+        vi.fn(),
+        async () => ({ availableLabels: [] }),
+      );
+    });
+    await waitFor(() => expect(supplier).toHaveBeenCalled());
+    // A1
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(await act(() => final)).toBeNull();
+    expect(createAiClient).not.toHaveBeenCalled();
+    await act(async () => supplied.resolve(diffWith(1)));
   });
 
   // Control: await the inputs ahead of the bail on every scope; first failure:

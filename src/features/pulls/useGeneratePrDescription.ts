@@ -105,6 +105,13 @@ export interface PrRange {
   baseDiffRef: string;
 }
 
+/** A range resolver's refusal (the run's target settled on the head branch
+ *  itself): the run ends without a draft, before the diff and the model. */
+export const REFUSED_RANGE = "refused" as const;
+
+/** A moved range, the refusal, or undefined to keep the pressed range. */
+export type PrRangeAnswer = PrRange | typeof REFUSED_RANGE | undefined;
+
 /** The parsed draft streamed to `onUpdate` — title/body plus the validated
  *  labels, the model's proposed `Closes:` / `Relates:` issue numbers, and any
  *  validated linked-Jira mention keys. */
@@ -131,6 +138,25 @@ interface PrDraft {
 interface LabelPickGate {
   /** Read after the stream, just before the pick would start. */
   stillCurrent: () => boolean;
+}
+
+/** The shared streaming core's optional settings. */
+interface RunFromDiffOptions {
+  /** Which set of changes the "nothing to describe" toasts name, and whether an
+   *  empty file list may be read off the diff text (change requests only); the
+   *  change-request noun follows the resolved `provider` (GitLab: merge
+   *  request). Defaults to "branch-diff". */
+  emptyScope?: "branch-diff" | "change-request";
+  /** Omit and the pick runs whenever the draft needs it. */
+  labelPick?: LabelPickGate;
+  /** The forge's commits read failed or hit a cap, so `commitSubjects` may be
+   *  partial; the prompt discloses it. Omit for local commit lists. */
+  commitsUnknown?: boolean;
+  /** The forge's files read failed or hit a cap, so the supplied files may be
+   *  partial; the prompt discloses it. Omit for local file lists. */
+  filesUnknown?: boolean;
+  /** A moved target's whole range, decided under the same wait. */
+  range?: (wait: InputWait) => Promise<PrRangeAnswer>;
 }
 
 /** One structured-output call choosing labels for a finished draft, from its title
@@ -215,7 +241,7 @@ export function useGeneratePrDescription(repoPath: string) {
       getDiff: (
         settings: AppSettings,
         signal: AbortSignal,
-        range: Promise<PrRange | undefined> | undefined,
+        range: Promise<PrRangeAnswer> | undefined,
       ) => Promise<SuppliedDiff | null>,
       base: string,
       head: string,
@@ -224,21 +250,13 @@ export function useGeneratePrDescription(repoPath: string) {
       inputs: ResolvePrInputs,
       /** Author's "Notes for reviewers" — reflected into the description. */
       reviewNotes?: string,
-      /** Which set of changes the "nothing to describe" toasts name, and
-       *  whether an empty file list may be read off the diff text (change
-       *  requests only); the change-request noun follows the resolved
-       *  `provider` (GitLab: merge request). */
-      emptyScope: "branch-diff" | "change-request" = "branch-diff",
-      /** Omit and the pick runs whenever the draft needs it. */
-      labelPick?: LabelPickGate,
-      /** The forge's commits read failed or hit a cap, so `commitSubjects` may
-       *  be partial; the prompt discloses it. Omit for local commit lists. */
-      commitsUnknown?: boolean,
-      /** The forge's files read failed or hit a cap, so the supplied files may
-       *  be partial; the prompt discloses it. Omit for local file lists. */
-      filesUnknown?: boolean,
-      /** A moved target's whole range, decided under the same wait. */
-      range?: (wait: InputWait) => Promise<PrRange | undefined>,
+      {
+        emptyScope = "branch-diff",
+        labelPick,
+        commitsUnknown,
+        filesUnknown,
+        range,
+      }: RunFromDiffOptions = {},
     ): Promise<PrDraft | null> => {
       // Filled before the prompt is built, so every parse reads the run's inputs.
       let resolved: PrInputs = { availableLabels: [] };
@@ -272,11 +290,19 @@ export function useGeneratePrDescription(repoPath: string) {
                   }
                 })()
               : undefined;
-            const [diff, repoInstructions] = await Promise.all([
-              getDiff(settings, signal, rangeP),
-              readRepoInstructions(repoPath),
-            ]);
-            if (diff === null) return null;
+            // Read beside the diff. A range can end the run at the diff (a
+            // refused range), so a ranged run holds an instructions failure
+            // until a diff answered; any other run surfaces it at once, never
+            // behind a slow or parked diff.
+            const instructionsP = readRepoInstructions(repoPath);
+            const diffP = getDiff(settings, signal, rangeP);
+            if (rangeP) void instructionsP.catch(() => undefined);
+            else await Promise.all([diffP, instructionsP]);
+            const diff = await diffP;
+            // A Cancel during either read ends the run before any toast.
+            if (diff === null || signal.aborted) return null;
+            const repoInstructions = await instructionsP;
+            if (signal.aborted) return null;
             // Only a change request derives its list from the diff: a forge list can be
             // missing beside a real diff, while a local empty list beside text is a
             // ref-move race between the backend's twin spawns, so it refuses on purpose.
@@ -306,7 +332,9 @@ export function useGeneratePrDescription(repoPath: string) {
             }
             resolved = await inputsP;
             if (signal.aborted) return null;
-            const moved = rangeP ? await rangeP : undefined;
+            const answer = rangeP ? await rangeP : undefined;
+            // A refusal ended the run at the diff; nothing reaches here with one.
+            const moved = answer === REFUSED_RANGE ? undefined : answer;
             return buildPrPrompt({
               diffText: diff.text,
               diffTruncated: diff.truncated,
@@ -386,25 +414,32 @@ export function useGeneratePrDescription(repoPath: string) {
       /** `baseDiffRef` diffs the base as that ref (a remote-tracking base);
        *  the prompt still names `base`. `range` may replace the whole pressed
        *  range once the run resolves its target; the diff then waits for it.
-       *  Undefined keeps the pressed range, and a rejection reads as undefined. */
+       *  Undefined keeps the pressed range, a rejection reads as undefined, and
+       *  `REFUSED_RANGE` ends the run with no diff read, prompt or toast. */
       opts?: {
         baseDiffRef?: string;
-        range?: (wait: InputWait) => Promise<PrRange | undefined>;
+        range?: (wait: InputWait) => Promise<PrRangeAnswer>;
       },
     ) =>
       runFromDiff(
         async (settings, signal, rangeP) => {
-          const exclude = await aiExcludePatterns(
+          // Read beside the range wait, awaited only once the range stands, so
+          // a refused or cancelled run never surfaces its failure.
+          const excludeP = aiExcludePatterns(
             repoPath,
             settings.aiIgnorePatterns,
           );
+          void excludeP.catch(() => undefined);
+          // The branch diff can't be aborted once started, so a Cancel during
+          // the target, range or ignore-file wait must not start it.
           let moved: PrRange | undefined;
           if (rangeP) {
-            moved = await rangeP;
-            // The branch diff can't be aborted once started, so a Cancel during
-            // the target or range wait must not start it.
-            if (signal.aborted) return null;
+            const answer = await rangeP;
+            if (signal.aborted || answer === REFUSED_RANGE) return null;
+            moved = answer;
           }
+          const exclude = await excludeP;
+          if (signal.aborted) return null;
           return gitBranchDiff(
             repoPath,
             moved?.baseDiffRef ?? opts?.baseDiffRef ?? base,
@@ -419,11 +454,7 @@ export function useGeneratePrDescription(repoPath: string) {
         onUpdate,
         inputs,
         reviewNotes,
-        "branch-diff",
-        labelPick,
-        undefined,
-        undefined,
-        opts?.range,
+        { emptyScope: "branch-diff", labelPick, range: opts?.range },
       ),
     [repoPath, runFromDiff],
   );
@@ -457,10 +488,7 @@ export function useGeneratePrDescription(repoPath: string) {
         onUpdate,
         inputs,
         reviewNotes,
-        "change-request",
-        undefined,
-        commitsUnknown,
-        filesUnknown,
+        { emptyScope: "change-request", commitsUnknown, filesUnknown },
       ),
     [runFromDiff],
   );

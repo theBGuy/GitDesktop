@@ -153,6 +153,7 @@ import {
   createPrBaseRef,
   createPrIdentity,
   createPrParentBranchesOptions,
+  isSameBranchRef,
   parentDefaultBase,
   presetBaseFor,
   sameCreatePrIdentity,
@@ -1230,10 +1231,7 @@ export function CreatePrDialog({
     activeRef: activeBaseRef,
   });
   const compareHeadRef = head ? `refs/heads/${head}` : null;
-  // Full refs on both sides: a head equal to the parent's base name is still a
-  // distinct ref (local branch vs. upstream's), so only identical refs are "same".
-  const sameBranch =
-    identityBaseRef !== null && identityBaseRef === compareHeadRef;
+  const sameBranch = isSameBranchRef(identityBaseRef, head);
   // The ref the count, the commit list and the AI diff read. On the own target
   // with no preset ref it is origin's copy of the base when the local
   // remote-branch read lists one, since the forge opens the pull request
@@ -1491,11 +1489,10 @@ export function CreatePrDialog({
   // dialog-local generate chord.
   function runGenerate() {
     setDroppedLabels(null);
-    // Pinned here, in the handler: a reseed landing before the run's first read
-    // must not pair one cycle's chips with another's generation.
     // Every query-backed input is read inside the run, for the target it
-    // resolves. Proposals are stamped with `run.target()`; each delivery and
-    // the label pick compare `run.identity()` with the dialog's.
+    // resolves, except a cached reviewer note, which is pinned at the press.
+    // Proposals are stamped with `run.target()`; each delivery and the label
+    // pick compare `run.identity()` with the dialog's.
     const stateOf = (
       values: { base: string; head: string },
       s: IdentityState,
@@ -1532,6 +1529,8 @@ export function CreatePrDialog({
         notes,
         notesOwned: notesOwnedRef.current,
       },
+      // Pinned here, in the handler: a reseed landing before the run's first
+      // read must not pair one cycle's chips with another's generation.
       { issues: pinIssueCandidates(), jira: pinJiraCandidates() },
     );
     // A result lands only while the dialog's identity equals the run's. The
