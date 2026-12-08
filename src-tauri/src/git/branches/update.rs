@@ -276,12 +276,27 @@ pub(crate) async fn update_branch_from(
         )
         .await?;
         if out.code != 0 {
-            return Err(crate::git::ops::classify_failure(
+            let err = crate::git::ops::classify_failure(
                 repo_path,
                 "merge",
                 &already_unmerged,
                 out.code,
                 out.full_failure_text(),
+            )
+            .await;
+            // A blocked merge was refused for the unfinished operation, whatever the
+            // histories.
+            if blocked {
+                return Err(err);
+            }
+            return Err(crate::git::ops::name_unrelated(
+                repo_path,
+                "HEAD",
+                &base_rev,
+                branch,
+                base,
+                crate::git::ops::UnrelatedRemote::Rev(&base_rev),
+                err,
             )
             .await);
         }
@@ -728,6 +743,27 @@ async fn update_in_holder(
             ),
         ));
     }
+    // Restored with nothing unmerged: git may have refused two unrelated histories, which
+    // no retry in that checkout changes. Only git's answered exit counts; a runner error
+    // keeps the held refusal.
+    if merged.is_ok() {
+        if let Some(verdict) = crate::git::ops::unrelated_verdict(
+            holder,
+            "HEAD",
+            base_sha,
+            crate::git::ops::UnrelatedRemote::Branch(base),
+        )
+        .await
+        {
+            return Err(AppError::UnrelatedHistories {
+                branch: branch.to_string(),
+                other: base.to_string(),
+                remote: verdict.remote,
+                shallow: verdict.shallow,
+                stderr: merge_text,
+            });
+        }
+    }
     Err(branch_held(
         "failed",
         holder,
@@ -1001,6 +1037,28 @@ async fn verify_pin_and_merge(
         return Err(AppError::InvalidArgument(format!(
             "{branch} has changes that conflict with {base}. Switch to {branch} to merge and resolve them."
         )));
+    }
+    // Unrelated histories refuse on every retry, so they lose the "try again" headline.
+    // Read on the pinned shas in the main checkout: the throwaway one is torn down next.
+    if merged.is_ok() {
+        if let Some(verdict) = crate::git::ops::unrelated_verdict(
+            repo_path,
+            &pins.branch_tip,
+            &pins.base_sha,
+            crate::git::ops::UnrelatedRemote::Rev(&base_rev),
+        )
+        .await
+        {
+            return Err(AppError::UnrelatedHistories {
+                branch: branch.to_string(),
+                other: base.to_string(),
+                remote: verdict.remote,
+                shallow: verdict.shallow,
+                stderr: merged
+                    .map(|out| out.full_failure_text())
+                    .unwrap_or_default(),
+            });
+        }
     }
     Err(match merged {
         Ok(out) => AppError::Command(format!(
@@ -1942,11 +2000,184 @@ mod tests {
         assert!(!tmp.exists(), "and its directory is gone");
     }
 
+    // --- Two histories with no common commit. ---
+
+    /// `diverged_repo` with `feature` renamed to `branch` (a name no other test uses, since
+    /// update markers can share a process-wide root), plus an orphan branch `alien`
+    /// mirrored as `origin/alien` under a configured `origin`, HEAD on the default branch.
+    async fn unrelated_update_repo(
+        tag: &str,
+        branch: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+        let (guard, repo, repo_s, main) = diverged_repo(tag).await;
+        run(&repo_s, &["branch", "-m", "feature", branch]).await;
+        run(&repo_s, &["switch", "-q", "--orphan", "alien"]).await;
+        std::fs::write(repo.join("alien.txt"), "alien\n").unwrap();
+        run(&repo_s, &["add", "-A"]).await;
+        run(&repo_s, &["commit", "-qm", "alien root"]).await;
+        run(&repo_s, &["switch", "-q", &main]).await;
+        run(&repo_s, &["remote", "add", "origin", "../nowhere"]).await;
+        run(
+            &repo_s,
+            &[
+                "update-ref",
+                "refs/remotes/origin/alien",
+                "refs/heads/alien",
+            ],
+        )
+        .await;
+        (guard, repo, repo_s, main)
+    }
+
+    // The serializing guard MUST span the awaits: it keeps the root override installed.
+    #[allow(clippy::await_holding_lock)]
+    async fn unrelated_refusal(
+        repo_s: &str,
+        name: &str,
+        base: &str,
+    ) -> (String, String, Option<String>, String) {
+        // A throwaway or held update mints a marker under the process-wide root; its own
+        // override keeps it out of the roots that other tests assert empty.
+        let (_root_dir, root) = temp_base("unrel-marker-root");
+        let _serialized = crate::git::update_marker::test_root_lock();
+        let _override = crate::git::update_marker::TestRootOverride::set(&root);
+        let state = AppState::default();
+        let err = update_branch_from(&state, repo_s, name, base, &HashSet::new(), None)
+            .await
+            .expect_err("unrelated histories refuse");
+        let AppError::UnrelatedHistories {
+            branch,
+            other,
+            remote,
+            stderr,
+            ..
+        } = err
+        else {
+            panic!("expected the named refusal, got {err:?}");
+        };
+        (branch, other, remote, stderr)
+    }
+
+    async fn tip_of(repo_s: &str, name: &str) -> String {
+        run(repo_s, &["rev-parse", name]).await.trim().to_string()
+    }
+
+    /// In place: the branch is the current one.
+    #[tokio::test]
+    async fn update_in_place_from_an_unrelated_base_is_named() {
+        let (_guard, _repo, repo_s, _main) =
+            unrelated_update_repo("update-unrelated-here", "unrel-here").await;
+        run(&repo_s, &["switch", "-q", "unrel-here"]).await;
+        let before = tip_of(&repo_s, "unrel-here").await;
+        let (branch, other, remote, stderr) =
+            unrelated_refusal(&repo_s, "unrel-here", "alien").await;
+        assert_eq!((branch.as_str(), other.as_str()), ("unrel-here", "alien"));
+        assert_eq!(remote, None);
+        assert!(
+            stderr.contains("refusing to merge unrelated histories"),
+            "{stderr}"
+        );
+        assert_eq!(tip_of(&repo_s, "unrel-here").await, before);
+        assert!(run(&repo_s, &["status", "--porcelain"])
+            .await
+            .trim()
+            .is_empty());
+    }
+
+    /// The throwaway worktree: the branch is checked out nowhere. Its report is the
+    /// merge's own failure text, and the worktree is torn down either way.
+    #[tokio::test]
+    async fn update_in_a_throwaway_worktree_from_an_unrelated_base_is_named() {
+        let (_guard, repo, repo_s, _main) =
+            unrelated_update_repo("update-unrelated-tmp", "unrel-tmp").await;
+        let before = tip_of(&repo_s, "unrel-tmp").await;
+        for (base, want_remote) in [("alien", None), ("origin/alien", Some("origin"))] {
+            let (branch, other, remote, stderr) =
+                unrelated_refusal(&repo_s, "unrel-tmp", base).await;
+            assert_eq!((branch.as_str(), other.as_str()), ("unrel-tmp", base));
+            assert_eq!(remote.as_deref(), want_remote, "{base}");
+            assert!(
+                stderr.contains("refusing to merge unrelated histories"),
+                "{stderr}"
+            );
+            assert_eq!(tip_of(&repo_s, "unrel-tmp").await, before);
+        }
+        let list = run(&repo_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
+        assert!(
+            !list.contains("gd-update-"),
+            "torn down and unregistered: {list}"
+        );
+        let _ = repo;
+    }
+
+    /// Held elsewhere: the branch is checked out in a second worktree, which is left
+    /// clean with no merge in progress.
+    #[tokio::test]
+    async fn update_held_elsewhere_from_an_unrelated_base_is_named() {
+        let (_guard, repo, repo_s, _main) =
+            unrelated_update_repo("update-unrelated-held", "unrel-held").await;
+        let holder = repo.parent().unwrap().join("holder");
+        let holder_s = holder.to_string_lossy().into_owned();
+        run(&repo_s, &["worktree", "add", "-q", &holder_s, "unrel-held"]).await;
+        let before = tip_of(&repo_s, "unrel-held").await;
+        let (branch, other, remote, stderr) =
+            unrelated_refusal(&repo_s, "unrel-held", "alien").await;
+        assert_eq!((branch.as_str(), other.as_str()), ("unrel-held", "alien"));
+        assert_eq!(remote, None);
+        assert!(
+            stderr.contains("refusing to merge unrelated histories"),
+            "{stderr}"
+        );
+        assert_eq!(tip_of(&repo_s, "unrel-held").await, before);
+        assert!(run(&holder_s, &["status", "--porcelain"])
+            .await
+            .trim()
+            .is_empty());
+        assert!(!merge_head_present(&holder_s).await);
+    }
+
+    /// A held-elsewhere merge that fails for another reason with nothing unmerged (a
+    /// declining hook against a related base) keeps the held refusal.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_held_elsewhere_failure_with_shared_history_stays_held() {
+        let (_guard, repo, repo_s, main) = diverged_repo("update-held-declined").await;
+        run(&repo_s, &["branch", "-m", "feature", "unrel-hook"]).await;
+        let base_dir = repo.parent().unwrap();
+        let holder_s = base_dir.join("holder").to_string_lossy().into_owned();
+        run(&repo_s, &["worktree", "add", "-q", &holder_s, "unrel-hook"]).await;
+        let sentinel = base_dir.join("hook-fired");
+        let hook = repo.join(".git").join("hooks").join("pre-merge-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        crate::test_exec::write_executable(
+            &hook,
+            &format!(
+                "#!/bin/sh\necho fired > \"{}\"\nexit 1\n",
+                sentinel.to_string_lossy().replace('\\', "/")
+            ),
+        );
+        let (_root_dir, root) = temp_base("unrel-marker-root");
+        let _serialized = crate::git::update_marker::test_root_lock();
+        let _override = crate::git::update_marker::TestRootOverride::set(&root);
+        let state = AppState::default();
+        let err = update_branch_from(&state, &repo_s, "unrel-hook", &main, &HashSet::new(), None)
+            .await
+            .expect_err("the declined hook stops the merge");
+        assert!(
+            sentinel.exists(),
+            "the pre-merge-commit hook never fired — check core.hooksPath"
+        );
+        let AppError::BranchHeld { reason, .. } = &err else {
+            panic!("expected the held refusal, got {err:?}");
+        };
+        assert_eq!(reason, "failed");
+    }
+
     /// A merge that fails for a reason other than a conflict must not claim one: the
     /// conflict wording names a remedy — switch and resolve — that a hook, a timeout
     /// or unrelated histories give the user no way to act on. Unrelated histories are
     /// the deterministic shape: git refuses before merging anything, so the index has
-    /// no unmerged entries and the verdict falls to the report-carrying refusal.
+    /// no unmerged entries, and the refusal names the pair with git's report beside it.
     #[tokio::test]
     async fn a_failed_merge_that_is_not_a_conflict_carries_gits_own_report() {
         let (_guard, repo, repo_s, main) = diverged_repo("update-merge-failure").await;
@@ -1987,16 +2218,22 @@ mod tests {
         )
         .await
         .unwrap_err();
-        let AppError::Command(message) = &err else {
+        let AppError::UnrelatedHistories {
+            branch,
+            other,
+            remote,
+            shallow,
+            stderr,
+        } = &err
+        else {
             panic!("a non-conflict failure must not be the conflict refusal: {err:?}");
         };
+        assert_eq!((branch.as_str(), other.as_str()), ("feature", "alien"));
+        assert_eq!(remote, &None);
+        assert!(!shallow);
         assert!(
-            message.starts_with("merging alien into feature failed"),
-            "{message}"
-        );
-        assert!(
-            message.contains("refusing to merge unrelated histories"),
-            "git's own report rides along: {message}"
+            stderr.contains("refusing to merge unrelated histories"),
+            "git's own report rides along: {stderr}"
         );
         assert_eq!(
             run(&repo_s, &["rev-parse", "refs/heads/feature"])

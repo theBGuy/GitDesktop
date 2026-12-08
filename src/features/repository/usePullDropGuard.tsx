@@ -3,13 +3,17 @@ import { useState } from "react";
 import { toast } from "sonner";
 import {
   isPullWouldDrop,
+  isPullWouldReplay,
   isStalePullDecision,
+  noSharedHistoryTitle,
   PULL_DECISION_STALE_MESSAGE,
+  replayCommitsLabel,
 } from "@/lib/error-summary";
 import type {
   PullDecision,
   PullDecisionShas,
   PullWouldDrop,
+  PullWouldReplay,
 } from "@/lib/git/api";
 import {
   refuseWhileBranchPushes,
@@ -17,9 +21,11 @@ import {
   usePullRebaseDecided,
 } from "@/lib/git/queries";
 import type { Branch } from "@/lib/git/types";
+import { useConfirm } from "@/lib/stores/confirm";
+import { originNoteFor } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
-import { toastError } from "@/lib/toast";
+import { toastError, toastErrorWithNote } from "@/lib/toast";
 import { PROMOTION_BLOCKS_CHECKOUT } from "./checkout-copy";
 import {
   PULL_DECISION_COPY,
@@ -29,6 +35,9 @@ import type {
   StashReapplyRecovery,
   StashReapplyRequest,
 } from "./useStashReapplyRecovery";
+
+const OTHER_REPO_QUESTION =
+  "Didn't pull — that question was for another repository. Switch back to it and try again.";
 
 /**
  * The refuse → ask → re-run choreography for a rebase pull that would rewrite
@@ -43,10 +52,17 @@ import type {
  * `recovery` is the call site's own mounted recovery — the decided re-run can
  * still hit a dirty tree, and routing it through the existing hook keeps one
  * stash prompt on the surface instead of two.
+ *
+ * A rebase pull onto an upstream that shares no history, with no fork point,
+ * asks through the shared confirm instead; Replay runs the same decided rebase
+ * with `keepBase = dropBase = newTip`, which is what a bare pull would run.
+ * `waitClosed` is the Pull options menu's close: the confirm waits for it, so
+ * the menu's focus return can't take the prompt's focus.
  */
 export function usePullDropGuard(
   repoPath: string,
   recovery: StashReapplyRecovery,
+  waitClosed?: () => Promise<void>,
 ) {
   const queryClient = useQueryClient();
   const decided = usePullRebaseDecided(repoPath);
@@ -65,11 +81,16 @@ export function usePullDropGuard(
   // the buttons would still be live and a close still honored.
   const busy = decided.isPending || running !== null;
 
-  /** Take `e` if it's the fork-point refusal; `false` means the caller still
-   *  owns the error and should present it normally. */
+  /** Take `e` if it's one of the rebase-pull refusals; `false` means the caller
+   *  still owns the error and should present it normally. A refusal settling
+   *  after a repo switch is the caller's to report. */
   function handleError(e: unknown): boolean {
+    if (isPullWouldReplay(e)) {
+      if (useUiStore.getState().repoPath !== repoPath) return false;
+      void askReplay(e, repoPath).catch(toastError);
+      return true;
+    }
     if (!isPullWouldDrop(e)) return false;
-    // A refusal settling after a repo switch is the caller's to report.
     if (useUiStore.getState().repoPath !== repoPath) return false;
     setAsked({ refusal: e, repo: repoPath });
     return true;
@@ -88,16 +109,99 @@ export function usePullDropGuard(
     return handleError(e);
   }
 
+  // Asked once the menu's close has settled. A repo switch during that wait is
+  // reported the way the caller reports a refusal from a repo the user has
+  // left: no question was on screen yet, so nothing is asked.
+  async function askReplay(refusal: PullWouldReplay, repo: string) {
+    await waitClosed?.();
+    const note = originNoteFor(repo);
+    if (note) {
+      toastErrorWithNote(refusal, note);
+      return;
+    }
+    const { branch, upstream, remoteUrl, count } = refusal;
+    const source = remoteUrl === null ? upstream : `${upstream} (${remoteUrl})`;
+    const replays =
+      count === 1
+        ? "Pulling with rebase replays your 1 local commit onto it."
+        : `Pulling with rebase replays all ${count} local commits onto it.`;
+    const ok = await useConfirm.getState().ask({
+      title: noSharedHistoryTitle(branch, upstream),
+      body: `${source} has no commit in common with ${branch}. ${replays}`,
+      confirmLabel: replayCommitsLabel(count),
+      confirmVariant: "default",
+    });
+    if (!ok) return;
+    if (useUiStore.getState().repoPath !== repo) {
+      toast.info(OTHER_REPO_QUESTION);
+      return;
+    }
+    if (promotionBlocksCheckout(repoPath)) {
+      toast.info(PROMOTION_BLOCKS_CHECKOUT);
+      return;
+    }
+    const currentName =
+      queryClient
+        .getQueryData<Branch[]>(repoKeys.branches(repoPath))
+        ?.find((b) => b.isCurrent)?.name ?? null;
+    if (refuseWhileBranchPushes(queryClient, repoPath, branch, currentName))
+      return;
+    const commits = count === 1 ? "1 commit" : `${count} commits`;
+    setRunning("keep");
+    try {
+      await runDecided(
+        {
+          branch,
+          decision: "keep",
+          newTip: refusal.newTip,
+          keepBase: refusal.newTip,
+          dropBase: refusal.newTip,
+          expectedTip: refusal.branchTip,
+        },
+        upstream,
+        `replayed ${commits} onto ${upstream}`,
+        `Replayed ${commits} onto ${upstream}`,
+      );
+    } finally {
+      setRunning(null);
+    }
+  }
+
   // Awaited rather than given per-call callbacks, matching the recovery hook:
   // react-query drops those once the observer loses its listeners, and a rebase
-  // the user explicitly authorized must report back either way.
+  // the user explicitly authorized must report back either way. The caller
+  // holds `running` around it, where the push re-check fires.
+  async function runDecided(
+    shas: PullDecisionShas,
+    upstream: string,
+    outcome: string,
+    description: string,
+  ) {
+    const retry: StashReapplyRequest = {
+      operationLabel: "pull",
+      detail: upstream,
+      reappliedMessage: `Pulled with rebase and reapplied your changes — ${outcome}.`,
+      plainMessage: `Pulled with rebase — ${outcome}.`,
+      run: { op: "pullRebaseDecided", ...shas },
+      onUnhandledError: handleRecoveryError,
+    };
+    try {
+      await decided.mutateAsync(shas);
+      toast.success("Pulled with rebase", { description });
+    } catch (e) {
+      if (isStalePullDecision(e)) {
+        toast(PULL_DECISION_STALE_MESSAGE);
+      } else if (!recovery.handleError(e, retry)) {
+        toastError(e);
+      }
+    }
+  }
+
   async function decide(decision: PullDecision) {
     if (!asked) return;
     const { refusal, repo } = asked;
     if (useUiStore.getState().repoPath !== repo) {
-      toast.info(
-        "Didn't pull — that question was for another repository. Switch back to it and try again.",
-      );
+      toast.info(OTHER_REPO_QUESTION);
       setAsked(null);
       return;
     }
@@ -121,37 +225,26 @@ export function usePullDropGuard(
       )
     )
       return;
-    const shas: PullDecisionShas = {
-      branch: refusal.branch,
-      decision,
-      newTip: refusal.newTip,
-      keepBase: refusal.mergeBase,
-      dropBase: refusal.forkPoint,
-      expectedTip: refusal.branchTip,
-    };
-    const count = refusal.commits.length;
-    const upstream = refusal.upstream;
     // The answer travels with the retry: a dirty-tree recovery that reported
     // only "Pulled with rebase" would drop the very fact the user decided.
-    const outcome = PULL_DECISION_COPY[decision].outcome(count);
-    const retry: StashReapplyRequest = {
-      operationLabel: "pull",
-      detail: upstream,
-      reappliedMessage: `Pulled with rebase and reapplied your changes — ${outcome}.`,
-      plainMessage: `Pulled with rebase — ${outcome}.`,
-      run: { op: "pullRebaseDecided", ...shas },
-      onUnhandledError: handleRecoveryError,
-    };
+    const outcome = PULL_DECISION_COPY[decision].outcome(
+      refusal.commits.length,
+    );
     setRunning(decision);
     try {
-      await decided.mutateAsync(shas);
-      toast.success("Pulled with rebase", { description: outcome });
-    } catch (e) {
-      if (isStalePullDecision(e)) {
-        toast(PULL_DECISION_STALE_MESSAGE);
-      } else if (!recovery.handleError(e, retry)) {
-        toastError(e);
-      }
+      await runDecided(
+        {
+          branch: refusal.branch,
+          decision,
+          newTip: refusal.newTip,
+          keepBase: refusal.mergeBase,
+          dropBase: refusal.forkPoint,
+          expectedTip: refusal.branchTip,
+        },
+        refusal.upstream,
+        outcome,
+        outcome,
+      );
     } finally {
       // Closed on every settled outcome: the answer has been acted on, and a
       // modal left standing would cover the banner or stash prompt the failure

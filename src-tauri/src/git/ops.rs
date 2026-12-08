@@ -3822,16 +3822,65 @@ pub(crate) async fn git_merge_core(
     // stderr empty — the combined text is what keeps that report in the error.
     let out = run_git_raw_index_retry(&repo_path, &args, DEFAULT_TIMEOUT).await?;
     if out.code != 0 {
-        return Err(classify_failure(
+        let err = classify_failure(
             &repo_path,
             "merge",
             &already_unmerged,
             out.code,
             out.full_failure_text(),
         )
+        .await;
+        // A blocked merge was refused for the unfinished operation, whatever the
+        // histories, so git's own words stay.
+        if blocked || !matches!(err, AppError::Git { .. }) {
+            return Err(err);
+        }
+        let current = crate::git::branches::current_branch_name(&repo_path)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "HEAD".to_string());
+        return Err(name_unrelated(
+            &repo_path,
+            "HEAD",
+            &rev,
+            &current,
+            &branch,
+            UnrelatedRemote::Rev(&rev),
+            err,
+        )
         .await);
     }
     Ok(())
+}
+
+/// `git_merge_preview`'s answer. A type of its own so `git_conflict_preview`'s
+/// [`MergePreview`] stays as it is: only this one carries "unrelated" and its keys.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchMergePreview {
+    /// "up-to-date" | "fast-forward" | "clean" | "conflict" | "unrelated" | "unknown".
+    pub status: String,
+    pub conflicts: Vec<String>,
+    /// The non-merge commits on HEAD, which a rebase onto an unrelated branch replays.
+    /// Sent only with "unrelated", and only when the count was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_count: Option<usize>,
+    /// Whether this clone is shallow, which can hide the shared commit. Read and sent
+    /// only with "unrelated", and only when the read answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shallow: Option<bool>,
+}
+
+impl BranchMergePreview {
+    fn status(status: &str, conflicts: Vec<String>) -> Self {
+        BranchMergePreview {
+            status: status.to_string(),
+            conflicts,
+            replay_count: None,
+            shallow: None,
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -3850,18 +3899,16 @@ pub struct MergePreview {
 /// `--name-only` landed) for a real in-memory merge, honoring `strategy`
 /// ("ours"/"theirs" → `-X`) so the prediction matches the real merge — content
 /// conflicts auto-resolve, structural ones still report as conflicts. Older git
-/// or any error degrades to "unknown" so the UI hides the preview.
+/// or any error degrades to "unknown" so the UI hides the preview. Two histories
+/// with no common commit answer "unrelated" before any merge-tree run.
 #[tauri::command]
 pub async fn git_merge_preview(
     repo_path: String,
     branch: String,
     strategy: String,
-) -> AppResult<MergePreview> {
+) -> AppResult<BranchMergePreview> {
     validate_branch_arg(&branch)?;
-    let unknown = || MergePreview {
-        status: "unknown".to_string(),
-        conflicts: Vec::new(),
-    };
+    let unknown = || BranchMergePreview::status("unknown", Vec::new());
     let branch = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
 
     let head = run_git_raw(Some(&repo_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
@@ -3869,7 +3916,7 @@ pub async fn git_merge_preview(
     if head.code != 0 || tip.code != 0 {
         return Ok(unknown());
     }
-    let head = head.stdout_lossy().trim().to_string();
+    let head_sha = head.stdout_lossy().trim().to_string();
     let tip = tip.stdout_lossy().trim().to_string();
 
     let base_out = run_git_raw(
@@ -3881,21 +3928,33 @@ pub async fn git_merge_preview(
     if base_out.code == 0 {
         let base = base_out.stdout_lossy().trim().to_string();
         if base == tip {
-            return Ok(MergePreview {
-                status: "up-to-date".to_string(),
-                conflicts: Vec::new(),
-            });
+            return Ok(BranchMergePreview::status("up-to-date", Vec::new()));
         }
-        if base == head {
-            return Ok(MergePreview {
-                status: "fast-forward".to_string(),
-                conflicts: Vec::new(),
-            });
+        if base == head_sha {
+            return Ok(BranchMergePreview::status("fast-forward", Vec::new()));
         }
     }
+    // Only git's own exit 1 says the two share no commit; a related pair pays nothing more.
+    if base_out.code == 1 {
+        let replay_count = run_git_raw(
+            Some(&repo_path),
+            &["rev-list", "--count", "--no-merges", &head_sha],
+            DEFAULT_TIMEOUT,
+        )
+        .await
+        .ok()
+        .filter(|out| out.code == 0)
+        .and_then(|out| out.stdout_lossy().trim().parse::<usize>().ok());
+        return Ok(BranchMergePreview {
+            status: "unrelated".to_string(),
+            conflicts: Vec::new(),
+            replay_count,
+            shallow: is_shallow_repository(&repo_path).await,
+        });
+    }
 
-    // Diverged (or unrelated histories) — do the merge in memory, honoring the
-    // chosen strategy so the prediction matches what the real merge will do.
+    // Diverged — do the merge in memory, honoring the chosen strategy so the
+    // prediction matches what the real merge will do.
     let mut args: Vec<&str> = vec!["merge-tree", "--write-tree", "--name-only"];
     match strategy.as_str() {
         "ours" => args.extend(["-X", "ours"]),
@@ -3905,10 +3964,7 @@ pub async fn git_merge_preview(
     args.extend(["HEAD", &branch]);
     let mt = run_git_raw(Some(&repo_path), &args, DEFAULT_TIMEOUT).await?;
     match mt.code {
-        0 => Ok(MergePreview {
-            status: "clean".to_string(),
-            conflicts: Vec::new(),
-        }),
+        0 => Ok(BranchMergePreview::status("clean", Vec::new())),
         1 => {
             // Line 1 is the merged-tree OID; the conflicted file names follow,
             // ending at the blank line before any informational messages. Empty
@@ -3925,10 +3981,7 @@ pub async fn git_merge_preview(
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty())
                 .collect();
-            Ok(MergePreview {
-                status: "conflict".to_string(),
-                conflicts,
-            })
+            Ok(BranchMergePreview::status("conflict", conflicts))
         }
         _ => Ok(unknown()),
     }
@@ -4142,6 +4195,120 @@ pub(crate) async fn classify_failure(
         paths,
         report,
     }
+}
+
+/// Where an unrelated-histories refusal's `remote` comes from.
+pub(crate) enum UnrelatedRemote<'a> {
+    /// The caller already knows it (a pinned pull's own remote).
+    Known(Option<String>),
+    /// Derived from this rev ([`remote_of_rev`]).
+    Rev(&'a str),
+    /// Derived from this local branch name's [`branch_first_rev`](crate::git::branches::branch_first_rev).
+    Branch(&'a str),
+}
+
+/// What [`unrelated_verdict`] found beside git's "no common commit".
+pub(crate) struct UnrelatedVerdict {
+    pub remote: Option<String>,
+    pub shallow: bool,
+}
+
+/// Whether `ours` and `theirs` share no commit, read in `dir`: `Some` only when
+/// `merge-base` itself answered exit 1. Every other outcome (a found base, exit 128, a
+/// runner error) is `None`, so a refusal is renamed only on git's own verdict and never
+/// on doubt. The shallow and remote reads run only after that verdict, so the many
+/// related failures pay for one `merge-base` alone.
+pub(crate) async fn unrelated_verdict(
+    dir: &str,
+    ours: &str,
+    theirs: &str,
+    remote: UnrelatedRemote<'_>,
+) -> Option<UnrelatedVerdict> {
+    let out = run_git_raw(Some(dir), &["merge-base", ours, theirs], DEFAULT_TIMEOUT)
+        .await
+        .ok()?;
+    if out.code != 1 {
+        return None;
+    }
+    let shallow = is_shallow_repository(dir).await.unwrap_or(false);
+    let remote = match remote {
+        UnrelatedRemote::Known(remote) => remote,
+        UnrelatedRemote::Rev(rev) => remote_of_rev(dir, rev).await,
+        UnrelatedRemote::Branch(name) => {
+            let rev = crate::git::branches::branch_first_rev(dir, name).await;
+            remote_of_rev(dir, &rev).await
+        }
+    };
+    Some(UnrelatedVerdict { remote, shallow })
+}
+
+/// Renames a merge-family refusal git raised for two unrelated histories into
+/// [`AppError::UnrelatedHistories`], keeping git's report as `stderr`; every other
+/// error passes through unchanged. `ours` / `theirs` are rev positions: `HEAD`, a full
+/// ref, a sha or a `branch_first_rev` result, never a bare branch name. Callers skip it
+/// when an unfinished operation blocked the merge, which git refuses for first.
+pub(crate) async fn name_unrelated(
+    repo: &str,
+    ours: &str,
+    theirs: &str,
+    branch: &str,
+    other: &str,
+    remote: UnrelatedRemote<'_>,
+    err: AppError,
+) -> AppError {
+    let AppError::Git { stderr, .. } = &err else {
+        return err;
+    };
+    match unrelated_verdict(repo, ours, theirs, remote).await {
+        Some(verdict) => AppError::UnrelatedHistories {
+            branch: branch.to_string(),
+            other: other.to_string(),
+            remote: verdict.remote,
+            shallow: verdict.shallow,
+            stderr: stderr.clone(),
+        },
+        None => err,
+    }
+}
+
+/// `rev-parse --is-shallow-repository` from a run that exited 0, or `None` when the
+/// read failed.
+pub(crate) async fn is_shallow_repository(dir: &str) -> Option<bool> {
+    let out = run_git_raw(
+        Some(dir),
+        &["rev-parse", "--is-shallow-repository"],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    (out.code == 0).then(|| out.stdout_lossy().trim() == "true")
+}
+
+/// The remote whose tracking ref `rev` names, or `None` for anything else (a local
+/// branch, a sha) and on any failed read. A remote name may contain `/`, so the ref is
+/// never split at its first slash: the LONGEST configured remote whose `name/`
+/// prefixes the rest of the ref wins.
+pub(crate) async fn remote_of_rev(dir: &str, rev: &str) -> Option<String> {
+    let out = run_git_raw(
+        Some(dir),
+        &["rev-parse", "--symbolic-full-name", rev],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()
+    .filter(|out| out.code == 0)?;
+    let full = out.stdout_lossy();
+    let rest = full.lines().next()?.trim().strip_prefix("refs/remotes/")?;
+    let remotes = crate::git::remote::git_remotes(dir.to_string())
+        .await
+        .ok()?;
+    remotes
+        .into_iter()
+        .filter(|name| {
+            rest.strip_prefix(name.as_str())
+                .is_some_and(|tail| tail.starts_with('/'))
+        })
+        .max_by_key(String::len)
 }
 
 /// A short, stable hash of a repo key, kept in sync BY HAND with
@@ -20181,6 +20348,258 @@ mod tests {
             conflict.conflicts.iter().any(|f| f.contains("a.txt")),
             "{:?}",
             conflict.conflicts
+        );
+    }
+
+    // --- Two histories with no common commit. ---
+
+    /// `setup_repo` plus an orphan branch `alien` that shares no commit with HEAD.
+    async fn unrelated_repo(marker: &str) -> (tempfile::TempDir, String, String) {
+        let (dir, repo) = setup_repo(marker).await;
+        let main = head_branch(&repo).await;
+        git(&repo, &["switch", "-q", "--orphan", "alien"]).await;
+        commit_file(&repo, dir.path(), "alien.txt", "alien\n", "alien root").await;
+        git(&repo, &["switch", "-q", &main]).await;
+        (dir, repo, main)
+    }
+
+    async fn merge(repo: &str, branch: &str, squash: bool, no_ff: bool) -> AppResult<()> {
+        git_merge_core(
+            &AppState::default(),
+            repo.to_string(),
+            branch.to_string(),
+            squash,
+            no_ff,
+            "none".into(),
+        )
+        .await
+    }
+
+    /// Every merge form names the pair and leaves HEAD, the index and the branch where
+    /// they were; `remote` names the remote of a tracking ref by the longest configured
+    /// name, since a remote name may contain a slash.
+    #[tokio::test]
+    async fn a_merge_of_an_unrelated_branch_names_both_branches() {
+        let (_dir, repo, main) = unrelated_repo("unrelated-merge").await;
+        let alien = rev(&repo, "refs/heads/alien").await;
+        git(&repo, &["update-ref", "refs/remotes/origin/x", &alien]).await;
+        git(&repo, &["update-ref", "refs/remotes/team/eu/x", &alien]).await;
+        git(&repo, &["remote", "add", "origin", "../nowhere-origin"]).await;
+        git(&repo, &["remote", "add", "team", "../nowhere-team"]).await;
+        // `git remote add` refuses a name nested under an existing one; config does not.
+        git(&repo, &["config", "remote.team/eu.url", "../nowhere-eu"]).await;
+        let head = rev(&repo, "HEAD").await;
+        let main_ref = git(&repo, &["symbolic-ref", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+
+        let cases = [
+            ("alien", false, false, None),
+            ("alien", true, false, None),
+            ("alien", false, true, None),
+            ("origin/x", false, false, Some("origin")),
+            ("team/eu/x", false, false, Some("team/eu")),
+        ];
+        for (branch, squash, no_ff, want_remote) in cases {
+            let err = merge(&repo, branch, squash, no_ff).await.unwrap_err();
+            let AppError::UnrelatedHistories {
+                branch: ours,
+                other,
+                remote,
+                shallow,
+                stderr,
+            } = &err
+            else {
+                panic!("{branch} squash={squash} no_ff={no_ff}: got {err:?}");
+            };
+            assert_eq!(ours, &main);
+            assert_eq!(other, branch);
+            assert_eq!(remote.as_deref(), want_remote, "{branch}");
+            assert!(!shallow);
+            assert!(
+                stderr.contains("refusing to merge unrelated histories"),
+                "{stderr}"
+            );
+            assert_eq!(rev(&repo, "HEAD").await, head);
+            assert_eq!(rev(&repo, &main_ref).await, head);
+            assert!(git(&repo, &["status", "--porcelain"])
+                .await
+                .trim()
+                .is_empty());
+        }
+
+        // A detached HEAD has no branch name to give.
+        git(&repo, &["switch", "-q", "--detach"]).await;
+        let err = merge(&repo, "alien", false, false).await.unwrap_err();
+        let AppError::UnrelatedHistories { branch, .. } = &err else {
+            panic!("got {err:?}");
+        };
+        assert_eq!(branch, "HEAD");
+    }
+
+    /// Only git's own "no common commit" renames a refusal: a conflict stays a
+    /// conflict, a dirty-tree refusal and a name that resolves to nothing (merge-base
+    /// exit 128) keep git's report, and an unfinished merge keeps git's own refusal
+    /// even against an unrelated branch.
+    #[tokio::test]
+    async fn only_an_unrelated_pair_renames_a_merge_refusal() {
+        let (dir, repo, main) = unrelated_repo("unrelated-controls").await;
+        git(&repo, &["switch", "-qc", "feat"]).await;
+        commit_file(&repo, dir.path(), "a.txt", "feat\n", "feat edit").await;
+        git(&repo, &["switch", "-q", &main]).await;
+
+        std::fs::write(dir.path().join("a.txt"), "dirty\n").unwrap();
+        let err = merge(&repo, "feat", false, false).await.unwrap_err();
+        assert!(matches!(err, AppError::Git { .. }), "dirty tree: {err:?}");
+        git(&repo, &["checkout", "--", "a.txt"]).await;
+
+        let err = merge(&repo, "nosuch", false, false).await.unwrap_err();
+        assert!(matches!(err, AppError::Git { .. }), "unresolvable: {err:?}");
+
+        commit_file(&repo, dir.path(), "a.txt", "main\n", "main edit").await;
+        let err = merge(&repo, "feat", false, false).await.unwrap_err();
+        assert!(
+            matches!(err, AppError::Conflict { .. }),
+            "conflict: {err:?}"
+        );
+        assert!(op_state(&repo).await.unwrap().merging);
+        let err = merge(&repo, "alien", false, false).await.unwrap_err();
+        let AppError::Git { stderr, .. } = &err else {
+            panic!("mid-merge: {err:?}");
+        };
+        assert!(!stderr.contains("unrelated"), "{stderr}");
+    }
+
+    /// The preview names an unrelated pair under every strategy, with the non-merge
+    /// commits on HEAD as the replay count; every other status serializes exactly as
+    /// before, with neither optional key.
+    #[tokio::test]
+    async fn merge_preview_names_an_unrelated_pair() {
+        let (dir, repo, main) = unrelated_repo("unrelated-preview").await;
+        git(&repo, &["switch", "-qc", "side"]).await;
+        commit_file(&repo, dir.path(), "side.txt", "s\n", "side").await;
+        git(&repo, &["switch", "-q", &main]).await;
+        commit_file(&repo, dir.path(), "main.txt", "m\n", "main").await;
+        git(
+            &repo,
+            &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+        )
+        .await;
+
+        for strategy in ["none", "ours", "theirs"] {
+            let preview = git_merge_preview(repo.clone(), "alien".into(), strategy.into())
+                .await
+                .unwrap();
+            assert_eq!(preview.status, "unrelated", "{strategy}");
+            assert_eq!(
+                preview.replay_count,
+                Some(3),
+                "base, side and main; no merge"
+            );
+            assert_eq!(preview.shallow, Some(false));
+            assert_eq!(
+                serde_json::to_string(&preview).unwrap(),
+                r#"{"status":"unrelated","conflicts":[],"replayCount":3,"shallow":false}"#
+            );
+        }
+        let related = git_merge_preview(repo.clone(), "side".into(), "none".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_string(&related).unwrap(),
+            r#"{"status":"up-to-date","conflicts":[]}"#
+        );
+    }
+
+    /// The three wire shapes the picker reads, byte for byte.
+    #[test]
+    fn branch_merge_preview_wire_shapes_are_pinned() {
+        let unrelated = |shallow| BranchMergePreview {
+            status: "unrelated".to_string(),
+            conflicts: Vec::new(),
+            replay_count: Some(12),
+            shallow: Some(shallow),
+        };
+        assert_eq!(
+            serde_json::to_string(&unrelated(true)).unwrap(),
+            r#"{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&unrelated(false)).unwrap(),
+            r#"{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":false}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&BranchMergePreview::status("clean", Vec::new())).unwrap(),
+            r#"{"status":"clean","conflicts":[]}"#
+        );
+    }
+
+    /// A shallow clone whose shared commit lies past its boundary reads as unrelated;
+    /// the refusal and the preview both say the clone is shallow, and a related pair
+    /// in the same clone carries no `shallow` key at all.
+    #[tokio::test]
+    async fn a_shallow_clone_hiding_the_shared_commit_says_so() {
+        let (dir, repo, main) = unrelated_repo("unrelated-shallow").await;
+        git(&repo, &["switch", "-qc", "side"]).await;
+        commit_file(&repo, dir.path(), "side.txt", "s\n", "side").await;
+        git(&repo, &["switch", "-q", &main]).await;
+        commit_file(&repo, dir.path(), "m1.txt", "1\n", "m1").await;
+        commit_file(&repo, dir.path(), "m2.txt", "2\n", "m2").await;
+
+        let base = tempfile::Builder::new()
+            .prefix("gd-rewrite-shallow-clone-")
+            .tempdir()
+            .unwrap();
+        let base_s = base.path().to_string_lossy().into_owned();
+        // A plain-path clone ignores --depth; the file:// URL is what makes it shallow.
+        let url = format!("file://{}", repo.replace('\\', "/"));
+        git(
+            &base_s,
+            &["clone", "-q", "--depth", "1", "-b", &main, &url, "sh"],
+        )
+        .await;
+        let clone = base.path().join("sh").to_string_lossy().into_owned();
+        git(
+            &clone,
+            &[
+                "fetch",
+                "-q",
+                "--depth",
+                "1",
+                "origin",
+                "+refs/heads/side:refs/remotes/origin/side",
+            ],
+        )
+        .await;
+
+        let preview = git_merge_preview(clone.clone(), "origin/side".into(), "none".into())
+            .await
+            .unwrap();
+        assert_eq!(preview.status, "unrelated");
+        assert_eq!(preview.shallow, Some(true));
+        assert_eq!(preview.replay_count, Some(1));
+
+        let err = merge(&clone, "origin/side", false, false)
+            .await
+            .unwrap_err();
+        let AppError::UnrelatedHistories {
+            shallow, remote, ..
+        } = &err
+        else {
+            panic!("got {err:?}");
+        };
+        assert!(shallow);
+        assert_eq!(remote.as_deref(), Some("origin"));
+
+        let related = git_merge_preview(clone, format!("origin/{main}"), "none".into())
+            .await
+            .unwrap();
+        assert_eq!(related.status, "up-to-date");
+        assert_eq!(related.shallow, None);
+        assert_eq!(
+            serde_json::to_string(&related).unwrap(),
+            r#"{"status":"up-to-date","conflicts":[]}"#
         );
     }
 

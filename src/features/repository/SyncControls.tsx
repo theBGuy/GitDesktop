@@ -207,7 +207,15 @@ export function SyncControls({ repoPath }: { repoPath: string }) {
   const recovery = useStashReapplyRecovery(repoPath);
   // Shares that recovery: a decided re-run can still hit a dirty tree, and one
   // stash prompt on this surface is the whole point of handing it down.
-  const pullDropGuard = usePullDropGuard(repoPath, recovery);
+  // The Pull options menu, controlled so a prompt asked from one of its items
+  // waits for its close (and focus return) to settle first.
+  const [pullMenuOpen, setPullMenuOpen] = useState(false);
+  const pullMenuClose = useCloseSettled(pullMenuOpen);
+  const pullDropGuard = usePullDropGuard(
+    repoPath,
+    recovery,
+    pullMenuClose.waitClosed,
+  );
   // Read only from async continuations, never in render.
   const mounted = useRef(false);
   useLayoutEffect(() => {
@@ -1659,7 +1667,11 @@ export function SyncControls({ repoPath }: { repoPath: string }) {
             </span>
           )}
         </DisabledReasonButton>
-        <DropdownMenu>
+        <DropdownMenu
+          open={pullMenuOpen}
+          onOpenChange={(o) => setPullMenuOpen(o)}
+          onOpenChangeComplete={pullMenuClose.onOpenChangeComplete}
+        >
           <DropdownMenuTrigger
             render={
               <DisabledReasonButton

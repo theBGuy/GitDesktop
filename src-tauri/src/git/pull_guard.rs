@@ -58,6 +58,34 @@ pub struct WouldDrop {
     pub commits: Vec<DroppedCommit>,
 }
 
+/// What a rebase pull onto an upstream with no shared history and no fork point would
+/// do, carried by [`AppError::PullRebaseWouldReplay`]. A confirmed replay hands
+/// `new_tip` (as both bases) and `branch_tip` back to `git_pull_rebase_decided`, which
+/// is exactly the `rebase --onto <upstream> <upstream>` bare pull runs here. `count`
+/// is every non-merge commit on the branch, so it can exceed what git then replays
+/// (patch twins are skipped): the safe direction for a confirm.
+#[derive(Debug)]
+pub struct WouldReplay {
+    pub message: String,
+    pub branch: String,
+    pub upstream: String,
+    /// The upstream remote's fetch URL with any login masked; `None` for a local-branch
+    /// upstream or a URL that could not be read.
+    pub remote_url: Option<String>,
+    pub branch_tip: String,
+    pub new_tip: String,
+    pub count: usize,
+}
+
+/// Human summary carried by [`AppError::PullRebaseWouldReplay`]'s `message`, and so by
+/// every non-presenting reader (MCP, which has no way to confirm the replay).
+pub(crate) fn would_replay_message(count: usize, upstream: &str, branch: &str) -> String {
+    let noun = if count == 1 { "commit" } else { "commits" };
+    format!(
+        "Pulling with rebase would replay {count} local {noun} onto {upstream}, which shares no history with {branch}."
+    )
+}
+
 /// Marker the frontend keys its stale-decision toast off: the branch moved between
 /// the probe and the answer, so every SHA the decision pins describes a state that
 /// no longer exists.
@@ -451,6 +479,87 @@ async fn run_merge_base(repo: &str, args: &[&str]) -> Option<String> {
         .filter(|sha| !sha.is_empty())
 }
 
+/// `git merge-base` with git's own "none" kept apart from a read that failed.
+enum MergeBase {
+    Found(String),
+    /// Exit 1: git answered that there is no such commit.
+    Absent,
+    /// Any other outcome, which proves nothing either way.
+    Unknown,
+}
+
+async fn merge_base_verdict(repo: &str, args: &[&str]) -> MergeBase {
+    let mut argv = vec!["merge-base"];
+    argv.extend_from_slice(args);
+    let Ok(out) = run_git_raw(Some(repo), &argv, DEFAULT_TIMEOUT).await else {
+        return MergeBase::Unknown;
+    };
+    match out.code {
+        0 => match out.stdout_lossy().trim() {
+            "" => MergeBase::Unknown,
+            sha => MergeBase::Found(sha.to_string()),
+        },
+        1 => MergeBase::Absent,
+        _ => MergeBase::Unknown,
+    }
+}
+
+/// The no-merge-base arm of [`probe`]. With a fork point the upstream was rewritten
+/// and bare pull replays only the local work, so the guard stands down as before.
+/// With none, bare pull rebases with the upstream itself as the base and so replays
+/// every commit on the branch onto an unrelated history: that refuses, naming the
+/// count, before anything the user owns is touched. Any read that answers neither
+/// way stands down, as the rest of the guard does on doubt.
+async fn replay_refusal(
+    repo: &str,
+    target: &PullTarget,
+    branch_tip: String,
+    new_tip: String,
+) -> AppResult<Option<PullPlan>> {
+    match merge_base_verdict(repo, &["--fork-point", &target.upstream_ref, "HEAD"]).await {
+        MergeBase::Absent => {}
+        MergeBase::Found(_) | MergeBase::Unknown => return Ok(None),
+    }
+    // Every non-merge commit is a candidate with nothing shared; the replay-exact
+    // `--cherry-pick` walk would patch-id both whole histories.
+    let counted = run_git_raw(
+        Some(repo),
+        &["rev-list", "--count", "--no-merges", &branch_tip],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()
+    .filter(|out| out.code == 0)
+    .and_then(|out| out.stdout_lossy().trim().parse::<usize>().ok());
+    let Some(count) = counted else {
+        return Err(AppError::Command(
+            "Couldn't count the commits a rebase would replay — pull again.".to_string(),
+        ));
+    };
+    if count == 0 {
+        return Ok(None);
+    }
+    ensure_branch_current(repo, &target.branch).await?;
+    let remote_url = if target.remote == "." {
+        None
+    } else {
+        crate::git::remote::git_remote_url(repo.to_string(), target.remote.clone())
+            .await
+            .ok()
+            .filter(|url| !url.is_empty())
+            .map(|url| crate::git::remote::redact_url_userinfo(&url))
+    };
+    Err(AppError::PullRebaseWouldReplay(Box::new(WouldReplay {
+        message: would_replay_message(count, &target.upstream, &target.branch),
+        branch: target.branch.clone(),
+        upstream: target.upstream.clone(),
+        remote_url,
+        branch_tip,
+        new_tip,
+        count,
+    })))
+}
+
 /// The commits in `merge_base..fork_point` — reachable from the fork point the
 /// upstream's reflog still remembers, but no longer from the upstream itself.
 ///
@@ -518,9 +627,10 @@ fn parse_dropped(stdout: &str) -> Vec<DroppedCommit> {
 /// owns — no stash, no ref of theirs — so a would-drop refusal leaves the tree
 /// exactly as it found it. `None` stands the guard down: the branch was switched
 /// since `resolve` saw it, the remote's fetch refspec writes outside `refs/remotes/`,
-/// HEAD or the upstream ref fails to rev-parse, or there is no merge base or no
-/// fork point to decide anything from. A switch DURING the fetch is the one currency
-/// failure that errors instead — see the two-read paragraph below.
+/// HEAD or the upstream ref fails to rev-parse, or there is no fork point to decide
+/// anything from. A switch DURING the fetch errors instead — see the two-read
+/// paragraph below — and so does an upstream sharing no commit with the branch and
+/// holding no fork point, which [`replay_refusal`] names.
 ///
 /// The fetch PRUNES, which the stand-down below depends on: without it, an
 /// upstream branch deleted on the forge leaves its tracking ref behind, every
@@ -619,8 +729,11 @@ pub(crate) async fn probe(
     ) else {
         return Ok(None);
     };
-    let Some(merge_base) = run_merge_base(repo, &["HEAD", &target.upstream_ref]).await else {
-        return Ok(None);
+    // Only git's own exit 1 means "no common commit"; any other failed read stands down.
+    let merge_base = match merge_base_verdict(repo, &["HEAD", &target.upstream_ref]).await {
+        MergeBase::Found(sha) => sha,
+        MergeBase::Absent => return replay_refusal(repo, target, branch_tip, new_tip).await,
+        MergeBase::Unknown => return Ok(None),
     };
     // No fork point, no hazard: the vaporize needs a fork-point verdict to happen
     // at all. Standing down leaves bare pull to pick its own base rather than
@@ -966,12 +1079,31 @@ pub(crate) async fn merge_pinned(state: &AppState, repo: &str, plain: &PlainPull
     let already_unmerged = crate::git::ops::unmerged_paths(repo).await;
     let out = run_pinned_merge(repo, &argv).await?;
     if out.code != 0 {
-        return Err(crate::git::ops::classify_failure(
+        let err = crate::git::ops::classify_failure(
             repo,
             "merge",
             &already_unmerged,
             out.code,
             out.full_failure_text(),
+        )
+        .await;
+        // An unfinished operation is what git refused for, whatever the histories; a
+        // check that can't answer leaves git's own report. The verdict is about the
+        // PINNED tip the merge ran on, never a re-read the auto-fetch may have moved.
+        if ignored_guard::merge_is_blocked(repo, &already_unmerged)
+            .await
+            .unwrap_or(true)
+        {
+            return Err(err);
+        }
+        return Err(crate::git::ops::name_unrelated(
+            repo,
+            "HEAD",
+            &plain.pinned.new_tip,
+            &plain.target.branch,
+            &plain.target.upstream,
+            crate::git::ops::UnrelatedRemote::Known(Some(plain.target.remote.clone())),
+            err,
         )
         .await);
     }
@@ -2651,6 +2783,47 @@ mod tests {
             probe(&state, &clone, &target, &[]).await.unwrap().is_none(),
             "a plan for a branch that is no longer HEAD must never be built"
         );
+    }
+
+    /// Histories that share a commit but leave no fork point (reflog off and expired)
+    /// stand the guard down as before: only a missing merge base reaches the
+    /// would-replay refusal.
+    #[tokio::test]
+    async fn probe_stands_down_on_related_histories_with_no_fork_point() {
+        let (dir, clone, _work, _tip) = behind_fixture("probe-related-no-fork-point").await;
+        std::fs::write(dir.path().join("clone").join("l.txt"), "l\n").unwrap();
+        git(&clone, &["add", "-A"]).await;
+        git(&clone, &["commit", "-qm", "local"]).await;
+        git(&clone, &["config", "core.logAllRefUpdates", "false"]).await;
+        git(&clone, &["reflog", "expire", "--expire=now", "--all"]).await;
+        let state = AppState::default();
+        let target = resolve(&clone)
+            .await
+            .unwrap()
+            .expect("the fixture tracks a real remote branch");
+
+        match probe(&state, &clone, &target, &[]).await {
+            Ok(None) => {}
+            Ok(Some(_)) => panic!("a plan was built with no fork point"),
+            Err(err) => panic!("expected a stand-down, got {err:?}"),
+        }
+
+        let base = run_git_raw(
+            Some(&clone),
+            &["merge-base", "HEAD", &target.upstream_ref],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(base.code, 0, "the histories share a commit");
+        let fork = run_git_raw(
+            Some(&clone),
+            &["merge-base", "--fork-point", &target.upstream_ref, "HEAD"],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fork.code, 1, "and the reflog holds no fork point");
     }
 
     /// The same switch landing DURING the fetch, which is the long window — the

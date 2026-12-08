@@ -38,6 +38,23 @@ export type AppError =
    *  exclusively through `isPullWouldDrop`, which narrows to `PullWouldDrop`
    *  (lib/git/api/sync.ts) — declaring it twice would let the two shapes drift. */
   | { kind: "pullRebaseWouldDrop"; message: string }
+  /** A rebase pull refused because the upstream shares no history with the
+   *  branch and replaying would move every local commit onto it. Like the
+   *  member above, its payload is read only through `isPullWouldReplay`, which
+   *  narrows to `PullWouldReplay` (lib/git/api/sync.ts). */
+  | { kind: "pullRebaseWouldReplay"; message: string }
+  /** A merge, pull or branch update refused because the two histories share no
+   *  commit. `remote` names the remote `other` lives on (null for a local
+   *  branch); `shallow` is whether the repository is a shallow clone. */
+  | {
+      kind: "unrelatedHistories";
+      message: string;
+      branch: string;
+      other: string;
+      remote: string | null;
+      shallow: boolean;
+      stderr: string;
+    }
   /** A bounded wait for one of a repo's locks expired. `holder` names what was
    *  running in the user's terms ("a worktree removal"), never the lock itself;
    *  `message` is already the complete sentence a toast shows. */

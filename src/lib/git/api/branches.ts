@@ -2,8 +2,8 @@ import { invoke } from "@/lib/tauri/invoke";
 import type {
   Branch,
   BranchDivergence,
+  BranchMergePreview,
   BranchRewriteStatus,
-  MergePreview,
   RemoteBranch,
   RemoteBranchPulls,
   RemoteRenameCheck,
@@ -183,7 +183,12 @@ export const gitMergePreview = (
   repoPath: string,
   branch: string,
   strategy: MergeConflictStrategy,
-) => invoke<MergePreview>("git_merge_preview", { repoPath, branch, strategy });
+) =>
+  invoke<BranchMergePreview>("git_merge_preview", {
+    repoPath,
+    branch,
+    strategy,
+  });
 
 export const gitRebase = (repoPath: string, branch: string) =>
   invoke<void>("git_rebase", { repoPath, branch });

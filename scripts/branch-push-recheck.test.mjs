@@ -296,6 +296,23 @@ const PINS = [
     mutate: ["refuseWhileBranchPushes("],
   },
   {
+    name: "pull-replay confirm",
+    file: `${R}usePullDropGuard.tsx`,
+    anchor:
+      "async function askReplay(refusal: PullWouldReplay, repo: string) {",
+    seq: [
+      "toast.info(PROMOTION_BLOCKS_CHECKOUT);",
+      "repoKeys.branches(repoPath)",
+      "b.isCurrent",
+      "refuseWhileBranchPushes(queryClient, repoPath, branch, currentName)",
+      'setRunning("keep");',
+      "await runDecided(",
+    ],
+    mutate: [
+      "refuseWhileBranchPushes(queryClient, repoPath, branch, currentName)",
+    ],
+  },
+  {
     name: "stash-reapply rerun",
     file: `${R}useStashReapplyRecovery.tsx`,
     anchor: "async function runRecovery(req: StashReapplyRequest) {",

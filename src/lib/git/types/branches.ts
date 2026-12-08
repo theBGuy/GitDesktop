@@ -155,6 +155,18 @@ export interface MergePreview {
   conflicts: string[];
 }
 
+/** `git_merge_preview`'s answer for the branch picker: `MergePreview`'s statuses
+ *  plus "unrelated" (no commit in common with HEAD). `replayCount` (the
+ *  non-merge commits on HEAD) is sent only with "unrelated"; `shallow` only with
+ *  "unrelated" and only when its read answered, so readers test
+ *  `shallow === true` and an absent key reads as not shallow. */
+export interface BranchMergePreview {
+  status: MergePreview["status"] | "unrelated";
+  conflicts: string[];
+  replayCount?: number;
+  shallow?: boolean;
+}
+
 export interface BranchComparison {
   /** On `compare` but not `base` — what a PR would introduce. */
   ahead: CommitSummary[];

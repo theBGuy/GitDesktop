@@ -50,12 +50,13 @@ pub(crate) async fn git_pull_core(
     let wt = state.working_tree_lock(&repo_path).await;
     let _wt_guard = acquire_repo_lock(&wt, LOCK_WAIT_TIMEOUT, "a pull").await?;
     let already_unmerged = crate::git::ops::unmerged_paths(&repo_path).await;
-    // Commits the pull's own transfer brings are not checked.
-    if mode != "rebase"
+    // Commits the pull's own transfer brings are not checked. The same verdict gates
+    // the refusal's naming below: a blocked merge is refused for the unfinished operation.
+    let merge_unblocked = mode != "rebase"
         && !ignored_guard::merge_is_blocked(&repo_path, &already_unmerged)
             .await
-            .map_err(|e| ignored_guard::check_failed("Pull", e))?
-    {
+            .map_err(|e| ignored_guard::check_failed("Pull", e))?;
+    if merge_unblocked {
         if let Some(target) = ignored_guard::upstream_commit(&repo_path).await? {
             if ignored_guard::pull_can_merge(&repo_path, &target, mode != "merge").await? {
                 let paths = ignored_files_in_the_way(&repo_path, &target, WORKTREE_OP_TIMEOUT)
@@ -75,13 +76,85 @@ pub(crate) async fn git_pull_core(
         // relabeled here rather than re-running git.
         return Err(match err {
             AppError::Git { code, stderr } => {
-                crate::git::ops::classify_failure(&repo_path, op, &already_unmerged, code, stderr)
-                    .await
+                let err = crate::git::ops::classify_failure(
+                    &repo_path,
+                    op,
+                    &already_unmerged,
+                    code,
+                    stderr,
+                )
+                .await;
+                if merge_unblocked {
+                    name_fallthrough_refusal(&repo_path, mode != "merge", err).await
+                } else {
+                    err
+                }
             }
             other => other,
         });
     }
     Ok(())
+}
+
+/// git's refusal of a `--no-rebase` merge with no common commit. The runner pins
+/// `LC_ALL=C`, so the text is git's untranslated one (measured, git 2.51.1).
+const UNRELATED_MERGE_REFUSAL: &str = "refusing to merge unrelated histories";
+/// git's refusal of an `--ff-only` pull that cannot fast-forward; same pin as above.
+const FF_ONLY_REFUSAL: &str = "Not possible to fast-forward";
+
+/// Names a bare non-rebase pull's unrelated-histories refusal. Bare pull runs its own
+/// fetch, so there is no pinned tip: the verdict reads the upstream git resolves now.
+/// Only git's own merge-phase refusal is renamed: a failed fetch (a wrong URL fixed to
+/// one that can't be read) leaves the OLD tracking ref, which may well be unrelated.
+/// No branch or no upstream leaves git's own report. The split path is named in
+/// `pull_guard::merge_pinned` against the tip it pinned.
+async fn name_fallthrough_refusal(repo: &str, ff_only: bool, err: AppError) -> AppError {
+    let marker = if ff_only {
+        FF_ONLY_REFUSAL
+    } else {
+        UNRELATED_MERGE_REFUSAL
+    };
+    if !matches!(&err, AppError::Git { stderr, .. } if stderr.contains(marker)) {
+        return err;
+    }
+    let Ok(Some(branch)) = crate::git::branches::current_branch_name(repo).await else {
+        return err;
+    };
+    // The full ref, never `--abbrev-ref`, which disambiguates against a same-named tag.
+    let upstream_ref = match crate::git::runner::run_git_raw(
+        Some(repo),
+        &["rev-parse", "--symbolic-full-name", "HEAD@{upstream}"],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    {
+        Ok(out) if out.code == 0 => out
+            .stdout_lossy()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        _ => return err,
+    };
+    if !upstream_ref.starts_with("refs/") {
+        return err;
+    }
+    let upstream = upstream_ref
+        .strip_prefix("refs/remotes/")
+        .or_else(|| upstream_ref.strip_prefix("refs/heads/"))
+        .unwrap_or(&upstream_ref)
+        .to_string();
+    crate::git::ops::name_unrelated(
+        repo,
+        "HEAD",
+        &upstream_ref,
+        &branch,
+        &upstream,
+        crate::git::ops::UnrelatedRemote::Rev(&upstream_ref),
+        err,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1074,6 +1147,423 @@ mod tests {
                     "incoming bytes\n"
                 );
             }
+        }
+    }
+
+    // --- Two histories with no common commit. ---
+
+    /// A repository with `local` commits on `main` (plus a merge of one side commit
+    /// when `with_merge`) tracking an origin whose `main` shares no history with it and
+    /// was never an ancestor of HEAD, so the tracking reflog holds no fork point: the
+    /// wrong-remote shape. Returns the guard, origin's writer repo and the repository.
+    async fn wrong_remote_clone(
+        tag: &str,
+        local: usize,
+        with_merge: bool,
+    ) -> (tempfile::TempDir, String, String) {
+        let (guard, base, _origin_s, url) = seeded_origin(tag).await;
+        let work_s = base.join("work").to_string_lossy().into_owned();
+        let mine = base.join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        let mine_s = mine.to_string_lossy().into_owned();
+        init_repo(&mine_s, "mine.txt").await;
+        run(&mine_s, &["branch", "-M", "main"]).await;
+        for i in 1..local {
+            std::fs::write(mine.join(format!("m{i}.txt")), "m\n").unwrap();
+            run(&mine_s, &["add", "-A"]).await;
+            run(&mine_s, &["commit", "-qm", &format!("mine {i}")]).await;
+        }
+        if with_merge {
+            run(&mine_s, &["switch", "-qc", "side"]).await;
+            std::fs::write(mine.join("side.txt"), "s\n").unwrap();
+            run(&mine_s, &["add", "-A"]).await;
+            run(&mine_s, &["commit", "-qm", "side"]).await;
+            run(&mine_s, &["switch", "-q", "main"]).await;
+            run(
+                &mine_s,
+                &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+            )
+            .await;
+        }
+        run(&mine_s, &["remote", "add", "origin", &url]).await;
+        run(&mine_s, &["fetch", "-q", "origin"]).await;
+        run(
+            &mine_s,
+            &["branch", "-q", "--set-upstream-to", "origin/main"],
+        )
+        .await;
+        (guard, work_s, mine_s)
+    }
+
+    /// A clone with one local commit whose origin `main` was then rewritten from the
+    /// root: two commits, the second a patch twin of the local one. Until the clone's
+    /// tracking reflog is expired, it still remembers the old tip, which is a fork point.
+    async fn rewritten_clone(tag: &str) -> (tempfile::TempDir, String, String) {
+        let (guard, base, _origin_s, url) = seeded_origin(tag).await;
+        let base_s = base.to_string_lossy().into_owned();
+        let work = base.join("work");
+        let work_s = work.to_string_lossy().into_owned();
+        run(
+            &base_s,
+            &["-c", "core.autocrlf=false", "clone", "-q", &url, "clone"],
+        )
+        .await;
+        let clone = base.join("clone");
+        let clone_s = clone.to_string_lossy().into_owned();
+        run(&clone_s, &["config", "core.autocrlf", "false"]).await;
+        run(&clone_s, &["config", "user.email", "t@t.local"]).await;
+        run(&clone_s, &["config", "user.name", "T"]).await;
+        std::fs::write(clone.join("l.txt"), "l\n").unwrap();
+        run(&clone_s, &["add", "-A"]).await;
+        run(&clone_s, &["commit", "-qm", "local"]).await;
+
+        run(&work_s, &["switch", "-q", "--orphan", "fresh"]).await;
+        std::fs::write(work.join("f.txt"), "f\n").unwrap();
+        run(&work_s, &["add", "-A"]).await;
+        run(&work_s, &["commit", "-qm", "fresh root"]).await;
+        std::fs::write(work.join("l.txt"), "l\n").unwrap();
+        run(&work_s, &["add", "-A"]).await;
+        run(&work_s, &["commit", "-qm", "twin of local"]).await;
+        run(&work_s, &["push", "-q", "-f", "origin", "fresh:main"]).await;
+        (guard, work_s, clone_s)
+    }
+
+    async fn is_ancestor(repo: &str, ancestor: &str, of: &str) -> bool {
+        crate::git::runner::run_git_raw(
+            Some(repo),
+            &["merge-base", "--is-ancestor", ancestor, of],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap()
+        .code
+            == 0
+    }
+
+    async fn assert_untouched(repo: &str, head: &str) {
+        assert_eq!(head_of(repo, "HEAD").await, head, "HEAD stays put");
+        assert!(
+            run(repo, &["status", "--porcelain"])
+                .await
+                .trim()
+                .is_empty(),
+            "the index and working tree are untouched"
+        );
+        assert!(run(repo, &["stash", "list"]).await.trim().is_empty());
+        let state = crate::git::ops::op_state(repo).await.unwrap();
+        assert!(!state.rebasing && !state.merging);
+    }
+
+    /// Bare `git pull --rebase` onto an upstream with no shared commit and no fork point
+    /// replays every local commit onto it. The guard stops first and names the count
+    /// (merges not counted), the upstream, its URL and the SHAs a confirm pins.
+    #[tokio::test]
+    async fn a_rebase_pull_onto_an_unrelated_upstream_refuses_before_replaying() {
+        for (local, with_merge) in [(1usize, false), (3, true)] {
+            let (_guard, _work, mine) =
+                wrong_remote_clone(&format!("replay-{local}"), local, with_merge).await;
+            let head = head_of(&mine, "HEAD").await;
+            let state = AppState::default();
+            let err = git_pull_core(&state, mine.clone(), "rebase".into())
+                .await
+                .expect_err("an unrelated, fork-point-less upstream must refuse");
+            let AppError::PullRebaseWouldReplay(replay) = &err else {
+                panic!("expected a would-replay refusal, got {err:?}");
+            };
+            let non_merge: usize = run(&mine, &["rev-list", "--count", "--no-merges", "HEAD"])
+                .await
+                .trim()
+                .parse()
+                .unwrap();
+            let expected = if with_merge { local + 1 } else { local };
+            assert_eq!(replay.count, expected);
+            assert_eq!(replay.count, non_merge, "the merge commit is not counted");
+            assert_eq!(replay.branch, "main");
+            assert_eq!(replay.upstream, "origin/main");
+            assert_eq!(replay.branch_tip, head);
+            assert_eq!(
+                replay.new_tip,
+                head_of(&mine, "refs/remotes/origin/main").await
+            );
+            assert_eq!(
+                replay.remote_url.as_deref(),
+                Some(run(&mine, &["remote", "get-url", "origin"]).await.trim())
+            );
+            assert_eq!(
+                replay.message,
+                crate::git::pull_guard::would_replay_message(expected, "origin/main", "main")
+            );
+            assert_untouched(&mine, &head).await;
+        }
+    }
+
+    /// The autostash core reaches the same refusal before it stashes anything.
+    #[tokio::test]
+    async fn an_autostash_rebase_pull_onto_an_unrelated_upstream_stashes_nothing() {
+        let (_guard, _work, mine) = wrong_remote_clone("replay-autostash", 2, false).await;
+        std::fs::write(std::path::Path::new(&mine).join("mine.txt"), "dirty\n").unwrap();
+        let state = AppState::default();
+        let err =
+            crate::git::autostash::git_pull_autostash_core(&state, mine.clone(), "rebase".into())
+                .await
+                .expect_err("the refusal comes before the stash");
+        assert!(matches!(err, AppError::PullRebaseWouldReplay(_)), "{err:?}");
+        assert!(run(&mine, &["stash", "list"]).await.trim().is_empty());
+        assert!(run(&mine, &["status", "--porcelain"])
+            .await
+            .contains("mine.txt"));
+    }
+
+    /// A local-branch upstream has no remote, so no URL.
+    #[tokio::test]
+    async fn a_rebase_pull_onto_an_unrelated_local_branch_names_no_url() {
+        let (_guard, base) = temp_base("replay-local");
+        let repo_s = base.join("repo").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&repo_s).unwrap();
+        init_repo(&repo_s, "a.txt").await;
+        run(&repo_s, &["branch", "-M", "main"]).await;
+        run(&repo_s, &["switch", "-q", "--orphan", "other"]).await;
+        std::fs::write(std::path::Path::new(&repo_s).join("o.txt"), "o\n").unwrap();
+        run(&repo_s, &["add", "-A"]).await;
+        run(&repo_s, &["commit", "-qm", "other root"]).await;
+        run(&repo_s, &["switch", "-q", "main"]).await;
+        run(&repo_s, &["branch", "-q", "--set-upstream-to", "other"]).await;
+
+        let state = AppState::default();
+        let err = git_pull_core(&state, repo_s.clone(), "rebase".into())
+            .await
+            .expect_err("an unrelated local upstream refuses too");
+        let AppError::PullRebaseWouldReplay(replay) = &err else {
+            panic!("expected a would-replay refusal, got {err:?}");
+        };
+        assert_eq!(replay.upstream, "other");
+        assert_eq!(replay.remote_url, None);
+        assert_eq!(replay.count, 1);
+    }
+
+    /// An upstream rewritten from the root that the tracking reflog can still trace the
+    /// local work from pulls as before: only the local commit moves onto the new tip.
+    #[tokio::test]
+    async fn a_rebase_pull_onto_a_rewritten_upstream_with_a_fork_point_pulls() {
+        let (_guard, _work, clone) = rewritten_clone("replay-forkpoint").await;
+        std::fs::write(std::path::Path::new(&clone).join("x.txt"), "x\n").unwrap();
+        run(&clone, &["add", "-A"]).await;
+        run(&clone, &["commit", "-qm", "not a twin"]).await;
+        let state = AppState::default();
+        git_pull_core(&state, clone.clone(), "rebase".into())
+            .await
+            .expect("a traceable rewrite pulls without asking");
+        let new_tip = head_of(&clone, "refs/remotes/origin/main").await;
+        assert!(is_ancestor(&clone, &new_tip, "HEAD").await);
+        assert_eq!(
+            run(
+                &clone,
+                &["rev-list", "--count", &format!("{new_tip}..HEAD")]
+            )
+            .await
+            .trim(),
+            "1",
+            "the twin is skipped and the one other local commit replayed"
+        );
+    }
+
+    /// The same rewrite with the reflog gone has no fork point, so it asks; the count
+    /// includes the patch twin git then skips, and the confirmed replay lands on the
+    /// pinned tip with at most that many commits above it.
+    #[tokio::test]
+    async fn a_rebase_pull_onto_an_untraceable_rewrite_refuses_then_replays_when_confirmed() {
+        let (_guard, _work, clone) = rewritten_clone("replay-no-forkpoint").await;
+        run(&clone, &["fetch", "-q", "origin"]).await;
+        run(&clone, &["reflog", "expire", "--expire=now", "--all"]).await;
+        let state = AppState::default();
+        let err = git_pull_core(&state, clone.clone(), "rebase".into())
+            .await
+            .expect_err("no fork point, no shared commit: ask first");
+        let AppError::PullRebaseWouldReplay(replay) = &err else {
+            panic!("expected a would-replay refusal, got {err:?}");
+        };
+        assert_eq!(
+            replay.count, 2,
+            "the seed and the local commit, twin included"
+        );
+
+        crate::git::pull_guard::git_pull_rebase_decided_core(
+            &state,
+            clone.clone(),
+            replay.branch.clone(),
+            "keep".into(),
+            replay.new_tip.clone(),
+            replay.new_tip.clone(),
+            replay.new_tip.clone(),
+            replay.branch_tip.clone(),
+        )
+        .await
+        .expect("the confirmed replay lands");
+        assert!(is_ancestor(&clone, &replay.new_tip, "HEAD").await);
+        let above: usize = run(
+            &clone,
+            &["rev-list", "--count", &format!("{}..HEAD", replay.new_tip)],
+        )
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+        assert!(above >= 1 && above <= replay.count, "{above} above the tip");
+    }
+
+    /// The confirmed replay runs on the SHAs the refusal showed: an upstream that moves
+    /// afterwards is not what it lands on, and a branch that moves is refused as stale.
+    #[tokio::test]
+    async fn a_confirmed_replay_lands_on_the_pinned_upstream_tip() {
+        let (_guard, work, mine) = wrong_remote_clone("replay-pinned", 1, false).await;
+        let state = AppState::default();
+        let err = git_pull_core(&state, mine.clone(), "rebase".into())
+            .await
+            .expect_err("asks first");
+        let AppError::PullRebaseWouldReplay(replay) = err else {
+            panic!("expected a would-replay refusal");
+        };
+        std::fs::write(std::path::Path::new(&work).join("later.txt"), "later\n").unwrap();
+        run(&work, &["add", "-A"]).await;
+        run(&work, &["commit", "-qm", "later"]).await;
+        run(&work, &["push", "-q"]).await;
+        run(&mine, &["fetch", "-q", "origin"]).await;
+        let moved = head_of(&mine, "refs/remotes/origin/main").await;
+        assert_ne!(moved, replay.new_tip);
+
+        let decide = |tip: String, base: String| {
+            crate::git::pull_guard::git_pull_rebase_decided_core(
+                &state,
+                mine.clone(),
+                "main".into(),
+                "keep".into(),
+                base.clone(),
+                base.clone(),
+                base,
+                tip,
+            )
+        };
+        decide(replay.branch_tip.clone(), replay.new_tip.clone())
+            .await
+            .expect("the pinned replay lands");
+        assert_eq!(head_of(&mine, "HEAD~1").await, replay.new_tip);
+        assert!(!is_ancestor(&mine, &moved, "HEAD").await);
+
+        std::fs::write(std::path::Path::new(&mine).join("after.txt"), "a\n").unwrap();
+        run(&mine, &["add", "-A"]).await;
+        run(&mine, &["commit", "-qm", "after"]).await;
+        let stale = decide(replay.branch_tip.clone(), replay.new_tip.clone())
+            .await
+            .expect_err("a moved branch is stale");
+        assert!(
+            stale
+                .to_string()
+                .contains(crate::git::pull_guard::PULL_DECISION_STALE),
+            "{stale}"
+        );
+    }
+
+    /// The split path names the refusal in both plain modes and moves nothing.
+    #[tokio::test]
+    async fn a_plain_pull_from_an_unrelated_upstream_names_both_branches() {
+        for mode in ["ff-only", "merge"] {
+            let (_guard, _work, mine) =
+                wrong_remote_clone(&format!("unrelated-{mode}"), 1, false).await;
+            let head = head_of(&mine, "HEAD").await;
+            let state = AppState::default();
+            let err = git_pull_core(&state, mine.clone(), mode.into())
+                .await
+                .expect_err("git refuses unrelated histories");
+            let AppError::UnrelatedHistories {
+                branch,
+                other,
+                remote,
+                shallow,
+                stderr,
+            } = &err
+            else {
+                panic!("{mode}: expected the named refusal, got {err:?}");
+            };
+            assert_eq!(branch, "main");
+            assert_eq!(other, "origin/main");
+            assert_eq!(remote.as_deref(), Some("origin"));
+            assert!(!shallow);
+            assert!(!stderr.trim().is_empty(), "git's own report rides along");
+            assert_untouched(&mine, &head).await;
+        }
+    }
+
+    /// The split path's verdict is about the tip the merge ran on: a tracking ref moved
+    /// to a related commit after the pin cannot turn the refusal back into git's text.
+    #[tokio::test]
+    async fn the_split_path_names_the_refusal_against_the_pinned_tip() {
+        let (_guard, _work, mine) = wrong_remote_clone("unrelated-pinned", 1, false).await;
+        let state = AppState::default();
+        let plain = crate::git::pull_guard::pin_plain_pull(&state, &mine, true)
+            .await
+            .unwrap()
+            .expect("the split path runs");
+        run(&mine, &["update-ref", "refs/remotes/origin/main", "HEAD"]).await;
+        let err = crate::git::pull_guard::merge_pinned(&state, &mine, &plain)
+            .await
+            .expect_err("the pinned tip is still unrelated");
+        assert!(
+            matches!(err, AppError::UnrelatedHistories { .. }),
+            "{err:?}"
+        );
+    }
+
+    /// The bare-pull fall-through names it too; a related-but-diverged refusal keeps
+    /// git's own report.
+    #[tokio::test]
+    async fn a_bare_pull_fallthrough_names_unrelated_histories_only() {
+        for mode in ["ff-only", "merge"] {
+            let (_guard, _work, mine) =
+                wrong_remote_clone(&format!("unrelated-bare-{mode}"), 1, false).await;
+            run(&mine, &["config", "submodule.recurse", "true"]).await;
+            let state = AppState::default();
+            let err = git_pull_core(&state, mine.clone(), mode.into())
+                .await
+                .expect_err("git refuses");
+            let AppError::UnrelatedHistories { remote, other, .. } = &err else {
+                panic!("{mode}: expected the named refusal, got {err:?}");
+            };
+            assert_eq!(remote.as_deref(), Some("origin"));
+            assert_eq!(other, "origin/main");
+        }
+
+        let (_guard, clone) = diverged_clone("related-bare-ff").await;
+        run(&clone, &["config", "submodule.recurse", "true"]).await;
+        let state = AppState::default();
+        let err = git_pull_core(&state, clone, "ff-only".into())
+            .await
+            .expect_err("a diverged ff-only pull refuses");
+        assert!(matches!(err, AppError::Git { .. }), "{err:?}");
+    }
+
+    /// A tracking ref fetched earlier from an unrelated repository, then a remote URL
+    /// that can't be read: bare pull fails in its fetch, before any merge, and that
+    /// failure keeps git's own report in both modes.
+    #[tokio::test]
+    async fn a_bare_pull_whose_fetch_fails_is_not_named_unrelated() {
+        for mode in ["ff-only", "merge"] {
+            let (guard, _work, mine) =
+                wrong_remote_clone(&format!("unrelated-fetchfail-{mode}"), 1, false).await;
+            run(&mine, &["config", "submodule.recurse", "true"]).await;
+            let missing = guard.path().join("missing");
+            let url = format!("file://{}", missing.to_string_lossy().replace('\\', "/"));
+            run(&mine, &["remote", "set-url", "origin", &url]).await;
+            let state = AppState::default();
+            let err = git_pull_core(&state, mine.clone(), mode.into())
+                .await
+                .expect_err("the fetch fails");
+            let AppError::Git { stderr, .. } = &err else {
+                panic!("{mode}: expected git's own report, got {err:?}");
+            };
+            assert!(
+                stderr.contains("does not appear to be a git repository"),
+                "{mode}: git's fetch error rides along: {stderr}"
+            );
         }
     }
 }

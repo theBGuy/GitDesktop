@@ -123,6 +123,31 @@ export interface PullWouldDrop {
   commits: DroppedCommit[];
 }
 
+/** The structured refusal a rebase pull throws when the upstream shares no
+ *  history with the branch and git has no fork point for it, so a bare rebase
+ *  would replay every local commit onto it. Wire shape pinned by error.rs's
+ *  tests; narrow a thrown value to it with `isPullWouldReplay`
+ *  (lib/error-summary.ts). It is answered through `gitPullRebaseDecided` with
+ *  `keepBase` and `dropBase` both set to `newTip`. */
+export interface PullWouldReplay {
+  kind: "pullRebaseWouldReplay";
+  message: string;
+  /** Short local branch name (`main`). */
+  branch: string;
+  /** Short upstream name (`origin/main`). */
+  upstream: string;
+  /** The upstream remote's URL with any login masked; null for a local
+   *  upstream or an unreadable URL. */
+  remoteUrl: string | null;
+  /** The local branch's tip when the guard ran — the decision's `expectedTip`. */
+  branchTip: string;
+  /** The upstream tip the replay lands on. */
+  newTip: string;
+  /** Non-merge commits on the branch, at least one. It can exceed what git
+   *  replays: a commit whose patch the upstream already holds is skipped. */
+  count: number;
+}
+
 /** The user's answer to the pull guard. Mirrors the two words Rust's
  *  `decided_base` accepts; anything else is refused there. */
 export type PullDecision = "keep" | "drop";

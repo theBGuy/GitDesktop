@@ -1416,7 +1416,9 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   same name (a pull request fetched as \`origin/pr/5\`, for example).
 - The **Merge** dialog previews the result before you commit to it — *fast-forward*, *already
   up to date*, *clean merge*, or *which files will conflict* — worked out in memory without
-  touching your files.
+  touching your files. When the picked branch shares no history with yours, the dialog says
+  so and holds **Merge**, with the reason on the button. **Rebase** onto such a branch warns
+  the same way and asks before it replays every commit, with **Cancel** focused.
   Two options sit alongside: **Always create a merge commit** (no fast-forward), and an **On
   conflict** strategy — *Stop and let me resolve* (default), or *Prefer current* / *Prefer
   incoming* to auto-resolve conflicting changes in one branch's favor (the other side's
@@ -1743,6 +1745,16 @@ names the files in the way (the first few, with a count of the rest): move them 
 then run it again. No stash prompt appears for this, because the stash GitDesktop makes
 leaves ignored files where they are.
 
+## Branches with no shared history
+
+A pull, a merge or **Update branch** between two histories with no commit in common stops
+with a toast naming both branches and one next step. When it's the wrong repository, fix
+\`origin\` under the repository menu's **Change remote URL…**, or check any other remote's
+URL with \`git remote -v\`. To join two histories on purpose, merge in a terminal with
+\`--allow-unrelated-histories\`. In a shallow clone the toast points to
+\`git fetch --unshallow\` first, because the missing history can hold the shared commit.
+Git's own message stays under **Details**.
+
 ## Safer pull with rebase
 
 The Pull menu's caret offers **Pull with rebase**, which replays your local commits on top
@@ -1756,6 +1768,13 @@ branch exactly as it was. A drop is recorded in **Operation history**, along wit
 your branch was on before it ran. Rebase pulls with nothing at risk never ask. And if your
 branch moves while the question is open (a commit made in another window, say), answering
 is refused so you can pull again and see where things stand.
+
+When the upstream shares no history with your branch and Git has no record of where your
+work started on it, the pull stops before anything moves and asks, naming the upstream, its
+remote URL and how many local commits would be replayed. The count takes in every commit on
+the branch except merges, so Git may skip some the upstream already holds. **Cancel** has
+the focus. A rewritten upstream that Git can still trace your work from pulls without
+asking.
 
 ## Update a fork from upstream
 
