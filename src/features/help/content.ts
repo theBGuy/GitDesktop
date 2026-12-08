@@ -170,6 +170,20 @@ unfiltered each time it opens. Your tabs and their order are kept across restart
 a restart each tab opens on **Changes** in the checkout it last used, with its lists
 unfiltered. At launch nothing opens until you pick a tab.
 
+**What a tab you aren't on shows.** A tab you aren't on keeps watching its repository, in
+the checkout it would open in. A number shows how many files have changed there (staged,
+unstaged, untracked or conflicted, each file once), checked every 30 seconds, and a dot
+shows an unread notification for that repository or a task that finished there since you
+last left the tab (or, for a tab you haven't been on yet, since it appeared). Opening the
+tab clears the dot, and so does reading those notifications and, for each finished task,
+showing its folder's **Tasks** tab or dismissing the task. Hover the number or the dot to
+see what it stands for. Pull request and CI notifications for that repository keep
+arriving, the same kinds as for the tab you're on, with its CI checked every 45 seconds.
+The first eight tabs you aren't on are watched, in strip order; a tab past them shows no
+marks and says it isn't watched. Folded tabs show the same marks in the **more** menu. A
+tab whose folder has gone missing, past the first eight or not, shows no marks and says
+only that its folder is missing.
+
 **Closing and arranging.** Close a tab with its close button, a middle-click, or
 {{key:delete}} or {{key:backspace}} while it has focus; its {{secondaryclick}} menu
 also has **Close tab**, **Close other tabs**, **Move left** and **Move right**, and for
@@ -270,14 +284,17 @@ what's inside.
   branches, and remote. The submodule has to be initialized first.
 - **Remove…** deletes a submodule from the working tree and \`.gitmodules\`. Its cached
   repository data under \`.git/modules\` is kept so the submodule can be restored — tick
-  **Also delete cached repository data** in the confirmation to erase that too. For a
-  submodule whose folder is a linked Git worktree, Git removes just that worktree and
-  the shared repository stays. A repository that another worktree is registered to is
-  kept as well. When data stays, the message says where it is or why it was kept (a
-  locked worktree, for example); when Remove can't tell whether any is left, it says so.
-  A submodule with local changes, or one at a different commit than this repository
-  records, asks a second time before that state is discarded, and so does one git
-  can't read, since its local changes can't be checked.
+  **Also delete cached repository data** in the confirmation to erase that too. Remove
+  erases only data it can confirm belongs to that submodule. For a submodule whose
+  folder is a linked Git worktree, Git removes just that worktree and the shared
+  repository stays. A repository that another worktree is registered to is kept as well.
+  When data stays, the message says where it is or why it was kept (a locked worktree,
+  for example); when Remove can't tell whether any is left, it says so. A submodule that
+  keeps its repository inside its own folder has that repository moved into
+  \`.git/modules\` first. When Remove can't move it, it says why, and it deletes that
+  repository only after you confirm. A submodule with local changes, or one at a
+  different commit than this repository records, asks a second time before that state is
+  discarded, and so does one git can't read, since its local changes can't be checked.
 
 Updating fetches over the network; adding, removing, editing, and choosing a commit stage
 their change for you to commit. When you clone a repository, the **Clone submodules** checkbox initializes
@@ -2144,6 +2161,14 @@ surface's own actions stay on the strip and a saved draft shows its first line t
 the choice is remembered across every conversation surface and across restarts, and the
 command palette's **Collapse or expand the comment box** toggles it too.
 
+A description box grows with what you write, and its corner drags it taller, up to most
+of the window's height. In a dialog that creates an issue, pull request, discussion,
+Jira issue, project draft or status update, or edits an issue, pull request, project
+draft or status update, **Expand editor** (the arrows button at the right end of the
+Write / Preview row) or {{kbd:toggle-editor-expand}} grows the dialog to nearly the
+window's full height and gives the description all its spare height;
+the same button or shortcut shrinks it back, and every dialog opens at its usual size.
+
 On **GitHub** and **GitLab**, images go in the comment box of a pull request, merge
 request or issue, in the description of a new pull request or issue (a sub-issue created
 from an issue's relations included), and in the **Edit** dialog for an issue's, pull
@@ -2985,8 +3010,11 @@ to it — no default shortcut, so give it one in **Settings → Keyboard**. It f
 one-line strip and completes **@** mentions and **#** references the same way it does on
 the Pull Requests tab. On a GitHub or GitLab issue it also takes pasted or attached
 images, just as a pull request's comment box does, and so do the description fields of
-the **Create issue** and **Edit** dialogs. On a long thread (local and Jira
-issues included), the arrow buttons by the scrollbar jump to its top or bottom, and the
+the **Create issue** and **Edit** dialogs. In those dialogs, and in the local issue create
+and **Edit** dialogs and the Jira issue create dialog, **Expand editor** or
+{{kbd:toggle-editor-expand}} grows the dialog to nearly the window's full height, with
+the description taking its spare height. On a long thread (local and Jira issues
+included), the arrow buttons by the scrollbar jump to its top or bottom, and the
 command palette's **Jump to the top of the thread** and **Jump to the bottom of the
 thread** do the same.
 
@@ -3244,7 +3272,9 @@ as **Add issue or pull request to board…** and **New board draft…**.
   add still in flight is fine, the board finishes it and says so in the toolbar.
 - **New draft…** writes a note that lives on this board and nowhere else. It takes a
   title and **Markdown** notes, kept exactly as you write them — the card's own popover
-  renders them. {{key:mod+enter}} creates it from anywhere in the dialog.
+  renders them. {{key:mod+enter}} creates it from anywhere in the dialog, and
+  **Expand editor** or {{kbd:toggle-editor-expand}} grows the dialog (and **Edit draft…**)
+  to nearly the window's full height, with the notes taking its spare height.
 
 While any of this is on its way, a spinner in the toolbar, just left of **View
 options**, says what the board is waiting on (the count, when there's more than one thing; the spinner alone, in a
@@ -3278,8 +3308,9 @@ GitHub**. The history starts folded each time you pick a project.
 **Post project status update…**. Pick a status (**Post update** says it's waiting on
 one until you do), write a Markdown note if you like, and set a start or target date
 with the date fields; **Clear** beside each empties it. {{key:mod+enter}} posts from
-anywhere in the dialog. The new update leads the strip straight away while GitHub takes
-it.
+anywhere in the dialog, and **Expand editor** or {{kbd:toggle-editor-expand}} grows it to
+nearly the window's full height, with the note taking its spare height. The new update
+leads the strip straight away while GitHub takes it.
 
 The updates **you** posted carry a menu, from the **⋯** button on the entry or
 {{secondaryclick}}: **Edit update…** reopens the dialog with everything filled in (an
@@ -3782,7 +3813,9 @@ part in GitHub Discussions for the repo. (Discussions must be enabled on the rep
   the command palette's **Jump to the top of the thread** and **Jump to the bottom of
   the thread**.
 - **Create a discussion**, or **create an issue from a discussion** when a thread turns
-  into actionable work (the new issue links back to it).
+  into actionable work (the new issue links back to it). For a long write-up,
+  **Expand editor** or {{kbd:toggle-editor-expand}} grows the New discussion dialog to
+  nearly the window's full height, with the body taking its spare height.
 - If GitDesktop can see that your GitHub sign-in can't write discussions, the
   discussion list, the New discussion dialog, and the thread all say so up front and
   offer an in-app reconnect (or a copyable refresh command) before a write fails.
@@ -4820,6 +4853,7 @@ tab menu, or from the command palette ({{kbd:command-palette}}).
   **Tasks** tab; its {{secondaryclick}} menu has **Open in new tab** (a middle-click does the
   same) and the row's **Stop** or **Dismiss**. A run that finishes while its Tasks tab isn't showing stays in the list,
   marked exited, failed or stopped, until you open that Tasks tab or dismiss the row.
+  While finished runs are listed, the bell shows a check with how many there are.
 - **Quitting and updating.** While a task is running, quitting from GitDesktop's tray, its
   macOS menu, or its window with the tray option off, or installing an update, asks first
   and names what is still running. Going ahead stops every running task and terminal. With

@@ -44,6 +44,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useExpandableEditor } from "@/components/use-expandable-editor";
 import {
   DATE_ONLY,
   formatFieldDate,
@@ -742,20 +743,24 @@ export function ProjectStatusUpdateDialog({
       title: SUBMIT_HINT,
     });
 
+  const expand = useExpandableEditor(open);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="flex max-h-[85vh] flex-col sm:max-w-2xl"
+        className={cn(
+          "flex max-h-[85vh] flex-col sm:max-w-2xl",
+          expand.contentClass,
+        )}
         // mod+enter submits from anywhere in the dialog, the body included. On
         // DialogContent rather than the <form>: the X close is the form's
         // SIBLING, so a form-level handler would miss the chord pressed there.
-        onKeyDown={(e) => {
+        onKeyDown={expand.composeKeyDown((e) => {
           if (fromOtherModal(e.target, e.currentTarget)) return;
           if (eventToBinding(e) === "mod+enter") {
             e.preventDefault();
             if (heldReason === null) form.handleSubmit();
           }
-        }}
+        })}
       >
         <form
           className="flex min-h-0 min-w-0 flex-col gap-4"
@@ -776,7 +781,12 @@ export function ProjectStatusUpdateDialog({
                 : "Changes this update for everyone on the project."}
             </DialogDescription>
           </DialogHeader>
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
+          <div
+            className={cn(
+              "min-h-0 flex-1 space-y-4 overflow-y-auto pr-1",
+              expand.bodyClass,
+            )}
+          >
             <form.AppField name="status">
               {(field) => (
                 // Placeholder on purpose: a post starts with no status, and the
@@ -814,7 +824,8 @@ export function ProjectStatusUpdateDialog({
                   label="Note"
                   placeholder="What's changed, what's next, and anything in the way"
                   rows={6}
-                  textareaClassName="max-h-72 min-h-24 resize-y font-mono"
+                  longForm
+                  expand={expand.editor}
                 />
               )}
             </form.AppField>

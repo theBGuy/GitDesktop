@@ -226,6 +226,7 @@ mod tests {
         let outcome = SubmoduleRemoveOutcome {
             refused_dirty: true,
             refused_unreadable: Some("why".into()),
+            refused_embedded: Some("kept".into()),
             module_data_deleted: false,
             module_data_error: Some("boom".into()),
         };
@@ -239,12 +240,14 @@ mod tests {
                 "moduleDataDeleted",
                 "moduleDataError",
                 "refusedDirty",
+                "refusedEmbedded",
                 "refusedUnreadable"
             ]
         );
         for snake in [
             "refused_dirty",
             "refused_unreadable",
+            "refused_embedded",
             "module_data_deleted",
             "module_data_error",
         ] {
@@ -252,16 +255,22 @@ mod tests {
         }
         assert_eq!(obj["refusedDirty"], serde_json::json!(true));
         assert_eq!(obj["refusedUnreadable"], serde_json::json!("why"));
+        assert_eq!(obj["refusedEmbedded"], serde_json::json!("kept"));
 
         let cleared = SubmoduleRemoveOutcome {
             refused_dirty: false,
             refused_unreadable: None,
+            refused_embedded: None,
             module_data_deleted: true,
             module_data_error: None,
         };
         let cleared = serde_json::to_value(&cleared).unwrap();
         assert_eq!(cleared["moduleDataError"], serde_json::Value::Null);
         assert_eq!(cleared["refusedUnreadable"], serde_json::Value::Null);
+        // An index read gives Null for a missing key too: the key itself must be sent.
+        let cleared = cleared.as_object().unwrap();
+        assert!(cleared.contains_key("refusedEmbedded"));
+        assert_eq!(cleared["refusedEmbedded"], serde_json::Value::Null);
     }
 
     #[tokio::test]
@@ -332,7 +341,7 @@ mod tests {
         assert_eq!(ok.describe, "heads/main");
 
         let refused =
-            git_submodule_remove_core(&state, host.clone(), "host.txt".into(), true, false)
+            git_submodule_remove_core(&state, host.clone(), "host.txt".into(), true, false, false)
                 .await
                 .expect_err("a regular file is no submodule");
         assert!(refused.to_string().contains("not a submodule"), "{refused}");
@@ -343,7 +352,7 @@ mod tests {
             async move { git(&host, &["ls-files", "-s", "--", path]).await }
         };
         let outcome =
-            git_submodule_remove_core(&state, host.clone(), "libs/dep".into(), false, false)
+            git_submodule_remove_core(&state, host.clone(), "libs/dep".into(), false, false, false)
                 .await
                 .unwrap();
         assert!(outcome.refused_unreadable.is_some(), "unforced");
@@ -351,7 +360,7 @@ mod tests {
         assert!(!staged("libs/dep").await.is_empty(), "nothing removed");
 
         let outcome =
-            git_submodule_remove_core(&state, host.clone(), "libs/dep".into(), true, false)
+            git_submodule_remove_core(&state, host.clone(), "libs/dep".into(), true, false, false)
                 .await
                 .unwrap();
         assert_eq!(outcome.refused_unreadable, None, "forced");
@@ -438,7 +447,7 @@ mod tests {
         );
         for path in ["libs/dep", "libs/other"] {
             let outcome =
-                git_submodule_remove_core(&state, host.clone(), path.into(), false, false)
+                git_submodule_remove_core(&state, host.clone(), path.into(), false, false, false)
                     .await
                     .unwrap();
             assert!(outcome.refused_unreadable.is_some(), "{path}: {outcome:?}");

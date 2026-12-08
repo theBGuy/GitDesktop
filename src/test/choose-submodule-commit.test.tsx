@@ -4161,6 +4161,7 @@ describe("removing", () => {
   ): SubmoduleRemoveOutcome => ({
     refusedDirty: false,
     refusedUnreadable: null,
+    refusedEmbedded: null,
     moduleDataDeleted: false,
     moduleDataError: null,
     ...over,
@@ -4220,6 +4221,7 @@ describe("removing", () => {
       SUB,
       false,
       false,
+      false,
     );
   }
 
@@ -4246,7 +4248,13 @@ describe("removing", () => {
     await refusedAsUnreadable();
     act(() => useConfirm.getState().answer(true));
     await waitFor(() => expect(gitSubmoduleRemove).toHaveBeenCalledTimes(2));
-    expect(gitSubmoduleRemove).toHaveBeenLastCalledWith(REPO, SUB, true, false);
+    expect(gitSubmoduleRemove).toHaveBeenLastCalledWith(
+      REPO,
+      SUB,
+      true,
+      false,
+      false,
+    );
     await waitFor(() =>
       expect(toast.success).toHaveBeenCalledWith(
         "Submodule removed — staged for you to commit.",
@@ -4258,7 +4266,212 @@ describe("removing", () => {
     await refusedAsUnreadable([sub(SUB, "unreadable", UNREADABLE_WHY)]);
     act(() => useConfirm.getState().answer(true));
     await waitFor(() => expect(gitSubmoduleRemove).toHaveBeenCalledTimes(2));
-    expect(gitSubmoduleRemove).toHaveBeenLastCalledWith(REPO, SUB, true, false);
+    expect(gitSubmoduleRemove).toHaveBeenLastCalledWith(
+      REPO,
+      SUB,
+      true,
+      false,
+      false,
+    );
+  });
+
+  const EMBEDDED_WHY = "something is already stored there as .github/dep.";
+  const embeddedBody = `${SUB} has its own repository in its folder, and Remove couldn't move it into .git/modules: something is already stored there as .github/dep. Removing it now deletes that repository with its history, including any commits or branches that exist only there. This can't be undone.`;
+
+  /** Opens Remove from the row's kebab and confirms the first prompt, its
+   *  cached-data box as `checked`; each remove call answers from `answers` in
+   *  turn. */
+  async function confirmRemove(
+    answers: (SubmoduleRemoveOutcome | Promise<SubmoduleRemoveOutcome>)[],
+    checked = false,
+  ) {
+    useConfirm.setState({ request: null, requestHold: null });
+    useUiStore.setState({ repoPath: REPO });
+    const mock = vi.mocked(gitSubmoduleRemove).mockReset();
+    for (const a of answers)
+      mock.mockImplementationOnce(() => Promise.resolve(a));
+    renderHarness();
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole("button", { name: `Actions for ${SUB}` }),
+    );
+    await user.click(await screen.findByRole("menuitem", { name: "Remove…" }));
+    await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
+    act(() => useConfirm.getState().answer(true, checked));
+  }
+
+  const waitForEmbeddedPrompt = () =>
+    waitFor(() =>
+      expect(useConfirm.getState().request?.confirmLabel).toBe(
+        "Delete repository and remove",
+      ),
+    );
+
+  it("R6 a repository Remove couldn't move out of the folder asks before deleting it, naming why", async () => {
+    await confirmRemove([removed({ refusedEmbedded: EMBEDDED_WHY })]);
+    await waitForEmbeddedPrompt();
+    const request = useConfirm.getState().request;
+    expect(request?.title).toBe(`Remove ${SUB}?`);
+    expect(request?.body).toBe(embeddedBody);
+    expect(request?.confirmVariant).toBe("destructive");
+    expect(gitSubmoduleRemove).toHaveBeenCalledExactlyOnceWith(
+      REPO,
+      SUB,
+      false,
+      false,
+      false,
+    );
+  });
+
+  it("R7 cancelling the embedded-repository prompt sends nothing more", async () => {
+    await confirmRemove([removed({ refusedEmbedded: EMBEDDED_WHY })]);
+    await waitForEmbeddedPrompt();
+    act(() => useConfirm.getState().answer(false));
+    await waitFor(() => expect(useConfirm.getState().request).toBeNull());
+    await act(() => Promise.resolve());
+    expect(gitSubmoduleRemove).toHaveBeenCalledTimes(1);
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("R8 confirming deletes the folder's repository with a forced remove", async () => {
+    await confirmRemove([
+      removed({ refusedEmbedded: EMBEDDED_WHY }),
+      removed(),
+    ]);
+    await waitForEmbeddedPrompt();
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() => expect(gitSubmoduleRemove).toHaveBeenCalledTimes(2));
+    expect(gitSubmoduleRemove).toHaveBeenLastCalledWith(
+      REPO,
+      SUB,
+      true,
+      false,
+      true,
+    );
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        "Submodule removed — staged for you to commit.",
+      ),
+    );
+  });
+
+  it("R8b with cached data to delete, the deleting remove deletes it too", async () => {
+    await confirmRemove(
+      [removed({ refusedEmbedded: EMBEDDED_WHY }), removed()],
+      true,
+    );
+    await waitForEmbeddedPrompt();
+    expect(gitSubmoduleRemove).toHaveBeenLastCalledWith(
+      REPO,
+      SUB,
+      false,
+      true,
+      false,
+    );
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() => expect(gitSubmoduleRemove).toHaveBeenCalledTimes(2));
+    expect(gitSubmoduleRemove).toHaveBeenLastCalledWith(
+      REPO,
+      SUB,
+      true,
+      true,
+      true,
+    );
+  });
+
+  it("R9 a forced remove after the dirty prompt that can't move the repository asks the same, then deletes it", async () => {
+    await confirmRemove([
+      removed({ refusedDirty: true }),
+      removed({ refusedEmbedded: EMBEDDED_WHY }),
+      removed(),
+    ]);
+    await waitFor(() =>
+      expect(useConfirm.getState().request?.confirmLabel).toBe(
+        "Discard and remove",
+      ),
+    );
+    act(() => useConfirm.getState().answer(true));
+    await waitForEmbeddedPrompt();
+    expect(useConfirm.getState().request?.body).toBe(embeddedBody);
+    expect(gitSubmoduleRemove).toHaveBeenCalledTimes(2);
+    expect(gitSubmoduleRemove).toHaveBeenLastCalledWith(
+      REPO,
+      SUB,
+      true,
+      false,
+      false,
+    );
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() => expect(gitSubmoduleRemove).toHaveBeenCalledTimes(3));
+    expect(gitSubmoduleRemove).toHaveBeenLastCalledWith(
+      REPO,
+      SUB,
+      true,
+      false,
+      true,
+    );
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        "Submodule removed — staged for you to commit.",
+      ),
+    );
+  });
+
+  it("R10 a refusal on the deleting remove says the submodule wasn't removed", async () => {
+    await confirmRemove([
+      removed({ refusedEmbedded: EMBEDDED_WHY }),
+      removed({ refusedEmbedded: EMBEDDED_WHY }),
+    ]);
+    await waitForEmbeddedPrompt();
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(`${SUB} wasn't removed.`),
+    );
+    expect(gitSubmoduleRemove).toHaveBeenCalledTimes(2);
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("R11 a repository switch while a remove runs never asks to delete the old folder's repository", async () => {
+    for (const viaDirty of [false, true]) {
+      const pending = held<SubmoduleRemoveOutcome>();
+      vi.mocked(toast.info).mockClear();
+      await confirmRemove(
+        viaDirty
+          ? [removed({ refusedDirty: true }), pending.promise]
+          : [pending.promise],
+      );
+      if (viaDirty) {
+        await waitFor(() =>
+          expect(useConfirm.getState().request?.confirmLabel).toBe(
+            "Discard and remove",
+          ),
+        );
+        act(() => useConfirm.getState().answer(true));
+      }
+      const calls = viaDirty ? 2 : 1;
+      await waitFor(() =>
+        expect(gitSubmoduleRemove).toHaveBeenCalledTimes(calls),
+      );
+      await waitFor(() => expect(useConfirm.getState().request).toBeNull());
+      act(() => {
+        useUiStore.setState({ repoPath: OTHER });
+        controls.setRepo?.(OTHER);
+      });
+      await act(async () =>
+        pending.resolve(removed({ refusedEmbedded: EMBEDDED_WHY })),
+      );
+      await act(async () => undefined);
+      expect(useConfirm.getState().request, `viaDirty=${viaDirty}`).toBeNull();
+      expect(toast.info).toHaveBeenCalledWith(
+        expect.stringMatching(
+          /^You switched repositories before the removal finished — nothing was removed in .+\.$/,
+        ),
+      );
+      expect(gitSubmoduleRemove).toHaveBeenCalledTimes(calls);
+      expect(toast.success).not.toHaveBeenCalled();
+      cleanup();
+    }
   });
 
   it("R5 the first prompt names each task running in the submodule, and only then", async () => {

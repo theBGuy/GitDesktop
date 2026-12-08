@@ -116,6 +116,15 @@ struct ModuleEntry {
 /// status-derived list intact. Any other failure (a corrupt file) is an Err, never a
 /// map that reads as "no entries".
 async fn gitmodules_entries(repo_path: &str) -> AppResult<HashMap<String, ModuleEntry>> {
+    Ok(entries_by_path(gitmodules_sections(repo_path).await?))
+}
+
+/// One `.gitmodules` section's fields: path, url, branch, update.
+type SectionFields = (Option<String>, String, Option<String>, Option<String>);
+
+/// Every `.gitmodules` section by name, as [`gitmodules_entries`] reads them, before it
+/// keys them by path.
+async fn gitmodules_sections(repo_path: &str) -> AppResult<HashMap<String, SectionFields>> {
     let Some([flag, source]) = gitmodules_source(repo_path).await? else {
         return Ok(HashMap::new());
     };
@@ -138,8 +147,7 @@ async fn gitmodules_entries(repo_path: &str) -> AppResult<HashMap<String, Module
     // `-z` emits `key\nvalue\0` records, so a section name containing spaces or a
     // value containing newlines still parses unambiguously.
     let text = out.stdout_lossy();
-    type Fields = (Option<String>, String, Option<String>, Option<String>);
-    let mut by_name: HashMap<String, Fields> = HashMap::new();
+    let mut by_name: HashMap<String, SectionFields> = HashMap::new();
     for record in text.split('\0').filter(|r| !r.is_empty()) {
         let (key, value) = record.split_once('\n').unwrap_or((record, ""));
         let Some(rest) = key.strip_prefix("submodule.") else {
@@ -150,8 +158,15 @@ async fn gitmodules_entries(repo_path: &str) -> AppResult<HashMap<String, Module
         let Some((name, field)) = rest.rsplit_once('.') else {
             continue;
         };
+        if !valid_submodule_name(name) {
+            continue;
+        }
         let slot = by_name.entry(name.to_string()).or_default();
+        // git skips a `path` or `url` that looks like an option, so the last other value
+        // wins (submodule-config.c `parse_config` :582 and :624, overwrite set at :824,
+        // git 2.51.1).
         match field {
+            "path" | "url" if value.starts_with('-') => {}
             "path" => slot.0 = Some(value.to_string()),
             "url" => slot.1 = value.to_string(),
             "branch" => slot.2 = Some(value.to_string()),
@@ -159,7 +174,20 @@ async fn gitmodules_entries(repo_path: &str) -> AppResult<HashMap<String, Module
             _ => {}
         }
     }
-    Ok(by_name
+    Ok(by_name)
+}
+
+/// Whether git reads a `.gitmodules` section with this name: `check_submodule_name`
+/// (submodule-config.c, git 2.51.1 :213-235, applied at :376 by `name_and_item_from_var`)
+/// ignores an empty name and one with a `..` component, `/` and `\` both separating.
+fn valid_submodule_name(name: &str) -> bool {
+    !name.is_empty() && !name.split(['/', '\\']).any(|part| part == "..")
+}
+
+/// The sections keyed by their `path`; of two sections naming one path, either may be
+/// the one kept.
+fn entries_by_path(by_name: HashMap<String, SectionFields>) -> HashMap<String, ModuleEntry> {
+    by_name
         .into_iter()
         .filter_map(|(name, (path, url, branch, update))| {
             Some((
@@ -172,7 +200,15 @@ async fn gitmodules_entries(repo_path: &str) -> AppResult<HashMap<String, Module
                 },
             ))
         })
-        .collect())
+        .collect()
+}
+
+/// The name of every section whose `path` is `path`.
+fn section_names_for(by_name: &HashMap<String, SectionFields>, path: &str) -> Vec<String> {
+    let named = by_name
+        .iter()
+        .filter(|(_, fields)| fields.0.as_deref() == Some(path));
+    named.map(|(name, _)| name.clone()).collect()
 }
 
 /// The `git config` source flag and value for `.gitmodules`, where git's own submodule
@@ -641,6 +677,59 @@ mod child_repo {
         let folder = canonical(folder)?;
         let names_folder = std::fs::canonicalize(&recorded).is_ok_and(|path| path == folder);
         Ok(names_folder.then_some(recorded))
+    }
+
+    /// Every `core.worktree` git's repository setup could apply for `<dir>`, read from the
+    /// parent's runner: the dir may hold no repository git would open, so nothing runs
+    /// against it. That is `<dir>/config`'s value and, while that file's
+    /// `extensions.worktreeConfig` is true, `<dir>/config.worktree`'s, each when set and read
+    /// without includes, which setup never follows. Git applies at most one, and which depends
+    /// on `core.repositoryformatversion` (setup.c, git 2.56.1 :750-800, :866-875: below -1
+    /// config's, absent or -1 neither, 0 or 1 config.worktree's over config's), so a caller
+    /// must accept every value returned. Empty when neither sets it (a missing file sets
+    /// nothing); Err when git can't read one.
+    pub(super) async fn configured_worktree(repo_path: &str, dir: &Path) -> AppResult<Vec<String>> {
+        let (config, worktree_config) = (dir.join("config"), dir.join("config.worktree"));
+        let config = config.to_string_lossy();
+        let worktree_config = worktree_config.to_string_lossy();
+        let args = [
+            "config",
+            "--no-includes",
+            "--file",
+            &config,
+            "--get",
+            "core.worktree",
+        ];
+        let read = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+        let mut set: Vec<_> = super::config_answer(read)?.into_iter().collect();
+        let args = [
+            "config",
+            "--no-includes",
+            "--type=bool",
+            "--file",
+            &config,
+            "--get",
+            "extensions.worktreeConfig",
+        ];
+        let read = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+        let enabled = super::config_answer(read)?;
+        if enabled.is_some_and(|out| out.stdout_lossy().trim() == "true") {
+            let args = [
+                "config",
+                "--no-includes",
+                "--file",
+                &worktree_config,
+                "--get",
+                "core.worktree",
+            ];
+            let read = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+            set.extend(super::config_answer(read)?);
+        }
+        let values = set.into_iter().map(|out| {
+            let value = out.stdout_lossy();
+            value.strip_suffix('\n').unwrap_or(&value).to_string()
+        });
+        Ok(values.collect())
     }
 
     /// Whether `admin` is a linked worktree admin dir that names `folder` back: its `gitdir`
@@ -1875,12 +1964,13 @@ mod tests {
     }
 
     /// Runner calls inside `mod child_repo` whose argv isn't `&self.argv(..)`, bar
-    /// `resolve`'s discovering reads (the only source of a pin, named in full) and
+    /// `resolve`'s discovering reads (the only source of a pin, named in full),
     /// `remove_linked_worktree`'s module-repo call (pinned to the common dir, since the
-    /// worktree it removes is the folder), and how many runner calls the scan read, over
-    /// the module's code view, a call counting only when its callee is code. A source
-    /// that does not lex, or whose module `child_repo_span` refuses, yields that error as
-    /// the stray.
+    /// worktree it removes is the folder) and `configured_worktree`'s `--file` reads (run
+    /// from the parent, since its dir may hold no repository), and how many runner calls
+    /// the scan read, over the module's code view, a call counting only when its callee is
+    /// code. A source that does not lex, or whose module `child_repo_span` refuses, yields
+    /// that error as the stray.
     fn unpinned_child_calls(source: &str) -> (usize, Vec<String>) {
         const DISCOVERING: [&str; 3] = [
             "run_git_raw_env(Some(&folder),&args,&env,DEFAULT_TIMEOUT",
@@ -1888,6 +1978,7 @@ mod tests {
             "run_git_raw(Some(repo_path),&args,DEFAULT_TIMEOUT",
         ];
         const MODULE_REPO: &str = "run_git_raw(Some(&linked.common),&argv,timeout";
+        const CONFIG_FILE: &str = "run_git_raw(Some(repo_path),&args,DEFAULT_TIMEOUT";
         let source = source.replace("\r\n", "\n");
         let lexed = match lex_rust(&source) {
             Ok(lexed) => lexed,
@@ -1921,7 +2012,8 @@ mod tests {
             });
             let call = format!("{name}({}", args.join(","));
             let named = (within == "resolve" && DISCOVERING.contains(&call.as_str()))
-                || (within == "remove_linked_worktree" && call == MODULE_REPO);
+                || (within == "remove_linked_worktree" && call == MODULE_REPO)
+                || (within == "configured_worktree" && call == CONFIG_FILE);
             if !named {
                 stray.push(format!("{within}: {call}"));
             }
@@ -3073,6 +3165,41 @@ mod tests {
             l0,
             l1,
         }
+    }
+
+    /// An option-like `path` or `url` is skipped as git skips it, so the value before it
+    /// stays. NC: drop the skip → "path".
+    #[tokio::test]
+    async fn gitmodules_sections_skip_option_like_paths_and_urls() {
+        let dir = temp("gitmodules-option-like");
+        let repo = seed_repo(dir.path(), "repo").await;
+        let text = "[submodule \"x\"]\n\tpath = .github/x\n\tpath = -obsolete\n\
+                    \turl = ../x\n\turl = -u\n";
+        std::fs::write(Path::new(&repo).join(".gitmodules"), text).unwrap();
+        let sections = gitmodules_sections(&repo).await.unwrap();
+        assert_eq!(sections["x"].0.as_deref(), Some(".github/x"), "path");
+        assert_eq!(sections["x"].1, "../x", "url");
+        assert_eq!(section_names_for(&sections, ".github/x"), ["x"]);
+    }
+
+    /// A section whose name git ignores (empty, or with a `..` component) names no path.
+    /// NC: drop the skip → "names".
+    #[tokio::test]
+    async fn gitmodules_sections_skip_names_git_ignores() {
+        let dir = temp("gitmodules-names");
+        let repo = seed_repo(dir.path(), "repo").await;
+        let text = "[submodule \"../old\"]\n\tpath = .github/x\n\
+                    [submodule \"x\"]\n\tpath = .github/x\n\
+                    [submodule \"a\\\\..\"]\n\tpath = .github/x\n\
+                    [submodule \"\"]\n\tpath = .github/y\n";
+        std::fs::write(Path::new(&repo).join(".gitmodules"), text).unwrap();
+        let sections = gitmodules_sections(&repo).await.unwrap();
+        assert_eq!(section_names_for(&sections, ".github/x"), ["x"], "names");
+        assert!(
+            section_names_for(&sections, ".github/y").is_empty(),
+            "empty name"
+        );
+        assert!(valid_submodule_name("a..b") && valid_submodule_name("..x/y"));
     }
 
     #[tokio::test]

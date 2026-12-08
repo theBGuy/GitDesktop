@@ -1,5 +1,12 @@
 import { useSelector } from "@tanstack/react-store";
-import { useEffectEvent, useId, useMemo, useRef, useState } from "react";
+import {
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -11,7 +18,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
-import { CREATE_PENDING_GENERATE_REASON } from "@/features/conversations/useAiStream";
+import {
+  CREATE_PENDING_GENERATE_REASON,
+  useCancelOnIdentityChange,
+} from "@/features/conversations/useAiStream";
 import { branchNamePlaceholder } from "@/lib/ai/branch-prefixes";
 import {
   branchNameError,
@@ -38,6 +48,7 @@ import {
   useBranchNameGenerateAction,
 } from "./GenerateBranchNameButton";
 import {
+  type BranchNameSource,
   type CommittedNameSource,
   useGenerateBranchName,
 } from "./useGenerateBranchName";
@@ -68,6 +79,7 @@ export function CreateBranchDialog({
   allBranchNames,
   committedFallback,
   committedStatus,
+  committedRev,
   currentName,
   defaultName,
   onOpenSettings,
@@ -90,6 +102,9 @@ export function CreateBranchDialog({
   /** How the committed-work lookup stands (pending/error are surfaced rather
    *  than read as "there is none"). */
   committedStatus: "ready" | "pending" | "error";
+  /** The checked-out ref in rev form (`"HEAD"` when detached), which a
+   *  generation's own committed-work lookup compares; null while closed. */
+  committedRev: string | null;
   currentName: string | null;
   defaultName: string | null;
   onOpenSettings: (section: "ai") => void;
@@ -109,6 +124,23 @@ export function CreateBranchDialog({
     branchNameGen.cancel();
     onOpenChange(false);
   };
+  // The open session a name generation was pressed in. The host also closes
+  // this dialog itself (a repo switch, a rename), bypassing `closeDialog`, so a
+  // close or a repo change drops it and cancels the run, and a name arriving for
+  // any other session than the open one is discarded. An identity change, not
+  // an effect cleanup: an <Activity> hide must not cancel the run.
+  const nameSessionRef = useRef<object | null>(null);
+  // The committed rev a run was handed at its press, and the live HEAD props a
+  // committed-work name is checked against when it arrives.
+  const pressedRevRef = useRef<string | null>(null);
+  const liveHeadRef = useRef({ currentName, committedRev });
+  useLayoutEffect(() => {
+    liveHeadRef.current = { currentName, committedRev };
+  }, [currentName, committedRev]);
+  useCancelOnIdentityChange(open ? repoPath : "", () => {
+    nameSessionRef.current = null;
+    branchNameGen.cancel();
+  });
 
   // The base picker owns its own data; the dialog hides the whole field when
   // there's no offerable base to pick (unborn HEAD / fresh repo → submit with no
@@ -216,11 +248,32 @@ export function CreateBranchDialog({
     hasChanges,
     headExists,
     entries,
-    recentBranches: allBranchNames,
     nameTarget: "new-branch",
     committedFallback: baseIsHead ? committedFallback : null,
-    onName: (name) => createForm.setFieldValue("name", name),
+    committedRev: baseIsHead ? committedRev : null,
+    onName: (name: string, source: BranchNameSource) => {
+      const pressed = nameSessionRef.current;
+      if (pressed === null || pressed !== sessionRef.current) return;
+      // A name from committed work describes HEAD's commits, so it lands only
+      // while the base is still HEAD at the rev the run read (the same rule as
+      // `baseIsHead`). A working-tree name comes along whatever the base.
+      if (source === "committed") {
+        const base = createForm.getFieldValue("base");
+        const live = liveHeadRef.current;
+        const headStill = base === "" || base === live.currentName;
+        if (!headStill || live.committedRev !== pressedRevRef.current) return;
+      }
+      createForm.setFieldValue("name", name);
+    },
   });
+  const generate: typeof generateAction = {
+    enabled: generateAction.enabled,
+    run: () => {
+      nameSessionRef.current = sessionRef.current;
+      pressedRevRef.current = baseIsHead ? committedRev : null;
+      generateAction.run();
+    },
+  };
   // This dialog opens from the header over any tab, including Changes where the
   // global generate-commit-message action is live. The chord is swallowed here
   // whenever it may fire, generate-capable or not (the hook mirrors the global
@@ -229,8 +282,8 @@ export function CreateBranchDialog({
   // already been sent.
   const isSubmitting = useSelector(createForm.store, (s) => s.isSubmitting);
   const generateChord = useGenerateChord({
-    enabled: generateAction.enabled && !isSubmitting,
-    run: generateAction.run,
+    enabled: generate.enabled && !isSubmitting,
+    run: generate.run,
   });
 
   return (
@@ -290,7 +343,7 @@ export function CreateBranchDialog({
           </createForm.AppField>
           <GenerateBranchNameButton
             gen={branchNameGen}
-            action={generateAction}
+            action={generate}
             hint={generateChord.hint}
             aiEnabled={aiEnabled}
             aiConfigured={aiConfigured}

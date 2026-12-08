@@ -6,6 +6,7 @@ import {
   SparkleIcon,
   XIcon,
 } from "@phosphor-icons/react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useSelector } from "@tanstack/react-store";
 import {
   useEffect,
@@ -64,10 +65,13 @@ import {
   useFinishAndSurface,
 } from "@/features/conversations/useAiStream";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
+import { awaitQueryInput } from "@/lib/ai/generate-inputs";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { useAppForm } from "@/lib/form";
 import { normPath } from "@/lib/git/path";
 import {
+  forgeStatusOptions,
+  tagListOptions,
   useBranches,
   useCreateRelease,
   useForgeStatus,
@@ -111,6 +115,64 @@ const RELEASE_DEFAULTS = {
   draft: false,
 };
 
+/** Whether `tag` is a new tag, and the previous tag generated notes start from:
+ *  the user's override, else the semver resolution, kept only when it names an
+ *  existing tag. Derived (not effect-synced) so it can't go stale across reopens;
+ *  the AI run calls it again over the tag list it awaited. */
+function releaseTagRange({
+  tag,
+  initialTag,
+  tagNames,
+  previousTagOverride,
+}: {
+  tag: string;
+  initialTag: string | undefined;
+  tagNames: string[];
+  previousTagOverride: string | null;
+}): { isNewTag: boolean; previousTag: string; effectivePreviousTag: string } {
+  const previousTag = previousTagOverride ?? findPreviousTag(tag, tagNames);
+  return {
+    isNewTag: !initialTag && isNewTagName(tag, tagNames),
+    previousTag,
+    effectivePreviousTag: tagNames.includes(previousTag.trim())
+      ? previousTag.trim()
+      : "",
+  };
+}
+
+/** The range a notes run reads, under the tag it was requested for: a new
+ *  tag's target and the effective previous tag. A delivery lands only while
+ *  the live dialog yields the same one, so a tag-list refresh that moves the
+ *  automatic previous tag drops the notes as an edit would. */
+interface ReleaseRunRange {
+  tag: string;
+  isNewTag: boolean;
+  target: string;
+  previousTag: string;
+}
+
+function releaseRunRange(input: {
+  tag: string;
+  initialTag: string | undefined;
+  tagNames: string[];
+  previousTagOverride: string | null;
+  target: string;
+}): ReleaseRunRange {
+  const range = releaseTagRange(input);
+  return {
+    tag: input.tag,
+    isNewTag: range.isNewTag,
+    target: range.isNewTag ? input.target.trim() : "",
+    previousTag: range.effectivePreviousTag,
+  };
+}
+
+const sameRunRange = (a: ReleaseRunRange, b: ReleaseRunRange) =>
+  a.tag === b.tag &&
+  a.isNewTag === b.isNewTag &&
+  a.target === b.target &&
+  a.previousTag === b.previousTag;
+
 /** The submit's hold while GitHub's own (non-AI) notes generator runs. */
 const GENERATED_NOTES_PENDING_REASON = "Wait for the generated notes to finish";
 
@@ -135,6 +197,7 @@ export function CreateReleaseDialog({
   /** Pre-fill + lock the tag (creating a release for an existing tag). */
   initialTag?: string;
 }) {
+  const queryClient = useQueryClient();
   const createRelease = useCreateRelease(repoPath);
   const offlineHold = useOfflineHold();
   const githubNotes = useGithubReleaseNotes(repoPath);
@@ -216,10 +279,6 @@ export function CreateReleaseDialog({
   // work — they fall back to local commits).
   const releaseProvider = useForgeStatus(repoPath).data?.provider;
   const isGitLab = releaseProvider === "gitlab";
-  // GitHub (or an unrecognized host that still routes through gh) is the only
-  // provider with an auto-changelog API — gates the `gh` call in the AI hook.
-  const isGitHub =
-    releaseProvider !== "gitlab" && releaseProvider !== "bitbucket";
   // Release notes autolink the same `@`/`#`/`!` references a comment does.
   // Releases are repo-wide, so the candidate lists come off origin.
   const mentions = useMentionCandidates({
@@ -252,6 +311,12 @@ export function CreateReleaseDialog({
     null,
   );
   const notesEditorRef = useRef<MarkdownEditorHandle>(null);
+  // The override a settle compares against; the tag and target are read off
+  // the form at that point.
+  const overrideRef = useRef(previousTagOverride);
+  useLayoutEffect(() => {
+    overrideRef.current = previousTagOverride;
+  }, [previousTagOverride]);
   // Which repo's draft the form holds — stamped on every open transition, ahead
   // of the seed's skip arms (those hold a seed off only for a draft already this
   // repo's). A dialog left open across a repo switch never re-seeds, so this
@@ -337,19 +402,32 @@ export function CreateReleaseDialog({
     !initialTag && tagTrimmed && !isExistingTag
       ? validateTagName(tagTrimmed)
       : null;
-  const isNewTag = !initialTag && isNewTagName(tagTrimmed, tagNames);
+  const { isNewTag, previousTag, effectivePreviousTag } = releaseTagRange({
+    tag: tagTrimmed,
+    initialTag,
+    tagNames,
+    previousTagOverride,
+  });
   const canCreate = isNewTag && !createdTags.includes(tagTrimmed);
   // The target is part of the payload for any new tag; the picker shows once
   // the field settles.
   const showTarget = isNewTag && tagSettled;
 
-  // Previous tag for generated notes: the user's override, else the semver
-  // resolution. Derived (not effect-synced) so it can't go stale across reopens.
-  const defaultPreviousTag = findPreviousTag(tagTrimmed, tagNames);
-  const previousTag = previousTagOverride ?? defaultPreviousTag;
-  const effectivePreviousTag = tagNames.includes(previousTag.trim())
-    ? previousTag.trim()
-    : "";
+  // The live range a run's delivery must match: the form and the override over
+  // the tag list the cache holds now (it answers ahead of this render).
+  const liveRunRange = (repo: string) =>
+    releaseRunRange({
+      tag: form.getFieldValue("tag").trim(),
+      initialTag,
+      tagNames: (
+        queryClient.getQueryData<{ name: string }[]>(
+          tagListOptions(repo).queryKey,
+        ) ?? []
+      ).map((t) => t.name),
+      previousTagOverride: overrideRef.current,
+      target: form.getFieldValue("target"),
+    });
+
   const previousTagValue = previousTag ? { name: previousTag } : null;
   const previousTagUnknown = previousTag.trim() !== "" && !effectivePreviousTag;
 
@@ -403,6 +481,13 @@ export function CreateReleaseDialog({
     // This mutation outlives both axes, and no identity-cancel can abort it.
     const startRepo = normPath(repoPath);
     const startTag = tagIdentity;
+    const pressRange = releaseRunRange({
+      tag: requestedFor,
+      initialTag,
+      tagNames,
+      previousTagOverride,
+      target,
+    });
     const switchedAway = () =>
       normPath(useUiStore.getState().repoPath ?? "") !== startRepo ||
       liveTagRef.current !== startTag;
@@ -411,8 +496,8 @@ export function CreateReleaseDialog({
     try {
       gen = await githubNotes.mutateAsync({
         tag: requestedFor,
-        target: isNewTag ? target.trim() : "",
-        previousTag: effectivePreviousTag,
+        target: pressRange.target,
+        previousTag: pressRange.previousTag,
       });
     } catch (e) {
       if (switchedAway()) return;
@@ -426,9 +511,9 @@ export function CreateReleaseDialog({
     }
     // Nothing below awaits, so this one check covers every settle arm that follows.
     if (switchedAway()) return;
-    // The response belongs to the tag it was requested for — a reseeded or
-    // retyped form is another release, and stale notes must not touch it.
-    if (form.getFieldValue("tag").trim() !== requestedFor) {
+    // The response belongs to the range it was requested for — a reseeded or
+    // retyped form, or a moved range, is another release's notes.
+    if (!sameRunRange(pressRange, liveRunRange(repoPath))) {
       surface.noteRunSettled(false);
       return;
     }
@@ -447,18 +532,45 @@ export function CreateReleaseDialog({
     if (!tagTrimmed) return;
     // Same requestedFor rule as From-GitHub: a retyped form is another release.
     const requestedFor = tagTrimmed;
+    // Pinned at the press; the tag list and the provider are read inside the
+    // run, so a press made before either loaded gets the range a later one would.
+    const pressRepo = repoPath;
+    const pressTarget = target.trim();
+    const pressOverride = previousTagOverride;
+    // The range the run resolved, set before its stream starts.
+    const run: { range: ReleaseRunRange | null } = { range: null };
+    const runRangeShown = () =>
+      run.range !== null && sameRunRange(run.range, liveRunRange(pressRepo));
     form.setFieldValue("notes", "");
     aiNotes
       .generate({
         tag: requestedFor,
-        target: isNewTag ? target.trim() : requestedFor,
-        previousTag: effectivePreviousTag,
         repoName,
-        isGitHub,
+        inputs: async (wait) => {
+          const [tags, forge] = await Promise.all([
+            awaitQueryInput(queryClient, tagListOptions(pressRepo), wait),
+            awaitQueryInput(queryClient, forgeStatusOptions(pressRepo), wait),
+          ]);
+          const range = releaseRunRange({
+            tag: requestedFor,
+            initialTag,
+            tagNames: (tags ?? []).map((t) => t.name),
+            previousTagOverride: pressOverride,
+            target: pressTarget,
+          });
+          run.range = range;
+          // GitHub (or an unrecognized host that still routes through gh) is the
+          // only provider with an auto-changelog API; an unanswered read keeps it.
+          const provider = forge?.provider;
+          return {
+            target: range.isNewTag ? range.target : requestedFor,
+            previousTag: range.previousTag,
+            isGitHub: provider !== "gitlab" && provider !== "bitbucket",
+          };
+        },
         onResult: (body) => {
-          if (form.getFieldValue("tag").trim() === requestedFor) {
-            form.setFieldValue("notes", body);
-          }
+          if (runRangeShown()) form.setFieldValue("notes", body);
+          else aiNotes.cancel();
         },
       })
       .then(
@@ -470,7 +582,7 @@ export function CreateReleaseDialog({
             tagSwitchAbortRef.current = false;
             return;
           }
-          if (form.getFieldValue("tag").trim() !== requestedFor) {
+          if (!runRangeShown()) {
             surface.noteRunSettled(false);
             return;
           }

@@ -58,15 +58,19 @@ import { useUiStore } from "@/lib/stores/ui";
 import { useContainerWidth } from "@/lib/use-container-width";
 import { cn } from "@/lib/utils";
 import {
+  changedFilesLabel,
   closeTabLabel,
   KEEP_TEXT,
   keepLabel,
   MISSING_FOLDER,
+  NOT_WATCHED,
   opensInWorktreeLabel,
   PLUS_LABEL,
   provisionalSlotText,
   retargetedNotice,
   TAB_STRIP_LABEL,
+  tabDotText,
+  tabMarksText,
   worktreeLabel,
 } from "./strings";
 import {
@@ -84,7 +88,15 @@ import {
 } from "./strip-landings";
 import { TabOverflowMenu } from "./TabOverflowMenu";
 import { TabRowMenuItems } from "./TabRowMenu";
-import { foldTabs, rovingTarget, type TabView, tabViews } from "./tab-model";
+import { useLatchedWatchedTabs, useTabMarks } from "./tab-marks";
+import {
+  countMarkText,
+  foldTabs,
+  rovingTarget,
+  type TabMark,
+  type TabView,
+  tabViews,
+} from "./tab-model";
 import {
   noteRetarget,
   releaseCellKeys,
@@ -176,6 +188,9 @@ function TabCell({
   current,
   busy,
   missing,
+  mark,
+  unwatched,
+  notWatchedId,
   lifted,
   dropEdge,
   tabIndex,
@@ -188,6 +203,13 @@ function TabCell({
   current: boolean;
   busy: boolean;
   missing: boolean;
+  /** The watcher's marks; null for a tab with none to show, such as the current
+   *  tab, an opening one, a missing one, one past the cap, or a watched one
+   *  before its watcher's first write. */
+  mark: TabMark | null;
+  /** Hidden and past the watch cap: described by the strip's shared span. */
+  unwatched: boolean;
+  notWatchedId: string;
   lifted: boolean;
   dropEdge: "left" | "right" | null;
   tabIndex: number;
@@ -203,6 +225,24 @@ function TabCell({
   const hint = useReopenHint(current ? "" : view.rowPath, repoPath, busy);
   const state = current ? "current" : "idle";
   const worktree = current ? currentWorktree : (hint?.name ?? null);
+  const count = mark?.count ?? 0;
+  const dot =
+    mark === null ? null : tabDotText(mark.unread, mark.tasksFinished);
+  // At most one description, in this order: the missing folder, past the cap,
+  // the marks. The first and last use the cell's own span.
+  const ownText = missing ? MISSING_FOLDER : tabMarksText(mark);
+  const describedBy = (() => {
+    switch (true) {
+      case missing:
+        return descId;
+      case unwatched:
+        return notWatchedId;
+      case ownText !== null:
+        return descId;
+      default:
+        return undefined;
+    }
+  })();
   return (
     <div
       data-strip-cell={view.identity}
@@ -221,7 +261,8 @@ function TabCell({
         tabIndex={tabIndex}
         aria-current={current ? "page" : undefined}
         aria-busy={busy || undefined}
-        aria-describedby={missing ? descId : undefined}
+        aria-describedby={describedBy}
+        title={unwatched ? NOT_WATCHED : undefined}
         onClick={onPick}
         className={cn(
           "flex min-w-0 flex-1 items-center gap-1.5 pl-2 text-left",
@@ -247,7 +288,7 @@ function TabCell({
             {" "}
             <span
               key={view.identity}
-              className="max-w-16 shrink-0 truncate font-normal text-muted-foreground"
+              className="max-w-16 min-w-0 truncate font-normal text-muted-foreground"
               onMouseEnter={clipTitle(view.suffix)}
             >
               {view.suffix}
@@ -266,11 +307,27 @@ function TabCell({
             <WarningIcon className="size-3" weight="bold" aria-hidden />
           </span>
         )}
+        {count > 0 && (
+          <span
+            className="shrink-0 tabular-nums text-muted-foreground"
+            title={changedFilesLabel(count)}
+            aria-hidden
+          >
+            {countMarkText(count)}
+          </span>
+        )}
+        {dot !== null && (
+          <span
+            className="size-1.5 shrink-0 rounded-full bg-primary"
+            title={dot}
+            aria-hidden
+          />
+        )}
       </button>
       {/* `hidden`, not sr-only: the describedby reference still reads it. */}
-      {missing && (
+      {ownText !== null && (
         <span id={descId} hidden>
-          {MISSING_FOLDER}
+          {ownText}
         </span>
       )}
       <button
@@ -372,6 +429,19 @@ function TabRow({
   const recents = useSettings().data?.recentRepos;
   const current = useCurrentTab();
   const settled = useCurrentTabSettled();
+  const marks = useTabMarks();
+  // The same latch hook as the watcher host (an instance of its own), so "not
+  // watched" agrees with the watcher set while an open resolves, unless this
+  // mounts mid-open: its latch then takes its own first answer while the host's
+  // keeps its earlier set.
+  const { watched, excluded } = useLatchedWatchedTabs(
+    tabs,
+    current?.identity ?? null,
+    settled,
+  );
+  const watchedKeys = new Set(watched.map((t) => normPath(t.identity)));
+  const excludedKey = excluded === null ? null : normPath(excluded);
+  const notWatchedId = useId();
   const { label, worktreeName, pickerCurrentPath } = useOpenRepoLabel();
   const { opening, missing, cellKey } = useTabOpenState();
   const openTab = useOpenTab();
@@ -418,6 +488,20 @@ function TabRow({
   const foldedViews = folded.flatMap((i) => views[i] ?? []);
   const visibleIds = shownViews.map((v) => v.identity);
   const foldedIds = foldedViews.map((v) => v.identity);
+  const isUnwatched = (identity: string) => {
+    const key = normPath(identity);
+    return (
+      !missing.has(identity) && !watchedKeys.has(key) && key !== excludedKey
+    );
+  };
+  const anyShownUnwatched = shownViews.some((v) => isUnwatched(v.identity));
+  const foldedUnwatched = new Set(foldedIds.filter(isUnwatched));
+  const foldedMarks = new Map(
+    foldedViews.flatMap((v) => {
+      const mark = marks.get(normPath(v.identity));
+      return mark === undefined ? [] : [[v.identity, mark] as const];
+    }),
+  );
   const items = [
     ...visibleIds,
     ...(foldedViews.length > 0 ? ["more"] : []),
@@ -826,13 +910,23 @@ function TabRow({
         <ContextMenuTrigger className="contents">
           {shownViews.map((view) => {
             const isCurrent = current?.identity === view.identity;
+            const isMissing = missing.has(view.identity);
+            const unwatched = isUnwatched(view.identity);
+            const busy = opening?.identity === view.identity;
             return (
               <TabCell
                 key={cellKey(view.identity)}
                 view={view}
                 current={isCurrent}
-                busy={opening?.identity === view.identity}
-                missing={missing.has(view.identity)}
+                busy={busy}
+                missing={isMissing}
+                mark={
+                  isCurrent || isMissing || unwatched || busy
+                    ? null
+                    : (marks.get(normPath(view.identity)) ?? null)
+                }
+                unwatched={unwatched}
+                notWatchedId={notWatchedId}
                 lifted={drag?.identity === view.identity}
                 dropEdge={dropEdgeOf(view.identity)}
                 tabIndex={tabIndexOf(view.identity)}
@@ -878,11 +972,20 @@ function TabRow({
           )}
         </ContextMenuContent>
       </ContextMenu>
+      {/* One span for every past-cap cell, outside them all, so a cell keeps
+          one description of its own. */}
+      {anyShownUnwatched && (
+        <span id={notWatchedId} hidden>
+          {NOT_WATCHED}
+        </span>
+      )}
       {foldedViews.length > 0 && (
         <TabOverflowMenu
           views={foldedViews}
           openingId={opening?.identity ?? null}
           missing={missing}
+          marks={foldedMarks}
+          unwatched={foldedUnwatched}
           repoPath={repoPath}
           tabIndex={tabIndexOf("more")}
           onPick={(identity) => {

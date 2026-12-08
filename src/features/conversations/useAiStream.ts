@@ -14,7 +14,7 @@ import { repoNameFromPath } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
 
-type Settings = Awaited<ReturnType<typeof loadSettings>>;
+export type Settings = Awaited<ReturnType<typeof loadSettings>>;
 
 /** Why a create dialog's Generate holds while its own create is in flight: the
  *  draft has already been sent, and the settle closes the dialog holding it. */
@@ -31,10 +31,11 @@ export interface AiStreamRequest {
  * AbortController, the `generating` flag, settings load, client creation, the
  * for-await accumulation loop, and the MissingApiKeyError / error toasts.
  *
- * `buildRequest` does its own context fetch + prompt build and may return null
- * to bail silently (after toasting itself). `onChunk` fires with the cumulative
- * buffer per delta for live previews. `run` resolves with the final buffer, or
- * null if it bailed / aborted / errored, so the caller can parse the result.
+ * `buildRequest` does its own context fetch + prompt build (handed the run's
+ * abort signal) and may return null to bail silently (after toasting itself).
+ * `onChunk` fires with the cumulative buffer per delta for live previews. `run`
+ * resolves with the final buffer, or null if it bailed / aborted / errored, so
+ * the caller can parse the result.
  *
  * The one-shot generator path (`createAiClient`): HTTP providers stream over the
  * AI SDK, CLI providers stream from an agent-CLI subprocess through
@@ -51,7 +52,10 @@ export function useAiStream(repoPath: string) {
 
   const run = useCallback(
     async (
-      buildRequest: (settings: Settings) => Promise<AiStreamRequest | null>,
+      buildRequest: (
+        settings: Settings,
+        signal: AbortSignal,
+      ) => Promise<AiStreamRequest | null>,
       opts?: { onChunk?: (buffer: string) => void },
     ): Promise<string | null> => {
       const abort = new AbortController();
@@ -59,7 +63,7 @@ export function useAiStream(repoPath: string) {
       setGenerating(true);
       try {
         const settings = await loadSettings();
-        const request = await buildRequest(settings);
+        const request = await buildRequest(settings, abort.signal);
         if (!request) return null;
         const client = await createAiClient(settings.ai);
         let buffer = "";
@@ -69,10 +73,14 @@ export function useAiStream(repoPath: string) {
           abortSignal: abort.signal,
           repoPath,
         })) {
+          // A stream may keep yielding after its abort (a provider that ignores
+          // the signal), and the caller has moved on by then: nothing past the
+          // abort reaches it, the final buffer included.
+          if (abort.signal.aborted) break;
           buffer += chunk;
           opts?.onChunk?.(buffer);
         }
-        return buffer;
+        return abort.signal.aborted ? null : buffer;
       } catch (e) {
         if (!abort.signal.aborted) {
           // The surface that started this run may be off-screen by now, so a
@@ -173,9 +181,9 @@ export interface FinishAndSurfaceOpts {
  * own: `consumeSkipSeed`, for an identity axis that moved on or a draft request
  * that outranks the waiting one.
  * `shouldSkipSeed` is the seed guard rather than each caller's own
- * `generating ||`, because `run` awaits its context fetch before the stream and
- * the abort reaches only the stream: a discarded run can keep `generating` true
- * for seconds, and a reopen inside that window must reseed.
+ * `generating ||`, because a run's own diff read is not abortable: a discarded
+ * run can keep `generating` true until that read returns, and a reopen inside
+ * that window must reseed.
  */
 export function useFinishAndSurface(
   repoPath: string,

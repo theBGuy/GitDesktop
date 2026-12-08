@@ -65,6 +65,7 @@ const FOLDER = submoduleFolder(REPO, SUB);
 const REMOVED = {
   refusedDirty: false,
   refusedUnreadable: null,
+  refusedEmbedded: null,
 } as unknown as SubmoduleRemoveOutcome;
 
 // No unmerged path or unsettled .gitmodules, no operation, a listed path, a
@@ -124,6 +125,7 @@ function removeSubmodule(force = false) {
     path: SUB,
     force,
     deleteModuleData: false,
+    deleteEmbeddedRepo: false,
   });
 }
 
@@ -228,6 +230,7 @@ describe("the refusal is predicted in the backend's own check order", () => {
       {
         refusedDirty: true,
         refusedUnreadable: null,
+        refusedEmbedded: null,
         moduleDataDeleted: false,
         moduleDataError: null,
       },

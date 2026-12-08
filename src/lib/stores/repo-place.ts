@@ -1,5 +1,10 @@
+import { normPath } from "@/lib/git/path";
 import type { RemoteLens } from "@/lib/git/types";
-import { onRepoTabsChange, type RepoTabEntry } from "@/lib/repo-tabs/store";
+import {
+  onRepoTabsChange,
+  type RepoTabEntry,
+  removalUndone,
+} from "@/lib/repo-tabs/store";
 import {
   type AnchorReader,
   departingTrail,
@@ -116,32 +121,58 @@ export function placePatch(
   };
 }
 
+// Both maps key by normPath(identity), so another spelling of a tab's identity
+// finds its place.
 const places = new Map<string, RepoPlace>();
+// The places of identities a delivery omitted, each with the id of the change whose
+// delivery parked it (none when no change made it), kept until the identity is
+// listed again; takeRepoPlace never reads them.
+const parked = new Map<string, { place: RepoPlace; change?: number }>();
 
 export function saveRepoPlace(identity: string, place: RepoPlace): void {
-  places.set(identity, place);
+  places.set(normPath(identity), place);
 }
 
 /** Reads and removes. */
 export function takeRepoPlace(identity: string): RepoPlace | null {
-  const place = places.get(identity) ?? null;
-  places.delete(identity);
+  const key = normPath(identity);
+  const place = places.get(key) ?? null;
+  places.delete(key);
   return place;
 }
 
 /** Test-only: forgets every saved place. */
 export function __resetRepoPlacesForTests(): void {
   places.clear();
+  parked.clear();
 }
 
-// A delivered list is the whole truth: an identity it omits has no tab any more, so its
-// place goes. Writes nothing else, the UI store included.
-const unsubscribe = onRepoTabsChange((tabs: readonly RepoTabEntry[]) => {
-  const kept = new Set(tabs.map((t) => t.identity));
-  for (const identity of places.keys()) {
-    if (!kept.has(identity)) places.delete(identity);
-  }
-});
+// An identity a delivered list omits has no tab, so its place is parked with the
+// delivering change's id, or none when no change made the delivery (a load, a save
+// bringing in another instance's list). A rollback that lists it again restores it
+// when `removalUndone` holds for that change, unless the identity holds a place now;
+// any other re-list discards it, so a deliberate re-add opens fresh and a saved
+// close's park stays gone. Writes nothing else, the UI store included.
+const unsubscribe = onRepoTabsChange(
+  (tabs: readonly RepoTabEntry[], delivery) => {
+    const kept = new Set(tabs.map((t) => normPath(t.identity)));
+    for (const [key, place] of places) {
+      if (kept.has(key)) continue;
+      parked.set(key, { place, change: delivery?.change });
+      places.delete(key);
+    }
+    for (const [key, entry] of parked) {
+      if (!kept.has(key)) continue;
+      parked.delete(key);
+      if (
+        delivery?.rollback === true &&
+        !places.has(key) &&
+        removalUndone(key, entry.change)
+      )
+        places.set(key, entry.place);
+    }
+  },
+);
 
 // A dev re-execution of this module would otherwise stack a second listener.
 import.meta.hot?.dispose(() => unsubscribe());

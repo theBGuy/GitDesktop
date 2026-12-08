@@ -20,6 +20,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useExpandableEditor } from "@/components/use-expandable-editor";
 import {
   CREATE_PENDING_GENERATE_REASON,
   useFinishAndSurface,
@@ -40,7 +41,10 @@ import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import { updateLocalPr } from "@/lib/pulls/local";
 import { useCreateLocalPr } from "@/lib/pulls/queries";
-import { deleteReviewNote } from "@/lib/review-notes/store";
+import {
+  consumeReviewNote,
+  hasCachedReviewNote,
+} from "@/lib/review-notes/queries";
 import { useAiEnabled } from "@/lib/settings/queries";
 import { originNoteFor } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
@@ -66,6 +70,12 @@ import {
   UNCHOSEN_COPY,
   unchosenSide,
 } from "./pr-branch-defaults";
+import {
+  localPrIdentity,
+  pinReviewNotes,
+  resolvePrForgeInputs,
+  sameLocalPrIdentity,
+} from "./pr-generate-inputs";
 import { ReviewerNotesField } from "./ReviewerNotesField";
 import { useLandStrandedFocus } from "./use-land-stranded-focus";
 import { useBranchPickerOptions } from "./useBranchPickerOptions";
@@ -184,6 +194,9 @@ export function CreateLocalPrDialog({
     onSubmit: async ({ value }) => {
       const run = createHold.begin();
       setSentPair({ repo: repoPath, head: value.head, base: value.base });
+      // Decided before the first await, so a read landing or evicted mid-create
+      // can't change whether the create consumes the head's note.
+      const noteCached = hasCachedReviewNote(queryClient, repoPath, value.head);
       let created = false;
       try {
         // Append the linked-issue chips as their exact keyword lines via the
@@ -238,8 +251,8 @@ export function CreateLocalPrDialog({
               });
             }
           }
-          // Consume the deposit — the create consumed the note. Best-effort.
-          void deleteReviewNote(repoPath, value.head).catch(() => undefined);
+          // Consume the deposit only when the cache held this head's note at submit.
+          if (noteCached) consumeReviewNote(queryClient, repoPath, value.head);
         }
         // This dialog is retained across repo switches, so a create settling
         // after one would aim the tab, the selection, and the close at whatever
@@ -299,6 +312,9 @@ export function CreateLocalPrDialog({
   // can't tell drafts apart within one repo, since closing and reopening
   // mid-create puts a fresh draft behind the same path.
   const createHold = useDraftCreateHold(form);
+  // ReviewerNotesField's answer to whether the user owns the notes' value;
+  // reset with the draft.
+  const notesOwnedRef = useRef(false);
 
   // Decided in the open's first render, from the inputs the seed reads, so the
   // reopen that keeps the sent draft lists its pair from its first frame and no
@@ -349,6 +365,7 @@ export function CreateLocalPrDialog({
     if (surface.shouldSkipSeed(generating)) return;
     if ((sameRepoInFlight || keptFailure) && !isNewRequest) return;
     createHold.nextDraft();
+    notesOwnedRef.current = false;
     // Reset the linked-issue chips (and their dismissed/probed refs) to empty —
     // the dialog opens with no seeded body refs; extraction/AI seeding then
     // repopulates from the head branch + commits.
@@ -416,7 +433,7 @@ export function CreateLocalPrDialog({
     toggleKeyword: toggleIssueKeyword,
     remove: removeIssue,
     pick: pickIssue,
-    buildCandidates: buildIssueCandidates,
+    pinCandidates: pinIssueCandidates,
     upsertFromDraft: upsertAiIssues,
   } = useLinkedIssueChips({
     repoPath,
@@ -429,11 +446,37 @@ export function CreateLocalPrDialog({
   // AI title+description generation — shared by the Generate button's onClick and
   // the dialog-local generate chord below. Verbatim the button's prior body.
   function runGenerate() {
+    // Pinned in the handler, so a reseed before the run's first read can't mix
+    // two cycles' chips and generations.
+    const resolveIssues = pinIssueCandidates();
+    const resolveNotes = pinReviewNotes(
+      queryClient,
+      repoPath,
+      head,
+      notes,
+      notesOwnedRef.current,
+    );
+    // A result lands only while the form's identity equals the pressed one; any
+    // other cancels the run and writes nothing.
+    const pressed = localPrIdentity(base, head, createHold.draft());
+    const pairMoved = () => {
+      const live = form.state.values;
+      if (
+        sameLocalPrIdentity(
+          localPrIdentity(live.base, live.head, createHold.draft()),
+          pressed,
+        )
+      )
+        return false;
+      cancel();
+      return true;
+    };
     generate(
       base,
       head,
       ahead.map((c) => c.subject),
       (d) => {
+        if (pairMoved()) return;
         form.setFieldValue("title", d.title);
         form.setFieldValue("body", d.body);
         // Union the model's proposed issue links into the chip cluster (same
@@ -441,16 +484,25 @@ export function CreateLocalPrDialog({
         upsertAiIssues({ closes: d.closes, relates: d.relates });
       },
       // Local PRs keep the base GitHub prompt wording (no provider) and propose
-      // no labels. The trailing args are the author's reviewer notes (reflected
-      // into the generated description) and the grounded issue candidates —
-      // chips pinned first, then top-ranked open issues.
+      // no labels; the issue candidates follow the awaited tracker check.
+      async (wait) => {
+        const notesP = resolveNotes(wait);
+        const { canLinkIssues } = await resolvePrForgeInputs(
+          queryClient,
+          repoPath,
+          wait,
+          { withJira: false },
+        );
+        return {
+          availableLabels: [],
+          issueCandidates: await resolveIssues(canLinkIssues, wait),
+          reviewNotes: await notesP,
+        };
+      },
       undefined,
-      [],
-      notes.trim() || undefined,
-      buildIssueCandidates(),
     ).then(
       // Resolves with the COMPLETE draft, or null on bail/abort/error.
-      (final) => surface.noteRunSettled(final !== null),
+      (final) => surface.noteRunSettled(final !== null && !pairMoved()),
       // Two-arm, never a trailing .catch: a settle must be reported exactly
       // once, and a throw in the arm above must not report a second time.
       () => surface.noteRunSettled(false),
@@ -527,10 +579,14 @@ export function CreateLocalPrDialog({
   const titleId = useId();
   useLandStrandedFocus(titleId);
 
+  const expand = useExpandableEditor(open);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="flex max-h-[85vh] flex-col sm:max-w-2xl"
+        className={cn(
+          "flex max-h-[85vh] flex-col sm:max-w-2xl",
+          expand.contentClass,
+        )}
         // mod+enter submits from anywhere in the dialog, the X close included:
         // it's captured on DialogContent (the Popup), since the X renders as a
         // sibling of the <form>. The page-level `commit` action can't answer
@@ -538,7 +594,7 @@ export function CreateLocalPrDialog({
         // nested modal's keys, which React bubbles here across portals, are
         // ignored. Submit only when the SubmitButton would be enabled
         // (handleSubmit still enforces the field validators).
-        onKeyDown={(e) => {
+        onKeyDown={expand.composeKeyDown((e) => {
           if (fromOtherModal(e.target, e.currentTarget)) return;
           if (eventToBinding(e) === "mod+enter") {
             e.preventDefault();
@@ -554,7 +610,7 @@ export function CreateLocalPrDialog({
           // listener, where the page-level generate-commit-message can't
           // answer under an open dialog.
           generateChord.onKeyDown(e);
-        }}
+        })}
       >
         <form
           className="flex min-h-0 min-w-0 flex-col gap-4"
@@ -574,7 +630,13 @@ export function CreateLocalPrDialog({
           </DialogHeader>
 
           {/* Fields scroll; header and submit footer stay pinned. */}
-          <div className={cn(DIALOG_SCROLL, "min-h-0 flex-1 space-y-4")}>
+          <div
+            className={cn(
+              DIALOG_SCROLL,
+              "min-h-0 flex-1 space-y-4",
+              expand.bodyClass,
+            )}
+          >
             <div className="flex items-end gap-2">
               <div className="min-w-0 flex-initial" ref={attachHeadPicker}>
                 <form.AppField name="head">
@@ -678,7 +740,8 @@ export function CreateLocalPrDialog({
                   label="Description"
                   placeholder="Describe what changed and why"
                   rows={7}
-                  textareaClassName="max-h-72 min-h-24 resize-y font-mono"
+                  longForm
+                  expand={expand.editor}
                   actions={
                     !aiEnabled ? undefined : generating ? (
                       <Button
@@ -740,6 +803,7 @@ export function CreateLocalPrDialog({
                     repoPath={repoPath}
                     head={head || null}
                     field={field}
+                    ownedRef={notesOwnedRef}
                   />
                 )}
               </form.AppField>

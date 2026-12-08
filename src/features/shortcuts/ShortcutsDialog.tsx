@@ -42,7 +42,8 @@ export function ShortcutsDialog({
             Every action is rebindable in Settings → Keyboard. Unbound actions (
             — ) are still reachable from the command palette
             {paletteBinding ? ` (${formatBinding(paletteBinding)})` : ""}, which
-            opens when no dialog is open.
+            opens when no dialog is open; the description editor's expand toggle
+            keeps its button instead.
           </DialogDescription>
         </DialogHeader>
         <div

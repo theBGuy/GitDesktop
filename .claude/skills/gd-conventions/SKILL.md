@@ -471,11 +471,15 @@ chords).
   it only stops propagation, so the focused control's native press still
   happens), run only under the visible button's gate, swallow-don't-cancel while
   generating, handler mounted on `DialogContent` (the X close is a form
-  sibling). The hook returns the `hint` string so buttons can't forget it.
-  `enabled` may be a function read at keydown: a shell whose sections come and
-  go passes its sink's `canRun`, never `true`. A key without Ctrl/⌘/Alt that a
-  focused control already default-prevented stays that control's, neither run
-  nor stopped, matching the global listener's defaultPrevented skip.
+  sibling). The hook returns the `hint` string so buttons can't forget it, and
+  `chord`, the binding while the hook owns it and has a `run` (a control that
+  yields Generate's chord reads it). `enabled` may be a function read at
+  keydown: a shell whose sections come and go passes its sink's `canRun`,
+  never `true`. Any key a control below already default-prevented, chord or
+  not, stays that control's, neither run nor stopped, matching the global
+  listener's defaultPrevented skip (a Base UI checkbox keeps Space held with
+  any modifier); only a chord a control yields through `data-yields-chord`
+  passes (`preventedByControl`).
   Recorded exception: surfaces with several per-row generators and no
   focused-row concept (Edit history's reword buttons) carry no chord.
 - A generator dialog that stays mounted across its own close rides
@@ -825,6 +829,40 @@ chords).
   a filter moves only the bottom edge and the input never shifts under typing.
   The caller adds its own width and lets the list be the member that shrinks
   (`min-h-* flex-1`); `scripts/palette-dialog.test.mjs` covers the adopters.
+- A long-form description box (an issue, pull request, discussion, Jira issue,
+  project draft or status update body) passes `longForm` to `MarkdownField` /
+  `MarkdownEditor`, whose cap is `LONG_FORM_MAX_H`
+  (`src/components/long-form-size.ts`); another long-form box imports that
+  value, never a hand-written `max-h`. A dialog hosting one wires
+  `useExpandableEditor(open)` (`src/components/use-expandable-editor.ts`):
+  `contentClass` on its DialogContent (both states: it carries
+  `transition-none`), `bodyClass` on its scroll body, `composeKeyDown` around
+  its existing DialogContent keydown handler, and `editor` as the field's
+  `expand` (`scripts/expandable-editor-adopters.test.mjs` checks, per hook
+  call, that each use is present on the result: a member read for the two
+  classes, `composeKeyDown` on a `<DialogContent` tag, `editor` only as
+  `expand={…}`, the argument `open`; it targets accidental omissions, not
+  where the classes land). `composeKeyDown` runs the dialog's handler first,
+  and a key that handler prevents is never the chord's, so the dialog's own
+  keys (mod+enter submit) win over a rebinding. Both dialog-local chords
+  (Expand and `useGenerateChord`) decline any key a control inside the dialog
+  already prevented (a chip's arrows, an option's Enter, a formatting chord,
+  a Base UI checkbox's Space held with any modifier, a disabled Base
+  UI tab or menu item), except a chord a control yields through
+  `data-yields-chord` (`preventedByControl` and `YIELDS_CHORD_ATTR`,
+  `src/lib/hotkeys/binding.ts`); a held button never prevents a chord. A
+  `CodeEditor` that should give Generate its chord takes `yieldChord`: the
+  hook's `chord` while Generate's `enabled` holds, else null, as the Task
+  dialog's script box does (`chord` is the binding whenever Generate is
+  bound, owns it and has a `run`, a hidden or idle generator included);
+  every other CodeEditor keeps CodeMirror's full keymaps.
+  The `toggle-editor-expand` chord is that dialog-local matcher on the
+  registry's effective binding and deliberately has no `useHotkeyAction`
+  handler: the palette lists only registered handlers, and an open modal
+  blocks the palette anyway. The expand state resets on the open edge during
+  render (`wasOpen`), not through `useSeedOnOpen`: an effect reset paints one
+  expanded frame, and an `<Activity>` show leaves `open` unchanged, so it
+  never resets.
 
 **Layout gotchas.** `DialogContent` is a grid — truncating flex content needs
 `min-w-0` on the grid item; cap tall dialogs at `max-h-[85vh]`. A Dialog/Sheet
@@ -1259,7 +1297,28 @@ one grep away on the named symbol. Grows via Conventions-sync.
   resolves to a `TabSaveFailure` (null when saved or when nothing changes)
   and never rejects; features call them only through `useTabCommands`
   (use-tab-open.ts), which owns the failed-save notice, since the store
-  imports no toast.
+  imports no toast. `onRepoTabsChange`'s second argument carries a change's
+  id on its optimistic delivery and again, with `rollback: true`, on the
+  undo of its failed save, and a per-tab store (`tab-marks.ts` dot boundaries,
+  `repo-place.ts` places) that parks state when a tab leaves restores it on a
+  rollback only while `removalUndone` holds for the change that parked it:
+  that change's save failed, the saved list (as this window last loaded or saved
+  it) still has the tab, and no load or successful save here saw it arrive from
+  another window or leave since that change. Hidden tabs are watched by
+  `HiddenTabWatchers` (App level beside `RepoTabActions`, outside every
+  `<Activity>`): the first `HIDDEN_TAB_WATCH_CAP` non-current tabs in strip
+  order, through `useLatchedWatchedTabs` given the store's own array (it
+  compares tab objects by reference). A tab's watch folder is its reopen
+  hint held to the tab's identity, else its main folder; both are re-checked
+  every `WATCH_IDENTITY_RECHECK_MS` whether the page is hidden or not; while
+  re-checks fail, the last confirmed answer holds until the first re-check
+  after the identity read's grace (two memo windows) runs out. Marks
+  (`tab-marks.ts`) exist only under a mounted watcher, each write pinned to
+  the tab instance listed at mount (`tabInstanceListed`). Background PR sync
+  reads `watcherCovers` (`src/lib/repo-tabs/watch.ts`) and stands down for a
+  lifecycle only when the covering watcher's folder resolves to the row's
+  own automations entry, keeping any lifecycle whose rule the watcher's
+  lookup missed.
 - **Terminal processes** — every terminal process (task runs, agent session
   shells) lives in the session registry (`src/features/terminal/sessions.ts`);
   a view only attaches and detaches, so no mount or unmount starts or kills
@@ -2009,6 +2068,53 @@ one grep away on the named symbol. Grows via Conventions-sync.
   Select does not skip a disabled item on arrow keys). A new picker joins the set
   that `git grep -E "EFFORT_LEVELS|EFFORT_LEVEL_LABELS|REVIEW_EFFORTS" -- src`
   closes.
+- **Generation inputs wait inside the run** — a generator whose prompt needs a
+  query's answer takes it through `awaitQueryInput`
+  (`src/lib/ai/generate-inputs.ts`) inside its `useAiStream` run, never from a
+  `.data` snapshot read at the press: cached data at any age answers at once, a
+  read still loading is waited for under ONE deadline per run
+  (`GENERATE_INPUT_WAIT_MS`) and the run's abort signal, and a failed, paused or
+  unanswered read leaves the input out. Each run pins its inputs once, before
+  the first chunk (at the press, or for CreatePrDialog inside the run after its
+  lens gate). Delivery then checks the dialog's live identity (CreatePrDialog's
+  lens, base, head and draft; the local dialog's branch pair and draft; the
+  release dialog's tag and range; New Branch's base and committed-work source)
+  and drops a result whose identity moved, cancelling the run where it can. A
+  repo switch aborts the run instead. CreatePrDialog's identity is one
+  function, `createPrIdentity` (`src/features/pulls/create-pr-parent.ts`): lens,
+  full base ref, head and form draft, with the dialog's base reconcile applied.
+  The reconcile writes its `reseed`. The run decides its lens once, over the
+  gate's caches as they read after its forge and remotes reads settle; its
+  identity takes that lens (`cachedCreatePrIdentity` given the decided lens),
+  after the parent's read when the gate opened, and the run reads that range
+  (either direction). Its labels start once the lens is decided, so a slow
+  range never starves them. Each delivery (chunk, label pick, settle) compares
+  the run's identity with the dialog's, read over the same caches
+  (`cachedCreatePrIdentity` with no lens), so its lens never waits on a render
+  and no timing allowance is needed; the dialog's own side (fork names, default
+  base, preset) is the last committed render's. A run that couldn't read its
+  new range in time describes the pressed one and lands nothing while the
+  dialog shows the target it couldn't read, with one toast to press Generate
+  again (a pressed range with nothing to describe ends sooner, with its own
+  toast); a new range that would be the head branch itself (the dialog's
+  same-branch hold) ends the run with no draft and no toast. The local dialog
+  compares `localPrIdentity`. Reviewer notes pin the field's value only while
+  the user owns it (any edit in the editor, emptying it included, or Clear:
+  ReviewerNotesField's `ownedRef`), and a deposit never seeds an owned field;
+  otherwise the run takes the pressed head's deposit. An emptied field's
+  ownership lapses on a head change, so it takes the new head's deposit, while
+  typed text stays owned; a remount over kept text that isn't the head's cached
+  deposit counts as owned. A deposit delete (`consumeReviewNote`) empties its
+  cached copy too, under each checkout path known to share the repo's identity
+  (`emptyCachedReviewNote` alone clears one cache entry and deletes nothing),
+  and the store answers a read only after the writes queued before it
+  (`getReviewNote` runs in the store's queue; outside cold-start it is a Rust
+  read under the writers' locks). Adopters take no such value as a plain
+  argument: `useGeneratePrDescription` and `useGenerateReleaseNotes` through a
+  required `inputs` resolver, `useGenerateBranchName` by reading the branch
+  list and the committed-work lookup (`resolveCommittedNameSource`) itself, the
+  linked-issue hooks through `pinCandidates()`, called in the press handler so
+  a reseed that lands before the run's first read cannot mix two cycles.
 - **In-diff editor keep** — an editor that can open in a diff row (the line
   composer, and in an anchor row a comment edit, a thread Reply or a pending
   draft's edit) keeps its text through `useKeptDraft`
@@ -2403,11 +2509,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   their own in-process guards — `oplog.rs` its `OPLOG_LOCK` mutex,
   `review_notes.rs` its `notes_lock()` mutex — with the atomic whole-file
   replace underneath both (torn-file safety, not lost-update safety). The GUI's
-  review-notes writes route through the locked `review_notes_set_branch` /
-  `review_notes_delete_branch` Tauri commands rather than the plugin store
-  (cold-start test mode is the one exception: it aliases the store file and
-  has no second writer). A NEW store module with more than one process
-  writing adopts `store_lock` — don't assume last-writer-wins is acceptable.
+  review-notes reads, writes and relocation all route through the locked
+  `review_notes_*` Tauri commands, so the plugin store, which saves every store
+  it has open at exit, holds no copy to write back (cold-start test mode is the
+  one exception: it aliases the store file and has no second writer). A NEW
+  store module with more than one process writing adopts `store_lock` — don't
+  assume last-writer-wins is acceptable.
 - **A journal entry a record names is finished through a claim:** a finish
   or merge abort of an entry whose handles left its start (a local PR's
   paused merge or branch update) takes `oplog::claim_finish` before it

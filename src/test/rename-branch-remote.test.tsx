@@ -35,6 +35,7 @@ import type {
   RemoteRenameOutcome,
   RemoteRenameRefusal,
 } from "@/lib/git/types";
+import { formatBinding } from "@/lib/hotkeys/binding";
 import { OFFLINE_WRITE_REASON } from "@/lib/offline-writes";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -220,7 +221,6 @@ function renderDialog(
           hasChanges={false}
           headExists
           entries={[]}
-          allBranchNames={["main", "feat"]}
           committedFallback={
             props.ai
               ? {
@@ -232,6 +232,7 @@ function renderDialog(
               : null
           }
           committedStatus="ready"
+          committedRev={null}
           onOpenSettings={() => undefined}
         />
       </Profiler>
@@ -2085,6 +2086,111 @@ describe("the check and the lookup", () => {
     expect(generateSpy).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["alt+enter", "{Alt>}{Enter}{/Alt}", "{Alt>}{Enter>3/}{/Alt}"],
+    [
+      "mod+enter",
+      "{Control>}{Enter}{/Control}",
+      "{Control>}{Enter>3/}{/Control}",
+    ],
+  ])("generates on %s, never renaming", async (binding, keys, held) => {
+    vi.mocked(loadSettings).mockImplementation(async () => ({
+      ...structuredClone(DEFAULT_SETTINGS),
+      hotkeys: { "generate-commit-message": binding },
+    }));
+    vi.mocked(forgePrsOnRemoteBranch).mockResolvedValue({
+      status: "checked",
+      provider: "github",
+      items: [
+        {
+          number: 7,
+          title: "Login",
+          url: "u",
+          isDraft: false,
+          scope: "repository",
+          repo: "a/b",
+        },
+      ],
+      unchecked: [],
+    });
+    const { user } = renderDialog({ ai: true });
+    await rename(user);
+    await user.click(box());
+    await waitFor(() => expect(submit()).toHaveTextContent("Rename anyway"), {
+      timeout: 2000,
+    });
+    await waitFor(() =>
+      expect(
+        document.querySelector(`[title*="${formatBinding(binding)}"]`),
+      ).not.toBeNull(),
+    );
+    act(() => nameField().focus());
+    const prevented: boolean[] = [];
+    const record = (e: KeyboardEvent) => {
+      if (e.key === "Enter") prevented.push(e.defaultPrevented);
+    };
+    window.addEventListener("keydown", record);
+    await user.keyboard(keys);
+    window.removeEventListener("keydown", record);
+    // The generate chord's own prevention still blocks an implicit submit.
+    expect(prevented).toEqual([true]);
+    expect(generateSpy).toHaveBeenCalledTimes(1);
+    // A held chord's repeats, which the chord drops, stay the field's.
+    prevented.length = 0;
+    window.addEventListener("keydown", record);
+    await user.keyboard(held);
+    window.removeEventListener("keydown", record);
+    expect(prevented).toEqual([true, true, true]);
+    expect(generateSpy).toHaveBeenCalledTimes(2);
+    expect(gitRenameBranchRemote).not.toHaveBeenCalled();
+    expect(gitRenameBranch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["alt+enter", "{Alt>}{Enter}{/Alt}"],
+    ["mod+enter", "{Control>}{Enter}{/Control}"],
+  ])("disabled Generate on %s still blocks a rename", async (binding, keys) => {
+    vi.mocked(loadSettings).mockImplementation(async () => ({
+      ...structuredClone(DEFAULT_SETTINGS),
+      hotkeys: { "generate-commit-message": binding },
+    }));
+    vi.mocked(forgePrsOnRemoteBranch).mockResolvedValue({
+      status: "checked",
+      provider: "github",
+      items: [
+        {
+          number: 7,
+          title: "Login",
+          url: "u",
+          isDraft: false,
+          scope: "repository",
+          repo: "a/b",
+        },
+      ],
+      unchecked: [],
+    });
+    // AI off: Generate can't run, but its chord is still this dialog's.
+    const { user } = renderDialog({ ai: false });
+    await rename(user);
+    await user.click(box());
+    await waitFor(() => expect(submit()).toHaveTextContent("Rename anyway"), {
+      timeout: 2000,
+    });
+    await waitFor(() => expect(loadSettings).toHaveBeenCalled());
+    act(() => nameField().focus());
+    const prevented: boolean[] = [];
+    const record = (e: KeyboardEvent) => {
+      if (e.key === "Enter") prevented.push(e.defaultPrevented);
+    };
+    window.addEventListener("keydown", record);
+    await user.keyboard(keys);
+    window.removeEventListener("keydown", record);
+    expect(prevented).toEqual([true]);
+    expect(generateSpy).not.toHaveBeenCalled();
+    expect(gitRenameBranchRemote).not.toHaveBeenCalled();
+    expect(gitRenameBranch).not.toHaveBeenCalled();
+  });
+
   it.each<[string, RemoteBranchPulls, RegExp]>([
     [
       "an unchecked scope",
@@ -2966,9 +3072,9 @@ describe("the outcome", () => {
         hasChanges={false}
         headExists
         entries={[]}
-        allBranchNames={["main", "topic"]}
         committedFallback={null}
         committedStatus="ready"
+        committedRev={null}
         onOpenSettings={() => undefined}
       />
     );

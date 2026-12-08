@@ -8,6 +8,8 @@ import {
 } from "@testing-library/react";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocalPrView } from "@/features/pulls/LocalPrView";
+import type { PrInputs } from "@/features/pulls/useGeneratePrDescription";
+import { type InputWait, startInputWait } from "@/lib/ai/generate-inputs";
 import {
   loadBranchRules,
   loadSharedBranchRules,
@@ -91,6 +93,16 @@ vi.mock("@/features/pulls/useGeneratePrDescription", () => ({
     pickingLabels: false,
   }),
 }));
+/** Starts the captured run's inputs resolver under a real wait. The real hook
+ *  resolves it before any draft lands, and the chip hook records what the
+ *  model was fed only there. */
+function startInputs(call = 0): Promise<PrInputs> {
+  const inputs = generate.mock.calls[call][4] as (
+    wait: InputWait,
+  ) => Promise<PrInputs>;
+  const { wait, stop } = startInputWait(new AbortController().signal);
+  return inputs(wait).finally(stop);
+}
 
 const REPO = "C:/repo";
 
@@ -308,6 +320,11 @@ describe("LocalPrView Edit keeps the reference block its chips hold", () => {
     await waitFor(() => expect(generateButton).toBeEnabled());
     fireEvent.click(generateButton);
     expect(generate).toHaveBeenCalledTimes(1);
+    let fed: PrInputs | undefined;
+    await act(async () => {
+      fed = await startInputs();
+    });
+    expect(fed?.issueCandidates?.map((c) => c.number)).toContain(9);
     const onUpdate = generate.mock.calls[0][3] as (d: object) => void;
     await restatus(client, false);
     act(() =>
@@ -322,6 +339,41 @@ describe("LocalPrView Edit keeps the reference block its chips hold", () => {
     await settle();
     await saveAndClose(1);
     expect(savedBody("a")).toBe("Generated body\n\nCloses #3");
+  });
+
+  // T4. Control: pass `false` for the awaited `canLinkIssues` in LocalPrView's
+  // resolver; first failure: the candidates assertion.
+  it("feeds the run the open-issue page that answers after the press", async () => {
+    let answer: (rows: IssueInfo[]) => void = () => undefined;
+    vi.mocked(forgeIssueList).mockReturnValue(
+      new Promise((resolve) => (answer = resolve)),
+    );
+    // Generate needs a commit to describe.
+    vi.mocked(gitCompareBranches).mockResolvedValue({
+      ahead: [
+        {
+          hash: "1".padStart(40, "0"),
+          subject: "work",
+          author: "me",
+          date: "2026-01-01T00:00:00Z",
+        } as unknown as CommitSummary,
+      ],
+      behind: [],
+    });
+    renderView();
+    await openEdit(/PR A/);
+    const generateButton = await screen.findByRole("button", {
+      name: "Generate",
+    });
+    await waitFor(() => expect(generateButton).toBeEnabled());
+    fireEvent.click(generateButton);
+    expect(generate).toHaveBeenCalledTimes(1);
+    const resolved = startInputs();
+    await act(async () => answer([issue(3, "Three"), issue(5, "Five")]));
+    const fed = await resolved;
+    expect(fed.issueCandidates?.map((c) => `${c.number} ${c.title}`)).toEqual(
+      expect.arrayContaining(["3 Three", "5 Five"]),
+    );
   });
 
   it("writes no line for an extracted issue whose probe lands after linked issues went away", async () => {

@@ -131,11 +131,8 @@ function isNothingToPreserve(e: unknown): boolean {
  * EVERY other failure rethrows, which aborts the caller's read-modify-write. That is
  * the point: a transient io error or a file that parses to nothing usable means we do
  * not know what is on disk, and saving the in-memory cache over it would destroy
- * whatever we failed to read. Callers are serialized write queues, so the rejection
- * reaches the mutation's own error path (a toast, a mutation `onError`) rather than
- * being swallowed. The one caller that reloads AFTER its write — review-notes'
- * `writeBranch`, refreshing the cache behind a Rust-side writer — swallows on its own
- * side instead, since there is no pending write left for a rejection to protect.
+ * whatever we failed to read. The rejection propagates unchanged, and the caller
+ * decides what it means.
  */
 export async function reloadToleratingEmptyStore(store: Store): Promise<void> {
   try {

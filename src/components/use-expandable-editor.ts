@@ -1,0 +1,115 @@
+import type { KeyboardEvent } from "react";
+import { useState } from "react";
+import {
+  eventToBinding,
+  firesInEditable,
+  formatBinding,
+  hasModifier,
+  isEditableTarget,
+  isTypeaheadKey,
+  isTypeaheadTarget,
+  preventedByControl,
+} from "@/lib/hotkeys/binding";
+import { useEffectiveBindings, useOwnsChord } from "@/lib/hotkeys/hotkeys";
+import { fromOtherModal } from "@/lib/hotkeys/open-modal";
+
+/** What a long-form editor needs to draw its expand toggle. */
+export interface EditorExpand {
+  expanded: boolean;
+  toggle: () => void;
+  /** " (Ctrl+Shift+E)" for the toggle's `title`; "" when the action is unbound. */
+  hint: string;
+}
+
+/** The expanded dialog's max-width at `sm:` and up: the collapsed box
+ *  (`w-full` under `sm:max-w-2xl`, so min(100%, 42rem)) or 90vw capped at
+ *  1100px, whichever is wider; neither term passes the viewport. */
+export const EXPANDED_MAX_WIDTH = "max(min(100%,42rem),min(90vw,1100px))";
+/** Below `sm:` (a zoomed window), the same over the primitive's collapsed
+ *  `max-w-[calc(100%-2rem)]`, keeping its side margin. */
+export const EXPANDED_MAX_WIDTH_BASE = "max(calc(100%-2rem),min(90vw,1100px))";
+// The class string spells both out literally, since Tailwind only sees literal
+// class names; the sm: twin is needed because tw-merge keeps each breakpoint's
+// max-width apart. The form child stretches so its scroll body gets the height.
+export const EXPANDED_CONTENT_CLASS =
+  "h-[90vh] max-h-[90vh] max-w-[max(calc(100%-2rem),min(90vw,1100px))] sm:max-w-[max(min(100%,42rem),min(90vw,1100px))] [&>form]:flex-1";
+const EXPANDED_BODY_CLASS = "flex flex-col";
+// The primitive's duration-100 would transition every property (max-width and
+// max-height included) a toggle changes; keyframe open and close effects stay.
+const CONTENT_BASE_CLASS = "transition-none";
+
+/**
+ * The expand toggle of a dialog hosting one long-form description editor. The
+ * dialog appends `contentClass` to its DialogContent and `bodyClass` to its
+ * scroll body, passes `editor` to the description's MarkdownField, and wraps its
+ * DialogContent keydown with `composeKeyDown`. Expanded is per open: every open
+ * starts collapsed.
+ *
+ * The `toggle-editor-expand` chord answers the effective binding (null =
+ * inert) while this action is the chord's first holder, never from a nested
+ * modal, and declines where the global listener would (a text field, a
+ * typeahead list) and on any key a control already prevented
+ * ({@link preventedByControl}). A held chord's auto-repeat is swallowed
+ * without toggling. An input-method keydown
+ * never matches, since `eventToBinding` answers null. The dialog's own handler
+ * runs first, and a key it prevents is never the chord's.
+ */
+export function useExpandableEditor(open: boolean): {
+  expanded: boolean;
+  editor: EditorExpand;
+  contentClass: string;
+  bodyClass: string | false;
+  composeKeyDown: (
+    handler?: (e: KeyboardEvent<HTMLDivElement>) => void,
+  ) => (e: KeyboardEvent<HTMLDivElement>) => void;
+} {
+  const [expanded, setExpanded] = useState(false);
+  // Reset while rendering the open edge, so a reopen's first commit is already
+  // collapsed (an effect would paint one expanded frame first). An <Activity>
+  // hide and show leaves `open` alone, so it never resets a live draft's size.
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setExpanded(false);
+  }
+  const binding = useEffectiveBindings().get("toggle-editor-expand") ?? null;
+  const ownsChord = useOwnsChord();
+  const toggle = () => setExpanded((was) => !was);
+  const onChord = (e: KeyboardEvent<HTMLDivElement>): boolean => {
+    if (fromOtherModal(e.target, e.currentTarget)) return false;
+    if (binding === null || eventToBinding(e) !== binding) return false;
+    if (!ownsChord("toggle-editor-expand", binding)) return false;
+    if (preventedByControl(e, binding)) return false;
+    if (isEditableTarget(e.target) && !firesInEditable(binding)) return false;
+    if (
+      !hasModifier(binding) &&
+      isTypeaheadKey(binding) &&
+      isTypeaheadTarget(e.target)
+    )
+      return false;
+    e.preventDefault();
+    // A held chord's auto-repeat is swallowed, never toggled again.
+    if (!e.repeat) toggle();
+    return true;
+  };
+  return {
+    expanded,
+    editor: {
+      expanded,
+      toggle,
+      hint: binding === null ? "" : ` (${formatBinding(binding)})`,
+    },
+    contentClass: expanded
+      ? `${CONTENT_BASE_CLASS} ${EXPANDED_CONTENT_CLASS}`
+      : CONTENT_BASE_CLASS,
+    bodyClass: expanded && EXPANDED_BODY_CLASS,
+    composeKeyDown: (handler) => (e) => {
+      // A key the dialog's own handler prevents is the dialog's, even a chord a
+      // control below yields; one prevented below is judged by onChord.
+      const prevented = e.defaultPrevented;
+      handler?.(e);
+      if (!prevented && e.defaultPrevented) return;
+      onChord(e);
+    },
+  };
+}
