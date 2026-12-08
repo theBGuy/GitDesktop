@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import {
   afterAll,
   afterEach,
@@ -176,9 +176,8 @@ describe("Insights accessible names", () => {
   it("lays out code makeup as a table with units in its header", () => {
     render(<InsightsPanel repoPath="C:/repo" active />);
     const section = screen.getByRole("group", { name: "Code makeup" });
-    const table = within(section).getByRole("table", {
-      name: "Code makeup by language",
-    });
+    // Outside a card a table stays unnamed; the section group carries the name.
+    const table = within(section).getByRole("table", { name: "" });
     expect(
       within(table)
         .getAllByRole("columnheader")
@@ -190,7 +189,25 @@ describe("Insights accessible names", () => {
       within(row)
         .getAllByRole("cell")
         .map((c) => c.textContent),
-    ).toEqual(["100.0%", "900", "40"]);
+    ).toEqual(["100.0%", (900).toLocaleString(), (40).toLocaleString()]);
+  });
+
+  it.each([
+    ["Code makeup", "TypeScript"],
+    ["Top contributors", "Ada"],
+  ])("titles a %s name only while it is clipped", (title, text) => {
+    render(<InsightsPanel repoPath="C:/repo" active />);
+    const section = screen.getByRole("group", { name: title });
+    const name = within(section).getByText(text);
+    const width = (prop: "scrollWidth" | "clientWidth", value: number) =>
+      Object.defineProperty(name, prop, { configurable: true, value });
+    width("clientWidth", 40);
+    width("scrollWidth", 72);
+    fireEvent.mouseEnter(name);
+    expect(name.getAttribute("title")).toBe(text);
+    width("scrollWidth", 40);
+    fireEvent.mouseEnter(name);
+    expect(name.hasAttribute("title")).toBe(false);
   });
 
   it("names the traffic card's lists by their headings, inside the card", () => {

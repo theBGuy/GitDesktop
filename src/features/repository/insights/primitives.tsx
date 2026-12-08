@@ -284,18 +284,17 @@ export function LanguageMakeup({ languages }: { languages: LanguageStat[] }) {
           />
         ))}
       </div>
-      {/* Units live in the header once, so a narrow panel never wraps a row.
-          Number columns size to their widest value; `w-full max-w-0` hands the
-          rest to the language column and lets its names truncate. */}
-      <table
-        aria-label="Code makeup by language"
-        className="w-full border-collapse text-xs"
-      >
+      {/* Lines and Files are labelled once in the header to save width. Number
+          cells never wrap and size to their widest header or value; `w-full
+          max-w-0` hands the rest to the language column, whose header and names
+          truncate, so no row wraps. */}
+      <table className="w-full border-collapse text-xs">
         <thead>
           <tr className="text-muted-foreground">
             <th
               scope="col"
-              className="w-full max-w-0 pb-0.5 text-left font-medium"
+              // pl-4 = the dot (size-2) plus gap-2, so it sits over the names.
+              className="w-full max-w-0 truncate pb-0.5 pl-4 text-left font-medium"
             >
               Language
             </th>
