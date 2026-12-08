@@ -1,6 +1,6 @@
 import { load } from "@tauri-apps/plugin-store";
 import { withAppStoreLock } from "@/lib/app-store-lock";
-import { repoIdentity } from "@/lib/git/repo-identity";
+import { peekRepoIdentity, repoIdentity } from "@/lib/git/repo-identity";
 import { storeLoadOptions } from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { norm } from "@/lib/repo-key";
@@ -10,7 +10,8 @@ import {
   repoTabsRead,
 } from "@/lib/repo-tabs/store";
 import { rehomeTaskScopes } from "@/lib/scripts/store";
-import { storeName } from "@/lib/test-mode";
+import { invoke } from "@/lib/tauri/invoke";
+import { COLD_START, storeName } from "@/lib/test-mode";
 
 // Best-effort re-homing of every per-repo app-data store when a recents row is
 // *relocated* (features/repository/useOpenRepoByPath.ts): that rewrite moves only
@@ -21,7 +22,13 @@ import { storeName } from "@/lib/test-mode";
 // app-wide, so loading it here with the same `storeName()` + options mutates the
 // instance the feature modules cache — a Rust rewrite behind the plugin's back
 // would be overwritten by that instance's next save. `reload()` first because
-// local-prs.json and review-notes.json are also written by the Rust MCP server.
+// local-prs.json and local-issues.json are also written by the Rust MCP server.
+//
+// review-notes.json is the exception: outside cold-start the GUI holds no plugin
+// copy of it, so Rust re-homes it (`review_notes_relocate`) under its writers'
+// locks, onto a fresh real identity it resolves, else the memoized one passed
+// along; only cold-start's aliased file is walked here, since Rust always
+// addresses the real one.
 //
 // The old key can't be recomputed (`--git-common-dir` needs the vanished folder),
 // so we match both on-disk forms of the old path — `<oldPath>/.git` (identity) and
@@ -93,7 +100,6 @@ const IDENTITY_STORES: IdentityStore[] = [
   // over the cap needs nothing here.
   { file: "deleted-branches.json", merge: "id-merge" },
   { file: "pr-review-drafts.json", merge: "inner-key" },
-  { file: "review-notes.json", merge: "inner-key" },
   { file: "automation-dismissals.json", merge: "inner-key" },
   { file: "own-comments-digest.json", merge: "inner-key" },
   { file: "jira-links.json", merge: "keep-new" },
@@ -157,7 +163,8 @@ function mergeIds(keep: unknown[], old: unknown[]): unknown[] {
 /** Collect the old-key candidates present in `keys` that match `oldPath` (either
  *  the `<oldPath>/.git` identity form or the raw `<oldPath>` form), ordered so the
  *  `/.git` form comes first (it wins on inner-value collisions). Never returns
- *  `newKey` itself. */
+ *  `newKey` itself. Mirrored with `combine`'s inner-key arm by `relocate_at` in
+ *  src-tauri/src/review_notes.rs: a change here moves there in the same change. */
 function matchingOldKeys(
   keys: string[],
   oldPath: string,
@@ -196,6 +203,7 @@ function combine(
     return mergeIds(keep, mergedOld);
   }
   if (merge === "inner-key") {
+    // Mirrored by Rust's `relocate_at` (review_notes.rs); change both together.
     const mergedOld: Record<string, unknown> = {};
     // Iterate in reverse so earlier-listed old keys overwrite later ones.
     for (let i = oldVals.length - 1; i >= 0; i--) {
@@ -316,12 +324,39 @@ export async function migrateRepoData(
     // beside its identity key and folds it on its next write. last-checkout does
     // not fold: its record names the old folder, which no reader matches anyway.
     const newKey = await repoIdentity(newPath);
+    // A real memoized identity rides along (the raw-path fallback means none);
+    // Rust still prefers a fresh real identity and uses this only when its own
+    // resolve fails or answers raw.
+    const known = peekRepoIdentity(newPath);
+    const notesKey = known !== undefined && known !== newPath ? known : null;
     for (const desc of IDENTITY_STORES) {
       try {
         await migrateIdentityStore(desc, oldPath, newKey);
       } catch {
         // Unreadable/corrupt store — skip it, migrate the rest.
       }
+    }
+    try {
+      if (COLD_START)
+        await migrateIdentityStore(
+          { file: "review-notes.json", merge: "inner-key" },
+          oldPath,
+          newKey,
+        );
+      else
+        await invoke<void>("review_notes_relocate", {
+          oldPath,
+          newPath,
+          newKey: notesKey,
+        });
+    } catch (error) {
+      // Best-effort: a failed relocation (an unreadable or malformed store, an
+      // identity lookup with no key to fall back on, an IO error) leaves the
+      // notes under the old key, and the remaining stores still migrate.
+      console.warn(
+        "[repo-data-migration] couldn't relocate reviewer notes",
+        error,
+      );
     }
     for (const { file, key } of RAW_PATH_STORES) {
       try {

@@ -16,21 +16,23 @@ export interface ReviewNote {
 }
 
 /** The branch → note map stored at a single identity key. The store's TOP-LEVEL
- *  keys are identity keys (no wrapper) — the exact layout the Rust mirror
- *  (`src-tauri/src/review_notes.rs`) reads/writes, matching the local-prs
- *  precedent (`store.set(identityKey, …)`). */
+ *  keys are identity keys (no wrapper) — the layout of the file Rust owns
+ *  (`src-tauri/src/review_notes.rs`), matching the local-prs precedent
+ *  (`store.set(identityKey, …)`). */
 type BranchNotes = Record<string, ReviewNote>;
 
-// Personal app-data, keyed by the repo's worktree-stable identity — never
-// written into the repo itself.
+// Outside cold-start the GUI reads and writes this file only through the locked
+// `review_notes_*` Rust commands and never opens it in the plugin, which saves
+// every store it holds open when the app exits and would write a stale copy back.
+// Cold-start test mode aliases the FILE (`storeName`) while Rust always addresses
+// the real one, so that mode alone keeps the plugin store, opened here.
 const getStore = memoizedStoreLoader("review-notes.json");
 
-// Serialize every read-modify-write on this store (and the reconcile reload)
-// through one in-process queue. Without it, two overlapping mutations each
-// reload the SAME disk snapshot before either saves, and the later write drops
-// the earlier one's change (a lost update; the settings-store write-race rule).
-// Running them one at a time, plus the force-save in `writeBranchToStore`,
-// guarantees each reload sees a current snapshot.
+// Every read and write on this store runs through one in-process queue, so a read
+// answers only after the writes queued before it. Tauri runs commands
+// concurrently, so Rust's own lock orders two writers but not two invokes; in
+// cold-start mode the queue also keeps two read-modify-writes from reloading the
+// same snapshot and dropping each other's change.
 let opChain: Promise<unknown> = Promise.resolve();
 function serialize<T>(op: () => Promise<T>): Promise<T> {
   const run = opChain.then(op, op);
@@ -39,17 +41,19 @@ function serialize<T>(op: () => Promise<T>): Promise<T> {
   return run;
 }
 
-async function reloadRaw(): Promise<void> {
-  await reloadToleratingEmptyStore(await getStore());
+/** Cold-start only: re-read the aliased file into the plugin store's memory. */
+async function reloadStore(): Promise<void> {
+  const store = await getStore();
+  await reloadToleratingEmptyStore(store);
 }
 
-/** Re-read `review-notes.json` from disk into the in-memory store. The MCP
- *  server (with `--allow-write`) can mutate this file externally; without a
- *  reload the next GUI mutation's save would clobber those writes.
- *  `ignoreDefaults` fully matches the store to disk (so external deletes drop).
- *  Serialized so it can't land between another mutation's set and its flush. */
+/** Brings this process's view of `review-notes.json` up to date with writes made
+ *  out of process (the MCP server). Outside cold-start every read already goes to
+ *  the file, so this resolves at once; in cold-start mode it reloads the plugin
+ *  store, queued so it can't land between another op's read and its save. */
 export async function reloadReviewNotes(): Promise<void> {
-  return serialize(reloadRaw);
+  if (!COLD_START) return;
+  return serialize(reloadStore);
 }
 
 // This store has NO legacy checkout-path keys (it postdates identity-keying), so
@@ -58,20 +62,17 @@ async function keyFor(repo: string): Promise<string> {
   return repoIdentity(repo);
 }
 
-/** Write `branch`'s note (or clear it with `note === null`) for `repo`. The write
- *  runs in Rust, under the cross-process lock the MCP server's writer also takes —
- *  the plugin store's cache is per-process, so a GUI write through it can drop a
- *  concurrent MCP deposit. Reads stay on the plugin store, so pull the file back in
- *  afterwards. */
+/** Write `branch`'s note (or clear it with `note === null`) for `repo`. Outside
+ *  cold-start the write runs in Rust, under the cross-process lock the MCP
+ *  server's writer also takes. */
 async function writeBranch(
   repo: string,
   branch: string,
   note: ReviewNote | null,
 ): Promise<void> {
-  // Cold-start test mode aliases the GUI's store FILE (`coldstart-review-notes.json`,
-  // `storeName`) while the Rust command always writes the real one, so routing there
-  // would leak throwaway onboarding state into the user's own notes. That mode has no
-  // second writer to race, so it keeps the plugin-store path.
+  // Cold-start mode writes the aliased file through the plugin store: routing to
+  // Rust would leak throwaway onboarding state into the user's own notes, and that
+  // mode has no second writer to race.
   if (COLD_START) {
     return writeBranchToStore(await keyFor(repo), branch, note);
   }
@@ -89,23 +90,9 @@ async function writeBranch(
       body: note.body,
     });
   }
-  // `reloadRaw`, not the serialized `reloadReviewNotes`: we are already inside a
-  // serialized op, and queueing behind it would wait on ourselves.
-  //
-  // The ONLY reload in this codebase that runs AFTER its write, so the only one that
-  // swallows every failure: the strict form exists to abort a read-modify-write before
-  // it clobbers disk, and this is not one — the note is already committed by the Rust
-  // writer above. Letting a refresh failure (a Windows sharing violation, say) reject
-  // here would toast an error for a save that succeeded; the stale cache instead
-  // self-corrects on the next reload or relaunch.
-  try {
-    await reloadRaw();
-  } catch {
-    // Cache refresh only — the write already landed.
-  }
 }
 
-/** The legacy plugin-store write, still the cold-start path (see [`writeBranch`]). */
+/** The plugin-store write, the cold-start path (see [`writeBranch`]). */
 async function writeBranchToStore(
   key: string,
   branch: string,
@@ -131,15 +118,29 @@ async function writeBranchToStore(
   await store.save();
 }
 
-/** The reviewer note for `repo`'s `branch`, or null if none is stored. */
+/** The reviewer note for `repo`'s `branch`, or null if none is stored. Read in
+ *  the write queue, so it answers after every write queued before it from any
+ *  checkout of the repo. Outside cold-start it reads the file in Rust, under the
+ *  writers' locks, and rejects when that read fails. */
 export async function getReviewNote(
   repo: string,
   branch: string,
 ): Promise<ReviewNote | null> {
-  const store = await getStore();
+  // Awaited before queueing: this identity spawn inside the queue would hold
+  // every write behind it (outside cold-start the Rust read still resolves its
+  // own inside the queue, by design), a write queued meanwhile still runs first,
+  // and it fills the identity memo `consumeReviewNote` matches siblings against.
   const id = await repoIdentity(repo);
-  const branches = await store.get<BranchNotes>(id);
-  return branches?.[branch] ?? null;
+  return serialize(async () => {
+    if (!COLD_START)
+      return invoke<ReviewNote | null>("review_notes_get_branch", {
+        repoPath: repo,
+        branch,
+      });
+    const store = await getStore();
+    const branches = await store.get<BranchNotes>(id);
+    return branches?.[branch] ?? null;
+  });
 }
 
 /** Removes the reviewer note for `repo`'s `branch` (no-op if absent). */
@@ -148,10 +149,9 @@ export async function deleteReviewNote(
   branch: string,
 ): Promise<void> {
   return serialize(async () => {
-    // Fresh disk state first. Only the cold-start plugin-store path needs it — its
-    // in-memory copy would otherwise clobber an external write. The Rust route reads
-    // the file itself, under the lock.
-    await reloadRaw();
+    // Only the cold-start plugin write needs fresh memory first, or its copy would
+    // clobber an external write; the Rust route reads the file itself, under the lock.
+    if (COLD_START) await reloadStore();
     await writeBranch(repo, branch, null);
   });
 }

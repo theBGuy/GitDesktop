@@ -221,7 +221,6 @@ function renderDialog(
           hasChanges={false}
           headExists
           entries={[]}
-          allBranchNames={["main", "feat"]}
           committedFallback={
             props.ai
               ? {
@@ -233,6 +232,7 @@ function renderDialog(
               : null
           }
           committedStatus="ready"
+          committedRev={null}
           onOpenSettings={() => undefined}
         />
       </Profiler>
@@ -3072,9 +3072,9 @@ describe("the outcome", () => {
         hasChanges={false}
         headExists
         entries={[]}
-        allBranchNames={["main", "topic"]}
         committedFallback={null}
         committedStatus="ready"
+        committedRev={null}
         onOpenSettings={() => undefined}
       />
     );

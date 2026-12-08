@@ -15,6 +15,8 @@ import {
   COUNTING_COPY,
   UNCHOSEN_COPY,
 } from "@/features/pulls/pr-branch-defaults";
+import { pinReviewNotes } from "@/features/pulls/pr-generate-inputs";
+import { startInputWait } from "@/lib/ai/generate-inputs";
 import {
   forgeStatus,
   gitBranchAhead,
@@ -31,6 +33,7 @@ import type {
   RepoStatus,
 } from "@/lib/git/types";
 import { createLocalPr } from "@/lib/pulls/local";
+import { deleteReviewNote, getReviewNote } from "@/lib/review-notes/store";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
@@ -533,5 +536,59 @@ describe("New local pull request stranded focus", () => {
     await waitFor(() => expect(gitBranchDiff).toHaveBeenCalled());
     expect(createButton()).toBeDisabled();
     expect(document.activeElement).toBe(titleInput());
+  });
+});
+
+describe("New local pull request: a created deposit stays consumed", () => {
+  // Control: drop the cache write in `consumeReviewNote` (the store delete
+  // kept); first failure A1.
+  it("keeps the consumed note out of a reopen on the same head", async () => {
+    setRepo({ current: "feat", defaultBranch: "main" });
+    vi.mocked(getReviewNote)
+      .mockResolvedValueOnce({
+        body: "Deposited note",
+        savedAt: "2026-01-01T00:00:00Z",
+      })
+      // A re-read never answers, so only the cache can seed the reopen.
+      .mockImplementation(() => new Promise(() => undefined));
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const ui = (open: boolean) => (
+      <QueryClientProvider client={client}>
+        <CreateLocalPrDialog
+          repoPath={REPO}
+          open={open}
+          onOpenChange={onOpenChange}
+        />
+      </QueryClientProvider>
+    );
+    const view = render(ui(false));
+    await waitFor(() => expect(gitBranches).toHaveBeenCalled());
+    await settle();
+    view.rerender(ui(true));
+    await settle();
+    const user = userEvent.setup();
+    expect(
+      await screen.findByDisplayValue("Deposited note"),
+    ).toBeInTheDocument();
+    await user.type(titleInput(), "A title");
+    fireEvent.click(createButton());
+    await waitFor(() =>
+      expect(deleteReviewNote).toHaveBeenCalledWith(REPO, "feat"),
+    );
+    await settle();
+    view.rerender(ui(false));
+    await settle();
+    view.rerender(ui(true));
+    await settle();
+    // A1
+    expect(screen.queryByDisplayValue("Deposited note")).toBeNull();
+    const { wait, stop } = startInputWait(new AbortController().signal);
+    expect(
+      await pinReviewNotes(client, REPO, "feat", "", false)(wait),
+    ).toBeUndefined();
+    stop();
+    vi.mocked(getReviewNote).mockImplementation(async () => null);
   });
 });

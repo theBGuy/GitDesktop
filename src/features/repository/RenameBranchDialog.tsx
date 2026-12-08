@@ -625,9 +625,9 @@ export function RenameBranchDialog({
   hasChanges,
   headExists,
   entries,
-  allBranchNames,
   committedFallback,
   committedStatus,
+  committedRev,
   onOpenSettings,
 }: {
   repoPath: string;
@@ -647,13 +647,15 @@ export function RenameBranchDialog({
   hasChanges: boolean;
   headExists: boolean;
   entries: FileEntry[];
-  allBranchNames: string[];
   /** The committed work of the branch being renamed, vs the default branch —
    *  compared against `target` itself, not HEAD. */
   committedFallback: CommittedNameSource | null;
   /** How the committed-work lookup stands (pending/error are surfaced rather
    *  than read as "there is none"). */
   committedStatus: "ready" | "pending" | "error";
+  /** `target` in rev form, which a generation's own committed-work lookup
+   *  compares. */
+  committedRev: string | null;
   onOpenSettings: (section: "ai") => void;
 }) {
   const queryClient = useQueryClient();
@@ -1251,9 +1253,9 @@ export function RenameBranchDialog({
     hasChanges,
     headExists,
     entries,
-    recentBranches: allBranchNames,
     nameTarget: targetIsCurrent ? "checked-out-branch" : "other-branch",
     committedFallback: shownCommittedFallback,
+    committedRev,
     onName: (name) => renameForm.setFieldValue("name", name),
   });
   // This dialog opens from any branch row over any tab, including Changes where

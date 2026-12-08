@@ -106,7 +106,7 @@ const MIXED_COMMANDS = ["system_health"];
  *  one missing from this list. */
 const NETWORKED_ALWAYS = [
   {
-    file: "src/features/pulls/CreatePrDialog.tsx",
+    file: "src/features/pulls/create-pr-parent.ts",
     queryKey: '["repo", repoPath, "create-pr-parent-branches"]',
     reason:
       "the upstream fetch's failure is caught, so offline still lists the local upstream refs",
@@ -182,6 +182,14 @@ const NETWORK_CALL_RE = new RegExp(
 const NAMED_LOCAL_RE = new RegExp(`^${CALLEE_NAME}$`);
 const INVOKE_RE = /(?<![\w$.])invoke\s*(?:<[^()]*?>)?\s*\(/g;
 const INVOKE_COMMAND_RE = /^invoke\s*(?:<[^()]*?>)?\s*\(\s*(["'])([\w-]+)\1/;
+/** A brace that opens a TYPE body, read from the masked text before it: an
+ *  interface's, a `type X =` alias's, or an `&` / `|` operand's (no options
+ *  object follows a single `&` or `|`). Any other type position (`o: { … }`)
+ *  is read as an object, so a member there still fails as a non-key. An
+ *  alias's type parameters hold no declaration keyword: without a semicolon
+ *  the alias's statement would otherwise run on to the next one's `= {`. */
+const TYPE_BODY_RE =
+  /(?:\binterface\s+[\w$]+[^{};=]*|\btype\s+[\w$]+\s*(?:<(?:(?!\b(?:const|let|var)\b)[^{};])*>)?\s*=\s*|(?<![&|])[&|]\s*)$/;
 
 /** Whether `index` sits at nesting depth zero between `from` and itself. */
 function atTopLevel(masked, from, index) {
@@ -244,13 +252,6 @@ function scanSource(source, file) {
     const site = `${file}:${lineOf(source, at)}`;
     // A property READ (`options.queryFn`) is not an options object.
     if (/\.\s*$/.test(masked.slice(Math.max(0, at - 4), at))) continue;
-    const colon = /^\s*:/.exec(masked.slice(at + "queryFn".length));
-    if (!colon) {
-      ambiguities.push(
-        `${site}: \`queryFn\` is not a \`queryFn: …\` key (shorthand or destructure) — spell the key out`,
-      );
-      continue;
-    }
     let open = -1;
     for (let i = at - 1, depth = 0; i >= 0; i--) {
       if (masked[i] === "}") depth++;
@@ -261,6 +262,19 @@ function scanSource(source, file) {
         }
         depth--;
       }
+    }
+    // A type member (`queryFn?: …` in an interface or alias) is no options object.
+    if (
+      open !== -1 &&
+      TYPE_BODY_RE.test(masked.slice(Math.max(0, open - 400), open))
+    )
+      continue;
+    const colon = /^\s*:/.exec(masked.slice(at + "queryFn".length));
+    if (!colon) {
+      ambiguities.push(
+        `${site}: \`queryFn\` is not a \`queryFn: …\` key (shorthand or destructure) — spell the key out`,
+      );
+      continue;
     }
     const close = open === -1 ? -1 : matchBrace(masked, open);
     if (close === -1) {
@@ -504,6 +518,51 @@ test("shapes the scan can't read fail closed", () => {
   }
   const jsx = scanSource("const v = <div>never closed;\n", "fixture.tsx");
   assert.notDeepEqual(jsx.ambiguities, [], "unterminated JSX read cleanly");
+});
+
+test("a type member is no options object, and only type bodies are skipped", () => {
+  const types = {
+    "interface member":
+      "interface O {\n  queryKey: K;\n  queryFn?: () => ReturnType<typeof gitStatus>;\n}\n",
+    "interface with extends":
+      "interface O<T> extends Base<T> { queryFn: () => gitLog(r); }",
+    "type alias": "type O = { queryFn?: () => Promise<T> };",
+    "generic alias": "type O<T> = { queryFn: (k: K) => T };",
+    "intersection operand":
+      "type O<T> = Base & { readonly queryFn?: () => T };",
+    "union operand": "type O = A | { queryFn(): T };",
+  };
+  for (const [name, src] of Object.entries(types)) {
+    const r = scanSource(src, "fixture.ts");
+    assert.equal(r.keys, 0, `${name}: read as an options object`);
+    assert.deepEqual(r.ambiguities, [], `${name}: ambiguous`);
+  }
+  const objects = {
+    "beside an interface":
+      "interface O { queryFn?: () => T }\nuseQuery({ queryFn: () => api.gitStatus(repo) });",
+    "after &&": "const o = on && { queryFn: () => gitLog(r) };",
+    "after ||": "const o = given || { queryFn: () => gitLog(r) };",
+    "after =": "const o = { queryFn: () => gitLog(r) };",
+    "after a semicolon-free generic alias":
+      "type Id<T> = T\nconst opts: QueryOptions<Data> = { queryFn: () => gitLog(r) };",
+  };
+  for (const [name, src] of Object.entries(objects)) {
+    const r = scanSource(src, "fixture.ts");
+    assert.equal(
+      r.offenders.length,
+      1,
+      `${name}: a local options object passed`,
+    );
+  }
+  const param = scanSource(
+    "function f(o: { queryFn?: () => T }) {}",
+    "fixture.ts",
+  );
+  assert.notDeepEqual(
+    param.ambiguities,
+    [],
+    "a member in a type position the skip doesn't read was skipped",
+  );
 });
 
 test('a networked read under "always" is seen, with its refetchOnReconnect', () => {

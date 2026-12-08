@@ -1,0 +1,190 @@
+import { QueryClient } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  committedNameBase,
+  committedNameSource,
+  resolveCommittedNameSource,
+} from "@/features/repository/committed-name-source";
+import { startInputWait } from "@/lib/ai/generate-inputs";
+import {
+  gitBranchAhead,
+  gitBranches,
+  gitDefaultBranch,
+  gitRemoteBranches,
+} from "@/lib/git/api";
+import {
+  branchesOptions,
+  defaultBranchOptions,
+  remoteBranchesOptions,
+} from "@/lib/git/queries";
+import type { Branch, CommitSummary, RemoteBranch } from "@/lib/git/types";
+
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitBranchAhead: vi.fn(),
+  gitBranches: vi.fn(),
+  gitDefaultBranch: vi.fn(),
+  gitRemoteBranches: vi.fn(),
+}));
+
+const REPO = "C:/repo";
+const NAMED = "refs/heads/feature";
+
+const remote = (remoteName: string, name: string) =>
+  ({ remote: remoteName, name }) as RemoteBranch;
+const local = (name: string) => ({ name }) as Branch;
+const commit = (subject: string) => ({ subject }) as CommitSummary;
+
+describe("committedNameBase", () => {
+  it("gives null without a default name", () => {
+    expect(
+      committedNameBase({
+        defaultName: null,
+        remoteBranches: [remote("origin", "main")],
+        localNames: new Set(["main"]),
+      }),
+    ).toBeNull();
+  });
+
+  // Control: swap the origin and local arms, and this fails first.
+  it("prefers origin's copy of the default when the remote list has it", () => {
+    expect(
+      committedNameBase({
+        defaultName: "main",
+        remoteBranches: [remote("origin", "main")],
+        localNames: new Set(["main"]),
+      }),
+    ).toEqual({ rev: "refs/remotes/origin/main", label: "origin/main" });
+  });
+
+  it("falls back to the local default", () => {
+    expect(
+      committedNameBase({
+        defaultName: "main",
+        remoteBranches: [],
+        localNames: new Set(["main"]),
+      }),
+    ).toEqual({ rev: "refs/heads/main", label: "main" });
+  });
+
+  it("gives null when neither side has the default", () => {
+    expect(
+      committedNameBase({
+        defaultName: "main",
+        remoteBranches: [remote("origin", "dev")],
+        localNames: new Set(["dev"]),
+      }),
+    ).toBeNull();
+  });
+
+  it("does not count a same-named branch on another remote as origin's", () => {
+    expect(
+      committedNameBase({
+        defaultName: "main",
+        remoteBranches: [remote("upstream", "main")],
+        localNames: new Set(),
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("committedNameSource", () => {
+  const base = { rev: "refs/remotes/origin/main", label: "origin/main" };
+
+  it("gives null without a base, a named rev, or any commit", () => {
+    expect(committedNameSource(null, NAMED, [commit("a")])).toBeNull();
+    expect(committedNameSource(base, null, [commit("a")])).toBeNull();
+    expect(committedNameSource(base, NAMED, undefined)).toBeNull();
+    expect(committedNameSource(base, NAMED, [])).toBeNull();
+  });
+
+  it("keeps the first 30 subjects in the given order", () => {
+    const ahead = Array.from({ length: 31 }, (_, i) => commit(`c${i}`));
+    expect(committedNameSource(base, NAMED, ahead)).toEqual({
+      base: "origin/main",
+      baseRev: "refs/remotes/origin/main",
+      compare: NAMED,
+      subjects: Array.from({ length: 30 }, (_, i) => `c${i}`),
+    });
+  });
+});
+
+describe("resolveCommittedNameSource", () => {
+  let queryClient: QueryClient;
+  let stop: () => void;
+  let wait: ReturnType<typeof startInputWait>["wait"];
+
+  beforeEach(() => {
+    queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    ({ wait, stop } = startInputWait(new AbortController().signal));
+    vi.mocked(gitDefaultBranch).mockResolvedValue("main");
+    vi.mocked(gitRemoteBranches).mockResolvedValue([remote("origin", "main")]);
+    vi.mocked(gitBranches).mockResolvedValue([local("main"), local("feature")]);
+    vi.mocked(gitBranchAhead).mockResolvedValue([
+      commit("second"),
+      commit("first"),
+    ]);
+  });
+
+  afterEach(() => {
+    stop();
+    queryClient.clear();
+    vi.clearAllMocks();
+  });
+
+  it("carries the ahead subjects when every read answers", async () => {
+    expect(
+      await resolveCommittedNameSource(queryClient, REPO, NAMED, wait),
+    ).toEqual({
+      base: "origin/main",
+      baseRev: "refs/remotes/origin/main",
+      compare: NAMED,
+      subjects: ["second", "first"],
+    });
+    expect(gitBranchAhead).toHaveBeenCalledWith(
+      REPO,
+      "refs/remotes/origin/main",
+      NAMED,
+    );
+  });
+
+  // Control: drop the status check, and this fails first.
+  it("gives null for a remote list whose last fetch failed, older list still cached", async () => {
+    await queryClient.fetchQuery(defaultBranchOptions(REPO));
+    await queryClient.fetchQuery(branchesOptions(REPO));
+    await queryClient.fetchQuery(remoteBranchesOptions(REPO));
+    vi.mocked(gitRemoteBranches).mockRejectedValueOnce(new Error("offline"));
+    await expect(
+      queryClient.fetchQuery(remoteBranchesOptions(REPO)),
+    ).rejects.toThrow("offline");
+    const state = queryClient.getQueryState(
+      remoteBranchesOptions(REPO).queryKey,
+    );
+    expect(state?.status).toBe("error");
+    expect(state?.data).toEqual([remote("origin", "main")]);
+    const aheadCalls = vi.mocked(gitBranchAhead).mock.calls.length;
+
+    expect(
+      await resolveCommittedNameSource(queryClient, REPO, NAMED, wait),
+    ).toBeNull();
+    expect(vi.mocked(gitBranchAhead).mock.calls.length).toBe(aheadCalls);
+  });
+
+  it("gives null for a remote list that failed with nothing cached", async () => {
+    vi.mocked(gitRemoteBranches).mockRejectedValue(new Error("offline"));
+    expect(
+      await resolveCommittedNameSource(queryClient, REPO, NAMED, wait),
+    ).toBeNull();
+    expect(gitBranchAhead).not.toHaveBeenCalled();
+  });
+
+  it("starts no read for a null named rev", async () => {
+    expect(
+      await resolveCommittedNameSource(queryClient, REPO, null, wait),
+    ).toBeNull();
+    expect(gitDefaultBranch).not.toHaveBeenCalled();
+    expect(gitRemoteBranches).not.toHaveBeenCalled();
+  });
+});

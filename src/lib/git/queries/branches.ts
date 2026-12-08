@@ -155,10 +155,11 @@ function followLocalRename(
   // Renames from outside the app (MCP, a terminal `git branch -m`) have no such
   // hook and still lose the draft when the ambient poll flips the key.
   useUiStore.getState().migrateCommitDraft(repo, args.oldName, args.newName);
-  // The backend moved the branch's reviewer note on disk as part of the rename;
-  // reload the in-memory store BEFORE invalidating (the focus bridge's pattern in
-  // App.tsx) so the Create-PR dialog reads the note under the new name without
-  // waiting for a focus cycle. Fire-and-forget — this callback must stay sync.
+  // The backend moved the branch's reviewer note in the real file as part of the
+  // rename. Outside cold-start the invalidation re-reads it under the new name; in
+  // cold-start the read targets the aliased file, which the rename never touches,
+  // so the reload only keeps the focus bridge's reload-then-invalidate order.
+  // Fire-and-forget — this callback must stay sync.
   void reloadReviewNotes()
     .then(() => queryClient.invalidateQueries({ queryKey: ["review-notes"] }))
     .catch(() => {

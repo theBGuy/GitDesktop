@@ -3,13 +3,14 @@
 //! **Reviewer notes are GitDesktop's own app-data deposits** — no forge or remote writes
 //! are involved. An agent session deposits a per-branch note ("Notes for reviewers") keyed
 //! by repo + branch; the GUI later seeds its Create-PR dialog's "Notes for reviewers" field
-//! from this store. This module owns every WRITE to that file: the MCP server (which has NO
-//! `AppHandle`) calls [`set`] directly, and the GUI routes through
-//! [`review_notes_set_branch`]/[`review_notes_delete_branch`] so both processes mutate under
-//! one [`crate::store_lock`]. The GUI still READS through the Tauri Store plugin
-//! (`src/lib/review-notes/store.ts`), reloading after each write.
+//! from this store. This module owns every access to that file: the MCP server (which has NO
+//! `AppHandle`) calls [`set`] directly, and the GUI reads, writes and relocates through
+//! [`review_notes_get_branch`], [`review_notes_set_branch`]/[`review_notes_delete_branch`] and
+//! [`review_notes_relocate`], so both processes touch it under one [`crate::store_lock`] and
+//! the Tauri Store plugin, which saves every store it has open at exit, holds no copy to write
+//! back. Cold-start test mode is the one exception: it aliases the file and keeps the plugin.
 //! It is a leaner parallel of [`crate::local_issues`] / [`crate::local_prs`] — see
-//! either for the full storage-dir / Value-round-trip / statelessness contract, which applies
+//! either for the full storage-dir / Value-round-trip contract, which applies
 //! identically here (only the store filename and the record shape differ).
 //!
 //! ## Storage-dir mirroring contract
@@ -49,8 +50,8 @@
 //!
 //! ## Statelessness
 //!
-//! The GUI holds this store in memory (`autoSave`), so every call here does a FRESH
-//! read → modify → atomic write. We never cache across calls.
+//! Another process writes this file, so every call here does a FRESH read (and, for a
+//! write, modify → atomic write) under the lock pair. We never cache across calls.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -60,7 +61,7 @@ use serde_json::{Map, Value};
 use crate::error::{AppError, AppResult};
 use crate::local_prs::APP_IDENTIFIER;
 
-/// The store filename the GUI's reviewer-notes store writes.
+/// The reviewer-notes store filename (cold-start mode's plugin store aliases it).
 const STORE_FILE: &str = "review-notes.json";
 
 /// Guards the whole read-modify-write of the shared store file within THIS process
@@ -84,9 +85,8 @@ const TEST_FALLBACK_NAME: &str = "gd-reviewnotes-test";
 ///    write the user's real store or an exported folder (the rename migration runs for
 ///    real under `cargo test`);
 /// 2. a non-empty `GD_REVIEW_NOTES_DIR` override — the escape hatch for headless
-///    callers. Unlike the oplog (Rust-only), this store has a GUI reader/writer that
-///    does NOT honor the override, so an override splits the Rust side from the GUI's
-///    copy entirely;
+///    callers. The GUI's reads and writes run here, so they follow it too; only
+///    cold-start mode's aliased plugin store does not;
 /// 3. otherwise the real app-data dir (`dirs::data_dir()/<identifier>`), mirroring
 ///    `tauri-plugin-store` v2's `BaseDirectory::AppData` — see the module contract.
 ///
@@ -106,8 +106,8 @@ fn resolve_store_base(gd_review_notes_dir: Option<&str>, is_test: bool) -> AppRe
     }
 }
 
-/// Absolute path of the `review-notes.json` the frontend store writes —
-/// `<store base>/review-notes.json`; see [`resolve_store_base`] for how the base is chosen.
+/// Absolute path of the reviewer-notes store, `<store base>/review-notes.json`; see
+/// [`resolve_store_base`] for how the base is chosen.
 /// Only non-test builds read the `GD_REVIEW_NOTES_DIR` override.
 pub(crate) fn store_path() -> AppResult<PathBuf> {
     if cfg!(test) {
@@ -117,8 +117,9 @@ pub(crate) fn store_path() -> AppResult<PathBuf> {
     Ok(base.join(STORE_FILE))
 }
 
-/// The note stored for `repo`'s `branch`, read through [`store_path`] — the seam-aware
-/// reader an end-to-end test asserts on. Test-only; production readers are the GUI's.
+/// The note body stored for `repo`'s `branch`, read through [`store_path`] without the
+/// locks — the seam-aware reader an end-to-end test asserts on. Production reads go
+/// through [`get`].
 #[cfg(test)]
 pub(crate) fn note_body(repo: &str, branch: &str) -> Option<String> {
     let store = read_store(&store_path().ok()?).ok()?;
@@ -193,11 +194,11 @@ pub async fn set(repo: &str, branch: &str, body: &str) -> AppResult<bool> {
     .await
 }
 
-/// Save (or clear) the GUI's reviewer note for `branch`, taking the same
-/// cross-process lock the MCP writer takes. The GUI's plugin-store writer keeps a
-/// per-process cache the MCP server's writes are invisible to, so its whole
-/// read→modify→write runs here instead. An empty or whitespace-only `body` clears
-/// the deposit; the answer is whether a note was saved (see [`set`]).
+/// Save (or clear) the GUI's reviewer note for `branch` under the lock pair the MCP
+/// writer takes, which serializes the two read→modify→writes; the cross-process lock
+/// fails open after its retry budget (about 475 ms, [`crate::store_lock`]), so whole-file
+/// safety rests on the atomic replace. An empty or whitespace-only `body` clears the
+/// deposit; the answer is whether a note was saved (see [`set`]).
 #[tauri::command]
 pub async fn review_notes_set_branch(
     repo_path: String,
@@ -206,6 +207,65 @@ pub async fn review_notes_set_branch(
 ) -> AppResult<bool> {
     let identity = crate::git::repo::repo_identity(&repo_path).await?;
     set(&identity, &branch, &body).await
+}
+
+/// A stored reviewer note as the GUI reads it (wire: `{ body, savedAt }`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewNote {
+    pub body: String,
+    pub saved_at: String,
+}
+
+/// The note stored for `branch` under `repo` (the identity key), read under the
+/// writers' lock pair, which serializes it with their read→modify→writes; the
+/// cross-process lock fails open after its retry budget (about 475 ms,
+/// [`crate::store_lock`]), so whole-file safety rests on the atomic replace.
+/// Off the async runtime for the same reason as [`set`].
+pub(crate) async fn get(repo: &str, branch: &str) -> AppResult<Option<ReviewNote>> {
+    let (repo, branch) = (repo.to_string(), branch.to_string());
+    crate::store_lock::locked_store_task(move || {
+        let path = store_path()?;
+        let _guard = notes_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let _lock = crate::store_lock::lock_store(&path);
+        get_at(&path, &repo, &branch)
+    })
+    .await
+}
+
+/// Read the GUI's reviewer note for `branch`. The identity resolves here, as in the
+/// writer commands, so reader and writers key alike; a failed resolution is an error,
+/// never "no note" under a raw-path key.
+#[tauri::command]
+pub async fn review_notes_get_branch(
+    repo_path: String,
+    branch: String,
+) -> AppResult<Option<ReviewNote>> {
+    let identity = crate::git::repo::repo_identity(&repo_path).await?;
+    get(&identity, &branch).await
+}
+
+/// The pure read behind [`get`]. A missing file is no note and creates nothing; a
+/// malformed or non-object file errs (as the writers do).
+fn get_at(path: &Path, repo: &str, branch: &str) -> AppResult<Option<ReviewNote>> {
+    let store = read_store(path)?;
+    Ok(store
+        .get(repo)
+        .and_then(|branches| branches.get(branch))
+        .and_then(note_from_record))
+}
+
+/// A record in another version's shape reads tolerantly: a non-object entry or a
+/// non-string `body` is no note, and a missing or non-string `savedAt` reads as `""`.
+fn note_from_record(record: &Value) -> Option<ReviewNote> {
+    let record = record.as_object()?;
+    let body = record.get("body")?.as_str()?.to_string();
+    let saved_at = record
+        .get("savedAt")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Some(ReviewNote { body, saved_at })
 }
 
 /// Remove the GUI's reviewer note for `branch` — the consume-on-open path behind the
@@ -284,6 +344,98 @@ fn rename_at(path: &Path, repo: &str, from: &str, to: &str) -> AppResult<()> {
         return Ok(());
     }
     write_store(path, &store)
+}
+
+/// Move the notes a relocated repository left under its old path's keys onto `new_key`
+/// (its identity at the new path), under the same lock pair as [`set`].
+pub(crate) async fn relocate(old_path: &str, new_key: &str) -> AppResult<()> {
+    let (old_path, new_key) = (old_path.to_string(), new_key.to_string());
+    crate::store_lock::locked_store_task(move || {
+        let path = store_path()?;
+        let _guard = notes_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let _lock = crate::store_lock::lock_store(&path);
+        relocate_at(&path, &old_path, &new_key).map(|_| ())
+    })
+    .await
+}
+
+/// The relocate migration's reviewer-notes pass, landing under the key
+/// [`review_notes_get_branch`] reads. A fresh real identity always wins, since the GUI's
+/// memoized `new_key` can be stale; that key only saves a resolve that fails or answers raw.
+#[tauri::command]
+pub async fn review_notes_relocate(
+    old_path: String,
+    new_path: String,
+    new_key: Option<String>,
+) -> AppResult<()> {
+    let resolved = crate::git::repo::repo_identity(&new_path).await;
+    let new_key = match (resolved, new_key) {
+        (Ok(identity), _) if identity != new_path => identity,
+        (_, Some(key)) => key,
+        (resolved, None) => resolved?,
+    };
+    relocate(&old_path, &new_key).await
+}
+
+/// The pure store logic behind [`relocate`]: every old key folds onto `new_key`, branch by
+/// branch (the `/.git` form beats the raw form, the new key's own notes beat both), records
+/// moving verbatim. An empty fold leaves `new_key` as it was. Returns whether anything
+/// matched; with no match nothing is written (a missing file stays missing).
+fn relocate_at(path: &Path, old_path: &str, new_key: &str) -> AppResult<bool> {
+    let mut store = read_store(path)?;
+    let old_keys = matching_old_keys(store.keys(), old_path, new_key);
+    if old_keys.is_empty() {
+        return Ok(false);
+    }
+    let old_vals: Vec<Value> = old_keys.iter().filter_map(|k| store.remove(k)).collect();
+    let mut merged = Map::new();
+    // Reverse, so an earlier-listed key overwrites a later one on a shared branch.
+    for val in old_vals.into_iter().rev() {
+        if let Value::Object(branches) = val {
+            merged.extend(branches);
+        }
+    }
+    if let Some(Value::Object(branches)) = store.get(new_key) {
+        merged.extend(branches.clone());
+    }
+    if !merged.is_empty() {
+        store.insert(new_key.to_string(), Value::Object(merged));
+    }
+    write_store(path, &store)?;
+    Ok(true)
+}
+
+/// The keys an old checkout path left: its `/.git` identity form first, then the raw form,
+/// never one that names `new_key`. Mirrors `matchingOldKeys` and the inner-key arm of
+/// `combine` in src/lib/repo-data-migration.ts (with `norm` from src/lib/repo-key.ts),
+/// which still serve the cold-start path: a change here moves there in the same change.
+fn matching_old_keys<'a>(
+    keys: impl Iterator<Item = &'a String>,
+    old_path: &str,
+    new_key: &str,
+) -> Vec<String> {
+    let raw = norm_key(old_path);
+    let dot_git = format!("{raw}/.git");
+    let new_norm = norm_key(new_key);
+    let (mut git_form, mut raw_form) = (Vec::new(), Vec::new());
+    for key in keys {
+        let nk = norm_key(key);
+        if nk == new_norm {
+            continue;
+        }
+        if nk == dot_git {
+            git_form.push(key.clone());
+        } else if nk == raw {
+            raw_form.push(key.clone());
+        }
+    }
+    git_form.extend(raw_form);
+    git_form
+}
+
+/// `norm` from src/lib/repo-key.ts: forward slashes, no trailing slash, lowercased.
+fn norm_key(s: &str) -> String {
+    s.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
 /// Move `from`'s note onto `to` within `repo`'s map, dropping the repo key if that empties it.
@@ -642,6 +794,366 @@ mod tests {
         );
         // The other repo's note (and its unknown field) is untouched.
         assert_eq!(back[other_repo]["main"]["futureField"], 7);
+    }
+
+    #[test]
+    fn get_reads_none_from_a_missing_file_and_creates_nothing() {
+        let (_tmp, path) = tmp_store();
+        assert_eq!(get_at(&path, "C:/repo/one/.git", "feature").unwrap(), None);
+        assert!(!path.exists(), "a read must not create the store");
+    }
+
+    #[test]
+    fn get_errs_on_an_unreadable_store_and_leaves_its_bytes() {
+        let (_tmp, path) = tmp_store();
+        // Zero bytes is no JSON either: the read errs as the writers do.
+        for bytes in [&b""[..], b"{ this is not json", b"[1, 2]"] {
+            std::fs::write(&path, bytes).unwrap();
+            let err = get_at(&path, "C:/repo/one/.git", "feature").unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("not valid JSON") || text.contains("not a JSON object"),
+                "{bytes:?}: {text}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn get_round_trips_with_set() {
+        let (_tmp, path) = tmp_store();
+        let repo = "C:/repo/one/.git";
+        set_at(&path, repo, "feature", "look at the migration").unwrap();
+        set_at(&path, repo, "other", "note B").unwrap();
+        let stored = read_store(&path).unwrap()[repo]["feature"]["savedAt"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            get_at(&path, repo, "feature").unwrap(),
+            Some(ReviewNote {
+                body: "look at the migration".into(),
+                saved_at: stored
+            })
+        );
+
+        set_at(&path, repo, "feature", "").unwrap();
+        assert_eq!(get_at(&path, repo, "feature").unwrap(), None);
+        assert_eq!(
+            get_at(&path, repo, "other").unwrap().unwrap().body,
+            "note B"
+        );
+    }
+
+    #[test]
+    fn get_reads_foreign_shapes_tolerantly() {
+        let (_tmp, path) = tmp_store();
+        let mut store = Map::new();
+        store.insert("C:/repo/string/.git".into(), json!("not a map"));
+        store.insert(
+            "C:/repo/one/.git".into(),
+            json!({
+                "number": 7,
+                "body-number": { "body": 7, "savedAt": "2026-01-01T00:00:00.000Z" },
+                "no-saved-at": { "body": "kept" },
+                "saved-at-number": { "body": "kept", "savedAt": 7 },
+                "unknown-field": { "body": "kept", "savedAt": "2026-01-02T00:00:00.000Z", "futureField": 9 },
+            }),
+        );
+        store.insert(
+            "C:/repo/two/.git".into(),
+            json!({ "number": { "body": "other repo", "savedAt": "" } }),
+        );
+        write_store(&path, &store).unwrap();
+        let read = |repo: &str, branch: &str| get_at(&path, repo, branch).unwrap();
+        let note = |body: &str, saved_at: &str| {
+            Some(ReviewNote {
+                body: body.into(),
+                saved_at: saved_at.into(),
+            })
+        };
+
+        assert_eq!(read("C:/repo/string/.git", "feature"), None);
+        assert_eq!(read("C:/repo/one/.git", "number"), None);
+        assert_eq!(read("C:/repo/one/.git", "body-number"), None);
+        assert_eq!(read("C:/repo/one/.git", "no-saved-at"), note("kept", ""));
+        assert_eq!(
+            read("C:/repo/one/.git", "saved-at-number"),
+            note("kept", "")
+        );
+        assert_eq!(
+            read("C:/repo/one/.git", "unknown-field"),
+            note("kept", "2026-01-02T00:00:00.000Z")
+        );
+        assert_eq!(read("C:/repo/two/.git", "number"), note("other repo", ""));
+    }
+
+    /// Control: remove `rename_all` from [`ReviewNote`]; first failure: the key list reads
+    /// `["body", "saved_at"]`.
+    #[test]
+    fn review_note_wire_keys_are_camel_case() {
+        let wire = serde_json::to_value(ReviewNote {
+            body: "b".into(),
+            saved_at: "t".into(),
+        })
+        .unwrap();
+        let mut keys: Vec<&str> = wire
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["body", "savedAt"]);
+        assert!(wire.get("saved_at").is_none());
+    }
+
+    fn relocate_fixture(path: &Path, store: Value) {
+        let Value::Object(map) = store else {
+            panic!("fixture must be an object")
+        };
+        write_store(path, &map).unwrap();
+    }
+
+    #[test]
+    fn relocate_folds_the_git_form_over_the_raw_form_and_keeps_new_notes() {
+        let (_tmp, path) = tmp_store();
+        relocate_fixture(
+            &path,
+            json!({
+                "C:/old/.git": {
+                    "shared": { "body": "git form", "savedAt": "g" },
+                    "git-only": { "body": "g", "savedAt": "g", "futureField": 1 },
+                    "taken": { "body": "old", "savedAt": "g" },
+                },
+                "C:/old": {
+                    "shared": { "body": "raw form", "savedAt": "r" },
+                    "raw-only": { "body": "r", "savedAt": "r" },
+                },
+                "C:/new/.git": { "taken": { "body": "new wins", "savedAt": "n" } },
+                "C:/sibling/.git": { "main": { "body": "untouched", "savedAt": "s", "futureField": 2 } },
+            }),
+        );
+
+        assert!(relocate_at(&path, "C:/old", "C:/new/.git").unwrap());
+
+        let back = read_store(&path).unwrap();
+        assert!(back.get("C:/old/.git").is_none() && back.get("C:/old").is_none());
+        let new = &back["C:/new/.git"];
+        assert_eq!(new["shared"]["body"], "git form");
+        assert_eq!(new["git-only"]["futureField"], 1);
+        assert_eq!(new["raw-only"]["body"], "r");
+        assert_eq!(new["taken"]["body"], "new wins");
+        assert_eq!(new.as_object().unwrap().len(), 4);
+        assert_eq!(back["C:/sibling/.git"]["main"]["futureField"], 2);
+    }
+
+    #[test]
+    fn relocate_matches_keys_by_case_backslashes_and_trailing_slashes() {
+        let (_tmp, path) = tmp_store();
+        relocate_fixture(
+            &path,
+            json!({
+                "C:\\Old\\.git": { "a": { "body": "backslashes", "savedAt": "" } },
+                "c:/OLD/": { "b": { "body": "case and slash", "savedAt": "" } },
+            }),
+        );
+
+        assert!(relocate_at(&path, "C:/old", "D:/new/.git").unwrap());
+
+        let back = read_store(&path).unwrap();
+        assert_eq!(back.keys().collect::<Vec<_>>(), ["D:/new/.git"]);
+        assert_eq!(back["D:/new/.git"]["a"]["body"], "backslashes");
+        assert_eq!(back["D:/new/.git"]["b"]["body"], "case and slash");
+    }
+
+    /// Control: drop the `new_norm` skip in [`matching_old_keys`]; first failure: the
+    /// relocate reports a match (it would re-home the entry under the new spelling).
+    #[test]
+    fn relocate_never_removes_a_key_naming_the_new_key() {
+        let (_tmp, path) = tmp_store();
+        // A move that only changes the path's case: the stored identity IS the new key.
+        relocate_fixture(
+            &path,
+            json!({ "C:/old/.git": { "feature": { "body": "stay", "savedAt": "" } } }),
+        );
+        let before = std::fs::read(&path).unwrap();
+
+        assert!(!relocate_at(&path, "C:/old", "C:/Old/.git").unwrap());
+
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            get_at(&path, "C:/old/.git", "feature")
+                .unwrap()
+                .unwrap()
+                .body,
+            "stay"
+        );
+    }
+
+    #[test]
+    fn relocate_with_no_match_writes_nothing() {
+        let (_tmp, path) = tmp_store();
+        assert!(!relocate_at(&path, "C:/old", "C:/new/.git").unwrap());
+        assert!(!path.exists(), "a missing store must stay missing");
+
+        // Compact bytes the pretty writer would never produce, so a rewrite shows.
+        let compact = br#"{"C:/other/.git":{"main":{"body":"keep","savedAt":""}}}"#;
+        std::fs::write(&path, compact).unwrap();
+        assert!(!relocate_at(&path, "C:/old", "C:/new/.git").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), compact);
+    }
+
+    #[test]
+    fn relocate_with_an_empty_fold_drops_old_keys_and_mints_no_new_entry() {
+        let (_tmp, path) = tmp_store();
+        relocate_fixture(
+            &path,
+            json!({ "C:/old/.git": {}, "C:/old": "not a map", "C:/other/.git": { "m": { "body": "x" } } }),
+        );
+
+        assert!(relocate_at(&path, "C:/old", "C:/new/.git").unwrap());
+
+        let back = read_store(&path).unwrap();
+        assert_eq!(back.keys().collect::<Vec<_>>(), ["C:/other/.git"]);
+    }
+
+    #[test]
+    fn relocate_errs_on_a_malformed_store_and_leaves_it() {
+        let (_tmp, path) = tmp_store();
+        std::fs::write(&path, b"{ this is not json").unwrap();
+        let err = relocate_at(&path, "C:/old", "C:/new/.git").unwrap_err();
+        assert!(err.to_string().contains("not valid JSON"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ this is not json");
+    }
+
+    async fn git(dir: &str, args: &[&str]) {
+        crate::git::runner::run_git(Some(dir), args, crate::git::runner::TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+    }
+
+    /// Both commands resolve the checkout to its identity, so a note saved from one
+    /// checkout reads back from another of the same repository. Goes through the shared
+    /// test store, so its branch names are used by no other test.
+    /// Control: key [`review_notes_get_branch`]'s read on the raw `repo_path`; first
+    /// failure: the worktree read of the main checkout's note is `None`.
+    #[tokio::test]
+    async fn a_note_saved_in_one_checkout_reads_back_from_its_linked_worktree() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-reviewnotes-identity-")
+            .tempdir()
+            .unwrap();
+        let main = dir.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        let main = main.to_string_lossy().into_owned();
+        let wt = dir.path().join("wt").to_string_lossy().into_owned();
+        git(&main, &["init", "-q"]).await;
+        git(&main, &["config", "user.email", "t@t.local"]).await;
+        git(&main, &["config", "user.name", "T"]).await;
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "seed"]).await;
+        git(&main, &["worktree", "add", "-q", "--detach", &wt]).await;
+        let (down, up) = ("rn-identity-main-to-wt", "rn-identity-wt-to-main");
+
+        review_notes_set_branch(main.clone(), down.into(), "from main".into())
+            .await
+            .unwrap();
+        review_notes_set_branch(wt.clone(), up.into(), "from worktree".into())
+            .await
+            .unwrap();
+        let read = |path: &str, branch: &str| {
+            review_notes_get_branch(path.to_string(), branch.to_string())
+        };
+        let down_read = read(&wt, down).await.unwrap().map(|n| n.body);
+        let up_read = read(&main, up).await.unwrap().map(|n| n.body);
+        review_notes_delete_branch(main.clone(), down.into())
+            .await
+            .unwrap();
+        review_notes_delete_branch(main.clone(), up.into())
+            .await
+            .unwrap();
+
+        assert_eq!(down_read.as_deref(), Some("from main"));
+        assert_eq!(up_read.as_deref(), Some("from worktree"));
+    }
+
+    /// A fresh real identity beats a passed (stale) key. Shared test store, unique keys.
+    /// Control: prefer the passed key; first failure: `landed`.
+    #[tokio::test]
+    async fn relocate_prefers_a_resolved_identity_over_a_passed_key() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-reviewnotes-fresh-")
+            .tempdir()
+            .unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        git(&repo, &["init", "-q"]).await;
+        let identity = crate::git::repo::repo_identity(&repo).await.unwrap();
+        let (old, stale, branch) = ("C:/rn-fresh-wins-old", "C:/rn-fresh-wins-stale/.git", "m");
+        set(&format!("{old}/.git"), branch, "moved").await.unwrap();
+
+        let relocated = review_notes_relocate(old.into(), repo.clone(), Some(stale.into())).await;
+        let landed = get(&identity, branch).await.unwrap().map(|n| n.body);
+        let on_stale = get(stale, branch).await.unwrap();
+        for key in [identity.as_str(), stale, format!("{old}/.git").as_str()] {
+            set(key, branch, "").await.unwrap();
+        }
+
+        assert!(relocated.is_ok(), "{relocated:?}");
+        assert_eq!(landed.as_deref(), Some("moved"));
+        assert_eq!(on_stale, None);
+    }
+
+    /// A passed key saves a relocate whose resolve fails: `new_path` sits under a
+    /// missing folder, which git cannot resolve. Shared test store, unique keys.
+    /// Control: never use the passed key; first failure: `relocated`.
+    #[tokio::test]
+    async fn relocate_onto_a_passed_key_when_the_path_does_not_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone").join("new");
+        let gone = gone.to_string_lossy().into_owned();
+        let (old, key, branch) = ("C:/rn-passed-key-old", "C:/rn-passed-key-new/.git", "m");
+        set(&format!("{old}/.git"), branch, "moved").await.unwrap();
+
+        let relocated = review_notes_relocate(old.into(), gone.clone(), Some(key.into())).await;
+        let landed = get(key, branch).await.unwrap().map(|n| n.body);
+        let left = get(&format!("{old}/.git"), branch).await.unwrap();
+        set(key, branch, "").await.unwrap();
+        set(&format!("{old}/.git"), branch, "").await.unwrap();
+
+        assert!(relocated.is_ok(), "{relocated:?}");
+        assert_eq!(landed.as_deref(), Some("moved"));
+        assert_eq!(left, None);
+    }
+
+    /// A passed key beats a resolve that answers the raw path: `new_path` is a plain
+    /// folder outside any repository. Shared test store, unique keys.
+    /// Control: drop the raw-answer guard; first failure: `landed`.
+    #[tokio::test]
+    async fn relocate_onto_a_passed_key_when_the_path_answers_raw() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-reviewnotes-plain-")
+            .tempdir()
+            .unwrap();
+        let plain = dir.path().to_string_lossy().into_owned();
+        let raw = crate::git::repo::repo_identity(&plain).await;
+        assert_eq!(
+            raw.as_deref().ok(),
+            Some(plain.as_str()),
+            "precondition: {raw:?}"
+        );
+        let (old, key, branch) = ("C:/rn-raw-answer-old", "C:/rn-raw-answer-new/.git", "m");
+        set(&format!("{old}/.git"), branch, "moved").await.unwrap();
+
+        let relocated = review_notes_relocate(old.into(), plain.clone(), Some(key.into())).await;
+        let landed = get(key, branch).await.unwrap().map(|n| n.body);
+        let on_raw = get(&plain, branch).await.unwrap();
+        for k in [key, plain.as_str(), format!("{old}/.git").as_str()] {
+            set(k, branch, "").await.unwrap();
+        }
+
+        assert!(relocated.is_ok(), "{relocated:?}");
+        assert_eq!(landed.as_deref(), Some("moved"));
+        assert_eq!(on_raw, None);
     }
 
     #[test]

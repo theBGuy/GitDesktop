@@ -147,6 +147,7 @@ import {
   sortTimeline,
   type TimelineEntry,
 } from "./PrTimeline";
+import { resolvePrForgeInputs } from "./pr-generate-inputs";
 // The copy below is read only inside handlers, never at render (a test that stubs
 // this module supplies the component alone).
 import {
@@ -569,7 +570,7 @@ export function LocalPrView({
     toggleKeyword: toggleIssueKeyword,
     remove: removeIssue,
     pick: pickIssue,
-    buildCandidates: buildIssueCandidates,
+    pinCandidates: pinIssueCandidates,
     upsertFromDraft: upsertAiIssues,
   } = useLinkedIssueChips({
     repoPath,
@@ -937,8 +938,8 @@ export function LocalPrView({
   function runGenerate() {
     // Local PRs have real local branches — the base..head branch-diff path works,
     // and (like create) keeps base GitHub prompt wording (no provider) and
-    // proposes no labels. The trailing args are reviewer notes (none on an edit)
-    // and the grounded issue candidates.
+    // proposes no labels. Candidates are pinned here, in the handler.
+    const resolveIssues = pinIssueCandidates();
     prGen.generate(
       prForGen.base,
       prForGen.head,
@@ -952,10 +953,18 @@ export function LocalPrView({
         if (liveCanLinkIssuesRef.current)
           upsertAiIssues({ closes: d.closes, relates: d.relates });
       },
-      undefined,
-      [],
-      undefined,
-      buildIssueCandidates(),
+      async (wait) => {
+        const { canLinkIssues } = await resolvePrForgeInputs(
+          queryClient,
+          repoPath,
+          wait,
+          { withJira: false },
+        );
+        return {
+          availableLabels: [],
+          issueCandidates: await resolveIssues(canLinkIssues, wait),
+        };
+      },
     );
   }
   const fileCount = diffFiles.data?.length;
