@@ -1,5 +1,6 @@
 import {
   keepPreviousData,
+  queryOptions,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
@@ -230,7 +231,17 @@ export function useJiraIssues(
   link: JiraLink | null | undefined,
   state: JiraIssueState,
 ) {
-  return useQuery({
+  return useQuery({ ...jiraIssuesOptions(repo, link, state), enabled: !!link });
+}
+
+/** Shared by {@link useJiraIssues} and imperative reads, so both name one entry.
+ *  Its queryFn needs a `link`; a caller without one keeps the read disabled. */
+export function jiraIssuesOptions(
+  repo: string,
+  link: JiraLink | null | undefined,
+  state: JiraIssueState,
+) {
+  return queryOptions({
     // Site + project are in the key so a re-link to a different project/site is a distinct
     // cache entry, never served the prior project's list. `?? ""` keeps the key stable
     // while `link` is absent (the query is disabled then).
@@ -247,7 +258,6 @@ export function useJiraIssues(
         (link as JiraLink).projectKey,
         state,
       ),
-    enabled: !!link,
     staleTime: 30_000,
   });
 }

@@ -6,6 +6,7 @@ import {
   SparkleIcon,
   XIcon,
 } from "@phosphor-icons/react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useSelector } from "@tanstack/react-store";
 import {
   useEffect,
@@ -64,10 +65,13 @@ import {
   useFinishAndSurface,
 } from "@/features/conversations/useAiStream";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
+import { awaitQueryInput } from "@/lib/ai/generate-inputs";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { useAppForm } from "@/lib/form";
 import { normPath } from "@/lib/git/path";
 import {
+  forgeStatusOptions,
+  tagListOptions,
   useBranches,
   useCreateRelease,
   useForgeStatus,
@@ -111,6 +115,31 @@ const RELEASE_DEFAULTS = {
   draft: false,
 };
 
+/** Whether `tag` is a new tag, and the previous tag generated notes start from:
+ *  the user's override, else the semver resolution, kept only when it names an
+ *  existing tag. Derived (not effect-synced) so it can't go stale across reopens;
+ *  the AI run calls it again over the tag list it awaited. */
+function releaseTagRange({
+  tag,
+  initialTag,
+  tagNames,
+  previousTagOverride,
+}: {
+  tag: string;
+  initialTag: string | undefined;
+  tagNames: string[];
+  previousTagOverride: string | null;
+}): { isNewTag: boolean; previousTag: string; effectivePreviousTag: string } {
+  const previousTag = previousTagOverride ?? findPreviousTag(tag, tagNames);
+  return {
+    isNewTag: !initialTag && isNewTagName(tag, tagNames),
+    previousTag,
+    effectivePreviousTag: tagNames.includes(previousTag.trim())
+      ? previousTag.trim()
+      : "",
+  };
+}
+
 /** The submit's hold while GitHub's own (non-AI) notes generator runs. */
 const GENERATED_NOTES_PENDING_REASON = "Wait for the generated notes to finish";
 
@@ -135,6 +164,7 @@ export function CreateReleaseDialog({
   /** Pre-fill + lock the tag (creating a release for an existing tag). */
   initialTag?: string;
 }) {
+  const queryClient = useQueryClient();
   const createRelease = useCreateRelease(repoPath);
   const offlineHold = useOfflineHold();
   const githubNotes = useGithubReleaseNotes(repoPath);
@@ -216,10 +246,6 @@ export function CreateReleaseDialog({
   // work — they fall back to local commits).
   const releaseProvider = useForgeStatus(repoPath).data?.provider;
   const isGitLab = releaseProvider === "gitlab";
-  // GitHub (or an unrecognized host that still routes through gh) is the only
-  // provider with an auto-changelog API — gates the `gh` call in the AI hook.
-  const isGitHub =
-    releaseProvider !== "gitlab" && releaseProvider !== "bitbucket";
   // Release notes autolink the same `@`/`#`/`!` references a comment does.
   // Releases are repo-wide, so the candidate lists come off origin.
   const mentions = useMentionCandidates({
@@ -337,19 +363,17 @@ export function CreateReleaseDialog({
     !initialTag && tagTrimmed && !isExistingTag
       ? validateTagName(tagTrimmed)
       : null;
-  const isNewTag = !initialTag && isNewTagName(tagTrimmed, tagNames);
+  const { isNewTag, previousTag, effectivePreviousTag } = releaseTagRange({
+    tag: tagTrimmed,
+    initialTag,
+    tagNames,
+    previousTagOverride,
+  });
   const canCreate = isNewTag && !createdTags.includes(tagTrimmed);
   // The target is part of the payload for any new tag; the picker shows once
   // the field settles.
   const showTarget = isNewTag && tagSettled;
 
-  // Previous tag for generated notes: the user's override, else the semver
-  // resolution. Derived (not effect-synced) so it can't go stale across reopens.
-  const defaultPreviousTag = findPreviousTag(tagTrimmed, tagNames);
-  const previousTag = previousTagOverride ?? defaultPreviousTag;
-  const effectivePreviousTag = tagNames.includes(previousTag.trim())
-    ? previousTag.trim()
-    : "";
   const previousTagValue = previousTag ? { name: previousTag } : null;
   const previousTagUnknown = previousTag.trim() !== "" && !effectivePreviousTag;
 
@@ -447,14 +471,36 @@ export function CreateReleaseDialog({
     if (!tagTrimmed) return;
     // Same requestedFor rule as From-GitHub: a retyped form is another release.
     const requestedFor = tagTrimmed;
+    // Pinned at the press; the tag list and the provider are read inside the
+    // run, so a press made before either loaded gets the range a later one would.
+    const pressRepo = repoPath;
+    const pressTarget = target.trim();
+    const pressOverride = previousTagOverride;
     form.setFieldValue("notes", "");
     aiNotes
       .generate({
         tag: requestedFor,
-        target: isNewTag ? target.trim() : requestedFor,
-        previousTag: effectivePreviousTag,
         repoName,
-        isGitHub,
+        inputs: async (wait) => {
+          const [tags, forge] = await Promise.all([
+            awaitQueryInput(queryClient, tagListOptions(pressRepo), wait),
+            awaitQueryInput(queryClient, forgeStatusOptions(pressRepo), wait),
+          ]);
+          const range = releaseTagRange({
+            tag: requestedFor,
+            initialTag,
+            tagNames: (tags ?? []).map((t) => t.name),
+            previousTagOverride: pressOverride,
+          });
+          // GitHub (or an unrecognized host that still routes through gh) is the
+          // only provider with an auto-changelog API; an unanswered read keeps it.
+          const provider = forge?.provider;
+          return {
+            target: range.isNewTag ? pressTarget : requestedFor,
+            previousTag: range.effectivePreviousTag,
+            isGitHub: provider !== "gitlab" && provider !== "bitbucket",
+          };
+        },
         onResult: (body) => {
           if (form.getFieldValue("tag").trim() === requestedFor) {
             form.setFieldValue("notes", body);

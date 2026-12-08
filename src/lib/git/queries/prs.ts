@@ -345,17 +345,20 @@ export function useMyTeams(repo: string, lens: RemoteLens, enabled: boolean) {
   });
 }
 
+/** Shared by {@link useRepoLabels} and imperative reads, so both name one entry. */
+export const repoLabelsOptions = (repo: string, lens: RemoteLens) =>
+  queryOptions({
+    queryKey: ["repo", repo, "labels", lens] as const,
+    queryFn: () => api.forgeRepoLabels(repo, lens),
+    staleTime: 5 * 60_000,
+  });
+
 export function useRepoLabels(
   repo: string,
   enabled: boolean,
   lens: RemoteLens,
 ) {
-  return useQuery({
-    queryKey: ["repo", repo, "labels", lens] as const,
-    queryFn: () => api.forgeRepoLabels(repo, lens),
-    enabled,
-    staleTime: 5 * 60_000,
-  });
+  return useQuery({ ...repoLabelsOptions(repo, lens), enabled });
 }
 
 // Shared definitions so the hook and the prefetch path stay in sync. A short

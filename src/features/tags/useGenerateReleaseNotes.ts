@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import { toast } from "sonner";
 import { useAiStream } from "@/features/conversations/useAiStream";
+import { type InputWait, startInputWait } from "@/lib/ai/generate-inputs";
 import { buildReleaseNotesPrompt } from "@/lib/ai/prompt";
 import {
   ghReleaseGenerateNotes,
@@ -82,30 +83,42 @@ export function useGenerateReleaseNotes(repoPath: string) {
   const generate = useCallback(
     async (opts: {
       tag: string;
-      target: string;
-      previousTag: string;
       repoName: string;
-      /** True when the repo's provider is GitHub — gates the `gh` auto-changelog
-       *  call so a GitLab/Bitbucket generate doesn't spawn a doomed subprocess. */
-      isGitHub: boolean;
+      /** The release's range and provider, read inside the run under its input
+       *  wait. `isGitHub` gates the `gh` auto-changelog call so a
+       *  GitLab/Bitbucket generate doesn't spawn a doomed subprocess. */
+      inputs: (wait: InputWait) => Promise<{
+        target: string;
+        previousTag: string;
+        isGitHub: boolean;
+      }>;
       onResult: (body: string) => void;
     }) => {
       const buffer = await run(
-        async (settings) => {
-          const [source, repoInstructions] = await Promise.all([
-            gatherReleaseSource(repoPath, opts),
-            readRepoInstructions(repoPath),
-          ]);
-          const { changelog, subjects } = source;
+        async (settings, signal) => {
+          const { wait, stop } = startInputWait(signal);
+          try {
+            const [inputs, repoInstructions] = await Promise.all([
+              opts.inputs(wait),
+              readRepoInstructions(repoPath),
+            ]);
+            if (signal.aborted) return null;
+            const { changelog, subjects } = await gatherReleaseSource(
+              repoPath,
+              { tag: opts.tag, ...inputs },
+            );
 
-          return buildReleaseNotesPrompt({
-            repoName: opts.repoName,
-            version: opts.tag,
-            commits: subjects,
-            changelog,
-            repoInstructions,
-            globalInstructions: settings.globalInstructions,
-          });
+            return buildReleaseNotesPrompt({
+              repoName: opts.repoName,
+              version: opts.tag,
+              commits: subjects,
+              changelog,
+              repoInstructions,
+              globalInstructions: settings.globalInstructions,
+            });
+          } finally {
+            stop();
+          }
         },
         { onChunk: (buffer) => opts.onResult(buffer) },
       );

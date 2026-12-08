@@ -21,6 +21,19 @@ export function useCompareBranches(
   });
 }
 
+/** Shared by {@link useBranchAhead} and imperative reads, so both name one entry. */
+export function branchAheadOptions(
+  repo: string,
+  base: string,
+  compare: string,
+) {
+  return {
+    queryKey: repoKeys.branchAhead(repo, base, compare),
+    queryFn: () => api.gitBranchAhead(repo, base, compare),
+    networkMode: "always" as const,
+  };
+}
+
 /** `base..compare` only, for the callers that never read `behind` — one log
  *  walk instead of two. Same enabled gate as {@link useCompareBranches}. */
 export function useBranchAhead(
@@ -29,10 +42,8 @@ export function useBranchAhead(
   compare: string | null,
 ) {
   return useQuery({
-    queryKey: repoKeys.branchAhead(repo, base ?? "", compare ?? ""),
-    queryFn: () => api.gitBranchAhead(repo, base ?? "", compare ?? ""),
+    ...branchAheadOptions(repo, base ?? "", compare ?? ""),
     enabled: base !== null && compare !== null && base !== compare,
-    networkMode: "always",
   });
 }
 

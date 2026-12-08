@@ -67,7 +67,9 @@ const CORPUS_FILES = [RELATIONS, CHIPS, VIEW];
 
 /** The list hooks whose placeholder is filed at its source. The family's key
  *  builder must stay three segments long and the key literal must put `state`
- *  right after `lens`, or index 4 stops being the state the callback reads. */
+ *  right after `lens`, or index 4 stops being the state the callback reads.
+ *  A site with `keyUnit` reads its key literal there, and its hook must spread
+ *  that factory with the hook's own axes (`spread`) rather than re-spell it. */
 const PLACEHOLDER_SITES = [
   { file: PRS, unit: "usePrList", family: "prList", segment: "pr-list" },
   {
@@ -75,6 +77,8 @@ const PLACEHOLDER_SITES = [
     unit: "useIssueList",
     family: "issueList",
     segment: "issue-list",
+    keyUnit: "issueListOptions",
+    spread: "...issueListOptions(repo, state, limit, lens, filter)",
   },
 ];
 const PLACEHOLDER =
@@ -391,7 +395,14 @@ function checkRemoteListState(raw) {
 
   // Arm 1: the placeholder is filed where the previous key's state is readable.
   const core = views[CORE];
-  for (const { file, unit: name, family, segment } of PLACEHOLDER_SITES) {
+  for (const {
+    file,
+    unit: name,
+    family,
+    segment,
+    keyUnit,
+    spread,
+  } of PLACEHOLDER_SITES) {
     if (
       core &&
       !norm(core.code).includes(
@@ -402,9 +413,23 @@ function checkRemoteListState(raw) {
     const u = unit(file, name);
     if (!u) continue;
     const n = norm(u.code);
-    if (!n.includes(`queryKey: [...repoKeys.${family}(repo), lens, state,`))
+    const keyAt = keyUnit ? unit(file, keyUnit) : u;
+    if (
+      keyAt &&
+      !norm(keyAt.code).includes(
+        `queryKey: [...repoKeys.${family}(repo), lens, state,`,
+      )
+    )
       problems.push(
-        `${file} ${name}: the key no longer puts state at index 4, after lens`,
+        `${file} ${keyUnit ?? name}: the key no longer puts state at index 4, after lens`,
+      );
+    if (spread !== undefined && !n.includes(spread))
+      problems.push(
+        `${file} ${name}: does not spread its key factory as ${spread}`,
+      );
+    if (keyUnit && /queryKey:/.test(n))
+      problems.push(
+        `${file} ${name}: re-spells its key instead of reading ${keyUnit}`,
       );
     if (!n.includes(PLACEHOLDER))
       problems.push(
@@ -768,45 +793,50 @@ function checkRemoteListState(raw) {
       );
   }
 
-  // Arm 3: the linked-issue chips rank off the filtered rows only.
-  const chips = unit(CHIPS, "useLinkedIssueChips");
-  if (chips) {
-    const { view } = chips;
-    const n = norm(chips.code);
+  // Arm 3: the linked-issue candidates rank off the filtered rows only; every
+  // number lookup (a chip's title, an extraction hit) reads the raw page.
+  const derive = unit(CHIPS, "deriveIssueCandidates");
+  if (derive) {
+    const n = norm(derive.code);
     if (
       !n.includes(
-        'const openRows = issueList.data?.filter((i) => remoteStateMatches(i.state, "open"));',
+        'const openRows = page?.filter((i) => remoteStateMatches(i.state, "open"));',
       )
     )
       problems.push(
-        `${CHIPS} useLinkedIssueChips: openRows is not the open page filed by state`,
+        `${CHIPS} deriveIssueCandidates: openRows is not the open page filed by state`,
       );
-    const build = blockAfter(
-      view,
-      /function buildCandidates\(\)[^{]*\{/,
-      chips.start,
-      chips.end,
-    );
-    if (!build)
-      problems.push(`${CHIPS} useLinkedIssueChips: buildCandidates not found`);
-    else {
-      const body = norm(view.code.slice(build[0], build[1] + 1));
-      if (!body.includes("const ranked = (openRows ?? [])"))
-        problems.push(
-          `${CHIPS} useLinkedIssueChips: the ranking does not read openRows`,
-        );
-      if (body.includes("issueList.data"))
-        problems.push(
-          `${CHIPS} useLinkedIssueChips: the ranking reads the raw open page`,
-        );
-    }
-    // The declaration plus the ranking: the number lookups only enrich a chip,
+    if (!n.includes("const ranked = (openRows ?? [])"))
+      problems.push(
+        `${CHIPS} deriveIssueCandidates: the ranking does not read openRows`,
+      );
+    // The declaration plus the ranking: the number lookups only name an issue,
     // so they stay on the raw page.
     if ((n.match(/\bopenRows\b/g) ?? []).length !== 2)
       problems.push(
-        `${CHIPS} useLinkedIssueChips: openRows is read outside the ranking`,
+        `${CHIPS} deriveIssueCandidates: openRows is read outside the ranking`,
       );
   }
+  // The probe list skips only numbers on the raw page: a closed issue already
+  // on it is never probed again.
+  const probe = unit(CHIPS, "issueNumbersToProbe");
+  if (probe) {
+    const n = norm(probe.code);
+    if (!n.includes("const onPage = new Set(page.map((i) => i.number));"))
+      problems.push(
+        `${CHIPS} issueNumbersToProbe: onPage is not the raw page's numbers`,
+      );
+    if (/\b(?:remoteStateMatches|openRows)\b|\.filter\(/.test(n))
+      problems.push(
+        `${CHIPS} issueNumbersToProbe: the probe list reads rows filed by state, not the raw page`,
+      );
+  }
+  // The hook's own lookups (`resetWith`, `pick`) read the raw page too.
+  const chips = unit(CHIPS, "useLinkedIssueChips");
+  if (chips && /\b(?:remoteStateMatches|openRows)\b/.test(norm(chips.code)))
+    problems.push(
+      `${CHIPS} useLinkedIssueChips: a lookup reads rows filed by state, not the raw page`,
+    );
 
   // Arm 3: the stack offer's open page stays raw; the fork note files by state.
   const view = views[VIEW];
@@ -954,6 +984,37 @@ test("an axis inserted before state, or a longer key builder, fails", () => {
       ),
     ),
     "repoKeys.issueList",
+  );
+  assertFlags(
+    mutate(realSources(), ISSUES, (t) =>
+      t.replace(
+        "    ...repoKeys.issueList(repo),\n      lens,\n      state,",
+        "    ...repoKeys.issueList(repo),\n      lens,\n      limit,\n      state,",
+      ),
+    ),
+    "issueListOptions",
+    "index 4",
+  );
+});
+
+test("an issue list hook that re-spells its key instead of spreading the factory fails", () => {
+  const respelled = mutate(realSources(), ISSUES, (t) =>
+    t.replace(
+      "    ...issueListOptions(repo, state, limit, lens, filter),\n",
+      "    queryKey: [...repoKeys.issueList(repo), lens, state, limit ?? null, remoteListFilterKey(filter)] as const,\n    queryFn: () => api.forgeIssueList(repo, state, limit, lens, filter),\n",
+    ),
+  );
+  assertFlags(respelled, "useIssueList", "does not spread its key factory");
+  assertFlags(respelled, "useIssueList", "re-spells its key");
+  assertFlags(
+    mutate(realSources(), ISSUES, (t) =>
+      t.replace(
+        "...issueListOptions(repo, state, limit, lens, filter)",
+        "...issueListOptions(repo, lens, limit, state, filter)",
+      ),
+    ),
+    "useIssueList",
+    "does not spread its key factory",
   );
 });
 
@@ -1431,21 +1492,41 @@ test("chips that rank off the raw page, or filter an enrichment lookup, fail", (
     mutate(realSources(), CHIPS, (t) =>
       t.replace(
         "const ranked = (openRows ?? [])",
-        "const ranked = (issueList.data ?? [])",
+        "const ranked = (page ?? [])",
       ),
     ),
-    "useLinkedIssueChips",
+    "deriveIssueCandidates",
     "ranking",
   );
   assertFlags(
     mutate(realSources(), CHIPS, (t) =>
       t.replace(
+        "const hit = page?.find((i) => i.number === n);",
+        "const hit = openRows?.find((i) => i.number === n);",
+      ),
+    ),
+    "deriveIssueCandidates",
+    "outside the ranking",
+  );
+  assertFlags(
+    mutate(realSources(), CHIPS, (t) =>
+      t.replace(
         "const found = (issueList.data ?? []).find(",
-        "const found = (openRows ?? []).find(",
+        'const found = (issueList.data ?? [])\n      .filter((i) => remoteStateMatches(i.state, "open"))\n      .find(',
       ),
     ),
     "useLinkedIssueChips",
-    "outside the ranking",
+    "raw page",
+  );
+  assertFlags(
+    mutate(realSources(), CHIPS, (t) =>
+      t.replace(
+        "const onPage = new Set(page.map((i) => i.number));",
+        'const onPage = new Set(\n    page\n      .filter((i) => remoteStateMatches(i.state, "open"))\n      .map((i) => i.number),\n  );',
+      ),
+    ),
+    "issueNumbersToProbe",
+    "raw page",
   );
 });
 

@@ -347,6 +347,7 @@ import {
   type PrWorktreeCheckoutHandle,
   plainCheckoutTarget,
 } from "./PrWorktreeCheckout";
+import { resolvePrForgeInputs } from "./pr-generate-inputs";
 import { prSectionAnswered } from "./pr-section-answered";
 import {
   MrTimeTracking,
@@ -2579,7 +2580,7 @@ export function RemotePrView({
     toggleKeyword: toggleIssueKeyword,
     remove: removeIssue,
     pick: pickIssue,
-    buildCandidates: buildIssueCandidates,
+    pinCandidates: pinIssueCandidates,
     upsertFromDraft: upsertAiIssues,
   } = useLinkedIssueChips({
     repoPath,
@@ -2594,7 +2595,7 @@ export function RemotePrView({
     resetWith: resetJiraChips,
     remove: removeJiraChip,
     pick: pickJiraChip,
-    buildCandidates: buildJiraCandidates,
+    pinCandidates: pinJiraCandidates,
     upsertFromDraft: upsertAiJira,
   } = useJiraMentionChips({
     repoPath,
@@ -4084,6 +4085,10 @@ export function RemotePrView({
   // AI title+description generation — shared by the Edit dialog's Generate button
   // and its mod+g chord.
   function runGenerate() {
+    // Pinned in the handler, so a reseed before the run's first read can't mix
+    // two cycles' chips and generations.
+    const resolveIssues = pinIssueCandidates();
+    const resolveJira = pinJiraCandidates();
     prGen.generateFromDiff(
       // Reuse the diff already cached by usePrDiff — and, crucially,
       // resolve it from the PR's own diff (not local base..head refs),
@@ -4150,17 +4155,28 @@ export function RemotePrView({
           upsertAiJira({ jiraMentions: d.jiraMentions });
         }
       },
-      // Provider-aware prompt copy; null host → base GitHub wording.
-      provider ?? undefined,
-      // Labels and reviewer notes aren't part of the edit path — no proposed labels.
-      [],
+      // Labels aren't part of the edit path; the provider, issue and Jira
+      // candidates are read under the run's wait.
+      async (wait) => {
+        const { forge, canLinkIssues, jiraLink } = await resolvePrForgeInputs(
+          queryClient,
+          repoPath,
+          wait,
+          { withJira: true },
+        );
+        const [issueCandidates, jiraCandidates] = await Promise.all([
+          resolveIssues(canLinkIssues, wait),
+          resolveJira(jiraLink, wait),
+        ]);
+        return {
+          provider: forge?.provider ?? undefined,
+          availableLabels: [],
+          issueCandidates,
+          jiraCandidates: jiraLink ? jiraCandidates : undefined,
+        };
+      },
+      // Reviewer notes aren't part of the edit path.
       undefined,
-      // Grounded issue candidates — chips pinned first, then top-ranked open
-      // issues (empty ⇒ the prompt's issue-reference ban stays intact).
-      buildIssueCandidates(),
-      // Grounded Jira mention candidates (Bitbucket + linked project); empty
-      // unless the Jira cluster is active.
-      canJiraMention ? buildJiraCandidates() : undefined,
       // Partial commits and files lists ride into the prompt as disclosure lines.
       prForGen.commitsUnknown,
       prForGen.filesUnknown,

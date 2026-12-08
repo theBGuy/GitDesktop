@@ -68,6 +68,7 @@ export function CreateBranchDialog({
   allBranchNames,
   committedFallback,
   committedStatus,
+  committedRev,
   currentName,
   defaultName,
   onOpenSettings,
@@ -90,6 +91,9 @@ export function CreateBranchDialog({
   /** How the committed-work lookup stands (pending/error are surfaced rather
    *  than read as "there is none"). */
   committedStatus: "ready" | "pending" | "error";
+  /** The checked-out ref in rev form (`"HEAD"` when detached), which a
+   *  generation's own committed-work lookup compares; null while closed. */
+  committedRev: string | null;
   currentName: string | null;
   defaultName: string | null;
   onOpenSettings: (section: "ai") => void;
@@ -216,9 +220,9 @@ export function CreateBranchDialog({
     hasChanges,
     headExists,
     entries,
-    recentBranches: allBranchNames,
     nameTarget: "new-branch",
     committedFallback: baseIsHead ? committedFallback : null,
+    committedRev: baseIsHead ? committedRev : null,
     onName: (name) => createForm.setFieldValue("name", name),
   });
   // This dialog opens from the header over any tab, including Changes where the

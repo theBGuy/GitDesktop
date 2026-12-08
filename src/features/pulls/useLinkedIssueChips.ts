@@ -7,12 +7,17 @@ import {
   useRef,
   useState,
 } from "react";
-import { issueDetailsOptions, useIssueList } from "@/lib/git/queries";
+import { awaitQueryInput, type InputWait } from "@/lib/ai/generate-inputs";
+import {
+  issueDetailsOptions,
+  issueListOptions,
+  useIssueList,
+} from "@/lib/git/queries";
 import type { RemoteLens } from "@/lib/git/types";
 import { extractIssueNumbers } from "@/lib/issues/extract";
 import { jiraIssueView } from "@/lib/jira/api";
 import { extractJiraKeys } from "@/lib/jira/keys";
-import { useJiraIssues } from "@/lib/jira/queries";
+import { jiraIssuesOptions, useJiraIssues } from "@/lib/jira/queries";
 import type { JiraLink } from "@/lib/jira/store";
 import { remoteStateMatches } from "@/lib/remote-state-filter";
 import type { JiraMentionChip, LinkedIssueChip } from "./LinkedIssuesField";
@@ -416,6 +421,168 @@ function byUpdatedAtDesc(a: string, b: string): number {
   return 0;
 }
 
+/** An open-page row the issue candidate derivation reads. */
+interface IssuePageRow {
+  number: number;
+  title: string;
+  state: string;
+  updatedAt: string;
+}
+
+/** The numbers an issue run probes once its open page answered: untitled chips
+ *  and extraction hits that are neither chips nor dismissed, both off the raw page. */
+function issueNumbersToProbe(
+  bucket: LinkedIssueBucket,
+  page: readonly IssuePageRow[],
+  extractionText: string,
+): number[] {
+  const onPage = new Set(page.map((i) => i.number));
+  const chipNumbers = new Set(bucket.chips.map((c) => c.number));
+  const wanted = new Set<number>();
+  for (const c of bucket.chips)
+    if (c.title === "" && !onPage.has(c.number)) wanted.add(c.number);
+  for (const n of extractIssueNumbers(extractionText))
+    if (!onPage.has(n) && !chipNumbers.has(n) && !bucket.dismissed.has(n))
+      wanted.add(n);
+  return [...wanted];
+}
+
+/** One target's prompt issue candidates, cap 8: its chips (an untitled one titled
+ *  from the raw page, else its probe), then extraction hits that are real issues
+ *  (on the raw page, then probed), then the open page's best shared-token matches.
+ *  The ranking reads only rows filed open by their own state; every number
+ *  lookup reads the raw page, since a hit there only names an issue. */
+function deriveIssueCandidates(input: {
+  bucket: LinkedIssueBucket;
+  page: readonly IssuePageRow[] | undefined;
+  probes: ReadonlyMap<number, IssueCandidate>;
+  headBranch: string | null;
+  commitSubjects: readonly string[];
+}): IssueCandidate[] {
+  const { bucket, page, probes, headBranch, commitSubjects } = input;
+  const openRows = page?.filter((i) => remoteStateMatches(i.state, "open"));
+  const pinned: IssueCandidate[] = bucket.chips.map((c) => {
+    const hit =
+      c.title === ""
+        ? (page?.find((i) => i.number === c.number) ?? probes.get(c.number))
+        : undefined;
+    return hit
+      ? { number: c.number, title: hit.title, state: hit.state }
+      : { number: c.number, title: c.title, state: c.state };
+  });
+  const pinnedNumbers = new Set(pinned.map((c) => c.number));
+  const extracted = extractIssueNumbers(
+    `${headBranch ?? ""}\n${commitSubjects.join("\n")}`,
+  ).filter((n) => !pinnedNumbers.has(n) && !bucket.dismissed.has(n));
+  const pagePins = extracted.flatMap((n) => {
+    const hit = page?.find((i) => i.number === n);
+    return hit ? [{ number: n, title: hit.title, state: hit.state }] : [];
+  });
+  const probePins = extracted.flatMap((n) => {
+    const hit = probes.get(n);
+    return hit && !page?.some((i) => i.number === n) ? [hit] : [];
+  });
+  for (const c of [...pagePins, ...probePins]) {
+    if (pinnedNumbers.has(c.number)) continue;
+    pinnedNumbers.add(c.number);
+    pinned.push(c);
+  }
+  const rankText = rankTokens(
+    `${headBranch ?? ""} ${commitSubjects.join(" ")}`,
+  );
+  const ranked = (openRows ?? [])
+    .filter((i) => !pinnedNumbers.has(i.number))
+    .map((i) => ({ issue: i, score: sharedTokenScore(i.title, rankText) }))
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        byUpdatedAtDesc(a.issue.updatedAt, b.issue.updatedAt),
+    )
+    .map((r) => ({
+      number: r.issue.number,
+      title: r.issue.title,
+      state: r.issue.state,
+    }));
+  return [...pinned, ...ranked].slice(0, 8);
+}
+
+/** A Jira page row the Jira candidate derivation reads. */
+interface JiraPageRow {
+  key: string;
+  summary: string;
+  statusCategory: string;
+  updatedAt: string;
+}
+
+/** The prompt's Jira candidates, cap 8: the chips (an empty summary filled from
+ *  the page), then extraction keys on the page that are neither chips nor
+ *  dismissed, then every other page row by shared-token score. */
+function deriveJiraCandidates(input: {
+  chips: readonly JiraMentionChip[];
+  dismissed: ReadonlySet<string>;
+  page: readonly JiraPageRow[] | undefined;
+  projectKey: string;
+  headBranch: string | null;
+  commitSubjects: readonly string[];
+}): JiraCandidate[] {
+  const { chips, dismissed, page, projectKey, headBranch, commitSubjects } =
+    input;
+  const pinned: JiraCandidate[] = chips.map((c) => {
+    const hit =
+      c.summary === "" ? page?.find((i) => i.key === c.key) : undefined;
+    return {
+      key: c.key,
+      summary: hit?.summary ?? c.summary,
+      statusCategory: hit?.statusCategory ?? c.statusCategory,
+    };
+  });
+  const pinnedKeys = new Set(pinned.map((c) => c.key));
+  for (const key of extractJiraKeys(
+    `${headBranch ?? ""}\n${commitSubjects.join("\n")}`,
+    projectKey,
+  )) {
+    if (pinnedKeys.has(key) || dismissed.has(key)) continue;
+    const hit = page?.find((i) => i.key === key);
+    if (!hit) continue;
+    pinnedKeys.add(key);
+    pinned.push({
+      key,
+      summary: hit.summary,
+      statusCategory: hit.statusCategory,
+    });
+  }
+  const rankText = rankTokens(
+    `${headBranch ?? ""} ${commitSubjects.join(" ")}`,
+  );
+  const ranked = (page ?? [])
+    .filter((i) => !pinnedKeys.has(i.key))
+    .map((i) => ({ issue: i, score: sharedTokenScore(i.summary, rankText) }))
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        byUpdatedAtDesc(a.issue.updatedAt, b.issue.updatedAt),
+    )
+    .map((r) => ({
+      key: r.issue.key,
+      summary: r.issue.summary,
+      statusCategory: r.issue.statusCategory,
+    }));
+  return [...pinned, ...ranked].slice(0, 8);
+}
+
+/** Resolves one run's issue candidates; see `pinCandidates`. */
+export type ResolveIssueCandidates = (
+  usable: boolean,
+  wait: InputWait,
+  run?: { sig?: LinkedIssueTargetSig; commitSubjects?: string[] },
+) => Promise<IssueCandidate[]>;
+
+/** Resolves one run's Jira candidates from the caller's awaited link. */
+export type ResolveJiraCandidates = (
+  link: JiraLink | null,
+  wait: InputWait,
+) => Promise<JiraCandidate[]>;
+
 /**
  * The shared linked-issue chip state machine used by the create, edit and
  * local-create paths: chips, dismissed/probed refs, extraction seeding, AI union,
@@ -443,7 +610,10 @@ export function useLinkedIssueChips(opts: {
   toggleKeyword: (n: number) => void;
   remove: (n: number) => void;
   pick: (n: number) => void;
-  buildCandidates: () => IssueCandidate[];
+  /** Pins the press render's chips and generation, synchronously, for one run.
+   *  Called in the press handler, so a reseed before the run's first read can't
+   *  pair one cycle's chips with another's generation. */
+  pinCandidates: () => ResolveIssueCandidates;
   /** `sig` names the target the draft's run was started under; omitted, the
    *  target of the render that produced this function. */
   upsertFromDraft: (
@@ -459,13 +629,9 @@ export function useLinkedIssueChips(opts: {
   // candidates. Uses the caller's lens, so the parent target reads the parent's
   // issues; its placeholder is lens-matched, so a flip never reads another
   // target's page.
+  // Only the candidate ranking files rows by their own state
+  // (`deriveIssueCandidates`); every lookup here reads the raw page.
   const issueList = useIssueList(repoPath, enabled, "open", 50, lens);
-  // The page's open rows by their own state: the forge's membership can lag a
-  // close. Only the candidate ranking decides by membership; the number lookups
-  // read the raw page, since a hit there only fills a chip's title and state.
-  const openRows = issueList.data?.filter((i) =>
-    remoteStateMatches(i.state, "open"),
-  );
 
   // Every target's chips + dismissals; the visible cluster is the current one.
   // Each async write carries the reset generation it was fired in, so one that
@@ -694,44 +860,67 @@ export function useLinkedIssueChips(opts: {
     renderedGeneration,
   ]);
 
-  // chips ∪ validated extraction ∪ top-ranked open issues, cap 8 — for generate().
-  // Current chips are pinned first; then the highest-scoring OPEN issues by
-  // shared-token overlap between the title and the branch + commit subjects.
-  // Records the exact set fed, under the current target, so `upsertFromDraft`
-  // can resolve title/state.
-  function buildCandidates(): IssueCandidate[] {
-    if (!enabled) {
-      lastCandidatesRef.current.delete(targetKey);
-      return [];
-    }
-    const chipNumbers = new Set(chips.map((c) => c.number));
-    const chipCandidates: IssueCandidate[] = chips.map((c) => ({
-      number: c.number,
-      title: c.title,
-      state: c.state,
-    }));
-    const rankText = rankTokens(
-      `${headBranch ?? ""} ${commitSubjects.join(" ")}`,
-    );
-    const ranked = (openRows ?? [])
-      .filter((i) => !chipNumbers.has(i.number))
-      .map((i) => ({ issue: i, score: sharedTokenScore(i.title, rankText) }))
-      .sort(
-        (a, b) =>
-          b.score - a.score ||
-          byUpdatedAtDesc(a.issue.updatedAt, b.issue.updatedAt),
-      )
-      .map((r) => ({
-        number: r.issue.number,
-        title: r.issue.title,
-        state: r.issue.state,
-      }));
-    const candidates = [...chipCandidates, ...ranked].slice(0, 8);
-    lastCandidatesRef.current.set(
-      targetKey,
-      new Map(candidates.map((c) => [c.number, c])),
-    );
-    return candidates;
+  // Pins this render's buckets with their own generation. The resolver reads the
+  // hook again only to compare `generationRef` before recording the fed set, so
+  // a reset after the press records nothing for the old cycle.
+  function pinCandidates(): ResolveIssueCandidates {
+    const pinnedBuckets = buckets;
+    const pinnedGeneration = buckets.generation;
+    const pinnedTarget = { repoPath, lens };
+    const pinnedHead = headBranch;
+    const pinnedSubjects = commitSubjects;
+    return async (usable, wait, run) => {
+      const sig = run?.sig ?? pinnedTarget;
+      const key = linkedIssueTargetKey(sig);
+      if (!usable) {
+        if (generationRef.current === pinnedGeneration)
+          lastCandidatesRef.current.delete(key);
+        return [];
+      }
+      const subjects = run?.commitSubjects ?? pinnedSubjects;
+      const bucket = bucketFor(pinnedBuckets, key);
+      const page = await awaitQueryInput(
+        queryClient,
+        issueListOptions(sig.repoPath, "open", 50, sig.lens),
+        wait,
+      );
+      const probes = new Map<number, IssueCandidate>();
+      if (page) {
+        const wanted = issueNumbersToProbe(
+          bucket,
+          page,
+          `${pinnedHead ?? ""}\n${subjects.join("\n")}`,
+        );
+        await Promise.all(
+          wanted.map(async (n) => {
+            const issue = await awaitQueryInput(
+              queryClient,
+              issueDetailsOptions(sig.repoPath, n, sig.lens),
+              wait,
+            );
+            if (issue && !isPullRequestUrl(issue.url))
+              probes.set(n, {
+                number: n,
+                title: issue.title,
+                state: issue.state,
+              });
+          }),
+        );
+      }
+      const candidates = deriveIssueCandidates({
+        bucket,
+        page,
+        probes,
+        headBranch: pinnedHead,
+        commitSubjects: subjects,
+      });
+      if (generationRef.current === pinnedGeneration)
+        lastCandidatesRef.current.set(
+          key,
+          new Map(candidates.map((c) => [c.number, c])),
+        );
+      return candidates;
+    };
   }
 
   // Union the model's proposed close/relate numbers into the run target's chip
@@ -752,7 +941,7 @@ export function useLinkedIssueChips(opts: {
     toggleKeyword,
     remove,
     pick,
-    buildCandidates,
+    pinCandidates,
     upsertFromDraft,
   };
 }
@@ -803,10 +992,13 @@ export function useJiraMentionChips(opts: {
   resetWith: (keys: string[]) => void;
   remove: (key: string) => void;
   pick: (key: string) => void;
-  buildCandidates: () => JiraCandidate[];
+  /** Pins the press render's chips, dismissals and generation for one run;
+   *  called in the press handler, like the forge hook's. */
+  pinCandidates: () => ResolveJiraCandidates;
   upsertFromDraft: (draft: { jiraMentions: string[] }) => void;
 } {
   const { repoPath, enabled, headBranch, commitSubjects, link } = opts;
+  const queryClient = useQueryClient();
 
   // Open page of the linked project's issues to validate seeds against and to
   // rank as prompt candidates. `useJiraIssues` gates on `!!link`, so pass null to
@@ -1041,44 +1233,41 @@ export function useJiraMentionChips(opts: {
     seedExtractedKeys(keys, issueList.data, chipsGeneration);
   }, [active, link, headBranch, subjectsText, issueList.data, chipsGeneration]);
 
-  // chips ∪ extraction ∪ top-ranked open issues, cap 8 — for generate(). Chips
-  // pinned first, then highest shared-token overlap, `updatedAt` desc tie-break.
-  // Records the exact fed set so `upsertFromDraft` can resolve summary/status.
-  function buildCandidates(): JiraCandidate[] {
-    if (!active) {
-      lastCandidatesRef.current = new Map();
-      return [];
-    }
-    const chipKeys = new Set(chips.map((c) => c.key));
-    const chipCandidates: JiraCandidate[] = chips.map((c) => ({
-      key: c.key,
-      summary: c.summary,
-      statusCategory: c.statusCategory,
-    }));
-    const rankText = rankTokens(
-      `${headBranch ?? ""} ${commitSubjects.join(" ")}`,
-    );
-    const ranked = (issueList.data ?? [])
-      .filter((i) => !chipKeys.has(i.key))
-      .map((i) => ({ issue: i, score: sharedTokenScore(i.summary, rankText) }))
-      .sort(
-        (a, b) =>
-          b.score - a.score ||
-          byUpdatedAtDesc(a.issue.updatedAt, b.issue.updatedAt),
-      )
-      .map((r) => ({
-        key: r.issue.key,
-        summary: r.issue.summary,
-        statusCategory: r.issue.statusCategory,
-      }));
-    const candidates = [...chipCandidates, ...ranked].slice(0, 8);
-    // Key the fed map by UPPERCASED key: AI mention keys arrive uppercased from
-    // `extractPrDraft`, while candidate keys come raw from the Jira API — so a
-    // case-insensitive lookup in `upsertFromDraft` reliably resolves the meta.
-    lastCandidatesRef.current = new Map(
-      candidates.map((c) => [c.key.toUpperCase(), c]),
-    );
-    return candidates;
+  // Pins the rendered chips with their own generation and a copy of the
+  // dismissals. The fed map is keyed by UPPERCASED key: AI mention keys arrive
+  // uppercased from `extractPrDraft`, while candidate keys come raw from Jira.
+  function pinCandidates(): ResolveJiraCandidates {
+    const pinnedChips = chips;
+    const pinnedGeneration = chipsGeneration;
+    const pinnedDismissed = new Set(dismissedRef.current);
+    const pinnedRepo = repoPath;
+    const pinnedHead = headBranch;
+    const pinnedSubjects = commitSubjects;
+    return async (runLink, wait) => {
+      if (!runLink) {
+        if (generationRef.current === pinnedGeneration)
+          lastCandidatesRef.current = new Map();
+        return [];
+      }
+      const page = await awaitQueryInput(
+        queryClient,
+        jiraIssuesOptions(pinnedRepo, runLink, "open"),
+        wait,
+      );
+      const candidates = deriveJiraCandidates({
+        chips: pinnedChips,
+        dismissed: pinnedDismissed,
+        page,
+        projectKey: runLink.projectKey,
+        headBranch: pinnedHead,
+        commitSubjects: pinnedSubjects,
+      });
+      if (generationRef.current === pinnedGeneration)
+        lastCandidatesRef.current = new Map(
+          candidates.map((c) => [c.key.toUpperCase(), c]),
+        );
+      return candidates;
+    };
   }
 
   // Union the model's proposed mention keys into the chip cluster, marked `ai`.
@@ -1108,5 +1297,5 @@ export function useJiraMentionChips(opts: {
     });
   }
 
-  return { chips, resetWith, remove, pick, buildCandidates, upsertFromDraft };
+  return { chips, resetWith, remove, pick, pinCandidates, upsertFromDraft };
 }

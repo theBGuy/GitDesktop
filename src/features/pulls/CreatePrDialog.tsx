@@ -149,6 +149,11 @@ import { useRetained } from "@/lib/use-retained";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import { AddUpstreamOfferCard, useAddUpstreamOffer } from "./AddUpstreamOffer";
+import {
+  createPrParentBranchesOptions,
+  parentDefaultBase,
+  parentTargetBase,
+} from "./create-pr-parent";
 import { LinkedIssuesField } from "./LinkedIssuesField";
 import {
   BRANCH_PLACEHOLDER,
@@ -164,6 +169,7 @@ import {
   UNCHOSEN_COPY,
   unchosenSide,
 } from "./pr-branch-defaults";
+import { createPrRunInputs } from "./pr-generate-inputs";
 import {
   type AiLabelProposal,
   applyAiProposal,
@@ -441,47 +447,16 @@ export function CreatePrDialog({
     [currentName, defaultHead, defaultBase, defaultBranch.data],
   );
 
-  // Base options for the parent target: fetch `upstream` (like
-  // useUpdateFromUpstream), then read the local upstream refs and the parent's
-  // default branch. A failed fetch still yields whatever upstream refs are
-  // already local, so the picker stays usable — the error surfaces inline.
+  // Base options for the parent target (`createPrParentBranchesOptions`); a
+  // failed fetch still yields the upstream refs already local.
   const parentBranches = useQuery({
-    queryKey: ["repo", repoPath, "create-pr-parent-branches"] as const,
-    queryFn: async () => {
-      let fetchError: string | null = null;
-      try {
-        await api.gitFetchRemote(repoPath, "upstream");
-      } catch (e) {
-        // Keep going with the refs already on disk; report the fetch failure as
-        // one line, since it renders inline under the picker.
-        fetchError = presentError(e).summary;
-      }
-      const remoteBranches = await api.gitRemoteBranches(repoPath);
-      const upstreamNames = remoteBranches
-        .filter((b) => b.remote === "upstream")
-        .map((b) => b.name);
-      let defaultBase = "";
-      try {
-        defaultBase = await api.gitRemoteDefaultBranch(repoPath, "upstream");
-      } catch {
-        // Fall back to the first upstream ref below; the picker stays usable.
-      }
-      return { names: upstreamNames, defaultBase, fetchError };
-    },
+    ...createPrParentBranchesOptions(repoPath),
     enabled: open && targetIsParent,
-    staleTime: 30_000,
-    // The fetch's failure is already absorbed above, so offline must run through
-    // to the local refs rather than park on the default "online" mode.
-    networkMode: "always",
-    // query-core defaults this off under "always". "always", not true: even
-    // inside the staleTime, a reconnect re-runs the fetch so an offline
-    // fetchError doesn't outlive the outage.
-    refetchOnReconnect: "always",
   });
   const parentNames = parentBranches.data?.names ?? [];
   const parentItems = Object.fromEntries(parentNames.map((n) => [n, n]));
   const parentFetchError = parentBranches.data?.fetchError ?? null;
-  const parentBase = parentBranches.data?.defaultBase || parentNames[0] || "";
+  const parentBase = parentDefaultBase(parentBranches.data);
 
   const targetItems = targetIsParent ? parentItems : items;
   const baseItems = presetBase
@@ -1181,9 +1156,15 @@ export function CreatePrDialog({
       // Wait for the parent refs before touching the base — otherwise we'd clear
       // it to "" mid-fetch and lose the seed.
       if (parentBranches.isPending) return;
-      if (!base || (!parentNames.includes(base) && activeBaseRef === null)) {
-        form.setFieldValue("base", parentBase);
-      }
+      // Set whenever the rule fires, an equal value included: the set re-runs
+      // the form validator, which clears a stale fork-side error.
+      const reseed = parentTargetBase({
+        base,
+        parentNames,
+        parentBase,
+        presetActive: activeBaseRef !== null,
+      });
+      if (reseed !== null) form.setFieldValue("base", reseed);
     } else if (base && !names.includes(base) && activeBaseRef === null) {
       // Back on the fork target: re-seed only when the current value (e.g. a
       // parent branch that isn't a local one) no longer fits.
@@ -1407,7 +1388,7 @@ export function CreatePrDialog({
     toggleKeyword: toggleIssueKeyword,
     remove: removeIssue,
     pick: pickIssue,
-    buildCandidates: buildIssueCandidates,
+    pinCandidates: pinIssueCandidates,
     upsertFromDraft: upsertAiIssues,
   } = useLinkedIssueChips({
     repoPath,
@@ -1424,7 +1405,7 @@ export function CreatePrDialog({
     resetWith: resetJiraChips,
     remove: removeJiraChip,
     pick: pickJiraChip,
-    buildCandidates: buildJiraCandidates,
+    pinCandidates: pinJiraCandidates,
     upsertFromDraft: upsertAiJira,
   } = useJiraMentionChips({
     repoPath,
@@ -1467,17 +1448,22 @@ export function CreatePrDialog({
   // dialog-local generate chord.
   function runGenerate() {
     setDroppedLabels(null);
-    // The target this run's labels and issue candidates are validated against —
-    // the one `repoLabels` and `buildIssueCandidates` feed the prompt below.
-    const runTarget = labelTarget;
-    const runAcceptsLabels = canPickLabels;
-    // Grounded issue candidates the model may link: current chips pinned first,
-    // then the highest-scoring OPEN issues, capped at 8 (the hook records the set
-    // it fed so `upsertAiIssues` can resolve an AI-proposed number's title/state).
-    const issueCandidates = buildIssueCandidates();
-    // Grounded Jira mention candidates (Bitbucket + linked project). Empty unless
-    // the Jira cluster is active; mutually exclusive with `issueCandidates`.
-    const jiraCandidates = canJiraMention ? buildJiraCandidates() : undefined;
+    // Pinned here, in the handler: a reseed landing before the run's first read
+    // must not pair one cycle's chips with another's generation.
+    // Every query-backed input is read inside the run, for the target it
+    // resolves. Stamps, the label pick and the settle read `run.target()`.
+    const run = createPrRunInputs(
+      queryClient,
+      {
+        repoPath,
+        target,
+        lens: createLens,
+        base,
+        head,
+        rangeFixed: activeBaseRef !== null,
+      },
+      { issues: pinIssueCandidates(), jira: pinJiraCandidates() },
+    );
     // The returned promise resolves with the COMPLETE draft (null on bail/abort/
     // error), which is what keeps the dropped-label hint off mid-stream partials.
     generate(
@@ -1493,34 +1479,21 @@ export function CreatePrDialog({
         if (d.body.trim()) aiDescriptionRef.current = true;
         // Each chunk's parse supersedes the last; the user's own picks and
         // removals live beside it, untouched.
-        setAiProposal(applyAiProposal(d.labels, runTarget));
+        setAiProposal(applyAiProposal(d.labels, run.target()));
         // Union the model's proposed issue links into the chip cluster of the
         // run's target: its numbers were grounded in that target's issues, so a
         // chunk arriving after a flip must not land in the other one.
-        upsertAiIssues({ closes: d.closes, relates: d.relates }, runTarget);
+        upsertAiIssues({ closes: d.closes, relates: d.relates }, run.target());
         // Union the model's proposed Jira mentions into the mention cluster.
         upsertAiJira({ jiraMentions: d.jiraMentions });
       },
-      // Provider-aware prompt copy (MR/merge-request noun, markdown flavor);
-      // null host → base GitHub wording.
-      forge.data?.provider ?? undefined,
-      // Existing repo labels (name + stated purpose) the model may propose from;
-      // empty ⇒ no labels proposed.
-      repoLabels.data?.map((l) => ({
-        name: l.name,
-        description: l.description,
-      })) ?? [],
+      run.inputs,
       // Author's reviewer notes — reflected into the generated description.
       notes.trim() || undefined,
-      // Grounded issue candidates — empty ⇒ prompt's issue-reference ban intact.
-      issueCandidates,
-      // Grounded Jira mention candidates — empty/undefined ⇒ no Jira variant.
-      jiraCandidates,
-      // The pick answers for the run's target, so it is skipped on the parent
-      // path and once the dialog has moved to another target.
+      // Skipped once the dialog has moved off the run's target.
       {
-        targetAcceptsLabels: runAcceptsLabels,
-        stillCurrent: () => sameLabelTarget(runTarget, labelTargetRef.current),
+        stillCurrent: () =>
+          sameLabelTarget(run.target(), labelTargetRef.current),
       },
       // Diffs the remote-tracking base the count reads (a preset's, origin's
       // copy, or the parent's); the prompt still names the bare base.
@@ -1528,17 +1501,18 @@ export function CreatePrDialog({
         baseDiffRef: countBaseRef?.startsWith("refs/remotes/")
           ? countBaseRef
           : undefined,
+        range: run.range,
       },
     ).then(
       (final) => {
         if (final) {
-          setDroppedLabels({ names: final.droppedLabels, sig: runTarget });
+          setDroppedLabels({ names: final.droppedLabels, sig: run.target() });
           // The post-stream label pick arrives only here, so title and body the
           // user edited meanwhile stay theirs. It replaces the streamed proposal
           // under the same target stamp.
           const picked = final.pickedLabels ?? [];
           if (picked.length > 0)
-            setAiProposal(applyAiProposal(picked, runTarget));
+            setAiProposal(applyAiProposal(picked, run.target()));
         }
         surface.noteRunSettled(final !== null);
       },

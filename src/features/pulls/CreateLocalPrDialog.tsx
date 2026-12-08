@@ -66,6 +66,7 @@ import {
   UNCHOSEN_COPY,
   unchosenSide,
 } from "./pr-branch-defaults";
+import { resolvePrForgeInputs } from "./pr-generate-inputs";
 import { ReviewerNotesField } from "./ReviewerNotesField";
 import { useLandStrandedFocus } from "./use-land-stranded-focus";
 import { useBranchPickerOptions } from "./useBranchPickerOptions";
@@ -416,7 +417,7 @@ export function CreateLocalPrDialog({
     toggleKeyword: toggleIssueKeyword,
     remove: removeIssue,
     pick: pickIssue,
-    buildCandidates: buildIssueCandidates,
+    pinCandidates: pinIssueCandidates,
     upsertFromDraft: upsertAiIssues,
   } = useLinkedIssueChips({
     repoPath,
@@ -429,6 +430,9 @@ export function CreateLocalPrDialog({
   // AI title+description generation — shared by the Generate button's onClick and
   // the dialog-local generate chord below. Verbatim the button's prior body.
   function runGenerate() {
+    // Pinned in the handler, so a reseed before the run's first read can't mix
+    // two cycles' chips and generations.
+    const resolveIssues = pinIssueCandidates();
     generate(
       base,
       head,
@@ -441,13 +445,21 @@ export function CreateLocalPrDialog({
         upsertAiIssues({ closes: d.closes, relates: d.relates });
       },
       // Local PRs keep the base GitHub prompt wording (no provider) and propose
-      // no labels. The trailing args are the author's reviewer notes (reflected
-      // into the generated description) and the grounded issue candidates —
-      // chips pinned first, then top-ranked open issues.
-      undefined,
-      [],
+      // no labels; the issue candidates follow the awaited tracker check.
+      async (wait) => {
+        const { canLinkIssues } = await resolvePrForgeInputs(
+          queryClient,
+          repoPath,
+          wait,
+          { withJira: false },
+        );
+        return {
+          availableLabels: [],
+          issueCandidates: await resolveIssues(canLinkIssues, wait),
+        };
+      },
+      // The author's reviewer notes, reflected into the generated description.
       notes.trim() || undefined,
-      buildIssueCandidates(),
     ).then(
       // Resolves with the COMPLETE draft, or null on bail/abort/error.
       (final) => surface.noteRunSettled(final !== null),

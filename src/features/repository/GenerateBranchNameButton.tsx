@@ -50,9 +50,9 @@ export function useBranchNameGenerateAction({
   hasChanges,
   headExists,
   entries,
-  recentBranches,
   nameTarget,
   committedFallback,
+  committedRev,
   onName,
 }: {
   gen: BranchNameGenerator;
@@ -61,12 +61,13 @@ export function useBranchNameGenerateAction({
   hasChanges: boolean;
   headExists: boolean;
   entries: FileEntry[];
-  /** Every existing branch name — the prompt aggregates them into prefix counts,
-   *  so the whole list goes in: any window of it samples ref order, not
-   *  convention. */
-  recentBranches: string[];
   nameTarget: BranchNameTarget;
+  /** The rendered lookup's answer, for the enabled gate only; the run reads the
+   *  lookup itself. */
   committedFallback: CommittedNameSource | null;
+  /** The ref being named, in rev form; null when the host suppresses its
+   *  committed work. */
+  committedRev: string | null;
   onName: (name: string) => void;
 }): BranchNameGenerateAction {
   const useWorkingTree = usesWorkingTree(nameTarget);
@@ -80,14 +81,10 @@ export function useBranchNameGenerateAction({
     run: () =>
       gen.generate({
         entries,
-        recentBranches,
         useWorkingTree,
+        committedRev,
         // Only when naming the very branch those commits sit on.
-        workingTreeSubjects:
-          nameTarget === "checked-out-branch"
-            ? (committedFallback?.subjects ?? [])
-            : [],
-        committedFallback,
+        subjectsDescribeTree: nameTarget === "checked-out-branch",
         onName,
       }),
   };

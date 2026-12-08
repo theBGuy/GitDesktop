@@ -1998,6 +1998,21 @@ one grep away on the named symbol. Grows via Conventions-sync.
   Select does not skip a disabled item on arrow keys). A new picker joins the set
   that `git grep -E "EFFORT_LEVELS|EFFORT_LEVEL_LABELS|REVIEW_EFFORTS" -- src`
   closes.
+- **Generation inputs wait inside the run** — a generator whose prompt needs a
+  query's answer takes it through `awaitQueryInput`
+  (`src/lib/ai/generate-inputs.ts`) inside its `useAiStream` run, never from a
+  `.data` snapshot read at the press: cached data at any age answers at once, a
+  read still loading is waited for under ONE deadline per run
+  (`GENERATE_INPUT_WAIT_MS`) and the run's abort signal, and a failed, paused or
+  unanswered read leaves the input out. Each run fixes its target once, before
+  the first chunk (at the press, or for CreatePrDialog inside the run after its
+  lens gate), and reads nothing live afterwards. Adopters take no such value as
+  a plain argument: `useGeneratePrDescription` and `useGenerateReleaseNotes`
+  through a required `inputs` resolver, `useGenerateBranchName` by reading the
+  branch list and the committed-work lookup (`resolveCommittedNameSource`)
+  itself, the linked-issue hooks through `pinCandidates()`, called in the press
+  handler so a reseed that lands before the run's first read cannot mix two
+  cycles.
 - **In-diff editor keep** — an editor that can open in a diff row (the line
   composer, and in an anchor row a comment edit, a thread Reply or a pending
   draft's edit) keeps its text through `useKeptDraft`
