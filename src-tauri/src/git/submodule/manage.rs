@@ -186,16 +186,17 @@ pub(crate) async fn git_submodule_remove_core(
     }
     let sections = gitmodules_sections(&repo_path).await?;
     let named = section_names_for(&sections, &path);
-    // Only one valid section names the module data: git's own deinit and rm skip a path no
-    // section names (submodule.c `remove_path_from_gitmodules`, git 2.51.1 :144-152), and
-    // of two, either may be the one git read. The raw name only decides the lossy-name
-    // report below; every proof, config write and lookup takes the trusted one.
+    // Only one valid section names the module data: git's own deinit skips a path no
+    // section names and rm edits no section for it (submodule.c
+    // `remove_path_from_gitmodules`, git 2.51.1 :144-159), and of two, either may be the
+    // one git read. The raw name only decides the lossy-name report below; every proof,
+    // config write and lookup takes the trusted one.
     let name = match named.as_slice() {
         [name] => Some(name.clone()),
         _ => None,
     };
-    // Names that aren't UTF-8 read back as one key, the last record kept, so any section
-    // holding U+FFFD may hide another that names this path.
+    // Names that aren't UTF-8 can decode to the same key, whose fields merge (the last
+    // `path` wins), so any section name holding U+FFFD may hide another naming this path.
     let lossy_names = sections.keys().any(|name| name.contains(LOSSY));
     let trusted = trusted_name(&named, &path, lossy_names);
 
@@ -283,10 +284,11 @@ pub(crate) async fn git_submodule_remove_core(
     // removed: `git rm` takes the index lock before its dry-run check (builtin/rm.c :303
     // vs :402, git 2.51.1), and deinit's own dry run is unforced only. After the move, which
     // repairs the own `.git` an unforced dry run fails as local modifications; before the
-    // data's home and proof are read. A forced `worktree remove` checks nothing inside the
-    // checkout, so a linked one keeps git's absorb, which refuses a nested repository it
-    // can't move (one with worktrees) that the removal would delete. One it can move lands
-    // in the worktree's admin dir, which the removal still deletes (git 2.51.1).
+    // data's home and proof are read. A forced `worktree remove` skips its cleanliness and
+    // nested-submodule checks, so a linked one keeps git's absorb, which refuses a nested
+    // repository it can't move (one with worktrees) that the removal would delete. One it
+    // can move lands in the worktree's admin dir, which the removal still deletes
+    // (git 2.51.1).
     if force || delete_module_data {
         let linked = child.as_ref().is_some_and(ChildRepo::is_linked_worktree);
         rm_dry_run(&repo_path, &spec, force, force && !linked).await?;
@@ -672,9 +674,10 @@ const HOLDS_A_REPOSITORY: &str = "another repository is stored inside it";
 const MODULE_DATA_CHANGED: &str = "it changed on disk while the submodule was being removed";
 
 /// Deletes the module data proved at `own` (canonical) once [`why_kept_inside`] finds nothing
-/// that keeps it and it is still that repository: a real directory, not a link, at the same
-/// canonical path, that [`is_git_dir`] reads. This narrows, never closes, the window since
-/// the proof for a process that swaps the directory. Err(why) when it stays.
+/// that keeps it and it still reads as the proved directory: a real directory, not a link,
+/// at the same canonical path, that [`is_git_dir`] reads (another repository put at that
+/// path passes too). This narrows, never closes, the window since the proof for a process
+/// that swaps the directory. Err(why) when it stays.
 fn delete_proved(own: &Path) -> Result<(), String> {
     if let Some(why) = walk_verdict(why_kept_inside(own)) {
         return Err(why);
@@ -1096,7 +1099,7 @@ async fn take_in_own_git_dir(
         [name] => name.as_str(),
         _ => return Ok(Some(TWO_ENTRIES.to_string())),
     };
-    // The section matched `path` through a lossy decode, so its name may be another's.
+    // A lossy decode may have matched `path` to this section, so its name may be another's.
     if path.contains(LOSSY) {
         return Ok(Some(LOSSY_PATH.to_string()));
     }
@@ -4259,7 +4262,8 @@ mod tests {
         bytes.splice(at..at + lossy.len(), [0xFF]);
         std::fs::write(&file, bytes).unwrap();
         git(&host, &["commit", "-qam", "the path in other bytes"]).await;
-        // The unforced call refuses first: its status probe reads the folder's path lossily.
+        // The unforced call refuses first, as unreadable: resolving the folder reads back a
+        // path holding U+FFFD.
         refused_both_ways(&host, &path, &local, LOSSY_PATH, true, true).await;
         assert!(folder.join(".git").is_dir(), "its own .git stays");
         assert!(
