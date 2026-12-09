@@ -27,6 +27,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  type DiscardPrompt,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { LABELS_PICKER_COPY } from "@/features/conversations/LabelsPopover";
 import {
@@ -130,6 +135,8 @@ const LINK_FAILED: Record<"project" | "projects" | "sub-issue", string> = {
   projects: "adding it to the projects failed",
   "sub-issue": "linking as a sub-issue failed",
 };
+
+const DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
 
 /** Which panel hosts a dialog instance; both can be mounted at once. */
 export type CreateIssueHost = "issues-panel" | "sub-issue";
@@ -509,6 +516,21 @@ export function CreateIssueDialog({
   // can't tell drafts apart within one repo: an A→B→A round trip restores the
   // same path behind different content.
   const createHold = useDraftCreateHold(form);
+  // A staged image counts through the reference its attach writes into the body.
+  // A close while the draft generates or its create runs keeps the draft (and its
+  // images, below) for the next open, so it loses nothing and never asks.
+  const baseline = useTextBaseline<"title" | "body">();
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () =>
+      !(generating || createHold.isRunning()) &&
+      baseline.changed({
+        title: form.state.values.title,
+        body: form.state.values.body,
+      }),
+    prompt: DISCARD_PROMPT,
+    onOpenChange,
+  });
 
   // Live title/body drive the AI drafter's input and its enabled state.
   const titleVal = useSelector(form.store, (s) => s.values.title);
@@ -558,10 +580,12 @@ export function CreateIssueDialog({
     createHold.nextDraft();
     // The images belong to the text this reset replaces.
     endDraftAttachments(attachDraftKey);
-    form.reset(
-      { title: initialDraft?.title ?? "", body: initialDraft?.body ?? "" },
-      { keepDefaultValues: true },
-    );
+    const seeded = {
+      title: initialDraft?.title ?? "",
+      body: initialDraft?.body ?? "",
+    };
+    form.reset(seeded, { keepDefaultValues: true });
+    baseline.mark(seeded);
     setLabels(new Set(initialDraft?.labels ?? []));
     setAssignees([]);
     setMilestone(null);
@@ -756,7 +780,7 @@ export function CreateIssueDialog({
 
   const expand = useExpandableEditor(open);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
@@ -993,7 +1017,7 @@ export function CreateIssueDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => guard.requestClose()}
             >
               Cancel
             </Button>

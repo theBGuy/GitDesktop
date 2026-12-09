@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { lineComposerOpen } from "@/features/diff/whitespace-mode";
 import {
   CommitLineComposer,
@@ -80,7 +81,10 @@ const TRUNCATED =
   "@@ -1,2 +1,2 @@\n-old\n+new\n";
 
 const wrap = (node: ReactNode) => (
-  <QueryClientProvider client={new QueryClient()}>{node}</QueryClientProvider>
+  <QueryClientProvider client={new QueryClient()}>
+    {node}
+    <ConfirmDialogHost />
+  </QueryClientProvider>
 );
 
 function renderComposer(
@@ -146,10 +150,12 @@ describe("review composer on a line outside the pull request's patch", () => {
         expect(writes.thread).not.toHaveBeenCalled();
         expect(writes.draft).not.toHaveBeenCalled();
         expect(onClose).not.toHaveBeenCalled();
-        await userEvent
-          .setup()
-          .click(screen.getByRole("button", { name: "Cancel" }));
-        expect(onClose).toHaveBeenCalledTimes(1);
+        const user = userEvent.setup();
+        await user.click(screen.getByRole("button", { name: "Cancel" }));
+        await user.click(
+          await screen.findByRole("button", { name: "Discard comment" }),
+        );
+        await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
       });
 
       it(`${provider}, ${side} side: a patch line posts as before`, async () => {

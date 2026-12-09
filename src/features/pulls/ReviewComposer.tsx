@@ -3,6 +3,7 @@ import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { MarkdownEditor } from "@/components/markdown-editor";
 import { Button } from "@/components/ui/button";
+import { useDiscardGuard } from "@/components/use-discard-guard";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import {
   LINE_COMPOSER_KEEP_ID,
@@ -103,6 +104,19 @@ export function ReviewComposer({
     setBusy,
   } = useKeptDraft(LINE_COMPOSER_KEEP_ID);
   const [pending, setPending] = useState(false);
+  // Cancel and Escape ask before dropping typed text (mid-add it is already
+  // sent). Every close forgets the kept draft first, so a row rebuild in the
+  // same commit can't hand it back.
+  const guard = useDiscardGuard({
+    open: true,
+    isDirty: () => !pending && body.trim() !== "",
+    prompt: { kind: "comment" },
+    onOpenChange: (next) => {
+      if (next) return;
+      forget();
+      onClose();
+    },
+  });
   const createThread = useCreateReviewThread(repoPath, lens);
   const addDraft = useAddReviewDraft(repoPath, lens, number);
   const mentions = useMentionCandidates({ repoPath, lens, provider });
@@ -263,10 +277,11 @@ export function ReviewComposer({
       if (draftCount > 0) addToReview();
       else if (canCreateThread) addSingleComment();
     } else if (e.key === "Escape") {
-      // Close only this widget — don't leak Escape to global handlers.
+      // Close only this widget — don't leak Escape to global handlers. A held
+      // key's repeat neither closes nor asks again.
       e.preventDefault();
       e.stopPropagation();
-      onClose();
+      if (!e.repeat) guard.requestClose();
     }
   }
 
@@ -339,7 +354,12 @@ export function ReviewComposer({
         >
           {addToReviewLabel}
         </DisabledReasonButton>
-        <Button variant="ghost" size="sm" disabled={pending} onClick={onClose}>
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={pending}
+          onClick={guard.requestClose}
+        >
           Cancel
         </Button>
       </div>

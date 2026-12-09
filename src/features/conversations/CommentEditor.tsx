@@ -5,6 +5,7 @@ import {
   type MarkdownEditorHandle,
 } from "@/components/markdown-editor";
 import { Button } from "@/components/ui/button";
+import { useDiscardGuard } from "@/components/use-discard-guard";
 import { focusIsLost } from "@/lib/focus-lost";
 import { eventToBinding, SUBMIT_HINT } from "@/lib/hotkeys/binding";
 import {
@@ -20,10 +21,13 @@ import type { MentionSource } from "./useMentionCandidates";
  *
  * Controlled and close-agnostic: the caller owns the draft and decides when to
  * leave edit mode. Every host holds the editor open and `pending` until its
- * write lands, and keeps it open with the text when the write fails.
+ * write lands, and keeps it open with the text when the write fails. Cancel
+ * asks before dropping a draft that differs from `original`; the caller's
+ * `onCancel` runs only once the close is clean or confirmed.
  */
 export function CommentEditor({
   value,
+  original,
   onChange,
   onSubmit,
   onCancel,
@@ -36,6 +40,9 @@ export function CommentEditor({
   autoFocus = true,
 }: {
   value: string;
+  /** The comment's current text, the value the host seeded `value` with. Cancel
+   *  asks before dropping a draft whose trimmed text differs from it. */
+  original: string;
   onChange: (value: string) => void;
   /** A returned promise resolving `false`, or rejecting, says the save failed:
    *  the field takes focus back whether or not a pending frame rendered. */
@@ -58,6 +65,16 @@ export function CommentEditor({
   autoFocus?: boolean;
 }) {
   const editorRef = useRef<MarkdownEditorHandle>(null);
+  // Every host mounts the editor only while editing, so its mount is the open
+  // session and an unmount withdraws a live prompt.
+  const guard = useDiscardGuard({
+    open: true,
+    isDirty: () => value.trim() !== original.trim(),
+    prompt: { kind: "changes", body: "The comment keeps its current text." },
+    onOpenChange: (next) => {
+      if (!next) onCancel();
+    },
+  });
 
   // Focus one frame LATE: the actions DropdownMenu that opened this editor
   // returns focus to its trigger as it closes, landing AFTER the textarea mounts
@@ -151,7 +168,7 @@ export function CommentEditor({
           focusableWhenDisabled={!!pending}
           render={heldButtonRender(!!pending)}
           className={ARIA_DISABLED_CLASS}
-          onClick={onCancel}
+          onClick={guard.requestClose}
         >
           Cancel
         </Button>

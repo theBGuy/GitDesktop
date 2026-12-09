@@ -13,6 +13,7 @@ import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { LinkedIssuesField } from "@/features/pulls/LinkedIssuesField";
 import { RemotePrView } from "@/features/pulls/RemotePrView";
 import type { PrInputs } from "@/features/pulls/useGeneratePrDescription";
@@ -725,6 +726,7 @@ describe("RemotePrView edit attachments", () => {
   });
 
   it("lets a generation's write retire the partial-save line", async () => {
+    render(<ConfirmDialogHost />);
     vi.mocked(attachmentStage).mockImplementation(async () => staged(1));
     await openPrEdit();
     await pasteImage();
@@ -748,6 +750,11 @@ describe("RemotePrView edit attachments", () => {
     );
     await waitFor(() => expect(politeLine()).toBe(""));
     fireEvent.click(button("Cancel"));
+    fireEvent.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard your changes?" }),
+      ).getByRole("button", { name: "Discard changes" }),
+    );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 

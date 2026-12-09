@@ -18,6 +18,7 @@ export function ConfirmDialogHost() {
   const request = useConfirm((s) => s.request);
   const requestHold = useConfirm((s) => s.requestHold);
   const answer = useConfirm((s) => s.answer);
+  const noteCloseCompleted = useConfirm((s) => s.noteCloseCompleted);
 
   // One host serves every prompt, so the box must re-seed per request rather
   // than carry the previous answer's state over. Adjusted during render (not in
@@ -71,6 +72,10 @@ export function ConfirmDialogHost() {
       }
       confirmLabel={request?.confirmLabel ?? ""}
       confirmVariant={request?.confirmVariant ?? "default"}
+      cancelLabel={request?.cancelLabel}
+      onOpenChangeComplete={(open) => {
+        if (!open) noteCloseCompleted();
+      }}
       // The offline hold outranks the request's: that write refuses, never parks.
       heldReason={
         (request?.holdOffline ? offlineHold : undefined) ?? requestHold?.reason

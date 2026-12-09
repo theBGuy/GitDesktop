@@ -13,6 +13,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  type DiscardPrompt,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import {
   CREATE_PENDING_GENERATE_REASON,
@@ -34,6 +39,8 @@ import { useDraftCreateHold } from "@/lib/use-draft-create-hold";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import { useGenerateIssueDraft } from "./useGenerateIssueDraft";
+
+const DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
 
 export function CreateLocalIssueDialog({
   repoPath,
@@ -107,6 +114,20 @@ export function CreateLocalIssueDialog({
    *  can't tell drafts apart within one repo: closing and reopening mid-create
    *  puts a fresh draft behind the same path. */
   const createHold = useDraftCreateHold(form);
+  const baseline = useTextBaseline<"title" | "body">();
+  // A close while the draft generates keeps it for the next open, so it loses
+  // nothing and never asks.
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () =>
+      !generating &&
+      baseline.changed({
+        title: form.state.values.title,
+        body: form.state.values.body,
+      }),
+    prompt: DISCARD_PROMPT,
+    onOpenChange,
+  });
 
   // Live title/body drive the AI drafter's input and its enabled state.
   const titleVal = useSelector(form.store, (s) => s.values.title);
@@ -134,10 +155,12 @@ export function CreateLocalIssueDialog({
       return;
     }
     createHold.nextDraft();
-    form.reset(
-      { title: initialDraft?.title ?? "", body: initialDraft?.body ?? "" },
-      { keepDefaultValues: true },
-    );
+    const seeded = {
+      title: initialDraft?.title ?? "",
+      body: initialDraft?.body ?? "",
+    };
+    form.reset(seeded, { keepDefaultValues: true });
+    baseline.mark(seeded);
     seededDraftRef.current = key;
   });
   useSeedOnOpen(open, seedOnOpen);
@@ -188,7 +211,7 @@ export function CreateLocalIssueDialog({
 
   const expand = useExpandableEditor(open);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
@@ -286,7 +309,7 @@ export function CreateLocalIssueDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => guard.requestClose()}
             >
               Cancel
             </Button>

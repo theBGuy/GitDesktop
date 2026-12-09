@@ -8,6 +8,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  type DiscardPrompt,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { AssigneesPopover } from "@/features/issues/IssueMetaPickers";
 import { required, useAppForm } from "@/lib/form";
@@ -25,6 +30,11 @@ import {
   type ItemNoun,
   NOTES_PLACEHOLDER,
 } from "./board-model";
+
+const DISCARD_PROMPT: DiscardPrompt = {
+  kind: "changes",
+  body: "The draft item keeps its saved title and description.",
+};
 
 /** Whether two login lists name the same people, order ignored. Set-equality rather
  *  than a dirty flag so opening the picker and closing it unchanged still counts as
@@ -123,15 +133,26 @@ export function BoardDraftEditDialog({
       title: SUBMIT_HINT,
     });
 
+  // The assignee picks never count on their own.
+  const baseline = useTextBaseline<"title" | "body">();
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () =>
+      baseline.changed({
+        title: form.state.values.title,
+        body: form.state.values.body,
+      }),
+    prompt: DISCARD_PROMPT,
+    onOpenChange,
+  });
   // keepDefaultValues: otherwise the per-render options sync clobbers the reset
   // values back to empty on an untouched form. The avatar URL is left empty on
   // purpose — `ForgeUserAvatar` derives GitHub's from the login, which is all a
   // seeded chip carries.
   useSeedOnOpen(open, () => {
-    form.reset(
-      { title: seedTitle, body: seedBody },
-      { keepDefaultValues: true },
-    );
+    const seeded = { title: seedTitle, body: seedBody };
+    form.reset(seeded, { keepDefaultValues: true });
+    baseline.mark(seeded);
     setAssignees(
       seedAssigneeLogins.map((login) => ({
         id: login,
@@ -144,7 +165,7 @@ export function BoardDraftEditDialog({
 
   const expand = useExpandableEditor(open);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
@@ -227,7 +248,7 @@ export function BoardDraftEditDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => guard.requestClose()}
             >
               Cancel
             </Button>

@@ -19,6 +19,7 @@ import { MarkdownEditor } from "@/components/markdown-editor";
 import { PathText } from "@/components/path-text";
 import { Badge } from "@/components/ui/badge";
 import { Spinner } from "@/components/ui/spinner";
+import { useDiscardGuard } from "@/components/use-discard-guard";
 import { DegradedListNotice } from "@/features/conversations/ConversationListPanel";
 import { reviewCommentsNotice } from "@/features/conversations/remote-section-state";
 import { Thread } from "@/features/conversations/Thread";
@@ -600,6 +601,18 @@ export function ReviewThreadCard({
   );
   const replyBody = replyKept.text;
   const setReplyBody = replyKept.setText;
+  // `open` follows the box, not the card: the card outlives every reply session.
+  const replyGuard = useDiscardGuard({
+    open: expanded && onReply !== undefined && replying,
+    isDirty: () => replyBody.trim() !== "",
+    prompt: { kind: "comment" },
+    onOpenChange: (next) => {
+      if (next) return;
+      replyKept.forget();
+      setReplying(false);
+      setReplyBody("");
+    },
+  });
   const [replyPending, setReplyPending] = useState(false);
   const [resolvePending, setResolvePending] = useState(false);
   // A write this card started OR one still in the cache from an earlier mount.
@@ -927,11 +940,7 @@ export function ReviewThreadCard({
                     size="sm"
                     disabled={replyPending}
                     reason={replyBusyReason}
-                    onClick={() => {
-                      replyKept.forget();
-                      setReplying(false);
-                      setReplyBody("");
-                    }}
+                    onClick={replyGuard.requestClose}
                   >
                     Cancel
                   </DisabledReasonButton>

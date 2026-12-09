@@ -32,6 +32,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  type DiscardPrompt,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import {
   type ItemKind,
@@ -65,6 +70,7 @@ import {
   ACT_PENDING_REASON,
   AI_DRAFT_PENDING_REASON,
 } from "@/lib/offline-writes";
+import type { PrNoun } from "@/lib/pulls/pr-state";
 import { toastError } from "@/lib/toast";
 import {
   ARIA_DISABLED_CLASS,
@@ -146,6 +152,32 @@ function saveLedgerOf(form: object) {
   }
   return ledger;
 }
+
+// The hook's "would a close lose text" answer, keyed like the ledger by the
+// form. A form with no entry loses nothing.
+const dirtyChecks = new WeakMap<object, () => boolean>();
+
+type EditNoun = "issue" | PrNoun;
+
+// A local issue or pull request takes the issue or pull request line.
+const EDIT_DISCARD_PROMPTS: Record<EditNoun, DiscardPrompt> = {
+  issue: {
+    kind: "changes",
+    body: "The issue keeps its current title and description.",
+  },
+  "pull request": {
+    kind: "changes",
+    body: "The pull request keeps its current title and description.",
+  },
+  "merge request": {
+    kind: "changes",
+    body: "The merge request keeps its current title and description.",
+  },
+};
+const EDIT_DISCARD_FALLBACK: DiscardPrompt = {
+  kind: "changes",
+  body: "The title and description stay as they were.",
+};
 
 /** Whether the shown session's item has a running save, and whether that save
  *  is the shown session's own. */
@@ -413,6 +445,8 @@ export function useEditTitleBody(opts: {
                   failedReferencesDraft(begun.finalBody, missing),
                 );
           form.setFieldValue("body", reseeded);
+          markedRef.current = { title: value.title, body: reseeded };
+          baseline.mark(markedRef.current);
           if (savedFrom !== null)
             reseededRef.current = { session: savedFrom, body: reseeded };
           attach.onPartialSaved?.();
@@ -445,6 +479,25 @@ export function useEditTitleBody(opts: {
     shownRef.current = session;
     ledger.show(session);
   }, [open, session, ledger]);
+  // What the seed and the two app-made text writes (a follow, a partial save's
+  // re-seed) put in the form: only a change from it can be lost.
+  const baseline = useTextBaseline<"title" | "body">();
+  // The values last marked: a follow moves one field, so it re-marks that field
+  // over them and never undoes a partial save's re-seed of the other.
+  const markedRef = useRef({ title: "", body: "" });
+  // A close the next open resumes (`canResume`) loses nothing. No dependency
+  // list: the dialog's close must read this render's `attach`, not the open's.
+  useLayoutEffect(() => {
+    dirtyChecks.set(
+      form,
+      () =>
+        !canResume() &&
+        baseline.changed({
+          title: form.state.values.title,
+          body: form.state.values.body,
+        }),
+    );
+  });
 
   // Follows `fresh` per field into an open form. A field is tested only when
   // its own fresh value moved (the open counts as the first move), never on
@@ -470,8 +523,10 @@ export function useEditTitleBody(opts: {
       if (value === seeded || form.getFieldValue(name) !== seeded) continue;
       form.setFieldValue(name, value, { dontRunListeners: true });
       record.seeded[name] = value;
+      markedRef.current = { ...markedRef.current, [name]: value };
+      baseline.mark(markedRef.current);
     }
-  }, [session, liveDraftKey, freshTitle, freshBody, form]);
+  }, [session, liveDraftKey, freshTitle, freshBody, form, baseline]);
 
   // The description a partial save of a session re-seeded, a baseline only
   // `untouchedBaseline` reads: were the follow to read it, a `fresh` move would
@@ -501,16 +556,24 @@ export function useEditTitleBody(opts: {
       : null;
   }
 
-  /** Reopens the form's draft of this item when a save of it is still running
-   *  or failed while closed, keeping its text, images and session (a running
-   *  save's settle closes only the session it captured). False otherwise. */
-  function resumeEdit(): boolean {
+  /** Whether the next open would resume the form's draft of this item: a save
+   *  of it is still running or failed while closed. Consumes nothing. */
+  function canResume(): boolean {
     const draftKey = opts.attach?.draftKey ?? null;
     const held = formSessionRef.current;
     if (draftKey === null || held === null || held.draftKey !== draftKey)
       return false;
-    if (inFlightRef.current !== held && failedWhileClosedRef.current !== held)
-      return false;
+    return (
+      inFlightRef.current === held || failedWhileClosedRef.current === held
+    );
+  }
+
+  /** Reopens the form's draft of this item when `canResume`, keeping its text,
+   *  images and session (a running save's settle closes only the session it
+   *  captured). False otherwise. */
+  function resumeEdit(): boolean {
+    const held = formSessionRef.current;
+    if (held === null || !canResume()) return false;
     failedWhileClosedRef.current = null;
     setSession(held);
     setOpenState(true);
@@ -527,6 +590,8 @@ export function useEditTitleBody(opts: {
     // keepDefaultValues: otherwise the per-render options sync clobbers the
     // seeded values back to empty (untouched form).
     form.reset(seed, { keepDefaultValues: true });
+    markedRef.current = { title: seed.title, body: seed.body };
+    baseline.mark(markedRef.current);
     const next = { draftKey };
     formSessionRef.current = next;
     followRef.current = {
@@ -609,6 +674,8 @@ interface EditTitleBodyDialogProps {
   attachments?: DraftAttachmentsHandle;
   /** The description Preview's hosted-image source; see `MarkdownEditor`. */
   hostedImages?: MarkdownHostedImages;
+  /** What the item is, for the discard prompt's line. Absent ⇒ a noun-free line. */
+  discardNoun?: EditNoun;
 }
 
 export const EditTitleBodyDialog = withForm({
@@ -628,6 +695,7 @@ export const EditTitleBodyDialog = withForm({
     mentions: undefined as MentionSource | undefined,
     attachments: undefined as DraftAttachmentsHandle | undefined,
     hostedImages: undefined as MarkdownHostedImages | undefined,
+    discardNoun: undefined as EditNoun | undefined,
   } as EditTitleBodyDialogProps,
   render: function EditTitleBodyDialogRender({
     form,
@@ -643,7 +711,19 @@ export const EditTitleBodyDialog = withForm({
     mentions,
     attachments,
     hostedImages,
+    discardNoun,
   }) {
+    // The hosts' closes (a save, an entity switch) set the hook's state
+    // directly, so only the user's closes come through here.
+    const guard = useDiscardGuard({
+      open,
+      isDirty: () => dirtyChecks.get(form)?.() ?? false,
+      prompt:
+        discardNoun === undefined
+          ? EDIT_DISCARD_FALLBACK
+          : EDIT_DISCARD_PROMPTS[discardNoun],
+      onOpenChange,
+    });
     // Context-sensitive reuse of the `generate-commit-message` binding while
     // this dialog is open. This dialog is shared with the ISSUE views, which
     // pass no `onGenerate` (they have no Generate) — the chord then falls
@@ -763,7 +843,7 @@ export const EditTitleBodyDialog = withForm({
     }
     const expand = useExpandableEditor(open);
     return (
-      <Dialog open={open} onOpenChange={onOpenChange}>
+      <Dialog open={open} onOpenChange={guard.onOpenChange}>
         <DialogContent
           className={cn(
             "flex max-h-[85vh] flex-col sm:max-w-2xl",
@@ -862,7 +942,7 @@ export const EditTitleBodyDialog = withForm({
               <Button
                 type="button"
                 variant="outline"
-                onClick={() => onOpenChange(false)}
+                onClick={() => guard.requestClose()}
               >
                 Cancel
               </Button>

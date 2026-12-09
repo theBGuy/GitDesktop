@@ -16,6 +16,7 @@ import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import type { MarkdownRefs } from "@/components/markdown/markdown-refs";
 import { MarkdownEditor } from "@/components/markdown-editor";
 import { Button } from "@/components/ui/button";
+import { useDiscardGuard } from "@/components/use-discard-guard";
 import { CommentComposer } from "@/features/conversations/CommentComposer";
 import { DegradedListNotice } from "@/features/conversations/ConversationListPanel";
 import { DeleteCommentDialog } from "@/features/conversations/DeleteCommentDialog";
@@ -1155,6 +1156,18 @@ export function CommitLineComposer({
     restored,
     forget,
   } = useKeptDraft(LINE_COMPOSER_KEEP_ID);
+  // Cancel and Escape ask before dropping typed text. Every close forgets the
+  // kept draft first, so a row rebuild in the same commit can't hand it back.
+  const guard = useDiscardGuard({
+    open: true,
+    isDirty: () => body.trim() !== "",
+    prompt: { kind: "comment" },
+    onOpenChange: (next) => {
+      if (next) return;
+      forget();
+      onClose();
+    },
+  });
   const rowsHeld = useDiffRowsHeld();
 
   // The multi-line range, normalized: [from, line] with from <= line.
@@ -1245,9 +1258,10 @@ export function CommitLineComposer({
             if (canPost && !createLineComment.isPending) submit();
           } else if (e.key === "Escape") {
             // Close only this widget — don't leak Escape to global handlers.
+            // A held key's repeat neither closes nor asks again.
             e.preventDefault();
             e.stopPropagation();
-            onClose();
+            if (!e.repeat) guard.requestClose();
           }
         }}
         autoFocus={!restored}
@@ -1273,7 +1287,7 @@ export function CommitLineComposer({
           variant="ghost"
           size="sm"
           disabled={createLineComment.isPending}
-          onClick={onClose}
+          onClick={guard.requestClose}
         >
           Cancel
         </Button>

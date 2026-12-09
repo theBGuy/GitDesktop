@@ -154,6 +154,7 @@ export function DraftCommentCard({
       {editing ? (
         <CommentEditor
           value={body}
+          original={draft.body}
           onChange={setBody}
           autoFocus={!kept.restored}
           onSubmit={saveEdit}

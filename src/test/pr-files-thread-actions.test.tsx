@@ -14,6 +14,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import {
   lineComposerOpen,
   whitespaceComposerOpen,
@@ -596,7 +597,11 @@ describe("a Files-tab comment edit over the real diff", () => {
     await screen.findByText("Their note, edited");
     expect(editor()).toHaveValue("My note kept");
 
+    render(<ConfirmDialogHost />);
     await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
+    );
     await waitFor(() => expect(editor()).toBeNull());
     expect(lineComposerOpen()).toBe(false);
     expect(whitespaceComposerOpen()).toBe(false);

@@ -24,6 +24,7 @@ import {
   onTestFinished,
   vi,
 } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { DiffContent } from "@/features/diff/DiffSurface";
 import {
   type ForgeWhitespaceRevs,
@@ -646,7 +647,11 @@ describe("the PR commit view under the mode (a commit this clone lacks)", () => 
       }).value,
     ).toBe(`${BODY} and more`);
     expect(document.querySelector("[data-diff-anchor]")).toBeNull();
+    render(<ConfirmDialogHost />);
     await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
+    );
     await waitFor(() =>
       expect(
         screen.getByText(BODY).closest("[data-diff-anchor]"),
@@ -699,7 +704,11 @@ describe("the PR commit view under the mode (a commit this clone lacks)", () => 
     expect(screen.queryByText(HIDDEN_NOTE)).toBeNull();
     expect(document.querySelector("[data-diff-anchor]")).toBeNull();
     // Closing the edit moves the comment inline.
+    render(<ConfirmDialogHost />);
     await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
+    );
     await waitFor(() =>
       expect(
         screen.getByText(BODY).closest("[data-diff-anchor]"),

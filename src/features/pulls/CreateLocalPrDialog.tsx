@@ -20,6 +20,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import {
   CREATE_PENDING_GENERATE_REASON,
@@ -312,6 +316,8 @@ export function CreateLocalPrDialog({
   // can't tell drafts apart within one repo, since closing and reopening
   // mid-create puts a fresh draft behind the same path.
   const createHold = useDraftCreateHold(form);
+  // The text the open seeded; a user close asks only when it changed.
+  const baseline = useTextBaseline<"title" | "body">();
   // ReviewerNotesField's answer to whether the user owns the notes' value;
   // reset with the draft.
   const notesOwnedRef = useRef(false);
@@ -390,6 +396,7 @@ export function CreateLocalPrDialog({
       },
       { keepDefaultValues: true },
     );
+    baseline.mark({ title: "", body: "" });
     const side = unchosenSide(seeded.head, seeded.base);
     if (side !== null) focusPicker(side);
   });
@@ -580,8 +587,23 @@ export function CreateLocalPrDialog({
   useLandStrandedFocus(titleId);
 
   const expand = useExpandableEditor(open);
+  // A close the next open keeps (a generation or this draft's create still
+  // running) loses nothing, so it never asks.
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () => {
+      if (generating || createHold.isRunning()) return false;
+      const v = form.state.values;
+      return (
+        baseline.changed({ title: v.title, body: v.body }) ||
+        (notesOwnedRef.current && v.notes.trim() !== "")
+      );
+    },
+    prompt: { kind: "draft" },
+    onOpenChange,
+  });
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
@@ -814,7 +836,7 @@ export function CreateLocalPrDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={guard.requestClose}
             >
               Cancel
             </Button>

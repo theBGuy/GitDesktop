@@ -17,6 +17,8 @@ interface ConfirmOptions {
   body: ReactNode;
   confirmLabel: ReactNode;
   confirmVariant?: "default" | "destructive";
+  /** The dismiss button's label; "Cancel" when omitted. */
+  cancelLabel?: ReactNode;
   /** Holds the confirm button while offline, for a write that refuses rather
    *  than parks. A flag, not a reason: the host reads connectivity live, so the
    *  hold lifts on reconnect while the prompt sits open. */
@@ -59,6 +61,7 @@ export interface ConfirmRequest {
   body: ReactNode;
   confirmLabel: ReactNode;
   confirmVariant: "default" | "destructive";
+  cancelLabel?: ReactNode;
   checkboxLabel: ReactNode | undefined;
   checkboxInitial?: boolean;
   holdOffline?: boolean;
@@ -85,6 +88,14 @@ interface ConfirmState {
   askChecked: (opts: CheckedConfirmOptions) => Promise<ConfirmAnswer>;
   /** Answer the current request (host-only); a no-op if none is pending. */
   answer: (ok: boolean, checked?: boolean) => void;
+  /** Bumped each time the prompt finishes closing (its popup unmounted). Base UI
+   *  queues the prompt's focus return just after, so a caller that answers by
+   *  closing the surface behind waits for this plus a task, and focus lands in
+   *  that surface before its own close returns it. Read through `subscribe`,
+   *  never a selector. */
+  closesCompleted: number;
+  /** Host-only: records that the prompt finished closing. */
+  noteCloseCompleted: () => void;
 }
 
 /**
@@ -131,6 +142,9 @@ export const useConfirm = create<ConfirmState>()((set, get) => {
     ask: (opts) => open(opts).then((a) => a.ok),
     askChecked: open,
     answer: (ok, checked = false) => get().request?.resolve(ok, checked),
+    closesCompleted: 0,
+    noteCloseCompleted: () =>
+      set({ closesCompleted: get().closesCompleted + 1 }),
   };
 });
 

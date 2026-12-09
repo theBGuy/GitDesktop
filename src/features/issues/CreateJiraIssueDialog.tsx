@@ -28,6 +28,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  type DiscardPrompt,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import {
@@ -60,6 +65,8 @@ import {
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import { useGenerateIssueDraft } from "./useGenerateIssueDraft";
+
+const DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
 
 /**
  * Create an issue in the linked Jira project. Mirrors the local/GitHub create
@@ -168,6 +175,23 @@ export function CreateJiraIssueDialog({
     },
   });
 
+  const baseline = useTextBaseline<"summary" | "body">();
+  // A close while the draft generates keeps it for the next open (the seed's skip
+  // arm). A close while its create runs never asks either, since the create owns
+  // the draft, but a create that then fails while closed is not kept.
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () =>
+      !generating &&
+      !create.isPending &&
+      baseline.changed({
+        summary: form.state.values.summary,
+        body: form.state.values.body,
+      }),
+    prompt: DISCARD_PROMPT,
+    onOpenChange,
+  });
+
   const titleVal = useSelector(form.store, (s) => s.values.summary);
   const bodyVal = useSelector(form.store, (s) => s.values.body);
   const notes = [titleVal, bodyVal].filter(Boolean).join("\n\n");
@@ -187,7 +211,9 @@ export function CreateJiraIssueDialog({
     // reseed would offer a blank form to file the same issue again.
     if (create.isPending) return;
     seedGenRef.current += 1;
-    form.reset({ summary: "", body: "" }, { keepDefaultValues: true });
+    const seeded = { summary: "", body: "" };
+    form.reset(seeded, { keepDefaultValues: true });
+    baseline.mark(seeded);
   });
   useSeedOnOpen(open, seedOnOpen);
 
@@ -280,7 +306,7 @@ export function CreateJiraIssueDialog({
 
   const expand = useExpandableEditor(open);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
@@ -462,7 +488,7 @@ export function CreateJiraIssueDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => guard.requestClose()}
             >
               Cancel
             </Button>

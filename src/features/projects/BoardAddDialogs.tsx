@@ -12,6 +12,11 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  type DiscardPrompt,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { StateIcon } from "@/features/issues/IssueRelations";
 import { PINNED_DIALOG_CLASS } from "@/features/shortcuts/palette-dialog";
@@ -148,6 +153,8 @@ function CandidateRow({
     </button>
   );
 }
+
+const DRAFT_DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
 
 /** The draft dialog's single-flight hold, in the board's own "Finishing…" register
  *  so the footer and the toolbar's write indicator behind it name the same wait. */
@@ -468,15 +475,28 @@ export function NewDraftDialog({
       title: SUBMIT_HINT,
     });
 
+  const baseline = useTextBaseline<"title" | "body">();
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () =>
+      baseline.changed({
+        title: form.state.values.title,
+        body: form.state.values.body,
+      }),
+    prompt: DRAFT_DISCARD_PROMPT,
+    onOpenChange,
+  });
   // keepDefaultValues: otherwise the per-render options sync clobbers the reset
   // values back to empty on an untouched form.
-  useSeedOnOpen(open, () =>
-    form.reset({ title: "", body: "" }, { keepDefaultValues: true }),
-  );
+  useSeedOnOpen(open, () => {
+    const seeded = { title: "", body: "" };
+    form.reset(seeded, { keepDefaultValues: true });
+    baseline.mark(seeded);
+  });
 
   const expand = useExpandableEditor(open);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
@@ -550,7 +570,7 @@ export function NewDraftDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => guard.requestClose()}
             >
               Cancel
             </Button>

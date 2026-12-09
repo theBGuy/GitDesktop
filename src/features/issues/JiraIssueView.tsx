@@ -1010,6 +1010,7 @@ export function JiraCommentItem({
         <CommentEditor
           ariaLabel="Edit comment"
           value={draft}
+          original={comment.bodyMd}
           onChange={setDraft}
           onSubmit={saveEdit}
           onCancel={closeEditor}

@@ -737,7 +737,7 @@ test("the pending review comment's resting render that drops hostedImages= fails
   const files = corpus();
   const file = "src/features/pulls/PendingReviewBar.tsx";
   const text = files.get(file);
-  const site = text.indexOf("{draft.body}");
+  const site = text.indexOf("{draft.body}", text.indexOf("<Markdown "));
   assert.notEqual(site, -1, `${file}: {draft.body}`);
   const prop = text.lastIndexOf("hostedImages=", site);
   assert.notEqual(prop, -1, `${file}: hostedImages= before {draft.body}`);

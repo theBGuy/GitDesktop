@@ -11,6 +11,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import type { DiffLineAnchor } from "@/features/diff/DiffSurface";
 import { CommitDetailView } from "@/features/history/CommitDetailView";
 import {
@@ -256,6 +257,7 @@ it("lists a comment that lands on a held row's line until the row draws it", asy
   render(
     <QueryClientProvider client={client}>
       <CommitDetailView repoPath="/repo" hash={A} />
+      <ConfirmDialogHost />
     </QueryClientProvider>,
   );
   await waitFor(() => expect(inline("Comment of A")).toBe(true), {
@@ -300,6 +302,9 @@ it("lists a comment that lands on a held row's line until the row draws it", asy
       "button",
       { name: "Cancel" },
     ),
+  );
+  await user.click(
+    await screen.findByRole("button", { name: "Discard comment" }),
   );
   await waitFor(() => expect(inline("Comment of B")).toBe(true), {
     timeout: 10_000,

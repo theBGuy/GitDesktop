@@ -148,6 +148,7 @@ export function LocalComment({
         <CommentEditor
           ariaLabel="Edit comment"
           value={draft}
+          original={comment.body}
           onChange={setDraft}
           canSubmit={!!draft.trim() && draft.trim() !== comment.body.trim()}
           pending={saving}

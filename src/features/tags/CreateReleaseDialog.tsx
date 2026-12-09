@@ -60,6 +60,11 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
+  type DiscardPrompt,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
+import {
   CREATE_PENDING_GENERATE_REASON,
   useCancelOnIdentityChange,
   useFinishAndSurface,
@@ -104,6 +109,8 @@ import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import { useGenerateReleaseNotes } from "./useGenerateReleaseNotes";
 import { findPreviousTag, isNewTagName, validateTagName } from "./version";
+
+const DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
 
 const RELEASE_DEFAULTS = {
   tag: "",
@@ -386,6 +393,24 @@ export function CreateReleaseDialog({
   // (`draftRepoRef`) can't tell drafts apart within one repo: an A→B→A round
   // trip restores the same path behind different content.
   const createHold = useDraftCreateHold(form);
+  // The tag and the target are picks: only the title and notes count. A close
+  // while notes generate keeps the draft for the next open (the seed's own skip
+  // arms), so it loses nothing and never asks.
+  const baseline = useTextBaseline<"title" | "notes">();
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () =>
+      !(
+        (aiNotes.generating && !tagSwitchAbortRef.current) ||
+        (githubNotes.isPending && ghRunIsForThisIdentity())
+      ) &&
+      baseline.changed({
+        title: form.state.values.title,
+        notes: form.state.values.notes,
+      }),
+    prompt: DISCARD_PROMPT,
+    onOpenChange,
+  });
 
   const tag = useSelector(form.store, (s) => s.values.tag);
   const target = useSelector(form.store, (s) => s.values.target);
@@ -452,6 +477,10 @@ export function CreateReleaseDialog({
       },
       { keepDefaultValues: true },
     );
+    baseline.mark({
+      title: RELEASE_DEFAULTS.title,
+      notes: RELEASE_DEFAULTS.notes,
+    });
     setCreatedTags([]);
     setTagSettled(false);
     setPreviousTagOverride(null);
@@ -652,7 +681,7 @@ export function CreateReleaseDialog({
   });
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       {/* A fixed height (not a cap): release bodies routinely run thousands of
           lines, so the notes editor claims the dialog's whole spare height. */}
       <DialogContent
@@ -973,7 +1002,7 @@ export function CreateReleaseDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => guard.requestClose()}
             >
               Cancel
             </Button>

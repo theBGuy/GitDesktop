@@ -2132,6 +2132,7 @@ export function LocalPrView({
           if (!open) prGen.cancel();
           edit.setOpen(open);
         }}
+        discardNoun="pull request"
         title="Edit pull request"
         description="Updates the title and description of this local pull request."
         mentions={mentions}

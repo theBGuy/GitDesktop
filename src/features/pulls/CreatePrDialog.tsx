@@ -31,6 +31,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
+import {
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { LABELS_PICKER_COPY } from "@/features/conversations/LabelsPopover";
 import {
@@ -129,6 +133,7 @@ import {
 } from "@/lib/stores/notifications";
 import {
   consumeLastFailed,
+  hasLastFailed,
   laneBlocks,
   markPrCreated,
   type PrCreate,
@@ -457,6 +462,8 @@ export function CreatePrDialog({
   // Counts drafts, not opens: bumped only where the seed actually resets the
   // form, so a reopen that skips the seed keeps the number its submit captured.
   const seedGenRef = useRef(0);
+  // The text the open seeded; a user close asks only when it changed.
+  const baseline = useTextBaseline<"title" | "body">();
   // ReviewerNotesField's answer to whether the user owns the notes' value;
   // reset with the draft's notes.
   const notesOwnedRef = useRef(false);
@@ -1078,6 +1085,7 @@ export function CreatePrDialog({
       },
       { keepDefaultValues: true },
     );
+    baseline.mark({ title: "", body: "" });
     // On the parent target an empty Base is the reconcile's transient, filled
     // once the parent's branches load, so only Merge takes focus there.
     const side = unchosenSide(seeded.head, seeded.base);
@@ -1087,17 +1095,28 @@ export function CreatePrDialog({
   });
   useSeedOnOpen(open, seedOnOpen);
 
+  // Whether the next open's seed keeps this draft: a generation running (it
+  // latches when it settles), a create in flight, or this mount's failed create
+  // whose latch the seed would find (same repo, same head as the seed reads).
+  // The one predicate behind the close-edge image discard and the discard guard.
+  const nextOpenKeepsDraft = () => {
+    if (generating || form.state.isSubmitting) return true;
+    const head = form.state.values.head;
+    if (
+      createFailedRef.current &&
+      draftRepoRef.current === repoPath &&
+      hasLastFailed(repoPath, head)
+    )
+      return true;
+    const repo = draftRepoRef.current ?? repoPath;
+    return head !== "" && prCreatePhase(repo, head) === "creating";
+  };
   // A close whose draft the next open's seed will reset ends its staged images
-  // now. Each draft that seed keeps holds them: a generation running (it latches
-  // when it settles), a create in flight, or this mount's failed create. Edge
-  // only, so an `<Activity>` re-show's replay ends nothing.
+  // now; a kept draft holds them. Edge only, so an `<Activity>` re-show's replay
+  // ends nothing.
   const wasOpenRef = useRef(open);
   const endDiscardedAttachments = useEffectEvent(() => {
-    if (generating || form.state.isSubmitting || createFailedRef.current)
-      return;
-    const head = form.state.values.head;
-    const repo = draftRepoRef.current ?? repoPath;
-    if (head !== "" && prCreatePhase(repo, head) === "creating") return;
+    if (nextOpenKeepsDraft()) return;
     endDraftAttachments(attachDraftKey);
   });
   useEffect(() => {
@@ -1640,8 +1659,22 @@ export function CreatePrDialog({
   const generateHint = generateChord.hint;
 
   const expand = useExpandableEditor(open);
+  // A close the next open keeps loses nothing, so it never asks.
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () => {
+      if (nextOpenKeepsDraft()) return false;
+      const v = form.state.values;
+      return (
+        baseline.changed({ title: v.title, body: v.body }) ||
+        (notesOwnedRef.current && v.notes.trim() !== "")
+      );
+    },
+    prompt: { kind: "draft" },
+    onOpenChange,
+  });
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
@@ -2185,7 +2218,7 @@ export function CreatePrDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={guard.requestClose}
             >
               Cancel
             </Button>

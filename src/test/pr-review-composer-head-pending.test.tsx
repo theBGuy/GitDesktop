@@ -1,8 +1,9 @@
 import type { DiffFile } from "@git-diff-view/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { createDiffFile } from "@/features/diff/DiffSurface";
 import {
   createEditorKeep,
@@ -79,6 +80,7 @@ function composer(
     onClose,
     node: (
       <QueryClientProvider client={new QueryClient()}>
+        <ConfirmDialogHost />
         <ReviewComposer
           repoPath="/repo"
           number={7}
@@ -152,7 +154,10 @@ describe("the review composer over an older head's diff (AC-A10, AC-A11)", () =>
       expect(editor().value).toContain("```suggestion");
       expect(onClose).not.toHaveBeenCalled();
       await user.click(screen.getByRole("button", { name: "Cancel" }));
-      expect(onClose).toHaveBeenCalledTimes(1);
+      await user.click(
+        await screen.findByRole("button", { name: "Discard comment" }),
+      );
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     });
 
   it("names a pull request on GitHub", () => {
@@ -263,13 +268,19 @@ describe("the review composer over an unproven diff (AC-U1)", () => {
     expect(writes.draft).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(onClose).toHaveBeenCalledTimes(1);
+    await user.click(
+      await screen.findByRole("button", { name: "Discard comment" }),
+    );
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     rerender(composer(null, "github", 0, false).node);
     expect(editor()).toBe(box);
     expect(box).toHaveValue("kept");
     for (const button of submitButtons())
       expect(button).not.toHaveAttribute("aria-disabled", "true");
     await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard comment" }),
+    );
   });
 
   it("a new head's ended moved check over the older head's text holds with the failed reason", () => {

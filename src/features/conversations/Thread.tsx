@@ -409,6 +409,7 @@ export function Thread({
           <CommentEditor
             ariaLabel="Edit comment"
             value={draft}
+            original={thread.body}
             onChange={setDraft}
             autoFocus={!kept.restored}
             canSubmit={

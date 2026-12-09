@@ -1980,6 +1980,7 @@ export function RemoteIssueView({
         open={edit.open && hold.interactive}
         onOpenChange={edit.setOpen}
         title="Edit issue"
+        discardNoun="issue"
         description={`Updates the title and description of #${number} on ${remoteLabel}.`}
         mentions={mentions}
         attachments={editAttachments}

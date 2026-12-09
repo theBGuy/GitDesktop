@@ -6140,6 +6140,7 @@ export function RemotePrView({
           if (!open) prGen.cancel();
           edit.setOpen(open);
         }}
+        discardNoun={prNoun}
         title={`Edit ${prNoun}`}
         description={`Updates the title, description, and base branch of #${number} on ${remoteLabel}.`}
         mentions={mentions}

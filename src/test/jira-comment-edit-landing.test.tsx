@@ -3,6 +3,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { JiraCommentItem } from "@/features/issues/JiraIssueView";
 import type { JiraComment } from "@/lib/jira/types";
 
@@ -74,6 +75,7 @@ function renderItem() {
         canDeleteAll={false}
         {...extra}
       />
+      <ConfirmDialogHost />
     </QueryClientProvider>
   );
   const view = render(ui({}));
@@ -98,6 +100,10 @@ describe("a Jira comment edit lands on its actions trigger", () => {
     renderItem();
     const { user } = await openEdit();
     await user.click(screen.getByRole("button", { name }));
+    if (name === "Cancel")
+      await user.click(
+        await screen.findByRole("button", { name: "Discard changes" }),
+      );
     await waitFor(() => expect(box()).toBeNull());
     expect(document.activeElement).toBe(trigger());
   });
@@ -166,6 +172,9 @@ describe("a Jira comment edit whose menu goes away while it is open", () => {
     item.update(extra);
     expect(box()).not.toBeNull();
     await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
+    );
     await waitFor(() => expect(box()).toBeNull());
     expect(
       screen.queryByRole("button", { name: "Comment actions" }),
@@ -186,6 +195,9 @@ describe("a Jira comment edit whose menu goes away while it is open", () => {
     const { user } = await openEdit();
     item.update({ canEditOwn: false, canDeleteOwn: false });
     await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
+    );
     await waitFor(() => expect(box()).toBeNull());
     const landing = screen.getByRole("group", { name: "unknown" });
     expect(document.activeElement).toBe(landing);

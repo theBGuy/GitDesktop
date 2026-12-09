@@ -21,6 +21,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { DiffContent, type LineWidget } from "@/features/diff/DiffSurface";
 import {
   LINE_COMPOSER_KEEP_ID,
@@ -104,6 +105,7 @@ function mountPane(props: PaneProps, outside?: ReactNode) {
   const ui = (p: PaneProps) => (
     <QueryClientProvider client={client}>
       {outside}
+      <ConfirmDialogHost />
       <DiffContent
         filePath="link"
         data={undefined}
@@ -189,10 +191,15 @@ describe("a typechange's text half under an open composer, pushed to binary only
     expect(document.activeElement).toBe(box);
     // The field leaves first, then the hold releases on the next commit.
     await user.keyboard("{Escape}");
+    await user.click(
+      await screen.findByRole("button", { name: "Discard comment" }),
+    );
     await settle();
-    expect(
-      screen.getByText("Binary file — no text diff available"),
-    ).toBeTruthy();
+    await waitFor(() =>
+      expect(
+        screen.getByText("Binary file — no text diff available"),
+      ).toBeTruthy(),
+    );
     expect(document.activeElement).not.toBe(document.body);
     expect(pane.container.contains(document.activeElement)).toBe(true);
     expect(document.activeElement).toHaveTextContent(
