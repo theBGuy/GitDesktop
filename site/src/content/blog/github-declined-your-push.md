@@ -249,9 +249,9 @@ Each case below adds or changes a step.
   before `filter-branch`, and if it says `Saved working directory`, run
   `git stash pop` after the push. The file is untracked by then, so the stash
   leaves it in your folder.
-- On the LFS route, commit any edit to the video itself first, so the migration
-  converts that version too. Then run `git stash -u` before migrating, and if
-  it says `Saved working directory`, run `git stash pop` after.
+- On the LFS route, commit any change to the video itself or to `.gitattributes`
+  first, since the migration rewrites both. Then run `git stash -u` before
+  migrating, and if it says `Saved working directory`, run `git stash pop` after.
 - A file you deleted with a plain `git rm` is gone from your folder too,
   so copy it back first, whichever route you take. The first line of
   `git log --oneline --diff-filter=AM -- media/walkthrough.mp4` is the
