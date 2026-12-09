@@ -245,31 +245,35 @@ Both routes above assume the clean setup described before the untrack step.
 Each case below adds or changes a step.
 
 - With uncommitted changes, commit anything staged before the untrack commit,
-  which would otherwise sweep it in. After that commit, if `git status` still
-  lists changes, run `git stash` before `filter-branch` and `git stash pop` after
-  the push. The file is untracked by then, so the stash leaves it in your folder.
-- On the LFS route, commit any edit to the video itself first, so the
-  migration converts that version too. If `git status` still lists changes,
-  run `git stash -u` before migrating and `git stash pop` after.
-- A file you deleted with a plain `git rm` is gone from your
-  folder too, so copy it back before the rewrite. The first line of
+  which would otherwise sweep it in. After that commit, run `git stash`
+  before `filter-branch`, and if it says `Saved working directory`, run
+  `git stash pop` after the push. The file is untracked by then, so the stash
+  leaves it in your folder.
+- On the LFS route, commit any edit to the video itself first, so the migration
+  converts that version too. Then run `git stash -u` before migrating, and if
+  it says `Saved working directory`, run `git stash pop` after.
+- A file you deleted with a plain `git rm` is gone from your folder too,
+  so copy it back first, whichever route you take. The first line of
   `git log --oneline --diff-filter=AM -- media/walkthrough.mp4` is the
   newest commit that added or changed the file, since the filter skips
   the commit that deleted it. Here that's `3f47b5f`, so the command is
   `git restore --source=3f47b5f media/walkthrough.mp4`, with your own hash
-  in its place. Add the path to `.gitignore` and commit that in place of
-  the untrack commit.
+  in its place. To take the file out, add the path to `.gitignore` and commit
+  that in place of the untrack commit. To keep it in LFS, `git add` it and
+  commit before migrating.
 - A file renamed in any declined commit needs every name in the command, or
   it still goes out under the old name and GitHub declines the push again.
   `git log --follow --name-only --format= -- media/walkthrough.mp4` lists
   them; run it before rewriting. Put each name, in single quotes, after
   `--ignore-unmatch`, or join them with commas in `--include` for LFS.
-- When another remote, such as a mirror, already has some of the
-  declined commits, both commands skip them and leave the file in them.
-  `filter-branch` then prints `Found nothing to rewrite` or warns that
-  `refs/heads/main` is unchanged, or GitHub declines the next push again.
-  Use `--remotes=origin` in place of `--remotes` for `filter-branch`, or add
-  `--include-ref=HEAD --exclude-ref=refs/remotes/origin/main` to the migration.
+- When another remote, such as a mirror, already has some of the declined
+  commits, both commands skip them and leave the file in them. `filter-branch`
+  then prints `Found nothing to rewrite` or warns that `refs/heads/main` is
+  unchanged, or GitHub declines the next push again. Use `--remotes=origin`
+  in place of `--remotes` for `filter-branch`. For the migration, add
+  `--include-ref=HEAD --exclude-ref=refs/remotes/origin/main`, naming
+  the `origin` branch your declined commits were built on, and leave out
+  `--exclude-ref` when `origin` has no branches yet.
 - Signed commits need signing again after either rewrite: `filter-branch` drops
   their signatures, and the migration keeps the old ones, which no longer verify.
 
