@@ -1,7 +1,11 @@
 // The shared discard guard: a user close (Escape, the corner X, a backdrop
 // press, the caller's Cancel) of a surface holding typed text asks first, and
 // app-made closes never do. Each case's negative control is named beside it.
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import {
   act,
   fireEvent,
@@ -44,6 +48,7 @@ function Host({
   dirty,
   onOpenChange,
   onReason,
+  onDetails,
   controls,
 }: {
   prompt?: DiscardPrompt;
@@ -52,6 +57,8 @@ function Host({
   dirty?: boolean;
   onOpenChange: (open: boolean, details?: DialogDetails) => void;
   onReason?: (reason: string) => void;
+  /** Each Dialog event's details, after the guard handled them. */
+  onDetails?: (details: DialogDetails) => void;
   controls?: Controls;
 }) {
   const [open, setOpen] = useState(false);
@@ -88,6 +95,7 @@ function Host({
         onOpenChange={(next, details) => {
           onReason?.(details.reason);
           guard.onOpenChange(next, details);
+          onDetails?.(details);
         }}
       >
         <DialogContent>
@@ -236,11 +244,15 @@ describe("a clean surface", () => {
 });
 
 describe("a dirty surface", () => {
-  // Control: drop `details.cancel()`; the dialog closes under the prompt.
+  // Control: drop `details.cancel()`; each dialog route's event reads
+  // not cancelled (Cancel calls `requestClose` and carries no event).
   it.each(ROUTES)(
     "$name asks; Keep editing keeps the text, Discard draft closes",
-    async ({ close }) => {
-      const { user, onOpenChange } = renderHost();
+    async ({ name, close }) => {
+      const seen: DialogDetails[] = [];
+      const { user, onOpenChange } = renderHost({
+        onDetails: (d) => seen.push(d),
+      });
       await openHost(user);
       await user.type(body(), "Half a thought");
       // A vetoed close never starts the dialog's exit, not even for a frame.
@@ -257,6 +269,8 @@ describe("a dirty surface", () => {
       expect(exited).toBe(false);
       expect(hostDialog()).not.toBeNull();
       expect(closedWith(onOpenChange)).toHaveLength(0);
+      expect(seen).toHaveLength(name === "Cancel" ? 0 : 1);
+      expect(seen.map((d) => d.isCanceled)).toEqual(seen.map(() => true));
 
       await user.click(
         within(promptDialog() as HTMLElement).getByRole("button", {
@@ -458,6 +472,20 @@ describe("app-made closes", () => {
     expect(onOpenChange).toHaveBeenLastCalledWith(false, details);
     await waitFor(() => expect(hostDialog()).toBeNull());
     expect(ask).not.toHaveBeenCalled();
+  });
+
+  // Control: drop the `!latest.current.open` arm from `requestClose`; the
+  // Cancel asks for a dialog that is already closing.
+  it("a Cancel after an app-made close does nothing", async () => {
+    const { user, onOpenChange, controls } = renderHost();
+    await openHost(user);
+    await user.type(body(), "x");
+    act(() => controls.setOpen(false));
+    const ask = vi.spyOn(useConfirm.getState(), "ask");
+    act(() => controls.guard?.requestClose());
+    expect(ask).not.toHaveBeenCalled();
+    expect(useConfirm.getState().request).toBeNull();
+    expect(closedWith(onOpenChange)).toHaveLength(0);
   });
 
   it("an open passes straight through", async () => {
@@ -708,6 +736,131 @@ describe("ConfirmDialog", () => {
     expect(
       within(dialog).getByRole("button", { name: "Cancel" }),
     ).toBeInTheDocument();
+  });
+
+  // Control: render the host's copy from `request` alone; the closing prompt's
+  // button reads Cancel and its title blanks.
+  it("an answered prompt keeps its copy while it closes", async () => {
+    render(wrap(null));
+    act(() => {
+      void useConfirm.getState().ask({
+        title: "Discard this draft?",
+        body: "Gone.",
+        confirmLabel: "Discard draft",
+        cancelLabel: "Keep editing",
+        scope: "app",
+      });
+    });
+    await screen.findByRole("dialog", { name: "Discard this draft?" });
+    act(() => useConfirm.getState().answer(false));
+    const closing = screen.getByRole("dialog", { hidden: true });
+    expect(closing).toHaveAttribute("data-closed");
+    expect(
+      within(closing).getByRole("button", {
+        name: "Keep editing",
+        hidden: true,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(closing).getByText("Discard this draft?"),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { hidden: true })).toBeNull(),
+    );
+  });
+
+  // Control: render the hold from `requestHold` alone; the closing prompt's
+  // hold line is gone.
+  it("an answered held prompt keeps its hold line and held confirm while it closes", async () => {
+    render(wrap(null));
+    act(() => {
+      void useConfirm.getState().ask({
+        title: "Publish it?",
+        body: "Body.",
+        confirmLabel: "Publish",
+        heldReason: "Checking the fork…",
+        scope: "app",
+      });
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Publish it?" });
+    const line = () =>
+      [...dialog.querySelectorAll("[aria-live='polite']")].filter(
+        (n) => n.textContent === "Checking the fork…",
+      );
+    expect(line()).toHaveLength(1);
+    const confirm = within(dialog).getByRole("button", { name: /^Publish/ });
+    expect(confirm).toHaveAttribute("aria-disabled", "true");
+    act(() => useConfirm.getState().answer(false));
+    expect(dialog).toHaveAttribute("data-closed");
+    expect(useConfirm.getState().requestHold).toBeNull();
+    expect(line()).toHaveLength(1);
+    expect(
+      within(dialog).getByRole("button", { name: /^Publish/, hidden: true }),
+    ).toHaveAttribute("aria-disabled", "true");
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { hidden: true })).toBeNull(),
+    );
+  });
+
+  // Control: read holdOffline from `request?.` in the host; the closing
+  // prompt's confirm is no longer aria-disabled.
+  it("an answered offline-held prompt keeps its confirm held while it closes", async () => {
+    onlineManager.setOnline(false);
+    try {
+      render(wrap(null));
+      act(() => {
+        void useConfirm.getState().ask({
+          title: "Push it?",
+          body: "Body.",
+          confirmLabel: "Push",
+          holdOffline: true,
+          scope: "app",
+        });
+      });
+      const dialog = await screen.findByRole("dialog", { name: "Push it?" });
+      const confirm = () =>
+        within(dialog).getByRole("button", { name: /^Push/, hidden: true });
+      expect(confirm()).toHaveAttribute("aria-disabled", "true");
+      act(() => useConfirm.getState().answer(false));
+      expect(dialog).toHaveAttribute("data-closed");
+      expect(confirm()).toHaveAttribute("aria-disabled", "true");
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { hidden: true })).toBeNull(),
+      );
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  // Control: read the host's live offline hold during the exit too; the
+  // reconnect enables the closing prompt's confirm.
+  it("a reconnect during an offline-held prompt's exit leaves its confirm held", async () => {
+    onlineManager.setOnline(false);
+    try {
+      render(wrap(null));
+      act(() => {
+        void useConfirm.getState().ask({
+          title: "Push it?",
+          body: "Body.",
+          confirmLabel: "Push",
+          holdOffline: true,
+          scope: "app",
+        });
+      });
+      const dialog = await screen.findByRole("dialog", { name: "Push it?" });
+      const confirm = () =>
+        within(dialog).getByRole("button", { name: /^Push/, hidden: true });
+      expect(confirm()).toHaveAttribute("aria-disabled", "true");
+      act(() => useConfirm.getState().answer(false));
+      expect(dialog).toHaveAttribute("data-closed");
+      act(() => onlineManager.setOnline(true));
+      expect(confirm()).toHaveAttribute("aria-disabled", "true");
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { hidden: true })).toBeNull(),
+      );
+    } finally {
+      onlineManager.setOnline(true);
+    }
   });
 
   // Control: drop the repeat arm from ConfirmDialog's onOpenChange; the held

@@ -2,13 +2,18 @@
 // pins the number of guard calls per file. Each result has its own plain const
 // binding and a requestClose read. In dialogs the same result also supplies
 // onOpenChange on a <Dialog> opening tag.
-// Comments, literal bodies and JSX text are masked. Only a plain call or a
-// named import from the hook's module may mention the hook. Unreadable files
+// Comments, literal bodies and JSX text are masked. Only a plain call or an
+// unaliased named import from its module may mention either hook, and a
+// namespace import of either hook's module fails, the module matched by its
+// path suffix (alias or relative, any .ts/.tsx extension). Unreadable files
 // and an empty corpus fail the scan. Whether isDirty describes the text at
 // risk and whether the visible Cancel reads requestClose are behavioral checks.
 // Per-<Dialog> wiring is not pinned: any <Dialog> in an adopter file that takes
 // the result's onOpenChange satisfies it, so a second text dialog in that file
-// would pass unguarded.
+// would pass unguarded. Also outside the scan's reach: a later JSX spread
+// ({...props}) on the same <Dialog> that overrides onOpenChange, a quoted
+// import name (import { "useDiscardGuard" as x }), a re-export through
+// export * from, and a dynamic import().
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -26,6 +31,17 @@ import {
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const HOOK_FILE = "src/components/use-discard-guard.ts";
 const EXPAND_FILE = "src/components/use-expandable-editor.ts";
+const HOOK_MODULE = "@/components/use-discard-guard";
+const EXPAND_MODULE = "@/components/use-expandable-editor";
+/** Either hook's module, matched by path suffix whatever the prefix (alias or
+ *  relative), with or without a .ts/.tsx extension. */
+const NAMESPACE_BANNED = [
+  { name: "use-discard-guard", re: /(?:^|\/)use-discard-guard(?:\.tsx?)?$/ },
+  {
+    name: "use-expandable-editor",
+    re: /(?:^|\/)use-expandable-editor(?:\.tsx?)?$/,
+  },
+];
 
 /** Hook calls per dialog file. */
 const DIALOG_ADOPTERS = {
@@ -50,19 +66,17 @@ const DISCARD_ADOPTERS = {
   "src/features/pulls/ReviewThreads.tsx": 1,
 };
 
-/** Offsets of unaliased value imports. Only the masked specifier's bytes
- *  come from the original source. */
-function namedImports(masked, text) {
+/** Offsets of unaliased value imports of `name` from `module`. Only the
+ *  masked specifier's bytes come from the original source. */
+function namedImports(masked, text, module, name) {
   const offsets = new Set();
   const named = /\bimport\s*\{([^{}]*)\}\s*from\s*(["'])/g;
   for (const m of masked.matchAll(named)) {
     const start = m.index + m[0].length;
-    if (!text.startsWith(`@/components/use-discard-guard${m[2]}`, start))
-      continue;
+    if (!text.startsWith(`${module}${m[2]}`, start)) continue;
     let at = m.index + m[0].indexOf("{") + 1;
     for (const spec of m[1].split(",")) {
-      if (spec.trim() === "useDiscardGuard")
-        offsets.add(at + spec.indexOf("useDiscardGuard"));
+      if (spec.trim() === name) offsets.add(at + spec.indexOf(name));
       at += spec.length + 1;
     }
   }
@@ -97,9 +111,15 @@ function scan(files) {
   const calls = new Map();
   if (!files.length) problems.push("no files scanned");
   for (const { rel, text } of files) {
-    if (!/useDiscardGuard|useExpandableEditor/.test(text)) continue;
+    // Hook names or module specifiers, so a namespace-only importer is read.
+    if (
+      !/useDiscardGuard|useExpandableEditor|use-discard-guard|use-expandable-editor/.test(
+        text,
+      )
+    )
+      continue;
     const masked = maskNonCode(text, rel.endsWith(".tsx"));
-    const imports = namedImports(masked, text);
+    const imports = namedImports(masked, text, HOOK_MODULE, "useDiscardGuard");
     const names = new Set();
     const handlers = Object.hasOwn(DIALOG_ADOPTERS, rel)
       ? dialogHandlers(masked)
@@ -130,6 +150,39 @@ function scan(files) {
         problems.push(`${at}: missing ${name}.requestClose`);
       if (Object.hasOwn(DIALOG_ADOPTERS, rel) && !handlers.has(name))
         problems.push(`${at}: Dialog needs ${name}.onOpenChange`);
+    }
+    const expandImports = namedImports(
+      masked,
+      text,
+      EXPAND_MODULE,
+      "useExpandableEditor",
+    );
+    for (const m of masked.matchAll(
+      /(?<![\w$])useExpandableEditor(?![\w$])/g,
+    )) {
+      if (expandImports.has(m.index)) continue;
+      const before = masked.slice(0, m.index);
+      if (rel === EXPAND_FILE && /\bexport\s+function\s*$/.test(before))
+        continue;
+      const after = masked.slice(m.index + m[0].length);
+      if (/^\s*\(/.test(after) && !/\.\s*$/.test(before)) continue;
+      problems.push(
+        `${rel}:${lineOf(masked, m.index)}: useExpandableEditor used other than as a plain call`,
+      );
+    }
+    const namespace = /\bimport\s*\*\s*as\s+[A-Za-z_$][\w$]*\s*from\s*(["'])/g;
+    for (const m of masked.matchAll(namespace)) {
+      const start = m.index + m[0].length;
+      const end = text.indexOf(m[1], start);
+      const at = `${rel}:${lineOf(masked, m.index)}`;
+      if (end < 0) {
+        problems.push(`${at}: unreadable namespace import`);
+        continue;
+      }
+      const spec = text.slice(start, end);
+      for (const module of NAMESPACE_BANNED)
+        if (module.re.test(spec))
+          problems.push(`${at}: namespace import of ${module.name}`);
     }
     if (
       rel !== EXPAND_FILE &&
@@ -269,11 +322,79 @@ test("miss: a namespace call hides the call", () => {
   );
   assert.deepEqual(problems, [
     `${COMPOSER}:2: useDiscardGuard used other than as a plain call`,
+    `${COMPOSER}:1: namespace import of use-discard-guard`,
     `${COMPOSER}: roster expects 1 calls, found 0`,
+  ]);
+});
+
+test("miss: a relative namespace useDiscardGuard import hides the call", () => {
+  const problems = scan(
+    withFile(
+      COMPOSER,
+      `import * as G from "../../components/use-discard-guard.ts";\nG["useDiscardGuard"](o);`,
+    ),
+  );
+  assert.deepEqual(problems, [
+    `${COMPOSER}:1: namespace import of use-discard-guard`,
+    `${COMPOSER}: roster expects 1 calls, found 0`,
+  ]);
+});
+
+test("miss: a new file reaching the guard only through a namespace import", () => {
+  const rel = "src/features/x/Namespaced.tsx";
+  const problems = scan([
+    ...files,
+    {
+      rel,
+      text: 'import * as G from "../components/use-discard-guard";\nconst g = G["use" + "DiscardGuard"](o);',
+    },
+  ]);
+  assert.deepEqual(problems, [
+    `${rel}:1: namespace import of use-discard-guard`,
   ]);
 });
 
 test("miss: removing a roster file's guard", () => {
   const problems = scan(withFile(COMPOSER, "export const x = 1;"));
   assert.deepEqual(problems, [`${COMPOSER}: roster expects 1 calls, found 0`]);
+});
+
+const EXPANDER = "src/features/discussions/CreateDiscussionDialog.tsx";
+const EXPAND_IMPORT = 'from "@/components/use-expandable-editor";';
+const GUARDED = `import { useDiscardGuard } ${IMPORT}\nconst g = useDiscardGuard(o);\ng.requestClose();\n<Dialog onOpenChange={g.onOpenChange} />;`;
+
+test("miss: an aliased useExpandableEditor import hides the call", () => {
+  const problems = scan(
+    withFile(
+      EXPANDER,
+      `${GUARDED}\nimport { useExpandableEditor as useX } ${EXPAND_IMPORT}\nuseX(open);`,
+    ),
+  );
+  assert.deepEqual(problems, [
+    `${EXPANDER}:5: useExpandableEditor used other than as a plain call`,
+  ]);
+});
+
+test("miss: a namespace useExpandableEditor import hides the call", () => {
+  const problems = scan(
+    withFile(
+      EXPANDER,
+      `${GUARDED}\nimport * as E ${EXPAND_IMPORT}\nE["useExpandableEditor"](open);`,
+    ),
+  );
+  assert.deepEqual(problems, [
+    `${EXPANDER}:5: namespace import of use-expandable-editor`,
+  ]);
+});
+
+test("miss: a relative namespace useExpandableEditor import hides the call", () => {
+  const problems = scan(
+    withFile(
+      EXPANDER,
+      `${GUARDED}\nimport * as E from "../../components/use-expandable-editor";\nE["useExpandableEditor"](open);`,
+    ),
+  );
+  assert.deepEqual(problems, [
+    `${EXPANDER}:5: namespace import of use-expandable-editor`,
+  ]);
 });

@@ -222,6 +222,7 @@ export function CreateDiscussionDialog({
                 <field.TextField
                   label="Title"
                   placeholder="Summarize the discussion"
+                  readOnly={isSubmitting}
                 />
               )}
             </form.AppField>
@@ -232,6 +233,7 @@ export function CreateDiscussionDialog({
                   hostedImages={bodyHostedImages}
                   placeholder="What would you like to discuss?"
                   rows={8}
+                  readOnly={isSubmitting}
                   longForm
                   expand={expand.editor}
                 />

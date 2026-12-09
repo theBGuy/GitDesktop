@@ -2165,24 +2165,28 @@ Write / Preview row) or {{kbd:toggle-editor-expand}} grows the dialog to nearly 
 window's full height and gives the description all its spare height;
 the same button or shortcut shrinks it back, and every dialog opens at its usual size.
 
-Closing a dialog or comment box asks before discarding text you've typed{{ai}} or
-generated{{/ai}}: **Discard this draft?** when the dialog creates something, **Discard
-your changes?** for an edit, and **Discard this comment?** for a new comment, while **Keep
-editing** returns with everything in place. The dialogs that create an issue, local issue,
-Jira issue, pull request, merge request, local pull request, discussion, project draft
-item, status update or release, and that edit an issue's, pull request's or merge
-request's title and description (local ones included), a project draft item or a status
-update, ask whether you press {{key:escape}}, click outside, or use the close button or
-**Cancel**. A line comment on a commit's diff (in **History** or a pull request's
-**Commits** tab) and a review comment on a pull request's **Files** tab ask on
+Many dialogs and comment boxes ask before discarding text you've typed{{ai}} or
+generated{{/ai}} when you close them: **Discard this draft?** when the dialog creates
+something, **Discard your changes?** for an edit, and **Discard this comment?** for a new
+comment, while **Keep editing** returns with everything in place. The dialogs that create
+an issue, local issue, Jira issue, pull request, merge request, local pull request,
+discussion, project draft item, status update or release, and that edit an issue's, pull
+request's or merge request's title and description (local ones included), a project draft
+item or a status update, ask whether you press {{key:escape}}, click outside, or use the
+close button or **Cancel**. A line comment on a commit's diff (in **History** or a pull
+request's **Commits** tab) and a review comment on a pull request's **Files** tab ask on
 {{key:escape}} or **Cancel**; editing a comment you've posted or a pending review comment,
 and a reply in a review thread, ask on **Cancel**. Text a dialog fills in for you when it
 opens (a plan, a duplicate, the item's current title and description) doesn't count, and
 neither do picks on their own (labels, branches, a category, a status or dates). Closing
-doesn't ask while a pull request, merge request, local pull request, issue or Jira issue
-dialog's create is still running, while a pull request's, merge request's or issue's
-**Edit** dialog (not a local one's) is still saving{{ai}}, or while a create dialog's
-draft is still being generated{{/ai}}.
+doesn't ask while the dialog's own create is still sending, in the dialogs that create a
+pull request, merge request, local pull request, issue or Jira issue, or while an issue's,
+pull request's or merge request's **Edit** dialog (not a local one's) is still saving; its
+text is read-only meanwhile. If a create or save fails after you've closed the dialog, the
+next open brings your draft back to retry: in those create dialogs, when creating a local
+issue, when creating a release for the same tag, and in the same item's **Edit** dialog
+(not a local one's). An open that hands the dialog new content (a duplicate, a plan or
+to-do, or a preset from **Compare**) shows that content instead.
 
 On **GitHub** and **GitLab**, images go in the comment box of a pull request, merge
 request or issue, in the description of a new pull request or issue (a sub-issue created
@@ -3331,9 +3335,10 @@ one until you do), write a Markdown note if you like, and set a start or target 
 with the date fields; **Clear** beside each empties it. {{key:mod+enter}} posts from
 anywhere in the dialog, and **Expand editor** or {{kbd:toggle-editor-expand}} grows it to
 nearly the window's full height, with the note taking its spare height. Closing the
-dialog asks before discarding a note you've typed or changed, whichever way you close
-it; a status or dates picked on their own don't count. The new update leads the strip
-straight away while GitHub takes it.
+dialog asks before discarding a note you've typed or changed, whether you press
+{{key:escape}}, click outside, or use the close button or **Cancel**; a status or dates
+picked on their own don't count. The new update leads the strip straight away while
+GitHub takes it.
 
 The updates **you** posted carry a menu, from the **⋯** button on the entry or
 {{secondaryclick}}: **Edit update…** reopens the dialog with everything filled in (an
@@ -3864,8 +3869,8 @@ provider differences).
   A new tag name is checked as you type, and a **target** picker appears once you
   leave the field; a **previous tag** that doesn't exist is flagged as ignored
   (generated notes use their default range). Closing the dialog asks before discarding
-  a title or notes you've typed{{ai}} or generated{{/ai}}, whether you press
-  {{key:escape}}, click outside, or use the close button or **Cancel**.
+  a title or notes you've typed or generated, whether you press {{key:escape}}, click
+  outside, or use the close button or **Cancel**.
 - **Edit a release** — revise its title and notes any time, in an editor that fills the
   dialog. When a **GitHub** release carries a \`latest.json\` updater manifest, the dialog
   offers to update the manifest's notes in the same save, so the "what's new" that

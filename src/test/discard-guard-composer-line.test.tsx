@@ -278,16 +278,53 @@ describe("the review line composer", () => {
     expect(prompts()).toHaveLength(0);
   });
 
-  it("closes on Escape mid-add with no prompt", async () => {
-    writes.draft.mockImplementationOnce(() => new Promise(() => undefined));
-    const { onClose, user } = mount("review");
+  // Control: restore the `!pending &&` arm of isDirty; first failure: no
+  // prompt.
+  it("asks on Escape mid-add; Keep editing, then a failed add keeps the text", async () => {
+    let fail: (e: Error) => void = () => undefined;
+    writes.draft.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          fail = reject;
+        }),
+    );
+    const { keep, onClose, user } = mount("review");
     await user.click(editor());
     await user.keyboard("kept");
     await user.click(screen.getByRole("button", { name: "Start a review" }));
     await waitFor(() => expect(writes.draft).toHaveBeenCalled());
     fireEvent.keyDown(editor(), { key: "Escape" });
-    expect(onClose).toHaveBeenCalledTimes(1);
-    expect(prompts()).toHaveLength(0);
+    await expectPrompt();
+    expect(onClose).not.toHaveBeenCalled();
+    await answer(user, "Keep editing");
+    fail(new Error("add failed"));
+    await waitFor(() => expect(editor()).not.toHaveAttribute("readonly"));
+    expect(editor()).toHaveValue("kept");
+    expect(keep.widgetRecord()).not.toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  // Control: drop `readOnly={pending}`; first failure: the field has no
+  // readonly attribute.
+  it("is read-only mid-add: focus stays, typing and formatting change nothing", async () => {
+    writes.draft.mockImplementationOnce(() => new Promise(() => undefined));
+    const { user } = mount("review", 1);
+    await user.click(editor());
+    await user.keyboard("kept{Control>}{Enter}{/Control}");
+    await waitFor(() => expect(writes.draft).toHaveBeenCalled());
+    // A keyboard submission enters the pending state with focus kept, before
+    // any click could put it back.
+    expect(document.activeElement).toBe(editor());
+    expect(editor()).toHaveAttribute("readonly");
+    await user.click(editor());
+    expect(document.activeElement).toBe(editor());
+    await user.keyboard(" more");
+    expect(editor().value).toBe("kept");
+    const bold = screen.getByRole("button", { name: /^Bold/ });
+    expect(bold).toBeDisabled();
+    await user.click(bold);
+    expect(editor().value).toBe("kept");
+    expect(document.activeElement).toBe(editor());
   });
 });
 

@@ -1,6 +1,7 @@
 // The shared comment edit editor: Cancel asks before dropping a draft that
-// differs from the comment's current text, and each of its four hosts passes
-// the text its Edit seeded, so an untouched edit closes at once.
+// differs from the text the edit began from, and each of its four hosts passes
+// the text its Edit seeded, so an untouched edit closes at once, a refresh
+// under it included.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -10,7 +11,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { type ReactNode, useState } from "react";
+import { type ReactElement, type ReactNode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { CommentEditor } from "@/features/conversations/CommentEditor";
@@ -263,7 +264,8 @@ const noop = () => undefined;
 
 type HostCase = {
   name: string;
-  render: () => ReturnType<typeof render>;
+  /** The host showing a comment whose current text is `body`. */
+  element: (body: string) => ReactElement;
   /** The control that opens the edit, and where its close lands. */
   trigger: () => HTMLElement;
   /** Opens the edit through the host's own Edit action. */
@@ -281,36 +283,34 @@ const openFromMenu = async (user: ReturnType<typeof userEvent.setup>) => {
 const HOSTS: HostCase[] = [
   {
     name: "Thread",
-    render: () =>
-      render(
-        <Host>
-          <Thread thread={thread} onSaveEdit={vi.fn(() => true)} />
-        </Host>,
-      ),
+    element: (body) => (
+      <Host>
+        <Thread thread={{ ...thread, body }} onSaveEdit={vi.fn(() => true)} />
+      </Host>
+    ),
     trigger: actionsTrigger,
     open: openFromMenu,
     label: "Edit comment",
   },
   {
     name: "DraftCommentCard",
-    render: () =>
-      render(
-        <Host>
-          <DraftCommentCard
-            repoPath="C:/repo"
-            lens="origin"
-            number={1}
-            draft={{
-              id: "d1",
-              path: "f.txt",
-              line: 2,
-              side: "new",
-              body: ORIGINAL,
-              createdAt: "2026-11-01T10:00:00Z",
-            }}
-          />
-        </Host>,
-      ),
+    element: (body) => (
+      <Host>
+        <DraftCommentCard
+          repoPath="C:/repo"
+          lens="origin"
+          number={1}
+          draft={{
+            id: "d1",
+            path: "f.txt",
+            line: 2,
+            side: "new",
+            body,
+            createdAt: "2026-11-01T10:00:00Z",
+          }}
+        />
+      </Host>
+    ),
     trigger: () => screen.getByRole("button", { name: "Edit pending comment" }),
     open: async (user) => {
       await user.click(
@@ -321,44 +321,42 @@ const HOSTS: HostCase[] = [
   },
   {
     name: "LocalComment",
-    render: () =>
-      render(
-        <Host>
-          <LocalComment
-            comment={{ body: ORIGINAL, createdAt: "2026-11-01T10:00:00Z" }}
-            onSaveEdit={vi.fn(() => true)}
-            onDelete={noop}
-            onHide={noop}
-            onUnhide={noop}
-          />
-        </Host>,
-      ),
+    element: (body) => (
+      <Host>
+        <LocalComment
+          comment={{ body, createdAt: "2026-11-01T10:00:00Z" }}
+          onSaveEdit={vi.fn(() => true)}
+          onDelete={noop}
+          onHide={noop}
+          onUnhide={noop}
+        />
+      </Host>
+    ),
     trigger: actionsTrigger,
     open: openFromMenu,
     label: "Edit comment",
   },
   {
     name: "JiraCommentItem",
-    render: () =>
-      render(
-        <Host>
-          <JiraCommentItem
-            repoPath="C:/repo"
-            link={{
-              siteHost: "x.atlassian.net",
-              projectKey: "P",
-              projectName: "P",
-            }}
-            issueKey="P-1"
-            comment={jiraComment}
-            isOwn
-            canEditOwn
-            canDeleteOwn
-            canEditAll={false}
-            canDeleteAll={false}
-          />
-        </Host>,
-      ),
+    element: (body) => (
+      <Host>
+        <JiraCommentItem
+          repoPath="C:/repo"
+          link={{
+            siteHost: "x.atlassian.net",
+            projectKey: "P",
+            projectName: "P",
+          }}
+          issueKey="P-1"
+          comment={{ ...jiraComment, bodyMd: body }}
+          isOwn
+          canEditOwn
+          canDeleteOwn
+          canEditAll={false}
+          canDeleteAll={false}
+        />
+      </Host>
+    ),
     trigger: actionsTrigger,
     open: openFromMenu,
     label: "Edit comment",
@@ -374,7 +372,7 @@ describe.each(HOSTS)("$name's comment edit", (host) => {
 
   it("closes an untouched edit on Cancel with no prompt", async () => {
     const user = userEvent.setup();
-    host.render();
+    render(host.element(ORIGINAL));
     await host.open(user);
     const field = await waitFor(() => box() as HTMLTextAreaElement);
     expect(field).toHaveValue(ORIGINAL);
@@ -385,7 +383,7 @@ describe.each(HOSTS)("$name's comment edit", (host) => {
 
   it("asks on Cancel after typing; Discard changes closes onto the comment's text and its trigger", async () => {
     const user = userEvent.setup();
-    host.render();
+    render(host.element(ORIGINAL));
     await host.open(user);
     const field = await waitFor(() => box() as HTMLTextAreaElement);
     await user.type(field, " revised");
@@ -401,7 +399,7 @@ describe.each(HOSTS)("$name's comment edit", (host) => {
 
   it("Escape in the edit box neither prompts nor closes", async () => {
     const user = userEvent.setup();
-    host.render();
+    render(host.element(ORIGINAL));
     await host.open(user);
     const field = await waitFor(() => box() as HTMLTextAreaElement);
     await user.type(field, " revised");
@@ -409,6 +407,21 @@ describe.each(HOSTS)("$name's comment edit", (host) => {
     expectNoPrompt();
     expect(box()).toBe(field);
     expect(field).toHaveValue(`${ORIGINAL} revised`);
+  });
+
+  // Control: pass the live body as `original` (the host's `comment.body`);
+  // first failure: a "Discard your changes?" prompt is up.
+  it("an untouched edit still closes on Cancel after a refresh brings another revision", async () => {
+    const user = userEvent.setup();
+    const view = render(host.element(ORIGINAL));
+    await host.open(user);
+    const field = await waitFor(() => box() as HTMLTextAreaElement);
+    view.rerender(host.element("Revised elsewhere"));
+    expect(box()).toBe(field);
+    expect(field).toHaveValue(ORIGINAL);
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expectNoPrompt();
+    await waitFor(() => expect(box()).toBeNull());
   });
 });
 

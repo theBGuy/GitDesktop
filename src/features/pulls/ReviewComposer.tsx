@@ -104,12 +104,13 @@ export function ReviewComposer({
     setBusy,
   } = useKeptDraft(LINE_COMPOSER_KEEP_ID);
   const [pending, setPending] = useState(false);
-  // Cancel and Escape ask before dropping typed text (mid-add it is already
-  // sent). Every close forgets the kept draft first, so a row rebuild in the
-  // same commit can't hand it back.
+  // Cancel and Escape ask before dropping typed text. Escape asks mid-add too,
+  // since the add can still fail and hand the text back; Cancel waits for the
+  // add. Every close forgets the kept draft first, so a row rebuild in the same
+  // commit can't hand it back.
   const guard = useDiscardGuard({
     open: true,
-    isDirty: () => !pending && body.trim() !== "",
+    isDirty: () => body.trim() !== "",
     prompt: { kind: "comment" },
     onOpenChange: (next) => {
       if (next) return;
@@ -202,7 +203,7 @@ export function ReviewComposer({
   })();
 
   function insertSuggestion() {
-    if (!currentLines) return;
+    if (!currentLines || pending) return;
     const fence = buildSuggestionFence(
       provider,
       { from: rangeFrom, to: line },
@@ -324,6 +325,9 @@ export function ReviewComposer({
         placeholder="Leave a comment…"
         value={body}
         onChange={setBody}
+        // Read-only while the add runs: its text is already sent, so a later
+        // edit would be dropped on the settle.
+        readOnly={pending}
         onKeyDown={onKeyDown}
         autoFocus={!restored}
         rows={3}

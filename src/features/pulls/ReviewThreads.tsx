@@ -883,6 +883,9 @@ export function ReviewThreadCard({
                   placeholder="Reply…"
                   value={replyBody}
                   onChange={setReplyBody}
+                  // Read-only while a reply posts: its landing clears the box,
+                  // which would drop anything typed meanwhile.
+                  readOnly={replyBusy}
                   onKeyDown={(e) => {
                     if (eventToBinding(e) === "mod+enter") {
                       // preventDefault unconditionally: `commit` is bound to

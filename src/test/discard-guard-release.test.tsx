@@ -61,6 +61,8 @@ const REPO = "C:/repo";
 const realAsk = useConfirm.getState().ask;
 
 const control = { rerender: () => undefined as void };
+/** The tag the host opens the dialog for, moved by a case and re-rendered. */
+const hostState = { tag: "v1.0.0" };
 
 function Host() {
   const [open, setOpen] = useState(true);
@@ -75,7 +77,7 @@ function Host() {
         repoPath={REPO}
         open={open}
         onOpenChange={setOpen}
-        initialTag="v1.0.0"
+        initialTag={hostState.tag}
       />
     </>
   );
@@ -94,6 +96,7 @@ function mount() {
 }
 
 beforeEach(() => {
+  hostState.tag = "v1.0.0";
   useConfirm.setState({ request: null, requestHold: null, ask: realAsk });
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   useUiStore.setState({ repoPath: REPO, selectedTag: { tag: "v1.0.0" } });
@@ -107,7 +110,7 @@ beforeEach(() => {
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
 const dialog = () =>
-  screen.queryByRole("dialog", { name: "Release v1.0.0", hidden: true });
+  screen.queryByRole("dialog", { name: /^Release v/, hidden: true });
 const promptDialog = () =>
   screen.queryByRole("dialog", { name: "Discard this draft?" });
 const titleBox = () =>
@@ -219,29 +222,21 @@ async function pickGenerator(user: User, item: string) {
   await user.click(await screen.findByRole("menuitem", { name: item }));
 }
 
-// Control: drop the keeps arm from isDirty; each close below asks.
+// Control: return false from isDirty while either generator runs; each close
+// below shows no prompt.
 describe("notes still generating", () => {
-  it("AI notes: closes without asking, reopens with the text, and asks once the run ends", async () => {
+  it("AI notes: asks while they generate", async () => {
     const user = userEvent.setup();
     mount();
     await user.type(titleBox(), "Typed while drafting");
     gen.generating = true;
     act(() => control.rerender());
     await pressEscape(user);
-    await waitFor(() => expect(dialog()).toBeNull());
-    expect(promptDialog()).toBeNull();
-
-    await user.click(screen.getByRole("button", { name: "Reopen" }));
-    await waitFor(() => expect(dialog()).not.toBeNull());
-    expect(titleBox().value).toBe("Typed while drafting");
-
-    gen.generating = false;
-    act(() => control.rerender());
-    await pressEscape(user);
     await screen.findByRole("dialog", { name: "Discard this draft?" });
+    expect(dialog()).not.toBeNull();
   });
 
-  it("GitHub notes: closes without asking, reopens with the text, and asks once the run ends", async () => {
+  it("GitHub notes: asks while they're fetched", async () => {
     const user = userEvent.setup();
     let answer: (notes: GeneratedNotes) => void = () => undefined;
     vi.mocked(ghReleaseGenerateNotes).mockReturnValueOnce(
@@ -256,20 +251,94 @@ describe("notes still generating", () => {
       expect(ghReleaseGenerateNotes).toHaveBeenCalledTimes(1),
     );
     await pressEscape(user);
-    await waitFor(() => expect(dialog()).toBeNull());
-    expect(promptDialog()).toBeNull();
-
-    await user.click(screen.getByRole("button", { name: "Reopen" }));
-    await waitFor(() => expect(dialog()).not.toBeNull());
-    expect(titleBox().value).toBe("Typed while fetching");
-
+    await screen.findByRole("dialog", { name: "Discard this draft?" });
+    expect(dialog()).not.toBeNull();
     await act(async () => answer({ name: "", body: "GitHub notes" }));
-    await within(dialog() as HTMLElement).findByRole("button", {
-      name: "Generate notes",
+  });
+});
+
+describe("its own create", () => {
+  // Control: drop `readOnly={isSubmitting}` from the notes editor; first
+  // failure: the notes read "Notes more".
+  it("holds the notes read-only while it runs", async () => {
+    vi.mocked(forgeReleaseCreate).mockReturnValueOnce(
+      new Promise(() => undefined),
+    );
+    const user = userEvent.setup();
+    mount();
+    const notes = within(dialog() as HTMLElement).getByRole("textbox", {
+      name: "Release notes",
       hidden: true,
     });
+    await user.type(notes, "Notes");
+    const submit = (dialog() as HTMLElement).querySelector<HTMLButtonElement>(
+      'button[type="submit"]',
+    );
+    if (submit === null) throw new Error("no submit");
+    await user.click(submit);
+    await waitFor(() => expect(forgeReleaseCreate).toHaveBeenCalled());
+    await user.type(notes, " more");
+    expect(notes).toHaveValue("Notes");
+  });
+
+  // Control: restore `!createHold.isRunning() &&` in isDirty; first failure:
+  // no prompt is shown.
+  it("a close during it asks; Keep editing keeps the draft", async () => {
+    vi.mocked(forgeReleaseCreate).mockReturnValueOnce(
+      new Promise(() => undefined),
+    );
+    const user = userEvent.setup();
+    mount();
+    await user.type(titleBox(), "First stable");
+    const submit = (dialog() as HTMLElement).querySelector<HTMLButtonElement>(
+      'button[type="submit"]',
+    );
+    if (submit === null) throw new Error("no submit");
+    await user.click(submit);
+    await waitFor(() => expect(forgeReleaseCreate).toHaveBeenCalled());
     await pressEscape(user);
-    await screen.findByRole("dialog", { name: "Discard this draft?" });
+    const prompt = await screen.findByRole("dialog", {
+      name: "Discard this draft?",
+    });
+    await user.click(
+      within(prompt).getByRole("button", { name: "Keep editing" }),
+    );
+    await waitFor(() => expect(promptDialog()).toBeNull());
+    expect(dialog()).not.toBeNull();
+    expect(titleBox().value).toBe("First stable");
+  });
+
+  // Control: drop the tag half of the seed's kept failure; first failure: the
+  // reopened title reads "First stable".
+  it("a create that fails while closed keeps its draft for that tag only", async () => {
+    let reject: (e: unknown) => void = () => undefined;
+    vi.mocked(forgeReleaseCreate).mockReturnValueOnce(
+      new Promise((_res, rej) => {
+        reject = rej;
+      }),
+    );
+    const user = userEvent.setup();
+    mount();
+    await user.type(titleBox(), "First stable");
+    const submit = (dialog() as HTMLElement).querySelector<HTMLButtonElement>(
+      'button[type="submit"]',
+    );
+    if (submit === null) throw new Error("no submit");
+    await user.click(submit);
+    await waitFor(() => expect(forgeReleaseCreate).toHaveBeenCalled());
+    await pressEscape(user);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    await act(async () => reject(new Error("tag exists")));
+    hostState.tag = "v2.0.0";
+    act(() => control.rerender());
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(titleBox().value).toBe("");
   });
 });
 

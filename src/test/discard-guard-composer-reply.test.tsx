@@ -201,6 +201,30 @@ describe.each([true, false])("a thread Reply, anchored: %s", (anchored) => {
     expect(box()).toBe(field);
     expect(field).toHaveValue("Still writing");
   });
+
+  // Control: drop `readOnly={replyBusy}`; first failure: the field has no
+  // readonly attribute.
+  it("is read-only while the reply posts, so nothing typed meanwhile is lost", async () => {
+    const { user, onReply } = mount(anchored);
+    let fail: (e: Error) => void = () => undefined;
+    onReply.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((_, reject) => {
+          fail = reject;
+        }),
+    );
+    const field = await openReply(user);
+    await user.type(field, "Sent");
+    await user.click(screen.getByRole("button", { name: "Reply" }));
+    await waitFor(() => expect(onReply).toHaveBeenCalledTimes(1));
+    expect(field).toHaveAttribute("readonly");
+    await user.type(field, " more");
+    expect(field).toHaveValue("Sent");
+    fail(new Error("reply failed"));
+    await waitFor(() => expect(field).not.toHaveAttribute("readonly"));
+    expect(box()).toBe(field);
+    expect(field).toHaveValue("Sent");
+  });
 });
 
 describe("a kept thread Reply across a rebuild of its rows", () => {

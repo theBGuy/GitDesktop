@@ -337,6 +337,23 @@ describe("New local pull request: an untouched draft closes at once", () => {
     await pressEscape(user);
     await expectClosedWithoutPrompt();
   });
+
+  // Control: judge owned notes by `v.notes.trim() !== ""`; first failure: no
+  // prompt is shown.
+  it("closes deposit-filled notes typed into and restored, with no prompt", async () => {
+    vi.mocked(getReviewNote).mockResolvedValue({
+      body: "Deposited note",
+      savedAt: "2026-01-01T00:00:00Z",
+    });
+    const { user } = await mount();
+    const notes = await screen.findByDisplayValue("Deposited note");
+    await user.type(notes, "x");
+    expect(notes).toHaveValue("Deposited notex");
+    await user.type(notes, "{Backspace}");
+    expect(notes).toHaveValue("Deposited note");
+    await pressEscape(user);
+    await expectClosedWithoutPrompt();
+  });
 });
 
 describe("New local pull request: a dirty draft asks first", () => {
@@ -398,21 +415,34 @@ describe("New local pull request: a dirty draft asks first", () => {
   });
 });
 
+describe("New local pull request: notes emptied", () => {
+  // Control: return false from `notesTyped` for empty notes; first failure:
+  // no prompt is shown.
+  it("asks once deposit-filled notes are deleted to empty", async () => {
+    vi.mocked(getReviewNote).mockResolvedValue({
+      body: "Deposited note",
+      savedAt: "2026-01-01T00:00:00Z",
+    });
+    const { user } = await mount();
+    const notes = await screen.findByDisplayValue("Deposited note");
+    await user.clear(notes);
+    await pressEscape(user);
+    await expectPrompt();
+  });
+});
+
 describe("New local pull request: a close the next open keeps never asks", () => {
-  it("keeps a typed title through a generation that fails while closed", async () => {
+  // Control: return false from `isDirty` while `generating`; first failure:
+  // no prompt is shown.
+  it("asks while a generation runs", async () => {
     gate = deferred<void>();
     const { user } = await mount();
     await user.type(titleBox(), "My title");
     await user.click(inDialog().getByRole("button", { name: "Generate" }));
     await waitFor(() => expect(createAiClient).toHaveBeenCalled());
     await pressEscape(user);
-    await expectClosedWithoutPrompt();
+    await expectPrompt();
     await act(async () => gate?.reject(new Error("model down")));
-    await settle();
-    await reopen(user);
-    expect(titleBox()).toHaveValue("My title");
-    await pressEscape(user);
-    await expectPrompt(1);
   });
 
   // Control: drop the keep arm from `isDirty`; first failure: no prompt
@@ -427,6 +457,31 @@ describe("New local pull request: a close the next open keeps never asks", () =>
     await waitFor(() => expect(createLocalPr).toHaveBeenCalled());
     await pressEscape(user);
     await expectClosedWithoutPrompt();
+  });
+
+  // Controls: drop `readOnly={readOnly}` from ReviewerNotesField's
+  // MarkdownField; first failure: the notes read "Deposited note more". Drop
+  // Clear's `disabled={readOnly}`; first failure: no element shows "Deposited note".
+  it("holds the reviewer notes read-only, Clear included, while its create runs", async () => {
+    vi.mocked(createLocalPr).mockReturnValue(new Promise(() => undefined));
+    vi.mocked(getReviewNote).mockResolvedValue({
+      body: "Deposited note",
+      savedAt: "2026-01-01T00:00:00Z",
+    });
+    const { user } = await mount();
+    const notes = await screen.findByDisplayValue("Deposited note");
+    await user.type(titleBox(), "My title");
+    fireEvent.click(
+      inDialog().getByRole("button", { name: /Create local PR/, hidden: true }),
+    );
+    await waitFor(() => expect(createLocalPr).toHaveBeenCalled());
+    await user.type(notes, " more");
+    expect(notes).toHaveValue("Deposited note");
+    await user.click(
+      inDialog().getByRole("button", { name: "Clear", hidden: true }),
+    );
+    // A Clear that ran collapses the field, leaving no notes box to find.
+    expect(screen.getByDisplayValue("Deposited note")).toBe(notes);
   });
 
   it("closes with no prompt once its create succeeds", async () => {

@@ -118,6 +118,7 @@ beforeEach(() => {
   useUiStore.setState({ repoPath: REPO, selectIssue: vi.fn() });
   vi.mocked(createLocalIssue).mockReset();
   vi.mocked(toast.info).mockClear();
+  vi.mocked(toast.success).mockClear();
   gen.generating = false;
   gen.cancel.mockReset();
   gen.generate.mockReset();
@@ -297,25 +298,39 @@ describe("what counts as changed", () => {
 });
 
 describe("a draft still generating", () => {
-  // Control: drop `!generating` from isDirty; this close asks.
-  it("closes without asking, reopens with the text, and asks once the run ends", async () => {
+  // Control: return false from isDirty while `generating`; first failure: no
+  // prompt is shown.
+  it("asks while it generates", async () => {
     const user = userEvent.setup();
     mount();
     await user.type(titleBox(), "Typed while drafting");
     gen.generating = true;
     act(() => control.rerender());
     await pressEscape(user);
-    await waitFor(() => expect(dialog()).toBeNull());
-    expect(promptDialog()).toBeNull();
-
-    await user.click(screen.getByRole("button", { name: "Reopen" }));
-    await waitFor(() => expect(dialog()).not.toBeNull());
-    expect(titleBox().value).toBe("Typed while drafting");
-
-    gen.generating = false;
-    act(() => control.rerender());
-    await pressEscape(user);
     await screen.findByRole("dialog", { name: "Discard this draft?" });
+    expect(dialog()).not.toBeNull();
+  });
+});
+
+describe("its own create", () => {
+  // Control: drop `readOnly={isSubmitting}` from the description's
+  // MarkdownField; first failure: the description reads "Body more".
+  it("holds the description read-only while it runs", async () => {
+    const user = userEvent.setup();
+    vi.mocked(createLocalIssue).mockReturnValueOnce(
+      new Promise(() => undefined),
+    );
+    mount();
+    await user.type(titleBox(), "Ship it");
+    await user.type(bodyBox(), "Body");
+    await user.click(
+      within(dialog() as HTMLElement).getByRole("button", {
+        name: /Create local issue$/,
+      }),
+    );
+    await waitFor(() => expect(createLocalIssue).toHaveBeenCalled());
+    await user.type(bodyBox(), " more");
+    expect(bodyBox()).toHaveValue("Body");
   });
 });
 
@@ -344,7 +359,131 @@ describe("under the prompt", () => {
     expect(ask).not.toHaveBeenCalled();
   });
 
-  it("a create that lands closes the dialog and withdraws the prompt", async () => {
+  // Control: restore `!createHold.isRunning() &&` in isDirty; first failure:
+  // no prompt is shown.
+  it("a close during its create asks; Discard closes and the create still lands", async () => {
+    const user = userEvent.setup();
+    const create = deferred();
+    vi.mocked(createLocalIssue).mockReturnValueOnce(create.promise);
+    mount();
+    await user.type(titleBox(), "Ship it");
+    await user.click(
+      within(dialog() as HTMLElement).getByRole("button", {
+        name: /Create local issue$/,
+      }),
+    );
+    await waitFor(() => expect(createLocalIssue).toHaveBeenCalled());
+    await pressEscape(user);
+    const prompt = await screen.findByRole("dialog", {
+      name: "Discard this draft?",
+    });
+    expect(dialog()).not.toBeNull();
+    await user.click(
+      within(prompt).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    await act(async () => {
+      create.resolve({
+        id: "L1",
+        title: "Ship it",
+        body: "",
+        status: "open",
+        labels: [],
+        comments: [],
+        createdAt: new Date().toISOString(),
+      } as unknown as Created);
+    });
+    expect(toast.success).toHaveBeenCalledWith(
+      "Created local issue: Ship it",
+      expect.anything(),
+    );
+    expect(dialog()).toBeNull();
+    expect(useConfirm.getState().request).toBeNull();
+  });
+
+  // Control: drop the catch's `failedWhileClosedRef.current = true`; first
+  // failure: the reopened title is empty.
+  it("a create that fails while closed keeps the draft for the next open", async () => {
+    const user = userEvent.setup();
+    const create = deferred();
+    vi.mocked(createLocalIssue).mockReturnValueOnce(create.promise);
+    mount();
+    await user.type(titleBox(), "Ship it");
+    await user.click(
+      within(dialog() as HTMLElement).getByRole("button", {
+        name: /Create local issue$/,
+      }),
+    );
+    await waitFor(() => expect(createLocalIssue).toHaveBeenCalled());
+    await pressEscape(user);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    await act(async () => create.reject(new Error("disk full")));
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(titleBox().value).toBe("Ship it");
+    // The kept draft is spent: the next close asks, and the open after it is
+    // blank.
+    await pressEscape(user);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(titleBox().value).toBe("");
+  });
+
+  // Control: drop `!created &&` from the catch's keep; first failure: the
+  // reopened title reads "Ship it".
+  it("a throw after the create landed while closed reopens a fresh draft", async () => {
+    const user = userEvent.setup();
+    const create = deferred();
+    vi.mocked(createLocalIssue).mockReturnValueOnce(create.promise);
+    vi.mocked(toast.success).mockImplementationOnce(() => {
+      throw new Error("toast down");
+    });
+    mount();
+    await user.type(titleBox(), "Ship it");
+    await user.click(
+      within(dialog() as HTMLElement).getByRole("button", {
+        name: /Create local issue$/,
+      }),
+    );
+    await waitFor(() => expect(createLocalIssue).toHaveBeenCalled());
+    await pressEscape(user);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    await act(async () => {
+      create.resolve({
+        id: "L1",
+        title: "Ship it",
+        body: "",
+        status: "open",
+        labels: [],
+        comments: [],
+        createdAt: new Date().toISOString(),
+      } as unknown as Created);
+    });
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(titleBox().value).toBe("");
+  });
+
+  // Control: drop the success arm's `onOpenChange(false)`; first failure: the
+  // dialog stays open.
+  it("a create that lands under the prompt withdraws it and closes the dialog", async () => {
     const user = userEvent.setup();
     const create = deferred();
     vi.mocked(createLocalIssue).mockReturnValueOnce(create.promise);
@@ -370,27 +509,8 @@ describe("under the prompt", () => {
       } as unknown as Created);
     });
     await waitFor(() => expect(dialog()).toBeNull());
-    expect(useConfirm.getState().request).toBeNull();
     await waitFor(() => expect(promptDialog()).toBeNull());
-  });
-
-  it("a create that fails leaves the dialog and the prompt up", async () => {
-    const user = userEvent.setup();
-    const create = deferred();
-    vi.mocked(createLocalIssue).mockReturnValueOnce(create.promise);
-    mount();
-    await user.type(titleBox(), "Ship it");
-    await user.click(
-      within(dialog() as HTMLElement).getByRole("button", {
-        name: /Create local issue$/,
-      }),
-    );
-    await waitFor(() => expect(createLocalIssue).toHaveBeenCalled());
-    await pressEscape(user);
-    await screen.findByRole("dialog", { name: "Discard this draft?" });
-    await act(async () => create.reject(new Error("disk full")));
-    expect(promptDialog()).not.toBeNull();
-    expect(dialog()).not.toBeNull();
+    expect(useConfirm.getState().request).toBeNull();
   });
 
   it("a repo switch closes the dialog, withdraws the prompt and adds no notice", async () => {

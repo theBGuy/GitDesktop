@@ -77,10 +77,11 @@ const USER_REASONS: ReadonlySet<string> = new Set([
  * Asks before a user close drops typed text: Escape, the corner X, a backdrop
  * press and the caller's Cancel (`requestClose`) open a "Discard …?" prompt
  * while `isDirty()` holds, and the surface stays open until it answers. App-made
- * closes (any other reason, or no details) never ask, and withdraw a live
- * prompt. A confirmed discard closes once the prompt has finished closing plus
- * a task, so the prompt's focus return lands inside the surface first and the
- * surface's own close then returns focus to its opener.
+ * closes (`open` turning false, or any other reason) never ask and withdraw a
+ * live prompt; `requestClose` is a no-op while closed. A confirmed discard
+ * closes once the prompt has finished closing plus a task, so a dialog takes
+ * the prompt's focus return first and its own close then returns focus to its
+ * opener (a composer unmounts on close).
  *
  * Every read after the prompt's answer comes from refs or the confirm store:
  * the open session (bumped on each edge of `open`) decides whether the answer
@@ -229,7 +230,7 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
   };
 
   const requestClose = () => {
-    if (closing()) return;
+    if (!latest.current.open || closing()) return;
     if (!latest.current.isDirty()) {
       latest.current.onOpenChange(false);
       return;

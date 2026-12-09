@@ -845,6 +845,7 @@ export function ProjectStatusUpdateDialog({
                   label="Note"
                   placeholder="What's changed, what's next, and anything in the way"
                   rows={6}
+                  readOnly={pending || submitting}
                   longForm
                   expand={expand.editor}
                 />

@@ -44,6 +44,7 @@ import { DeleteCommentDialog } from "@/features/conversations/DeleteCommentDialo
 import {
   EditTitleBodyDialog,
   useEditTitleBody,
+  useOwnEditSaveRunning,
 } from "@/features/conversations/EditTitleBodyDialog";
 import { LocalComment } from "@/features/conversations/LocalComment";
 import { useCancelOnIdentityChange } from "@/features/conversations/useAiStream";
@@ -101,6 +102,7 @@ import {
 import { providerLabel } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useGenerateChordHint } from "@/lib/hotkeys/useGenerateChord";
+import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import { type LocalPr, openPendingUpdate } from "@/lib/pulls/local";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import {
@@ -503,6 +505,8 @@ export function LocalPrView({
       });
     },
   });
+  // The edit's own save already sent its text: Generate would rewrite it.
+  const editSaveRunning = useOwnEditSaveRunning(edit.form);
   // The merge dialog. The strategy outlives the close so its label holds through the
   // close animation. A session is one open request: a failure is kept only for the
   // session it belongs to, so a later settle never writes onto a newer one.
@@ -2165,11 +2169,12 @@ export function LocalPrView({
               Cancel
             </Button>
           ) : (
-            <Button
+            <DisabledReasonButton
               type="button"
               variant="outline"
               size="xs"
-              disabled={ahead.length === 0}
+              disabled={ahead.length === 0 || editSaveRunning}
+              reason={editSaveRunning ? ACT_PENDING_REASON : null}
               onClick={runGenerate}
               // The chord is only offered while it would do something — a
               // disabled Generate's shortcut is dead too.
@@ -2181,7 +2186,7 @@ export function LocalPrView({
             >
               <SparkleIcon data-icon="inline-start" />
               Generate
-            </Button>
+            </DisabledReasonButton>
           )
         }
       />

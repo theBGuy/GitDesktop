@@ -408,6 +408,7 @@ export function MarkdownEditor({
   placeholder,
   rows = 7,
   disabled,
+  readOnly,
   autoFocus,
   fill,
   longForm,
@@ -427,6 +428,11 @@ export function MarkdownEditor({
   placeholder?: string;
   rows?: number;
   disabled?: boolean;
+  /** Nothing the user starts while it is set edits the text (typing,
+   *  formatting, attachments, suggestions), and focus stays in the field,
+   *  unlike `disabled`. As with `disabled`, an upload or picker begun before
+   *  still lands its reference. */
+  readOnly?: boolean;
   autoFocus?: boolean;
   /** Grow the input (and Preview) to the parent flex column's spare height instead
    *  of the default capped box. Every fill-mode box keeps a min-height floor so a
@@ -537,12 +543,15 @@ export function MarkdownEditor({
     if (heldNoteStale) liveRef.current.attachments?.retireHeldNote();
   }, [heldNoteStale]);
 
+  // Every arm the user starts that edits the text stands down for either
+  // state; one begun before it (an upload, a picker) still lands.
+  const inert = !!disabled || !!readOnly;
   const mention = useMentionAutocomplete({
     mentions,
     textareaRef,
     value,
     onChange,
-    suspended: mode === "preview" || !!disabled,
+    suspended: mode === "preview" || inert,
   });
 
   // Focus the textarea without the native scroll-alignment jump ("flash"), then
@@ -593,7 +602,7 @@ export function MarkdownEditor({
 
   function runAction(action: FormatAction) {
     const ta = textareaRef.current;
-    if (!ta) return;
+    if (!ta || inert) return;
     const start = ta.selectionStart;
     const end = ta.selectionEnd;
     const edit =
@@ -764,6 +773,7 @@ export function MarkdownEditor({
     )
       return;
     e.preventDefault();
+    if (inert) return;
     if (attachReason !== null) {
       attachments?.noteBlocked();
       return;
@@ -939,7 +949,7 @@ export function MarkdownEditor({
                     type="button"
                     variant="ghost"
                     size="icon-xs"
-                    disabled={disabled}
+                    disabled={inert}
                     aria-label={hint ? `${btn.label} (${hint})` : btn.label}
                     title={hint ? `${btn.label} · ${hint}` : btn.label}
                     // Keep the textarea focused/selected when clicking a button.
@@ -976,7 +986,7 @@ export function MarkdownEditor({
                   size="icon-xs"
                   aria-label="Attach image"
                   title="Attach image"
-                  disabled={!!disabled || attachReason !== null}
+                  disabled={inert || attachReason !== null}
                   reason={attachReason}
                   onClick={() => fileInputRef.current?.click()}
                 >
@@ -1007,6 +1017,7 @@ export function MarkdownEditor({
         onKeyDown={handleKeyDown}
         rows={rows}
         disabled={disabled}
+        readOnly={readOnly}
         className={cn(
           fill && "min-h-24 flex-1",
           expandedFill && "flex-[1_1_0px]",
@@ -1060,7 +1071,7 @@ export function MarkdownEditor({
       {attachments && chipImages.length > 0 && (
         <AttachmentChips
           images={chipImages}
-          removeDisabled={!!disabled || removeReason !== null}
+          removeDisabled={inert || removeReason !== null}
           removeReason={removeReason}
           onPreview={(index) =>
             setLightbox({ draftKey: attachments.draftKey, index })
@@ -1107,7 +1118,7 @@ export function MarkdownEditor({
             }}
           />
           <AttachImageAction
-            enabled={mode === "write" && !disabled && attachReason === null}
+            enabled={mode === "write" && !inert && attachReason === null}
             rootRef={rootRef}
             inputRef={fileInputRef}
             lastFocusRef={lastFocusRef}

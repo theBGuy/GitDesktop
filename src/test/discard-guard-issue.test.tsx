@@ -334,27 +334,22 @@ describe("what counts as changed", () => {
   });
 });
 
-// Control: drop the keep arm from isDirty; both closes ask.
 describe("a kept draft", () => {
-  it("closes without asking while it generates, and asks once the run ends", async () => {
+  // Control: return false from isDirty while `generating`; first failure: no
+  // prompt is shown.
+  it("asks while it generates", async () => {
     const user = userEvent.setup();
     mount();
     await user.type(titleBox(), "Typed while drafting");
     gen.generating = true;
     act(() => control.rerender());
     await pressEscape(user);
-    await waitFor(() => expect(dialog()).toBeNull());
-    expect(promptDialog()).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Reopen" }));
-    await waitFor(() => expect(dialog()).not.toBeNull());
-    expect(titleBox().value).toBe("Typed while drafting");
-
-    gen.generating = false;
-    act(() => control.rerender());
-    await pressEscape(user);
     await screen.findByRole("dialog", { name: "Discard this draft?" });
+    expect(dialog()).not.toBeNull();
   });
 
+  // Control: drop the own-create keep from isDirty; first failure: the first
+  // close asks.
   it("closes without asking while its create runs, and asks once it failed", async () => {
     const user = userEvent.setup();
     let reject: (e: unknown) => void = () => undefined;

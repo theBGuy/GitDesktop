@@ -329,6 +329,15 @@ export function CreateReleaseDialog({
   // repo's). A dialog left open across a repo switch never re-seeds, so this
   // still reads the submit's repo and the settle's close is the right one.
   const draftRepoRef = useRef(repoPath);
+  // The live `open` for the create's settle, whose closure holds the submit-time one.
+  const openRef = useRef(open);
+  useLayoutEffect(() => {
+    openRef.current = open;
+  }, [open]);
+  // Set, with the tag its draft was for, when this dialog's own draft failed to
+  // create while it was closed, so the next open of that tag shows it again;
+  // any next open consumes it.
+  const failedWhileClosedRef = useRef<{ tag: string | undefined } | null>(null);
 
   const form = useAppForm({
     defaultValues: RELEASE_DEFAULTS,
@@ -338,6 +347,8 @@ export function CreateReleaseDialog({
       if (!tag || refuseWhileOffline()) return;
       const hasTarget = !initialTag && isNewTagName(tag, tagNames);
       const run = createHold.begin();
+      // Set once the release exists: a throw after it is no failed create.
+      let created = false;
       try {
         const url = await createRelease.mutateAsync({
           tag,
@@ -348,6 +359,7 @@ export function CreateReleaseDialog({
           draft: value.draft,
           latest: value.latest,
         });
+        created = true;
         // The create can settle after a repo switch, and this dialog is retained
         // across one: the tag adoption answers to the live repo, the close to the
         // draft's. The toast fires either way, naming where it came from.
@@ -378,6 +390,13 @@ export function CreateReleaseDialog({
         if (ourDraft && onSubmitTag) onOpenChange(false);
         if (stillHere && onSubmitTag) selectTag({ tag });
       } catch (e) {
+        if (
+          !created &&
+          !openRef.current &&
+          draftRepoRef.current === repoPath &&
+          createHold.holds(run.gen)
+        )
+          failedWhileClosedRef.current = { tag: submitTag };
         // Read at the failure, not before it: a create that fails after a repo
         // switch has to name the repo it belongs to, same as the success arm.
         const originNote = originNoteFor(repoPath);
@@ -394,16 +413,12 @@ export function CreateReleaseDialog({
   // trip restores the same path behind different content.
   const createHold = useDraftCreateHold(form);
   // The tag and the target are picks: only the title and notes count. A close
-  // while notes generate keeps the draft for the next open (the seed's own skip
-  // arms), so it loses nothing and never asks.
+  // during the create asks too: a reopen mid-create offers a fresh form, so a
+  // silent close would lose the text if the create then failed.
   const baseline = useTextBaseline<"title" | "notes">();
   const guard = useDiscardGuard({
     open,
     isDirty: () =>
-      !(
-        (aiNotes.generating && !tagSwitchAbortRef.current) ||
-        (githubNotes.isPending && ghRunIsForThisIdentity())
-      ) &&
       baseline.changed({
         title: form.state.values.title,
         notes: form.state.values.notes,
@@ -457,6 +472,15 @@ export function CreateReleaseDialog({
   const previousTagUnknown = previousTag.trim() !== "" && !effectivePreviousTag;
 
   const seedOnOpen = useEffectEvent(() => {
+    // This repo's and tag's draft whose own create failed while closed is kept;
+    // another repo's or tag's draft resets. A reopen during the create takes a
+    // newer draft.
+    const failed = failedWhileClosedRef.current;
+    const ownSend =
+      failed !== null &&
+      failed.tag === initialTag &&
+      draftRepoRef.current === repoPath;
+    failedWhileClosedRef.current = null;
     draftRepoRef.current = repoPath;
     // A generation still streaming — or one that settled while the dialog was
     // closed — leaves the notes and the rest of the draft in form state, which
@@ -465,7 +489,8 @@ export function CreateReleaseDialog({
       surface.shouldSkipSeed(
         aiNotes.generating && !tagSwitchAbortRef.current,
       ) ||
-      (githubNotes.isPending && ghRunIsForThisIdentity())
+      (githubNotes.isPending && ghRunIsForThisIdentity()) ||
+      ownSend
     )
       return;
     createHold.nextDraft();
@@ -825,6 +850,7 @@ export function CreateReleaseDialog({
                 <field.TextField
                   label="Title (optional)"
                   placeholder={tagTrimmed || "Release title"}
+                  readOnly={isSubmitting}
                 />
               )}
             </form.AppField>
@@ -895,6 +921,7 @@ export function CreateReleaseDialog({
                 value={notes}
                 onChange={(v) => form.setFieldValue("notes", v)}
                 placeholder="What's changed… (or generate notes above)"
+                readOnly={isSubmitting}
                 fill
                 // No `rows`/`resize-y` in fill mode: the explicit floor plus
                 // `flex-1` set the height, and a manual drag fights the flex sizing.

@@ -40,8 +40,10 @@ export function CommentEditor({
   autoFocus = true,
 }: {
   value: string;
-  /** The comment's current text, the value the host seeded `value` with. Cancel
-   *  asks before dropping a draft whose trimmed text differs from it. */
+  /** The text the edit began from, the value the host seeded `value` with, never
+   *  the live body a refresh can change under it. An edit a rebuild of its row
+   *  restored has no seed left, so it compares with the live body instead.
+   *  Cancel asks before dropping a draft whose trimmed text differs from it. */
   original: string;
   onChange: (value: string) => void;
   /** A returned promise resolving `false`, or rejecting, says the save failed:

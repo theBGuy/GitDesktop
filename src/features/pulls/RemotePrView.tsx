@@ -74,6 +74,7 @@ import {
   EditTitleBodyDialog,
   rereadEditedItem,
   useEditTitleBody,
+  useOwnEditSaveRunning,
 } from "@/features/conversations/EditTitleBodyDialog";
 import { LabelsPopover } from "@/features/conversations/LabelsPopover";
 import { ProjectFieldValues } from "@/features/conversations/ProjectFieldValues";
@@ -2558,6 +2559,8 @@ export function RemotePrView({
   // A save carrying images and a generation never overlap: a partial save
   // re-seeds the description, which must not land under a stream.
   const editSavingImages = editAttachments.posting > 0;
+  // The edit's own save already sent its text: Generate would rewrite it.
+  const editSaveRunning = useOwnEditSaveRunning(edit.form);
   // Local branches for the base picker, fetched only while the dialog is open.
   // The PR's current base is force-kept: it may be archived, or (fork/upstream
   // lens) have no local branch at all, and it must stay displayable either way.
@@ -2663,9 +2666,7 @@ export function RemotePrView({
           const parts = editBodyParts(edit.form.getFieldValue("body"), cluster);
           const refs = cluster === "native" ? parts.refs : parts.jiraRefs;
           if (refs.length > 0) {
-            edit.form.setFieldValue("body", parts.text, {
-              dontRunListeners: true,
-            });
+            edit.writeUntouched("body", parts.text);
             record.refsKey = editRefsKey(parts);
             followEditChips(parts, cluster);
             return;
@@ -6215,8 +6216,10 @@ export function RemotePrView({
               variant="outline"
               size="xs"
               onClick={runGenerate}
-              disabled={editSavingImages}
-              reason={editSavingImages ? ACT_PENDING_REASON : null}
+              disabled={editSavingImages || editSaveRunning}
+              reason={
+                editSavingImages || editSaveRunning ? ACT_PENDING_REASON : null
+              }
               title={`Generate the title and description with AI${generateHint}`}
             >
               <SparkleIcon data-icon="inline-start" />

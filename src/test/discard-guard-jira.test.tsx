@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
+import { toast } from "sonner";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { CreateJiraIssueDialog } from "@/features/issues/CreateJiraIssueDialog";
@@ -57,6 +58,8 @@ const LINK: JiraLink = {
 const realAsk = useConfirm.getState().ask;
 
 const control = { rerender: () => undefined as void };
+/** What the host hands the dialog, moved by a case and re-rendered. */
+const hostState = { repo: REPO, link: LINK };
 
 function Host() {
   const [open, setOpen] = useState(true);
@@ -68,8 +71,8 @@ function Host() {
         Reopen
       </button>
       <CreateJiraIssueDialog
-        repoPath={REPO}
-        link={LINK}
+        repoPath={hostState.repo}
+        link={hostState.link}
         open={open}
         onOpenChange={setOpen}
       />
@@ -90,6 +93,8 @@ function mount() {
 }
 
 beforeEach(() => {
+  hostState.repo = REPO;
+  hostState.link = LINK;
   useConfirm.setState({ request: null, requestHold: null, ask: realAsk });
   gen.generating = false;
   gen.generate.mockReset();
@@ -120,6 +125,11 @@ const summaryBox = () =>
     name: "Summary",
     hidden: true,
   }) as HTMLInputElement;
+const descriptionBox = () =>
+  within(dialog() as HTMLElement).getByRole("textbox", {
+    name: "Description",
+    hidden: true,
+  });
 
 type User = ReturnType<typeof userEvent.setup>;
 
@@ -219,24 +229,81 @@ describe("what counts as changed", () => {
 });
 
 // Control: drop the keep arms from isDirty; both closes ask.
+/** Fills the summary and presses Create; the create runs until `reject`. */
+async function submitPending(user: User, summary: string) {
+  let reject: (e: unknown) => void = () => undefined;
+  vi.mocked(jiraIssueCreate).mockReturnValueOnce(
+    new Promise((_res, rej) => {
+      reject = rej;
+    }),
+  );
+  const type = within(dialog() as HTMLElement).getByRole("combobox", {
+    name: "Issue type",
+    hidden: true,
+  });
+  await waitFor(() => expect(type).toHaveTextContent("Task"));
+  await user.type(summaryBox(), summary);
+  await user.click(
+    within(dialog() as HTMLElement).getByRole("button", {
+      name: "Create issue",
+      hidden: true,
+    }),
+  );
+  await waitFor(() => expect(jiraIssueCreate).toHaveBeenCalled());
+  return { reject: (e: unknown) => reject(e) };
+}
+
+const reopenDialog = async (user: User) => {
+  await user.click(screen.getByRole("button", { name: "Reopen" }));
+  await waitFor(() => expect(dialog()).not.toBeNull());
+};
+
 describe("a kept draft", () => {
-  it("closes without asking while it generates, and asks once the run ends", async () => {
+  // Control: return false from isDirty while `generating`; first failure: no
+  // prompt is shown.
+  it("asks while it generates", async () => {
     const user = userEvent.setup();
     mount();
     await user.type(summaryBox(), "Typed while drafting");
     gen.generating = true;
     act(() => control.rerender());
     await pressEscape(user);
+    await screen.findByRole("dialog", { name: "Discard this draft?" });
+    expect(dialog()).not.toBeNull();
+  });
+
+  // Control: read the seed's own-send arm off `create.isPending`; first
+  // failure: the reopened summary is empty.
+  it("keeps a draft whose create still runs across a repo round trip", async () => {
+    const user = userEvent.setup();
+    mount();
+    await submitPending(user, "Filed once");
+    await pressEscape(user);
     await waitFor(() => expect(dialog()).toBeNull());
     expect(promptDialog()).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Reopen" }));
-    await waitFor(() => expect(dialog()).not.toBeNull());
-    expect(summaryBox().value).toBe("Typed while drafting");
-
-    gen.generating = false;
+    hostState.repo = "C:/other";
     act(() => control.rerender());
+    hostState.repo = REPO;
+    act(() => control.rerender());
+    await reopenDialog(user);
+    expect(summaryBox().value).toBe("Filed once");
+  });
+
+  // Control: drop the link half of the seed's `sameDraft`; first failure: the
+  // reopened summary reads "Filed then failed".
+  it("drops a draft whose create failed while closed once the repo links another project", async () => {
+    const user = userEvent.setup();
+    vi.mocked(toast.error).mockClear();
+    mount();
+    const create = await submitPending(user, "Filed then failed");
     await pressEscape(user);
-    await screen.findByRole("dialog", { name: "Discard this draft?" });
+    await waitFor(() => expect(dialog()).toBeNull());
+    hostState.link = { ...LINK, projectKey: "OTHER", projectName: "Other" };
+    act(() => control.rerender());
+    await act(async () => create.reject(new Error("Summary is required")));
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    await reopenDialog(user);
+    expect(summaryBox().value).toBe("");
   });
 
   it("closes without asking while its create runs, and asks once it failed", async () => {
@@ -270,6 +337,72 @@ describe("a kept draft", () => {
 
     await act(async () => reject(new Error("400")));
     await waitFor(() => expect(summaryBox()).not.toHaveAttribute("readonly"));
+    await pressEscape(user);
+    await screen.findByRole("dialog", { name: "Discard this draft?" });
+  });
+
+  // Control: drop `keptFailure` from the seed's keep; first failure: the
+  // reopened summary is empty.
+  it("keeps a draft whose create fails while closed, and says so in a toast", async () => {
+    const user = userEvent.setup();
+    vi.mocked(toast.error).mockClear();
+    let reject: (e: unknown) => void = () => undefined;
+    vi.mocked(jiraIssueCreate).mockReturnValueOnce(
+      new Promise((_res, rej) => {
+        reject = rej;
+      }),
+    );
+    mount();
+    const type = within(dialog() as HTMLElement).getByRole("combobox", {
+      name: "Issue type",
+      hidden: true,
+    });
+    await waitFor(() => expect(type).toHaveTextContent("Task"));
+    await user.type(summaryBox(), "Filed then failed");
+    await user.type(descriptionBox(), "Steps to reproduce");
+    await user.click(
+      within(dialog() as HTMLElement).getByRole("button", {
+        name: "Create issue",
+        hidden: true,
+      }),
+    );
+    await waitFor(() => expect(jiraIssueCreate).toHaveBeenCalled());
+    await pressEscape(user);
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(promptDialog()).toBeNull();
+
+    await act(async () => reject(new Error("Summary is required")));
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(summaryBox().value).toBe("Filed then failed");
+    expect(descriptionBox()).toHaveValue("Steps to reproduce");
+    // As in the GitHub dialog, the reopen shows no inline failure.
+    expect(
+      within(dialog() as HTMLElement).queryByText("Summary is required"),
+    ).toBeNull();
+    // The kept latch is spent: the next close of the changed draft asks, and
+    // the open after it is blank.
+    await pressEscape(user);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(summaryBox().value).toBe("");
+  });
+
+  // Control: drop the link half of the guard's exemption; first failure: no
+  // prompt is shown.
+  it("asks on a close during its create once the repo links another project", async () => {
+    const user = userEvent.setup();
+    mount();
+    await submitPending(user, "Filed once");
+    hostState.link = { ...LINK, projectKey: "OTHER", projectName: "Other" };
+    act(() => control.rerender());
     await pressEscape(user);
     await screen.findByRole("dialog", { name: "Discard this draft?" });
   });

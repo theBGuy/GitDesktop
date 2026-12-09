@@ -74,12 +74,13 @@ export function ConfirmDialog({
           <DialogTitle className="pr-8">{title}</DialogTitle>
           <DialogDescription>{body}</DialogDescription>
         </DialogHeader>
-        {/* Chromium activates a focused button on every Enter keydown, repeats
-            included, so a key held since the press that asked can't answer. */}
         <DialogFooter>
           <Button
             variant="outline"
             onClick={onCancel}
+            // Chromium activates a focused button on every Enter keydown,
+            // repeats included, so a key held since the press that asked
+            // can't answer (here and on the confirm button).
             onKeyDown={ignoreHeldEnter}
           >
             {cancelLabel}

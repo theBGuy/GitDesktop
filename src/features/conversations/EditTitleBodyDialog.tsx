@@ -187,6 +187,18 @@ function shownSaveOf({ running, shown }: SaveLedgerState) {
   return { running: saver !== undefined, own: saver === shown };
 }
 
+/** True while the shown session's own save runs: its ledger record with
+ *  `attach` (save, then any re-read it waits on), and form-core's flag, which
+ *  is the whole save without `attach`, where the ledger records nothing. */
+export function useOwnEditSaveRunning(
+  form: ReturnType<typeof useEditTitleBody>["form"],
+): boolean {
+  const isSubmitting = useSelector(form.store, (s) => s.isSubmitting);
+  const ledger = saveLedgerOf(form);
+  const shown = shownSaveOf(useSyncExternalStore(ledger.subscribe, ledger.get));
+  return (shown.own && shown.running) || isSubmitting;
+}
+
 /** How long a re-read another write cancelled waits for a fetched answer: a
  *  cancelling write normally settles within seconds; a slower one unlocks Save
  *  into the edit contract's not-covered case. */
@@ -479,19 +491,21 @@ export function useEditTitleBody(opts: {
     shownRef.current = session;
     ledger.show(session);
   }, [open, session, ledger]);
-  // What the seed and the two app-made text writes (a follow, a partial save's
-  // re-seed) put in the form: only a change from it can be lost.
+  // What the seed and the three app-made text writes (a follow, a partial
+  // save's re-seed, a host's `writeUntouched`) put in the form: only a change
+  // from it can be lost.
   const baseline = useTextBaseline<"title" | "body">();
   // The values last marked: a follow moves one field, so it re-marks that field
   // over them and never undoes a partial save's re-seed of the other.
   const markedRef = useRef({ title: "", body: "" });
-  // A close the next open resumes (`canResume`) loses nothing. No dependency
-  // list: the dialog's close must read this render's `attach`, not the open's.
+  // Only this hook's own save of the form's draft skips the prompt, while the
+  // next open resumes it (`ownSaveResumes`). No dependency list: the dialog's
+  // close must read this render's `attach`, not the open's.
   useLayoutEffect(() => {
     dirtyChecks.set(
       form,
       () =>
-        !canResume() &&
+        !ownSaveResumes() &&
         baseline.changed({
           title: form.state.values.title,
           body: form.state.values.body,
@@ -556,15 +570,30 @@ export function useEditTitleBody(opts: {
       : null;
   }
 
-  /** Whether the next open would resume the form's draft of this item: a save
-   *  of it is still running or failed while closed. Consumes nothing. */
-  function canResume(): boolean {
+  /** The form's draft when it is of this item, the only draft an open resumes. */
+  function resumableDraft(): EditSession | null {
     const draftKey = opts.attach?.draftKey ?? null;
     const held = formSessionRef.current;
     if (draftKey === null || held === null || held.draftKey !== draftKey)
-      return false;
+      return null;
+    return held;
+  }
+
+  /** Whether this hook's own save of the form's draft is still awaiting the
+   *  forge, which the next open resumes. Mount-local: `inFlightRef` names only
+   *  a save this hook started. */
+  function ownSaveResumes(): boolean {
+    const held = resumableDraft();
+    return held !== null && inFlightRef.current === held;
+  }
+
+  /** Whether the next open would resume the form's draft of this item: a save
+   *  of it is still running or failed while closed. Consumes nothing. */
+  function canResume(): boolean {
+    const held = resumableDraft();
     return (
-      inFlightRef.current === held || failedWhileClosedRef.current === held
+      held !== null &&
+      (inFlightRef.current === held || failedWhileClosedRef.current === held)
     );
   }
 
@@ -626,6 +655,15 @@ export function useEditTitleBody(opts: {
     return sessionRef.current?.draftKey === draftKey;
   }
 
+  /** A host's app-made write into a field: no listeners run, and the field's
+   *  discard baseline moves with it, so the write alone never makes a close
+   *  ask. Never for the user's own text (an image upload, a generation). */
+  function writeUntouched(name: "title" | "body", value: string) {
+    form.setFieldValue(name, value, { dontRunListeners: true });
+    markedRef.current = { ...markedRef.current, [name]: value };
+    baseline.mark(markedRef.current);
+  }
+
   return {
     form,
     open,
@@ -634,6 +672,7 @@ export function useEditTitleBody(opts: {
     resumeEdit,
     ownsDraft,
     untouchedBaseline,
+    writeUntouched,
   };
 }
 
@@ -728,8 +767,11 @@ export const EditTitleBodyDialog = withForm({
     // this dialog is open. This dialog is shared with the ISSUE views, which
     // pass no `onGenerate` (they have no Generate) — the chord then falls
     // through untouched instead of being swallowed for nothing.
+    // A running save of this form already sent its text, which a generation
+    // would rewrite; the hosts' Generate buttons hold on the same signal.
+    const ownSaveRunning = useOwnEditSaveRunning(form);
     const generateChord = useGenerateChord({
-      enabled: !generating && !generateDisabled,
+      enabled: !generating && !generateDisabled && !ownSaveRunning,
       run: onGenerate,
     });
     const isSubmitting = useSelector(form.store, (s) => s.isSubmitting);
@@ -912,7 +954,15 @@ export const EditTitleBodyDialog = withForm({
                     : undefined
                 }
               >
-                {(field) => <field.TextField label="Title" id={titleId} />}
+                {(field) => (
+                  <field.TextField
+                    label="Title"
+                    id={titleId}
+                    // Read-only while this form's own save runs, which the
+                    // save's close or a resumable close would otherwise drop.
+                    readOnly={ownSaveRunning}
+                  />
+                )}
               </form.AppField>
               <form.AppField name="body">
                 {(field) => (
@@ -925,9 +975,10 @@ export const EditTitleBodyDialog = withForm({
                     mentions={mentions}
                     attachments={descAttachments}
                     hostedImages={hostedImages}
-                    // Locked while this session's own save carries images, whose
-                    // partial outcome re-seeds it. Text typed during a save without
-                    // images is dropped when it lands, as the title's always was.
+                    // Read-only while this form's own save runs, as the title;
+                    // locked outright while this session's own save carries
+                    // images, whose partial outcome re-seeds it.
+                    readOnly={ownSaveRunning}
                     disabled={
                       attachments
                         ? shownSave.own && attachments.posting > 0

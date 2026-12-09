@@ -117,16 +117,23 @@ function NewDraftHost({
   onCreate: (title: string, body: string) => Promise<boolean>;
 }) {
   const [open, setOpen] = useState(true);
+  // The panel's add-draft hold, which reads pending while its write runs.
+  const [pending, setPending] = useState(false);
   return (
     <NewDraftDialog
       projectTitle="Roadmap"
       noun="card"
       open={open}
-      pending={false}
+      pending={pending}
       onOpenChange={setOpen}
       onCreate={async (title, body) => {
-        // The panel closes the dialog on a landed write only.
-        if (await onCreate(title, body)) setOpen(false);
+        setPending(true);
+        try {
+          // The panel closes the dialog on a landed write only.
+          if (await onCreate(title, body)) setOpen(false);
+        } finally {
+          setPending(false);
+        }
       }}
     />
   );
@@ -243,6 +250,32 @@ describe("New draft", () => {
     await act(async () => settle(true));
     await waitFor(() => expect(dialogOf("Title")).toBeNull());
     expect(useConfirm.getState().request).toBeNull();
+  });
+
+  // Controls: drop `readOnly={pending}` from the Title field, then from the
+  // Notes MarkdownField; each first failure: that box holds the typed " more".
+  it("holds the title and notes read-only while its create runs", async () => {
+    const user = userEvent.setup();
+    const onCreate = vi.fn(() => new Promise<boolean>(() => undefined));
+    render(wrap(<NewDraftHost onCreate={onCreate} />));
+    const notes = () =>
+      within(dialogOf("Title") as HTMLElement).getByRole("textbox", {
+        name: "Notes",
+        hidden: true,
+      });
+    await user.type(field("Title"), "Spike idea");
+    await user.type(notes(), "Body");
+    await user.click(
+      within(dialogOf("Title") as HTMLElement).getByRole("button", {
+        name: /Add draft|Create/,
+        hidden: true,
+      }),
+    );
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    await user.type(field("Title"), " more");
+    expect(field("Title").value).toBe("Spike idea");
+    await user.type(notes(), " more");
+    expect(notes()).toHaveValue("Body");
   });
 });
 

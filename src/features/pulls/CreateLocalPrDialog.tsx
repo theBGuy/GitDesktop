@@ -48,6 +48,7 @@ import { useCreateLocalPr } from "@/lib/pulls/queries";
 import {
   consumeReviewNote,
   hasCachedReviewNote,
+  reviewNoteOptions,
 } from "@/lib/review-notes/queries";
 import { useAiEnabled } from "@/lib/settings/queries";
 import { originNoteFor } from "@/lib/stores/notifications";
@@ -169,6 +170,9 @@ export function CreateLocalPrDialog({
   // Set when this dialog's own draft failed to create while it was closed, so the
   // next open shows it again; that open consumes it.
   const failedWhileClosedRef = useRef(false);
+  // The draft generation whose PR was created: a reopen during its follow-up
+  // steps starts a fresh draft.
+  const createdGenRef = useRef<number | null>(null);
   // Render state for the picker's keep list: the pair the latest submit sent, a
   // failure while closed the next open has yet to see, and whether this open
   // holds that sent draft (an archived head or base stays listed only then).
@@ -197,7 +201,8 @@ export function CreateLocalPrDialog({
     },
     onSubmit: async ({ value }) => {
       const run = createHold.begin();
-      setSentPair({ repo: repoPath, head: value.head, base: value.base });
+      const pair = { repo: repoPath, head: value.head, base: value.base };
+      setSentPair(pair);
       // Decided before the first await, so a read landing or evicted mid-create
       // can't change whether the create consumes the head's note.
       const noteCached = hasCachedReviewNote(queryClient, repoPath, value.head);
@@ -215,6 +220,10 @@ export function CreateLocalPrDialog({
           head: value.head,
         });
         created = true;
+        createdGenRef.current = run.gen;
+        // The PR exists: no later open holds this pair as a kept draft's, as
+        // the seed keeps no created draft.
+        setSentPair((p) => (p === pair ? null : p));
         const notes = value.notes.trim();
         // Reviewer notes are an AI-only surface (the field renders only when AI
         // is enabled), so append + consume are gated on `aiEnabled` — Hide-AI
@@ -355,11 +364,13 @@ export function CreateLocalPrDialog({
   // keepDefaultValues: otherwise the per-render options sync clobbers the
   // seeded head/base back to empty (untouched form).
   const seedOnOpen = useEffectEvent(() => {
-    // A create still running in this repo keeps its draft with Create held, and
-    // one that failed while closed keeps it to retry; a request naming a head or
-    // base still replaces it, and another repo resets.
+    // A create still running in this repo keeps its draft with Create held
+    // until the PR exists, and one that failed while closed keeps it to retry;
+    // a request naming a head or base still replaces it, and another repo resets.
     const sameRepoInFlight =
-      createHold.isRunning() && draftRepoRef.current === repoPath;
+      createHold.isRunning() &&
+      draftRepoRef.current === repoPath &&
+      createdGenRef.current !== createHold.draft();
     const keptFailure =
       failedWhileClosedRef.current && draftRepoRef.current === repoPath;
     failedWhileClosedRef.current = false;
@@ -587,16 +598,28 @@ export function CreateLocalPrDialog({
   useLandStrandedFocus(titleId);
 
   const expand = useExpandableEditor(open);
-  // A close the next open keeps (a generation or this draft's create still
-  // running) loses nothing, so it never asks.
+  // Owned notes that differ from the head's cached deposit, emptied ones
+  // included: the deposit is what a reopen on that head seeds again, and the
+  // field's Clear empties it too.
+  const notesTyped = (notes: string, notesHead: string) => {
+    const deposit = notesHead
+      ? queryClient.getQueryData(
+          reviewNoteOptions(repoPath, notesHead).queryKey,
+        )
+      : undefined;
+    return notes.trim() !== (deposit?.body ?? "").trim();
+  };
+  // Only this mount's own create skips the prompt: its title, body and
+  // reviewer notes are read-only while it runs, and the next open keeps its
+  // draft until the PR exists.
   const guard = useDiscardGuard({
     open,
     isDirty: () => {
-      if (generating || createHold.isRunning()) return false;
+      if (createHold.isRunning()) return false;
       const v = form.state.values;
       return (
         baseline.changed({ title: v.title, body: v.body }) ||
-        (notesOwnedRef.current && v.notes.trim() !== "")
+        (notesOwnedRef.current && notesTyped(v.notes, v.head))
       );
     },
     prompt: { kind: "draft" },
@@ -753,6 +776,7 @@ export function CreateLocalPrDialog({
                   id={titleId}
                   label="Title"
                   placeholder="Summarize the change"
+                  readOnly={isSubmitting}
                 />
               )}
             </form.AppField>
@@ -762,6 +786,7 @@ export function CreateLocalPrDialog({
                   label="Description"
                   placeholder="Describe what changed and why"
                   rows={7}
+                  readOnly={isSubmitting}
                   longForm
                   expand={expand.editor}
                   actions={
@@ -826,6 +851,7 @@ export function CreateLocalPrDialog({
                     head={head || null}
                     field={field}
                     ownedRef={notesOwnedRef}
+                    readOnly={isSubmitting}
                   />
                 )}
               </form.AppField>

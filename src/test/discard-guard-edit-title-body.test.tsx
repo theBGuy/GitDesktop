@@ -299,6 +299,24 @@ describe("text an app write put in the form", () => {
     await pressEscape(user);
     await screen.findByRole("dialog", { name: "Discard your changes?" });
   });
+
+  // Control: drop the re-mark from `writeUntouched`; this close asks.
+  it("a host's writeUntouched closes without asking; a later edit asks", async () => {
+    const user = userEvent.setup();
+    mount();
+    await open();
+    act(() => handle.edit?.writeUntouched("body", "Stripped"));
+    expect(desc().value).toBe("Stripped");
+    await pressEscape(user);
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(promptDialog()).toBeNull();
+
+    await open();
+    act(() => handle.edit?.writeUntouched("body", "Stripped"));
+    await user.type(desc(), " more");
+    await pressEscape(user);
+    await screen.findByRole("dialog", { name: "Discard your changes?" });
+  });
 });
 
 type ImageSave = (
@@ -418,6 +436,23 @@ describe("a save still running", () => {
     await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
     await user.click(inDialog("button", "Cancel"));
     await screen.findByRole("dialog", { name: "Discard your changes?" });
+  });
+
+  // Control: drop `&& !ownSaveRunning` from the dialog's generate chord;
+  // first failure: the description reads "Drafted".
+  it("holds the text and Generate's chord while its own save runs", async () => {
+    const user = userEvent.setup();
+    const save = vi.fn<Save>(() => new Promise(() => undefined));
+    mount({ save, attach: true, generated: "Drafted" });
+    await open();
+    await user.type(titleBox(), " typed");
+    await user.click(saveButton());
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    act(() => titleBox().focus());
+    await user.keyboard("{Control>}g{/Control}");
+    expect(desc()).toHaveValue("Before");
+    await user.type(titleBox(), " more");
+    expect(titleBox().value).toBe("Seven typed");
   });
 
   it("honours a draft key that moved after the open", async () => {

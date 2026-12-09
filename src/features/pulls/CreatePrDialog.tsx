@@ -124,6 +124,7 @@ import {
 import {
   consumeReviewNote,
   hasCachedReviewNote,
+  reviewNoteOptions,
 } from "@/lib/review-notes/queries";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import {
@@ -462,14 +463,21 @@ export function CreatePrDialog({
   // Counts drafts, not opens: bumped only where the seed actually resets the
   // form, so a reopen that skips the seed keeps the number its submit captured.
   const seedGenRef = useRef(0);
+  // The live `open` for a submit's refusals, whose closure holds the submit-time one.
+  const openRef = useRef(open);
+  useLayoutEffect(() => {
+    openRef.current = open;
+  }, [open]);
+  // This mount's own submit, both mount-local: the draft generation whose PR
+  // the forge created (its follow-ups may still run), and a submit that ended
+  // without creating while the dialog was closed, which the next seed spends.
+  const createdGenRef = useRef<number | null>(null);
+  const endedSendRef = useRef(false);
   // The text the open seeded; a user close asks only when it changed.
   const baseline = useTextBaseline<"title" | "body">();
   // ReviewerNotesField's answer to whether the user owns the notes' value;
   // reset with the draft's notes.
   const notesOwnedRef = useRef(false);
-  // Mirrors the failed-create latch this mount set for its own draft: set with
-  // it, cleared wherever this mount spends it. A reopen keeps that draft.
-  const createFailedRef = useRef(false);
 
   const currentName = status.data?.branch?.name ?? null;
   // The picker's own list read (one shared query): the create catch asks it
@@ -555,6 +563,19 @@ export function CreatePrDialog({
       // write to GLOBAL state past an await asks this first.
       const stillHere = () => useUiStore.getState().repoPath === repoPath;
       const submitGen = seedGenRef.current;
+      // An end without a create can land with the dialog closed, a close this
+      // running submit kept silent: while the form still holds its draft, the
+      // next open of this repo keeps it.
+      const keepEndedSend = () => {
+        if (
+          !openRef.current &&
+          draftRepoRef.current === repoPath &&
+          form.state.values.head === value.head &&
+          seedGenRef.current === submitGen &&
+          createdGenRef.current !== submitGen
+        )
+          endedSendRef.current = true;
+      };
       // Decided before the first await, so a read landing or evicted mid-create
       // can't change whether the create consumes the head's note.
       const noteCached = hasCachedReviewNote(queryClient, repoPath, value.head);
@@ -572,7 +593,10 @@ export function CreatePrDialog({
         // retargets both observers, so the verdict below would describe the new
         // repo and the create would open there. Abort before the lane claim, so
         // an aborted submit owns nothing. Silent — the user navigated away.
-        if (useUiStore.getState().repoPath !== repoPath) return;
+        if (useUiStore.getState().repoPath !== repoPath) {
+          keepEndedSend();
+          return;
+        }
         // The head select stays live across the await and is a probe KEY axis, so
         // changing it retargets the observer and `recheck` then describes a head
         // this submit isn't creating. `form.state` is a live getter on the stable
@@ -595,14 +619,21 @@ export function CreatePrDialog({
               },
             },
           );
+          keepEndedSend();
           return;
         }
       }
       // Again below the duplicate re-check, which is an await the connection can
       // drop during; ahead of the lane claim, so a refusal owns nothing.
-      if (refuseWhileOffline()) return;
+      if (refuseWhileOffline()) {
+        keepEndedSend();
+        return;
+      }
       // The create pushes its head, which a running repository publish holds.
-      if (refuseWhilePublishing(queryClient, repoPath)) return;
+      if (refuseWhilePublishing(queryClient, repoPath)) {
+        keepEndedSend();
+        return;
+      }
       // Fire-time admission, claimed before the create's first await: the push
       // plus the forge call runs for minutes and the user can dismiss the dialog
       // the moment it starts, so a second attempt on the same head would queue
@@ -617,6 +648,7 @@ export function CreatePrDialog({
       });
       if (refusal) {
         toast.error(refusal);
+        keepEndedSend();
         return;
       }
       // Captured before any await, so the `finally` arms exactly this claim.
@@ -678,6 +710,8 @@ export function CreatePrDialog({
             settleAttachmentPost(ticket, { posted: false, failed: [] });
           throw e;
         }
+        // The PR exists: a reopen during the steps below starts a fresh draft.
+        createdGenRef.current = submitGen;
         const { url } = createdRef;
         // Null when the PR exists but its number couldn't be read: nothing below
         // may print, link, watch for or comment on PR 0.
@@ -854,6 +888,7 @@ export function CreatePrDialog({
           remoteNames: remotes.data,
         });
         if (outcome === "error") {
+          keepEndedSend();
           if (mayHaveLanded(guided)) {
             if (awayRepo) toastErrorWithNote(guided, `In ${awayRepo}`);
             else toastError(guided);
@@ -893,7 +928,6 @@ export function CreatePrDialog({
           const draftAlive =
             draftRepoRef.current === repoPath &&
             form.state.values.head === value.head;
-          if (draftAlive) createFailedRef.current = true;
           settlePrCreate(
             repoPath,
             value.head,
@@ -976,8 +1010,9 @@ export function CreatePrDialog({
   // can't name stays unchosen and focused, except a Base the parent fills.
   // keepDefaultValues: otherwise the per-render options sync clobbers the
   // seeded values back to empty on an untouched form.
-  const seedOnOpen = useEffectEvent(() => {
-    // The target as it is now; nothing refills Merge if it turns parent later.
+  // The pair an open seeds, from the opener's inputs as they are now; the
+  // target as it is now too, so nothing refills Merge if it turns parent later.
+  const seedPair = () => {
     const parentTarget =
       lensGate && (preset?.target ?? "upstream") === "upstream";
     const seeded = defaultPrPair({
@@ -987,35 +1022,60 @@ export function CreatePrDialog({
       defaultBranch: defaultBranch.data,
       parentTarget,
     });
+    return { parentTarget, seeded };
+  };
+  // The head a kept draft is keyed on: the form's, or while the form holds
+  // none, the head an open would seed.
+  const retainedHead = () => form.state.values.head || seedPair().seeded.head;
+  // This mount's own submit still running, before its lane claim too, until
+  // the forge created its PR.
+  const ownSendKeeps = () =>
+    form.state.isSubmitting && createdGenRef.current !== seedGenRef.current;
+  // Whether an open keeps the draft the form holds: the seed's skip, and the
+  // close-edge image discard, which predicts it for the images' lifetime. The
+  // discard guard never reads it: a kept draft that no send still carries is
+  // lost by a close, so that close asks. The seed passes its consuming reads;
+  // the close passes `generating` and `hasLastFailed`, which spend nothing.
+  //
+  // A generation still streaming (or settled while closed), this repo's own
+  // send (`ownSendKeeps`), one that ended without creating while closed, a
+  // create on the retained head in the background, or a failed create's latch
+  // (whichever mount set it) all keep. A `created` lane does not: the PR
+  // shipped. The lane arms read the retained head, not this open's default,
+  // and are gated on the draft being THIS repo's, or a head retained from the
+  // repo just left would read and spend this repo's same-named lane. The
+  // generation arm stays ungated: it owns its repo check, and a foreign open
+  // must reach it to retire the AI draft the seed is about to destroy. The
+  // `||` order is deliberate: a create in flight leaves the failed latch
+  // unspent for a later reopen.
+  const keepsDraft = (
+    generation: boolean,
+    failed: (repo: string, head: string) => boolean,
+    endedSend: boolean,
+  ) => {
+    if (generation) return true;
+    if (draftRepoRef.current !== repoPath) return false;
+    const retained = retainedHead();
+    return (
+      ownSendKeeps() ||
+      endedSend ||
+      prCreatePhase(repoPath, retained) === "creating" ||
+      failed(repoPath, retained)
+    );
+  };
+  const seedOnOpen = useEffectEvent(() => {
+    // Spent by this seed whatever it decides.
+    const endedSend = endedSendRef.current;
+    endedSendRef.current = false;
+    const { parentTarget, seeded } = seedPair();
     const h = seeded.head;
-    // What the form is holding, which is what the retire below is keyed on. On
-    // a fresh mount the form holds its defaults, so this is just `h`.
-    const retained = form.state.values.head || h;
-    const spendFailedLatch = (repo: string) => {
-      createFailedRef.current = false;
-      return consumeLastFailed(repo, retained);
-    };
-    // A generation still streaming — or one that settled while the dialog was
-    // closed — and a create still RUNNING in the background, or one that failed
-    // while closed, all leave everything the user typed in form state, and this
-    // reset would blank it on reopen. A lane in the `created` phase is the
-    // opposite case: the PR shipped, so the submitted draft must not come back.
-    // The draft's identity is the RETAINED form head, not this open's default:
-    // the user may have submitted a head that differs from the branch they are
-    // on now. The `||` short-circuit is deliberate — while a create is in flight
-    // the failed-create latch stays unconsumed, so a reopen after a later
-    // failure still preserves the draft. Both lane arms are gated on the draft
-    // being THIS repo's: keyed on a head retained from the repo the user just
-    // left, they would read this repo's lane and spend its latch whenever the
-    // two repos share a branch name. `shouldSkipSeed` stays ungated — it owns
-    // its own repo check, and a foreign open has to reach it to retire the AI
-    // draft this seed is about to destroy.
     if (seededRef.current) {
       if (
-        surface.shouldSkipSeed(generating) ||
-        (draftRepoRef.current === repoPath &&
-          (prCreatePhase(repoPath, retained) === "creating" ||
-            spendFailedLatch(repoPath)))
+        keepsDraft(
+          surface.shouldSkipSeed(generating),
+          consumeLastFailed,
+          endedSend,
+        )
       ) {
         // A kept draft still takes the opener's target and base, which its
         // label promised, as a fresh open seeds them; everything else stays the
@@ -1042,7 +1102,7 @@ export function CreatePrDialog({
     // Compare tab's mount keeps its own waiting latch, which holds while its
     // head differs from this one; on a shared head the two are one key and this
     // spends it, as they always have.
-    spendFailedLatch(draftRepoRef.current ?? repoPath);
+    consumeLastFailed(draftRepoRef.current ?? repoPath, retainedHead());
     seededRef.current = true;
     draftRepoRef.current = repoPath;
     seedGenRef.current += 1;
@@ -1095,28 +1155,24 @@ export function CreatePrDialog({
   });
   useSeedOnOpen(open, seedOnOpen);
 
-  // Whether the next open's seed keeps this draft: a generation running (it
-  // latches when it settles), a create in flight, or this mount's failed create
-  // whose latch the seed would find (same repo, same head as the seed reads).
-  // The one predicate behind the close-edge image discard and the discard guard.
-  const nextOpenKeepsDraft = () => {
-    if (generating || form.state.isSubmitting) return true;
-    const head = form.state.values.head;
-    if (
-      createFailedRef.current &&
-      draftRepoRef.current === repoPath &&
-      hasLastFailed(repoPath, head)
-    )
-      return true;
-    const repo = draftRepoRef.current ?? repoPath;
-    return head !== "" && prCreatePhase(repo, head) === "creating";
+  // Owned notes that differ from the head's cached deposit, emptied ones
+  // included: the deposit is what a reopen on that head seeds again, and the
+  // field's Clear empties it too.
+  const notesTyped = (notes: string, notesHead: string) => {
+    const deposit = notesHead
+      ? queryClient.getQueryData(
+          reviewNoteOptions(repoPath, notesHead).queryKey,
+        )
+      : undefined;
+    return notes.trim() !== (deposit?.body ?? "").trim();
   };
   // A close whose draft the next open's seed will reset ends its staged images
-  // now; a kept draft holds them. Edge only, so an `<Activity>` re-show's replay
-  // ends nothing.
+  // now; a kept draft holds them. Read at close time, spending no latch: a
+  // running generation stands in for the settled-while-closed latch it sets
+  // when it ends. Edge only, so an `<Activity>` re-show's replay ends nothing.
   const wasOpenRef = useRef(open);
   const endDiscardedAttachments = useEffectEvent(() => {
-    if (nextOpenKeepsDraft()) return;
+    if (keepsDraft(generating, hasLastFailed, false)) return;
     endDraftAttachments(attachDraftKey);
   });
   useEffect(() => {
@@ -1659,15 +1715,17 @@ export function CreatePrDialog({
   const generateHint = generateChord.hint;
 
   const expand = useExpandableEditor(open);
-  // A close the next open keeps loses nothing, so it never asks.
+  // Only this mount's own send skips the prompt: its title, body and reviewer
+  // notes are read-only while it runs, and the next open keeps its draft until
+  // the PR exists.
   const guard = useDiscardGuard({
     open,
     isDirty: () => {
-      if (nextOpenKeepsDraft()) return false;
+      if (form.state.isSubmitting) return false;
       const v = form.state.values;
       return (
         baseline.changed({ title: v.title, body: v.body }) ||
-        (notesOwnedRef.current && v.notes.trim() !== "")
+        (notesOwnedRef.current && notesTyped(v.notes, v.head))
       );
     },
     prompt: { kind: "draft" },
@@ -2101,6 +2159,7 @@ export function CreatePrDialog({
                     id={titleId}
                     label="Title"
                     placeholder="Summarize the change"
+                    readOnly={isSubmitting}
                   />
                 </div>
               )}
@@ -2113,6 +2172,7 @@ export function CreatePrDialog({
                   attachments={descAttachments}
                   hostedImages={descHostedImages}
                   rows={7}
+                  readOnly={isSubmitting}
                   longForm
                   expand={expand.editor}
                   textareaClassName="ph-no-capture"
@@ -2189,6 +2249,7 @@ export function CreatePrDialog({
                     field={field}
                     ownedRef={notesOwnedRef}
                     hostedImages={descHostedImages}
+                    readOnly={isSubmitting}
                   />
                 )}
               </form.AppField>

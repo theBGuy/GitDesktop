@@ -1,6 +1,6 @@
 import { SparkleIcon, XIcon } from "@phosphor-icons/react";
 import { useSelector } from "@tanstack/react-store";
-import { useEffectEvent, useRef } from "react";
+import { useEffectEvent, useLayoutEffect, useRef } from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -75,16 +75,27 @@ export function CreateLocalIssueDialog({
    *  never re-seeds, so this still reads the submit's repo and the settle's close
    *  is the right one. */
   const draftRepoRef = useRef(repoPath);
+  // The live `open` for the create's settle, whose closure holds the submit-time one.
+  const openRef = useRef(open);
+  useLayoutEffect(() => {
+    openRef.current = open;
+  }, [open]);
+  // Set when this dialog's own draft failed to create while it was closed, so the
+  // next open shows it again; that open consumes it.
+  const failedWhileClosedRef = useRef(false);
 
   const form = useAppForm({
     defaultValues: { title: "", body: "" },
     onSubmit: async ({ value }) => {
       const run = createHold.begin();
+      // Set once the issue exists: a throw after it is no failed create.
+      let created = false;
       try {
         const issue = await createIssue.mutateAsync({
           title: value.title.trim(),
           body: value.body,
         });
+        created = true;
         // The create can settle after a repo switch, and this dialog is retained
         // across one: the selection answers to the live repo, the close to the
         // draft's. The toast fires either way, naming where it came from.
@@ -100,6 +111,13 @@ export function CreateLocalIssueDialog({
           onOpenChange(false);
         if (stillHere) selectIssue({ kind: "local", id: issue.id });
       } catch (e) {
+        if (
+          !created &&
+          !openRef.current &&
+          draftRepoRef.current === repoPath &&
+          createHold.holds(run.gen)
+        )
+          failedWhileClosedRef.current = true;
         // The failure names its repo too, so one that landed away from the live
         // one isn't read as belonging to whatever is on screen.
         const originNote = originNoteFor(repoPath);
@@ -115,12 +133,11 @@ export function CreateLocalIssueDialog({
    *  puts a fresh draft behind the same path. */
   const createHold = useDraftCreateHold(form);
   const baseline = useTextBaseline<"title" | "body">();
-  // A close while the draft generates keeps it for the next open, so it loses
-  // nothing and never asks.
+  // A close during the create asks too: a reopen mid-create offers a fresh
+  // form, so a silent close would lose the text if the create then failed.
   const guard = useDiscardGuard({
     open,
     isDirty: () =>
-      !generating &&
       baseline.changed({
         title: form.state.values.title,
         body: form.state.values.body,
@@ -137,6 +154,11 @@ export function CreateLocalIssueDialog({
   // keepDefaultValues: otherwise the per-render options sync clobbers the
   // reset values back to empty on an untouched form.
   const seedOnOpen = useEffectEvent(() => {
+    // This repo's draft whose own create failed while closed is kept; another
+    // repo's draft resets. A reopen during the create takes a newer draft.
+    const ownSend =
+      failedWhileClosedRef.current && draftRepoRef.current === repoPath;
+    failedWhileClosedRef.current = false;
     draftRepoRef.current = repoPath;
     const key = initialDraft
       ? JSON.stringify([initialDraft.title, initialDraft.body])
@@ -148,7 +170,7 @@ export function CreateLocalIssueDialog({
     if (isNewRequest) {
       if (generating) cancel();
       void surface.consumeSkipSeed();
-    } else if (surface.shouldSkipSeed(generating)) {
+    } else if (surface.shouldSkipSeed(generating) || ownSend) {
       // A generation still streaming — or one that settled while the dialog was
       // closed — leaves the whole draft in form state, which this reset would
       // blank on reopen.
@@ -252,6 +274,7 @@ export function CreateLocalIssueDialog({
                 <field.TextField
                   label="Title"
                   placeholder="Summarize the issue"
+                  readOnly={isSubmitting}
                 />
               )}
             </form.AppField>
@@ -261,6 +284,7 @@ export function CreateLocalIssueDialog({
                   label="Description"
                   placeholder="Jot down rough notes, then draft with AI"
                   rows={8}
+                  readOnly={isSubmitting}
                   longForm
                   expand={expand.editor}
                   actions={

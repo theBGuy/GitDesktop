@@ -231,6 +231,9 @@ export function CreateIssueDialog({
   // Set when this dialog's own draft failed to create while it was closed, so the
   // next open shows it again; that open consumes it.
   const failedWhileClosedRef = useRef(false);
+  // The draft generation whose issue was created: a reopen during its
+  // follow-up steps starts a fresh draft.
+  const createdGenRef = useRef<number | null>(null);
 
   // The Projects row is GitHub-only and ORIGIN-only. `!isGitLab` would be the wrong
   // gate on both counts: Bitbucket mounts issue surfaces in some states and has no
@@ -347,6 +350,7 @@ export function CreateIssueDialog({
           else toastError(e);
           return;
         }
+        createdGenRef.current = run.gen;
         const { url } = created;
         // Null when the issue exists but its number couldn't be read: nothing below
         // may print, link or open issue 0.
@@ -517,13 +521,14 @@ export function CreateIssueDialog({
   // same path behind different content.
   const createHold = useDraftCreateHold(form);
   // A staged image counts through the reference its attach writes into the body.
-  // A close while the draft generates or its create runs keeps the draft (and its
-  // images, below) for the next open, so it loses nothing and never asks.
+  // Only this mount's own create skips the prompt: its title and body are
+  // read-only while it runs, and the next open keeps its draft until the issue
+  // exists.
   const baseline = useTextBaseline<"title" | "body">();
   const guard = useDiscardGuard({
     open,
     isDirty: () =>
-      !(generating || createHold.isRunning()) &&
+      !createHold.isRunning() &&
       baseline.changed({
         title: form.state.values.title,
         body: form.state.values.body,
@@ -540,10 +545,13 @@ export function CreateIssueDialog({
   // keepDefaultValues: otherwise the per-render options sync clobbers the
   // reset values back to empty on an untouched form.
   const seedOnOpen = useEffectEvent(() => {
-    // A create still running in this repo keeps its draft, so a failed create
-    // leaves it to retry; another repo's draft resets, or a retry would land there.
+    // A create still running in this repo keeps its draft until the issue
+    // exists, so a failed create leaves it to retry; another repo's draft
+    // resets, or a retry would land there.
     const sameRepoInFlight =
-      createHold.isRunning() && draftRepoRef.current === repoPath;
+      createHold.isRunning() &&
+      draftRepoRef.current === repoPath &&
+      createdGenRef.current !== createHold.draft();
     const keptFailure =
       failedWhileClosedRef.current && draftRepoRef.current === repoPath;
     failedWhileClosedRef.current = false;
@@ -923,6 +931,7 @@ export function CreateIssueDialog({
                   // focusable thing in the body — and the reorder would otherwise
                   // have opened the dialog with the Labels trigger focused.
                   autoFocus
+                  readOnly={isSubmitting}
                 />
               )}
             </form.AppField>
@@ -934,6 +943,7 @@ export function CreateIssueDialog({
                   attachments={descAttachments}
                   hostedImages={descHostedImages}
                   rows={8}
+                  readOnly={isSubmitting}
                   longForm
                   expand={expand.editor}
                   actions={

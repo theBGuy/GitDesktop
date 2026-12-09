@@ -891,6 +891,9 @@ export function JiraCommentItem({
   );
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  // The body the edit began from, so a refresh landing under an untouched
+  // editor doesn't make Cancel ask.
+  const [editBase, setEditBase] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const landing = useEditorCloseLanding(editing);
   function closeEditor() {
@@ -912,6 +915,7 @@ export function JiraCommentItem({
 
   function beginEdit() {
     setDraft(comment.bodyMd);
+    setEditBase(comment.bodyMd);
     setEditing(true);
   }
 
@@ -1010,7 +1014,7 @@ export function JiraCommentItem({
         <CommentEditor
           ariaLabel="Edit comment"
           value={draft}
-          original={comment.bodyMd}
+          original={editBase}
           onChange={setDraft}
           onSubmit={saveEdit}
           onCancel={closeEditor}

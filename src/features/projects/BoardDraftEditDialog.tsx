@@ -212,7 +212,11 @@ export function BoardDraftEditDialog({
               validators={{ onChange: ({ value }) => required(value) }}
             >
               {(field) => (
-                <field.TextField label="Title" placeholder="Name the note" />
+                <field.TextField
+                  label="Title"
+                  placeholder="Name the note"
+                  readOnly={pending}
+                />
               )}
             </form.AppField>
             <form.AppField name="body">
@@ -221,6 +225,7 @@ export function BoardDraftEditDialog({
                   label="Notes"
                   placeholder={NOTES_PLACEHOLDER[noun]}
                   rows={8}
+                  readOnly={pending}
                   longForm
                   expand={expand.editor}
                 />

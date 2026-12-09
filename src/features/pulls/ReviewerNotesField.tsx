@@ -2,9 +2,10 @@ import { CaretDownIcon, CaretRightIcon } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import type { MarkdownHostedImages } from "@/components/markdown/markdown-images";
 import { RelativeTime } from "@/components/relative-time";
-import { Button } from "@/components/ui/button";
+import { CREATE_PENDING_GENERATE_REASON } from "@/features/conversations/useAiStream";
 import {
   consumeReviewNote,
   reviewNoteOptions,
@@ -20,6 +21,7 @@ interface NotesField {
   MarkdownField: (props: {
     placeholder?: string;
     rows?: number;
+    readOnly?: boolean;
     textareaClassName?: string;
     hostedImages?: MarkdownHostedImages;
   }) => ReactNode;
@@ -49,6 +51,7 @@ export function ReviewerNotesField({
   field,
   hostedImages,
   ownedRef,
+  readOnly,
 }: {
   repoPath: string;
   /** The live head branch the PR merges — keys the note deposit lookup. */
@@ -63,6 +66,9 @@ export function ReviewerNotesField({
    *  deposit never seeds an owned field. The dialog owns the ref and resets it
    *  with the draft, so a remount over a kept draft keeps the answer. */
   ownedRef?: { current: boolean };
+  /** While the dialog's own create sends: the notes keep focus but edit
+   *  nothing, and Clear is held with a reason. */
+  readOnly?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const regionId = useId();
@@ -217,6 +223,7 @@ export function ReviewerNotesField({
             hostedImages={hostedImages}
             placeholder={PLACEHOLDER}
             rows={4}
+            readOnly={readOnly}
             textareaClassName="ph-no-capture max-h-48 min-h-20 resize-y font-mono"
           />
           {seededAt !== null && seededHead === head && (
@@ -231,9 +238,16 @@ export function ReviewerNotesField({
                   </>
                 )}
               </span>
-              <Button type="button" variant="ghost" size="xs" onClick={clear}>
+              <DisabledReasonButton
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={clear}
+                disabled={readOnly}
+                reason={readOnly ? CREATE_PENDING_GENERATE_REASON : null}
+              >
                 Clear
-              </Button>
+              </DisabledReasonButton>
             </div>
           )}
           <p className="text-muted-foreground">
