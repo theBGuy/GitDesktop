@@ -178,8 +178,9 @@ export interface FinishAndSurfaceOpts {
  * first: its own repo's, which shows the draft, or a FOREIGN repo's, because the
  * draft lives in the dialog's ONE shared form and the seed that runs for another
  * repo is the event that destroys it. The deliberate discards are the caller's
- * own: `consumeSkipSeed`, for an identity axis that moved on or a draft request
- * that outranks the waiting one.
+ * own: `consumeSkipSeed`, for a waiting draft with no live run, and `discard`,
+ * which also aborts a live run and swallows its settle (a confirmed discard is
+ * the one user close that cancels).
  * `shouldSkipSeed` is the seed guard rather than each caller's own
  * `generating ||`, because a run's own diff read is not abortable: a discarded
  * run can keep `generating` true until that read returns, and a reopen inside
@@ -189,10 +190,10 @@ export function useFinishAndSurface(
   repoPath: string,
   open: boolean,
   opts: FinishAndSurfaceOpts & {
-    /** This dialog's generation cancel — invoked when the repo changes. */
+    /** This dialog's generation cancel, invoked on a repo change and by `discard`. */
     cancel: () => void;
-    /** Whether a run is in flight, so the switch's own abort can be told from a
-     *  later genuine settle. */
+    /** Whether a run is in flight, so the abort of a repo change or `discard`
+     *  can be told from a later genuine settle. */
     generating: boolean;
     /** Closes the dialog. Called when the repo changes with it still open: the
      *  draft on screen belongs to the repo the user just left. */
@@ -213,6 +214,10 @@ export function useFinishAndSurface(
    *  for a caller that means to throw the waiting draft away — an identity axis
    *  that moved on, or an explicit draft request that outranks it. */
   consumeSkipSeed: () => boolean;
+  /** The caller threw the draft away (a confirmed discard, an identity axis that
+   *  moved on with a run live): abort the live run, swallow its settle (no latch,
+   *  no ready toast), and drop a waiting latch with its toast. */
+  discard: () => void;
 } {
   const repo = normPath(repoPath);
   // Effects, never render-time ref writes: React may discard and replay a
@@ -242,7 +247,11 @@ export function useFinishAndSurface(
   // The repo key a settled-unseen draft is waiting for; null = no draft waiting.
   const latchRepoRef = useRef<string | null>(null);
   const readyToastIdRef = useRef<string | number | null>(null);
-  const abortedBySwitchRef = useRef(false);
+  // Set while an aborted run's settle is still owed (a repo switch or `discard`).
+  // The abort's settle lands later, a microtask at best and seconds when the run
+  // is still in its context fetch; one flag for every arming point keeps a second
+  // abort before that settle idempotent.
+  const discardedRunRef = useRef(false);
 
   // The ready toast is the latch's public face: once the draft has been
   // delivered, destroyed, or drained, a surviving View would reopen onto a
@@ -256,12 +265,9 @@ export function useFinishAndSurface(
   useCancelOnIdentityChange(repo, () => {
     // The latch is deliberately NOT cleared here: navigation alone destroys no
     // draft, so a detour back still shows it. The foreign seed that DOES destroy
-    // it is what releases the latch.
-    // The abort's settle lands after this effect — a microtask later at best,
-    // seconds later when the run is still in its context fetch. Without this the
-    // discarded run would re-latch and the next repo's open would show its
-    // partial draft.
-    abortedBySwitchRef.current = opts.generating;
+    // it is what releases the latch. The flag keeps the aborted run from
+    // re-latching its partial draft for the next repo's open.
+    discardedRunRef.current = opts.generating;
     opts.cancel();
     // A dialog left open now targets the new repo while holding the old repo's
     // draft; closing hands the next open back to the seed.
@@ -270,8 +276,9 @@ export function useFinishAndSurface(
 
   return {
     noteRunSettled: (ok: boolean) => {
-      if (abortedBySwitchRef.current) {
-        abortedBySwitchRef.current = false;
+      // Ahead of the open check: a swallowed settle is swallowed open or closed.
+      if (discardedRunRef.current) {
+        discardedRunRef.current = false;
         return;
       }
       if (openRef.current) return;
@@ -307,7 +314,7 @@ export function useFinishAndSurface(
     shouldSkipSeed: (generating: boolean) => {
       // The latch stays unconsumed behind this short-circuit: a run that is
       // still ours will settle and latch, and that latch is for a later open.
-      if (generating && !abortedBySwitchRef.current) return true;
+      if (generating && !discardedRunRef.current) return true;
       // The REF, not the render closure: callers are effect events today, but a
       // long-lived closure would compare against a stale key.
       if (latchRepoRef.current !== repoRef.current) {
@@ -326,6 +333,12 @@ export function useFinishAndSurface(
       latchRepoRef.current = null;
       retireReadyToast();
       return had;
+    },
+    discard: () => {
+      discardedRunRef.current = opts.generating;
+      opts.cancel();
+      latchRepoRef.current = null;
+      retireReadyToast();
     },
   };
 }

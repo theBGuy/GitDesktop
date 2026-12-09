@@ -2,7 +2,6 @@ import { type KeyboardEvent, useState } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { MarkdownEditor } from "@/components/markdown-editor";
-import { Button } from "@/components/ui/button";
 import { useDiscardGuard } from "@/components/use-discard-guard";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import {
@@ -32,6 +31,9 @@ export const OFF_PATCH_REVIEW_REASON: Record<"line" | "range", string> = {
   range:
     "Some lines in this range aren't in the pull request's diff for this file.",
 };
+
+/** Why the composer's controls hold while its own add runs. */
+export const ADD_PENDING_REASON = "Adding your comment…";
 
 export interface ReviewComposerProps {
   repoPath: string;
@@ -107,7 +109,7 @@ export function ReviewComposer({
   // Cancel and Escape ask before dropping typed text. Escape asks mid-add too,
   // since the add can still fail and hand the text back; Cancel waits for the
   // add. Every close forgets the kept draft first, so a row rebuild in the same
-  // commit can't hand it back.
+  // commit can't hand it back, and clears the text, so a failed add can't.
   const guard = useDiscardGuard({
     open: true,
     isDirty: () => body.trim() !== "",
@@ -115,6 +117,7 @@ export function ReviewComposer({
     onOpenChange: (next) => {
       if (next) return;
       forget();
+      setBody("");
       onClose();
     },
   });
@@ -193,6 +196,8 @@ export function ReviewComposer({
   // read like the submits' wait; only held rows ask to close the editor.
   const suggestionReason = (() => {
     switch (true) {
+      case pending:
+        return ADD_PENDING_REASON;
       case rowsHeld:
         return DIFF_ROWS_HELD_REASON;
       case rowsBehind:
@@ -294,6 +299,8 @@ export function ReviewComposer({
     heldReason ??
     offPatchReason ??
     (!body.trim() ? "Write a comment first" : null);
+  // The add settles by itself, so its wait outranks every other hold.
+  const submitReason = pending ? ADD_PENDING_REASON : blockedReason;
 
   return (
     <div className="space-y-2">
@@ -308,7 +315,7 @@ export function ReviewComposer({
           // Held rows, or rows a deferred render has not caught up yet, draw
           // an earlier text than `fileSection`, which the suggestion would
           // prefill from.
-          disabled={!canSuggest || rowsHeld || rowsBehind}
+          disabled={!canSuggest || rowsHeld || rowsBehind || pending}
           reason={suggestionReason}
           onClick={insertSuggestion}
         >
@@ -341,7 +348,7 @@ export function ReviewComposer({
             variant="outline"
             size="sm"
             disabled={blockedReason !== null || pending}
-            reason={blockedReason}
+            reason={submitReason}
             title={draftCount > 0 ? undefined : SUBMIT_HINT}
             onClick={addSingleComment}
           >
@@ -352,20 +359,21 @@ export function ReviewComposer({
           variant={canCreateThread ? "secondary" : "outline"}
           size="sm"
           disabled={blockedReason !== null || pending}
-          reason={blockedReason}
+          reason={submitReason}
           title={draftCount > 0 ? SUBMIT_HINT : undefined}
           onClick={addToReview}
         >
           {addToReviewLabel}
         </DisabledReasonButton>
-        <Button
+        <DisabledReasonButton
           variant="ghost"
           size="sm"
           disabled={pending}
+          reason={ADD_PENDING_REASON}
           onClick={guard.requestClose}
         >
           Cancel
-        </Button>
+        </DisabledReasonButton>
       </div>
     </div>
   );

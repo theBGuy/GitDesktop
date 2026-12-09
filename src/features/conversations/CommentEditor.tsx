@@ -1,17 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import type { MarkdownHostedImages } from "@/components/markdown/markdown";
 import {
   MarkdownEditor,
   type MarkdownEditorHandle,
 } from "@/components/markdown-editor";
-import { Button } from "@/components/ui/button";
 import { useDiscardGuard } from "@/components/use-discard-guard";
 import { focusIsLost } from "@/lib/focus-lost";
 import { eventToBinding, SUBMIT_HINT } from "@/lib/hotkeys/binding";
-import {
-  ARIA_DISABLED_CLASS,
-  heldButtonRender,
-} from "@/lib/use-disabled-reason";
+import { COMMENT_EDIT_PENDING_REASON } from "@/lib/offline-writes";
 import type { MentionSource } from "./useMentionCandidates";
 
 /**
@@ -33,6 +30,7 @@ export function CommentEditor({
   onCancel,
   canSubmit,
   pending,
+  pendingReason = COMMENT_EDIT_PENDING_REASON,
   ariaLabel,
   textareaClassName,
   mentions,
@@ -55,6 +53,9 @@ export function CommentEditor({
   /** A save is in flight: freezes the editor and both buttons, which stay
    *  focusable. */
   pending?: boolean;
+  /** Save's and Cancel's hold reason while `pending`; a host whose save can
+   *  park offline passes its queued wording. */
+  pendingReason?: string;
   ariaLabel?: string;
   textareaClassName?: string;
   /** Opt in to `@`/`#`/`!` autocomplete — only surfaces whose forge autolinks the
@@ -150,30 +151,27 @@ export function CommentEditor({
         hostedImages={hostedImages}
       />
       <div className="flex items-center gap-2">
-        <Button
+        <DisabledReasonButton
           ref={saveRef}
           size="xs"
           variant="outline"
           disabled={!canSubmit || pending}
-          focusableWhenDisabled={!!pending}
-          render={heldButtonRender(!!pending)}
-          className={ARIA_DISABLED_CLASS}
+          // An unsavable draft alone stays a native disable: no write runs.
+          reason={pending ? pendingReason : null}
           onClick={submit}
           title={SUBMIT_HINT}
         >
           Save
-        </Button>
-        <Button
+        </DisabledReasonButton>
+        <DisabledReasonButton
           size="xs"
           variant="ghost"
           disabled={pending}
-          focusableWhenDisabled={!!pending}
-          render={heldButtonRender(!!pending)}
-          className={ARIA_DISABLED_CLASS}
+          reason={pendingReason}
           onClick={guard.requestClose}
         >
           Cancel
-        </Button>
+        </DisabledReasonButton>
       </div>
     </div>
   );

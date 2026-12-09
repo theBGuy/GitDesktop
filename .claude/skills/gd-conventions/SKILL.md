@@ -484,7 +484,11 @@ chords).
   focused-row concept (Edit history's reword buttons) carry no chord.
 - A generator dialog that stays mounted across its own close rides
   `useFinishAndSurface` (`src/features/conversations/useAiStream.ts`) — closing
-  never cancels the run; a settle while closed latches skip-seed (the reopen
+  never cancels the run, except a confirmed discard: a dialog that also adopts
+  `useDiscardGuard` passes `onDiscard` and calls `surface.discard()` there
+  (aborts the run, swallows its settle, drops the latch), and the next seed
+  keeps nothing (`scripts/discard-guard-adopters.test.mjs` pins the pair); a
+  settle while closed latches skip-seed (the reopen
   shows the whole draft) and toasts it with a "View" reopen. The
   `generator-dialog-finish-and-surface` guard in `pnpm run checks` is the
   ratchet; the deliberate abort-on-close surfaces (the PR edit dialogs, branch /

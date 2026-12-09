@@ -59,8 +59,9 @@ export function CreateLocalIssueDialog({
   const repoName = useUiStore((s) => s.repoName) ?? "";
   const aiEnabled = useAiEnabled();
   const { generate, cancel, generating } = useGenerateIssueDraft(repoPath);
-  // Closing mid-generation never cancels the run: it finishes into the retained
-  // form state, and this surfaces the result while the dialog is away.
+  // Closing mid-generation never cancels the run (a confirmed discard does):
+  // it finishes into the retained form state, and this surfaces the result
+  // while the dialog is away.
   const surface = useFinishAndSurface(repoPath, open, {
     cancel,
     generating,
@@ -81,8 +82,12 @@ export function CreateLocalIssueDialog({
     openRef.current = open;
   }, [open]);
   // Set when this dialog's own draft failed to create while it was closed, so the
-  // next open shows it again; that open consumes it.
+  // next open shows it again (unless a confirmed discard came first, mid-create
+  // included); that open consumes it.
   const failedWhileClosedRef = useRef(false);
+  // Set by a confirmed discard, spent by the next seed: that seed resets the
+  // form whatever keep arm is armed by then.
+  const discardedRef = useRef(false);
 
   const form = useAppForm({
     defaultValues: { title: "", body: "" },
@@ -144,6 +149,10 @@ export function CreateLocalIssueDialog({
       }),
     prompt: DISCARD_PROMPT,
     onOpenChange,
+    onDiscard: () => {
+      discardedRef.current = true;
+      surface.discard();
+    },
   });
 
   // Live title/body drive the AI drafter's input and its enabled state.
@@ -159,6 +168,8 @@ export function CreateLocalIssueDialog({
     const ownSend =
       failedWhileClosedRef.current && draftRepoRef.current === repoPath;
     failedWhileClosedRef.current = false;
+    const discarded = discardedRef.current;
+    discardedRef.current = false;
     draftRepoRef.current = repoPath;
     const key = initialDraft
       ? JSON.stringify([initialDraft.title, initialDraft.body])
@@ -169,6 +180,9 @@ export function CreateLocalIssueDialog({
     const isNewRequest = key !== null && key !== seededDraftRef.current;
     if (isNewRequest) {
       if (generating) cancel();
+      void surface.consumeSkipSeed();
+    } else if (discarded) {
+      // A latch armed since the discard goes with the draft it threw away.
       void surface.consumeSkipSeed();
     } else if (surface.shouldSkipSeed(generating) || ownSend) {
       // A generation still streaming — or one that settled while the dialog was

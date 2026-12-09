@@ -111,10 +111,11 @@ export function CreateLocalPrDialog({
   const createPr = useCreateLocalPr(repoPath);
   const { generate, cancel, generating } = useGeneratePrDescription(repoPath);
   const aiEnabled = useAiEnabled();
-  // Closing mid-generation never cancels the run: it finishes into the retained
-  // form state, and this surfaces the result while the dialog is away. The host's
-  // onOpenChange only ever CLOSES, so the reopen goes through the store action —
-  // seedless, since the skip-seed latch keeps the retained draft.
+  // Closing mid-generation never cancels the run (a confirmed discard does):
+  // it finishes into the retained form state, and this surfaces the result
+  // while the dialog is away. The host's onOpenChange only ever CLOSES, so the
+  // reopen goes through the store action — seedless, since the skip-seed latch
+  // keeps the retained draft.
   const surface = useFinishAndSurface(repoPath, open, {
     cancel,
     generating,
@@ -168,8 +169,12 @@ export function CreateLocalPrDialog({
   const attachBasePicker = (node: HTMLDivElement | null) =>
     attachPicker("base", node);
   // Set when this dialog's own draft failed to create while it was closed, so the
-  // next open shows it again; that open consumes it.
+  // next open shows it again (unless a confirmed discard came first); that open
+  // consumes it.
   const failedWhileClosedRef = useRef(false);
+  // Set by a confirmed discard, spent by the next seed: that seed resets the
+  // form whatever keep arm is armed by then.
+  const discardedRef = useRef(false);
   // The draft generation whose PR was created: a reopen during its follow-up
   // steps starts a fresh draft.
   const createdGenRef = useRef<number | null>(null);
@@ -220,7 +225,12 @@ export function CreateLocalPrDialog({
           head: value.head,
         });
         created = true;
-        createdGenRef.current = run.gen;
+        // Only ever forward: an older create settling after a newer one keeps the
+        // newer draft marked created.
+        createdGenRef.current = Math.max(
+          createdGenRef.current ?? run.gen,
+          run.gen,
+        );
         // The PR exists: no later open holds this pair as a kept draft's, as
         // the seed keeps no created draft.
         setSentPair((p) => (p === pair ? null : p));
@@ -374,13 +384,19 @@ export function CreateLocalPrDialog({
     const keptFailure =
       failedWhileClosedRef.current && draftRepoRef.current === repoPath;
     failedWhileClosedRef.current = false;
+    const discarded = discardedRef.current;
+    discardedRef.current = false;
     draftRepoRef.current = repoPath;
     const isNewRequest = defaultHead !== undefined || defaultBase !== undefined;
     // A generation still streaming — or one that settled while the dialog was
     // closed — leaves the whole draft in form state, which this reset would blank
-    // on reopen.
-    if (surface.shouldSkipSeed(generating)) return;
-    if ((sameRepoInFlight || keptFailure) && !isNewRequest) return;
+    // on reopen. After a discard a latch armed since goes with the draft.
+    if (discarded) surface.consumeSkipSeed();
+    else if (
+      surface.shouldSkipSeed(generating) ||
+      ((sameRepoInFlight || keptFailure) && !isNewRequest)
+    )
+      return;
     createHold.nextDraft();
     notesOwnedRef.current = false;
     // Reset the linked-issue chips (and their dismissed/probed refs) to empty —
@@ -624,6 +640,11 @@ export function CreateLocalPrDialog({
     },
     prompt: { kind: "draft" },
     onOpenChange,
+    onDiscard: () => {
+      if (createHold.isRunning()) return;
+      discardedRef.current = true;
+      surface.discard();
+    },
   });
   return (
     <Dialog open={open} onOpenChange={guard.onOpenChange}>

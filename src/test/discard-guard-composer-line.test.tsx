@@ -321,7 +321,7 @@ describe("the review line composer", () => {
     await user.keyboard(" more");
     expect(editor().value).toBe("kept");
     const bold = screen.getByRole("button", { name: /^Bold/ });
-    expect(bold).toBeDisabled();
+    expect(bold).toHaveAttribute("aria-disabled", "true");
     await user.click(bold);
     expect(editor().value).toBe("kept");
     expect(document.activeElement).toBe(editor());

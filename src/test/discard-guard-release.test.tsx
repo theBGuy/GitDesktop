@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
+import { toast } from "sonner";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { CreateReleaseDialog } from "@/features/tags/CreateReleaseDialog";
@@ -54,13 +55,18 @@ vi.mock("sonner", async (importOriginal) => ({
     error: vi.fn(),
     info: vi.fn(),
     warning: vi.fn(),
+    dismiss: vi.fn(),
   }),
 }));
 
 const REPO = "C:/repo";
 const realAsk = useConfirm.getState().ask;
 
-const control = { rerender: () => undefined as void };
+const control = {
+  rerender: () => undefined as void,
+  /** A host-side close, which never asks. */
+  close: () => undefined as void,
+};
 /** The tag the host opens the dialog for, moved by a case and re-rendered. */
 const hostState = { tag: "v1.0.0" };
 
@@ -68,6 +74,7 @@ function Host() {
   const [open, setOpen] = useState(true);
   const [, setTick] = useState(0);
   control.rerender = () => setTick((n) => n + 1);
+  control.close = () => setOpen(false);
   return (
     <>
       <button type="button" onClick={() => setOpen(true)}>
@@ -105,6 +112,8 @@ beforeEach(() => {
   gen.generating = false;
   gen.generate.mockReset();
   gen.cancel.mockReset();
+  vi.mocked(toast.success).mockClear();
+  vi.mocked(toast.error).mockClear();
 });
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
@@ -308,16 +317,15 @@ describe("its own create", () => {
     expect(titleBox().value).toBe("First stable");
   });
 
-  // Control: drop the tag half of the seed's kept failure; first failure: the
-  // reopened title reads "First stable".
-  it("a create that fails while closed keeps its draft for that tag only", async () => {
+  // A create on a deferred, submitted with "First stable" typed; returns its
+  // rejection.
+  async function startFailingCreate(user: User) {
     let reject: (e: unknown) => void = () => undefined;
     vi.mocked(forgeReleaseCreate).mockReturnValueOnce(
       new Promise((_res, rej) => {
         reject = rej;
       }),
     );
-    const user = userEvent.setup();
     mount();
     await user.type(titleBox(), "First stable");
     const submit = (dialog() as HTMLElement).querySelector<HTMLButtonElement>(
@@ -326,6 +334,34 @@ describe("its own create", () => {
     if (submit === null) throw new Error("no submit");
     await user.click(submit);
     await waitFor(() => expect(forgeReleaseCreate).toHaveBeenCalled());
+    return (e: unknown) => reject(e);
+  }
+
+  async function reopen(user: User) {
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+  }
+
+  // Control: drop the tag half of the seed's kept failure; first failure: the
+  // reopened title reads "First stable".
+  it("a create that fails while closed keeps its draft for that tag only", async () => {
+    const user = userEvent.setup();
+    const reject = await startFailingCreate(user);
+    act(() => control.close());
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(promptDialog()).toBeNull();
+    await act(async () => reject(new Error("tag exists")));
+    hostState.tag = "v2.0.0";
+    act(() => control.rerender());
+    await reopen(user);
+    expect(titleBox().value).toBe("");
+  });
+
+  // Control: read the seed's discarded marker as false; first failure: the
+  // reopened title reads "First stable".
+  it("a Discard draft during it stays discarded when that create then fails", async () => {
+    const user = userEvent.setup();
+    const reject = await startFailingCreate(user);
     await pressEscape(user);
     await user.click(
       within(
@@ -334,11 +370,253 @@ describe("its own create", () => {
     );
     await waitFor(() => expect(dialog()).toBeNull());
     await act(async () => reject(new Error("tag exists")));
-    hostState.tag = "v2.0.0";
-    act(() => control.rerender());
+    expect(toast.error).toHaveBeenCalled();
+    await reopen(user);
+    expect(titleBox().value).toBe("");
+  });
+
+  // Control: drop the catch's `failedWhileClosedRef.current = { tag: submitTag }`;
+  // first failure: the reopened title is empty.
+  it("a close that didn't ask during it keeps the draft when that create fails", async () => {
+    const user = userEvent.setup();
+    const reject = await startFailingCreate(user);
+    act(() => control.close());
+    await waitFor(() => expect(dialog()).toBeNull());
+    await act(async () => reject(new Error("tag exists")));
+    expect(toast.error).toHaveBeenCalled();
+    await reopen(user);
+    expect(titleBox().value).toBe("First stable");
+  });
+});
+
+// The mocked AI drafter, its run held on a deferred: it resolves the run's
+// inputs (so its range is the form's), writes partial notes, and settles when
+// the case says.
+function heldAiRun(partial: string) {
+  const run = { finish: (_final: string | null) => undefined as void };
+  gen.generate.mockImplementationOnce(
+    async (opts: {
+      inputs: (wait: ReturnType<typeof startInputWait>["wait"]) => unknown;
+      onResult: (body: string) => void;
+    }) => {
+      const ended = new AbortController();
+      ended.abort();
+      await opts.inputs(startInputWait(ended.signal).wait);
+      opts.onResult(partial);
+      return new Promise<string | null>((resolve) => {
+        run.finish = resolve;
+      });
+    },
+  );
+  return run;
+}
+
+const notesBox = () =>
+  within(dialog() as HTMLElement).getByRole("textbox", {
+    name: "Release notes",
+    hidden: true,
+  });
+
+async function startAiRun(user: User, partial: string) {
+  const run = heldAiRun(partial);
+  const calls = gen.generate.mock.calls.length;
+  await pickGenerator(user, "Summarize with AI");
+  await waitFor(() => expect(gen.generate).toHaveBeenCalledTimes(calls + 1));
+  await act(async () => undefined);
+  gen.generating = true;
+  act(() => control.rerender());
+  return run;
+}
+
+async function settleAiRun(
+  run: { finish: (f: string | null) => void },
+  final: string | null,
+) {
+  gen.generating = false;
+  await act(async () => run.finish(final));
+  act(() => control.rerender());
+}
+
+async function discardDraft(user: User) {
+  await pressEscape(user);
+  await user.click(
+    within(
+      await screen.findByRole("dialog", { name: "Discard this draft?" }),
+    ).getByRole("button", { name: "Discard draft" }),
+  );
+  await waitFor(() => expect(dialog()).toBeNull());
+}
+
+const readyToasts = () =>
+  vi
+    .mocked(toast.success)
+    .mock.calls.filter(([title]) => title === "Release notes ready");
+
+describe("Discard draft during a generation", () => {
+  // Control: drop `discardedRunRef.current = opts.generating;` from the hook's
+  // `discard`; first failure: the "Release notes ready" toast fired.
+  it("AI notes: cancels the run, whose settle while closed toasts nothing", async () => {
+    const user = userEvent.setup();
+    mount();
+    const run = await startAiRun(user, "Drafted notes");
+    await discardDraft(user);
+    expect(gen.cancel).toHaveBeenCalledTimes(1);
+    await settleAiRun(run, "Drafted notes");
+    expect(readyToasts()).toEqual([]);
+    expect(toast.error).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(notesBox()).toHaveValue("");
+    expect(titleBox().value).toBe("");
+  });
+
+  // Control: read the seed's discarded marker as false AND drop the hook
+  // `discard`'s flag arming; first failure: the reopened notes read "Drafted
+  // notes".
+  it("AI notes: a reopen while the run still reports generating reseeds", async () => {
+    const user = userEvent.setup();
+    mount();
+    const run = await startAiRun(user, "Drafted notes");
+    await discardDraft(user);
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(notesBox()).toHaveValue("");
+    await settleAiRun(run, "Drafted notes");
+    expect(notesBox()).toHaveValue("");
+    expect(readyToasts()).toEqual([]);
+  });
+
+  // A Discard before the drafter reports generating arms no swallow, so the
+  // settle latches and toasts. Control: drop the seed's `consumeSkipSeed()`
+  // on a discarded reopen; first failure: the ready toast is never dismissed.
+  it("AI notes: a settle the Discard couldn't swallow is drained by the reopen", async () => {
+    const user = userEvent.setup();
+    mount();
+    const run = heldAiRun("Drafted notes");
+    await pickGenerator(user, "Summarize with AI");
+    await waitFor(() => expect(gen.generate).toHaveBeenCalledTimes(1));
+    await act(async () => undefined);
+    await discardDraft(user);
+    vi.mocked(toast.success).mockReturnValueOnce("ready-1");
+    await settleAiRun(run, "Drafted notes");
+    expect(readyToasts()).toHaveLength(1);
+    const dismissed = vi.mocked(toast.dismiss).mock.calls.length;
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(notesBox()).toHaveValue("");
+    expect(vi.mocked(toast.dismiss).mock.calls.slice(dismissed)).toEqual([
+      ["ready-1"],
+    ]);
+    // A drained latch skips no later seed: a host close over typed text
+    // reopens fresh.
+    await user.type(titleBox(), "Typed after");
+    act(() => control.close());
+    await waitFor(() => expect(dialog()).toBeNull());
     await user.click(screen.getByRole("button", { name: "Reopen" }));
     await waitFor(() => expect(dialog()).not.toBeNull());
     expect(titleBox().value).toBe("");
+  });
+
+  // Holds the From GitHub fetch on a deferred; returns its answer.
+  async function startGithubRun(user: User) {
+    let answer: (notes: GeneratedNotes) => void = () => undefined;
+    vi.mocked(ghReleaseGenerateNotes).mockReturnValueOnce(
+      new Promise<GeneratedNotes>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    await user.type(titleBox(), "Typed while fetching");
+    await pickGenerator(user, "From GitHub (commits & PRs)");
+    await waitFor(() =>
+      expect(ghReleaseGenerateNotes).toHaveBeenCalledTimes(1),
+    );
+    return (notes: GeneratedNotes) => answer(notes);
+  }
+
+  // Control: drop `ghRunIdentityRef.current = null;` from `onDiscard`; first
+  // failure: the notes read "GitHub notes".
+  it("From GitHub: an answer after the reopen leaves the fresh form alone", async () => {
+    const user = userEvent.setup();
+    mount();
+    const answer = await startGithubRun(user);
+    await discardDraft(user);
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(titleBox().value).toBe("");
+    await act(async () =>
+      answer({ name: "GitHub name", body: "GitHub notes" }),
+    );
+    expect(notesBox()).toHaveValue("");
+    expect(titleBox().value).toBe("");
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  // Control: drop `ghRunIdentityRef.current = null;` from `onDiscard`; first
+  // failure: the "Release notes ready" toast fired.
+  it("From GitHub: an answer while closed is dropped, and each later open reseeds", async () => {
+    const user = userEvent.setup();
+    mount();
+    const answer = await startGithubRun(user);
+    await discardDraft(user);
+    await act(async () =>
+      answer({ name: "GitHub name", body: "GitHub notes" }),
+    );
+    expect(readyToasts()).toEqual([]);
+    expect(toast.error).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(notesBox()).toHaveValue("");
+    expect(titleBox().value).toBe("");
+    await pressEscape(user);
+    await waitFor(() => expect(dialog()).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(notesBox()).toHaveValue("");
+  });
+});
+
+describe("a tag switch during a generation", () => {
+  // Control: replace the tag-switch handler's `surface.discard()` with
+  // `aiNotes.cancel()`; first failure: the "Release notes ready" toast fired.
+  it("cancels the run, whose settle toasts nothing and holds no seed off", async () => {
+    const user = userEvent.setup();
+    mount();
+    const run = await startAiRun(user, "Drafted notes");
+    hostState.tag = "v2.0.0";
+    act(() => control.rerender());
+    expect(gen.cancel).toHaveBeenCalledTimes(1);
+    act(() => control.close());
+    await waitFor(() => expect(dialog()).toBeNull());
+    await settleAiRun(run, "Drafted notes");
+    expect(readyToasts()).toEqual([]);
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(notesBox()).toHaveValue("");
+  });
+
+  // Control: put back the second swallow flag (the tag-switch handler arming
+  // `tagSwitchAbortRef` and the settle returning on it before
+  // `noteRunSettled`); first failure: the second run's notes are gone on reopen.
+  it("after a Discard draft, leaves no swallow armed for the next run", async () => {
+    const user = userEvent.setup();
+    mount();
+    const first = await startAiRun(user, "Drafted notes");
+    await discardDraft(user);
+    hostState.tag = "v2.0.0";
+    act(() => control.rerender());
+    await settleAiRun(first, "Drafted notes");
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(notesBox()).toHaveValue("");
+    const second = await startAiRun(user, "Second notes");
+    act(() => control.close());
+    await waitFor(() => expect(dialog()).toBeNull());
+    await settleAiRun(second, "Second notes");
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(notesBox()).toHaveValue("Second notes");
+    expect(readyToasts()).toHaveLength(1);
   });
 });
 

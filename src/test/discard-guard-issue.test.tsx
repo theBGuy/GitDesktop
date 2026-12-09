@@ -1,6 +1,6 @@
 // Create issue: a user close of changed text (a staged image's reference
-// included) asks before discarding it; a close the next open would undo (a
-// draft generating, a create in flight) does not.
+// included) asks before discarding it; only the dialog's own send skips the
+// prompt, and a confirmed discard keeps nothing for the next open.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -12,6 +12,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
+import { toast } from "sonner";
 import {
   afterAll,
   afterEach,
@@ -62,11 +63,12 @@ vi.mock("@/lib/attachments/api", () => ({
 const gen = vi.hoisted(() => ({
   generating: false,
   generate: vi.fn(),
+  cancel: vi.fn(),
 }));
 vi.mock("@/features/issues/useGenerateIssueDraft", () => ({
   useGenerateIssueDraft: () => ({
     generate: gen.generate,
-    cancel: vi.fn(),
+    cancel: gen.cancel,
     generating: gen.generating,
   }),
 }));
@@ -377,5 +379,128 @@ describe("a kept draft", () => {
     await act(async () => reject(new Error("offline")));
     await pressEscape(user);
     await screen.findByRole("dialog", { name: "Discard this draft?" });
+  });
+});
+
+describe("Discard draft during a generation", () => {
+  // Holds the drafter's run after it wrote a draft; settles when told.
+  function heldRun() {
+    const run = { finish: (_ok: boolean) => undefined as void };
+    gen.generate.mockImplementationOnce(
+      async (args: {
+        onResult: (d: { title: string; body: string }) => void;
+      }) => {
+        args.onResult({ title: "Drafted title", body: "Drafted body" });
+        return new Promise<boolean>((resolve) => {
+          run.finish = resolve;
+        });
+      },
+    );
+    return run;
+  }
+
+  async function startRun(user: User, beforeRun?: () => Promise<void>) {
+    const run = heldRun();
+    // No opener draft: its new-request arm would reset the reopen by itself.
+    mount();
+    await user.type(titleBox(), "Typed");
+    await beforeRun?.();
+    await user.click(
+      within(dialog() as HTMLElement).getByRole("button", {
+        name: "Draft with AI",
+        hidden: true,
+      }),
+    );
+    await waitFor(() => expect(gen.generate).toHaveBeenCalled());
+    gen.generating = true;
+    act(() => control.rerender());
+    return run;
+  }
+
+  async function settleRun(run: { finish: (ok: boolean) => void }) {
+    gen.generating = false;
+    await act(async () => run.finish(true));
+    act(() => control.rerender());
+  }
+
+  const readyToasts = () =>
+    vi
+      .mocked(toast.success)
+      .mock.calls.filter(([title]) => title === "Issue draft ready");
+
+  // Control: drop both the flag arming and `opts.cancel()` from the hook's
+  // `discard`; first failure: `cancel` was called 0 times.
+  it("cancels the run, whose settle while closed toasts nothing; the reopen is fresh", async () => {
+    const user = userEvent.setup();
+    vi.mocked(toast.success).mockClear();
+    vi.mocked(toast.error).mockClear();
+    gen.cancel.mockClear();
+    const run = await startRun(user);
+    await pressEscape(user);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(gen.cancel).toHaveBeenCalledTimes(1);
+    await settleRun(run);
+    expect(readyToasts()).toEqual([]);
+    expect(toast.error).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(titleBox().value).toBe("");
+  });
+
+  // Control: read the seed's discarded marker as false AND drop the hook
+  // `discard`'s flag arming; first failure: the reopened box reads "Drafted title"
+  // or "Typed".
+  it("a reopen while the run still reports generating reseeds", async () => {
+    const user = userEvent.setup();
+    vi.mocked(toast.success).mockClear();
+    const run = await startRun(user);
+    await pressEscape(user);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(titleBox().value).toBe("");
+    await settleRun(run);
+    expect(titleBox().value).toBe("");
+    expect(readyToasts()).toEqual([]);
+  });
+
+  // Control: drop `!discardedRef.current && ` from the close-edge image read;
+  // first failure: `attachmentDiscard` is never called.
+  it("ends a staged image at the close while the run still reports generating", async () => {
+    const user = userEvent.setup();
+    vi.mocked(attachmentDiscard).mockClear();
+    // Staged before the run: the description is read-only while it drafts.
+    await startRun(user, async () => {
+      fireEvent.paste(bodyBox(), {
+        clipboardData: {
+          files: [
+            new File([new Uint8Array([1, 2])], "shot.png", {
+              type: "image/png",
+            }),
+          ],
+          types: ["Files"],
+          getData: () => "",
+        },
+      });
+      await waitFor(() => expect(bodyBox().value).toContain("](image-1.png)"));
+    });
+    await pressEscape(user);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    await waitFor(() => expect(attachmentDiscard).toHaveBeenCalled());
   });
 });

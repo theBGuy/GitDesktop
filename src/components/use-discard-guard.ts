@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { focusIsLost } from "@/lib/focus-lost";
 import { type ConfirmRequest, useConfirm } from "@/lib/stores/confirm";
 import { useLatestRef } from "@/lib/use-latest-ref";
 
@@ -26,11 +27,15 @@ export interface DiscardGuardOptions {
   isDirty: () => boolean;
   prompt: DiscardPrompt;
   /** The host's own open handler; the guard calls it for opens, app-made closes, clean closes,
-   *  and a confirmed discard (then with `(false)` and no details). */
+   *  and a confirmed discard (then with `(false)` and no details, right after `onDiscard`). */
   onOpenChange: (
     open: boolean,
     details?: Dialog.Root.ChangeEventDetails,
   ) => void;
+  /** Runs once when the user confirms the prompt, in the same task as and before the closing
+   *  `onOpenChange(false)`. Never for a clean close, an app-made close, Keep editing, or an
+   *  answer whose open session moved on. */
+  onDiscard?: () => void;
 }
 
 export interface DiscardGuard {
@@ -101,6 +106,14 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
   /** A confirmed discard waiting for the prompt to finish closing. */
   const pending = useRef<{ at: number; session: number } | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** A Keep editing answer waiting for the prompt to finish closing, with the
+   *  element that had focus when the guard asked. */
+  const refocus = useRef<{
+    at: number;
+    session: number;
+    el: HTMLElement;
+  } | null>(null);
+  const frame = useRef<number | null>(null);
 
   // Withdraws this guard's live prompt, never another caller's.
   const withdraw = () => {
@@ -112,7 +125,13 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
     pending.current = null;
     timer.current = setTimeout(() => {
       timer.current = null;
-      if (session.current === asked) latest.current.onOpenChange(false);
+      if (session.current !== asked) return;
+      // The close runs even when the handler throws: the user's answer stands.
+      try {
+        latest.current.onDiscard?.();
+      } finally {
+        latest.current.onOpenChange(false);
+      }
     }, 0);
   };
 
@@ -122,6 +141,34 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
     const p = pending.current;
     if (p === null) return;
     if (s.closesCompleted !== p.at || s.request !== null) closeLater(p.session);
+  };
+
+  // Puts focus back where the user was typing once the prompt has closed: a
+  // modal host's focus manager can take it to its first control after the
+  // prompt's own return. Only over focus that is lost or still in the host's
+  // dialog, never into a newer prompt or another dialog.
+  const restoreFocus = (s: ConfirmStoreState) => {
+    const r = refocus.current;
+    if (r === null) return;
+    if (s.request !== null) {
+      refocus.current = null;
+      return;
+    }
+    if (s.closesCompleted === r.at) return;
+    refocus.current = null;
+    frame.current = requestAnimationFrame(() => {
+      frame.current = null;
+      const { el } = r;
+      if (!mounted.current || session.current !== r.session) return;
+      if (useConfirm.getState().request !== null) return;
+      if (!el.isConnected || el.matches(":disabled") || el.closest("[inert]"))
+        return;
+      const active = document.activeElement;
+      if (active !== null && el.contains(active)) return;
+      const surface = el.closest('[role="dialog"], [role="alertdialog"]');
+      if (focusIsLost() || (surface !== null && surface.contains(active)))
+        el.focus();
+    });
   };
 
   const onConfirmChange = useEffectEvent(
@@ -135,13 +182,17 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
         deciding.current = true;
       }
       settle(s);
+      restoreFocus(s);
     },
   );
   const onUnmount = useEffectEvent(() => {
     mounted.current = false;
     pending.current = null;
+    refocus.current = null;
     if (timer.current !== null) clearTimeout(timer.current);
     timer.current = null;
+    if (frame.current !== null) cancelAnimationFrame(frame.current);
+    frame.current = null;
     withdraw();
   });
   const onOpenEdge = useEffectEvent((open: boolean) => {
@@ -179,6 +230,11 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
     const { prompt } = latest.current;
     const copy = COPY[prompt.kind];
     const asked = session.current;
+    const focused = document.activeElement;
+    const returnTo =
+      focused instanceof HTMLElement && focused !== document.body
+        ? focused
+        : null;
     const answer = useConfirm.getState().ask({
       title: copy.title,
       body: prompt.kind === "changes" ? prompt.body : copy.body,
@@ -196,7 +252,17 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
         mine.current = null;
         deciding.current = false;
       }
-      if (!ok || !mounted.current || session.current !== asked) return;
+      if (!mounted.current || session.current !== asked) return;
+      if (!ok) {
+        if (returnTo === null) return;
+        refocus.current = {
+          at: answeredAt.current,
+          session: asked,
+          el: returnTo,
+        };
+        restoreFocus(useConfirm.getState());
+        return;
+      }
       pending.current = { at: answeredAt.current, session: asked };
       settle(useConfirm.getState());
     });

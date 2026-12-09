@@ -2180,13 +2180,20 @@ and a reply in a review thread, ask on **Cancel**. Text a dialog fills in for yo
 opens (a plan, a duplicate, the item's current title and description) doesn't count, and
 neither do picks on their own (labels, branches, a category, a status or dates). Closing
 doesn't ask while the dialog's own create is still sending, in the dialogs that create a
-pull request, merge request, local pull request, issue or Jira issue, or while an issue's,
-pull request's or merge request's **Edit** dialog (not a local one's) is still saving; its
-text is read-only meanwhile. If a create or save fails after you've closed the dialog, the
-next open brings your draft back to retry: in those create dialogs, when creating a local
-issue, when creating a release for the same tag, and in the same item's **Edit** dialog
-(not a local one's). An open that hands the dialog new content (a duplicate, a plan or
-to-do, or a preset from **Compare**) shows that content instead.
+pull request, merge request, local pull request, issue or Jira issue (the Jira issue
+dialog does ask if the repository's Jira link changed while it was sending), or while an
+issue's, pull request's or merge request's **Edit** dialog (not a local one's) is still
+saving; its text is read-only meanwhile. If a create or save fails after the dialog closed
+without asking, your draft comes back to retry when you next open the dialog you started
+it in within the same repository. That holds in those create dialogs (for a Jira issue,
+while the repository is still linked to the same Jira site and project), when creating a
+local issue, when creating a release for the same tag, and in the same item's **Edit**
+dialog (not a local one's). An open that hands the dialog new content (a duplicate, or
+the draft of a plan, a to-do or a session) shows that content instead. Opening
+**Compare**'s pull request or merge request dialog over a kept draft keeps its title and
+description and gives it the comparison's target and base branch, except while its create
+is still sending, when it keeps the branches it sent; a local pull request opened for
+named branches starts over on them{{ai}}, unless a generated draft waits there{{/ai}}.
 
 On **GitHub** and **GitLab**, images go in the comment box of a pull request, merge
 request or issue, in the description of a new pull request or issue (a sub-issue created
@@ -4669,11 +4676,13 @@ AI streams into the same inputs you'd type in, so it's always editable: **commit
 messages**, **branch names**, **PR titles and descriptions**, **issue drafts**, **release
 notes**, and **repository descriptions**.
 
-Closing a dialog leaves its generation running. Draft an issue, a pull request, or
-release notes, close the dialog while it streams, and the run still finishes: a toast
-announces the draft when it lands, its **View** action brings the dialog back, and
-everything is waiting there, your own typing included. Switching repositories discards a
-draft that's still in flight, since it belongs to the repository it started in.
+The dialogs that draft an issue, a pull request, or release notes keep generating after
+you close them before any of the draft has arrived. Close one with nothing typed and
+nothing generated yet, and the run still finishes: a toast announces the draft when it
+lands, and its **View** action brings the dialog back with the draft in place. Once
+there's text to lose, closing asks first: **Keep editing** leaves the run going, and
+**Discard draft** stops it, so no draft and no toast follow. Switching repositories
+discards a draft that's still in flight, since it belongs to the repository it started in.
 
 A repository description generated in **Repository settings** keeps running across a
 repository switch, held for the repository it started in. Close that dialog while it

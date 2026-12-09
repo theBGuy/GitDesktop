@@ -1,5 +1,6 @@
 // New local issue: a user close of changed text asks before discarding it,
-// while a close the next open would undo (a draft still generating) does not.
+// mid-generation and mid-create included; a confirmed discard keeps nothing
+// for the next open.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -401,9 +402,9 @@ describe("under the prompt", () => {
     expect(useConfirm.getState().request).toBeNull();
   });
 
-  // Control: drop the catch's `failedWhileClosedRef.current = true`; first
-  // failure: the reopened title is empty.
-  it("a create that fails while closed keeps the draft for the next open", async () => {
+  // Control: drop the seed's discarded check (`else if (discarded)` arm);
+  // first failure: the reopened title reads "Ship it".
+  it("a Discard draft mid-create stays discarded when that create then fails", async () => {
     const user = userEvent.setup();
     const create = deferred();
     vi.mocked(createLocalIssue).mockReturnValueOnce(create.promise);
@@ -421,6 +422,29 @@ describe("under the prompt", () => {
         await screen.findByRole("dialog", { name: "Discard this draft?" }),
       ).getByRole("button", { name: "Discard draft" }),
     );
+    await waitFor(() => expect(dialog()).toBeNull());
+    await act(async () => create.reject(new Error("disk full")));
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(titleBox().value).toBe("");
+  });
+
+  // Control: drop the catch's `failedWhileClosedRef.current = true`; first
+  // failure: the reopened title is empty.
+  it("a create that fails after a close that did not ask keeps the draft for the next open", async () => {
+    const user = userEvent.setup();
+    const create = deferred();
+    vi.mocked(createLocalIssue).mockReturnValueOnce(create.promise);
+    mount();
+    await user.type(titleBox(), "Ship it");
+    await user.click(
+      within(dialog() as HTMLElement).getByRole("button", {
+        name: /Create local issue$/,
+      }),
+    );
+    await waitFor(() => expect(createLocalIssue).toHaveBeenCalled());
+    // An app-made close: the host drops the dialog without asking.
+    act(() => control.setOpen(false));
     await waitFor(() => expect(dialog()).toBeNull());
     await act(async () => create.reject(new Error("disk full")));
     await user.click(screen.getByRole("button", { name: "Reopen" }));
@@ -527,5 +551,96 @@ describe("under the prompt", () => {
     expect(useConfirm.getState().request).toBeNull();
     await waitFor(() => expect(promptDialog()).toBeNull());
     expect(toast.info).not.toHaveBeenCalled();
+  });
+});
+
+describe("Discard draft during a generation", () => {
+  // Holds the drafter's run after it wrote a draft; settles when told.
+  function heldRun() {
+    const run = { finish: (_ok: boolean) => undefined as void };
+    gen.generate.mockImplementationOnce(
+      async (args: {
+        onResult: (d: { title: string; body: string }) => void;
+      }) => {
+        args.onResult({ title: "Drafted title", body: "Drafted body" });
+        return new Promise<boolean>((resolve) => {
+          run.finish = resolve;
+        });
+      },
+    );
+    return run;
+  }
+
+  async function startRun(user: User) {
+    const run = heldRun();
+    mount({ title: "", body: "rough notes" });
+    await user.type(titleBox(), "Typed");
+    await user.click(
+      within(dialog() as HTMLElement).getByRole("button", {
+        name: "Draft with AI",
+        hidden: true,
+      }),
+    );
+    await waitFor(() => expect(gen.generate).toHaveBeenCalled());
+    gen.generating = true;
+    act(() => control.rerender());
+    return run;
+  }
+
+  async function settleRun(run: { finish: (ok: boolean) => void }) {
+    gen.generating = false;
+    await act(async () => run.finish(true));
+    act(() => control.rerender());
+  }
+
+  const readyToasts = () =>
+    vi
+      .mocked(toast.success)
+      .mock.calls.filter(([title]) => title === "Issue draft ready");
+
+  // Control: drop both the flag arming and `opts.cancel()` from the hook's
+  // `discard`; first failure: `cancel` was called 0 times.
+  it("cancels the run, whose settle while closed toasts nothing; the reopen is fresh", async () => {
+    const user = userEvent.setup();
+    vi.mocked(toast.success).mockClear();
+    vi.mocked(toast.error).mockClear();
+    gen.cancel.mockClear();
+    const run = await startRun(user);
+    await pressEscape(user);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(gen.cancel).toHaveBeenCalledTimes(1);
+    await settleRun(run);
+    expect(readyToasts()).toEqual([]);
+    expect(toast.error).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(titleBox().value).toBe("");
+  });
+
+  // Control: read the seed's discarded marker as false AND drop the hook
+  // `discard`'s flag arming; first failure: the reopened box reads "Drafted title"
+  // or "Typed".
+  it("a reopen while the run still reports generating reseeds", async () => {
+    const user = userEvent.setup();
+    vi.mocked(toast.success).mockClear();
+    const run = await startRun(user);
+    await pressEscape(user);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(titleBox().value).toBe("");
+    await settleRun(run);
+    expect(titleBox().value).toBe("");
+    expect(readyToasts()).toEqual([]);
   });
 });

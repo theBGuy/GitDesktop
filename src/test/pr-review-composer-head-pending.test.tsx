@@ -272,6 +272,10 @@ describe("the review composer over an unproven diff (AC-U1)", () => {
       await screen.findByRole("button", { name: "Discard comment" }),
     );
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    // A confirmed discard clears the text; this host keeps the composer mounted.
+    expect(box).toHaveValue("");
+    await user.click(box);
+    await user.keyboard("kept");
     rerender(composer(null, "github", 0, false).node);
     expect(editor()).toBe(box);
     expect(box).toHaveValue("kept");

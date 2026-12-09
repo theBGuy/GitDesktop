@@ -457,7 +457,13 @@ export function useEditTitleBody(opts: {
                   failedReferencesDraft(begun.finalBody, missing),
                 );
           form.setFieldValue("body", reseeded);
-          markedRef.current = { title: value.title, body: reseeded };
+          // A follow during the save re-marked the title; keep that mark while
+          // the field still shows it, else mark the title this save persisted.
+          const title =
+            form.getFieldValue("title") === markedRef.current.title
+              ? markedRef.current.title
+              : value.title;
+          markedRef.current = { title, body: reseeded };
           baseline.mark(markedRef.current);
           if (savedFrom !== null)
             reseededRef.current = { session: savedFrom, body: reseeded };

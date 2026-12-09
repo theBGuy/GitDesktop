@@ -72,6 +72,9 @@ import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { isActivationKey } from "@/lib/use-disabled-reason";
 import { cn } from "@/lib/utils";
 
+/** Why a read-only editor's formatting, Attach and Remove controls hold. */
+export const EDITOR_READ_ONLY_REASON = "Wait for this to finish";
+
 export interface MarkdownEditorHandle {
   /** Focus the input, switching to the Write tab first if needed. */
   focus: () => void;
@@ -431,7 +434,9 @@ export function MarkdownEditor({
   /** Nothing the user starts while it is set edits the text (typing,
    *  formatting, attachments, suggestions), and focus stays in the field,
    *  unlike `disabled`. As with `disabled`, an upload or picker begun before
-   *  still lands its reference. */
+   *  still lands its reference. Formatting, Attach and Remove hold with
+   *  `EDITOR_READ_ONLY_REASON` (a handle's own reason wins); under `disabled`
+   *  they stay natively disabled. */
   readOnly?: boolean;
   autoFocus?: boolean;
   /** Grow the input (and Preview) to the parent flex column's spare height instead
@@ -546,6 +551,7 @@ export function MarkdownEditor({
   // Every arm the user starts that edits the text stands down for either
   // state; one begun before it (an upload, a picker) still lands.
   const inert = !!disabled || !!readOnly;
+  const readOnlyReason = readOnly && !disabled ? EDITOR_READ_ONLY_REASON : null;
   const mention = useMentionAutocomplete({
     mentions,
     textareaRef,
@@ -934,7 +940,12 @@ export function MarkdownEditor({
         )}
       </div>
       {mode === "write" && (
-        <div className="flex flex-wrap items-center gap-0.5">
+        <div
+          className="flex flex-wrap items-center gap-0.5"
+          // A held button drops its own mousedown, so the press lands on its
+          // wrapper: keep the textarea's focus and selection from here too.
+          onMouseDown={(e) => e.preventDefault()}
+        >
           {TOOLBAR_GROUPS.map((group, i) => (
             <div key={group[0].id} className="flex items-center gap-0.5">
               {i > 0 && (
@@ -944,12 +955,13 @@ export function MarkdownEditor({
                 const Glyph = btn.icon;
                 const hint = btn.shortcut && formatBinding(btn.shortcut);
                 return (
-                  <Button
+                  <DisabledReasonButton
                     key={btn.id}
                     type="button"
                     variant="ghost"
                     size="icon-xs"
                     disabled={inert}
+                    reason={readOnlyReason}
                     aria-label={hint ? `${btn.label} (${hint})` : btn.label}
                     title={hint ? `${btn.label} · ${hint}` : btn.label}
                     // Keep the textarea focused/selected when clicking a button.
@@ -957,7 +969,7 @@ export function MarkdownEditor({
                     onClick={() => runAction(btn.action)}
                   >
                     <Glyph />
-                  </Button>
+                  </DisabledReasonButton>
                 );
               })}
             </div>
@@ -987,7 +999,7 @@ export function MarkdownEditor({
                   aria-label="Attach image"
                   title="Attach image"
                   disabled={inert || attachReason !== null}
-                  reason={attachReason}
+                  reason={attachReason ?? readOnlyReason}
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <ImageIcon />
@@ -1072,7 +1084,7 @@ export function MarkdownEditor({
         <AttachmentChips
           images={chipImages}
           removeDisabled={inert || removeReason !== null}
-          removeReason={removeReason}
+          removeReason={removeReason ?? readOnlyReason}
           onPreview={(index) =>
             setLightbox({ draftKey: attachments.draftKey, index })
           }

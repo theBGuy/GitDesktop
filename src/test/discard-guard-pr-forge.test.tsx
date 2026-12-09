@@ -1,6 +1,6 @@
 // Create pull request: a user close of a draft holding typed or generated
-// text asks first; an untouched draft, and a close the next open keeps, never
-// does. Each case's negative control is named beside it.
+// text asks first; an untouched draft, and a close during the dialog's own
+// send, never do. Each case's negative control is named beside it.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -11,7 +11,9 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { generateText } from "ai";
 import { useState } from "react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import {
@@ -24,6 +26,7 @@ import { endDraftAttachments } from "@/lib/attachments/store";
 import {
   forgePrComment,
   forgePrsForBranch,
+  forgeRepoLabels,
   forgeStatus,
   gitBranchAhead,
   gitBranchDiff,
@@ -46,6 +49,7 @@ import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
 import {
   consumeLastFailed,
+  hasLastFailed,
   settlePrCreate,
   startPrCreate,
   usePrCreateStore,
@@ -59,6 +63,12 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 vi.mock("@/lib/ai/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/client")>()),
   createAiClient: vi.fn(),
+  resolveModel: vi.fn(async () => ({})),
+}));
+// The structured label pick's one model call.
+vi.mock("ai", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("ai")>()),
+  generateText: vi.fn(),
 }));
 // The create's push api is spied, never imported: only useCreatePr may name it
 // (scripts/publish-hold-routes.test.mjs).
@@ -576,10 +586,10 @@ describe("Create pull request: only its own send skips the prompt", () => {
   });
 });
 
-describe("Create pull request: a close the next open keeps never asks", () => {
-  // Control: return false from `isDirty` on `hasLastFailed(repoPath, head)`;
-  // first failure: no prompt is shown.
-  it("asks after a failed create, whose draft the next open still keeps", async () => {
+describe("Create pull request: only the dialog's own send skips the prompt", () => {
+  // Control: drop the `consumeLastFailed` call from `onDiscard`; first failure:
+  // `hasLastFailed` still reads true after the discard.
+  it("asks after a failed create, and Discard draft spends its latch for a fresh reopen", async () => {
     forgePrCreate.mockImplementationOnce(async () => {
       throw new Error("create boom");
     });
@@ -589,12 +599,14 @@ describe("Create pull request: a close the next open keeps never asks", () => {
     await waitFor(() => expect(forgePrCreate).toHaveBeenCalled());
     await settle();
     expect(dialog()).not.toBeNull();
+    expect(hasLastFailed(REPO, "feat")).toBe(true);
     await pressEscape(user);
     await expectPrompt();
     await answer(user, "Discard draft");
     await waitFor(() => expect(dialog()).toBeNull());
+    expect(hasLastFailed(REPO, "feat")).toBe(false);
     await reopen(user);
-    expect(titleBox()).toHaveValue("My title");
+    expect(titleBox()).toHaveValue("");
   });
 
   it("asks once a failed create's head is changed, since the seed won't keep it", async () => {
@@ -621,7 +633,7 @@ describe("Create pull request: a close the next open keeps never asks", () => {
     await expectPrompt();
   });
 
-  // Control: drop the keep arm from `isDirty`; first failure: no prompt
+  // Control: drop the own-send skip from `isDirty`; first failure: no prompt
   // is shown.
   it("closes with no prompt while its create runs", async () => {
     forgePrCreate.mockImplementationOnce(() => new Promise(() => undefined));
@@ -633,10 +645,10 @@ describe("Create pull request: a close the next open keeps never asks", () => {
     await expectClosedWithoutPrompt();
   });
 
-  // Control: peek the latch through `() => false` in the close-edge image
-  // discard's `keepsDraft` read; first failure: the reopened draft's image is
-  // no longer staged.
-  it("keeps a draft whose head another mount's create failed on, images included", async () => {
+  // Control: drop the `consumeLastFailed` call from `onDiscard`; first
+  // failure: `hasLastFailed(REPO, "feat")` still reads true (the close-edge
+  // read ends the images on any confirmed discard).
+  it("Discard draft over another mount's failed latch ends the images and reopens fresh", async () => {
     let n = 0;
     vi.mocked(attachmentStage).mockImplementation(async (session) => {
       n += 1;
@@ -671,22 +683,23 @@ describe("Create pull request: a close the next open keeps never asks", () => {
     await expectPrompt();
     await answer(user, "Discard draft");
     await waitFor(() => expect(dialog()).toBeNull());
+    await waitFor(() => expect(attachmentDiscard).toHaveBeenCalled());
+    expect(hasLastFailed(REPO, "feat")).toBe(false);
     await reopen(user);
-    expect(titleBox()).toHaveValue("My title");
-    expect((bodyBox() as HTMLTextAreaElement).value).toContain(
+    expect(titleBox()).toHaveValue("");
+    expect((bodyBox() as HTMLTextAreaElement).value).not.toContain(
       "](image-1.png)",
     );
-    expect(attachmentDiscard).not.toHaveBeenCalled();
     expect(
       [...document.querySelectorAll("li")].some((li) =>
         (li.textContent ?? "").includes("image-1.png"),
       ),
-    ).toBe(true);
+    ).toBe(false);
   });
 
   // Control: key `retainedHead` on the form's head alone; first failure: the
-  // reopened title is empty.
-  it("keys a failed latch on the head an open would seed while Merge is empty", async () => {
+  // latch under "feat" is still armed after the discard.
+  it("Discard draft spends a failed latch under the head an open would seed while Merge is empty", async () => {
     // On the default branch, an open names no head.
     vi.mocked(gitStatus).mockResolvedValue({
       branch: { name: "main" },
@@ -715,8 +728,9 @@ describe("Create pull request: a close the next open keeps never asks", () => {
     await expectPrompt();
     await answer(user, "Discard draft");
     await waitFor(() => expect(dialog()).toBeNull());
+    expect(consumeLastFailed(REPO, "feat")).toBe(false);
     await reopen(user);
-    expect(titleBox()).toHaveValue("My title");
+    expect(titleBox()).toHaveValue("");
   });
 
   // Control: drop `ownSendKeeps()` from `keepsDraft`; first failure: the
@@ -777,5 +791,250 @@ describe("Create pull request: a close the next open keeps never asks", () => {
     await waitFor(() => expect(dialog()).toBeNull());
     await reopen(user);
     expect(titleBox()).toHaveValue("");
+  });
+});
+
+/** A generation whose stream waits on `gate`; `seen` holds its abort signal. */
+function heldStream() {
+  const gate = deferred<void>();
+  const seen: { signal?: AbortSignal } = {};
+  vi.mocked(createAiClient).mockResolvedValue({
+    stream: (req: { abortSignal?: AbortSignal }) => {
+      seen.signal = req.abortSignal;
+      return (async function* () {
+        await gate.promise;
+        yield "Parser fix\n\nBody text";
+      })();
+    },
+    testConnection: async () => ({ ok: true }),
+  } as never);
+  return { gate, seen };
+}
+
+async function startGeneration(user: User) {
+  await user.click(inDialog().getByRole("button", { name: "Generate" }));
+  // Running: the run's own Cancel sits beside the footer's.
+  await waitFor(() =>
+    expect(
+      inDialog().getAllByRole("button", { name: "Cancel", hidden: true }),
+    ).toHaveLength(2),
+  );
+}
+
+async function stageImage() {
+  vi.mocked(attachmentStage).mockImplementation(async (session) => ({
+    session: session ?? "0".repeat(32),
+    name: "image-1.png",
+    mime: "image/png",
+    size: 2,
+    width: 1,
+    height: 1,
+  }));
+  fireEvent.paste(bodyBox(), {
+    clipboardData: {
+      files: [
+        new File([new Uint8Array([1, 2])], "shot.png", { type: "image/png" }),
+      ],
+      types: ["Files"],
+      getData: () => "",
+    },
+  });
+  await waitFor(() =>
+    expect((bodyBox() as HTMLTextAreaElement).value).toContain(
+      "](image-1.png)",
+    ),
+  );
+}
+
+const readyToasts = (spy: { mock: { calls: unknown[][] } }) =>
+  spy.mock.calls.filter(([title]) => String(title).endsWith("ready"));
+
+/** A draft with no Labels line over a repo with labels, so the run ends in
+ *  the structured label pick, held until its abort; `seen` holds that signal.
+ *  The abort rejects a task later, as a network call's does, so the pick
+ *  settles after the dialog has closed. */
+function heldLabelPick() {
+  vi.mocked(forgeStatus).mockResolvedValue({
+    ...GITHUB,
+    implemented: { mrLabels: true },
+  } as ForgeStatus);
+  vi.mocked(forgeRepoLabels).mockResolvedValue([
+    { name: "bug", color: "d73a4a", description: "" },
+  ] as never);
+  const seen: { signal?: AbortSignal } = {};
+  vi.mocked(generateText).mockImplementation(((req: {
+    abortSignal?: AbortSignal;
+  }) => {
+    seen.signal = req.abortSignal;
+    return new Promise((_, reject) => {
+      req.abortSignal?.addEventListener(
+        "abort",
+        () =>
+          setTimeout(
+            () => reject(new DOMException("aborted", "AbortError")),
+            10,
+          ),
+        { once: true },
+      );
+    });
+  }) as never);
+  return seen;
+}
+
+describe("Create pull request: Discard draft really discards", () => {
+  // Control: read the seed's discarded marker as false AND drop the hook
+  // `discard`'s flag arming; first failure: the reopened title reads
+  // "My title".
+  it("cancels a running generation, and a reopen while it still runs is fresh", async () => {
+    const ready = vi.spyOn(toast, "success");
+    const held = heldStream();
+    const { user } = await mount();
+    await user.type(titleBox(), "My title");
+    await startGeneration(user);
+    await pressEscape(user);
+    await expectPrompt();
+    await answer(user, "Discard draft");
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(held.seen.signal?.aborted).toBe(true);
+    await reopen(user);
+    expect(titleBox()).toHaveValue("");
+    await act(async () => held.gate.resolve());
+    await settle();
+    expect(titleBox()).toHaveValue("");
+    expect(readyToasts(ready)).toEqual([]);
+  });
+
+  // The aborted stream ends with no draft, so the hook's swallow alone is not
+  // what keeps the toast away here (the label pick's non-null cancel is).
+  // Control: drop both the flag arming and `opts.cancel()` from the hook's
+  // `discard`; first failure: the ready toast fired.
+  it("a cancelled run settling while closed toasts nothing, and the reopen is fresh", async () => {
+    const ready = vi.spyOn(toast, "success");
+    const error = vi.spyOn(toast, "error");
+    const held = heldStream();
+    const { user } = await mount();
+    await user.type(titleBox(), "My title");
+    await startGeneration(user);
+    await pressEscape(user);
+    await expectPrompt();
+    await answer(user, "Discard draft");
+    await waitFor(() => expect(dialog()).toBeNull());
+    await act(async () => held.gate.resolve());
+    await settle();
+    expect(readyToasts(ready)).toEqual([]);
+    expect(error).not.toHaveBeenCalled();
+    await reopen(user);
+    expect(titleBox()).toHaveValue("");
+  });
+
+  // The aborted pick still resolves the streamed draft, so only the hook's
+  // swallow keeps this settle from latching. Control: drop the flag arming
+  // from the hook's `discard`; first failure: the ready toast fired.
+  it("a Discard during the label pick aborts it, toasts nothing, and the reopen is fresh", async () => {
+    const ready = vi.spyOn(toast, "success");
+    const error = vi.spyOn(toast, "error");
+    const pick = heldLabelPick();
+    const { user } = await mount();
+    await user.type(titleBox(), "My title");
+    await user.click(inDialog().getByRole("button", { name: "Generate" }));
+    await waitFor(() => expect(generateText).toHaveBeenCalledTimes(1));
+    expect(titleBox()).toHaveValue("Parser fix");
+    await pressEscape(user);
+    await expectPrompt();
+    await answer(user, "Discard draft");
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(pick.signal?.aborted).toBe(true);
+    await settle();
+    expect(readyToasts(ready)).toEqual([]);
+    expect(error).not.toHaveBeenCalled();
+    await reopen(user);
+    expect(titleBox()).toHaveValue("");
+    expect(bodyBox()).toHaveValue("");
+  });
+
+  // Control: read the seed's discarded marker as false; first failure: the
+  // reopened title reads "My title".
+  it("reopens fresh while another create holds the head's lane", async () => {
+    const { user } = await mount();
+    await user.type(titleBox(), "My title");
+    act(() => {
+      startPrCreate(REPO, "feat", "main", {
+        title: "Other",
+        draft: false,
+        lens: "origin",
+        noun: "pull request",
+      });
+    });
+    await pressEscape(user);
+    await expectPrompt();
+    await answer(user, "Discard draft");
+    await waitFor(() => expect(dialog()).toBeNull());
+    await reopen(user);
+    expect(titleBox()).toHaveValue("");
+  });
+
+  // Control: drop `!discardedRef.current && ` from the close-edge image read;
+  // first failure: `attachmentDiscard` is never called.
+  it("ends staged images at the close while a generation runs, once", async () => {
+    heldStream();
+    const { user } = await mount();
+    await user.type(titleBox(), "My title");
+    await stageImage();
+    await startGeneration(user);
+    const before = vi.mocked(endDraftAttachments).mock.calls.length;
+    await pressEscape(user);
+    await expectPrompt();
+    await answer(user, "Discard draft");
+    await waitFor(() => expect(dialog()).toBeNull());
+    await waitFor(() => expect(attachmentDiscard).toHaveBeenCalled());
+    expect(endDraftAttachments).toHaveBeenCalledTimes(before + 1);
+  });
+});
+
+describe("Create pull request: a clean close and Keep editing discard nothing", () => {
+  // Control: have the guard's clean close call `onDiscard`; first failure:
+  // the run's signal reads aborted.
+  it("a clean close leaves a running generation going, and its draft waits", async () => {
+    const ready = vi.spyOn(toast, "success");
+    const held = heldStream();
+    const { user } = await mount();
+    await startGeneration(user);
+    await pressEscape(user);
+    await expectClosedWithoutPrompt();
+    expect(held.seen.signal?.aborted).toBe(false);
+    await act(async () => held.gate.resolve());
+    await settle();
+    expect(readyToasts(ready)).toHaveLength(1);
+    await reopen(user);
+    expect(titleBox()).toHaveValue("Parser fix");
+  });
+
+  // Control: have the guard's clean close call `onDiscard`; first failure:
+  // `hasLastFailed` reads false.
+  it("a clean close spends no other mount's failed latch", async () => {
+    const { user } = await mount();
+    settlePrCreate(REPO, "feat", "error");
+    await pressEscape(user);
+    await expectClosedWithoutPrompt();
+    expect(hasLastFailed(REPO, "feat")).toBe(true);
+  });
+
+  // Control: have Keep editing call `onDiscard`; first failure:
+  // `hasLastFailed` reads false.
+  it("Keep editing spends nothing", async () => {
+    const held = heldStream();
+    const { user } = await mount();
+    await user.type(titleBox(), "My title");
+    await stageImage();
+    settlePrCreate(REPO, "feat", "error");
+    await startGeneration(user);
+    await pressEscape(user);
+    await expectPrompt();
+    await answer(user, "Keep editing");
+    await settle();
+    expect(hasLastFailed(REPO, "feat")).toBe(true);
+    expect(held.seen.signal?.aborted).toBe(false);
+    expect(attachmentDiscard).not.toHaveBeenCalled();
+    expect(titleBox()).toHaveValue("My title");
   });
 });

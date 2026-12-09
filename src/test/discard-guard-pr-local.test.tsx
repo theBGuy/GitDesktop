@@ -1,6 +1,6 @@
 // New local pull request: a user close of a draft holding typed or generated
-// text asks first; an untouched draft, and a close the next open keeps, never
-// does. Each case's negative control is named beside it.
+// text asks first; an untouched draft, and a close during the dialog's own
+// send, never do. Each case's negative control is named beside it.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -30,7 +30,7 @@ import type {
   ForgeStatus,
   RepoStatus,
 } from "@/lib/git/types";
-import { createLocalPr } from "@/lib/pulls/local";
+import { createLocalPr, updateLocalPr } from "@/lib/pulls/local";
 import { getReviewNote } from "@/lib/review-notes/store";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -431,7 +431,7 @@ describe("New local pull request: notes emptied", () => {
   });
 });
 
-describe("New local pull request: a close the next open keeps never asks", () => {
+describe("New local pull request: only its own send skips the prompt", () => {
   // Control: return false from `isDirty` while `generating`; first failure:
   // no prompt is shown.
   it("asks while a generation runs", async () => {
@@ -445,7 +445,7 @@ describe("New local pull request: a close the next open keeps never asks", () =>
     await act(async () => gate?.reject(new Error("model down")));
   });
 
-  // Control: drop the keep arm from `isDirty`; first failure: no prompt
+  // Control: drop the own-send skip from `isDirty`; first failure: no prompt
   // is shown.
   it("closes with no prompt while its create runs", async () => {
     vi.mocked(createLocalPr).mockReturnValue(new Promise(() => undefined));
@@ -503,5 +503,85 @@ describe("New local pull request: a close the next open keeps never asks", () =>
     await waitFor(() => expect(promptDialog()).toBeNull());
     await waitFor(() => expect(dialog()).toBeNull());
     expect(closes()).toHaveLength(1);
+  });
+});
+
+describe("New local pull request: Discard draft really discards", () => {
+  // Control: read the seed's discarded marker as false AND drop the hook
+  // `discard`'s flag arming; first failure: the reopened title reads
+  // "My title".
+  it("cancels a running generation, and a reopen while it still runs is fresh", async () => {
+    gate = deferred<void>();
+    const { user } = await mount();
+    await user.type(titleBox(), "My title");
+    await user.click(inDialog().getByRole("button", { name: "Generate" }));
+    await waitFor(() => expect(createAiClient).toHaveBeenCalled());
+    await pressEscape(user);
+    await expectPrompt();
+    await answer(user, "Discard draft");
+    await waitFor(() => expect(dialog()).toBeNull());
+    await reopen(user);
+    expect(titleBox()).toHaveValue("");
+    await act(async () => gate?.resolve());
+    await settle();
+    expect(titleBox()).toHaveValue("");
+  });
+});
+
+describe("New local pull request: a created draft stays created", () => {
+  // Control: put back `createdGenRef.current = run.gen;`; first failure: the
+  // reopened title reads "Second".
+  const closedWithoutPrompt = async () => {
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(promptDialog()).toBeNull();
+  };
+
+  it("an older create settling after a newer one leaves the newer draft created", async () => {
+    vi.mocked(getReviewNote).mockResolvedValue({
+      body: "Deposited note",
+      savedAt: "2026-01-01T00:00:00Z",
+    });
+    const first = deferred<never>();
+    const second = deferred<never>();
+    vi.mocked(createLocalPr)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const append = deferred<undefined>();
+    const { user, switchRepo } = await mount();
+    await screen.findByDisplayValue("Deposited note");
+    await user.type(titleBox(), "First");
+    const create = () =>
+      inDialog().getByRole("button", { name: /Create local PR/, hidden: true });
+    fireEvent.click(create());
+    await waitFor(() => expect(createLocalPr).toHaveBeenCalledTimes(1));
+    await pressEscape(user);
+    await closedWithoutPrompt();
+    // An open in another repo, then back: the form takes a newer draft.
+    switchRepo("C:/other");
+    await reopen(user);
+    await pressEscape(user);
+    await closedWithoutPrompt();
+    switchRepo(REPO);
+    await reopen(user);
+    expect(titleBox()).toHaveValue("");
+    await screen.findByDisplayValue("Deposited note");
+    await user.type(titleBox(), "Second");
+    fireEvent.click(create());
+    await waitFor(() => expect(createLocalPr).toHaveBeenCalledTimes(2));
+    // The newer create lands first and holds in its notes append; the older
+    // one lands after it.
+    vi.mocked(updateLocalPr).mockImplementationOnce(
+      () => append.promise as never,
+    );
+    await act(async () => second.resolve({ id: "pr-2" } as never));
+    await waitFor(() => expect(updateLocalPr).toHaveBeenCalledTimes(1));
+    await act(async () => first.resolve({ id: "pr-1" } as never));
+    await settle();
+    await pressEscape(user);
+    await closedWithoutPrompt();
+    await reopen(user);
+    expect(titleBox()).toHaveValue("");
+    await act(async () => append.resolve(undefined));
+    await settle();
   });
 });

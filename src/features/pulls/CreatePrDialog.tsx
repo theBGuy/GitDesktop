@@ -437,9 +437,10 @@ export function CreatePrDialog({
   const { generate, cancel, generating, pickingLabels } =
     useGeneratePrDescription(repoPath);
   const aiEnabled = useAiEnabled();
-  // Closing mid-generation never cancels the run: it finishes into the retained
-  // form state, and this surfaces the result while the dialog is away. Both
-  // hosts pass a plain open setter, so `onOpenChange(true)` reopens.
+  // Closing mid-generation never cancels the run (a confirmed discard does):
+  // it finishes into the retained form state, and this surfaces the result
+  // while the dialog is away. Both hosts pass a plain open setter, so
+  // `onOpenChange(true)` reopens.
   const surface = useFinishAndSurface(repoPath, open, {
     cancel,
     generating,
@@ -454,6 +455,9 @@ export function CreatePrDialog({
   // Whether THIS mount has seeded, so the skip below can tell a reopen (form
   // state may hold a draft the user typed) from a fresh mount (it cannot).
   const seededRef = useRef(false);
+  // Set by a confirmed discard, spent by the next seed: that seed resets the
+  // form whatever keep arm is armed by then.
+  const discardedRef = useRef(false);
   // Which repo the retained draft belongs to — the repo whose seed last wrote
   // the form. The dialog is retained across a repo switch (the host re-renders
   // it with a new `repoPath`), so this is what tells a reopen here from a
@@ -711,7 +715,12 @@ export function CreatePrDialog({
           throw e;
         }
         // The PR exists: a reopen during the steps below starts a fresh draft.
-        createdGenRef.current = submitGen;
+        // Only ever forward: an older create settling after a newer one keeps the
+        // newer draft marked created.
+        createdGenRef.current = Math.max(
+          createdGenRef.current ?? submitGen,
+          submitGen,
+        );
         const { url } = createdRef;
         // Null when the PR exists but its number couldn't be read: nothing below
         // may print, link, watch for or comment on PR 0.
@@ -1067,9 +1076,14 @@ export function CreatePrDialog({
     // Spent by this seed whatever it decides.
     const endedSend = endedSendRef.current;
     endedSendRef.current = false;
+    const discarded = discardedRef.current;
+    discardedRef.current = false;
     const { parentTarget, seeded } = seedPair();
     const h = seeded.head;
-    if (seededRef.current) {
+    // A latch armed after the discard (its run settling before this open) goes
+    // with the draft the user threw away.
+    if (discarded) surface.consumeSkipSeed();
+    else if (seededRef.current) {
       if (
         keepsDraft(
           surface.shouldSkipSeed(generating),
@@ -1169,10 +1183,12 @@ export function CreatePrDialog({
   // A close whose draft the next open's seed will reset ends its staged images
   // now; a kept draft holds them. Read at close time, spending no latch: a
   // running generation stands in for the settled-while-closed latch it sets
-  // when it ends. Edge only, so an `<Activity>` re-show's replay ends nothing.
+  // when it ends. A confirmed discard keeps nothing. Edge only, so an
+  // `<Activity>` re-show's replay ends nothing.
   const wasOpenRef = useRef(open);
   const endDiscardedAttachments = useEffectEvent(() => {
-    if (keepsDraft(generating, hasLastFailed, false)) return;
+    if (!discardedRef.current && keepsDraft(generating, hasLastFailed, false))
+      return;
     endDraftAttachments(attachDraftKey);
   });
   useEffect(() => {
@@ -1730,6 +1746,14 @@ export function CreatePrDialog({
     },
     prompt: { kind: "draft" },
     onOpenChange,
+    // The draft goes for good: the run, its latch, the failed-create latch on
+    // the head the next seed would read, and (at the close edge) staged images.
+    onDiscard: () => {
+      if (form.state.isSubmitting) return;
+      discardedRef.current = true;
+      surface.discard();
+      consumeLastFailed(draftRepoRef.current ?? repoPath, retainedHead());
+    },
   });
   return (
     <Dialog open={open} onOpenChange={guard.onOpenChange}>

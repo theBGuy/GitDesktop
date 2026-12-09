@@ -229,9 +229,10 @@ export function CreateReleaseDialog({
       mountedRef.current = false;
     };
   }, []);
-  // Closing mid-generation never cancels the run: it finishes into the retained
-  // form state, and this surfaces the result while the dialog is away. Both
-  // hosts pass a plain open setter, so `onOpenChange(true)` reopens.
+  // Closing mid-generation never cancels the run (a confirmed discard does):
+  // it finishes into the retained form state, and this surfaces the result
+  // while the dialog is away. Both hosts pass a plain open setter, so
+  // `onOpenChange(true)` reopens.
   const surface = useFinishAndSurface(repoPath, open, {
     cancel: aiNotes.cancel,
     // The AI stream alone: the From-GitHub mutation is not what a switch aborts.
@@ -263,17 +264,15 @@ export function CreateReleaseDialog({
       onOpenChange(true);
     },
   });
-  const tagSwitchAbortRef = useRef(false);
   useCancelOnIdentityChange(tagIdentity, () => {
-    void surface.consumeSkipSeed();
-    tagSwitchAbortRef.current = aiNotes.generating;
-    aiNotes.cancel();
+    surface.discard();
     // The draft on screen was the previous tag's, so a create still in flight for
     // it must not close whatever this dialog shows next. The close itself belongs
     // to the host's tag-switch reset.
     createHold.nextDraft();
   });
-  // The From-GitHub run's identity while it is in flight; nothing cancels it.
+  // The From-GitHub run's identity while it is in flight; nothing cancels it,
+  // so a confirmed discard clears it and the run drops its answer.
   const ghRunIdentityRef = useRef<{ repo: string; tag: string } | null>(null);
   const ghRunIsForThisIdentity = () => {
     const run = ghRunIdentityRef.current;
@@ -335,9 +334,13 @@ export function CreateReleaseDialog({
     openRef.current = open;
   }, [open]);
   // Set, with the tag its draft was for, when this dialog's own draft failed to
-  // create while it was closed, so the next open of that tag shows it again;
-  // any next open consumes it.
+  // create while it was closed, so the next open of that tag shows it again
+  // (unless a confirmed discard came first, mid-create included); any next open
+  // consumes it.
   const failedWhileClosedRef = useRef<{ tag: string | undefined } | null>(null);
+  // Set by a confirmed discard, spent by the next seed: that seed resets the
+  // form whatever keep arm is armed by then.
+  const discardedRef = useRef(false);
 
   const form = useAppForm({
     defaultValues: RELEASE_DEFAULTS,
@@ -425,6 +428,11 @@ export function CreateReleaseDialog({
       }),
     prompt: DISCARD_PROMPT,
     onOpenChange,
+    onDiscard: () => {
+      discardedRef.current = true;
+      surface.discard();
+      ghRunIdentityRef.current = null;
+    },
   });
 
   const tag = useSelector(form.store, (s) => s.values.tag);
@@ -481,14 +489,16 @@ export function CreateReleaseDialog({
       failed.tag === initialTag &&
       draftRepoRef.current === repoPath;
     failedWhileClosedRef.current = null;
+    const discarded = discardedRef.current;
+    discardedRef.current = false;
     draftRepoRef.current = repoPath;
     // A generation still streaming — or one that settled while the dialog was
     // closed — leaves the notes and the rest of the draft in form state, which
-    // this reset would blank on reopen.
-    if (
-      surface.shouldSkipSeed(
-        aiNotes.generating && !tagSwitchAbortRef.current,
-      ) ||
+    // this reset would blank on reopen. After a confirmed discard nothing keeps,
+    // and a latch armed since goes with the draft.
+    if (discarded) surface.consumeSkipSeed();
+    else if (
+      surface.shouldSkipSeed(aiNotes.generating) ||
       (githubNotes.isPending && ghRunIsForThisIdentity()) ||
       ownSend
     )
@@ -545,7 +555,11 @@ export function CreateReleaseDialog({
     const switchedAway = () =>
       normPath(useUiStore.getState().repoPath ?? "") !== startRepo ||
       liveTagRef.current !== startTag;
-    ghRunIdentityRef.current = { repo: startRepo, tag: startTag };
+    const runIdentity = { repo: startRepo, tag: startTag };
+    ghRunIdentityRef.current = runIdentity;
+    // Whether the ref still held this run at its settle: a confirmed discard
+    // cleared it, and then the whole answer is dropped (no write, settle or toast).
+    let stillMine = false;
     let gen: GeneratedNotes;
     try {
       gen = await githubNotes.mutateAsync({
@@ -554,17 +568,19 @@ export function CreateReleaseDialog({
         previousTag: pressRange.previousTag,
       });
     } catch (e) {
-      if (switchedAway()) return;
+      if (ghRunIdentityRef.current !== runIdentity || switchedAway()) return;
       toastError(e);
       // Still a settle: the typed draft has to survive one reopen for a retry.
       surface.noteRunSettled(false);
       return;
     } finally {
-      // The run is over on every arm, the foreign-refused ones included.
-      ghRunIdentityRef.current = null;
+      // The run is over on every arm, the foreign-refused ones included; the
+      // ref is cleared only while it is still this run's.
+      stillMine = ghRunIdentityRef.current === runIdentity;
+      if (stillMine) ghRunIdentityRef.current = null;
     }
     // Nothing below awaits, so this one check covers every settle arm that follows.
-    if (switchedAway()) return;
+    if (!stillMine || switchedAway()) return;
     // The response belongs to the range it was requested for — a reseeded or
     // retyped form, or a moved range, is another release's notes.
     if (!sameRunRange(pressRange, liveRunRange(repoPath))) {
@@ -629,13 +645,8 @@ export function CreateReleaseDialog({
       })
       .then(
         (final) => {
-          // The tag switch's own abort settles here — swallow it, never re-latch.
-          // Exactly one swallow consumes a settle; the repo flag can't also arm
-          // while tag hosts unmount on a repo switch — else, per-run tokens.
-          if (tagSwitchAbortRef.current) {
-            tagSwitchAbortRef.current = false;
-            return;
-          }
+          // A run a tag switch or a confirmed discard aborted is swallowed by
+          // `noteRunSettled` itself, on every arm below.
           if (!runRangeShown()) {
             surface.noteRunSettled(false);
             return;
@@ -646,13 +657,8 @@ export function CreateReleaseDialog({
           surface.noteRunSettled(final !== null);
         },
         // Two-arm, never a trailing .catch: a settle must be reported exactly
-        // once, and a throw in the arm above must not report a second time. The
-        // swallow repeats here — only a settle clears the flag.
+        // once, and a throw in the arm above must not report a second time.
         () => {
-          if (tagSwitchAbortRef.current) {
-            tagSwitchAbortRef.current = false;
-            return;
-          }
           surface.noteRunSettled(false);
         },
       );

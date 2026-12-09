@@ -14,6 +14,11 @@
 // ({...props}) on the same <Dialog> that overrides onOpenChange, a quoted
 // import name (import { "useDiscardGuard" as x }), a re-export through
 // export * from, and a dynamic import().
+// A generator dialog (a roster dialog that calls useFinishAndSurface) passes
+// the guard an inline object literal naming onDiscard at its top level, and
+// calls .discard( somewhere. Not seen: a handler that never reaches discard(),
+// a discard() call outside the handler, the discardedRef half of the shape;
+// an onDiscard spread in from another object reads as missing.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -106,6 +111,28 @@ function dialogHandlers(masked) {
   return names;
 }
 
+/** A guard call's argument problem for a generator dialog, or null. `open` is
+ *  the offset of the call's `(`. Fails closed on anything but an inline object
+ *  literal that names onDiscard at its top level. */
+function onDiscardProblem(masked, open) {
+  const start = open + 1 + /^\s*/.exec(masked.slice(open + 1))[0].length;
+  if (masked[start] !== "{")
+    return "useDiscardGuard argument is not an inline object literal";
+  const close = matchBrace(masked, start);
+  if (close < 0) return "unreadable useDiscardGuard argument";
+  let depth = 0;
+  let top = "";
+  for (let i = start + 1; i < close; i++) {
+    const ch = masked[i];
+    if ("{[(".includes(ch)) depth++;
+    else if ("}])".includes(ch)) depth--;
+    else if (depth === 0) top += ch;
+  }
+  return /(?:^|,)\s*onDiscard\s*(?::|,|$)/.test(top)
+    ? null
+    : "generator dialog guard needs onDiscard";
+}
+
 function scan(files) {
   const problems = [];
   const calls = new Map();
@@ -124,6 +151,11 @@ function scan(files) {
     const handlers = Object.hasOwn(DIALOG_ADOPTERS, rel)
       ? dialogHandlers(masked)
       : new Set();
+    const generator =
+      Object.hasOwn(DIALOG_ADOPTERS, rel) &&
+      /(?<![\w$.])useFinishAndSurface\s*\(/.test(masked);
+    if (generator && !/\.\s*discard\s*\(/.test(masked))
+      problems.push(`${rel}: generator dialog never calls .discard()`);
     for (const m of masked.matchAll(/(?<![\w$])useDiscardGuard(?![\w$])/g)) {
       if (imports.has(m.index)) continue;
       const before = masked.slice(0, m.index);
@@ -135,6 +167,13 @@ function scan(files) {
         continue;
       }
       calls.set(rel, (calls.get(rel) ?? 0) + 1);
+      if (generator) {
+        const problem = onDiscardProblem(
+          masked,
+          m.index + m[0].length + after.indexOf("("),
+        );
+        if (problem) problems.push(`${at}: ${problem}`);
+      }
       const bound = /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*$/.exec(before);
       if (!bound) {
         problems.push(`${at}: useDiscardGuard result needs a plain const`);
@@ -384,6 +423,51 @@ test("miss: a namespace useExpandableEditor import hides the call", () => {
   );
   assert.deepEqual(problems, [
     `${EXPANDER}:5: namespace import of use-expandable-editor`,
+  ]);
+});
+
+const GEN = "src/features/issues/CreateLocalIssueDialog.tsx";
+const genDialog = (guardArg, rest = "s.discard();") =>
+  `const s = useFinishAndSurface(r, o, x);\nconst g = useDiscardGuard(${guardArg});\n${rest}\ng.requestClose();\n<Dialog onOpenChange={g.onOpenChange} />;`;
+
+test("hit: a generator dialog's guard naming onDiscard that calls discard()", () => {
+  for (const arg of [
+    "{ open, onDiscard: () => s.discard() }",
+    "{ open, onDiscard }",
+    "{ open, onDiscard() { s.discard(); } }",
+  ])
+    assert.deepEqual(scan(withFile(GEN, genDialog(arg))), [], arg);
+});
+
+test("miss: a generator dialog's guard without onDiscard", () => {
+  const problems = scan(withFile(GEN, genDialog("{ open, isDirty }")));
+  assert.deepEqual(problems, [
+    `${GEN}:2: generator dialog guard needs onDiscard`,
+  ]);
+});
+
+test("miss: onDiscard only inside a nested object", () => {
+  const problems = scan(
+    withFile(GEN, genDialog("{ open, prompt: { onDiscard: f } }")),
+  );
+  assert.deepEqual(problems, [
+    `${GEN}:2: generator dialog guard needs onDiscard`,
+  ]);
+});
+
+test("miss: a generator dialog that never calls discard()", () => {
+  const problems = scan(
+    withFile(GEN, genDialog("{ open, onDiscard: () => {} }", "")),
+  );
+  assert.deepEqual(problems, [
+    `${GEN}: generator dialog never calls .discard()`,
+  ]);
+});
+
+test("miss: a generator dialog's guard argument that is not a literal", () => {
+  const problems = scan(withFile(GEN, genDialog("opts")));
+  assert.deepEqual(problems, [
+    `${GEN}:2: useDiscardGuard argument is not an inline object literal`,
   ]);
 });
 

@@ -1438,7 +1438,12 @@ review via its subscription login. The full list is under
   Description boxes grow and drag taller up to most of the window, and
   **Expand editor** (`Ctrl`/`⌘`+`Shift`+`E`) grows an issue, pull request,
   discussion, Jira issue, project draft or status update dialog to nearly the
-  window's full height for a long write-up.
+  window's full height for a long write-up. Many dialogs and comment boxes
+  ask before a close discards text you've written (creating an issue, pull
+  request, discussion, release, project draft or status update, or editing
+  an issue's or pull request's title and description; a diff line comment,
+  a review reply, a comment edit), and **Keep editing** returns to the draft
+  with everything in place.
 - **Mention & reference autocomplete**: on GitHub and GitLab repos, type
   `@` in a comment box, reply, edit, diff line comment, release notes, or a
   local PR or issue's description and comments to pick a person and `#` to

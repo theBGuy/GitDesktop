@@ -193,8 +193,9 @@ export function CreateIssueDialog({
   const repoName = useUiStore((s) => s.repoName) ?? "";
   const aiEnabled = useAiEnabled();
   const { generate, cancel, generating } = useGenerateIssueDraft(repoPath);
-  // Closing mid-generation never cancels the run: it finishes into the retained
-  // form state, and this surfaces the result while the dialog is away.
+  // Closing mid-generation never cancels the run (a confirmed discard does):
+  // it finishes into the retained form state, and this surfaces the result
+  // while the dialog is away.
   const surface = useFinishAndSurface(repoPath, open, {
     cancel,
     generating,
@@ -229,8 +230,12 @@ export function CreateIssueDialog({
     openRef.current = open;
   }, [open]);
   // Set when this dialog's own draft failed to create while it was closed, so the
-  // next open shows it again; that open consumes it.
+  // next open shows it again (unless a confirmed discard came first); that open
+  // consumes it.
   const failedWhileClosedRef = useRef(false);
+  // Set by a confirmed discard, spent by the next seed: that seed resets the
+  // form whatever keep arm is armed by then.
+  const discardedRef = useRef(false);
   // The draft generation whose issue was created: a reopen during its
   // follow-up steps starts a fresh draft.
   const createdGenRef = useRef<number | null>(null);
@@ -350,7 +355,12 @@ export function CreateIssueDialog({
           else toastError(e);
           return;
         }
-        createdGenRef.current = run.gen;
+        // Only ever forward: an older create settling after a newer one keeps the
+        // newer draft marked created.
+        createdGenRef.current = Math.max(
+          createdGenRef.current ?? run.gen,
+          run.gen,
+        );
         const { url } = created;
         // Null when the issue exists but its number couldn't be read: nothing below
         // may print, link or open issue 0.
@@ -535,6 +545,11 @@ export function CreateIssueDialog({
       }),
     prompt: DISCARD_PROMPT,
     onOpenChange,
+    onDiscard: () => {
+      if (createHold.isRunning()) return;
+      discardedRef.current = true;
+      surface.discard();
+    },
   });
 
   // Live title/body drive the AI drafter's input and its enabled state.
@@ -555,6 +570,8 @@ export function CreateIssueDialog({
     const keptFailure =
       failedWhileClosedRef.current && draftRepoRef.current === repoPath;
     failedWhileClosedRef.current = false;
+    const discarded = discardedRef.current;
+    discardedRef.current = false;
     draftRepoRef.current = repoPath;
     // The only host that seeds this dialog clears its request at close, so a
     // draft present here is always a fresh explicit ask (duplicate, reference)
@@ -562,6 +579,9 @@ export function CreateIssueDialog({
     const isNewRequest = initialDraft !== undefined;
     if (isNewRequest) {
       if (generating) cancel();
+      void surface.consumeSkipSeed();
+    } else if (discarded) {
+      // A latch armed since the discard goes with the draft it threw away.
       void surface.consumeSkipSeed();
     } else if (
       surface.shouldSkipSeed(generating) ||
@@ -605,10 +625,11 @@ export function CreateIssueDialog({
 
   // A close ends the staged images unless the draft is kept: a generation running
   // (it latches when it settles) or a create in flight (a landed settle ends them, a
-  // failed one leaves them with the draft). Edge only: an `<Activity>` replay ends nothing.
+  // failed one leaves them with the draft). A confirmed discard keeps nothing. Edge
+  // only: an `<Activity>` replay ends nothing.
   const wasOpenRef = useRef(open);
   const endDiscardedAttachments = useEffectEvent(() => {
-    if (generating || createHold.isRunning()) return;
+    if (!discardedRef.current && (generating || createHold.isRunning())) return;
     endDraftAttachments(attachDraftKey);
   });
   useEffect(() => {

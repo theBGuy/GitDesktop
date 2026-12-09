@@ -109,6 +109,7 @@ import {
 } from "@/lib/jira/types";
 import {
   ACT_PENDING_REASON,
+  COMMENT_EDIT_PENDING_REASON,
   COMMENT_POST_PENDING_REASON,
   pendingWriteReason,
   refuseWhileOffline,
@@ -1024,6 +1025,10 @@ export function JiraCommentItem({
             !stale
           }
           pending={editHold !== undefined}
+          pendingReason={pendingWriteReason(
+            editHold?.paused ?? false,
+            COMMENT_EDIT_PENDING_REASON,
+          )}
           textareaClassName="max-h-48 min-h-16 resize-y"
         />
       ) : comment.bodyMd.trim() ? (

@@ -13,6 +13,7 @@ import {
 } from "@/features/pulls/CommitComments";
 import { DraftCommentCard } from "@/features/pulls/PendingReviewBar";
 import {
+  ADD_PENDING_REASON,
   OFF_PATCH_REVIEW_REASON,
   ReviewComposer,
 } from "@/features/pulls/ReviewComposer";
@@ -23,6 +24,10 @@ import type {
   PrThreadOut,
   ReviewThreadOut,
 } from "@/lib/git/types";
+import {
+  COMMENT_EDIT_PENDING_REASON,
+  COMMENT_POST_PENDING_REASON,
+} from "@/lib/offline-writes";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 
@@ -30,18 +35,26 @@ const writes = vi.hoisted(() => ({
   thread: vi.fn(async () => undefined),
   draft: vi.fn(async () => undefined),
   commit: vi.fn(async () => undefined),
+  update: vi.fn(async () => undefined),
+  // Whether the commit comment create and the draft update report pending.
+  commitPending: false,
+  updatePending: false,
 }));
 vi.mock("@/lib/git/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/queries")>()),
   useCreateReviewThread: () => ({ mutateAsync: writes.thread }),
   useCreateCommitComment: () => ({
     mutateAsync: writes.commit,
-    isPending: false,
+    isPending: writes.commitPending,
   }),
 }));
 vi.mock("@/lib/pulls/review-drafts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/review-drafts")>()),
   useAddReviewDraft: () => ({ mutateAsync: writes.draft }),
+  useUpdateReviewDraft: () => ({
+    mutateAsync: writes.update,
+    isPending: writes.updatePending,
+  }),
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -59,6 +72,8 @@ type Provider = "github" | "gitlab" | "bitbucket";
 
 beforeEach(() => {
   vi.clearAllMocks();
+  writes.commitPending = false;
+  writes.updatePending = false;
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(forgeStatus).mockResolvedValue({
     provider: "github",
@@ -177,6 +192,84 @@ describe("review composer on a line outside the pull request's patch", () => {
   it("keeps the empty-body reason on a patch line", () => {
     renderComposer("github", "new", 2);
     expectHeld("Write a comment first");
+  });
+});
+
+describe("review composer while its add runs", () => {
+  function heldAdd() {
+    let reject: (e: unknown) => void = () => undefined;
+    writes.draft.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((_, rej) => {
+          reject = rej;
+        }),
+    );
+    return { reject: (e: unknown) => reject(e) };
+  }
+  const suggest = () => screen.getByRole("button", { name: "Add suggestion" });
+  const cancel = () => screen.getByRole("button", { name: "Cancel" });
+
+  // Controls: drop `|| pending` from Add suggestion's `disabled`; give the
+  // submits back `reason={blockedReason}`; put Cancel back to a plain
+  // `<Button disabled={pending}>`. Each fails the first held assertion.
+  it("holds all four controls with the add's reason, then frees them on a failure", async () => {
+    const add = heldAdd();
+    const { onClose } = renderComposer("github", "new", 2);
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await user.click(editor());
+    await user.keyboard("note");
+    await user.click(review());
+    await waitFor(() => expect(writes.draft).toHaveBeenCalledTimes(1));
+    for (const control of [suggest(), single(), review(), cancel()]) {
+      expect(control).toHaveAttribute("aria-disabled", "true");
+      expect(control).not.toBeDisabled();
+      expect(control).toHaveAccessibleDescription(ADD_PENDING_REASON);
+    }
+    await user.click(suggest());
+    expect(editor()).toHaveValue("note");
+    await user.click(cancel());
+    await user.click(single());
+    await user.click(review());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("button", { name: "Discard comment" }),
+    ).toBeNull();
+    expect(writes.draft).toHaveBeenCalledTimes(1);
+    expect(writes.thread).not.toHaveBeenCalled();
+
+    await act(async () => add.reject(new Error("add refused")));
+    await waitFor(() => expect(editor()).not.toHaveAttribute("readonly"));
+    expect(editor()).toHaveValue("note");
+    for (const control of [suggest(), single(), review(), cancel()])
+      expect(control).not.toHaveAttribute("aria-disabled");
+    await user.click(suggest());
+    const filled = (editor() as HTMLTextAreaElement).value;
+    expect(filled).toContain("line two");
+    expect(filled).toContain("```suggestion");
+    await user.click(cancel());
+    await screen.findByRole("button", { name: "Discard comment" });
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  // Control: drop the clear from the guard's close; the field holds "note".
+  it("a confirmed discard mid-add leaves nothing to hand back when the add fails", async () => {
+    const add = heldAdd();
+    const { onClose } = renderComposer("github", "new", 2);
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await user.click(editor());
+    await user.keyboard("note");
+    await user.click(review());
+    await waitFor(() => expect(writes.draft).toHaveBeenCalledTimes(1));
+    await user.click(editor());
+    await user.keyboard("{Escape}");
+    await user.click(
+      await screen.findByRole("button", { name: "Discard comment" }),
+    );
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    await act(async () => add.reject(new Error("add refused")));
+    await waitFor(() => expect(editor()).not.toHaveAttribute("readonly"));
+    expect(editor()).toHaveValue("");
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -366,6 +459,121 @@ describe("commit line composer: patch-only lines on every provider", () => {
     expect(writes.commit).toHaveBeenCalledWith(
       expect.objectContaining({ line: 32, startLine: 20 }),
     );
+  });
+});
+
+describe("comment composers held while their own write runs", () => {
+  const client = new QueryClient();
+  const hosted = (node: ReactNode) => (
+    <QueryClientProvider client={client}>
+      {node}
+      <ConfirmDialogHost />
+    </QueryClientProvider>
+  );
+  const commitComposer = (line: number, onClose: () => void) =>
+    hosted(
+      <CommitLineComposer
+        repoPath="/repo"
+        sha={"abcdef0123".repeat(4)}
+        path="f.txt"
+        side="new"
+        line={line}
+        provider="github"
+        fileSection={SECTION}
+        onClose={onClose}
+        lens="origin"
+        patchOnly
+      />,
+    );
+  const comment = () => screen.getByRole("button", { name: "Comment" });
+  const cancel = () => screen.getByRole("button", { name: "Cancel" });
+
+  // Controls: Comment's reason back to `disabledReason ?? (…)`; Cancel back to
+  // a plain `<Button disabled>`. Each fails a held assertion.
+  it("a commit line composer's Comment and Cancel hold with the post's reason, focus kept", async () => {
+    const onClose = vi.fn();
+    const view = render(commitComposer(2, onClose));
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await user.click(editor());
+    await user.keyboard("note");
+    comment().focus();
+    writes.commitPending = true;
+    view.rerender(commitComposer(2, onClose));
+    for (const control of [comment(), cancel()]) {
+      expect(control).toHaveAttribute("aria-disabled", "true");
+      expect(control).not.toBeDisabled();
+      expect(control).toHaveAccessibleDescription(COMMENT_POST_PENDING_REASON);
+    }
+    expect(comment()).toHaveFocus();
+    await user.click(cancel());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("button", { name: "Discard comment" }),
+    ).toBeNull();
+    writes.commitPending = false;
+    view.rerender(commitComposer(2, onClose));
+    expect(comment()).toHaveFocus();
+    expect(comment()).not.toHaveAttribute("aria-disabled");
+    expect(comment()).not.toBeDisabled();
+  });
+
+  it("the post's reason outranks a refused line's", async () => {
+    const view = render(commitComposer(20, vi.fn()));
+    const user = userEvent.setup();
+    await user.click(editor());
+    await user.keyboard("note");
+    writes.commitPending = true;
+    view.rerender(commitComposer(20, vi.fn()));
+    expect(comment()).toHaveAccessibleDescription(COMMENT_POST_PENDING_REASON);
+  });
+
+  const draftCard = () =>
+    hosted(
+      <DraftCommentCard
+        repoPath="/repo"
+        lens="origin"
+        number={7}
+        draft={{
+          id: "d1",
+          path: "f.txt",
+          line: 2,
+          side: "new",
+          body: "draft body",
+          createdAt: "2026-11-01T10:00:00Z",
+        }}
+      />,
+    );
+  const save = () => screen.getByRole("button", { name: "Save" });
+
+  // Controls: `reason={null}` on Save fails the held assertions; the reason
+  // passed unconditionally fails the idle Save's.
+  it("a comment edit's Save and Cancel hold with the save's reason; focus lands on Save", async () => {
+    const view = render(draftCard());
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: "Edit pending comment" }),
+    );
+    await user.click(editor());
+    await user.keyboard(" more");
+    expect(editor()).toHaveFocus();
+    writes.updatePending = true;
+    view.rerender(draftCard());
+    for (const control of [save(), cancel()]) {
+      expect(control).toHaveAttribute("aria-disabled", "true");
+      expect(control).toHaveAccessibleDescription(COMMENT_EDIT_PENDING_REASON);
+    }
+    expect(save()).toHaveFocus();
+  });
+
+  it("an idle edit with unchanged text keeps Save natively disabled, with no reason", async () => {
+    render(draftCard());
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: "Edit pending comment" }),
+    );
+    expect(save()).toBeDisabled();
+    expect(save()).not.toHaveAttribute("aria-disabled");
+    expect(save()).not.toHaveAccessibleDescription(COMMENT_EDIT_PENDING_REASON);
   });
 });
 

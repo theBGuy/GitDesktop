@@ -15,7 +15,6 @@ import { Markdown } from "@/components/markdown/markdown";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import type { MarkdownRefs } from "@/components/markdown/markdown-refs";
 import { MarkdownEditor } from "@/components/markdown-editor";
-import { Button } from "@/components/ui/button";
 import { useDiscardGuard } from "@/components/use-discard-guard";
 import { CommentComposer } from "@/features/conversations/CommentComposer";
 import { DegradedListNotice } from "@/features/conversations/ConversationListPanel";
@@ -71,6 +70,7 @@ import type {
 import { eventToBinding, SUBMIT_HINT } from "@/lib/hotkeys/binding";
 import {
   COMMENT_DELETE_PENDING_REASON,
+  COMMENT_EDIT_PENDING_REASON,
   COMMENT_POST_PENDING_REASON,
   pendingWriteReason,
 } from "@/lib/offline-writes";
@@ -809,7 +809,7 @@ export function CommitComments({
       case creating !== undefined:
         return pendingWriteReason(creating.paused, COMMENT_POST_PENDING_REASON);
       case editing !== undefined:
-        return pendingWriteReason(editing.paused, "Saving a comment edit…");
+        return pendingWriteReason(editing.paused, COMMENT_EDIT_PENDING_REASON);
       case deleting !== undefined:
         return deleteCommentReason;
       default:
@@ -1207,6 +1207,19 @@ export function CommitLineComposer({
   const canPost = disabledReason === null;
 
   const rangeHint = isRange ? RANGE_HINT[provider](line) : null;
+  // The post settles by itself, so its wait outranks the line's refusal.
+  const commentReason = (() => {
+    switch (true) {
+      case createLineComment.isPending:
+        return COMMENT_POST_PENDING_REASON;
+      case disabledReason !== null:
+        return disabledReason;
+      case !body.trim():
+        return "Write a comment first";
+      default:
+        return null;
+    }
+  })();
 
   function submit() {
     const text = body.trim();
@@ -1275,22 +1288,21 @@ export function CommitLineComposer({
           variant="outline"
           size="sm"
           disabled={!body.trim() || !canPost || createLineComment.isPending}
-          reason={
-            disabledReason ?? (!body.trim() ? "Write a comment first" : null)
-          }
+          reason={commentReason}
           title={SUBMIT_HINT}
           onClick={submit}
         >
           Comment
         </DisabledReasonButton>
-        <Button
+        <DisabledReasonButton
           variant="ghost"
           size="sm"
           disabled={createLineComment.isPending}
+          reason={COMMENT_POST_PENDING_REASON}
           onClick={guard.requestClose}
         >
           Cancel
-        </Button>
+        </DisabledReasonButton>
       </div>
     </div>
   );

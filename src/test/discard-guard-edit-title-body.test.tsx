@@ -412,11 +412,94 @@ describe("a partial save's re-seed", () => {
     await waitFor(() => expect(dialog()).toBeNull());
     expect(promptDialog()).toBeNull();
   });
+
+  function imageSetup(save: ImageSave) {
+    vi.mocked(attachmentStage).mockImplementation(async (session) => ({
+      session: session ?? "0".repeat(29) + "a01",
+      name: "image-1.png",
+      mime: "image/png",
+      size: 2,
+      width: 1,
+      height: 1,
+    }));
+    URL.createObjectURL = vi.fn(() => "blob:partial");
+    URL.revokeObjectURL = vi.fn();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const ui = (fresh: { title: string; body: string }) => (
+      <QueryClientProvider client={client}>
+        <ImageHost save={save} fresh={fresh} />
+        <ConfirmDialogHost />
+      </QueryClientProvider>
+    );
+    const pasteImage = async () => {
+      fireEvent.paste(desc(), {
+        clipboardData: {
+          files: [
+            new File([new Uint8Array([1, 2])], "shot.png", {
+              type: "image/png",
+            }),
+          ],
+          types: ["Files"],
+          getData: () => "",
+        },
+      });
+      await waitFor(() => expect(desc().value).toContain("](image-1.png)"));
+    };
+    return { ui, pasteImage };
+  }
+
+  // Control: mark the submitted title at the re-seed (`title: value.title`);
+  // the untouched Cancel then asks.
+  it("keeps a title follow that landed while the save ran", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<unknown>();
+    const save = vi.fn<ImageSave>(() => pending.promise);
+    const { ui, pasteImage } = imageSetup(save);
+    const view = render(ui({ title: "Seven", body: "Before" }));
+    await open();
+    await pasteImage();
+    await user.click(saveButton());
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+
+    view.rerender(ui({ title: "Retitled", body: "Before" }));
+    await waitFor(() => expect(titleBox().value).toBe("Retitled"));
+    await act(async () =>
+      pending.resolve({ failedAttachments: ["image-1.png"], body: "Stored" }),
+    );
+    await waitFor(() => expect(desc().value).toMatch(/^Stored/));
+    expect(titleBox().value).toBe("Retitled");
+    await user.click(inDialog("button", "Cancel"));
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(promptDialog()).toBeNull();
+  });
+
+  // Control: keep the current title mark at the re-seed
+  // (`{ ...markedRef.current, body: reseeded }`); the untouched Cancel then asks.
+  it("marks a title the save persisted", async () => {
+    const user = userEvent.setup();
+    const save = vi.fn<ImageSave>(async () => ({
+      failedAttachments: ["image-1.png"],
+      body: "Stored",
+    }));
+    const { ui, pasteImage } = imageSetup(save);
+    render(ui({ title: "Seven", body: "Before" }));
+    await open();
+    await user.type(titleBox(), " typed");
+    await pasteImage();
+    await user.click(saveButton());
+    await waitFor(() => expect(desc().value).toMatch(/^Stored/));
+    expect(titleBox().value).toBe("Seven typed");
+    await user.click(inDialog("button", "Cancel"));
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(promptDialog()).toBeNull();
+  });
 });
 
 describe("a save still running", () => {
-  // Control: drop `!canResume()` from the hook's dirty check; the first
-  // close here asks.
+  // Control: drop `!ownSaveResumes() &&` from the hook's dirty check; the
+  // first close here asks.
   it("closes without asking, reopens with the text, and asks once the save failed in view", async () => {
     const user = userEvent.setup();
     const pending = deferred<unknown>();

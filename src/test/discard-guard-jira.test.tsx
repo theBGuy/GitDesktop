@@ -1,6 +1,6 @@
-// Create Jira issue: a user close of changed text asks before discarding it; a
-// close the next open would undo (a draft generating, a create in flight) does
-// not.
+// Create Jira issue: a user close of changed text asks before discarding it;
+// only the dialog's own send skips the prompt, and a confirmed discard keeps
+// nothing for the next open.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -29,11 +29,12 @@ vi.mock("@/lib/jira/api", async (importOriginal) => ({
 const gen = vi.hoisted(() => ({
   generating: false,
   generate: vi.fn(),
+  cancel: vi.fn(),
 }));
 vi.mock("@/features/issues/useGenerateIssueDraft", () => ({
   useGenerateIssueDraft: () => ({
     generate: gen.generate,
-    cancel: vi.fn(),
+    cancel: gen.cancel,
     generating: gen.generating,
   }),
 }));
@@ -228,7 +229,6 @@ describe("what counts as changed", () => {
   });
 });
 
-// Control: drop the keep arms from isDirty; both closes ask.
 /** Fills the summary and presses Create; the create runs until `reject`. */
 async function submitPending(user: User, summary: string) {
   let reject: (e: unknown) => void = () => undefined;
@@ -341,7 +341,7 @@ describe("a kept draft", () => {
     await screen.findByRole("dialog", { name: "Discard this draft?" });
   });
 
-  // Control: drop `keptFailure` from the seed's keep; first failure: the
+  // Control: drop `failedWhileClosedRef` from the seed's `keptSend`; first failure: the
   // reopened summary is empty.
   it("keeps a draft whose create fails while closed, and says so in a toast", async () => {
     const user = userEvent.setup();
@@ -405,5 +405,115 @@ describe("a kept draft", () => {
     act(() => control.rerender());
     await pressEscape(user);
     await screen.findByRole("dialog", { name: "Discard this draft?" });
+  });
+});
+
+describe("Discard draft during a generation", () => {
+  // Holds the drafter's run after it wrote a draft; settles when told.
+  function heldRun() {
+    const run = { finish: (_ok: boolean) => undefined as void };
+    gen.generate.mockImplementationOnce(
+      async (args: {
+        onResult: (d: { title: string; body: string }) => void;
+      }) => {
+        args.onResult({ title: "Drafted title", body: "Drafted body" });
+        return new Promise<boolean>((resolve) => {
+          run.finish = resolve;
+        });
+      },
+    );
+    return run;
+  }
+
+  async function startRun(user: User) {
+    const run = heldRun();
+    mount();
+    await user.type(summaryBox(), "Typed");
+    await user.click(
+      within(dialog() as HTMLElement).getByRole("button", {
+        name: "Draft with AI",
+        hidden: true,
+      }),
+    );
+    await waitFor(() => expect(gen.generate).toHaveBeenCalled());
+    gen.generating = true;
+    act(() => control.rerender());
+    return run;
+  }
+
+  async function settleRun(run: { finish: (ok: boolean) => void }) {
+    gen.generating = false;
+    await act(async () => run.finish(true));
+    act(() => control.rerender());
+  }
+
+  const readyToasts = () =>
+    vi
+      .mocked(toast.success)
+      .mock.calls.filter(([title]) => title === "Issue draft ready");
+
+  // Control: drop both the flag arming and `opts.cancel()` from the hook's
+  // `discard`; first failure: `cancel` was called 0 times.
+  it("cancels the run, whose settle while closed toasts nothing; the reopen is fresh", async () => {
+    const user = userEvent.setup();
+    vi.mocked(toast.success).mockClear();
+    vi.mocked(toast.error).mockClear();
+    gen.cancel.mockClear();
+    const run = await startRun(user);
+    await pressEscape(user);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(gen.cancel).toHaveBeenCalledTimes(1);
+    await settleRun(run);
+    expect(readyToasts()).toEqual([]);
+    expect(toast.error).not.toHaveBeenCalled();
+    await reopenDialog(user);
+    expect(summaryBox().value).toBe("");
+  });
+
+  // Control: read the seed's discarded marker as false AND drop the hook
+  // `discard`'s flag arming; first failure: the reopened box reads "Drafted title"
+  // or "Typed".
+  it("a reopen while the run still reports generating reseeds", async () => {
+    const user = userEvent.setup();
+    vi.mocked(toast.success).mockClear();
+    const run = await startRun(user);
+    await pressEscape(user);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    await reopenDialog(user);
+    expect(summaryBox().value).toBe("");
+    await settleRun(run);
+    expect(summaryBox().value).toBe("");
+    expect(readyToasts()).toEqual([]);
+  });
+
+  // Control: read the seed's discarded marker as false; first failure: the
+  // reopened summary reads "Filed once".
+  it("after a relink during its create, Discard draft, and a relink back, the reopen is fresh", async () => {
+    const user = userEvent.setup();
+    mount();
+    await submitPending(user, "Filed once");
+    hostState.link = { ...LINK, projectKey: "OTHER", projectName: "Other" };
+    act(() => control.rerender());
+    await pressEscape(user);
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    hostState.link = LINK;
+    act(() => control.rerender());
+    await reopenDialog(user);
+    expect(summaryBox().value).toBe("");
   });
 });

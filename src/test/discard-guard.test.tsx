@@ -47,6 +47,7 @@ function Host({
   seed = "",
   dirty,
   onOpenChange,
+  onDiscard,
   onReason,
   onDetails,
   controls,
@@ -56,6 +57,7 @@ function Host({
   /** Overrides the text compare: the latest render's value must win. */
   dirty?: boolean;
   onOpenChange: (open: boolean, details?: DialogDetails) => void;
+  onDiscard?: () => void;
   onReason?: (reason: string) => void;
   /** Each Dialog event's details, after the guard handled them. */
   onDetails?: (details: DialogDetails) => void;
@@ -72,6 +74,7 @@ function Host({
       onOpenChange(next, details);
       setOpen(next);
     },
+    onDiscard,
   });
   useEffect(() => {
     if (!controls) return;
@@ -690,6 +693,185 @@ describe("focus and timing after Discard", () => {
     act(() => controls.guard?.requestClose());
     expect(ask).not.toHaveBeenCalled();
     await waitFor(() => expect(hostDialog()).toBeNull());
+  });
+});
+
+describe("focus after Keep editing", () => {
+  /** Runs `move` synchronously when the prompt's close completes, the way a
+   *  modal host's focus manager takes focus back to its first control. */
+  function onPromptClosed(move: () => void): () => boolean {
+    let moved = false;
+    const before = useConfirm.getState().closesCompleted;
+    const stop = useConfirm.subscribe((s) => {
+      if (s.closesCompleted === before) return;
+      stop();
+      move();
+      moved = true;
+    });
+    return () => moved;
+  }
+  const cornerX = () =>
+    within(hostDialog() as HTMLElement).getByRole("button", {
+      name: "Close",
+      hidden: true,
+    });
+  const keepEditing = (user: ReturnType<typeof userEvent.setup>) =>
+    user.click(
+      within(promptDialog() as HTMLElement).getByRole("button", {
+        name: "Keep editing",
+      }),
+    );
+
+  // Control: drop the `refocus.current = …` assignment in the answer's Keep
+  // editing arm; focus stays on the corner X.
+  it.each([
+    {
+      name: "Escape",
+      start: async (user: ReturnType<typeof userEvent.setup>) => {
+        act(() => body().focus());
+        await user.keyboard("{Escape}");
+      },
+      target: () => body() as HTMLElement,
+    },
+    {
+      name: "Cancel",
+      start: async (user: ReturnType<typeof userEvent.setup>) => {
+        await user.click(
+          within(hostDialog() as HTMLElement).getByRole("button", {
+            name: "Cancel",
+            hidden: true,
+          }),
+        );
+      },
+      target: () =>
+        within(hostDialog() as HTMLElement).getByRole("button", {
+          name: "Cancel",
+          hidden: true,
+        }),
+    },
+  ])(
+    "$name: focus returns over the host's own refocus",
+    async ({ start, target }) => {
+      const { user } = renderHost();
+      await openHost(user);
+      await user.type(body(), "Half a thought");
+      await start(user);
+      await waitFor(() => expect(promptDialog()).not.toBeNull());
+      const stolen = onPromptClosed(() => cornerX().focus());
+      await keepEditing(user);
+      await waitFor(() => expect(promptDialog()).toBeNull());
+      await waitFor(() => expect(stolen()).toBe(true));
+      await waitFor(() => expect(document.activeElement).toBe(target()));
+      expect(body().value).toBe("Half a thought");
+    },
+  );
+
+  // Control: make the rAF callback focus unconditionally (drop the lost-or-
+  // in-dialog condition); focus is pulled back off the Open button.
+  it("leaves focus the user moved outside the dialog", async () => {
+    const { user } = renderHost();
+    await openHost(user);
+    await user.type(body(), "x");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(promptDialog()).not.toBeNull());
+    const opener = screen.getByRole("button", { name: "Open", hidden: true });
+    const moved = onPromptClosed(() => opener.focus());
+    await keepEditing(user);
+    await waitFor(() => expect(moved()).toBe(true));
+    await act(() => new Promise((r) => requestAnimationFrame(() => r(null))));
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(document.activeElement).toBe(opener);
+  });
+});
+
+describe("onDiscard", () => {
+  // Control: call `onDiscard` after `onOpenChange(false)` in closeLater; first
+  // failure: the log reads close before discard.
+  it.each(ROUTES)(
+    "$name: Discard draft runs it once, before the close and in the same task",
+    async ({ close }) => {
+      const log: string[] = [];
+      const onDiscard = vi.fn(() => {
+        log.push("discard");
+        queueMicrotask(() => log.push("microtask"));
+      });
+      const onOpenChange = vi.fn((open: boolean) => {
+        if (!open) log.push("close");
+      });
+      const { user } = renderHost({ onDiscard, onOpenChange });
+      await openHost(user);
+      await user.type(body(), "x");
+      await close(user);
+      await screen.findByRole("dialog", { name: "Discard this draft?" });
+      await user.click(screen.getByRole("button", { name: "Discard draft" }));
+      await waitFor(() => expect(hostDialog()).toBeNull());
+      expect(onDiscard).toHaveBeenCalledTimes(1);
+      expect(log).toEqual(["discard", "close", "microtask"]);
+      expect(closedWith(onOpenChange)).toEqual([[false, undefined]]);
+    },
+  );
+
+  // Control: call `onDiscard` from requestClose's clean arm; first failure:
+  // the clean Cancel case sees one call.
+  it.each(ROUTES)("$name on a clean form never runs it", async ({ close }) => {
+    const onDiscard = vi.fn();
+    const { user } = renderHost({ onDiscard, seed: "Seeded" });
+    await openHost(user);
+    await close(user);
+    await waitFor(() => expect(hostDialog()).toBeNull());
+    expect(onDiscard).not.toHaveBeenCalled();
+  });
+
+  // Control: drop closeLater's session check; first failure: one call.
+  it("never runs for Keep editing, an app-made close or a host close while pending", async () => {
+    const onDiscard = vi.fn();
+    const { user, controls, onOpenChange } = renderHost({ onDiscard });
+    await openHost(user);
+    await user.type(body(), "x");
+    await user.keyboard("{Escape}");
+    await screen.findByRole("dialog", { name: "Discard this draft?" });
+    await user.click(screen.getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(promptDialog()).toBeNull());
+    expect(hostDialog()).not.toBeNull();
+    // A confirmed discard whose session moves on before its close lands.
+    await user.keyboard("{Escape}");
+    await screen.findByRole("dialog", { name: "Discard this draft?" });
+    act(() => useConfirm.getState().answer(true));
+    // The answer's continuation has run (the close is pending) when the host
+    // closes the dialog itself.
+    await act(() => Promise.resolve());
+    act(() => controls.setOpen(false));
+    await waitFor(() => expect(hostDialog()).toBeNull());
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(onDiscard).not.toHaveBeenCalled();
+    expect(closedWith(onOpenChange)).toHaveLength(0);
+  });
+
+  // Control: keep the timer alive on unmount; first failure: one call.
+  it("never runs when the host unmounts before the pending close", async () => {
+    const onDiscard = vi.fn();
+    const user = userEvent.setup();
+    const hostView = render(
+      <Host onOpenChange={vi.fn()} onDiscard={onDiscard} />,
+    );
+    render(wrap(null));
+    await openHost(user);
+    await user.type(body(), "x");
+    await user.keyboard("{Escape}");
+    await screen.findByRole("dialog", { name: "Discard this draft?" });
+    const before = useConfirm.getState().closesCompleted;
+    const completed = new Promise<void>((resolve) => {
+      const stop = useConfirm.subscribe((s) => {
+        if (s.closesCompleted === before) return;
+        stop();
+        resolve();
+      });
+    });
+    act(() => useConfirm.getState().answer(true));
+    await completed;
+    hostView.unmount();
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(onDiscard).not.toHaveBeenCalled();
   });
 });
 
