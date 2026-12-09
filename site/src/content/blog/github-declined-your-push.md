@@ -1,6 +1,6 @@
 ---
 title: "GH001 and GH013: why GitHub declined your push"
-description: "GH001 and GH013 mean GitHub declined your push and kept none of it. How to read its messages, then get past a large file, a committed secret or a branch rule."
+description: "A GH001 or GH013 error means GitHub declined your push and no commit landed. How to read it, then get past a large file, a committed secret or a branch rule."
 pubDate: 2026-12-09
 author: theBGuy
 pillar: git-safety
@@ -62,8 +62,9 @@ with yours. The [force push](/blog/force-push-without-overwriting-work/) and
 
 [GitHub's documentation][large-files] sets two sizes. GitHub declines a push
 that carries a file larger than 100 MiB, and it warns about files larger than
-50 MiB but accepts them. Its messages say MB where the documentation says MiB,
-which is why the same video shows as 126 MB in the LFS output further down.
+50 MiB but accepts them. Its messages say MB where the documentation says
+MiB, and Git LFS counts in decimal megabytes, so the same video shows as 126
+MB in the LFS output further down.
 
 If the video should stay in the repository, go to [Keep the file in Git
 LFS](#gh001-keep-the-file-in-git-lfs) before you commit anything else.
@@ -101,11 +102,13 @@ commit that added the video, two commits back, is still there. The new commit
 removes the file only from the tip. Keep that untrack commit anyway, because
 it stops the rewrite below from deleting the video from your folder.
 
-If you already deleted the video with a plain `git rm`, it's gone from your
-folder too. Copy it back before the rewrite, from the commit that added it, which
-`git log --oneline -- media/walkthrough.mp4` lists last. Here that's `3f47b5f`,
-so the command is `git restore --source=3f47b5f media/walkthrough.mp4`, with
-your own hash in its place. Add the path to `.gitignore` and commit that.
+If you already deleted the video with a plain `git rm`, it's gone from
+your folder too. Copy it back before the rewrite. The first line of
+`git log --oneline --diff-filter=AM -- media/walkthrough.mp4` is the
+newest commit that added or changed the file, since the filter skips
+the commit that deleted it. Here that's `3f47b5f`, so the command is
+`git restore --source=3f47b5f media/walkthrough.mp4`, with your own hash in
+its place. Add the path to `.gitignore` and commit that.
 
 ## GH001: take the file out of every declined commit
 
@@ -367,18 +370,20 @@ When the token sits in code you keep, removing the file would remove that code
 too. Edit the token out of each commit the message lists instead. [GitHub's
 guide to blocked pushes][blocked-push] does that with an interactive rebase.
 
-If the match is a test value or a false positive, the `unblock-secret` URL
-lets you allow it. Open the URL signed in as the account that pushed, give a
+With either fix, the token never reached the repository on GitHub, but your
+own repository still has it in the old commits, through the reflog and, after
+`filter-branch`, its backup ref.
+
+For a test value or a false positive, the `unblock-secret` URL lets you push
+the match as it is. Open the URL signed in as the account that pushed, give a
 reason if asked, and push again within three hours. When the repository itself
 has push protection on, "It's used in tests" and "It's a false positive"
 record a closed secret scanning alert, and "I'll fix it later" leaves the
 alert open. In an organization that reviews bypasses, the page asks you to
 request one instead.
 
-The token never reached the repository on GitHub, but your own repository
-still has it in the old commits, through the backup ref and the reflog. A
-secret that reached a remote some other way needs revoking, since rewriting
-history doesn't take it back.
+A real secret that reaches a remote, through an allowed push or some other
+way, needs revoking, since rewriting history doesn't take it back.
 
 ## GH013: a rule that requires a pull request
 
