@@ -61,6 +61,8 @@ interface HostProps {
   /** The remote hosts' `attach` (the keep arm reads its draft key). */
   attach?: boolean;
   draftKey?: string;
+  /** The keyed hosts' `attach.reread`. */
+  reread?: () => Promise<unknown>;
   fresh?: { title: string; body: string } | null;
   /** null renders the dialog without `discardNoun`. */
   noun?: Noun | null;
@@ -76,6 +78,7 @@ function Host({
   save = async () => undefined,
   attach = false,
   draftKey = KEY,
+  reread,
   fresh,
   noun = "issue",
   generated,
@@ -83,7 +86,7 @@ function Host({
   const edit = useEditTitleBody({
     onSave: (value) => save(value),
     fresh,
-    attach: attach ? { draftKey, kind: "issue" } : undefined,
+    attach: attach ? { draftKey, kind: "issue", reread } : undefined,
   });
   handle.edit = edit;
   const generate =
@@ -597,5 +600,32 @@ describe("a save still running", () => {
       "Your changes are already being saved and will be saved anyway.",
     );
     expect(asked).not.toHaveTextContent("won't come back");
+  });
+
+  // Control: key the dialog's `sendingBody` on `form.state.isSubmitting`; the
+  // prompt during the re-read says the save continues.
+  it("drops the saving line once the save failed, while its re-read still runs", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<unknown>();
+    const save = vi.fn<Save>(() => pending.promise);
+    const reread = vi.fn(() => new Promise<unknown>(() => undefined));
+    mount({ save, attach: true, reread });
+    await open();
+    await user.type(titleBox(), " typed");
+    await user.click(saveButton());
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    await act(async () =>
+      pending.reject({ kind: "timeout", message: "may have landed" }),
+    );
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(reread).toHaveBeenCalledTimes(1));
+    await user.click(inDialog("button", "Cancel"));
+    const asked = await screen.findByRole("dialog", {
+      name: "Discard your changes?",
+    });
+    expect(asked).toHaveTextContent(
+      "The issue keeps its current title and description.",
+    );
+    expect(asked).not.toHaveTextContent("already being saved");
   });
 });

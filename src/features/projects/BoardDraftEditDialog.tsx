@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/dialog";
 import {
   type DiscardPrompt,
+  SAVING_DISCARD_BODY,
   useDiscardGuard,
   useTextBaseline,
 } from "@/components/use-discard-guard";
@@ -36,8 +37,6 @@ const DISCARD_PROMPT: DiscardPrompt = {
   kind: "changes",
   body: "The draft item keeps its saved title and description.",
 };
-const SAVING_DISCARD_BODY =
-  "Your changes are already being saved and will be saved anyway.";
 
 /** Whether two login lists name the same people, order ignored. Set-equality rather
  *  than a dirty flag so opening the picker and closing it unchanged still counts as

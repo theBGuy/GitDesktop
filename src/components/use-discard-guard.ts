@@ -19,6 +19,16 @@ export type DiscardPrompt =
   | { kind: "changes"; body: string }
   | { kind: "comment" };
 
+/** A create's `sendingBody` while its own send runs, which a close can't stop;
+ *  a failure then leaves the next open fresh. */
+export const CREATING_DISCARD_BODY =
+  "It's already being created and will be created anyway. If that fails, this draft won't come back.";
+/** An edit's `sendingBody`: one line for every edit surface, naming no failure
+ *  outcome, since a status edit reopened mid-save seeds from the optimistic
+ *  text and a keyed Edit draft can come back. */
+export const SAVING_DISCARD_BODY =
+  "Your changes are already being saved and will be saved anyway.";
+
 /** Read at close time from live form state; never a render-time snapshot. */
 export interface DiscardGuardOptions {
   open: boolean;

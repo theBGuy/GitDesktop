@@ -14,6 +14,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
+  CREATING_DISCARD_BODY,
   type DiscardPrompt,
   useDiscardGuard,
   useTextBaseline,
@@ -156,8 +157,6 @@ function CandidateRow({
 }
 
 const DRAFT_DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
-const DRAFT_CREATING_DISCARD_BODY =
-  "It's already being created and will be created anyway. If that fails, this draft won't come back.";
 
 /** The draft dialog's single-flight hold, in the board's own "Finishing…" register
  *  so the footer and the toolbar's write indicator behind it name the same wait. */
@@ -490,8 +489,7 @@ export function NewDraftDialog({
         body: form.state.values.body,
       }),
     prompt: DRAFT_DISCARD_PROMPT,
-    sendingBody: () =>
-      form.state.isSubmitting ? DRAFT_CREATING_DISCARD_BODY : null,
+    sendingBody: () => (form.state.isSubmitting ? CREATING_DISCARD_BODY : null),
     onOpenChange,
   });
   // keepDefaultValues: otherwise the per-render options sync clobbers the reset

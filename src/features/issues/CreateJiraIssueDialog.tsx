@@ -30,6 +30,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  CREATING_DISCARD_BODY,
   type DiscardPrompt,
   useDiscardGuard,
   useTextBaseline,
@@ -68,10 +69,6 @@ import { cn } from "@/lib/utils";
 import { useGenerateIssueDraft } from "./useGenerateIssueDraft";
 
 const DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
-/** The prompt's body during the dialog's own create, which asks only after a
- *  relink: a confirmed discard then resets the next open, failure or not. */
-const CREATING_DISCARD_BODY =
-  "It's already being created and will be created anyway. If that fails, this draft won't come back.";
 
 /**
  * Create an issue in the linked Jira project. Mirrors the local/GitHub create
@@ -236,6 +233,8 @@ export function CreateJiraIssueDialog({
         body: form.state.values.body,
       }),
     prompt: DISCARD_PROMPT,
+    // Asked mid-create only after a relink: a confirmed discard then resets the
+    // next open, failure or not.
     sendingBody: () => (ownSendRunning() ? CREATING_DISCARD_BODY : null),
     onOpenChange,
     onDiscard: () => {

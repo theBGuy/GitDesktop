@@ -14,6 +14,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
+  CREATING_DISCARD_BODY,
   type DiscardPrompt,
   useDiscardGuard,
   useTextBaseline,
@@ -41,10 +42,6 @@ import { cn } from "@/lib/utils";
 import { useGenerateIssueDraft } from "./useGenerateIssueDraft";
 
 const DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
-/** The prompt's body while this draft's own create runs: a discard can't stop
- *  it, and a failure then leaves the next open fresh. */
-const CREATING_DISCARD_BODY =
-  "It's already being created and will be created anyway. If that fails, this draft won't come back.";
 
 export function CreateLocalIssueDialog({
   repoPath,

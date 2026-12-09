@@ -637,12 +637,11 @@ describe("Status update", () => {
     const idle = await promptText(user, "Note", "Discard this draft?");
     expect(idle).toContain(lost);
     expect(idle).not.toContain("already being posted");
-    await user.click(
-      screen.getByRole("combobox", { name: "Status", hidden: true }),
-    );
-    await user.click(
-      await screen.findByRole("option", { name: "Complete", hidden: true }),
-    );
+    const status = () =>
+      screen.getByRole("combobox", { name: "Status", hidden: true });
+    await user.click(status());
+    await user.click(await screen.findByRole("option", { name: "Complete" }));
+    await waitFor(() => expect(status()).toHaveTextContent("Complete"));
     await user.click(
       within(dialogOf("Note") as HTMLElement).getByRole("button", {
         name: "Post update",
@@ -671,12 +670,11 @@ describe("Status update", () => {
     );
     render(wrap(<StatusHost initial={{ mode: "create" }} onSave={onSave} />));
     await user.type(field("Note"), "Slipping a week");
-    await user.click(
-      screen.getByRole("combobox", { name: "Status", hidden: true }),
-    );
-    await user.click(
-      await screen.findByRole("option", { name: "Complete", hidden: true }),
-    );
+    const status = () =>
+      screen.getByRole("combobox", { name: "Status", hidden: true });
+    await user.click(status());
+    await user.click(await screen.findByRole("option", { name: "Complete" }));
+    await waitFor(() => expect(status()).toHaveTextContent("Complete"));
     await user.click(
       within(dialogOf("Note") as HTMLElement).getByRole("button", {
         name: "Post update",

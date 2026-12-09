@@ -46,6 +46,7 @@ import {
 } from "@/components/ui/select";
 import {
   type DiscardPrompt,
+  SAVING_DISCARD_BODY,
   useDiscardGuard,
   useTextBaseline,
 } from "@/components/use-discard-guard";
@@ -536,12 +537,11 @@ const STATUS_DISCARD_PROMPT: Record<"create" | "edit", DiscardPrompt> = {
   create: { kind: "draft" },
   edit: { kind: "changes", body: "The status update stays as it was." },
 };
-/** The prompt's body while the dialog's own write runs. An edit's is silent on a
- *  failure: its entry stays editable mid-save and seeds a reopen optimistically. */
+/** The prompt's body while the dialog's own write runs. */
 const STATUS_SENDING_BODY: Record<"create" | "edit", string> = {
   create:
     "It's already being posted and will be posted anyway. If that fails, this draft won't come back.",
-  edit: "Your changes are already being saved and will be saved anyway.",
+  edit: SAVING_DISCARD_BODY,
 };
 
 /** A date control's last report: its raw text and whether the browser could
