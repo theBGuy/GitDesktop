@@ -1,6 +1,6 @@
 ---
 title: "GH001 and GH013: why GitHub declined your push"
-description: "A GH001 or GH013 error means GitHub declined your push and no commit landed. How to read it, then get past a large file, a committed secret or a branch rule."
+description: "A GH001 or GH013 error means GitHub declined your push before the branch moved. How to read it, then get past a large file, a committed secret or a branch rule."
 pubDate: 2026-12-09
 author: theBGuy
 pillar: git-safety
@@ -66,15 +66,15 @@ that carries a file larger than 100 MiB, and it warns about files larger than
 MiB, and Git LFS counts in decimal megabytes, so the same video shows as 126
 MB in the LFS output further down.
 
+Both ways past it, taking the file out or moving it to Git LFS, start from a
+clean working tree, a file that kept one name, and no other remote with the
+declined commits. If yours differs, or you already deleted the file with a plain
+`git rm`, read [When your setup differs](#gh001-when-your-setup-differs) first.
+
 If the video should stay in the repository, go to [Keep the file in Git
 LFS](#gh001-keep-the-file-in-git-lfs) before you commit anything else.
 
-To take it out, start with no staged or unstaged changes. The rewrite below
-refuses them, and the untrack commit would sweep staged files in. If `git status`
-lists changes to tracked files, commit them (an edit to `.gitignore` above
-all) or run `git stash`, then `git stash pop` after the push.
-
-So you untrack the video, add `media/walkthrough.mp4` to `.gitignore` in your
+You untrack the video, add `media/walkthrough.mp4` to `.gitignore` in your
 editor, commit, and push again. (In Windows PowerShell 5.1, `>>` would add
 that line in UTF-16, which Git can't read.)
 
@@ -101,14 +101,6 @@ GitHub declines the push again. GitHub checks every commit in it, and the
 commit that added the video, two commits back, is still there. The new commit
 removes the file only from the tip. Keep that untrack commit anyway, because
 it stops the rewrite below from deleting the video from your folder.
-
-If you already deleted the video with a plain `git rm`, it's gone from
-your folder too. Copy it back before the rewrite. The first line of
-`git log --oneline --diff-filter=AM -- media/walkthrough.mp4` is the
-newest commit that added or changed the file, since the filter skips
-the commit that deleted it. Here that's `3f47b5f`, so the command is
-`git restore --source=3f47b5f media/walkthrough.mp4`, with your own hash in
-its place. Add the path to `.gitignore` and commit that.
 
 ## GH001: take the file out of every declined commit
 
@@ -154,7 +146,7 @@ the first declined one plus a fresh commit, flattened a merge of `origin/main`
 into your own commit. It also failed on a first push to an empty repository.
 `filter-branch` handled both.
 
-Afterwards the log has the same commits under new hashes, except `3c40cfb`,
+Afterward the log has the same commits under new hashes, except `3c40cfb`,
 which GitHub already had. The video is still in `media/`, marked `!!` as
 ignored, and the push goes through:
 
@@ -177,12 +169,6 @@ newest commit or an older one, a branch never pushed, a branch pushed before,
 a first push to an empty repository, and a merge of `origin/main` among the
 declined commits. When a later commit had already deleted the file, it cleared
 the declined commits as well, with no copy left to keep.
-
-Another remote, such as a mirror, may already have some of those commits. Then
-the command prints `Found nothing to rewrite` or warns that `refs/heads/main`
-is unchanged, or GitHub declines the next push again. Run it again with
-`--remotes=origin` in place of `--remotes`. If you sign your commits, sign
-the rewritten ones again, because `filter-branch` drops their signatures.
 
 The old commits, video included, stay in your repository after the push.
 `git for-each-ref refs/original` lists the backup ref `filter-branch` made,
@@ -219,9 +205,9 @@ It ships with Git for Windows and with GitHub Desktop; elsewhere, install
 it from git-lfs.com.
 
 `git lfs migrate import` rewrites the declined commits. It stops at any
-uncommitted change, untracked files included, and offers to override
-them while warning they'll be lost. Answer `n`, run `git stash -u`,
-migrate, then `git stash pop`:
+uncommitted change, untracked files included, and offers to override them
+while warning they'll be lost; answer `n` and see [the cases after this
+section](#gh001-when-your-setup-differs). From a clean working tree:
 
 ```sh
 $ git lfs migrate import --include="media/walkthrough.mp4"
@@ -252,6 +238,40 @@ $ git lfs ls-files
 The migration also installed LFS's hooks, so the next push uploads the video
 to LFS storage. A free account includes 10 GiB of LFS storage ([GitHub's
 LFS billing page][lfs-billing]).
+
+## GH001: when your setup differs
+
+Both routes above assume the clean setup described before the untrack step.
+Each case below adds or changes a step.
+
+- With uncommitted changes, commit anything staged before the untrack commit,
+  which would otherwise sweep it in. After that commit, if `git status` still
+  lists changes, run `git stash` before `filter-branch` and `git stash pop` after
+  the push. The file is untracked by then, so the stash leaves it in your folder.
+- On the LFS route, commit any edit to the video itself first, so the
+  migration converts that version too. If `git status` still lists changes,
+  run `git stash -u` before migrating and `git stash pop` after.
+- A file you deleted with a plain `git rm` is gone from your
+  folder too, so copy it back before the rewrite. The first line of
+  `git log --oneline --diff-filter=AM -- media/walkthrough.mp4` is the
+  newest commit that added or changed the file, since the filter skips
+  the commit that deleted it. Here that's `3f47b5f`, so the command is
+  `git restore --source=3f47b5f media/walkthrough.mp4`, with your own hash
+  in its place. Add the path to `.gitignore` and commit that in place of
+  the untrack commit.
+- A file renamed in any declined commit needs every name in the command, or
+  it still goes out under the old name and GitHub declines the push again.
+  `git log --follow --name-only --format= -- media/walkthrough.mp4` lists
+  them; run it before rewriting. Put each name, in single quotes, after
+  `--ignore-unmatch`, or join them with commas in `--include` for LFS.
+- When another remote, such as a mirror, already has some of the
+  declined commits, both commands skip them and leave the file in them.
+  `filter-branch` then prints `Found nothing to rewrite` or warns that
+  `refs/heads/main` is unchanged, or GitHub declines the next push again.
+  Use `--remotes=origin` in place of `--remotes` for `filter-branch`, or add
+  `--include-ref=HEAD --exclude-ref=refs/remotes/origin/main` to the migration.
+- Signed commits need signing again after either rewrite: `filter-branch` drops
+  their signatures, and the migration keeps the old ones, which no longer verify.
 
 ## GH013: push protection found a secret
 
@@ -325,10 +345,12 @@ GitHub Secret Protection.
 
 When the secret sits in a file that shouldn't be in the repository at
 all, like this `.env`, take it out the way the [video came
-out](#gh001-take-the-file-out-of-every-declined-commit). Untrack it with
-`git rm --cached .env`, add it to `.gitignore` and commit. That commit alone
-isn't enough, because the commit that added the token is still in the push.
-Then run the same `filter-branch` command with `.env`:
+out](#gh001-take-the-file-out-of-every-declined-commit). The `filter-branch`
+[cases for other setups](#gh001-when-your-setup-differs) apply here too, with
+`.env` in place of the video. Untrack it with `git rm --cached .env`, add it
+to `.gitignore` and commit. That commit alone isn't enough, because the commit
+that added the token is still in the push. Then run the same `filter-branch`
+command with `.env`:
 
 ```sh
 $ git filter-branch -f --prune-empty --index-filter "git rm --cached --ignore-unmatch '.env'" -- HEAD --not --remotes
@@ -435,9 +457,9 @@ checking it out](/blog/update-a-branch-without-checking-it-out/) covers why.
 Uncommitted changes come along to the new branch. To open the pull request,
 follow the URL GitHub printed.
 
-GitHub's older branch protection rules decline a push
-with a different code, `GH006`, and the words *Protected branch update
-failed* ([GitHub's documentation][protected-branches]).
+GitHub's older branch protection rules decline a push with a different
+code, `GH006`, and the words *Protected branch update failed*, as
+[GitHub's documentation][protected-branches] shows.
 
 Until a push lands, your history is still yours to edit.
 
