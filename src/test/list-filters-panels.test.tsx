@@ -184,9 +184,11 @@ function discussions(count: number): DiscussionInfo[] {
 
 const st = () => useUiStore.getState();
 
-// The keys a per-tab case below has exercised; the last case fails on any key of
-// DEFAULT_LIST_FILTERS missing here, so a new key needs a case of its own. Run
-// that case with the whole file: a name filter leaves keys uncounted.
+// The keys the per-tab cases below exercise; the last case fails on any key of
+// DEFAULT_LIST_FILTERS missing here, so a new key needs a case of its own. Each
+// case registers its keys on the line above its `it`, when the case is defined,
+// so the roster holds them under a name filter too. The trade: it proves a case
+// exists for each key, not that the case ran (a skipped case still counts).
 const covered = new Set<string>();
 const covers = (...keys: (keyof ListFilters)[]) => {
   for (const k of keys) covered.add(k);
@@ -331,6 +333,7 @@ afterEach(() => {
 describe("the pull request list keeps its state per tab", () => {
   beforeEach(() => useUiStore.setState({ repoTab: "pulls" }));
 
+  covers("prState", "prSearch");
   it("tab B shows Open while tab A stays on Merged", async () => {
     const user = userEvent.setup();
     renderLive((repo) => <PullRequestsPanel repoPath={repo} />);
@@ -358,7 +361,6 @@ describe("the pull request list keeps its state per tab", () => {
     expect(pressed("Pull request state", "Merged")).toBe("true");
     expect(search().value).toBe("alpha");
     expect(saved.get(B)).toMatchObject({ prState: "open", prSearch: "beta" });
-    covers("prState", "prSearch");
   });
 
   it("an off-list open aligns the arriving tab only", async () => {
@@ -576,6 +578,7 @@ describe("the pull request list keeps its state per tab", () => {
 describe("the issue list keeps its state per tab", () => {
   beforeEach(() => useUiStore.setState({ repoTab: "issues" }));
 
+  covers("issueState", "issueSearch", "issueLimit");
   it("restores its state tab, search and depth on return", async () => {
     const user = userEvent.setup();
     renderLive((repo) => <IssuesPanel repoPath={repo} />);
@@ -613,7 +616,6 @@ describe("the issue list keeps its state per tab", () => {
     });
     expect(pressed("Issue state", "Open")).toBe("true");
     expect(saved.get(B)?.issueState).toBe("closed");
-    covers("issueState", "issueSearch", "issueLimit");
   });
 
   it("two Load more presses in one batch add two pages", async () => {
@@ -630,6 +632,7 @@ describe("the issue list keeps its state per tab", () => {
 describe("the discussions list keeps its state per tab", () => {
   beforeEach(() => useUiStore.setState({ repoTab: "discussions" }));
 
+  covers("discussionsSearch", "discussionsCategory", "discussionsLimit");
   it("restores its search, category and depth on return", async () => {
     const user = userEvent.setup();
     vi.mocked(ghDiscussionCategories).mockResolvedValue({
@@ -688,7 +691,6 @@ describe("the discussions list keeps its state per tab", () => {
     ]);
     for (const call of vi.mocked(ghDiscussionList).mock.calls.slice(before))
       expect(call).toEqual([A, "C_1", 200]);
-    covers("discussionsSearch", "discussionsCategory", "discussionsLimit");
   });
 
   const IDEAS = { id: "C1", name: "Ideas", emoji: "", isAnswerable: false };
@@ -808,6 +810,7 @@ describe("useRemoteListFilter's picks", () => {
     expect([...result.current.authorFilter]).toEqual(["a", "b"]);
   });
 
+  covers("prAuthors", "prLabels");
   it("tab A's author pick is back after a visit to tab B", () => {
     const { result } = live();
     act(() => result.current.toggleValue("author", "alice", true));
@@ -819,9 +822,9 @@ describe("useRemoteListFilter's picks", () => {
     expect([...result.current.authorFilter]).toEqual(["alice"]);
     expect([...result.current.labelFilter]).toEqual(["bug"]);
     expect(st().listFilters.issueAuthors).toEqual([]);
-    covers("prAuthors", "prLabels");
   });
 
+  covers("issueAuthors", "issueLabels");
   it("the issue list's picks follow the tab too", () => {
     const { result } = renderHook(
       () =>
@@ -845,7 +848,6 @@ describe("useRemoteListFilter's picks", () => {
       issueAuthors: ["bob"],
       issueLabels: [],
     });
-    covers("issueAuthors", "issueLabels");
   });
 
   it("the All preset clears both pick lists of its own list", () => {
@@ -915,6 +917,7 @@ describe("useLocalRemoteFilter serves both lists", () => {
     expect(st().listFilters.issueArchived).toBe(false);
   });
 
+  covers("prArchived", "issueArchived");
   it("each list's archived flag follows the tab", () => {
     const { result } = renderHook(
       () => {
@@ -939,7 +942,6 @@ describe("useLocalRemoteFilter serves both lists", () => {
       prArchived: false,
       issueArchived: true,
     });
-    covers("prArchived", "issueArchived");
   });
 
   it("a write for a repository that is no longer live sets nothing", () => {
@@ -1252,6 +1254,7 @@ describe("History search keeps its text per tab", () => {
     vi.unstubAllGlobals();
   });
 
+  covers("historySearch");
   it("no search runs with the departing tab's text", async () => {
     renderLive((repo) => <HistoryPanel repoPath={repo} />);
     await waitFor(() => expect(grepIn(A)).toEqual(["alpha"]));
@@ -1268,7 +1271,6 @@ describe("History search keeps its text per tab", () => {
       historySearch: "beta",
       historySearchAll: true,
     });
-    covers("historySearch");
   });
 
   it("typing after a switch reads the restored text until the debounce settles", async () => {
@@ -1296,6 +1298,7 @@ describe("History search keeps its text per tab", () => {
     expect(grepIn(A)).toEqual(["alpha"]);
   });
 
+  covers("historySearchAll");
   // B settles on "foo" and types on; A, restored to "foo" with its mode off,
   // types and presses the CTA; B is back before either debounce settles. The
   // stamp A minted then matches B's settled text in everything but its repo.
@@ -1341,7 +1344,6 @@ describe("History search keeps its text per tab", () => {
     await act(() => vi.advanceTimersByTimeAsync(300));
     expect(grepIn(B)).toContain("foob");
     expect(grepIn(B)).not.toContain("foox");
-    covers("historySearchAll");
   });
 
   // "foo" settles in A, "foox" is typed, and A is left and returned to inside the
@@ -1536,9 +1538,15 @@ describe("History search keeps its text per tab", () => {
       await user.keyboard("{/Control}");
       await waitFor(() => expect(marked()).toBe(2));
 
-      awayAndBack();
+      // Back with no detail selection, so no row is marked on its account.
+      act(() => {
+        awayAndBack();
+        useUiStore.setState({ selectedCommitHash: null });
+      });
       await ticks(3);
-      expect(marked()).toBeLessThan(2);
+      expect(screen.getByText("Second")).toBeInTheDocument();
+      expect(screen.getByText("First")).toBeInTheDocument();
+      expect(marked()).toBe(0);
     } finally {
       for (const k of ["clientWidth", "clientHeight"])
         Reflect.deleteProperty(HTMLElement.prototype, k);
@@ -1671,6 +1679,7 @@ describe("the Dependencies card keeps its filter per tab", () => {
     });
   const direct = () => screen.getByRole("button", { name: "Direct only" });
 
+  covers("depsSearch", "depsDirectOnly");
   it("its search and Direct only follow the tab", async () => {
     const user = userEvent.setup();
     renderLive((repo) => <DependenciesCard data={DATA} repoPath={repo} />);
@@ -1688,7 +1697,6 @@ describe("the Dependencies card keeps its filter per tab", () => {
     landOn(A);
     expect(box().value).toBe("left");
     expect(direct().getAttribute("aria-pressed")).toBe("true");
-    covers("depsSearch", "depsDirectOnly");
   });
 
   it("Direct only flipped twice in one batch is back off", () => {
@@ -1717,6 +1725,7 @@ describe("the pull request list keeps its depth per tab", () => {
     }));
   });
 
+  covers("prLimit");
   it("Load more in A leaves B at the first page", async () => {
     const user = userEvent.setup();
     renderLive((repo) => <PullRequestsPanel repoPath={repo} />);
@@ -1742,7 +1751,6 @@ describe("the pull request list keeps its depth per tab", () => {
     landOn(A);
     expect(st().listFilters.prLimit).toBe(200);
     expect(saved.get(B)?.prLimit).toBe(300);
-    covers("prLimit");
   });
 });
 
@@ -1761,7 +1769,6 @@ async function textPerTab(
   landOn(A);
   expect((await box()).value).toBe("alpha");
   expect(saved.get(B)?.[key]).toBe("beta");
-  covers(key);
 }
 
 const byPlaceholder = (text: string) => () =>
@@ -1775,6 +1782,7 @@ describe("the Actions list keeps its search per tab", () => {
     } as never);
   });
 
+  covers("actionsSearch");
   it("its filter text follows the tab", async () => {
     renderLive((repo) => <ActionsPanel repoPath={repo} active />);
     await screen.findByPlaceholderText("Filter loaded runs");
@@ -1815,6 +1823,7 @@ describe("the Actions run filters are kept per tab", () => {
     actor: { name: "octo", id: "42" },
   };
 
+  covers("actionsFacets");
   it("they follow the tab, and an untabbed repository starts with none", async () => {
     const user = userEvent.setup();
     saved.set(B, { ...DEFAULT_LIST_FILTERS, actionsFacets: EVERY_KIND });
@@ -1841,7 +1850,6 @@ describe("the Actions run filters are kept per tab", () => {
     landOn("C:/repo-c");
     expect((await thisBranch()).getAttribute("aria-pressed")).toBe("false");
     expect(chipNames()).toEqual([]);
-    covers("actionsFacets");
   });
 
   // Every departure and return is the store's own landing, so the places live in
@@ -1905,6 +1913,7 @@ describe("the Actions run filters are kept per tab", () => {
 describe("the Insights period is kept per tab", () => {
   const weeks = /^\d+ weeks$/;
 
+  covers("insightsAllTime");
   it("the Insights period follows the tab and survives the board's remount", async () => {
     const user = userEvent.setup();
     const board = (repo: string) => <InsightsBoard repoPath={repo} active />;
@@ -1930,11 +1939,11 @@ describe("the Insights period is kept per tab", () => {
     ).toBe("true");
     await user.click(screen.getByRole("button", { name: weeks }));
     expect(st().listFilters.insightsAllTime).toBe(false);
-    covers("insightsAllTime");
   });
 });
 
 describe("the Tags list keeps its search per tab", () => {
+  covers("tagsSearch");
   it("its filter text follows the tab", async () => {
     renderLive((repo) => <TagsPanel repoPath={repo} />);
     await screen.findByPlaceholderText("Filter tags");
@@ -1946,6 +1955,7 @@ describe("the Findings list keeps its search per tab", () => {
   const PLACEHOLDER =
     "Filter by package, rule, secret type, summary, GHSA, or CVE";
 
+  covers("findingsSearch");
   it("its filter text follows the tab", async () => {
     renderLive((repo) => <FindingsPanel repoPath={repo} active />);
     await screen.findByPlaceholderText(PLACEHOLDER);
@@ -1956,12 +1966,14 @@ describe("the Findings list keeps its search per tab", () => {
 describe("the Code TODOs list keeps its search and markers per tab", () => {
   const chip = (marker: string) => screen.getByRole("button", { name: marker });
 
+  covers("todosSearch");
   it("its filter text follows the tab", async () => {
     renderLive((repo) => <CodeTodosPanel repoPath={repo} active />);
     await screen.findByPlaceholderText("Filter by text or path");
     await textPerTab(byPlaceholder("Filter by text or path"), "todosSearch");
   });
 
+  covers("todoMarkersOff");
   it("its marker chips follow the tab", async () => {
     const user = userEvent.setup();
     renderLive((repo) => <CodeTodosPanel repoPath={repo} active />);
@@ -1976,7 +1988,6 @@ describe("the Code TODOs list keeps its search and markers per tab", () => {
     expect(chip("FIXME").getAttribute("aria-pressed")).toBe("false");
     expect(chip("HACK").getAttribute("aria-pressed")).toBe("true");
     expect(saved.get(B)?.todoMarkersOff).toEqual(["HACK"]);
-    covers("todoMarkersOff");
   });
 
   it("a marker chip flipped twice in one batch is back on", () => {
@@ -2003,12 +2014,14 @@ describe("the Changes list keeps its search and kinds per tab", () => {
   });
   const kinds = () => screen.findByRole("button", { name: /^Filter options/ });
 
+  covers("changesSearch");
   it("its filter text follows the tab", async () => {
     renderLive((repo) => <ChangesPanel repoPath={repo} active />);
     await screen.findByPlaceholderText("Filter");
     await textPerTab(byPlaceholder("Filter"), "changesSearch");
   });
 
+  covers("changesKinds");
   it("its kind chips follow the tab", async () => {
     const user = userEvent.setup();
     renderLive((repo) => <ChangesPanel repoPath={repo} active />);
@@ -2030,7 +2043,6 @@ describe("the Changes list keeps its search and kinds per tab", () => {
     expect(await kinds()).toHaveAccessibleName("Filter options (1 active)");
     expect(st().listFilters.changesKinds).toEqual(["new"]);
     expect(saved.get(B)?.changesKinds).toEqual(["modified"]);
-    covers("changesKinds");
   });
 
   it("an away-and-back the panel never rendered expands its sections on a fresh list", async () => {
@@ -2130,6 +2142,7 @@ describe("the Projects board keeps its archived toggle per tab", () => {
     return screen.findByRole("checkbox", { name: "Show archived cards" });
   };
 
+  covers("projectsArchived");
   it("Show archived cards follows the tab", async () => {
     renderLive((repo) => <ProjectsBoardPanel repoPath={repo} active />);
     await user.click(await archived());
@@ -2150,7 +2163,6 @@ describe("the Projects board keeps its archived toggle per tab", () => {
     await ticks();
     expect(await archived()).toBeChecked();
     expect(saved.get(A)?.projectsArchived).toBe(false);
-    covers("projectsArchived");
   });
 
   it("an away-and-back the panel never rendered closes New project", async () => {
@@ -2219,6 +2231,7 @@ describe("the agent session list keeps its tab and search per tab", () => {
   const selected = (name: RegExp) =>
     screen.getByRole("tab", { name }).getAttribute("aria-selected");
 
+  covers("sessionsSearch");
   it("its search follows the tab", async () => {
     renderLive((repo) => <SessionList repoPath={repo} />);
     const label = "Search agent research, plans, and sessions";
@@ -2229,6 +2242,7 @@ describe("the agent session list keeps its tab and search per tab", () => {
     );
   });
 
+  covers("sessionsTab");
   it("its Active/Kept tab follows the tab", async () => {
     const user = userEvent.setup();
     renderLive((repo) => <SessionList repoPath={repo} />);
@@ -2246,7 +2260,6 @@ describe("the agent session list keeps its tab and search per tab", () => {
     landOn(B);
     expect(selected(/^Kept/)).toBe("true");
     expect(saved.get(A)?.sessionsTab).toBe("active");
-    covers("sessionsTab");
   });
 });
 

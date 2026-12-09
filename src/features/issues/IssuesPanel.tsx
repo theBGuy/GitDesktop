@@ -173,7 +173,7 @@ export function IssuesPanel({
   const canFilterLabel = forgeFeatureReady(gh.data, "issueLabels");
   // The tab and the depth are the repository tab's list state, kept in its place.
   const [stateFilter] = useListFilter(repoPath, "issueState");
-  // How many remote issues to load; "Load more" bumps it. A tab switch resets it.
+  // How many remote issues to load; "Load more" bumps it. A state-tab pick resets it.
   const [requestedLimit, setLimit] = useListFilter(repoPath, "issueLimit");
   const patchListFilters = useUiStore((s) => s.patchListFilters);
   const onIssuesTab = useUiStore((s) => s.repoTab) === "issues";

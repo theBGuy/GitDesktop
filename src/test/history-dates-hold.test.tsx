@@ -278,23 +278,23 @@ describe("Edit dates while History offers no single commit", () => {
   it("a repo switch landing on a place that is searching holds the new repo's item", async () => {
     const { container, switchTo } = renderHistory();
     await waitFor(() => expect(rowOf(container, HASH_HEAD)).toBeDefined());
-    await startSearch();
-    await waitFor(() =>
-      expect(useUiStore.getState().historyDatesHold).toBe("search"),
-    );
+    fireEvent.click(rowOf(container, HASH_HEAD));
+    await waitFor(() => expect(palette()).toBe("true"));
+    expect(useUiStore.getState().historyDatesHold).toBeNull();
     // B lands with its own place, left searching, in the same set as a landing.
-    const searching = useUiStore.getState().listFilters;
     act(() =>
       useUiStore.setState({
         repoPath: REPO_B,
+        repoVisit: useUiStore.getState().repoVisit + 1,
         listFilters: {
           ...useUiStore.getInitialState().listFilters,
-          historySearch: searching.historySearch,
-          historySearchAll: searching.historySearchAll,
+          historySearch: "zzz",
+          historySearchAll: true,
         },
       }),
     );
     switchTo(REPO_B);
+    expect(screen.getByPlaceholderText(PLACEHOLDER)).toHaveValue("zzz");
     await waitFor(() =>
       expect(useUiStore.getState().historyDatesHold).toBe("search"),
     );

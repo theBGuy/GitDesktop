@@ -97,8 +97,8 @@ export function usePrList(
     retry: (failureCount, err) =>
       !(isAppError(err) && err.kind === "invalidArgument") &&
       shouldRetryQuery(failureCount, err),
-    // State, limit and filter stay free so a tab switch, "Load more" or a filter
-    // change keeps the current rows instead of flashing skeletons, but lens must
+    // State, limit and filter stay free so a state-tab change, "Load more" or a
+    // filter change keeps the current rows instead of flashing skeletons, but lens must
     // match: a fork numbers PRs independently of its parent, so another lens's rows
     // misdescribe the list and a click on one navigates by number to a different PR.
     // A page kept on this tab's own state (index 4) is filed by row state; another

@@ -89,7 +89,7 @@ import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { useListFilter } from "@/lib/stores/list-filters";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
-import { useRepoVisitKey } from "@/lib/stores/repo-visit";
+import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
 import {
   type ChangesFilterKind,
@@ -1641,17 +1641,14 @@ export function ChangesPanel({
     followShownFile(prev, selectedFile);
   }, [selectedFile]);
   // Collapse state and the folder cursor name directories of the visit they were
-  // made in. Guarded on the visit actually changing: <Activity> replays effects
-  // on every tab show, and an unguarded reset would drop the user's collapses.
+  // made in, so they clear in the render that first sees a new visit; an
+  // <Activity> replay of the same visit does nothing.
   const visitKey = useRepoVisitKey(repoPath);
-  const prevVisit = useRef(visitKey);
-  useEffect(() => {
-    if (prevVisit.current === visitKey) return;
-    prevVisit.current = visitKey;
+  useRepoVisitReset(repoPath, () => {
     setCollapsedFolders(new Set());
     setCollapsedSections(new Set());
     setActiveFolderKey(null);
-  }, [visitKey]);
+  });
   // The re-keyed folder row the backstop lands focus on once a closing dialog
   // hands focus back, and the stale key it replaced; null = no wait running.
   const folderClaimTarget = useRef<{ key: string; from: string } | null>(null);

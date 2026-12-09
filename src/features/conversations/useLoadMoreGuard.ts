@@ -59,9 +59,9 @@ export function useLoadMoreGuard(opts: {
   const [failedIn, setFailedIn] = useState<number | null>(null);
   const limit = guardedLimit(guard, identity, requested);
 
-  // The caller's own limit (panel state, the findings store) catches up after
-  // commit; until then `guardedLimit` redirects the query, so no render ever
-  // keys it on the failed limit again.
+  // The caller's own limit (the tab's list filters, the findings limits) catches
+  // up after commit; until then `guardedLimit` redirects the query, so no render
+  // ever keys it on the failed limit again.
   const pending = guard.identity === identity ? guard.rollback : null;
   const syncCaller = useEffectEvent((from: number, to: number) => {
     if (opts.limit === from) setLimit(to);

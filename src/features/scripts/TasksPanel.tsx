@@ -10,7 +10,7 @@ import {
   TrashIcon,
   WarningIcon,
 } from "@phosphor-icons/react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { Button } from "@/components/ui/button";
@@ -42,7 +42,7 @@ import {
 } from "@/lib/scripts/scope";
 import { INTERPRETERS, type TaskDef } from "@/lib/scripts/types";
 import { useConfirm } from "@/lib/stores/confirm";
-import { useRepoVisitKey } from "@/lib/stores/repo-visit";
+import { useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useTaskRunStore } from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
@@ -199,18 +199,13 @@ export function TasksPanel() {
     rowKey: navRowKey,
   });
 
-  // The row cursor and the group's expansion describe the visit they were made
-  // in. Guarded on the visit actually changing: this panel outlives a repo switch
-  // (RepositoryView is one instance) and <Activity> replays effects on every tab
-  // show, where an unguarded reset would collapse the group under the user.
-  const visitKey = useRepoVisitKey(repoPath ?? "");
-  const prevVisit = useRef(visitKey);
-  useEffect(() => {
-    if (prevVisit.current === visitKey) return;
-    prevVisit.current = visitKey;
+  // The row cursor and the group's expansion are per-visit state, cleared in the
+  // render that first sees a new visit; an <Activity> replay of the same visit
+  // does nothing.
+  useRepoVisitReset(repoPath ?? "", () => {
     setActiveIndex(-1);
     setOthersOpen(false);
-  }, [visitKey]);
+  });
 
   return (
     <div ref={rootRef} className="flex min-h-0 flex-1 flex-col">

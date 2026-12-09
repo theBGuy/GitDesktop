@@ -266,8 +266,8 @@ export function PullRequestsPanel({
   // merging); the legacy "closed" (not open) is never a tab here.
   // The tab and the depth are the repository tab's list state, kept in its place.
   const stateFilter = useUiStore((s) => s.listFilters.prState);
-  // How many remote PRs to load; "Load more" bumps it. A tab switch resets to
-  // the first page.
+  // How many remote PRs to load; "Load more" bumps it. A state-tab change
+  // resets to the first page.
   const [requestedLimit, setLimit] = useListFilter(repoPath, "prLimit");
   // Read once, high: three gates below key off it (team membership, mergeability,
   // review state) — every network read this panel owns beyond the list itself.
@@ -333,9 +333,9 @@ export function PullRequestsPanel({
   const capped = prList.data?.capped === true && !prList.isPlaceholderData;
   // Row CI icons hydrate separately from the list, so the list paints immediately; the
   // backend routes GitHub/GitLab/Bitbucket, so `ghReady` is the readiness gate. Idle
-  // while the list serves placeholder rows (tab switch or Load more): otherwise the
-  // intermediate key caches a map fetched against rows that are about to be replaced,
-  // and that cached map becomes the placeholder source for the next key.
+  // while the list serves placeholder rows (state-tab change or Load more): otherwise
+  // the intermediate key caches a map fetched against rows that are about to be
+  // replaced, and that cached map becomes the placeholder source for the next key.
   const prListCi = usePrListCi(
     repoPath,
     ghReady && !prList.isPlaceholderData,
@@ -349,11 +349,12 @@ export function PullRequestsPanel({
   // takes seconds on large GitHub repos and every active forge query joins the commit
   // mutation's awaited invalidation set, so it must be idle off this tab and off the
   // Merged and Closed tabs, where no row has live mergeability to report.
-  // `!isPlaceholderData` covers the first half of a tab switch or Load more: while
-  // the LIST is still serving placeholder rows, this stays idle rather than describing
-  // a page that isn't on screen. None of these gates stop a chip on their own, though —
-  // a DISABLED query still renders placeholder data, so keeping the previous tab's or
-  // lens's map off these rows is the hook's placeholder comparator's job.
+  // `!isPlaceholderData` covers the first half of a state-tab change or Load more:
+  // while the LIST is still serving placeholder rows, this stays idle rather than
+  // describing a page that isn't on screen. None of these gates stop a chip on their
+  // own, though — a DISABLED query still renders placeholder data, so keeping the
+  // previous tab's or lens's map off these rows is the hook's placeholder comparator's
+  // job.
   // PR numbers repeat across states and repos, so a misplaced chip is a wrong claim.
   const prListMergeability = usePrListMergeability(
     repoPath,
