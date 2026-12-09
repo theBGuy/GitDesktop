@@ -146,6 +146,7 @@ vi.mock("@/lib/automations/runner", () => ({
 }));
 
 const REPO = "C:/repo";
+const REPO_B = "C:/repo-b";
 
 const COMMIT = {
   hash: "a".repeat(40),
@@ -177,24 +178,28 @@ const settle = () => act(() => new Promise((r) => setTimeout(r, 50)));
 const hostChange = vi.fn();
 const closes = () => hostChange.mock.calls.filter(([o]) => o === false);
 
-/** A stateful host: a close really closes and the next Open reseeds. */
+/** A stateful host: a close really closes and the next Open reseeds.
+ *  `followRepo` serves the store's repository, as RepositoryView does. */
 function Host({
   client,
   preset,
   defaultHead,
+  followRepo,
 }: {
   client: QueryClient;
   preset?: CreatePrPreset;
   defaultHead?: string;
+  followRepo?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const live = useUiStore((s) => s.repoPath);
   return (
     <QueryClientProvider client={client}>
       <button type="button" onClick={() => setOpen(true)}>
         Open
       </button>
       <CreatePrDialog
-        repoPath={REPO}
+        repoPath={followRepo && live ? live : REPO}
         defaultHead={defaultHead}
         preset={preset}
         open={open}
@@ -212,7 +217,11 @@ function Host({
 type User = ReturnType<typeof userEvent.setup>;
 
 async function mount(
-  props: { preset?: CreatePrPreset; defaultHead?: string } = {},
+  props: {
+    preset?: CreatePrPreset;
+    defaultHead?: string;
+    followRepo?: boolean;
+  } = {},
 ) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -643,6 +652,80 @@ describe("Create pull request: only the dialog's own send skips the prompt", () 
     await waitFor(() => expect(forgePrCreate).toHaveBeenCalled());
     await pressEscape(user);
     await expectClosedWithoutPrompt();
+  });
+
+  // The dialog is one instance across repositories: a create left running in
+  // one, then another repository's draft sent, then the first one settling.
+  // Control: read form-core's `isSubmitting` for the hold; first failure: the
+  // second repository's Title is not read-only.
+  it("holds the next repository's send after the left repository's create settles", async () => {
+    vi.mocked(getReviewNote).mockResolvedValue({
+      body: "Deposited note",
+      savedAt: "2026-01-01T00:00:00Z",
+    });
+    const createA = deferred<never>();
+    forgePrCreate
+      .mockImplementationOnce(() => createA.promise)
+      .mockImplementationOnce(() => new Promise(() => undefined));
+    const { user } = await mount({ followRepo: true });
+    await user.type(titleBox(), "A title");
+    await user.click(createButton());
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    await pressEscape(user);
+    await expectClosedWithoutPrompt();
+    act(() => useUiStore.setState({ repoPath: REPO_B }));
+    await reopen(user);
+    expect(await inDialog().findByText("1 commit to merge.")).toBeTruthy();
+    expect(titleBox()).toHaveValue("");
+    await user.type(titleBox(), "B title");
+    await user.click(createButton());
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(2));
+    await act(async () =>
+      createA.resolve({
+        number: 8,
+        url: "https://github.com/me/project/pull/8",
+      } as never),
+    );
+    await settle();
+    expect(titleBox()).toHaveAttribute("readonly");
+    expect(bodyBox()).toHaveAttribute("readonly");
+    expect(screen.getByDisplayValue("Deposited note")).toHaveAttribute(
+      "readonly",
+    );
+    await pressEscape(user);
+    await expectClosedWithoutPrompt(1);
+    await reopen(user);
+    expect(titleBox()).toHaveValue("B title");
+  });
+
+  // Control: drop the generation from the failure's `draftAlive`; first
+  // failure: `hasLastFailed(REPO, "feat")` reads true.
+  it("latches no failure over a draft a return to its repository reseeded", async () => {
+    let failA!: (e: Error) => void;
+    forgePrCreate.mockImplementationOnce(
+      () =>
+        new Promise<never>((_, reject) => {
+          failA = reject;
+        }),
+    );
+    const { user } = await mount({ followRepo: true });
+    await user.type(titleBox(), "A title");
+    await user.click(createButton());
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalled());
+    await pressEscape(user);
+    await expectClosedWithoutPrompt();
+    act(() => useUiStore.setState({ repoPath: REPO_B }));
+    await reopen(user);
+    await pressEscape(user);
+    await expectClosedWithoutPrompt(1);
+    act(() => useUiStore.setState({ repoPath: REPO }));
+    await reopen(user);
+    expect(titleBox()).toHaveValue("");
+    await user.type(titleBox(), "Newer");
+    await act(async () => failA(new Error("create boom")));
+    await settle();
+    expect(hasLastFailed(REPO, "feat")).toBe(false);
+    expect(titleBox()).toHaveValue("Newer");
   });
 
   // Control: drop the `consumeLastFailed` call from `onDiscard`; first

@@ -1396,6 +1396,7 @@ test("draft-create-hold sees exactly its real members", () => {
     "src/features/issues/CreateIssueDialog.tsx",
     "src/features/issues/CreateLocalIssueDialog.tsx",
     "src/features/pulls/CreateLocalPrDialog.tsx",
+    "src/features/pulls/CreatePrDialog.tsx",
     "src/features/tags/CreateReleaseDialog.tsx",
   ];
   const withoutHook = (source) =>

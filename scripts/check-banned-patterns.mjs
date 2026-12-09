@@ -5925,9 +5925,6 @@ export const CHECKS = [
       return [lineOf(source, form.index)];
     },
     allowlist: [
-      // The per-(repo, head) lane store refuses a second create at fire time,
-      // and no form reset can clear it.
-      "src/features/pulls/CreatePrDialog.tsx",
       // Holds on the pending-publish cache read, not on the form's flag.
       "src/features/repository/PublishDialog.tsx",
       // Its seed reads a mount-local ref naming the draft generation its own
