@@ -154,8 +154,11 @@ const REPOINTED: RepointedPlaces = {
     path: "C:/repos/gamma",
     findingsLimits: LIMITS,
     listFilters: listFiltersFor("gamma"),
+    listScroll: { pulls: 9 },
   },
 };
+/** Alpha's tab's sidebar list offsets. */
+const SCROLL_A = Object.freeze({ pulls: 300, history: 40 });
 
 let lensOf: Record<string, RemoteLens | null> = {};
 
@@ -171,6 +174,7 @@ function buildPlace(root = A) {
     ...SELECTIONS,
     findingsLimits: LIMITS,
     listFilters: LISTS,
+    listScroll: SCROLL_A,
     repointedPlaces: REPOINTED,
   });
 }
@@ -181,6 +185,7 @@ function placeOf(s: UiState = st()): Record<string, unknown> {
     repoTab: s.repoTab,
     findingsLimits: s.findingsLimits,
     listFilters: s.listFilters,
+    listScroll: s.listScroll,
     repointedPlaces: s.repointedPlaces,
     navHistory: s.navHistory,
     ...selection,
@@ -406,6 +411,7 @@ const LEAVES: Record<string, { arrive: () => void; leave: () => void }> = {
         ...SELECTIONS,
         findingsLimits: LIMITS,
         listFilters: LISTS,
+        listScroll: SCROLL_A,
         repointedPlaces: REPOINTED,
       });
     },
@@ -583,6 +589,21 @@ describe("AC3: a plain return restores the place it was left in", () => {
     expect(currentSegment(st().navHistory)?.entries.map((e) => e.tab)).toEqual([
       "changes",
     ]);
+  });
+});
+
+describe("list offsets are kept per tab", () => {
+  it("start empty in a first-opened and an untabbed repository, and come back on a return", () => {
+    buildPlace();
+    enter(B);
+    expect(st().listScroll).toEqual({});
+    st().setListScroll(B, "pulls", 20);
+    enter(U);
+    expect(st().listScroll).toEqual({});
+    enter(A);
+    expect(st().listScroll).toEqual(SCROLL_A);
+    enter(B);
+    expect(st().listScroll).toEqual({ pulls: 20 });
   });
 });
 

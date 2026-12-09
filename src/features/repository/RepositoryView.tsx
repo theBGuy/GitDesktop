@@ -815,6 +815,7 @@ export function RepositoryView() {
             gives up width down to a 288px floor (the narrowest that still fits
             its toolbars) instead of the content pane absorbing every pixel. */}
         <aside
+          data-repo-sidebar
           ref={sidebarRef}
           className={cn(
             "flex shrink-0 flex-col border-r",

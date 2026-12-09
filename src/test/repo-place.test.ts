@@ -132,8 +132,11 @@ const REPOINTED: RepointedPlaces = {
       ...useUiStore.getInitialState().listFilters,
       prSearch: "gamma",
     },
+    listScroll: { pulls: 40 },
   },
 };
+/** The sidebar list offsets the open tab holds. */
+const SCROLL = Object.freeze({ pulls: 300, history: 12 });
 
 const entry = (
   tab: RepoTab,
@@ -177,6 +180,7 @@ function stateOf(over: Partial<UiState> = {}): UiState {
     repoTab: "projects",
     ...SELECTIONS,
     findingsLimits: LIMITS,
+    listScroll: SCROLL,
     repointedPlaces: REPOINTED,
     navHistory: trail(),
     ...over,
@@ -450,6 +454,7 @@ describe("capturePlace", () => {
       [...NAV_SELECTION_KEYS].sort(),
     );
     expect(place.findingsLimits).toBe(LIMITS);
+    expect(place.listScroll).toBe(s.listScroll);
     expect(place.repointedPlaces).toBe(REPOINTED);
     expect(place.navHistory).toEqual(departingTrail(s, () => anchor("live")));
   });
@@ -588,22 +593,25 @@ describe("placeSelectionPatch and placePatch", () => {
       selection: SELECTIONS,
       findingsLimits: LIMITS,
       listFilters: LIST_FILTERS,
+      listScroll: SCROLL,
       repointedPlaces: REPOINTED,
       navHistory: trail(),
       ...over,
     };
   }
 
-  it("restores the eleven selections, the limits, the list filters and the re-pointed list state, aligning nothing", () => {
+  it("restores the eleven selections, the limits, the list filters, the list offsets and the re-pointed list state, aligning nothing", () => {
     const patch = placeSelectionPatch(placeOf(), true);
     expect(patch).toEqual({
       ...SELECTIONS,
       findingsLimits: LIMITS,
       listFilters: LIST_FILTERS,
+      listScroll: SCROLL,
       repointedPlaces: REPOINTED,
       pendingPrAlign: false,
     });
     expect(patch.listFilters).toBe(LIST_FILTERS);
+    expect(patch.listScroll).toBe(SCROLL);
     expect(patch.repointedPlaces).toBe(REPOINTED);
     for (const key of [...LANDING_KEYS, "repoTab", "navHistory"]) {
       expect(patch).not.toHaveProperty(key);
@@ -674,6 +682,7 @@ describe("placeSelectionPatch and placePatch", () => {
         ...NAV_SELECTION_KEYS,
         "findingsLimits",
         "listFilters",
+        "listScroll",
         "repointedPlaces",
         "pendingPrAlign",
         "repoTab",
@@ -786,6 +795,7 @@ describe("repointedPlacesAfter and repointedPlaceFor", () => {
     path,
     findingsLimits: LIMITS,
     listFilters: { ...useUiStore.getInitialState().listFilters, prSearch },
+    listScroll: {},
   });
 
   it("adds the departing folder's list state under its key, in the store's spelling", () => {
@@ -795,6 +805,7 @@ describe("repointedPlacesAfter and repointedPlaceFor", () => {
     expect(map["c:/repos/alpha"].path).toBe("C:/Repos/Alpha");
     expect(map["c:/repos/alpha"].findingsLimits).toBe(LIMITS);
     expect(map["c:/repos/alpha"].listFilters).toBe(s.listFilters);
+    expect(map["c:/repos/alpha"].listScroll).toBe(SCROLL);
   });
 
   it("drops the arriving folder's entry, under any spelling", () => {
@@ -806,6 +817,7 @@ describe("repointedPlacesAfter and repointedPlaceFor", () => {
         path: REPO,
         findingsLimits: LIMITS,
         listFilters: s.listFilters,
+        listScroll: SCROLL,
       },
     });
   });

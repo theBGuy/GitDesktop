@@ -64,9 +64,9 @@ instead, see [Development](#development).
   (`⌘`+`⌥` on macOS), and use **Open in new tab** on a repository, or on a
   My work row, a board card or a notification that opens one, to keep the
   repository you're on as a tab. While the app stays open, each tab comes
-  back to where you left it, its lists' filters and searches included. The
-  first eight tabs you aren't on show how many files changed there and a dot
-  when something new arrives.
+  back to where you left it, its lists' filters, searches and scroll
+  positions included. The first eight tabs you aren't on show how many files
+  changed there and a dot when something new arrives.
 - **A [GitHub Actions cockpit](#github-actions)**: runs you can filter by
   workflow, event, status, branch, or actor; their jobs and steps; re-run /
   cancel / dispatch (from the run or a right-click on its row); failed-step
@@ -116,9 +116,9 @@ publish to GitHub, GitLab, or Bitbucket, and fork.
 - **Repository tabs**: keep the repositories you're working in as tabs in a
   strip above every screen; it appears with your first tab. Click a tab, or
   press `Ctrl`+`Alt`+`→` / `←` (`⌘`+`⌥` on macOS), to switch. While the app
-  stays open each tab comes back to the place you left it, list filters and
-  searches included, and after a restart your tabs return in their order,
-  each opening on Changes.
+  stays open each tab comes back to the place you left it, list filters,
+  searches and scroll positions included, and after a restart your tabs
+  return in their order, each opening on Changes.
   Opening a repository that has no tab while you're on a tab shows it in
   that tab, and **Go back** returns to what the tab showed before; a
   repository that already has a tab opens in its own tab, and a linked

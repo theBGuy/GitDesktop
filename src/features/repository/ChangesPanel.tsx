@@ -88,6 +88,7 @@ import {
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { useListFilter } from "@/lib/stores/list-filters";
+import { useListScroll } from "@/lib/stores/list-scroll";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
@@ -3144,6 +3145,7 @@ export function ChangesPanel({
                 via the empty-state transit; the key covers the cached one. */}
               <VirtualizedChangeList
                 key={visitKey}
+                repoPath={repoPath}
                 flatRows={flatRows}
                 hasStaged={stagedEntries.length > 0}
                 entries={status.data?.entries}
@@ -3359,6 +3361,7 @@ export function ChangesPanel({
  *  Staged header). Owning `useVirtualizer` here also confines the React Compiler
  *  bailout it triggers to this leaf (the HistoryPanel/CommitList split). */
 function VirtualizedChangeList({
+  repoPath,
   flatRows,
   hasStaged,
   entries,
@@ -3383,6 +3386,7 @@ function VirtualizedChangeList({
   onFocusTargetLost,
   renderRow,
 }: {
+  repoPath: string;
   flatRows: FlatRow[];
   hasStaged: boolean;
   /** `status.data?.entries` — a `getItemKey` identity input, not read directly. */
@@ -3488,6 +3492,14 @@ function VirtualizedChangeList({
     rangeExtractor,
     overscan: 16,
   });
+  // Mounted only with entries, so the rows are drawn whenever it runs.
+  const scroll = useListScroll({
+    repoPath,
+    tab: "changes",
+    scroller: () => scrollEl,
+    ready: true,
+    scrollTo: (top) => rowVirtualizer.scrollToOffset(top),
+  });
   // Flat index of the cursor row, so we can keep it scrolled into view under
   // virtualization (its own DOM node may not be mounted). Folder rows count: in
   // tree mode the cursor can rest on one.
@@ -3512,10 +3524,11 @@ function VirtualizedChangeList({
     // moving the cursor; scrolling there would carry the clicked toggle out of
     // the window and drop focus to <body>. A cursor move that focus caused
     // skips too: the scroll would carry the pressed row out from under the
-    // pointer, so the click lands elsewhere.
+    // pointer, so the click lands elsewhere. A return keeps its restored offset.
     if (
       sectionsSeen.current === collapsedSections &&
-      focusMoveSeen.current === focusCursorMove
+      focusMoveSeen.current === focusCursorMove &&
+      !scroll.returning()
     )
       rowVirtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });
     let frame = 0;

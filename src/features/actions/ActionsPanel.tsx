@@ -68,6 +68,7 @@ import { pendingItemReason } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
 import { useSettings } from "@/lib/settings/queries";
 import { useListFilter } from "@/lib/stores/list-filters";
+import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
@@ -149,6 +150,15 @@ type ListArm =
   | "no-text-match"
   | "no-facet-match"
   | "empty";
+
+/** The arms a stored list scroll position may be restored over: rows, or a
+ *  settled empty copy. */
+const SCROLL_SETTLED_ARMS: ReadonlySet<ListArm> = new Set([
+  "rows",
+  "no-text-match",
+  "no-facet-match",
+  "empty",
+]);
 
 /** The loaded pages as one list, deduped by run id with the first occurrence
  *  winning. Page-number paging over a list that PREPENDS shifts rows across the
@@ -495,6 +505,16 @@ export function ActionsPanel({
   const clearRescue = useRetryFocusRescue(
     listArm === "no-facet-match" || failedFiltered,
   );
+  useListScroll({
+    repoPath,
+    tab: "actions",
+    scroller: () => scrollAreaViewport(scrollRoot.current),
+    // A forge that answered "not ready" is settled; the same arm after a failed
+    // probe is not.
+    ready:
+      (SCROLL_SETTLED_ARMS.has(listArm) && !runs.isPlaceholderData) ||
+      (listArm === "not-ready" && forge.data !== undefined),
+  });
 
   // A facet change scrolls the list to the top and arms one announcement for
   // when its read settles. A new repository visit (useRepoVisitKey, which moves
@@ -527,9 +547,7 @@ export function ActionsPanel({
       announceArm.current = null;
       return;
     }
-    const viewport = scrollRoot.current?.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-viewport"]',
-    );
+    const viewport = scrollAreaViewport(scrollRoot.current);
     if (viewport) viewport.scrollTop = 0;
     announceArm.current = { repo: repoPath, key: filtersKey };
   }, [visitKey, repoPath, filtersKey, branchPending]);

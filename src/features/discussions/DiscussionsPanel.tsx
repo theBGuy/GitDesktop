@@ -24,6 +24,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   DegradedListNotice,
   LANDING_RING_CLASS,
+  SCROLL_SETTLED,
   useRetryFocusRescue,
 } from "@/features/conversations/ConversationListPanel";
 import { LoadMoreRow, PAGE_SIZE } from "@/features/conversations/LoadMoreRow";
@@ -50,6 +51,7 @@ import {
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { useListFilter } from "@/lib/stores/list-filters";
+import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -359,6 +361,13 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
             (!list.isError || list.isFetching),
         })
       : null;
+  const scrollRoot = useRef<HTMLDivElement | null>(null);
+  useListScroll({
+    repoPath,
+    tab: "discussions",
+    scroller: () => scrollAreaViewport(scrollRoot.current),
+    ready: listState !== null && SCROLL_SETTLED.has(listState),
+  });
   // Every Retry here (ForgeNotReady's, the probe's and the list's error card)
   // resets a never-loaded read to pending, swapping its card for skeletons.
   // Keyed on the card being mounted, a superset of ForgeNotReady's Retry.
@@ -557,6 +566,7 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
           leaks into the document once it exceeds the viewport (a window
           scrollbar over a black void). The Viewport still scrolls internally. */}
       <ScrollArea
+        ref={scrollRoot}
         className={cn("min-h-0 flex-1 overflow-hidden", LANDING_RING_CLASS)}
       >
         <div

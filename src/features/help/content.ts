@@ -166,14 +166,20 @@ item and trail you left it on, so {{kbd:go-back}} carries on from there; switchi
 nothing to go back through. Each tab's lists keep their own filters as well: the **Open**,
 **Merged** or **Closed** choice, searches, author and label picks, the **Actions** run
 filters, the **Insights** period and how far the pull request, issue, discussion and
-**Findings** lists have loaded stay with the tab you set them in. When {{kbd:go-back}} or
-{{kbd:go-forward}} takes the tab back to a repository it showed before, that repository's
-list filters come back too. A repository without a tab starts its lists on the default
-filters each time it opens (**Open**, no searches or picks, archived local pull requests
-and issues hidden), apart from the **Mine** rows and the **Needs review** grouping each
+**Findings** lists have loaded stay with the tab you set them in. Every sidebar list also
+comes back scrolled where you left it, after a trip to **Settings**, **My work**,
+**Explore** or **Help** too. **History** and **Actions** come back only as far down as
+the commits and runs they still have loaded. A pull request opened from elsewhere in
+the app, such as a notification or **My work**, scrolls the list to it instead, when the
+list has it loaded. When {{kbd:go-back}} or {{kbd:go-forward}} takes the tab back to a
+repository it showed before, that repository's list filters and scroll positions come back
+too. A repository without a tab starts its lists at the top and on the default filters
+each time it opens (**Open**, no searches or picks, archived local pull requests and
+issues hidden), apart from the **Mine** rows and the **Needs review** grouping each
 repository remembers (see *GitHub PRs*). Your tabs and their order are kept across
 restarts, and after a restart each tab opens on **Changes** in the checkout it last used,
-its lists back to those starting filters. At launch nothing opens until you pick a tab.
+its lists back at the top and on those starting filters. At launch nothing opens until you
+pick a tab.
 
 **What a tab you aren't on shows.** A tab you aren't on keeps watching its repository, in
 the checkout it would open in. A number shows how many files have changed there (staged,

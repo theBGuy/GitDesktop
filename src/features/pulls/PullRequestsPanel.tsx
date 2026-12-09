@@ -1392,6 +1392,13 @@ export function PullRequestsPanel({
       <ConversationListPanel
         repoPath={repoPath}
         detailKey={detailKey}
+        scrollTab="pulls"
+        // An align armed by the landing, or one this visit and lens still owes
+        // a scroll to, owns the list's first position.
+        scrollArrival={
+          pendingPrAlign ||
+          (alignScrollRow !== null && alignScrollScope === scrollScope)
+        }
         feature={remoteNoun}
         remoteLabel={remoteLabel}
         stateFilter={stateFilter}
@@ -1557,8 +1564,10 @@ export function PullRequestsPanel({
         ghPending={gh.isPending}
         ghProbeFailed={gh.errorUpdateCount > 0}
         ghReady={ghReady}
+        remoteProbeAnswered={gh.data !== undefined}
         listPending={prList.isPending}
         remoteError={prList.isError}
+        remoteErrorSettled={isPermanentListError(prList.error)}
         remoteErrorSlot={
           <div className="space-y-2 px-3 py-4 text-xs text-muted-foreground">
             <p>Couldn't load {remoteNoun}.</p>

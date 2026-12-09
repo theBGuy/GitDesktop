@@ -39,6 +39,7 @@ import type { ForgeStatus, ReleaseInfo } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { useListFilter } from "@/lib/stores/list-filters";
+import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
@@ -148,6 +149,16 @@ export function TagsPanel({ repoPath }: { repoPath: string }) {
 
   const headOid = status.data?.branch?.oid ?? null;
 
+  const scrollRoot = useRef<HTMLDivElement | null>(null);
+  // Settled once the tag list has answered: a failed first read draws the empty copy
+  // but restores nothing.
+  useListScroll({
+    repoPath,
+    tab: "tags",
+    scroller: () => scrollAreaViewport(scrollRoot.current),
+    ready: tagList.data !== undefined,
+  });
+
   const onListKeyDown = listKeyboardNav({
     items: visible.map((r) => ({ id: r.name })),
     activeIndex: visible.findIndex((r) => r.name === selectedTag?.tag),
@@ -225,7 +236,7 @@ export function TagsPanel({ repoPath }: { repoPath: string }) {
       </div>
       {/* overflow-hidden contains the list's natural height (vendored Root is
           `relative`-only) so a long list can't leak a window scrollbar. */}
-      <ScrollArea className="min-h-0 flex-1 overflow-hidden">
+      <ScrollArea ref={scrollRoot} className="min-h-0 flex-1 overflow-hidden">
         {tagList.isPending ? (
           <ListRowSkeletons rows={2} lines={2} name="tags" />
         ) : visible.length === 0 ? (

@@ -1190,7 +1190,7 @@ one grep away on the named symbol. Grows via Conventions-sync.
   arriving tab's (only into the checkout it was saved in, else drops it),
   its trail included, so a tab pick adds no Back stop; a re-point saves and
   restores no place. Instead, the tab's `repointedPlaces` keeps the list
-  state (`listFilters`, `findingsLimits`) of each repository it was
+  state (`listFilters`, `findingsLimits`, `listScroll`) of each repository it was
   re-pointed away from (a `PLACE_RESET` field, so it rides the place): only a
   landing that re-pointed adds an entry (`repointedPatch`, after `retabAt`),
   dropping the arriving folder's entry and every repository with no segment
@@ -1246,8 +1246,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   on disk, `src/lib/conversation-filters/store.ts`), History's and Actions'
   loaded depth (their infinite queries, in the query cache), list chrome
   (Actions' Show all workflows and section collapse, the code-TODO groups'
-  collapse, the Tasks list's Other repositories section), the Projects board
-  picks (project, grouping, view, zoom) and list scroll position. Panels read
+  collapse, the Tasks list's Other repositories section) and the Projects board
+  picks (project, grouping, view, zoom). Panels read
   it with `useListFilter(repoPath, key)` (`src/lib/stores/list-filters.ts`) or
   a selector, and write it only through the store actions that are stamped with
   the repoPath (`setListFilter`, `patchListFilters`, `toggleListFilterValue`,
@@ -1261,6 +1261,39 @@ one grep away on the named symbol. Grows via Conventions-sync.
   their enumerable own keys (`Object.keys`), recursively, and anything else by
   `Object.is`, so an object value (`actionsFacets`) rebuilt from the same picks
   counts as equal.
+  Scroll offsets live in `UiState.listScroll`, one per sidebar tab (every
+  RepoTab but `projects`; an absent key means the top), ride the place and
+  `repointedPlaces` beside `listFilters`, and are written only through
+  `setListScroll` (stamped with the repoPath, silent on an equal value, never
+  an `interactionEpoch` bump). Every sidebar list adopts `useListScroll`
+  (`src/lib/stores/list-scroll.ts`), which restores once per sidebar tab,
+  repository visit and stay in the repository view, only once the panel
+  reports `ready` (rows or a settled answer, never a skeleton or offline
+  arm), and records every scroll after that, except one within 1 px of what
+  the pass read back (its echo, or a virtualizer's sub-pixel adjustment). A
+  restore the browser clamps short (rows still arriving) stays pending: it
+  re-applies on the host's later commits, on an `<Activity>` show and on a
+  resize of the scroller's content until reached, and ends on a user scroll,
+  a gesture, a new visit or leaving the repository view; the store keeps the
+  target meanwhile. A not-ready arm counts only when
+  the forge probe answered, never after a failed probe; an error arm counts
+  only when the list error is permanent (`isPermanentListError`, passed as
+  `remoteErrorSettled`), and a Jira section's error arm always counts, since
+  a broken Jira link must not hold the list. An open from outside passes
+  `arrival` (today only the pull request align): the visit settles at the
+  top and the align scrolls to its row. A user's gesture before the restore
+  keeps the list where it is: a touch, a primary-button pointer press or a
+  key without Ctrl, Meta or Alt, anywhere on the sidebar (`data-repo-sidebar`)
+  but its tab list, never a wheel, a bare modifier, CapsLock or Tab (a chord
+  or a side button is navigation). The listeners act only while the hook's
+  last committed repository is the live one. A list that empties and refills
+  inside one visit is not restored: it starts where the DOM puts it (a new
+  scroller at the top).
+  Adopter contracts: a virtualized list passes `scrollTo` as its
+  virtualizer's `scrollToOffset`; a reveal effect that consults `returning()`
+  lives in the same component, after the hook call; a ScrollArea's scroller
+  is read through `scrollAreaViewport`. A new sidebar list takes a row in
+  `scripts/list-scroll-roster.test.mjs`.
   `<RepositoryView>` is one instance across tabs, so a panel `useState` for
   such state leaks into every tab. A panel tells repository visits apart
   through `UiState.repoVisit`, which every `crossRepoReset` advances, read

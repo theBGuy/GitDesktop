@@ -27,6 +27,7 @@ import { useTodoScan } from "@/lib/git/queries";
 import type { TodoScanItem } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { useListFilter } from "@/lib/stores/list-filters";
+import { useListScroll } from "@/lib/stores/list-scroll";
 import { useUiStore } from "@/lib/stores/ui";
 import {
   ARIA_DISABLED_CLASS,
@@ -158,6 +159,14 @@ export function CodeTodosPanel({
     getItemKey,
     overscan: 16,
   });
+  // The scroller exists only with rows, so they are drawn whenever it is found.
+  const scroll = useListScroll({
+    repoPath,
+    tab: "code-todos",
+    scroller: () => scrollEl,
+    ready: true,
+    scrollTo: (top) => virtualizer.scrollToOffset(top),
+  });
 
   const activeKey = selectedTodo
     ? `${selectedTodo.path}:${selectedTodo.line}`
@@ -194,9 +203,11 @@ export function CodeTodosPanel({
   });
 
   // Keep the active row scrolled into view as the selection moves — its DOM node
-  // may not be mounted under virtualization, so scroll by index.
+  // may not be mounted under virtualization, so scroll by index. A return keeps
+  // its restored offset.
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on active change
   useEffect(() => {
+    if (scroll.returning()) return;
     if (activeFlatIndex >= 0)
       virtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });
   }, [activeFlatIndex]);

@@ -343,6 +343,12 @@ export const DEFAULT_LIST_FILTERS: ListFilters = {
   insightsAllTime: false,
 };
 
+/** A sidebar tab that has a list scroller: every RepoTab but "projects". */
+export type ListScrollKey = Exclude<RepoTab, "projects">;
+/** scrollTop of each sidebar list the open tab has shown; an absent key means no stored offset. */
+export type ListScroll = Readonly<Partial<Record<ListScrollKey, number>>>;
+export const DEFAULT_LIST_SCROLL: ListScroll = Object.freeze({});
+
 const isPlainObject = (v: object): boolean => {
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
@@ -457,6 +463,7 @@ const PLACE_RESET = {
   selectedFinding: null,
   findingsLimits: DEFAULT_FINDINGS_LIMITS,
   listFilters: DEFAULT_LIST_FILTERS,
+  listScroll: DEFAULT_LIST_SCROLL,
   repointedPlaces: EMPTY_REPOINTED_PLACES,
   selectedTag: null,
   selectedTodo: null,
@@ -469,6 +476,7 @@ const PLACE_RESET = {
   | NavSelectionKey
   | "findingsLimits"
   | "listFilters"
+  | "listScroll"
   | "repointedPlaces"
   | "navHistory"
 >;
@@ -643,6 +651,8 @@ export interface UiState {
   findingsLimits: FindingsLimits;
   /** The open repository tab's list filters. */
   listFilters: ListFilters;
+  /** The open repository tab's sidebar list offsets, written only by `setListScroll`. */
+  listScroll: ListScroll;
   /** The list state of the repositories this tab was re-pointed away from, part of its
    *  place; restored only by a Back or Forward that re-points the tab back. */
   repointedPlaces: RepointedPlaces;
@@ -976,6 +986,9 @@ export interface UiState {
     expect: { repoPath: string; pr: SelectedPr },
     outcome: { tab: PrListTab; revealArchived: boolean } | null,
   ) => { acted: boolean; moved: boolean };
+  /** Stores one sidebar list's scrollTop, stamped like the list-filter writers. Never
+   *  bumps the epoch: a scroll is no request, and a bump would retire a pending open. */
+  setListScroll: (repoPath: string, key: ListScrollKey, top: number) => void;
   /** Ask whichever surface owns the Repository Settings dialog to open it at
    *  `section`, for the repo `repoPath` names. Cleared by that surface as it
    *  opens (one-shot). */
@@ -1608,6 +1621,7 @@ export const useUiStore = create<UiState>()((set, get) => {
               ? {
                   findingsLimits: repointed.findingsLimits,
                   listFilters: repointed.listFilters,
+                  listScroll: repointed.listScroll,
                 }
               : {}),
             ...step.patch,
@@ -1728,6 +1742,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     selectedFinding: null,
     findingsLimits: DEFAULT_FINDINGS_LIMITS,
     listFilters: DEFAULT_LIST_FILTERS,
+    listScroll: DEFAULT_LIST_SCROLL,
     repointedPlaces: EMPTY_REPOINTED_PLACES,
     repoSettingsRequest: null,
     selectedTag: null,
@@ -2310,6 +2325,11 @@ export const useUiStore = create<UiState>()((set, get) => {
         }),
       });
       return { acted: true, moved };
+    },
+    setListScroll: (repoPath, key, top) => {
+      const s = get();
+      if (s.repoPath !== repoPath || s.listScroll[key] === top) return;
+      set({ listScroll: { ...s.listScroll, [key]: top } });
     },
     requestRepoSettings: (section, repoPath) =>
       set({ repoSettingsRequest: { section, repo: normPath(repoPath) } }),

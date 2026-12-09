@@ -110,6 +110,7 @@ import {
 } from "@/lib/offline-writes";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useListFilter } from "@/lib/stores/list-filters";
+import { useListScroll } from "@/lib/stores/list-scroll";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { type HistoryDatesHold, useUiStore } from "@/lib/stores/ui";
@@ -1798,6 +1799,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   );
   const commitList = (
     <CommitList
+      repoPath={repoPath}
       scrollEl={scrollEl}
       commits={visibleCommits}
       selected={selected}
@@ -2638,6 +2640,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
 // compiling; and it only mounts once `commits` is non-empty, so the virtualizer
 // never races measureElement over an empty-then-filled list.
 function CommitList({
+  repoPath,
   scrollEl,
   commits,
   selected,
@@ -2648,6 +2651,7 @@ function CommitList({
   onRowClick,
   onHoverPrefetch,
 }: {
+  repoPath: string;
   scrollEl: HTMLDivElement | null;
   commits: CommitSummary[];
   selected: Set<string>;
@@ -2676,6 +2680,14 @@ function CommitList({
     // measurements instead of reusing a stale height for a different commit.
     getItemKey: (index) => commits[index].hash,
   });
+  // Mounted only with commits, so the rows are drawn whenever it runs.
+  const scroll = useListScroll({
+    repoPath,
+    tab: "history",
+    scroller: () => scrollEl,
+    ready: true,
+    scrollTo: (top) => virtualizer.scrollToOffset(top),
+  });
 
   // Arrow-key nav moves the selection by index; the target row may be outside
   // the virtualizer's mounted window (offscreen rows unmount), so
@@ -2689,6 +2701,8 @@ function CommitList({
     // `commits`) never yanks the scroll back to a selected-but-offscreen commit.
     if (selectedCommitHash === prevSelectedHash.current) return;
     prevSelectedHash.current = selectedCommitHash;
+    // A return keeps its restored offset; the hash is still taken as seen.
+    if (scroll.returning()) return;
     if (!selectedCommitHash) return;
     const idx = commits.findIndex((c) => c.hash === selectedCommitHash);
     if (idx < 0) return;

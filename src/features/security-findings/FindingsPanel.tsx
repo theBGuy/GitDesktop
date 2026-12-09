@@ -110,6 +110,7 @@ import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { openExternalUrl } from "@/lib/open-external-url";
 import { useListFilter } from "@/lib/stores/list-filters";
+import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
 import {
   type FindingsLimits,
   type SelectedFinding,
@@ -661,6 +662,12 @@ function cardRetry(read: {
   refetch: () => unknown;
 }): (() => void) | undefined {
   return read.isPaused ? undefined : () => read.refetch();
+}
+
+/** A pane that draws its content (rows or a settled card), the arms a stored
+ *  list scroll position may be restored over. */
+function paneSettled(pane: DetailPaneState): boolean {
+  return pane === "content" || pane === "content-degraded";
 }
 
 function findingsPane(read: FindingsRead): DetailPaneState {
@@ -2056,8 +2063,10 @@ export function FindingsPanel({
   );
   const { hostRef, fallbackRef, rowRef } = useLoadMoreFocusHandoff();
   const forgeHostRef = forgeRescue.hostRef;
+  const scrollRoot = useRef<HTMLDivElement | null>(null);
   const regionRef = useCallback(
     (node: HTMLDivElement | null) => {
+      scrollRoot.current = node;
       forgeHostRef(node);
       fallbackRef(node);
     },
@@ -2070,6 +2079,36 @@ export function FindingsPanel({
   const advisoriesPane = findingsPane(advisories);
   const glPane = findingsPane(gl);
   const bbPane = findingsPane(bb);
+  // Mirrors the region's arms below: every drawn section shows rows or its
+  // settled copy. A forge that answered "not ready" or "unsupported" is settled;
+  // the not-ready arm after a failed probe is not.
+  const scrollReady = (() => {
+    switch (true) {
+      case forge.isPending:
+        return false;
+      case !ready:
+        return forge.data !== undefined;
+      case !supported:
+        return true;
+      case provider === "bitbucket":
+        return paneSettled(bbPane);
+      case provider === "gitlab":
+        return paneSettled(glPane);
+      default:
+        return [
+          alertsPane,
+          codeScanningPane,
+          secretsPane,
+          advisoriesPane,
+        ].every(paneSettled);
+    }
+  })();
+  useListScroll({
+    repoPath,
+    tab: "findings",
+    scroller: () => scrollAreaViewport(scrollRoot.current),
+    ready: scrollReady,
+  });
   const alertsMore = alertsGuard.observe(alerts);
   const codeScanningMore = codeScanningGuard.observe(codeScanning);
   const secretsMore = secretsGuard.observe(secrets);

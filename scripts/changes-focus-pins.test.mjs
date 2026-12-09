@@ -378,10 +378,17 @@ function focusMoveScrollFailures(panel) {
   if (
     codeSearch(
       panel,
-      'focusMoveSeen.current === focusCursorMove ) rowVirtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });',
+      'focusMoveSeen.current === focusCursorMove && !scroll.returning() ) rowVirtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });',
     ) === -1
   )
     failures.push("the cursor scroll doesn't skip a focus move's commit");
+  if (
+    codeSearch(
+      panel,
+      'focusCursorMove && !scroll.returning() ) rowVirtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });',
+    ) === -1
+  )
+    failures.push("the cursor scroll doesn't skip a return's restore commit");
   if (
     codeSearch(
       panel,
@@ -622,6 +629,11 @@ test("focus-move pin rejects each broken skip", () => {
       "sectionsSeen.current === collapsedSections && focusMoveSeen.current === focusCursorMove",
       "sectionsSeen.current === collapsedSections",
       "the cursor scroll doesn't skip a focus move's commit",
+    ],
+    [
+      "focusCursorMove && !scroll.returning() )",
+      "focusCursorMove )",
+      "the cursor scroll doesn't skip a return's restore commit",
     ],
     [
       "focusCursorMove={focusCursorMove}",

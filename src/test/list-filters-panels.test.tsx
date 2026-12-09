@@ -48,6 +48,7 @@ import {
   gitRemotes,
   gitRemoteUrl,
   gitStatus,
+  gitTodoScan,
   repoOriginPath,
 } from "@/lib/git/api";
 import { normPath } from "@/lib/git/path";
@@ -67,6 +68,7 @@ import { listLocalPrs } from "@/lib/pulls/local";
 import type { RepoTabEntry } from "@/lib/repo-tabs/store";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { __resetListScrollForTests } from "@/lib/stores/list-scroll";
 import { type PrCreate, usePrCreateStore } from "@/lib/stores/pr-create";
 import { __resetRepoPlacesForTests } from "@/lib/stores/repo-place";
 import {
@@ -101,6 +103,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ghProjectStatusUpdates: vi.fn(),
   gitRemoteUrl: vi.fn(),
   repoOriginPath: vi.fn(),
+  gitTodoScan: vi.fn(),
 }));
 vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
@@ -279,9 +282,12 @@ function writesOf(key: keyof ListFilters, run: () => void): number {
 beforeEach(() => {
   saved = new Map();
   vi.clearAllMocks();
+  __resetListScrollForTests();
   useUiStore.setState({
     repoPath: A,
+    repoVisit: useUiStore.getInitialState().repoVisit,
     listFilters: useUiStore.getInitialState().listFilters,
+    listScroll: useUiStore.getInitialState().listScroll,
     selectedPr: null,
     selectedIssue: null,
     selectedDiscussion: null,
@@ -2260,6 +2266,354 @@ describe("the agent session list keeps its tab and search per tab", () => {
     landOn(B);
     expect(selected(/^Kept/)).toBe("true");
     expect(saved.get(A)?.sessionsTab).toBe("active");
+  });
+});
+
+/** Both repositories have tabs, so the store's own landings save and restore
+ *  their places, list scroll included; the view is the repository view, where
+ *  the list scroll hook acts. */
+function scrollSetup(start: string) {
+  tabbed.add(A);
+  tabbed.add(B);
+  useUiStore.setState({ view: "repo", repoPath: start });
+}
+function scrollTeardown() {
+  // Unmounted first, so no mounted panel renders the store's reset.
+  cleanup();
+  tabbed.clear();
+  __resetRepoPlacesForTests();
+  useUiStore.setState(useUiStore.getInitialState(), true);
+}
+const openRepo = (root: string) =>
+  act(() => st().openRepo({ root, name: root }));
+
+/** jsdom lays nothing out and has no `Element.scrollTo`: the virtualized lists
+ *  get a 600px viewport, a long scroll range, 32px rows (a row that measured 0
+ *  would put every reveal at the top), and a `scrollTo` that records each write
+ *  and applies it, as virtual-core writes through it. */
+function layoutShims() {
+  const calls: { el: Element; top: number }[] = [];
+  const undo: (() => void)[] = [];
+  const define = (proto: object, key: string, desc: PropertyDescriptor) => {
+    const original = Object.getOwnPropertyDescriptor(proto, key);
+    Object.defineProperty(proto, key, { configurable: true, ...desc });
+    undo.push(() => {
+      if (original) Object.defineProperty(proto, key, original);
+      else Reflect.deleteProperty(proto, key);
+    });
+  };
+  define(Element.prototype, "scrollTo", {
+    writable: true,
+    value(this: Element, options?: ScrollToOptions) {
+      if (typeof options?.top !== "number") return;
+      calls.push({ el: this, top: options.top });
+      this.scrollTop = options.top;
+    },
+  });
+  define(HTMLElement.prototype, "clientHeight", { get: () => 600 });
+  define(HTMLElement.prototype, "clientWidth", { get: () => 300 });
+  define(HTMLElement.prototype, "scrollHeight", { get: () => 100_000 });
+  define(HTMLElement.prototype, "offsetHeight", {
+    get(this: HTMLElement) {
+      return this.hasAttribute("data-index") ? 32 : 0;
+    },
+  });
+  return {
+    calls,
+    restore: () => {
+      for (const u of undo.reverse()) u();
+    },
+  };
+}
+
+describe("the pull request list keeps its scroll per tab", () => {
+  beforeEach(() => {
+    scrollSetup(A);
+    useUiStore.setState({ repoTab: "pulls" });
+    vi.mocked(forgePrListPage).mockImplementation(async (repo) => ({
+      rows: Array.from({ length: repo === A ? 60 : 2 }, (_, i) =>
+        prRow(i + 1, "OPEN"),
+      ),
+      capped: false,
+    }));
+  });
+  afterEach(scrollTeardown);
+
+  /** The list's viewport, once A's rows are drawn: the commit that draws them
+   *  runs the visit's pass, so a scroll after it is the user's. */
+  async function viewportWithRows() {
+    await waitFor(() =>
+      expect(document.querySelector('[data-row="remote:60"]')).not.toBeNull(),
+    );
+    const viewport = document
+      .querySelector('[data-row="remote:60"]')
+      ?.closest<HTMLElement>('[data-slot="scroll-area-viewport"]');
+    if (!viewport) throw new Error("no list viewport");
+    return viewport;
+  }
+
+  // B's top is asserted before any store read, so without the hook the shared
+  // node's 300 fails it first.
+  it("a return to A lands A's offset on the node B scrolled", async () => {
+    renderLive((repo) => <PullRequestsPanel repoPath={repo} />);
+    const viewport = await viewportWithRows();
+    viewport.scrollTop = 300;
+    fireEvent.scroll(viewport);
+
+    openRepo(B);
+    // B's list draws into the same node, which B's visit starts at the top.
+    await waitFor(() =>
+      expect(document.querySelector('[data-row="remote:2"]')).not.toBeNull(),
+    );
+    expect(document.querySelector('[data-row="remote:3"]')).toBeNull();
+    await waitFor(() => expect(viewport.scrollTop).toBe(0));
+    viewport.scrollTop = 20;
+    fireEvent.scroll(viewport);
+    expect(st().listScroll.pulls).toBe(20);
+
+    openRepo(A);
+    await waitFor(() => expect(viewport.scrollTop).toBe(300));
+    expect(st().listScroll.pulls).toBe(300);
+  });
+
+  it("an open from outside lands the top and aligns its row, not the stored offset", async () => {
+    vi.mocked(forgePrView).mockImplementation(
+      async (_repo, n) => ({ number: n, state: "OPEN" }) as PrDetails,
+    );
+    const scrolled: (string | null)[] = [];
+    // The viewport's offset when each align began; the align then moves it to a row.
+    const startedAt: number[] = [];
+    const proto = Element.prototype;
+    const original = Object.getOwnPropertyDescriptor(proto, "scrollIntoView");
+    Object.defineProperty(proto, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value(this: Element) {
+        scrolled.push(this.getAttribute("data-row"));
+        const port = this.closest<HTMLElement>(
+          '[data-slot="scroll-area-viewport"]',
+        );
+        if (!port) return;
+        startedAt.push(port.scrollTop);
+        port.scrollTop = 640;
+        fireEvent.scroll(port);
+      },
+    });
+    try {
+      renderLive((repo) => <PullRequestsPanel repoPath={repo} />);
+      const viewport = await viewportWithRows();
+      viewport.scrollTop = 300;
+      fireEvent.scroll(viewport);
+      openRepo(B);
+      await waitFor(() => expect(viewport.scrollTop).toBe(0));
+      viewport.scrollTop = 20;
+      fireEvent.scroll(viewport);
+
+      act(() =>
+        st().openPr({
+          kind: "remote",
+          repoPath: A,
+          repoName: A,
+          ref: "40",
+          section: null,
+        }),
+      );
+      await waitFor(() => expect(st().repoPath).toBe(A));
+      await waitFor(() => expect(scrolled).toContain("remote:40"));
+      expect(startedAt[scrolled.lastIndexOf("remote:40")]).toBe(0);
+      // Later commits leave the row offset alone, in the DOM and the store.
+      await act(async () => undefined);
+      expect(viewport.scrollTop).toBe(640);
+      expect(st().listScroll.pulls).toBe(640);
+    } finally {
+      if (original) Object.defineProperty(proto, "scrollIntoView", original);
+      else Reflect.deleteProperty(proto, "scrollIntoView");
+    }
+  });
+});
+
+/** A's list, scrolled to 300 with a row far below selected, is left for B and
+ *  back with both repositories' reads warm. Returns the shim's writes from the
+ *  return on, and the list's scroller. */
+async function virtualReturn(
+  shims: ReturnType<typeof layoutShims>,
+  rowsDrawn: (repo: string) => void,
+  selectFar: () => void,
+) {
+  await waitFor(() => rowsDrawn(B));
+  openRepo(A);
+  await waitFor(() => rowsDrawn(A));
+  shims.calls.length = 0;
+  act(selectFar);
+  // The reveal's own write, so a return that kept 300 is told from one the
+  // reveal moved.
+  await waitFor(() => expect(shims.calls.length).toBeGreaterThan(0));
+  const scroller = shims.calls[0].el;
+  expect(shims.calls.at(-1)?.top).toBeGreaterThan(1000);
+  scroller.scrollTop = 300;
+  fireEvent.scroll(scroller);
+  await waitFor(() => expect(scroller.scrollTop).toBe(300));
+
+  openRepo(B);
+  await waitFor(() => rowsDrawn(B));
+  shims.calls.length = 0;
+  openRepo(A);
+  await waitFor(() => rowsDrawn(A));
+  await ticks(3);
+  // The last connected element written: a remount can hand the list a new one.
+  const live = shims.calls.filter((c) => c.el.isConnected).at(-1)?.el;
+  return { scroller: live ?? scroller };
+}
+
+/** Clicks the last row the virtualizer drew, by its label's innermost element:
+ *  the window runs past the viewport, so a pick there reveals it. */
+function pickRow(label: (i: number) => string) {
+  const leaves = [...document.body.querySelectorAll("*")].filter(
+    (e) => e.childElementCount === 0,
+  );
+  for (let i = 199; i >= 0; i--) {
+    const leaf = leaves.find((e) => e.textContent?.trim() === label(i));
+    if (leaf) {
+      act(() => fireEvent.click(leaf));
+      return;
+    }
+  }
+  throw new Error(`no row drawn for ${label(0)}`);
+}
+
+describe("the code TODOs list keeps its scroll per tab", () => {
+  let shims: ReturnType<typeof layoutShims>;
+  beforeEach(() => {
+    shims = layoutShims();
+    scrollSetup(B);
+    useUiStore.setState({ repoTab: "code-todos" });
+    vi.mocked(gitTodoScan).mockImplementation(async (repo) => ({
+      // Ten items per file, so every eleventh row is a file header.
+      items: Array.from({ length: 200 }, (_, i) => ({
+        path: `${repo === A ? "a" : "b"}/file${Math.floor(i / 10)}.ts`,
+        line: (i % 10) + 1,
+        marker: "TODO",
+        text: `${repo === A ? "A" : "B"} todo ${i}`,
+      })),
+      truncated: false,
+    }));
+  });
+  afterEach(() => {
+    scrollTeardown();
+    shims.restore();
+  });
+  const drawn = (repo: string) =>
+    expect(screen.getByText(`${repo === A ? "A" : "B"} todo 0`)).toBeTruthy();
+
+  it("a return keeps the offset, and a later pick still reveals", async () => {
+    renderLive((repo) => <CodeTodosPanel repoPath={repo} active />);
+    const { scroller } = await virtualReturn(shims, drawn, () =>
+      st().setSelectedTodo({
+        path: "a/file18.ts",
+        line: 5,
+        marker: "TODO",
+        text: "A todo 184",
+      }),
+    );
+    expect(scroller.scrollTop).toBe(300);
+    expect(shims.calls.map((c) => c.top)).toContain(300);
+
+    const before = shims.calls.length;
+    pickRow((i) => `A todo ${i}`);
+    await waitFor(() => expect(shims.calls.length).toBeGreaterThan(before));
+  });
+});
+
+describe("History's commit list keeps its scroll per tab", () => {
+  let shims: ReturnType<typeof layoutShims>;
+  const hashOf = (repo: string, i: number) =>
+    `${repo === A ? "a" : "b"}${String(i).padStart(39, "0")}`;
+  beforeEach(() => {
+    shims = layoutShims();
+    scrollSetup(B);
+    useUiStore.setState({ repoTab: "history" });
+    vi.mocked(gitLog).mockImplementation(async (repo, _limit, skip, q) =>
+      q || skip
+        ? []
+        : Array.from({ length: 150 }, (_, i) => ({
+            hash: hashOf(repo, i),
+            subject: `${repo === A ? "A" : "B"} commit ${i}`,
+            author: "Ada",
+            authorEmail: "",
+            date: "2026-11-01T10:00:00Z",
+            committerDate: "2026-11-01T10:00:00Z",
+            tags: [],
+            isMerge: false,
+          })),
+    );
+  });
+  afterEach(() => {
+    scrollTeardown();
+    shims.restore();
+  });
+  const drawn = (repo: string) =>
+    expect(screen.getByText(`${repo === A ? "A" : "B"} commit 0`)).toBeTruthy();
+
+  it("a return keeps the offset, and a later pick still reveals", async () => {
+    renderLive((repo) => <HistoryPanel repoPath={repo} />);
+    const { scroller } = await virtualReturn(shims, drawn, () =>
+      st().selectCommit(hashOf(A, 140)),
+    );
+    expect(scroller.scrollTop).toBe(300);
+    expect(shims.calls.map((c) => c.top)).toContain(300);
+
+    const before = shims.calls.length;
+    pickRow((i) => `A commit ${i}`);
+    await waitFor(() => expect(shims.calls.length).toBeGreaterThan(before));
+  });
+});
+
+describe("the Changes list keeps its scroll per tab", () => {
+  let shims: ReturnType<typeof layoutShims>;
+  const fileOf = (repo: string, i: number) =>
+    `${repo === A ? "a" : "b"}${String(i).padStart(3, "0")}.ts`;
+  beforeEach(() => {
+    shims = layoutShims();
+    scrollSetup(B);
+    useUiStore.setState({ repoTab: "changes" });
+    vi.mocked(gitStatus).mockImplementation(
+      async (repo) =>
+        ({
+          branch: {},
+          entries: Array.from({ length: 150 }, (_, i) => ({
+            path: fileOf(repo, i),
+            staged: null,
+            unstaged: "modified",
+          })),
+        }) as never,
+    );
+  });
+  afterEach(() => {
+    scrollTeardown();
+    shims.restore();
+  });
+  const drawn = (repo: string) =>
+    expect(screen.getByText(fileOf(repo, 0))).toBeTruthy();
+
+  it("a return keeps the offset, and a later pick still reveals", async () => {
+    renderLive((repo) => <ChangesPanel repoPath={repo} active />);
+    const { scroller } = await virtualReturn(shims, drawn, () =>
+      st().selectFile({
+        path: fileOf(A, 140),
+        staged: false,
+        untracked: false,
+      }),
+    );
+    expect(scroller.scrollTop).toBe(300);
+    expect(shims.calls.map((c) => c.top)).toContain(300);
+
+    // A pick through the store: a jsdom click on a drawn file row moved no
+    // cursor scroll here.
+    const before = shims.calls.length;
+    act(() =>
+      st().selectFile({ path: fileOf(A, 60), staged: false, untracked: false }),
+    );
+    await waitFor(() => expect(shims.calls.length).toBeGreaterThan(before));
   });
 });
 

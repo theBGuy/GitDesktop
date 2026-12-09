@@ -53,6 +53,7 @@ import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { type PrAudit, usePrAuditByBranch } from "@/lib/pulls/audit";
 import { useListFilter } from "@/lib/stores/list-filters";
+import { useListScroll } from "@/lib/stores/list-scroll";
 import { type SessionListTab, useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -460,6 +461,14 @@ export function SessionList({ repoPath }: { repoPath: string }) {
   const [tab, setTab] = useListFilter(repoPath, "sessionsTab");
   const [query, setQuery] = useListFilter(repoPath, "sessionsSearch");
   const searchRef = useRef<HTMLInputElement>(null);
+  // The listbox mounts only with rows, so they are drawn whenever it is found.
+  const listboxRef = useRef<HTMLDivElement>(null);
+  useListScroll({
+    repoPath,
+    tab: "agent",
+    scroller: () => listboxRef.current,
+    ready: true,
+  });
 
   // Plans and sessions belong to the repo they were started in.
   const repoSessions = useMemo(
@@ -710,6 +719,7 @@ export function SessionList({ repoPath }: { repoPath: string }) {
             <ListEmpty tab={effectiveTab} hasQuery={query.trim().length > 0} />
           ) : (
             <div
+              ref={listboxRef}
               role="listbox"
               aria-label="Agent research, plans, and sessions"
               onKeyDown={onKeyDown}
