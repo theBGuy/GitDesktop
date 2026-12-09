@@ -173,6 +173,9 @@ afterAll(() => {
 });
 
 beforeEach(() => {
+  useUiStore.setState({
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   vi.clearAllMocks();
   vi.mocked(loadSettings).mockImplementation(async () =>
     structuredClone(DEFAULT_SETTINGS),
@@ -947,7 +950,16 @@ describe("Edit dates from History", () => {
         expect(client.getQueryData(repoKeys.opState(REPO))).toBeDefined(),
       );
       const { rowOf, release } = await changeWithLogHeld(container);
+      // Each landing sets the repository and its place's filters together.
+      const placeA = useUiStore.getState().listFilters;
+      act(() =>
+        useUiStore.setState({
+          repoPath: "/repo-b",
+          listFilters: useUiStore.getInitialState().listFilters,
+        }),
+      );
       rerender(tree("/repo-b"));
+      act(() => useUiStore.setState({ repoPath: REPO, listFilters: placeA }));
       rerender(tree(REPO));
       // Focus nobody placed: an armed landing would take it.
       expect(document.activeElement).toBe(document.body);

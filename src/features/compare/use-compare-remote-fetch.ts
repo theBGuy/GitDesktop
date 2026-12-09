@@ -25,6 +25,7 @@ import {
 import type { RemoteBranch } from "@/lib/git/types";
 import { isOfflineNow } from "@/lib/offline-writes";
 import { useMutation } from "@/lib/started-mutation";
+import { useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { useOnline } from "@/lib/use-online";
 import { remoteCompareValue } from "./compare-remote-ref";
@@ -272,16 +273,14 @@ export function useCompareRemoteFetch(
     remote: string;
   } | null>(null);
   const [prunedRecord, setPrunedRecord] = useState<PrunedRecord | null>(null);
-  // A repo change drops whatever stamp the last repo left, a parked one
-  // included: its line and its reconnect re-fire belong to that repo.
-  const [stampRepo, setStampRepo] = useState(repoPath);
-  if (stampRepo !== repoPath) {
-    setStampRepo(repoPath);
+  // A new visit drops whatever stamp the last one left, a parked one
+  // included: its line and its reconnect re-fire belong to that visit.
+  useRepoVisitReset(repoPath, () => {
     setStamp(null);
     setHiddenFollowUp(null);
     setFailedFollowUp(null);
     setPrunedRecord(null);
-  }
+  });
   // The record describes only the pick as it resolves now, and only while the
   // list still lacks it and its remote is still listed: another pick or remote,
   // a listing read, or a successful remotes read without the remote retires it,

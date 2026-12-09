@@ -102,6 +102,9 @@ function Watch() {
 }
 
 beforeEach(() => {
+  useUiStore.setState({
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   // Only intervals are faked (both polls ride them); React Query's timeouts
   // and the waits below run on real time.
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });

@@ -13,6 +13,7 @@ import {
   type NavSelectionKey,
   pruneHiddenTabs,
   replaceCurrentStop,
+  sameFolder,
   syncLens,
 } from "@/lib/stores/nav-history";
 import type { FindingsLimits, RepoTab, UiState } from "@/lib/stores/ui";
@@ -29,8 +30,65 @@ export interface RepoPlace {
   /** All eleven NavSelectionKey fields, each present (null when unset). */
   selection: Pick<UiState, NavSelectionKey>;
   findingsLimits: FindingsLimits;
+  listFilters: UiState["listFilters"];
+  repointedPlaces: RepointedPlaces;
   /** The tab's own trail, current on the stop that was left. */
   navHistory: NavHistory;
+}
+
+/** The list state a tab had in a repository it was re-pointed away from. */
+export interface RepointedPlace {
+  /** The store's `repoPath` then; restored only into this folder. */
+  path: string;
+  findingsLimits: FindingsLimits;
+  listFilters: UiState["listFilters"];
+}
+
+/** Keyed by `normPath` of each entry's `path`. */
+export type RepointedPlaces = Readonly<Record<string, RepointedPlace>>;
+
+export const EMPTY_REPOINTED_PLACES: RepointedPlaces = Object.freeze({});
+
+/** What a landing that re-points the tab off `from` into `to` stores: `from`'s map plus
+ *  the departing repository's list state, minus `to`'s entry, and minus every entry
+ *  whose repository has no segment in `from`'s trail, which no marked crossing can
+ *  reach. The trail is the departing one: segments the landing's record truncates are
+ *  pruned at the next write. `from.repoPath` is non-null. */
+export function repointedPlacesAfter(
+  from: UiState,
+  to: string,
+): RepointedPlaces {
+  if (from.repoPath === null) {
+    throw new Error("repointedPlacesAfter needs an open repository.");
+  }
+  const departing = normPath(from.repoPath);
+  const inTrail = new Set(
+    from.navHistory.segments.map((seg) => normPath(seg.repoPath)),
+  );
+  const next: Record<string, RepointedPlace> = {};
+  for (const [key, entry] of Object.entries(from.repointedPlaces)) {
+    if (inTrail.has(key)) next[key] = entry;
+  }
+  next[departing] = {
+    path: from.repoPath,
+    findingsLimits: from.findingsLimits,
+    listFilters: from.listFilters,
+  };
+  delete next[normPath(to)];
+  return next;
+}
+
+/** The entry `to` restores: the one under its key, only when it was saved in that
+ *  folder (`sameFolder`), since `normPath` folds case on every platform. */
+export function repointedPlaceFor(
+  places: RepointedPlaces,
+  to: string,
+  foldCase: boolean,
+): RepointedPlace | null {
+  const key = normPath(to);
+  if (!Object.hasOwn(places, key)) return null;
+  const entry = places[key];
+  return sameFolder(entry.path, to, foldCase) ? entry : null;
 }
 
 /** `from.repoPath` is non-null. `lens` is the lens reader's answer for it, read when `from` was
@@ -57,15 +115,17 @@ export function capturePlace(
     repoTab: from.repoTab,
     selection,
     findingsLimits: from.findingsLimits,
+    listFilters: from.listFilters,
+    repointedPlaces: from.repointedPlaces,
     navHistory,
   };
 }
 
-/** The 12 non-trail place fields (the eleven selections, findingsLimits) plus `pendingPrAlign`.
- *  With `keepRemote` false, a remote `selectedPr` and a remote `selectedIssue` come back null.
- *  `pendingPrAlign` is computed after that drop: true only when a pull request is kept,
- *  whatever sidebar tab lands, since a place brings its pull request back on any of them.
- *  What a targeted landing spreads. */
+/** The 14 non-trail place fields (the eleven selections, findingsLimits, listFilters,
+ *  repointedPlaces) plus `pendingPrAlign`, always false: a restored pull request comes
+ *  back under the list filters the tab was left with, which only an open from outside
+ *  the list may move. With `keepRemote` false, a remote `selectedPr` and a remote
+ *  `selectedIssue` come back null. What a targeted landing spreads. */
 export function placeSelectionPatch(
   place: RepoPlace,
   keepRemote: boolean,
@@ -79,7 +139,9 @@ export function placeSelectionPatch(
     selectedPr: pr,
     selectedIssue: issue,
     findingsLimits: place.findingsLimits,
-    pendingPrAlign: pr !== null,
+    listFilters: place.listFilters,
+    repointedPlaces: place.repointedPlaces,
+    pendingPrAlign: false,
   };
 }
 

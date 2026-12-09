@@ -288,6 +288,9 @@ function githubAt400() {
 }
 
 beforeEach(() => {
+  useUiStore.setState({
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   useUiStore.setState({
     repoPath: REPO,

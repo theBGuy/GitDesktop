@@ -102,6 +102,7 @@ import {
   useSaveSettings,
   useSettings,
 } from "@/lib/settings/queries";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { runForFolder, useTaskRunStore } from "@/lib/stores/taskRun";
 import {
   type RepoTab,
@@ -413,6 +414,9 @@ export function RepositoryView() {
       : deferredRunRepo === repoPath
         ? deferredRunId
         : null;
+  // A return to this repository is a new visit: the run detail starts over
+  // without a hold, as on a switch.
+  const runVisitKey = useRepoVisitKey(repoPath ?? "");
   const status = useRepoStatus(repoPath ?? "");
   const alias = useRepoAlias(repoPath);
   // The write-capable agent is an AI feature — hide its tab when AI is hidden.
@@ -1118,7 +1122,7 @@ export function RepositoryView() {
           <TabPanel active={repoTab === "actions"}>
             {runId !== null ? (
               <RunSlots
-                key={repoPath}
+                key={runVisitKey}
                 runId={runId}
                 liveRunId={selectedRunId}
                 visible={repoTab === "actions"}

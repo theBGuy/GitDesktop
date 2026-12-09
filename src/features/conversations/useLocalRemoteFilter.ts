@@ -1,13 +1,22 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
 import { listPageRows } from "@/lib/git/types";
 import {
   filterRemoteRows,
   type LocalRemoteState,
   localStateMatches,
 } from "@/lib/remote-state-filter";
+import { type ListFilterKey, useUiStore } from "@/lib/stores/ui";
 
 export type { LocalRemoteState };
+
+/** The store keys each list's search text and archived toggle live under. */
+const TAB_KEYS = {
+  pulls: { search: "prSearch", archived: "prArchived" },
+  issues: { search: "issueSearch", archived: "issueArchived" },
+} as const satisfies Record<
+  "pulls" | "issues",
+  Record<"search" | "archived", ListFilterKey>
+>;
 
 /** Minimal shape of a local PR/issue the filter needs. */
 export interface LocalLike {
@@ -66,8 +75,14 @@ export function useLocalRemoteFilter<
   optionSourcePrefix?: readonly unknown[];
   /** The ref each remote row prints (GitLab's `!12`), matched beside `#N`. */
   remoteRef?: (r: R) => string;
+  /** Which list's search and archived toggle this is, in the tab's place. */
+  feature: "pulls" | "issues";
+  /** The repository the panel renders; the writes are stamped with it. */
+  repoPath: string;
 }) {
   const {
+    feature,
+    repoPath,
     locals,
     remotes,
     stateFilter,
@@ -79,8 +94,11 @@ export function useLocalRemoteFilter<
     optionSourcePrefix,
     remoteRef,
   } = opts;
-  const [filterText, setFilterText] = useState("");
-  const [showArchived, setShowArchived] = useState(false);
+  const keys = TAB_KEYS[feature];
+  const filterText = useUiStore((s) => s.listFilters[keys.search]);
+  const showArchived = useUiStore((s) => s.listFilters[keys.archived]);
+  const setListFilter = useUiStore((s) => s.setListFilter);
+  const flipListFilter = useUiStore((s) => s.flipListFilter);
   const queryClient = useQueryClient();
 
   const stateLocal = locals.filter((l) =>
@@ -184,9 +202,10 @@ export function useLocalRemoteFilter<
 
   return {
     filterText,
-    setFilterText,
+    setFilterText: (text: string) => setListFilter(repoPath, keys.search, text),
     showArchived,
-    setShowArchived,
+    /** Flips the live stored value, so two presses in one batch cancel out. */
+    toggleArchived: () => flipListFilter(repoPath, keys.archived),
     authors,
     labels,
     stateLocal,

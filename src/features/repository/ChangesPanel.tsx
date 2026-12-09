@@ -87,9 +87,15 @@ import {
 } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
+import { useListFilter } from "@/lib/stores/list-filters";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
+import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
-import { type SelectedFile, useUiStore } from "@/lib/stores/ui";
+import {
+  type ChangesFilterKind,
+  type SelectedFile,
+  useUiStore,
+} from "@/lib/stores/ui";
 import { ignoreToast, toastError } from "@/lib/toast";
 import { useRetained } from "@/lib/use-retained";
 import { cn } from "@/lib/utils";
@@ -254,7 +260,7 @@ async function confirmMarkerStage(
   return useConfirm.getState().ask(markerStagePrompt(flags, bulk));
 }
 
-type FilterKind = "included" | "excluded" | "new" | "modified" | "deleted";
+type FilterKind = ChangesFilterKind;
 
 function hasKind(entry: FileEntry, kinds: ChangeKind[]): boolean {
   return [entry.staged, entry.unstaged].some(
@@ -644,8 +650,16 @@ export function ChangesPanel({
   // onto the shown file: that commit's cursor change must not scroll the list,
   // which would carry the row out from under a press still in progress.
   const [focusCursorMove, setFocusCursorMove] = useState<object>(() => ({}));
-  const [filterText, setFilterText] = useState("");
-  const [activeKinds, setActiveKinds] = useState<Set<FilterKind>>(new Set());
+  const [filterText, setFilterText] = useListFilter(repoPath, "changesSearch");
+  const [storedKinds] = useListFilter(repoPath, "changesKinds");
+  // One Set per stored array, for identity: the list compares it by reference,
+  // and a Set rebuilt per render would scroll the list to the top each render.
+  const activeKinds = useMemo(
+    () => new Set<FilterKind>(storedKinds),
+    [storedKinds],
+  );
+  const patchListFilters = useUiStore((s) => s.patchListFilters);
+  const toggleListFilterValue = useUiStore((s) => s.toggleListFilterValue);
   const [stashesOpen, setStashesOpen] = useState(false);
   const [historyPath, setHistoryPath] = useState<string | null>(null);
   const [blamePath, setBlamePath] = useState<string | null>(null);
@@ -1626,17 +1640,15 @@ export function ChangesPanel({
     shownSeen.current = selectedFile;
     followShownFile(prev, selectedFile);
   }, [selectedFile]);
-  // Collapse state and the folder cursor name directories of the repo they were
-  // made in. Guarded on the path actually changing: <Activity> replays effects
-  // on every tab show, and an unguarded reset would drop the user's collapses.
-  const prevRepo = useRef(repoPath);
-  useEffect(() => {
-    if (prevRepo.current === repoPath) return;
-    prevRepo.current = repoPath;
+  // Collapse state and the folder cursor name directories of the visit they were
+  // made in, so they clear in the render that first sees a new visit; an
+  // <Activity> replay of the same visit does nothing.
+  const visitKey = useRepoVisitKey(repoPath);
+  useRepoVisitReset(repoPath, () => {
     setCollapsedFolders(new Set());
     setCollapsedSections(new Set());
     setActiveFolderKey(null);
-  }, [repoPath]);
+  });
   // The re-keyed folder row the backstop lands focus on once a closing dialog
   // hands focus back, and the stale key it replaced; null = no wait running.
   const folderClaimTarget = useRef<{ key: string; from: string } | null>(null);
@@ -1733,12 +1745,7 @@ export function ChangesPanel({
   const onError = (e: unknown) => toastError(e);
 
   function toggleKind(kind: FilterKind, on: boolean) {
-    setActiveKinds((prev) => {
-      const next = new Set(prev);
-      if (on) next.add(kind);
-      else next.delete(kind);
-      return next;
-    });
+    toggleListFilterValue(repoPath, "changesKinds", kind, on);
   }
 
   function select(entry: FileEntry, staged: boolean) {
@@ -3129,14 +3136,14 @@ export function ChangesPanel({
               )}
 
             <ContextMenu>
-              {/* Keyed on repoPath so a repo switch mints a fresh virtualizer at
+              {/* Keyed on the visit so a new one mints a fresh virtualizer at
                 offset 0, exactly like a fresh open. A persisted instance carries
                 its offset across element swaps: virtual-core writes scrollOffset
                 from the scroll listener, never on re-observe, and derives the
                 range from it unclamped. An uncached switch already remounts this
                 via the empty-state transit; the key covers the cached one. */}
               <VirtualizedChangeList
-                key={repoPath}
+                key={visitKey}
                 flatRows={flatRows}
                 hasStaged={stagedEntries.length > 0}
                 entries={status.data?.entries}
@@ -3149,10 +3156,12 @@ export function ChangesPanel({
                 focusCursorMove={focusCursorMove}
                 tabStopKey={tabStopKey}
                 nothingMatches={nothingMatches}
-                onClearFilter={() => {
-                  setFilterText("");
-                  setActiveKinds(new Set());
-                }}
+                onClearFilter={() =>
+                  patchListFilters(repoPath, {
+                    changesSearch: "",
+                    changesKinds: [],
+                  })
+                }
                 onListKeyDown={handleListKeyDown}
                 onListFocus={handleRowFocus}
                 onListFocusIn={trackListFocusIn}

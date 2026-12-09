@@ -868,14 +868,12 @@ export function restoreStep(
   const entry = currentEntry(navHistory) as NavEntry;
   const patch: Partial<UiState> = {
     repoTab: entry.tab,
+    // Back/Forward is the user's own navigation, so the list filters stay theirs: no
+    // step arms the align, and any step retires one an open left unanswered.
+    pendingPrAlign: false,
     ...pickSelection(entry.tab, entry.selection),
-    // The list's state tab is panel state, so the restored PR needs the align to show.
     ...(entry.tab === "pulls"
-      ? {
-          pendingPrSection: null,
-          pendingReviewId: null,
-          pendingPrAlign: entry.selection.selectedPr != null,
-        }
+      ? { pendingPrSection: null, pendingReviewId: null }
       : {}),
   };
   return {

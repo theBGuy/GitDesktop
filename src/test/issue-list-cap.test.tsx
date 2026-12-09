@@ -104,6 +104,9 @@ function savedAs(provider: "github" | "gitlab") {
 }
 
 beforeEach(() => {
+  useUiStore.setState({
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   vi.mocked(invoke).mockImplementation(async (cmd) => {
     throw new Error(`unmocked command: ${cmd}`);
   });

@@ -155,11 +155,7 @@ function pinPanel(src) {
     2,
     "collapsedSections is a buildChangeRows argument and a memo dep",
   );
-  const reset = between(
-    src,
-    "if (prevRepo.current === repoPath) return;",
-    "}, [repoPath]);",
-  );
+  const reset = between(src, "useRepoVisitReset(repoPath, () => {", "\n  });");
   assert.ok(reset.includes("setCollapsedSections(new Set());"), "repo reset");
   const target = between(src, "  function focusAdvanceTarget(", "\n  }\n");
   assert.ok(target.includes("advanceLanding("), "landing routes the helper");

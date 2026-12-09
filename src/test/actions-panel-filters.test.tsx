@@ -29,6 +29,7 @@ import type { RunFilters, WorkflowRun } from "@/lib/github/actions";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { ACTIONS } from "@/lib/hotkeys/registry";
 import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
+import { type ListFilters, useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
 /** What the fake run read answers for one call: undefined = pending. */
@@ -231,6 +232,7 @@ let client: QueryClient;
 
 function renderPanel(repo = REPO) {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const places = new Map<string, ListFilters>();
   const view = render(
     <QueryClientProvider client={client}>
       <ActionsPanel repoPath={repo} active />
@@ -238,12 +240,26 @@ function renderPanel(repo = REPO) {
   );
   return {
     ...view,
-    switchTo: (next: string) =>
-      view.rerender(
-        <QueryClientProvider client={client}>
-          <ActionsPanel repoPath={next} active />
-        </QueryClientProvider>,
-      ),
+    // A tab landing: the departing tab keeps its list filters as its place and
+    // the arriving tab's come back with `repoPath`, in one set. The prop moves
+    // in the same commit, as RepositoryView passes the store's path.
+    switchTo: (next: string) => {
+      act(() => {
+        const s = useUiStore.getState();
+        if (s.repoPath) places.set(s.repoPath, s.listFilters);
+        useUiStore.setState({
+          repoPath: next,
+          repoVisit: s.repoVisit + 1,
+          listFilters:
+            places.get(next) ?? useUiStore.getInitialState().listFilters,
+        });
+        view.rerender(
+          <QueryClientProvider client={client}>
+            <ActionsPanel repoPath={next} active />
+          </QueryClientProvider>,
+        );
+      });
+    },
   };
 }
 
@@ -267,6 +283,10 @@ async function pickOption(
 }
 
 beforeEach(() => {
+  useUiStore.setState({
+    repoPath: REPO,
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   fake.calls.length = 0;
   fake.read = () => ({ runs: rows(40), totalCount: 312, hasMore: true });
   fake.base = () => ({ runs: rows(3), totalCount: 3 });
@@ -523,6 +543,144 @@ describe("chips", () => {
     await user.click(clears[clears.length - 1]);
     await waitFor(() => expect(document.activeElement).toBe(funnel()));
     expect(document.activeElement).not.toBe(document.body);
+  });
+
+  async function oneChipFocusElsewhere(
+    user: ReturnType<typeof userEvent.setup>,
+  ) {
+    const view = renderPanel();
+    await waitFor(() =>
+      expect(funnel()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await pickOption(user, "Failed");
+    const remove = await screen.findByRole("button", {
+      name: "Remove filter Status: Failed",
+    });
+    act(() => searchBox().focus());
+    return { view, remove };
+  }
+  const st = () => useUiStore.getState();
+  const searchBox = () => screen.getByPlaceholderText("Filter loaded runs");
+  const panelFor = (repo: string) => (
+    <QueryClientProvider client={client}>
+      <ActionsPanel repoPath={repo} active />
+    </QueryClientProvider>
+  );
+
+  it("a chip removal batched with a switch to a tab with run filters moves no focus", async () => {
+    const user = userEvent.setup();
+    const { view, remove } = await oneChipFocusElsewhere(user);
+    act(() => {
+      remove.click();
+      useUiStore.setState({
+        repoPath: OTHER,
+        repoVisit: st().repoVisit + 1,
+        listFilters: {
+          ...useUiStore.getInitialState().listFilters,
+          actionsFacets: { event: "push" },
+        },
+      });
+      view.rerender(panelFor(OTHER));
+    });
+    expect(
+      screen.getByRole("button", { name: "Remove filter Event: push" }),
+    ).toBeInTheDocument();
+    expect(document.activeElement).toBe(searchBox());
+  });
+
+  it("a chip removal batched with a return the panel never rendered moves no focus", async () => {
+    const user = userEvent.setup();
+    const { remove } = await oneChipFocusElsewhere(user);
+    act(() => {
+      remove.click();
+      const kept = st().listFilters;
+      useUiStore.setState({
+        repoPath: OTHER,
+        repoVisit: st().repoVisit + 1,
+        listFilters: useUiStore.getInitialState().listFilters,
+      });
+      useUiStore.setState({
+        repoPath: REPO,
+        repoVisit: st().repoVisit + 1,
+        listFilters: kept,
+      });
+    });
+    expect(lastFilters()).toEqual({});
+    expect(document.activeElement).toBe(searchBox());
+  });
+
+  it("a chip removal the store refuses arms nothing for a later change to spend", async () => {
+    const user = userEvent.setup();
+    const { remove } = await oneChipFocusElsewhere(user);
+    // The store has moved on without a facets change, so the panel's stamped
+    // write sets nothing.
+    act(() => useUiStore.setState({ repoPath: OTHER }));
+    act(() => remove.click());
+    expect(st().listFilters.actionsFacets).toEqual({ status: "failure" });
+    act(() =>
+      useUiStore.setState({
+        repoPath: REPO,
+        listFilters: {
+          ...st().listFilters,
+          actionsFacets: { event: "push" },
+        },
+      }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Remove filter Event: push" }),
+    ).toBeInTheDocument();
+    expect(document.activeElement).toBe(searchBox());
+  });
+
+  it("a repeated removal in the same batch leaves the last real removal's landing", async () => {
+    const user = userEvent.setup();
+    await threeChips(user);
+    const remove = (name: string) =>
+      screen.getByRole("button", { name: `Remove filter ${name}` });
+    const event = remove("Event: pull_request");
+    const status = remove("Status: Failed");
+    act(() => {
+      event.click();
+      status.click();
+      event.click();
+    });
+    expect(lastFilters()).toEqual({ branch: "dev" });
+    expect(document.activeElement).toBe(remove("Branch: dev"));
+  });
+
+  // The removal's landing waits for a facets change that never commits: the
+  // batch ends on the facets it started from.
+  async function removedAndRestored(user: ReturnType<typeof userEvent.setup>) {
+    const { remove } = await oneChipFocusElsewhere(user);
+    act(() => {
+      remove.click();
+      st().setListFilter(REPO, "actionsFacets", { status: "failure" });
+    });
+    expect(
+      screen.getByRole("button", { name: "Remove filter Status: Failed" }),
+    ).toBeInTheDocument();
+    expect(document.activeElement).toBe(searchBox());
+  }
+
+  it("a removal undone in the same batch leaves no landing for a later This branch press", async () => {
+    const user = userEvent.setup();
+    await removedAndRestored(user);
+    const toggle = screen.getByRole("button", { name: "This branch" });
+    await waitFor(() =>
+      expect(toggle).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    act(() => toggle.click());
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(document.activeElement).toBe(searchBox());
+  });
+
+  it("a removal undone in the same batch leaves no landing for a later clear from the popover", async () => {
+    const user = userEvent.setup();
+    await removedAndRestored(user);
+    await openFilters(user);
+    await user.click(await screen.findByRole("option", { name: "Failed" }));
+    await waitFor(() => expect(lastFilters()).toEqual({}));
+    expect(filterInput()).toHaveFocus();
   });
 });
 
@@ -976,7 +1134,7 @@ describe("the facet announcement", () => {
     );
   });
 
-  it("a repo switch with facets set announces nothing and derives empty facets", async () => {
+  it("a repo switch with facets set announces nothing and lands the other tab's empty facets", async () => {
     const user = userEvent.setup();
     const view = renderPanel();
     await waitFor(() =>
@@ -998,6 +1156,88 @@ describe("the facet announcement", () => {
       }),
     ).toBeInTheDocument();
     expect(lastFilters(REPO)).toEqual({ status: "failure" });
+  });
+
+  // jsdom lays nothing out, so a write to the list's scrollTop is recorded
+  // rather than read back.
+  function watchScroll() {
+    const viewport = document.querySelector<HTMLElement>(
+      '[data-slot="scroll-area-viewport"]',
+    );
+    expect(viewport).not.toBeNull();
+    const writes: number[] = [];
+    Object.defineProperty(viewport, "scrollTop", {
+      configurable: true,
+      get: () => 40,
+      set: (v: number) => writes.push(v),
+    });
+    return writes;
+  }
+
+  // Away and back in one batch, the panel's path held: a panel hidden under
+  // Activity may never render the other repository, only the store's repoVisit.
+  function awayAndBack(back: ListFilters) {
+    act(() => {
+      const s = useUiStore.getState();
+      useUiStore.setState({
+        repoPath: OTHER,
+        repoVisit: s.repoVisit + 1,
+        listFilters: useUiStore.getInitialState().listFilters,
+      });
+      useUiStore.setState({
+        repoPath: REPO,
+        repoVisit: s.repoVisit + 2,
+        listFilters: back,
+      });
+    });
+  }
+
+  it("a return the panel never rendered, landing without the facets, neither scrolls nor announces", async () => {
+    let settle = false;
+    fake.read = (_r, f) =>
+      "status" in f
+        ? { runs: rows(40), totalCount: 312, hasMore: true }
+        : { runs: rows(5), totalCount: 5, placeholder: !settle };
+    const user = userEvent.setup();
+    renderPanel();
+    await waitFor(() =>
+      expect(funnel()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await pickOption(user, "Failed");
+    await waitFor(() => expect(announcement()).toHaveTextContent("312 runs"));
+    const first = announcement().firstElementChild;
+    const writes = watchScroll();
+
+    awayAndBack(useUiStore.getInitialState().listFilters);
+    await waitFor(() => expect(lastFilters()).toEqual({}));
+    // The settle and its effects land inside bump's act.
+    settle = true;
+    bump();
+    expect(writes).toEqual([]);
+    expect(announcement()).toHaveTextContent("312 runs");
+    expect(announcement().firstElementChild).toBe(first);
+  });
+
+  it("after a return that kept the facets, the user's next facet change still scrolls and announces", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    await waitFor(() =>
+      expect(funnel()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await pickOption(user, "Failed");
+    await waitFor(() => expect(announcement()).toHaveTextContent("312 runs"));
+    const first = announcement().firstElementChild;
+
+    awayAndBack(useUiStore.getState().listFilters);
+    const writes = watchScroll();
+    await pickOption(user, "Cancelled");
+    await waitFor(() =>
+      expect(lastFilters()).not.toEqual({ status: "failure" }),
+    );
+    await waitFor(() =>
+      expect(announcement().firstElementChild).not.toBe(first),
+    );
+    expect(writes).toEqual([0]);
   });
 });
 

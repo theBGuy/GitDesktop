@@ -26,6 +26,7 @@ import type { ForgeStatus, RepoStatus } from "@/lib/git/types";
 import type { RunFilters, Workflow, WorkflowRun } from "@/lib/github/actions";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
+import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
 type FakeRead =
@@ -185,6 +186,10 @@ const rowNames = () =>
     .map((b) => b.textContent);
 
 beforeEach(() => {
+  useUiStore.setState({
+    repoPath: "C:/a",
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   vi.mocked(loadSettings).mockImplementation(async () =>
     structuredClone(DEFAULT_SETTINGS),
   );

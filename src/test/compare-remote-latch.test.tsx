@@ -6,6 +6,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
@@ -886,4 +887,48 @@ describe("Compare create-ref dialogs when a create settles", () => {
     "%s settling late leaves a dialog reopened on the same commit open",
     (...row) => reopenThenSettle(row, COMMIT.hash),
   );
+});
+
+describe("Compare after an away-and-back the panel never rendered", () => {
+  function awayAndBack() {
+    act(() => {
+      const s = useUiStore.getState();
+      useUiStore.setState({
+        repoPath: "C:/other",
+        repoVisit: s.repoVisit + 1,
+        compareBranch: null,
+      });
+      useUiStore.setState({
+        repoPath: REPO,
+        repoVisit: s.repoVisit + 2,
+        compareBranch: s.compareBranch,
+      });
+    });
+  }
+
+  it("closes the create-branch dialog", async () => {
+    renderPanel();
+    await openCreateRef(
+      "Create branch from commit…",
+      "Create branch from commit",
+      COMMIT.hash,
+    );
+    awayAndBack();
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Create branch from commit" }),
+      ).toBeNull(),
+    );
+  });
+
+  it("remounts the commit menu closed, and the next right-click opens it whole", async () => {
+    renderPanel();
+    fireEvent.contextMenu(await aheadRow());
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+    awayAndBack();
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    fireEvent.contextMenu(await aheadRow());
+    const menu = await screen.findByRole("menu");
+    expect(within(menu).getAllByRole("menuitem").length).toBeGreaterThan(0);
+  });
 });

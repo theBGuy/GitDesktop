@@ -768,7 +768,7 @@ describe("restoreStep", () => {
     expect(canGoForward(one)).toBe(false);
   });
 
-  it("arms the Pulls align on a PR restore and leaves other tabs' one-shots alone", () => {
+  it("Back onto a PR entry leaves the align unarmed and clears the reveal one-shots", () => {
     const session = new Session({ repoTab: "pulls", selectedPr: pr(5) });
     session.write({ repoTab: "issues" });
     session.write({
@@ -780,24 +780,34 @@ describe("restoreStep", () => {
     expect(back?.patch).toMatchObject({
       repoTab: "pulls",
       selectedPr: pr(5),
-      pendingPrAlign: true,
+      pendingPrAlign: false,
       pendingPrSection: null,
       pendingReviewId: null,
     });
     expect(session.s.pendingPrSection).toBeNull();
 
-    const forward = session.step(1);
-    for (const key of [
-      "pendingPrAlign",
-      "pendingPrSection",
-      "pendingReviewId",
-    ]) {
-      expect(forward?.patch).not.toHaveProperty(key);
-    }
-
     const empty = new Session({ repoTab: "pulls" });
     empty.write({ repoTab: "issues" });
     expect(empty.step(-1)?.patch).toMatchObject({ pendingPrAlign: false });
+  });
+
+  it("any step retires an armed align and leaves other tabs' reveal one-shots alone", () => {
+    const session = new Session({ repoTab: "pulls", selectedPr: pr(5) });
+    session.write({ repoTab: "issues" });
+    session.step(-1);
+    session.write({
+      pendingPrAlign: true,
+      pendingPrSection: "files",
+      pendingReviewId: "r1",
+    });
+    const forward = session.step(1);
+    expect(forward?.patch).toMatchObject({
+      repoTab: "issues",
+      pendingPrAlign: false,
+    });
+    for (const key of ["pendingPrSection", "pendingReviewId"]) {
+      expect(forward?.patch).not.toHaveProperty(key);
+    }
   });
 
   it("stores the anchor on departure and returns a projects target's anchor", () => {
@@ -2138,7 +2148,7 @@ describe("restore across segments", () => {
     expect(back?.patch).toMatchObject({
       repoTab: "pulls",
       selectedPr: pr(2),
-      pendingPrAlign: true,
+      pendingPrAlign: false,
     });
     for (const key of ["view", "repoPath", "repoName", "previousView"]) {
       expect(back?.patch).not.toHaveProperty(key);

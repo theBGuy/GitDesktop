@@ -8,7 +8,7 @@ import {
   WarningIcon,
   XCircleIcon,
 } from "@phosphor-icons/react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { hashKey, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useEffect,
   useEffectEvent,
@@ -98,17 +98,20 @@ import {
 import {
   localPrAlignTab,
   type PrAlignProbe,
+  type PrListTab,
   prAlignStep,
   prAlignTab,
 } from "@/lib/remote-state-filter";
 import { useLensState, useRemoteSlug } from "@/lib/repo-lens/queries";
 import { useSettings } from "@/lib/settings/queries";
+import { useListFilter } from "@/lib/stores/list-filters";
 import {
   containedHolds,
   containedHoldsKey,
   settlePrCreateIfCurrent,
   usePrCreates,
 } from "@/lib/stores/pr-create";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
@@ -158,7 +161,7 @@ const UNGROUPED_NOTE: Record<UngroupedReason, string> = {
   truncated: "Couldn't check every review — the list is ungrouped.",
 };
 
-const PR_STATE_TABS: readonly PrStateFilter[] = ["open", "merged", "unmerged"];
+const PR_STATE_TABS: readonly PrListTab[] = ["open", "merged", "unmerged"];
 
 /** Total over PrStateFilter so a new wire value must be labelled; "unmerged"
  *  renders as Closed, and "closed" (never a tab) keeps a label for totality. */
@@ -261,10 +264,11 @@ export function PullRequestsPanel({
   const scopeProbeReason = useScopeProbeReason(repoPath);
   // One of PR_STATE_TABS: the Closed tab sends "unmerged" (closed without
   // merging); the legacy "closed" (not open) is never a tab here.
-  const [stateFilter, setStateFilter] = useState<PrStateFilter>("open");
-  // How many remote PRs to load; "Load more" bumps it. A tab switch resets to
-  // the first page.
-  const [requestedLimit, setLimit] = useState(PAGE_SIZE);
+  // The tab and the depth are the repository tab's list state, kept in its place.
+  const stateFilter = useUiStore((s) => s.listFilters.prState);
+  // How many remote PRs to load; "Load more" bumps it. A state-tab change
+  // resets to the first page.
+  const [requestedLimit, setLimit] = useListFilter(repoPath, "prLimit");
   // Read once, high: three gates below key off it (team membership, mergeability,
   // review state) — every network read this panel owns beyond the list itself.
   const repoTab = useUiStore((s) => s.repoTab);
@@ -329,9 +333,9 @@ export function PullRequestsPanel({
   const capped = prList.data?.capped === true && !prList.isPlaceholderData;
   // Row CI icons hydrate separately from the list, so the list paints immediately; the
   // backend routes GitHub/GitLab/Bitbucket, so `ghReady` is the readiness gate. Idle
-  // while the list serves placeholder rows (tab switch or Load more): otherwise the
-  // intermediate key caches a map fetched against rows that are about to be replaced,
-  // and that cached map becomes the placeholder source for the next key.
+  // while the list serves placeholder rows (state-tab change or Load more): otherwise
+  // the intermediate key caches a map fetched against rows that are about to be
+  // replaced, and that cached map becomes the placeholder source for the next key.
   const prListCi = usePrListCi(
     repoPath,
     ghReady && !prList.isPlaceholderData,
@@ -345,11 +349,12 @@ export function PullRequestsPanel({
   // takes seconds on large GitHub repos and every active forge query joins the commit
   // mutation's awaited invalidation set, so it must be idle off this tab and off the
   // Merged and Closed tabs, where no row has live mergeability to report.
-  // `!isPlaceholderData` covers the first half of a tab switch or Load more: while
-  // the LIST is still serving placeholder rows, this stays idle rather than describing
-  // a page that isn't on screen. None of these gates stop a chip on their own, though —
-  // a DISABLED query still renders placeholder data, so keeping the previous tab's or
-  // lens's map off these rows is the hook's placeholder comparator's job.
+  // `!isPlaceholderData` covers the first half of a state-tab change or Load more:
+  // while the LIST is still serving placeholder rows, this stays idle rather than
+  // describing a page that isn't on screen. None of these gates stop a chip on their
+  // own, though — a DISABLED query still renders placeholder data, so keeping the
+  // previous tab's or lens's map off these rows is the hook's placeholder comparator's
+  // job.
   // PR numbers repeat across states and repos, so a misplaced chip is a wrong claim.
   const prListMergeability = usePrListMergeability(
     repoPath,
@@ -382,24 +387,19 @@ export function PullRequestsPanel({
     lens,
     listFilter.filter,
   );
-  // A pending align is one-shot and this is the single door to `stateFilter`, so
-  // an explicit tab pick retires it — the user's choice outranks it, and the align
-  // itself is already done with the intent when it comes through here.
+  // A pending align is one-shot, and `setPrListState` retires it with the user's
+  // tab pick: the user's choice outranks it.
   const pendingPrAlign = useUiStore((s) => s.pendingPrAlign);
-  const clearPendingPrAlign = useUiStore((s) => s.clearPendingPrAlign);
+  const setPrListState = useUiStore((s) => s.setPrListState);
+  const settlePrAlign = useUiStore((s) => s.settlePrAlign);
   const noteUserInteraction = useUiStore((s) => s.noteUserInteraction);
-  const onStateFilter = (s: PrStateFilter) => {
-    setStateFilter(s);
-    setLimit(PAGE_SIZE);
-    clearPendingPrAlign();
-  };
-  // The user's own pick. `stateFilter` is panel state, so the epoch can only move
-  // through this door: bump FIRST, or a settling continuation lands, re-arms the align,
-  // and flips the list against the tab just chosen. The automatic align keeps the plain
-  // `onStateFilter` — a correction the app makes for itself is not a user action.
-  const onUserStateFilter = (s: PrStateFilter) => {
+  // The user's own pick: bump FIRST, or a settling continuation lands, re-arms the
+  // align, and flips the list against the tab just chosen. The automatic align moves
+  // the tab through `settlePrAlign`, which bumps nothing: a correction the app makes
+  // for itself is not a user action.
+  const onUserStateFilter = (s: PrListTab) => {
     noteUserInteraction();
-    onStateFilter(s);
+    setPrListState(repoPath, s);
   };
   const localPrs = useLocalPrs(repoPath);
   // Mark local PRs merged when their branch was merged outside the app.
@@ -414,7 +414,7 @@ export function PullRequestsPanel({
     filterText,
     setFilterText,
     showArchived,
-    setShowArchived,
+    toggleArchived,
     authors,
     labels,
     stateLocal,
@@ -425,6 +425,8 @@ export function PullRequestsPanel({
     authorCount,
     labelCount,
   } = useLocalRemoteFilter({
+    feature: "pulls",
+    repoPath,
     locals: localPrs.data ?? [],
     remotes: prRows ?? [],
     stateFilter,
@@ -653,8 +655,8 @@ export function PullRequestsPanel({
     }
   }, [pendingCreate, clearPendingCreate, canCreateGhPr, openLocalPrCreate]);
 
-  // Land on the tab that lists the PR a navigation opened: this tab is local state a
-  // notification / My work / Automation-history click can't reach, so a merged PR
+  // Land on the tab that lists the PR a navigation opened: this tab is list state a
+  // notification / My work / Automation-history click doesn't set, so a merged PR
   // arrives selected on a tab that will never list it. The target comes from the PR's
   // own state, which the event can't name — a review posted on a PR that merged
   // afterwards is the reported case. One-shot, retired as soon as it's answered.
@@ -681,18 +683,26 @@ export function PullRequestsPanel({
   // the state a merged-PR notification contradicts, and nothing would refetch it inside
   // the shared 30s window. staleTime is per-OBSERVER and the key is unchanged, so this
   // still shares RemotePrView's cache entry while that view keeps its own window.
+  // An arm whose observer starts no read (the same key armed again, data the clock
+  // still calls fresh) or joins one already in flight gets no answer of its own
+  // that way: the ladder effect reads the details once more.
   const alignDetails = useQuery({
     ...prDetailsOptions(repoPath, alignRemoteNumber ?? 0, lens),
     enabled: alignRemoteNumber !== null,
     placeholderData: keepPreviousDataForKeyAxes(repoPath, [[3, lens]]),
     staleTime: 0,
   });
-  // Consume only once every axis of the deciding read has settled AND the state was
-  // fetched after the intent armed. `isPlaceholderData` refuses the previous number's
+  // Called only while the details are idle, so any read it joins started after the
+  // arm; joining never cancels another view's read in flight.
+  const rereadAlignDetails = useEffectEvent(() => {
+    void alignDetails.refetch({ cancelRefetch: false });
+  });
+  // Consume only once every axis of the deciding read has settled AND a read started
+  // after the intent armed answered it. `isPlaceholderData` refuses the previous number's
   // retained data (it describes another PR); `isFetching` and `isPaused` refuse a cached
   // pre-merge state while its refetch is fetching or paused. A fetch failure leaves status
   // "error", so the intent stays armed for a retry rather than consuming stale truth.
-  const alignDetailsSettled =
+  const alignDetailsAnswered =
     alignDetails.isSuccess &&
     !alignDetails.isPlaceholderData &&
     !alignDetails.isFetching &&
@@ -708,25 +718,34 @@ export function PullRequestsPanel({
   const [alignScrollAfter, setAlignScrollAfter] = useState(0);
   const afterAlign = (at: number) =>
     alignScrollAfter === 0 || at > alignScrollAfter;
-  // The repository and lens the request was made in; any other drops it, since
-  // the panel outlives a repository switch and row keys are only `kind:id`.
-  const scrollScope = `${repoPath}\n${lens}`;
+  // The visit and lens the request was made in; any other drops it, since the
+  // panel outlives a repository switch, rendered or not, and row keys are only
+  // `kind:id`.
+  const visitKey = useRepoVisitKey(repoPath);
+  const scrollScope = `${visitKey}\n${lens}`;
   const [alignScrollScope, setAlignScrollScope] = useState(scrollScope);
-  // The tab and the archived toggle are READ here rather than depended on: the align
-  // is keyed on the PR's state landing, not on the state it is correcting.
+  // The store settles the align against the repository and PR this render holds
+  // (refusing once either moved on) and resets paging only when the tab moves.
+  // Nothing here is a dependency: the align is keyed on the PR's state landing, not
+  // on the state it is correcting.
   const settleAlign = useEffectEvent(
-    (target: PrStateFilter, revealArchived: boolean) => {
-      // Only when it differs — `onStateFilter` resets paging, so a no-op align would
-      // throw away however deep the user had loaded the list.
-      if (target !== stateFilter) onStateFilter(target);
-      if (revealArchived && !showArchived) setShowArchived(true);
-      if (selectedPr) setAlignScrollRow(`${selectedPr.kind}:${selectedPr.id}`);
+    (target: PrListTab, revealArchived: boolean) => {
+      if (!selectedPr) return { acted: false, moved: false };
+      const result = settlePrAlign(
+        { repoPath, pr: selectedPr },
+        { tab: target, revealArchived },
+      );
+      if (!result.acted) return result;
+      setAlignScrollRow(`${selectedPr.kind}:${selectedPr.id}`);
       setAlignScrollAfter(0);
       setAlignScrollScope(scrollScope);
-      clearPendingPrAlign();
-      return target !== stateFilter;
+      return result;
     },
   );
+  /** Retires the align without moving the tab, under the same checks as a settle. */
+  const disarmAlign = useEffectEvent(() => {
+    if (selectedPr) settlePrAlign({ repoPath, pr: selectedPr }, null);
+  });
   // GitLab reports an MR mid-merge as MERGING, which files under the Closed
   // tab, a tab that never lists it, so a would-be Closed answer waits on the
   // merge-state read, which says whether the MR is locked. The probe reads its
@@ -735,17 +754,60 @@ export function PullRequestsPanel({
   // details answered a state that files under the Closed tab (MERGING among
   // them), so every other align issues no extra read. The arm number is minted
   // inside a function React calls, since the compiler may cache a zero-input
-  // call made in render.
+  // call made in render. Keyed on the visit: the same MR opened again in a later
+  // visit is a new arm with a full budget.
   const alignKey =
     alignRemoteNumber === null
       ? ""
-      : `${repoPath}\n${lens}\n${alignRemoteNumber}`;
-  const [probeArm, setProbeArm] = useState(() => ({
-    key: alignKey,
-    n: nextAlignProbeArm(),
-  }));
-  if (probeArm.key !== alignKey)
-    setProbeArm(() => ({ key: alignKey, n: nextAlignProbeArm() }));
+      : `${visitKey}\n${lens}\n${alignRemoteNumber}`;
+  // The arm also notes the details read in flight when it started (a hover
+  // prefetch, the detail view's own read), whose answer predates the arm whenever
+  // it lands. Its promise names it: query-core starts a new one for every read and
+  // keeps it through a pause or a joined call.
+  const alignDetailsKey = prDetailsOptions(
+    repoPath,
+    alignRemoteNumber ?? 0,
+    lens,
+  ).queryKey;
+  const mintProbeArm = () => {
+    const details = queryClient
+      .getQueryCache()
+      .find({ queryKey: alignDetailsKey, exact: true });
+    return {
+      key: alignKey,
+      n: nextAlignProbeArm(),
+      preArmRead:
+        details && details.state.fetchStatus !== "idle"
+          ? details.promise
+          : undefined,
+    };
+  };
+  const [probeArm, setProbeArm] = useState(mintProbeArm);
+  if (probeArm.key !== alignKey) setProbeArm(mintProbeArm);
+  // The arm whose own read has answered: a fetched answer from any read but the
+  // one in flight at the arm, counted as it lands, never by a clock. An app
+  // cache write (`setQueryData`) never counts: it is no forge answer read after
+  // the arm, so the ladder effect then reads once more.
+  const [alignDetailsLanded, setAlignDetailsLanded] = useState(0);
+  useEffect(() => {
+    if (alignRemoteNumber === null) return;
+    const hash = hashKey(
+      prDetailsOptions(repoPath, alignRemoteNumber, lens).queryKey,
+    );
+    const { n, preArmRead } = probeArm;
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (
+        event.type === "updated" &&
+        event.query.queryHash === hash &&
+        event.action.type === "success" &&
+        !event.action.manual &&
+        event.query.promise !== preArmRead
+      )
+        setAlignDetailsLanded(n);
+    });
+  }, [alignRemoteNumber, probeArm, queryClient, repoPath, lens]);
+  const alignDetailsSettled =
+    alignDetailsAnswered && alignDetailsLanded === probeArm.n;
   const alignProbeOn =
     alignRemoteNumber !== null &&
     isGitLab &&
@@ -805,6 +867,9 @@ export function PullRequestsPanel({
     // completes the align; any reselection clears it.
     if (alignRemoteNumber === null || !alignDetailsSettled) {
       setAlignLockPollMs(false);
+      // Answered by no read of this arm's own: read the details once more.
+      if (alignRemoteNumber !== null && alignDetailsAnswered)
+        rereadAlignDetails();
       return;
     }
     // Every completion after a locked answer is a re-read and spends a rung,
@@ -833,12 +898,12 @@ export function PullRequestsPanel({
       case "disarm":
         // No tab lists a locked MR, so the tab stays where it is.
         setAlignLockPollMs(false);
-        clearPendingPrAlign();
+        disarmAlign();
         return;
       case "settle": {
         setAlignLockPollMs(false);
         // OPEN lands on Open, MERGED on Merged, anything else on Closed.
-        const moved = settleAlign(step.tab, false);
+        const { acted, moved } = settleAlign(step.tab, false);
         // After this refresh the landing page, the review state and (when the
         // probe outranked the details) the details are stale and read again
         // wherever something observes them; every other list of the lens ends
@@ -847,7 +912,11 @@ export function PullRequestsPanel({
         // leaves in flight is re-marked once it answers). Each pass marks, then
         // cancels, then invalidates again what the cancel reverted or no read
         // has answered since, joining a read in flight (`cancelRefetch: false`).
-        if ((moved || step.tab !== tab0) && alignRemoteNumber !== null) {
+        if (
+          acted &&
+          (moved || step.tab !== tab0) &&
+          alignRemoteNumber !== null
+        ) {
           setAlignScrollAfter(Date.now());
           const refresh = (
             filters: { queryKey: readonly unknown[]; exact?: boolean },
@@ -922,6 +991,7 @@ export function PullRequestsPanel({
     alignKey,
     alignRemoteNumber,
     alignDetailsSettled,
+    alignDetailsAnswered,
     alignRemoteState,
     isGitLab,
     probeKind,
@@ -929,7 +999,6 @@ export function PullRequestsPanel({
     probeState,
     probeOkAt,
     probeFailedAt,
-    clearPendingPrAlign,
     queryClient,
     repoPath,
     lens,
@@ -944,7 +1013,7 @@ export function PullRequestsPanel({
     // Settled without the record — deleted between the event and the click — disarms
     // without moving the tab: no tab can show a record that is gone.
     if (!selectedLocalPr) {
-      clearPendingPrAlign();
+      disarmAlign();
       return;
     }
     // `archived` is a visibility sub-filter WITHIN a tab, so the aligned tab keeps
@@ -960,7 +1029,6 @@ export function PullRequestsPanel({
     localPrs.isSuccess,
     localPrs.isFetching,
     selectedLocalPr,
-    clearPendingPrAlign,
   ]);
 
   const {
@@ -1481,7 +1549,7 @@ export function PullRequestsPanel({
         )}
         archivedLocalCount={archivedLocalCount}
         showArchived={showArchived}
-        onToggleArchived={() => setShowArchived((v) => !v)}
+        onToggleArchived={toggleArchived}
         localCollapsed={localCollapsed}
         remoteCollapsed={remoteCollapsed}
         onToggleLocal={toggleLocal}
@@ -1536,7 +1604,9 @@ export function PullRequestsPanel({
         remoteCapped={capped}
         remoteCount={stateRemote.length}
         loadingMore={prList.isFetching || loadMore.growing}
-        onLoadMore={() => setLimit((n) => n + PAGE_SIZE)}
+        onLoadMore={() =>
+          setLimit(useUiStore.getState().listFilters.prLimit + PAGE_SIZE)
+        }
         stateRemote={stateRemote}
         visibleRemote={visibleRemote}
         remoteGroups={remoteGroups}

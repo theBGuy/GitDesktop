@@ -2242,3 +2242,23 @@ describe("LocalPrView: the merge dialog", () => {
     expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("LocalPrView: a repository visit the view never rendered", () => {
+  it("closes the merge dialog after an away-and-back", async () => {
+    const user = userEvent.setup();
+    records = [makePr({ approved: true })];
+    renderView();
+    await findStrip(/will conflict/);
+    await user.click(screen.getByRole("button", { name: "Merge" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Create a merge commit" }),
+    );
+    await mergeConfirm();
+    act(() => {
+      const visit = useUiStore.getState().repoVisit;
+      useUiStore.setState({ repoPath: "C:/other", repoVisit: visit + 1 });
+      useUiStore.setState({ repoPath: REPO, repoVisit: visit + 2 });
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+});

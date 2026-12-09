@@ -20,7 +20,6 @@ import {
   useCallback,
   useLayoutEffect,
   useRef,
-  useState,
 } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ListRowSkeletons } from "@/components/list-row-skeleton";
@@ -110,6 +109,7 @@ import {
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { useListFilter } from "@/lib/stores/list-filters";
 import {
   type FindingsLimits,
   type SelectedFinding,
@@ -2084,7 +2084,7 @@ export function FindingsPanel({
   const glCapped = cappedOf(glGuard, glMore);
   const bbCapped = cappedOf(bbGuard, bbMore);
 
-  const [filterText, setFilterText] = useState("");
+  const [filterText, setFilterText] = useListFilter(repoPath, "findingsSearch");
   const filterRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
 

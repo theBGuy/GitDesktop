@@ -69,6 +69,7 @@ import {
   useSetRepoLens,
 } from "@/lib/repo-lens/queries";
 import { useSettings } from "@/lib/settings/queries";
+import { useListFilter } from "@/lib/stores/list-filters";
 import { useUiStore } from "@/lib/stores/ui";
 import { isAppError } from "@/lib/tauri/invoke";
 import { parseableDate } from "@/lib/time";
@@ -170,9 +171,11 @@ export function IssuesPanel({
   // Borrowed from the label-editing flag: a provider with no issue labels has
   // nothing for the forge to filter by — the pick runs client-side there.
   const canFilterLabel = forgeFeatureReady(gh.data, "issueLabels");
-  const [stateFilter, setStateFilter] = useState<IssueStateFilter>("open");
-  // How many remote issues to load; "Load more" bumps it. A tab switch resets it.
-  const [requestedLimit, setLimit] = useState(PAGE_SIZE);
+  // The tab and the depth are the repository tab's list state, kept in its place.
+  const [stateFilter] = useListFilter(repoPath, "issueState");
+  // How many remote issues to load; "Load more" bumps it. A state-tab pick resets it.
+  const [requestedLimit, setLimit] = useListFilter(repoPath, "issueLimit");
+  const patchListFilters = useUiStore((s) => s.patchListFilters);
   const onIssuesTab = useUiStore((s) => s.repoTab) === "issues";
   // Issues carry the assignee axis only — no reviewers, no teams, no grouping.
   const listFilter = useRemoteListFilter({
@@ -255,10 +258,8 @@ export function IssuesPanel({
         return "Connect this repository to GitHub to open an issue.";
     }
   })();
-  const onStateFilter = (s: IssueStateFilter) => {
-    setStateFilter(s);
-    setLimit(PAGE_SIZE);
-  };
+  const onStateFilter = (s: IssueStateFilter) =>
+    patchListFilters(repoPath, { issueState: s, issueLimit: PAGE_SIZE });
   const selectedIssue = useUiStore((s) => s.selectedIssue);
   const selectIssue = useUiStore((s) => s.selectIssue);
   const prefetchIssue = usePrefetchIssue(repoPath, lens);
@@ -380,7 +381,7 @@ export function IssuesPanel({
     filterText,
     setFilterText,
     showArchived,
-    setShowArchived,
+    toggleArchived,
     authors,
     labels,
     stateLocal,
@@ -391,6 +392,8 @@ export function IssuesPanel({
     authorCount,
     labelCount,
   } = useLocalRemoteFilter({
+    feature: "issues",
+    repoPath,
     locals: localIssues.data ?? [],
     remotes: issueRows ?? [],
     stateFilter,
@@ -607,7 +610,7 @@ export function IssuesPanel({
         )}
         archivedLocalCount={archivedLocalCount}
         showArchived={showArchived}
-        onToggleArchived={() => setShowArchived((v) => !v)}
+        onToggleArchived={toggleArchived}
         localCollapsed={localCollapsed}
         remoteCollapsed={remoteCollapsed}
         onToggleLocal={toggleLocal}
@@ -690,7 +693,9 @@ export function IssuesPanel({
         remoteCapped={capped}
         remoteCount={issues.length}
         loadingMore={issueList.isFetching || loadMore.growing}
-        onLoadMore={() => setLimit((n) => n + PAGE_SIZE)}
+        onLoadMore={() =>
+          setLimit(useUiStore.getState().listFilters.issueLimit + PAGE_SIZE)
+        }
         stateRemote={issues}
         visibleRemote={visible}
         remoteKey={(issue) => String(issue.number)}

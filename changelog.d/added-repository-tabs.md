@@ -1,15 +1,17 @@
 - **Repository tabs.** Keep the repositories you are working in as tabs above
   every screen and move between them with one click or Ctrl+Alt+→ / Ctrl+Alt+←
   (Cmd+Option on macOS). Opening a repository that has no tab while you are on
-  a tab shows it in that tab, and Back returns to what the tab showed before; a
-  repository that already has a tab opens in its own tab. Add a tab with **+**,
-  **Open in new tab** on a repository's row in the switcher or the welcome
-  list, or **Add to tabs** in the repository menu. My work rows and Projects
-  board items that open in the app, notifications that open a repository and
-  task rows in the Activity bell offer **Open in new tab** too, and a
-  middle-click on one of those does the same, except on a board's table rows
-  and roadmap bars. While the app stays open, each tab returns to the place you
-  left it in. Close a tab with its button, a middle-click, or Delete or
+  a tab shows it in that tab, and Back returns to what the tab showed before,
+  its list filters included; a repository that already has a tab opens in its
+  own tab. Add a tab with **+**, **Open in new tab** on a repository's row in
+  the switcher or the welcome list, or **Add to tabs** in the repository menu.
+  My work rows and Projects board items that open in the app, notifications
+  that open a repository and task rows in the Activity bell offer **Open in new
+  tab** too, and a middle-click on one of those does the same, except on a
+  board's table rows and roadmap bars. While the app stays open, each tab
+  returns to the place you left it in, with its own list filters and searches,
+  and its pull request, issue, discussion and Findings lists loaded as far as
+  you left them. Close a tab with its button, a middle-click, or Delete or
   Backspace while it has focus, and reorder by dragging or from the tab's menu.
   The first eight tabs you aren't on keep you posted: each shows how many files
   have changed in its repository and a dot for an unread notification or a task

@@ -25,6 +25,7 @@ import {
   useOfflineHold,
 } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import {
@@ -51,9 +52,11 @@ export function CreateDiscussionDialog({
   const categories = meta.data?.categories ?? [];
   const repoId = meta.data?.repoId ?? "";
   // The host panel is retained across repo switches, so a draft left open would
-  // carry one repo's category into the next repo's create. A switch closes it;
-  // the next open reseeds.
-  useCancelOnIdentityChange(repoPath, () => onOpenChange(false));
+  // carry one repo's category into the next repo's create. A new repository
+  // visit closes it, a return the hidden panel never rendered included; the
+  // next open reseeds.
+  const visitKey = useRepoVisitKey(repoPath);
+  useCancelOnIdentityChange(visitKey, () => onOpenChange(false));
   // Which repo's draft the form holds, and which viewing session (the hold's
   // draft generation) — both stamped by the seed: a create settling after a
   // close-and-reopen (here or in another repo) closes only the draft submitted.

@@ -155,6 +155,9 @@ const observeDetails = (client: QueryClient) =>
   }).subscribe(() => undefined);
 
 beforeEach(() => {
+  useUiStore.setState({
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   vi.clearAllMocks();
   head = H1;
   baseRef = "main";

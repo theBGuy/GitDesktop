@@ -127,6 +127,7 @@ import { prRefForNoun } from "@/lib/pulls/pr-state";
 import { useLensGate } from "@/lib/repo-lens/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { refuseIfSwitched } from "@/lib/stores/notifications";
+import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { compareInstantsNewestFirst } from "@/lib/time";
@@ -533,11 +534,9 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
     isMerge: boolean;
   } | null>(null);
   // This panel survives repo switches, so its dialogs, picker and commit menu
-  // close in the render that switches: left open, the next repo's main arm would
-  // mount them open, and a create-ref submit would land in that repo.
-  const [prRepo, setPrRepo] = useState(repoPath);
-  if (prRepo !== repoPath) {
-    setPrRepo(repoPath);
+  // close in the first render of a new visit: left open, the next repo's main
+  // arm would mount them open, and a create-ref submit would land in that repo.
+  useRepoVisitReset(repoPath, () => {
     setPrOpen(false);
     setPrLatch(null);
     setBranchHash(null);
@@ -545,7 +544,8 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
     setMergePick(null);
     setMenuTarget(null);
     setPickerOpen(false);
-  }
+  });
+  const visitKey = useRepoVisitKey(repoPath);
   const latched = prLatch?.repo === repoPath ? prLatch : null;
   const prDialogProps = latched ?? {
     defaultBase: prTarget.defaultBase,
@@ -1193,9 +1193,9 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
         />
       )}
 
-      {/* Keyed so a repo switch remounts it closed: clearing menuTarget under
-          an open menu would leave Base UI's popup empty. */}
-      <ContextMenu key={repoPath}>
+      {/* Keyed on the visit so a new one remounts it closed: clearing
+          menuTarget under an open menu would leave Base UI's popup empty. */}
+      <ContextMenu key={visitKey}>
         <ContextMenuTrigger
           render={
             <div

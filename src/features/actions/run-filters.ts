@@ -1,20 +1,16 @@
-// The Actions tab's server-side run filters: the facet model the panel keeps,
+// The Actions tab's server-side run filters: the facet model the store keeps,
 // its mapping onto the hook's RunFilters, and the per-provider tables the
 // popover offers. Runtime-import-free (type imports only), so the install-less
 // guards job can import it; labels that need status.tsx live in the .tsx layer.
 import type { ForgeProvider, ProviderName } from "@/lib/git/types";
 import type { RunFilters, Workflow } from "@/lib/github/actions";
+import type { RunBranchFacet, RunFacets } from "@/lib/stores/ui";
 
-/** "This branch" follows HEAD; a branch picked by name stays put. */
-export type BranchFacet = { current: true } | { name: string };
-
-export interface Facets {
-  workflow?: { id: number; name: string };
-  event?: string;
-  status?: string;
-  branch?: BranchFacet;
-  actor?: { name: string; id: string };
-}
+/** The store's `RunBranchFacet`: "This branch" follows HEAD; a branch picked by name
+ *  stays put. */
+export type BranchFacet = RunBranchFacet;
+/** The store's `RunFacets`: the facets live in the tab's list filters. */
+export type Facets = RunFacets;
 
 export const EMPTY_FACETS: Facets = Object.freeze({});
 
@@ -83,26 +79,6 @@ export function liveFacets(f: Facets, currentBranch: string | null): Facets {
   return isCurrentBranch(f.branch) && currentBranch === null
     ? withoutFacet(f, "branch")
     : f;
-}
-
-/** Facets per repo, most recently changed last; a repo whose facets clear
- *  drops out, and only the newest REPO_FACETS_CAP repos are kept. */
-export type RepoFacets = readonly { repo: string; facets: Facets }[];
-
-export const REPO_FACETS_CAP = 8;
-
-export function facetsFor(m: RepoFacets, repo: string): Facets {
-  return m.find((e) => e.repo === repo)?.facets ?? EMPTY_FACETS;
-}
-
-export function withRepoFacets(
-  m: RepoFacets,
-  repo: string,
-  facets: Facets,
-): RepoFacets {
-  const rest = m.filter((e) => e.repo !== repo);
-  const next = anyFacetActive(facets) ? [...rest, { repo, facets }] : rest;
-  return next.slice(-REPO_FACETS_CAP);
 }
 
 export function withFacet<K extends FacetKind>(

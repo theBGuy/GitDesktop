@@ -163,9 +163,17 @@ offers it, but a middle-click doesn't.
 
 **Where each tab was.** While the app stays open, each tab comes back to the sidebar tab,
 item and trail you left it on, so {{kbd:go-back}} carries on from there; switching tabs adds
-nothing to go back through. Your tabs and their order are kept across restarts, and after a
-restart each tab opens on **Changes** in the checkout it last used. At launch nothing opens
-until you pick a tab.
+nothing to go back through. Each tab's lists keep their own filters as well: the **Open**,
+**Merged** or **Closed** choice, searches, author and label picks, the **Actions** run
+filters, the **Insights** period and how far the pull request, issue, discussion and
+**Findings** lists have loaded stay with the tab you set them in. When {{kbd:go-back}} or
+{{kbd:go-forward}} takes the tab back to a repository it showed before, that repository's
+list filters come back too. A repository without a tab starts its lists on the default
+filters each time it opens (**Open**, no searches or picks, archived local pull requests
+and issues hidden), apart from the **Mine** rows and the **Needs review** grouping each
+repository remembers (see *GitHub PRs*). Your tabs and their order are kept across
+restarts, and after a restart each tab opens on **Changes** in the checkout it last used,
+its lists back to those starting filters. At launch nothing opens until you pick a tab.
 
 **What a tab you aren't on shows.** A tab you aren't on keeps watching its repository, in
 the checkout it would open in. A number shows how many files have changed there (staged,
@@ -2041,7 +2049,10 @@ can need more of the list than GitDesktop searches, and the list says so rather 
 guessing. Type any author or label name and the funnel offers to filter by exactly
 that, whether or not the list has shown it. Several picks within one group widen the
 list (any of them matches), while picks in different groups narrow it. The **Mine**
-rows are remembered per repository; author and label picks last for the session.
+rows and the **Needs review** grouping are remembered per repository. Author and label
+picks stay with the repository's tab: they come back whenever you return to the tab, or
+when {{kbd:go-back}} or {{kbd:go-forward}} takes the tab back to a repository it showed
+before, and a repository opened without a tab of its own starts without them.
 **Refresh pull requests** (**Refresh merge requests** on GitLab), beside the search
 box, re-reads the list you're looking at along with its checks, conflict chips,
 review-state grouping, your local pull requests and the pull request you have open (its

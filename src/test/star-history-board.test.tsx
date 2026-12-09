@@ -43,6 +43,7 @@ import {
   ghCommunityInsights,
   ghRepoFork,
   ghStarHistoryPage,
+  gitCommitActivity,
   gitRemoteSetUrl,
   gitUpdateBranchFrom,
   gitUpdateHookManager,
@@ -68,6 +69,7 @@ import { focusRefetchPredicate } from "@/lib/git/queries/board-writes";
 import { peekRepoIdentity } from "@/lib/git/repo-identity";
 import type { ForgeStatus } from "@/lib/git/types";
 import { queryClient as appQueryClient } from "@/lib/query-client";
+import { useUiStore } from "@/lib/stores/ui";
 import { mockChartSize } from "./chart-size";
 import { unmockedCommands } from "./setup";
 
@@ -265,8 +267,10 @@ function renderBoard(
   const view = render(ui(repo, false));
   return {
     client,
-    rerender: (repoPath: string, hidden = false) =>
-      view.rerender(ui(repoPath, hidden)),
+    rerender: (repoPath: string, hidden = false) => {
+      act(() => useUiStore.setState({ repoPath }));
+      view.rerender(ui(repoPath, hidden));
+    },
   };
 }
 
@@ -303,6 +307,10 @@ const partialLine = (oldestIndex: number) =>
   `Showing since ${monthYearLabel(NEWEST - oldestIndex * WEEK)} — couldn't load older weeks.`;
 
 beforeEach(() => {
+  useUiStore.setState({
+    repoPath: REPO,
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   vi.mocked(ghStarHistoryPage).mockReset();
   vi.mocked(peekRepoIdentity).mockImplementation(() => undefined);
   vi.mocked(forgeStatus).mockReset();
@@ -2477,5 +2485,70 @@ describe("Star history: keyed by repo and series", () => {
     await act(async () => landStale(false));
     await waitFor(() => expect(forgeRepoStarStatus).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(status.current.data).toBe(true));
+  });
+});
+
+describe("Insights Retry across an away-and-back the board never rendered", () => {
+  it("a 52-week card that fails after the return shows its error and Retry", async () => {
+    const hang = () => new Promise<never>(() => undefined);
+    vi.mocked(ghCommunityInsights)
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockImplementationOnce(hang);
+    useUiStore.setState({
+      listFilters: {
+        ...useUiStore.getInitialState().listFilters,
+        insightsAllTime: true,
+      },
+    });
+    const user = userEvent.setup();
+    try {
+      renderBoard();
+      await user.click(
+        await screen.findByRole("button", { name: "Retry loading insights" }),
+      );
+      await flush();
+      vi.mocked(gitCommitActivity).mockRejectedValue(new Error("boom"));
+      act(() => {
+        const s = useUiStore.getState();
+        useUiStore.setState({
+          repoPath: OTHER,
+          repoVisit: s.repoVisit + 1,
+          listFilters: useUiStore.getInitialState().listFilters,
+        });
+        useUiStore.setState({
+          repoPath: REPO,
+          repoVisit: s.repoVisit + 2,
+          listFilters: { ...s.listFilters, insightsAllTime: false },
+        });
+      });
+      expect(
+        await screen.findByText("Couldn't load commit activity."),
+      ).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "Retry loading insights" }),
+      ).toBeTruthy();
+    } finally {
+      vi.mocked(gitCommitActivity).mockImplementation(hang);
+      vi.mocked(ghCommunityInsights).mockImplementation(hang);
+    }
+  });
+});
+
+describe("Star history card across an away-and-back the board never rendered", () => {
+  it("remounts the card's figure for the new visit", async () => {
+    renderBoard();
+    await waitFor(() => expect(tableRows()).toBe(52));
+    const before = card().querySelector("figure");
+    expect(before).not.toBeNull();
+    act(() => {
+      const visit = useUiStore.getState().repoVisit;
+      useUiStore.setState({ repoPath: OTHER, repoVisit: visit + 1 });
+      useUiStore.setState({ repoPath: REPO, repoVisit: visit + 2 });
+    });
+    await waitFor(() => expect(tableRows()).toBe(52));
+    const after = card().querySelector("figure");
+    expect(after).not.toBeNull();
+    expect(after).not.toBe(before);
+    expect(before?.isConnected).toBe(false);
   });
 });

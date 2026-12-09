@@ -31,10 +31,15 @@ import {
 import {
   __resetRepoPlacesForTests,
   capturePlace,
+  EMPTY_REPOINTED_PLACES,
   placeLandingTab,
   placePatch,
   placeSelectionPatch,
+  type RepointedPlace,
+  type RepointedPlaces,
   type RepoPlace,
+  repointedPlaceFor,
+  repointedPlacesAfter,
   saveRepoPlace,
   takeRepoPlace,
 } from "@/lib/stores/repo-place";
@@ -118,6 +123,17 @@ const LIMITS: FindingsLimits = {
   gitlab: 100,
   bitbucket: 100,
 };
+/** The list state a tab kept for gamma when it was re-pointed off it. */
+const REPOINTED: RepointedPlaces = {
+  "c:/repos/gamma": {
+    path: GAMMA,
+    findingsLimits: LIMITS,
+    listFilters: {
+      ...useUiStore.getInitialState().listFilters,
+      prSearch: "gamma",
+    },
+  },
+};
 
 const entry = (
   tab: RepoTab,
@@ -161,6 +177,7 @@ function stateOf(over: Partial<UiState> = {}): UiState {
     repoTab: "projects",
     ...SELECTIONS,
     findingsLimits: LIMITS,
+    repointedPlaces: REPOINTED,
     navHistory: trail(),
     ...over,
   };
@@ -423,7 +440,7 @@ describe("registerNavLensHooks", () => {
 });
 
 describe("capturePlace", () => {
-  it("holds the checkout, the sidebar tab, all eleven selections, the limits and the trail", () => {
+  it("holds the checkout, the sidebar tab, all eleven selections, the limits, the re-pointed list state and the trail", () => {
     const s = stateOf();
     const place = capturePlace(s, null, () => anchor("live"));
     expect(place.path).toBe(REPO);
@@ -433,6 +450,7 @@ describe("capturePlace", () => {
       [...NAV_SELECTION_KEYS].sort(),
     );
     expect(place.findingsLimits).toBe(LIMITS);
+    expect(place.repointedPlaces).toBe(REPOINTED);
     expect(place.navHistory).toEqual(departingTrail(s, () => anchor("live")));
   });
 
@@ -557,6 +575,11 @@ describe("placeSelectionPatch and placePatch", () => {
     "boardReturn",
     "interactionEpoch",
   ];
+  const LIST_FILTERS = {
+    ...useUiStore.getInitialState().listFilters,
+    prState: "merged",
+    prSearch: "kept",
+  } as const;
 
   function placeOf(over: Partial<RepoPlace> = {}): RepoPlace {
     return {
@@ -564,33 +587,40 @@ describe("placeSelectionPatch and placePatch", () => {
       repoTab: "issues",
       selection: SELECTIONS,
       findingsLimits: LIMITS,
+      listFilters: LIST_FILTERS,
+      repointedPlaces: REPOINTED,
       navHistory: trail(),
       ...over,
     };
   }
 
-  it("restores the eleven selections and the limits, aligning a kept pull request", () => {
+  it("restores the eleven selections, the limits, the list filters and the re-pointed list state, aligning nothing", () => {
     const patch = placeSelectionPatch(placeOf(), true);
     expect(patch).toEqual({
       ...SELECTIONS,
       findingsLimits: LIMITS,
-      pendingPrAlign: true,
+      listFilters: LIST_FILTERS,
+      repointedPlaces: REPOINTED,
+      pendingPrAlign: false,
     });
+    expect(patch.listFilters).toBe(LIST_FILTERS);
+    expect(patch.repointedPlaces).toBe(REPOINTED);
     for (const key of [...LANDING_KEYS, "repoTab", "navHistory"]) {
       expect(patch).not.toHaveProperty(key);
     }
   });
 
-  it("drops the remote pull request and issue without keepRemote, aligning nothing", () => {
+  it("drops the remote pull request and issue without keepRemote, keeping the list filters", () => {
     const patch = placeSelectionPatch(placeOf(), false);
     expect(patch.selectedPr).toBeNull();
     expect(patch.selectedIssue).toBeNull();
     expect(patch.pendingPrAlign).toBe(false);
     expect(patch.selectedDiscussion).toEqual({ number: 3 });
     expect(patch.findingsLimits).toBe(LIMITS);
+    expect(patch.listFilters).toBe(LIST_FILTERS);
   });
 
-  it("keeps local and Jira items without keepRemote", () => {
+  it("keeps local and Jira items without keepRemote, aligning nothing", () => {
     const patch = placeSelectionPatch(
       placeOf({
         selection: {
@@ -603,10 +633,10 @@ describe("placeSelectionPatch and placePatch", () => {
     );
     expect(patch.selectedPr).toEqual({ kind: "local", id: "lp1" });
     expect(patch.selectedIssue).toEqual({ kind: "jira", id: "PROJ-1" });
-    expect(patch.pendingPrAlign).toBe(true);
+    expect(patch.pendingPrAlign).toBe(false);
   });
 
-  it("aligns nothing when no pull request was selected", () => {
+  it("leaves the align down when no pull request was selected", () => {
     const patch = placeSelectionPatch(
       placeOf({ selection: { ...SELECTIONS, selectedPr: null } }),
       true,
@@ -643,6 +673,8 @@ describe("placeSelectionPatch and placePatch", () => {
       [
         ...NAV_SELECTION_KEYS,
         "findingsLimits",
+        "listFilters",
+        "repointedPlaces",
         "pendingPrAlign",
         "repoTab",
         "navHistory",
@@ -746,6 +778,95 @@ describe("placeSelectionPatch and placePatch", () => {
     expect(placePatch(placeOf({ navHistory }), true, []).navHistory).toBe(
       navHistory,
     );
+  });
+});
+
+describe("repointedPlacesAfter and repointedPlaceFor", () => {
+  const kept = (path: string, prSearch: string): RepointedPlace => ({
+    path,
+    findingsLimits: LIMITS,
+    listFilters: { ...useUiStore.getInitialState().listFilters, prSearch },
+  });
+
+  it("adds the departing folder's list state under its key, in the store's spelling", () => {
+    const s = stateOf({ repoPath: "C:/Repos/Alpha", repointedPlaces: {} });
+    const map = repointedPlacesAfter(s, GAMMA);
+    expect(Object.keys(map)).toEqual(["c:/repos/alpha"]);
+    expect(map["c:/repos/alpha"].path).toBe("C:/Repos/Alpha");
+    expect(map["c:/repos/alpha"].findingsLimits).toBe(LIMITS);
+    expect(map["c:/repos/alpha"].listFilters).toBe(s.listFilters);
+  });
+
+  it("drops the arriving folder's entry, under any spelling", () => {
+    const s = stateOf({
+      repointedPlaces: { "c:/repos/beta": kept(OTHER, "b") },
+    });
+    expect(repointedPlacesAfter(s, "C:\\Repos\\BETA")).toEqual({
+      "c:/repos/alpha": {
+        path: REPO,
+        findingsLimits: LIMITS,
+        listFilters: s.listFilters,
+      },
+    });
+  });
+
+  it("keeps an entry whose repository has a stop in the trail and drops one that has none", () => {
+    const s = stateOf({
+      repointedPlaces: {
+        "c:/repos/beta": kept(OTHER, "b"),
+        "c:/repos/gamma": kept(GAMMA, "g"),
+      },
+    });
+    const map = repointedPlacesAfter(s, "C:/repos/delta");
+    expect(Object.keys(map).sort()).toEqual([
+      "c:/repos/alpha",
+      "c:/repos/beta",
+    ]);
+    expect(map["c:/repos/beta"]).toBe(s.repointedPlaces["c:/repos/beta"]);
+  });
+
+  it("keeps the departing entry when its repository has no stop in the trail", () => {
+    const s = stateOf({
+      navHistory: EMPTY_NAV_HISTORY,
+      repointedPlaces: { "c:/repos/beta": kept(OTHER, "b") },
+    });
+    expect(Object.keys(repointedPlacesAfter(s, GAMMA))).toEqual([
+      "c:/repos/alpha",
+    ]);
+  });
+
+  it("refuses a state with no repository open", () => {
+    expect(() =>
+      repointedPlacesAfter(stateOf({ repoPath: null }), GAMMA),
+    ).toThrow();
+  });
+
+  it("a letter-case variant is another folder where paths are case-sensitive", () => {
+    const cased = kept("C:/repos/Alpha", "cased");
+    expect(
+      repointedPlaceFor({ "c:/repos/alpha": cased }, "C:/repos/alpha", false),
+    ).toBeNull();
+    expect(
+      repointedPlaceFor({ "c:/repos/alpha": cased }, "C:/repos/alpha", true),
+    ).toBe(cased);
+  });
+
+  it("finds an entry saved with backslashes on every platform", () => {
+    const slashed = kept("C:\\repos\\alpha", "slashed");
+    for (const foldCase of [false, true]) {
+      expect(
+        repointedPlaceFor({ "c:/repos/alpha": slashed }, REPO, foldCase),
+      ).toBe(slashed);
+    }
+  });
+
+  it("answers null for a folder with no entry", () => {
+    expect(
+      repointedPlaceFor({ "c:/repos/beta": kept(OTHER, "b") }, REPO, true),
+    ).toBeNull();
+    expect(
+      repointedPlaceFor(EMPTY_REPOINTED_PLACES, "constructor", true),
+    ).toBeNull();
   });
 });
 

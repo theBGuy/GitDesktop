@@ -206,6 +206,23 @@ describe("CommitDetailView Edit dates…", () => {
     ).toBeChecked();
   });
 
+  it("closes the Edit dates dialog after an away-and-back", async () => {
+    serveHead(HASH);
+    const item = await editDatesItem((i) =>
+      expect(i).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await userEvent.click(item);
+    await screen.findByRole("dialog", { name: "Edit dates" });
+    act(() => {
+      const visit = useUiStore.getState().repoVisit;
+      useUiStore.setState({ repoPath: "C:/other", repoVisit: visit + 1 });
+      useUiStore.setState({ repoPath: REPO, repoVisit: visit + 2 });
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Edit dates" })).toBeNull(),
+    );
+  });
+
   it("off HEAD dispatches History's route for History's selected commit", async () => {
     serveHead(OTHER);
     useUiStore.setState({ selectedCommitHash: HASH });

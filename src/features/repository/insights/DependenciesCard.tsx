@@ -18,6 +18,8 @@ import {
   cancelTimer,
 } from "@/lib/hover-card-timing";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { useListFilter } from "@/lib/stores/list-filters";
+import { useUiStore } from "@/lib/stores/ui";
 import { fmt } from "./primitives";
 import { canFetchPackageInfo, usePackageInfo } from "./usePackageInfo";
 
@@ -393,9 +395,16 @@ function DependencyRow({ p }: { p: DependencyPackage }) {
   );
 }
 
-export function DependenciesCard({ data }: { data: RepoDependencies }) {
-  const [filter, setFilter] = useState("");
-  const [directOnly, setDirectOnly] = useState(false);
+export function DependenciesCard({
+  data,
+  repoPath,
+}: {
+  data: RepoDependencies;
+  repoPath: string;
+}) {
+  const [filter, setFilter] = useListFilter(repoPath, "depsSearch");
+  const [directOnly] = useListFilter(repoPath, "depsDirectOnly");
+  const flipListFilter = useUiStore((s) => s.flipListFilter);
   // State-backed so the virtualizer observes the scroll element when it mounts.
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
 
@@ -460,7 +469,7 @@ export function DependenciesCard({ data }: { data: RepoDependencies }) {
           size="xs"
           variant={directOnly ? "secondary" : "ghost"}
           aria-pressed={directOnly}
-          onClick={() => setDirectOnly((v) => !v)}
+          onClick={() => flipListFilter(repoPath, "depsDirectOnly")}
         >
           Direct only
         </Button>

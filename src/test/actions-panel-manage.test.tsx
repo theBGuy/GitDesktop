@@ -21,6 +21,7 @@ import {
 import type { ForgeStatus, RepoStatus } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
+import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
 const empty = vi.hoisted(() => ({
@@ -102,6 +103,10 @@ async function openManage(label: string) {
 }
 
 beforeEach(() => {
+  useUiStore.setState({
+    repoPath: "C:/a",
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   vi.mocked(loadSettings).mockImplementation(async () =>
     structuredClone(DEFAULT_SETTINGS),
   );
