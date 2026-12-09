@@ -25,6 +25,7 @@ const CHANGES = "src/features/repository/ChangesPanel.tsx";
 const TODOS = "src/features/code-todos/CodeTodosPanel.tsx";
 const SESSIONS = "src/features/sessions/SessionList.tsx";
 const DEPS = "src/features/repository/insights/DependenciesCard.tsx";
+const ACTIONS = "src/features/actions/ActionsPanel.tsx";
 
 /** [key, file, token]; the token defaults to the key's quoted literal. */
 export const ROSTER = [
@@ -40,7 +41,8 @@ export const ROSTER = [
   ["issueAuthors", REMOTE_LIST],
   ["issueLabels", REMOTE_LIST],
   ["issueLimit", ISSUE_PANEL],
-  ["actionsSearch", "src/features/actions/ActionsPanel.tsx"],
+  ["actionsSearch", ACTIONS],
+  ["actionsFacets", ACTIONS],
   ["discussionsSearch", DISCUSSIONS],
   ["discussionsCategory", DISCUSSIONS],
   ["discussionsLimit", DISCUSSIONS],
@@ -57,6 +59,7 @@ export const ROSTER = [
   ["sessionsSearch", SESSIONS],
   ["depsSearch", DEPS],
   ["depsDirectOnly", DEPS],
+  ["insightsAllTime", "src/features/repository/insights/InsightsBoard.tsx"],
 ];
 
 /** The member names of `export interface ListFilters { … }`; throws when the
@@ -68,24 +71,55 @@ export function interfaceKeys(uiText) {
   );
   if (start < 0) throw new Error(`${UI}: no ListFilters interface block`);
   const keys = [];
+  let inComment = false;
   for (let i = start + 1; i < lines.length; i++) {
-    const line = lines[i].trim();
+    // Block comments that open at a line's start drop out wherever they close,
+    // so a member that follows one on its line is still read.
+    let line = lines[i].trim();
+    for (;;) {
+      if (inComment) {
+        const end = line.indexOf("*/");
+        if (end < 0) break;
+        line = line.slice(end + 2).trim();
+        inComment = false;
+      }
+      if (!line.startsWith("/*")) break;
+      inComment = true;
+      line = line.slice(2);
+    }
+    if (inComment) continue;
     if (line === "}") {
       if (keys.length === 0) throw new Error(`${UI}: ListFilters is empty`);
       return keys;
     }
-    if (
-      line === "" ||
-      line.startsWith("/**") ||
-      line.startsWith("*") ||
-      line.startsWith("//")
-    )
-      continue;
-    const m = /^(?:readonly\s+)?([A-Za-z_$][\w$]*)\??:/.exec(line);
-    if (!m) throw new Error(`${UI}: unreadable ListFilters line ${line}`);
-    keys.push(m[1]);
+    // Every member on the line is read; a part that isn't one fails.
+    for (const part of memberParts(line)) {
+      if (part.startsWith("//")) break;
+      const m = /^(?:readonly\s+)?([A-Za-z_$][\w$]*)\??:/.exec(part);
+      if (!m) throw new Error(`${UI}: unreadable ListFilters line ${line}`);
+      keys.push(m[1]);
+    }
   }
   throw new Error(`${UI}: ListFilters block never closes`);
+}
+
+/** A line split at the `;` and `,` that sit outside every bracket, trimmed,
+ *  empty parts dropped. */
+function memberParts(line) {
+  const parts = [];
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if ("{[(<".includes(c)) depth++;
+    else if ("}])".includes(c) || (c === ">" && line[i - 1] !== "=")) depth--;
+    else if ((c === ";" || c === ",") && depth === 0) {
+      parts.push(line.slice(from, i));
+      from = i + 1;
+    }
+  }
+  parts.push(line.slice(from));
+  return parts.map((p) => p.trim()).filter((p) => p !== "");
 }
 
 /** Every roster problem, given the interface keys and a file reader that
@@ -170,6 +204,36 @@ test("controls: each failure arm names what failed", () => {
   assert.throws(
     () =>
       interfaceKeys("export interface ListFilters {\n  [k: string]: x;\n}\n"),
+    /unreadable/,
+  );
+  // A member after a comment closed on the member's line, or after a
+  // multi-line comment that closes there, is still read.
+  assert.deepEqual(
+    interfaceKeys(
+      "export interface ListFilters {\n  /** x */ a: string;\n  /*\n   * y\n   */ b?: number;\n}\n",
+    ),
+    ["a", "b"],
+  );
+  assert.throws(
+    () =>
+      interfaceKeys(
+        "export interface ListFilters {\n  /** x */ [k: string]: x;\n}\n",
+      ),
+    /unreadable/,
+  );
+  // Two members on one line read as both; a second part that isn't a member
+  // fails.
+  assert.deepEqual(
+    interfaceKeys(
+      "export interface ListFilters {\n  prSearch: string; secondarySearch?: string;\n  m: Record<string, number>;\n}\n",
+    ),
+    ["prSearch", "secondarySearch", "m"],
+  );
+  assert.throws(
+    () =>
+      interfaceKeys(
+        "export interface ListFilters {\n  a: string; [k: string]: x;\n}\n",
+      ),
     /unreadable/,
   );
 });

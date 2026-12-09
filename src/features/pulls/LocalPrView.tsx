@@ -113,6 +113,7 @@ import { useAiEnabled } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { landedIn } from "@/lib/stores/notifications";
+import { useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
@@ -533,10 +534,15 @@ export function LocalPrView({
   const mergeDraft = useMergeMessageDraft(localMergePlan);
   // A different PR must never inherit this one's drill-in, half-typed label, or
   // open delete/promote/edit/merge dialogs — a render-time state adjustment, not
-  // an effect. The merge session also belongs to its checkout: a sibling
-  // worktree shows the same record id.
+  // an effect. The merge session also belongs to its checkout's visit: a
+  // sibling worktree shows the same record id.
+  const resetMerge = () => {
+    setMergeOpen(false);
+    setMergeSession(null);
+    setMergeFailure(null);
+    mergeDraft.reset();
+  };
   const [lastId, setLastId] = useState(id);
-  const [lastRepo, setLastRepo] = useState(repoPath);
   if (id !== lastId) {
     setLastId(id);
     setSelectedCommitHash(null);
@@ -544,14 +550,9 @@ export function LocalPrView({
     setDeletingCommentId(null);
     setPromoteOpen(false);
     edit.setOpen(false);
+    resetMerge();
   }
-  if (id !== lastId || repoPath !== lastRepo) {
-    setLastRepo(repoPath);
-    setMergeOpen(false);
-    setMergeSession(null);
-    setMergeFailure(null);
-    mergeDraft.reset();
-  }
+  useRepoVisitReset(repoPath, resetMerge);
   const prGen = useGeneratePrDescription(repoPath);
   // The edit dialog's in-flight generation belongs to the PR it was started on; the
   // cancel is imperative, so it rides an effect rather than the block above.

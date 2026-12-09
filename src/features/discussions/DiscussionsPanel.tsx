@@ -114,7 +114,15 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
   };
   // The category, depth and search are the repository tab's list state, kept in its
   // place.
-  const [categoryId] = useListFilter(repoPath, "discussionsCategory");
+  const [storedCategoryId] = useListFilter(repoPath, "discussionsCategory");
+  // A stored category the loaded categories lack reads as none for every
+  // reader (list, label, menu), so the list and its label agree; the stored id
+  // is left as written.
+  const categoryId =
+    meta.data !== undefined &&
+    !meta.data.categories.some((c) => c.id === storedCategoryId)
+      ? null
+      : storedCategoryId;
   // How many discussions to load; "Load more" bumps it by PAGE_SIZE. A category
   // switch resets it so a filtered view starts from the first page again.
   const [requestedLimit, setLimit] = useListFilter(
@@ -182,9 +190,18 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
       d.categoryName.toLowerCase().includes(query),
   );
 
-  const categoryLabel = activeCat
-    ? `${activeCat.emoji ? `${activeCat.emoji} ` : ""}${activeCat.name}`
-    : "All categories";
+  // Until the categories answer, a stored category can't be named or ruled out, so
+  // the trigger claims neither it nor "All categories".
+  const categoryLabel = (() => {
+    switch (true) {
+      case activeCat !== undefined:
+        return `${activeCat.emoji ? `${activeCat.emoji} ` : ""}${activeCat.name}`;
+      case categoryId !== null:
+        return "Category";
+      default:
+        return "All categories";
+    }
+  })();
 
   const navTargets = visible.map((d) => ({ number: d.number }));
   const onListKeyDown = listKeyboardNav({

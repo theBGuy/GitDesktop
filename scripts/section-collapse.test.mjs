@@ -157,8 +157,8 @@ function pinPanel(src) {
   );
   const reset = between(
     src,
-    "if (prevRepo.current === repoPath) return;",
-    "}, [repoPath]);",
+    "if (prevVisit.current === visitKey) return;",
+    "}, [visitKey]);",
   );
   assert.ok(reset.includes("setCollapsedSections(new Set());"), "repo reset");
   const target = between(src, "  function focusAdvanceTarget(", "\n  }\n");

@@ -111,6 +111,7 @@ import {
 import { useConfirm } from "@/lib/stores/confirm";
 import { useListFilter } from "@/lib/stores/list-filters";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
+import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { type HistoryDatesHold, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { isAppError } from "@/lib/tauri/invoke";
@@ -582,31 +583,47 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   const clearSearch = () =>
     patchListFilters(repoPath, { historySearch: "", historySearchAll: false });
   // Search all reads a debounced query so typing spawns no git per keystroke.
-  // The debounce runs over (repo, text): until it settles on the live repo,
-  // the query reads the text this tab's place restored at the switch, never
-  // the departing tab's text or a per-keystroke one.
-  const debouncedPair = useDebouncedValue(`${repoPath}\n${filterText}`, 300);
-  const pairCut = debouncedPair.lastIndexOf("\n");
-  const [landed, setLanded] = useState({ repoPath, text: filterText });
+  // The debounce runs over (visit, repo, text). The visit is the store's
+  // repoVisit, which every cross-repository landing advances in its own set, so
+  // a hidden panel that never rendered the other repository still starts a new
+  // visit. Until the debounce settles in this visit, the query reads the text
+  // the landing left, never the departing tab's text, an earlier visit's
+  // settle or a per-keystroke one. A path may hold a newline, so the visit
+  // ends at the first one and the single-line text starts after the last.
+  // The visit is read directly, not through useRepoVisitKey: the debounced
+  // string and the CTA stamp carry it as a value compared across renders.
+  const visit = useUiStore((s) => s.repoVisit);
+  const [landed, setLanded] = useState({ visit, repoPath, text: filterText });
   const restored =
-    landed.repoPath === repoPath ? landed : { repoPath, text: filterText };
+    landed.visit === visit && landed.repoPath === repoPath
+      ? landed
+      : { visit, repoPath, text: filterText };
   if (restored !== landed) setLanded(restored);
+  const settled = useDebouncedValue(
+    `${visit}\n${repoPath}\n${filterText}`,
+    300,
+  );
+  const visitCut = settled.indexOf("\n");
+  const textCut = settled.lastIndexOf("\n");
   const debouncedText =
-    debouncedPair.slice(0, pairCut) === repoPath
-      ? debouncedPair.slice(pairCut + 1)
+    settled.slice(0, visitCut) === String(visit) &&
+    settled.slice(visitCut + 1, textCut) === repoPath
+      ? settled.slice(textCut + 1)
       : restored.text;
   // The CTA stamps the text it was pressed on, so a press runs at once on the
   // live text. The stamp holds until the debounce settles on a newer value,
   // since the value it last settled on can be older than the stamp, or until
   // the live text returns to the settled value, which no new settle reports.
-  // A stamp minted in another repository is dropped.
+  // A stamp minted in another visit or repository is dropped.
   const [ctaStamp, setCtaStamp] = useState<{
+    visit: number;
     repoPath: string;
     text: string;
     settled: string;
   } | null>(null);
   const stampLive =
     ctaStamp !== null &&
+    ctaStamp.visit === visit &&
     ctaStamp.repoPath === repoPath &&
     debouncedText === ctaStamp.settled &&
     debouncedText !== filterText;
@@ -648,12 +665,11 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   const [menuTarget, setMenuTarget] = useState<{
     commit: CommitSummary;
   } | null>(null);
-  // This panel survives repo switches (mounted unkeyed), so its per-repo
-  // dialogs and selection reset in the render that switches; an effect would
-  // paint them open over the new repo first.
-  const [dialogsFor, setDialogsFor] = useState(repoPath);
-  if (dialogsFor !== repoPath) {
-    setDialogsFor(repoPath);
+  // This panel survives repo switches (mounted unkeyed), so its per-visit
+  // dialogs, menu and selection reset on a new repository visit, before the
+  // visit's first paint; the keyed dialogs and the menu remount on `visitKey`.
+  const visitKey = useRepoVisitKey(repoPath);
+  useRepoVisitReset(repoPath, () => {
     setEditHistoryOpen(null);
     setSquashCtx(null);
     setReset(null);
@@ -666,7 +682,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     setSelected(new Set());
     setAnchorHash(null);
     setMenuTarget(null);
-  }
+  });
 
   const searchActive = searchMode && filterText.trim().length > 0;
   // The commit detail's Edit dates holds on what this panel offers: no single
@@ -878,7 +894,8 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   // The selection and anchor keep no commit a new log answer stopped listing,
   // whichever route rewrote it, pruned in the render that lands the answer.
   // Only ids the previous answer listed go: a search hit outside the loaded
-  // pages stays.
+  // pages stays. The prune is an updater, so a visit reset queued earlier in
+  // the same render keeps its cleared selection.
   const [prunedFor, setPrunedFor] = useState(commits);
   if (prunedFor !== commits) {
     setPrunedFor(commits);
@@ -887,7 +904,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       prunedFor.filter((c) => !listed.has(c.hash)).map((c) => c.hash),
     );
     if ([...selected].some((h) => dropped.has(h))) {
-      setSelected(new Set([...selected].filter((h) => !dropped.has(h))));
+      setSelected((s) => new Set([...s].filter((h) => !dropped.has(h))));
     }
     if (anchorHash !== null && dropped.has(anchorHash)) setAnchorHash(null);
   }
@@ -2315,9 +2332,9 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
           )}
         </div>
       )}
-      {/* Keyed so a repo switch remounts it closed: clearing menuTarget under
-          an open menu would leave Base UI's popup empty. */}
-      <ContextMenu key={repoPath}>
+      {/* Keyed so a new repository visit remounts it closed: clearing
+          menuTarget under an open menu would leave Base UI's popup empty. */}
+      <ContextMenu key={visitKey}>
         <ContextMenuTrigger
           render={
             // Native overflow scroll container (not the Base-UI ScrollArea) so
@@ -2393,6 +2410,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
                     className="text-primary"
                     onClick={() => {
                       setCtaStamp({
+                        visit,
                         repoPath,
                         text: filterText,
                         settled: debouncedText,
@@ -2475,7 +2493,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
 
       <AmendForcePushDialog {...forcePushDialog} />
       <EditDatesDialog
-        key={`edit-dates:${repoPath}`}
+        key={`edit-dates:${visitKey}`}
         repoPath={repoPath}
         target={editDates}
         adoptSelection
@@ -2511,7 +2529,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
           would play over the new repo); their session-scoped closes keep a
           frozen instance's late settle from reaching the new repo's dialog. */}
       <DeleteTagDialog
-        key={`delete-tag:${repoPath}`}
+        key={`delete-tag:${visitKey}`}
         repoPath={repoPath}
         name={deleteTag?.name ?? null}
         openedIn={deleteTag?.repo ?? null}
@@ -2521,7 +2539,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       />
 
       <ResetCommitDialog
-        key={`reset:${repoPath}`}
+        key={`reset:${visitKey}`}
         repoPath={repoPath}
         hash={reset?.hash ?? null}
         openedIn={reset?.repo ?? null}
@@ -2537,7 +2555,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       />
 
       <CreateRefFromCommitDialog
-        key={`branch:${repoPath}`}
+        key={`branch:${visitKey}`}
         form={branchForm}
         open={branchHash !== null}
         onClose={() => {
@@ -2552,7 +2570,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       />
 
       <CreateRefFromCommitDialog
-        key={`tag:${repoPath}`}
+        key={`tag:${visitKey}`}
         form={tagForm}
         open={tagHash !== null}
         onClose={() => {
@@ -2567,7 +2585,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       />
 
       <CherryPickOntoDialog
-        key={`pick-onto:${repoPath}`}
+        key={`pick-onto:${visitKey}`}
         repoPath={repoPath}
         hashes={pickOnto?.hashes ?? null}
         isMerge={pickOnto?.isMerge ?? false}
@@ -2585,7 +2603,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       />
 
       <MergeParentDialog
-        key={`merge-parent:${repoPath}`}
+        key={`merge-parent:${visitKey}`}
         repoPath={repoPath}
         target={mergePick}
         openedIn={mergePick?.repo ?? null}

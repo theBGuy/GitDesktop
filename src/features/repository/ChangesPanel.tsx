@@ -89,6 +89,7 @@ import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { useListFilter } from "@/lib/stores/list-filters";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
 import {
   type ChangesFilterKind,
@@ -1639,17 +1640,18 @@ export function ChangesPanel({
     shownSeen.current = selectedFile;
     followShownFile(prev, selectedFile);
   }, [selectedFile]);
-  // Collapse state and the folder cursor name directories of the repo they were
-  // made in. Guarded on the path actually changing: <Activity> replays effects
+  // Collapse state and the folder cursor name directories of the visit they were
+  // made in. Guarded on the visit actually changing: <Activity> replays effects
   // on every tab show, and an unguarded reset would drop the user's collapses.
-  const prevRepo = useRef(repoPath);
+  const visitKey = useRepoVisitKey(repoPath);
+  const prevVisit = useRef(visitKey);
   useEffect(() => {
-    if (prevRepo.current === repoPath) return;
-    prevRepo.current = repoPath;
+    if (prevVisit.current === visitKey) return;
+    prevVisit.current = visitKey;
     setCollapsedFolders(new Set());
     setCollapsedSections(new Set());
     setActiveFolderKey(null);
-  }, [repoPath]);
+  }, [visitKey]);
   // The re-keyed folder row the backstop lands focus on once a closing dialog
   // hands focus back, and the stale key it replaced; null = no wait running.
   const folderClaimTarget = useRef<{ key: string; from: string } | null>(null);
@@ -3137,14 +3139,14 @@ export function ChangesPanel({
               )}
 
             <ContextMenu>
-              {/* Keyed on repoPath so a repo switch mints a fresh virtualizer at
+              {/* Keyed on the visit so a new one mints a fresh virtualizer at
                 offset 0, exactly like a fresh open. A persisted instance carries
                 its offset across element swaps: virtual-core writes scrollOffset
                 from the scroll listener, never on re-observe, and derives the
                 range from it unclamped. An uncached switch already remounts this
                 via the empty-state transit; the key covers the cached one. */}
               <VirtualizedChangeList
-                key={repoPath}
+                key={visitKey}
                 flatRows={flatRows}
                 hasStaged={stagedEntries.length > 0}
                 entries={status.data?.entries}

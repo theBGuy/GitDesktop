@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   renderHook,
   screen,
@@ -22,11 +23,13 @@ import { ProjectsBoardPanel } from "@/features/projects/ProjectsBoardPanel";
 import { PullRequestsPanel } from "@/features/pulls/PullRequestsPanel";
 import { ChangesPanel } from "@/features/repository/ChangesPanel";
 import { DependenciesCard } from "@/features/repository/insights/DependenciesCard";
+import { InsightsBoard } from "@/features/repository/insights/InsightsBoard";
 import { FindingsPanel } from "@/features/security-findings/FindingsPanel";
 import { SessionList } from "@/features/sessions/SessionList";
 import { type AgentSession, useSessionsStore } from "@/features/sessions/store";
 import { TagsPanel } from "@/features/tags/TagsPanel";
 import {
+  forgeGlMrMergeState,
   forgeIssueListPage,
   forgePrListPage,
   forgePrView,
@@ -53,15 +56,19 @@ import type {
   DiscussionInfo,
   ForgeImplemented,
   ForgeStatus,
+  GitLabMrMergeState,
   IssueInfo,
   PrDetails,
   PrListPage,
   RepoDependencies,
 } from "@/lib/git/types";
+import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { listLocalPrs } from "@/lib/pulls/local";
+import type { RepoTabEntry } from "@/lib/repo-tabs/store";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { type PrCreate, usePrCreateStore } from "@/lib/stores/pr-create";
+import { __resetRepoPlacesForTests } from "@/lib/stores/repo-place";
 import {
   DEFAULT_LIST_FILTERS,
   type ListFilters,
@@ -77,6 +84,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeStatus: vi.fn(),
   forgePrListPage: vi.fn(),
   forgeIssueListPage: vi.fn(),
+  forgeGlMrMergeState: vi.fn(),
   forgePrView: vi.fn(),
   gitRemotes: vi.fn(),
   ghDiscussionCategories: vi.fn(),
@@ -98,6 +106,19 @@ vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
   listLocalPrs: vi.fn(),
 }));
+// Folders a case lists here have a tab, so the store's own landings save and
+// restore their places; every other folder answers as the real store does.
+const tabbed = vi.hoisted(() => new Set<string>());
+vi.mock("@/lib/repo-tabs/store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/repo-tabs/store")>();
+  return {
+    ...real,
+    tabForPath: (path: string | null) =>
+      path !== null && tabbed.has(path)
+        ? ({ identity: path, path, name: path } as RepoTabEntry)
+        : real.tabForPath(path),
+  };
+});
 
 const A = "C:/repo-a";
 const B = "C:/repo-b";
@@ -182,11 +203,22 @@ function landOn(repo: string, extra: Partial<ReturnType<typeof st>> = {}) {
     if (s.repoPath) saved.set(s.repoPath, s.listFilters);
     useUiStore.setState({
       repoPath: repo,
+      repoVisit: s.repoVisit + 1,
       listFilters: saved.get(repo) ?? useUiStore.getInitialState().listFilters,
       selectedPr: null,
       pendingPrAlign: false,
       ...extra,
     });
+  });
+}
+
+/** Away to B and back to A in one batch, so a panel fed the live path never
+ *  renders B. */
+function awayAndBackLive() {
+  act(() => {
+    const s = st();
+    useUiStore.setState({ repoPath: B, repoVisit: s.repoVisit + 1 });
+    useUiStore.setState({ repoPath: A, repoVisit: s.repoVisit + 2 });
   });
 }
 
@@ -226,6 +258,21 @@ const pressed = (group: string, name: string) =>
   within(screen.getByRole("group", { name: group }))
     .getByRole("button", { name })
     .getAttribute("aria-pressed");
+
+/** How many times `run` changed the stored value of `key`, so a press that wrote
+ *  nothing reads as missing even when the end value is the starting one. */
+function writesOf(key: keyof ListFilters, run: () => void): number {
+  let writes = 0;
+  const unsubscribe = useUiStore.subscribe((s, prev) => {
+    if (s.listFilters[key] !== prev.listFilters[key]) writes += 1;
+  });
+  try {
+    run();
+  } finally {
+    unsubscribe();
+  }
+  return writes;
+}
 
 beforeEach(() => {
   saved = new Map();
@@ -331,6 +378,10 @@ describe("the pull request list keeps its state per tab", () => {
   });
 
   it("a restored PR outside the tab's filter moves nothing", async () => {
+    // #7 is open, so an align that wrongly fired would move B off Merged.
+    vi.mocked(forgePrView).mockImplementation(
+      async (_repo, n) => ({ number: n, state: "OPEN" }) as PrDetails,
+    );
     renderLive((repo) => <PullRequestsPanel repoPath={repo} />);
     await ticks();
     landOn(B);
@@ -417,7 +468,10 @@ describe("the pull request list keeps its state per tab", () => {
         answer({ number: 7, state: "MERGED" } as PrDetails);
       });
       await ticks();
-      expect(refused).toHaveBeenCalled();
+      expect(refused).toHaveBeenCalledWith(
+        { repoPath: A, pr: { kind: "remote", id: "7" } },
+        { tab: "merged", revealArchived: false },
+      );
       expect(st().repoPath).toBe(A);
       expect(st().listFilters.prState).toBe("open");
       expect(pressed("Pull request state", "Open")).toBe("true");
@@ -430,9 +484,73 @@ describe("the pull request list keeps its state per tab", () => {
     }
   });
 
+  // The details answer Closed and the unlocked merge-state read answers Merged,
+  // so the settle's tab is not the details' own: only the refusal holds the
+  // refresh back.
+  it("a GitLab align the store refuses after its merge-state read re-files it refreshes nothing", async () => {
+    const UNLOCKED_MERGED: GitLabMrMergeState = {
+      autoMergeEnabled: false,
+      detailedMergeStatus: "",
+      pipelineStatus: "",
+      pipelineUrl: "",
+      locked: false,
+      state: "MERGED",
+    };
+    vi.mocked(forgeStatus).mockResolvedValue({
+      ...READY,
+      provider: "gitlab",
+      host: "gitlab.com",
+    });
+    vi.mocked(forgeGlMrMergeState).mockResolvedValue(UNLOCKED_MERGED);
+    const settle = st().settlePrAlign;
+    const refused = vi.fn(() => ({ acted: false, moved: false }));
+    try {
+      let answer!: (d: PrDetails) => void;
+      vi.mocked(forgePrView).mockImplementation(
+        () =>
+          new Promise<PrDetails>((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const client = renderLive((repo) => (
+        <PullRequestsPanel repoPath={repo} />
+      ));
+      act(() =>
+        useUiStore.setState({
+          selectedPr: { kind: "remote", id: "7" },
+          pendingPrAlign: true,
+        }),
+      );
+      await waitFor(() => expect(forgePrView).toHaveBeenCalledTimes(1));
+      act(() => useUiStore.setState({ settlePrAlign: refused }));
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      await act(async () => {
+        answer({ number: 7, state: "CLOSED" } as PrDetails);
+      });
+      await waitFor(() => expect(refused).toHaveBeenCalled());
+      await ticks();
+      expect(forgeGlMrMergeState).toHaveBeenCalled();
+      // The merge-state read outranks the details' Closed.
+      expect(refused).toHaveBeenCalledWith(
+        { repoPath: A, pr: { kind: "remote", id: "7" } },
+        { tab: "merged", revealArchived: false },
+      );
+      expect(st().listFilters.prState).toBe("open");
+      expect(invalidate).not.toHaveBeenCalled();
+    } finally {
+      useUiStore.setState({ settlePrAlign: settle });
+    }
+  });
+
   it("a return reads the list under the tab's saved author pick only", async () => {
+    // The unfiltered list and alice's answer different rows, so a cached list
+    // read under the wrong picks shows the wrong row.
+    vi.mocked(forgePrListPage).mockImplementation(async (...args) => ({
+      rows: [prRow(args[4]?.authors?.[0] === "alice" ? 2 : 1, "OPEN")],
+      capped: false,
+    }));
     renderLive((repo) => <PullRequestsPanel repoPath={repo} />);
-    await waitFor(() => expect(forgePrListPage).toHaveBeenCalled());
+    await screen.findByText("PR 1");
     act(() => st().toggleListFilterValue(A, "prAuthors", "alice", true));
     await waitFor(() =>
       expect(
@@ -446,6 +564,8 @@ describe("the pull request list keeps its state per tab", () => {
     const before = vi.mocked(forgePrListPage).mock.calls.length;
     landOn(A);
     await ticks();
+    expect(screen.getByText("PR 2")).toBeInTheDocument();
+    expect(screen.queryByText("PR 1")).toBeNull();
     const after = vi.mocked(forgePrListPage).mock.calls.slice(before);
     expect(after.every((c) => c[0] === A)).toBe(true);
     expect(after.every((c) => c[4]?.authors?.join() === "alice")).toBe(true);
@@ -512,6 +632,13 @@ describe("the discussions list keeps its state per tab", () => {
 
   it("restores its search, category and depth on return", async () => {
     const user = userEvent.setup();
+    vi.mocked(ghDiscussionCategories).mockResolvedValue({
+      repoId: "R_1",
+      hasDiscussionsEnabled: true,
+      categories: [
+        { id: "C_1", name: "General", emoji: "", isAnswerable: false },
+      ],
+    });
     renderLive((repo) => <DiscussionsPanel repoPath={repo} />);
     const search = () =>
       screen.getByPlaceholderText<HTMLInputElement>(
@@ -520,8 +647,22 @@ describe("the discussions list keeps its state per tab", () => {
     await user.click(
       await screen.findByRole("button", { name: /Load 100 more/ }),
     );
+    await waitFor(() => expect(st().listFilters.discussionsLimit).toBe(200));
+    // A category picked in the menu starts over at one page, and its own Load
+    // more reads page two under it.
+    await user.click(screen.getByRole("button", { name: "All categories" }));
+    await user.click(await screen.findByRole("menuitem", { name: "General" }));
+    expect(st().listFilters).toMatchObject({
+      discussionsCategory: "C_1",
+      discussionsLimit: 100,
+    });
+    await user.click(
+      await screen.findByRole("button", { name: /Load 100 more/ }),
+    );
+    await waitFor(() =>
+      expect(vi.mocked(ghDiscussionList)).toHaveBeenCalledWith(A, "C_1", 200),
+    );
     await user.type(search(), "delta");
-    act(() => st().setListFilter(A, "discussionsCategory", "C_1"));
 
     landOn(B);
     await ticks();
@@ -549,6 +690,93 @@ describe("the discussions list keeps its state per tab", () => {
       expect(call).toEqual([A, "C_1", 200]);
     covers("discussionsSearch", "discussionsCategory", "discussionsLimit");
   });
+
+  const IDEAS = { id: "C1", name: "Ideas", emoji: "", isAnswerable: false };
+  const selectedRow = (name: string) =>
+    screen.getByRole("menuitem", { name }).classList.contains("bg-accent");
+  async function openCategories(label: string) {
+    const user = userEvent.setup();
+    await waitFor(() => expect(ghDiscussionList).toHaveBeenCalled());
+    await user.click(screen.getByRole("button", { name: label }));
+    await screen.findByRole("menuitem", { name: "All categories" });
+  }
+
+  it("a category that no longer exists reads as All categories", async () => {
+    vi.mocked(ghDiscussionCategories).mockResolvedValue({
+      repoId: "R_1",
+      hasDiscussionsEnabled: true,
+      categories: [IDEAS],
+    });
+    act(() => st().setListFilter(A, "discussionsCategory", "gone"));
+    renderLive((repo) => <DiscussionsPanel repoPath={repo} />);
+    await openCategories("All categories");
+    expect(vi.mocked(ghDiscussionList).mock.calls.map((c) => c[1])).toEqual([
+      null,
+    ]);
+    expect(selectedRow("All categories")).toBe(true);
+    expect(selectedRow("Ideas")).toBe(false);
+    expect(st().listFilters.discussionsCategory).toBe("gone");
+  });
+
+  it("a known category still filters, labels and selects its row", async () => {
+    vi.mocked(ghDiscussionCategories).mockResolvedValue({
+      repoId: "R_1",
+      hasDiscussionsEnabled: true,
+      categories: [IDEAS],
+    });
+    act(() => st().setListFilter(A, "discussionsCategory", "C1"));
+    renderLive((repo) => <DiscussionsPanel repoPath={repo} />);
+    await openCategories("Ideas");
+    expect(vi.mocked(ghDiscussionList).mock.calls.map((c) => c[1])).toEqual([
+      "C1",
+    ]);
+    expect(selectedRow("Ideas")).toBe(true);
+    expect(selectedRow("All categories")).toBe(false);
+  });
+
+  it("nothing reads before the categories answer", async () => {
+    vi.mocked(ghDiscussionCategories).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    act(() => st().setListFilter(A, "discussionsCategory", "gone"));
+    renderLive((repo) => <DiscussionsPanel repoPath={repo} />);
+    await ticks();
+    expect(ghDiscussionList).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a known one shows its name", "C1", "Ideas"],
+    ["an unknown one reads All categories", "gone", "All categories"],
+  ])(
+    "a stored category reads neutral until the categories answer; then %s",
+    async (_, stored, label) => {
+      let answer: (
+        v: Awaited<ReturnType<typeof ghDiscussionCategories>>,
+      ) => void = () => undefined;
+      vi.mocked(ghDiscussionCategories).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            answer = resolve;
+          }),
+      );
+      act(() => st().setListFilter(A, "discussionsCategory", stored));
+      renderLive((repo) => <DiscussionsPanel repoPath={repo} />);
+      await ticks();
+      expect(screen.getByRole("button", { name: "Category" })).toBeTruthy();
+      expect(
+        screen.queryByRole("button", { name: "All categories" }),
+      ).toBeNull();
+      act(() =>
+        answer({
+          repoId: "R_1",
+          hasDiscussionsEnabled: true,
+          categories: [IDEAS],
+        }),
+      );
+      expect(await screen.findByRole("button", { name: label })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Category" })).toBeNull();
+    },
+  );
 });
 
 describe("useRemoteListFilter's picks", () => {
@@ -677,10 +905,13 @@ describe("useLocalRemoteFilter serves both lists", () => {
       wrapper,
     });
     const toggle = result.current.toggleArchived;
-    act(() => {
-      toggle();
-      toggle();
-    });
+    const writes = writesOf("issueArchived", () =>
+      act(() => {
+        toggle();
+        toggle();
+      }),
+    );
+    expect(writes).toBe(2);
     expect(st().listFilters.issueArchived).toBe(false);
   });
 
@@ -760,7 +991,7 @@ function prRow(n: number, state: string): PrListPage["rows"][number] {
   } as unknown as PrListPage["rows"][number];
 }
 
-describe("criterion 10: a selected PR outside the tab's filter", () => {
+describe("a selected PR outside the tab's filter", () => {
   beforeEach(() => useUiStore.setState({ repoTab: "pulls" }));
   afterEach(() => usePrCreateStore.setState({ byRepo: {} }));
 
@@ -795,7 +1026,7 @@ describe("criterion 10: a selected PR outside the tab's filter", () => {
   });
 });
 
-describe("criterion 16: the load-more depth against the guard", () => {
+describe("the load-more depth against the guard", () => {
   beforeEach(() => useUiStore.setState({ repoTab: "issues" }));
 
   it("a Load more failed notice does not survive a tab round trip", async () => {
@@ -824,6 +1055,42 @@ describe("criterion 16: the load-more depth against the guard", () => {
     expect(st().listFilters.issueLimit).toBe(100);
     for (const c of vi.mocked(forgeIssueListPage).mock.calls.slice(before))
       expect([c[0], c[2]]).toEqual([A, 100]);
+  });
+
+  // Away and back in one batch, the panel's path held at A, the depth reset as
+  // an untabbed landing resets it: a panel hidden under Activity may never
+  // render the other repository, only the store's repoVisit.
+  it("a Load more failed notice does not survive a return the panel never rendered", async () => {
+    vi.mocked(forgeIssueListPage).mockImplementation(
+      async (repo, _s, limit) => {
+        if (repo === A && limit === 200) throw REFUSED;
+        return { rows: issues(100), capped: false };
+      },
+    );
+    const user = userEvent.setup();
+    render(<IssuesPanel repoPath={A} />, { wrapper });
+    await user.click(
+      await screen.findByRole("button", { name: /Load 100 more/ }),
+    );
+    await screen.findByText(/Couldn't load more/);
+    await waitFor(() => expect(st().listFilters.issueLimit).toBe(100));
+
+    act(() => {
+      const visit = st().repoVisit;
+      const defaults = useUiStore.getInitialState().listFilters;
+      useUiStore.setState({
+        repoPath: B,
+        repoVisit: visit + 1,
+        listFilters: defaults,
+      });
+      useUiStore.setState({
+        repoPath: A,
+        repoVisit: visit + 2,
+        listFilters: defaults,
+      });
+    });
+    await ticks();
+    expect(screen.queryByText(/Couldn't load more/)).toBeNull();
   });
 
   it("a first-read failure on return is the list's own error with Retry, not a rollback", async () => {
@@ -860,7 +1127,7 @@ describe("criterion 16: the load-more depth against the guard", () => {
   });
 });
 
-describe("criterion 15: author picks against the scope gate", () => {
+describe("author picks against the scope gate", () => {
   beforeEach(() => useUiStore.setState({ repoTab: "pulls" }));
 
   it("a return with the forge status unanswered reads only under the saved picks, once", async () => {
@@ -897,7 +1164,7 @@ describe("criterion 15: author picks against the scope gate", () => {
   });
 });
 
-describe("criterion 4: a PR-link pick off the list", () => {
+describe("a PR-link pick off the list", () => {
   beforeEach(() => useUiStore.setState({ repoTab: "pulls" }));
 
   it("selectPrWithAlign moves only this tab's state to the PR's and scrolls to its row", async () => {
@@ -1076,6 +1343,317 @@ describe("History search keeps its text per tab", () => {
     expect(grepIn(B)).not.toContain("foox");
     covers("historySearchAll");
   });
+
+  // "foo" settles in A, "foox" is typed, and A is left and returned to inside the
+  // debounce: the earlier visit's settled text is never read again.
+  it("a quick return never searches the earlier visit's text", async () => {
+    // jsdom lays nothing out; a fixed client size gives the virtualized list a
+    // viewport, so the rows shown can be read.
+    for (const k of ["clientWidth", "clientHeight"])
+      Object.defineProperty(HTMLElement.prototype, k, {
+        configurable: true,
+        get: () => 600,
+      });
+    try {
+      const commit = (subject: string, digit: string) => ({
+        hash: digit.repeat(40),
+        subject,
+        author: "Ada",
+        authorEmail: "",
+        date: "2026-11-01T10:00:00Z",
+        committerDate: "2026-11-01T10:00:00Z",
+        tags: [],
+        isMerge: false,
+      });
+      const answers: Record<string, ReturnType<typeof commit>[]> = {
+        foo: [commit("Foo match", "1")],
+        foox: [commit("Foox match", "2")],
+      };
+      vi.mocked(gitLog).mockImplementation(async (_r, _limit, _skip, q) =>
+        q ? (answers[q] ?? []) : [commit("Head", "a")],
+      );
+      act(() => st().setListFilter(A, "historySearch", "foo"));
+      renderLive((repo) => <HistoryPanel repoPath={repo} />);
+      expect(await screen.findByText("Foo match")).toBeInTheDocument();
+      vi.useFakeTimers();
+      vi.stubGlobal("jest", { advanceTimersByTime: vi.advanceTimersByTime });
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      await user.type(historyFilter(), "x");
+      expect(st().listFilters.historySearch).toBe("foox");
+
+      landOn(B);
+      for (let i = 0; i < 3; i++)
+        await act(() => vi.advanceTimersByTimeAsync(0));
+      const before = grepIn(A).length;
+      landOn(A);
+      for (let i = 0; i < 3; i++)
+        await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(historyFilter().value).toBe("foox");
+      expect(screen.getByText("Foox match")).toBeInTheDocument();
+      expect(screen.queryByText("Foo match")).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(grepIn(A).slice(before)).toEqual(["foox"]);
+      expect(screen.queryByText("Foo match")).toBeNull();
+    } finally {
+      for (const k of ["clientWidth", "clientHeight"])
+        Reflect.deleteProperty(HTMLElement.prototype, k);
+    }
+  });
+
+  // Away and back in one batch, the panel's path held at A: a panel hidden under
+  // Activity may never render the other repository, only the store's repoVisit.
+  function awayAndBack(back: Partial<ListFilters> = {}) {
+    act(() => {
+      const left = st().listFilters;
+      useUiStore.setState({
+        repoPath: B,
+        repoVisit: st().repoVisit + 1,
+        listFilters: saved.get(B) ?? useUiStore.getInitialState().listFilters,
+      });
+      useUiStore.setState({
+        repoPath: A,
+        repoVisit: st().repoVisit + 1,
+        listFilters: { ...left, ...back },
+      });
+    });
+  }
+
+  it("a return the panel never rendered never searches the earlier visit's text", async () => {
+    for (const k of ["clientWidth", "clientHeight"])
+      Object.defineProperty(HTMLElement.prototype, k, {
+        configurable: true,
+        get: () => 600,
+      });
+    try {
+      const commit = (subject: string, digit: string) => ({
+        hash: digit.repeat(40),
+        subject,
+        author: "Ada",
+        authorEmail: "",
+        date: "2026-11-01T10:00:00Z",
+        committerDate: "2026-11-01T10:00:00Z",
+        tags: [],
+        isMerge: false,
+      });
+      const answers: Record<string, ReturnType<typeof commit>[]> = {
+        foo: [commit("Foo match", "1")],
+        foox: [commit("Foox match", "2")],
+      };
+      vi.mocked(gitLog).mockImplementation(async (_r, _limit, _skip, q) =>
+        q ? (answers[q] ?? []) : [commit("Head", "a")],
+      );
+      act(() => st().setListFilter(A, "historySearch", "foo"));
+      render(<HistoryPanel repoPath={A} />, { wrapper });
+      expect(await screen.findByText("Foo match")).toBeInTheDocument();
+      vi.useFakeTimers();
+      vi.stubGlobal("jest", { advanceTimersByTime: vi.advanceTimersByTime });
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      await user.type(historyFilter(), "x");
+      expect(st().listFilters.historySearch).toBe("foox");
+
+      const before = grepIn(A).length;
+      awayAndBack();
+      for (let i = 0; i < 3; i++)
+        await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(historyFilter().value).toBe("foox");
+      expect(screen.getByText("Foox match")).toBeInTheDocument();
+      expect(screen.queryByText("Foo match")).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(grepIn(A).slice(before)).toEqual(["foox"]);
+      expect(screen.queryByText("Foo match")).toBeNull();
+    } finally {
+      for (const k of ["clientWidth", "clientHeight"])
+        Reflect.deleteProperty(HTMLElement.prototype, k);
+    }
+  });
+
+  it("after an away-and-back the panel never rendered, the search reads the restored text and runs only the searches it should", async () => {
+    act(() =>
+      st().patchListFilters(A, {
+        historySearch: "foo",
+        historySearchAll: false,
+      }),
+    );
+    render(<HistoryPanel repoPath={A} />, { wrapper });
+    await waitFor(() => expect(historyFilter()).not.toBeDisabled());
+    vi.useFakeTimers();
+    vi.stubGlobal("jest", { advanceTimersByTime: vi.advanceTimersByTime });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    await user.type(historyFilter(), "x");
+    await user.click(
+      screen.getByRole("button", { name: 'Search all history for "foox"' }),
+    );
+    for (let i = 0; i < 3; i++) await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(grepIn(A)).toEqual(["foox"]);
+
+    // The tab's place comes back on other text, and typing goes on inside the
+    // debounce: the search reads the restored text, never the stamp's.
+    awayAndBack({ historySearch: "bar" });
+    for (let i = 0; i < 3; i++) await act(() => vi.advanceTimersByTimeAsync(0));
+    await user.type(historyFilter(), "y");
+    for (let i = 0; i < 3; i++) await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(grepIn(A)).toEqual(["foox", "bar"]);
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    expect(grepIn(A)).toEqual(["foox", "bar", "bary"]);
+  });
+
+  it("an away-and-back the panel never rendered drops the multi-selection", async () => {
+    for (const k of ["clientWidth", "clientHeight"])
+      Object.defineProperty(HTMLElement.prototype, k, {
+        configurable: true,
+        get: () => 600,
+      });
+    try {
+      const commit = (subject: string, digit: string) => ({
+        hash: digit.repeat(40),
+        subject,
+        author: "Ada",
+        authorEmail: "",
+        date: "2026-11-01T10:00:00Z",
+        committerDate: "2026-11-01T10:00:00Z",
+        tags: [],
+        isMerge: false,
+      });
+      vi.mocked(gitLog).mockResolvedValue([
+        commit("Second", "2"),
+        commit("First", "1"),
+      ]);
+      act(() =>
+        st().patchListFilters(A, {
+          historySearch: "",
+          historySearchAll: false,
+        }),
+      );
+      const { container } = render(<HistoryPanel repoPath={A} />, {
+        wrapper,
+      });
+      const marked = () =>
+        container.querySelectorAll("[data-hash].bg-accent").length;
+      const user = userEvent.setup();
+      await user.click(await screen.findByText("Second"));
+      await user.keyboard("{Control>}");
+      await user.click(screen.getByText("First"));
+      await user.keyboard("{/Control}");
+      await waitFor(() => expect(marked()).toBe(2));
+
+      awayAndBack();
+      await ticks(3);
+      expect(marked()).toBeLessThan(2);
+    } finally {
+      for (const k of ["clientWidth", "clientHeight"])
+        Reflect.deleteProperty(HTMLElement.prototype, k);
+    }
+  });
+
+  it("a switch to a repository whose log lists some of the selected commits selects nothing there", async () => {
+    for (const k of ["clientWidth", "clientHeight"])
+      Object.defineProperty(HTMLElement.prototype, k, {
+        configurable: true,
+        get: () => 600,
+      });
+    try {
+      const commit = (subject: string, digit: string) => ({
+        hash: digit.repeat(40),
+        subject,
+        author: "Ada",
+        authorEmail: "",
+        date: "2026-11-01T10:00:00Z",
+        committerDate: "2026-11-01T10:00:00Z",
+        tags: [],
+        isMerge: false,
+      });
+      // B's log lists two of A's commits; A's own commit is the one it drops.
+      vi.mocked(gitLog).mockImplementation(async (repo) =>
+        repo === A
+          ? [commit("Own", "3"), commit("Second", "2"), commit("First", "1")]
+          : [commit("Second", "2"), commit("First", "1")],
+      );
+      act(() =>
+        st().patchListFilters(A, {
+          historySearch: "",
+          historySearchAll: false,
+        }),
+      );
+      saved.set(B, useUiStore.getInitialState().listFilters);
+      renderLive((repo) => <HistoryPanel repoPath={repo} />);
+      const marked = () =>
+        document.querySelectorAll("[data-hash].bg-accent").length;
+      expect(await screen.findByText("Own")).toBeInTheDocument();
+      // B's log is cached, so the switch below lands it in the switch's render.
+      landOn(B, { selectedCommitHash: null });
+      expect(await screen.findByText("Second")).toBeInTheDocument();
+      expect(screen.queryByText("Own")).toBeNull();
+      landOn(A, { selectedCommitHash: null });
+      const user = userEvent.setup();
+      await user.click(await screen.findByText("Own"));
+      await user.keyboard("{Control>}");
+      await user.click(screen.getByText("Second"));
+      await user.click(screen.getByText("First"));
+      await user.keyboard("{/Control}");
+      await waitFor(() => expect(marked()).toBe(3));
+
+      landOn(B, { selectedCommitHash: null });
+      expect(screen.queryByText("Own")).toBeNull();
+      await ticks(3);
+      expect(marked()).toBe(0);
+    } finally {
+      for (const k of ["clientWidth", "clientHeight"])
+        Reflect.deleteProperty(HTMLElement.prototype, k);
+    }
+  });
+
+  it("an away-and-back the panel never rendered closes the commit menu, and the next right-click opens it whole", async () => {
+    for (const k of ["clientWidth", "clientHeight"])
+      Object.defineProperty(HTMLElement.prototype, k, {
+        configurable: true,
+        get: () => 600,
+      });
+    try {
+      const commit = (subject: string, digit: string) => ({
+        hash: digit.repeat(40),
+        subject,
+        author: "Ada",
+        authorEmail: "",
+        date: "2026-11-01T10:00:00Z",
+        committerDate: "2026-11-01T10:00:00Z",
+        tags: [],
+        isMerge: false,
+      });
+      vi.mocked(gitLog).mockResolvedValue([
+        commit("Second", "2"),
+        commit("First", "1"),
+      ]);
+      act(() =>
+        st().patchListFilters(A, {
+          historySearch: "",
+          historySearchAll: false,
+        }),
+      );
+      const { container } = render(<HistoryPanel repoPath={A} />, {
+        wrapper,
+      });
+      await screen.findByText("Second");
+      const row = () => {
+        const el = container.querySelector(`[data-hash="${"2".repeat(40)}"]`);
+        if (!el) throw new Error("no row");
+        return el;
+      };
+      fireEvent.contextMenu(row());
+      expect(await screen.findByRole("menu")).toBeInTheDocument();
+
+      awayAndBack();
+      await ticks(3);
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(document.activeElement?.isConnected).toBe(true);
+
+      fireEvent.contextMenu(row());
+      const menu = await screen.findByRole("menu");
+      expect(within(menu).getAllByRole("menuitem").length).toBeGreaterThan(0);
+    } finally {
+      for (const k of ["clientWidth", "clientHeight"])
+        Reflect.deleteProperty(HTMLElement.prototype, k);
+    }
+  });
 });
 
 describe("the Dependencies card keeps its filter per tab", () => {
@@ -1116,10 +1694,13 @@ describe("the Dependencies card keeps its filter per tab", () => {
   it("Direct only flipped twice in one batch is back off", () => {
     renderLive((repo) => <DependenciesCard data={DATA} repoPath={repo} />);
     const btn = direct();
-    act(() => {
-      btn.click();
-      btn.click();
-    });
+    const writes = writesOf("depsDirectOnly", () =>
+      act(() => {
+        btn.click();
+        btn.click();
+      }),
+    );
+    expect(writes).toBe(2);
     expect(st().listFilters.depsDirectOnly).toBe(false);
   });
 });
@@ -1201,6 +1782,158 @@ describe("the Actions list keeps its search per tab", () => {
   });
 });
 
+describe("the Actions run filters are kept per tab", () => {
+  beforeEach(() => {
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: { name: "main" },
+      entries: [],
+    } as never);
+  });
+
+  const thisBranch = () =>
+    screen.findByRole<HTMLButtonElement>("button", { name: "This branch" });
+  /** This branch once HEAD's branch is read, so a press is not refused. */
+  async function readyToggle() {
+    const toggle = await thisBranch();
+    await waitFor(() => expect(toggle).toBeEnabled());
+    return toggle;
+  }
+  const chipNames = () => {
+    const row = screen.queryByRole("group", { name: "Active run filters" });
+    return row
+      ? within(row)
+          .getAllByRole("button", { name: /^Remove filter / })
+          .map((b) => b.getAttribute("aria-label"))
+      : [];
+  };
+  // Every kind at once, the branch picked by name.
+  const EVERY_KIND = {
+    workflow: { id: 7, name: "CI" },
+    event: "push",
+    status: "failure",
+    branch: { name: "dev" },
+    actor: { name: "octo", id: "42" },
+  };
+
+  it("they follow the tab, and an untabbed repository starts with none", async () => {
+    const user = userEvent.setup();
+    saved.set(B, { ...DEFAULT_LIST_FILTERS, actionsFacets: EVERY_KIND });
+    renderLive((repo) => <ActionsPanel repoPath={repo} active />);
+    await user.click(await readyToggle());
+    expect(st().listFilters.actionsFacets).toEqual({
+      branch: { current: true },
+    });
+    expect(chipNames()).toEqual([]);
+
+    landOn(B);
+    expect((await thisBranch()).getAttribute("aria-pressed")).toBe("false");
+    await waitFor(() => expect(chipNames()).toHaveLength(5));
+    const event = chipNames().find((n) => n?.startsWith("Remove filter Event"));
+    await user.click(screen.getByRole("button", { name: event ?? "" }));
+    expect(chipNames()).toHaveLength(4);
+
+    landOn(A);
+    expect((await thisBranch()).getAttribute("aria-pressed")).toBe("true");
+    expect(chipNames()).toEqual([]);
+    expect(saved.get(B)?.actionsFacets.event).toBeUndefined();
+    expect(saved.get(B)?.actionsFacets.actor).toEqual(EVERY_KIND.actor);
+
+    landOn("C:/repo-c");
+    expect((await thisBranch()).getAttribute("aria-pressed")).toBe("false");
+    expect(chipNames()).toEqual([]);
+    covers("actionsFacets");
+  });
+
+  // Every departure and return is the store's own landing, so the places live in
+  // the store's saved-place map, all nine of them at once before the returns.
+  it("nine repositories each keep theirs", async () => {
+    const repos = Array.from({ length: 9 }, (_, i) => `C:/repo-n${i}`);
+    for (const repo of [A, ...repos]) tabbed.add(repo);
+    const open = (root: string) =>
+      act(() => st().openRepo({ root, name: root }));
+    try {
+      renderLive((repo) => <ActionsPanel repoPath={repo} active />);
+      for (const [i, repo] of repos.entries()) {
+        open(repo);
+        act(() =>
+          st().setListFilter(repo, "actionsFacets", { event: `e${i}` }),
+        );
+      }
+      open(A);
+      expect(st().listFilters.actionsFacets).toEqual({});
+      for (const [i, repo] of repos.entries()) {
+        open(repo);
+        await waitFor(() => expect(chipNames()).toHaveLength(1));
+        expect(chipNames()[0]).toContain(`e${i}`);
+      }
+    } finally {
+      // Unmounted first, so no mounted panel renders the store's reset.
+      cleanup();
+      tabbed.clear();
+      __resetRepoPlacesForTests();
+      useUiStore.setState(useUiStore.getInitialState(), true);
+    }
+  });
+
+  it("the run filters survive the panel's remount", async () => {
+    const user = userEvent.setup();
+    renderLive((repo) => <ActionsPanel repoPath={repo} active />);
+    await user.click(await readyToggle());
+    cleanup();
+    renderLive((repo) => <ActionsPanel repoPath={repo} active />);
+    expect((await thisBranch()).getAttribute("aria-pressed")).toBe("true");
+    expect(st().listFilters.actionsFacets).toEqual({
+      branch: { current: true },
+    });
+  });
+
+  it("This branch pressed twice in one batch is back off", async () => {
+    renderLive((repo) => <ActionsPanel repoPath={repo} active />);
+    const toggle = await readyToggle();
+    const writes = writesOf("actionsFacets", () =>
+      act(() => {
+        toggle.click();
+        toggle.click();
+      }),
+    );
+    expect(writes).toBe(2);
+    expect(st().listFilters.actionsFacets).toEqual({});
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  });
+});
+
+describe("the Insights period is kept per tab", () => {
+  const weeks = /^\d+ weeks$/;
+
+  it("the Insights period follows the tab and survives the board's remount", async () => {
+    const user = userEvent.setup();
+    const board = (repo: string) => <InsightsBoard repoPath={repo} active />;
+    renderLive(board);
+    await user.click(await screen.findByRole("button", { name: "All time" }));
+    expect(st().listFilters.insightsAllTime).toBe(true);
+    expect(pressed("Time window", "All time")).toBe("true");
+
+    landOn(B);
+    expect(pressed("Time window", "All time")).toBe("false");
+    await user.click(screen.getByRole("button", { name: weeks }));
+
+    landOn(A);
+    expect(pressed("Time window", "All time")).toBe("true");
+    expect(saved.get(B)?.insightsAllTime).toBe(false);
+
+    cleanup();
+    renderLive(board);
+    expect(
+      (await screen.findByRole("button", { name: "All time" })).getAttribute(
+        "aria-pressed",
+      ),
+    ).toBe("true");
+    await user.click(screen.getByRole("button", { name: weeks }));
+    expect(st().listFilters.insightsAllTime).toBe(false);
+    covers("insightsAllTime");
+  });
+});
+
 describe("the Tags list keeps its search per tab", () => {
   it("its filter text follows the tab", async () => {
     renderLive((repo) => <TagsPanel repoPath={repo} />);
@@ -1249,10 +1982,13 @@ describe("the Code TODOs list keeps its search and markers per tab", () => {
   it("a marker chip flipped twice in one batch is back on", () => {
     renderLive((repo) => <CodeTodosPanel repoPath={repo} active />);
     const todo = chip("TODO");
-    act(() => {
-      todo.click();
-      todo.click();
-    });
+    const writes = writesOf("todoMarkersOff", () =>
+      act(() => {
+        todo.click();
+        todo.click();
+      }),
+    );
+    expect(writes).toBe(2);
     expect(st().listFilters.todoMarkersOff).toEqual([]);
     expect(chip("TODO").getAttribute("aria-pressed")).toBe("true");
   });
@@ -1295,6 +2031,35 @@ describe("the Changes list keeps its search and kinds per tab", () => {
     expect(st().listFilters.changesKinds).toEqual(["new"]);
     expect(saved.get(B)?.changesKinds).toEqual(["modified"]);
     covers("changesKinds");
+  });
+
+  it("an away-and-back the panel never rendered expands its sections on a fresh list", async () => {
+    for (const k of ["clientWidth", "clientHeight"])
+      Object.defineProperty(HTMLElement.prototype, k, {
+        configurable: true,
+        get: () => 600,
+      });
+    try {
+      const user = userEvent.setup();
+      renderLive((repo) => <ChangesPanel repoPath={repo} active />);
+      const section = () => screen.getByRole("button", { name: "Changes (1)" });
+      await user.click(
+        await screen.findByRole("button", { name: "Changes (1)" }),
+      );
+      await waitFor(() =>
+        expect(section()).toHaveAttribute("aria-expanded", "false"),
+      );
+      const collapsed = section();
+
+      awayAndBackLive();
+      await ticks(3);
+      expect(section()).toHaveAttribute("aria-expanded", "true");
+      // A new header node: the list remounted, so its virtualizer starts at 0.
+      expect(section()).not.toBe(collapsed);
+    } finally {
+      for (const k of ["clientWidth", "clientHeight"])
+        Reflect.deleteProperty(HTMLElement.prototype, k);
+    }
   });
 });
 
@@ -1387,6 +2152,40 @@ describe("the Projects board keeps its archived toggle per tab", () => {
     expect(saved.get(A)?.projectsArchived).toBe(false);
     covers("projectsArchived");
   });
+
+  it("an away-and-back the panel never rendered closes New project", async () => {
+    renderLive((repo) => <ProjectsBoardPanel repoPath={repo} active />);
+    await user.click(
+      await screen.findByRole("button", { name: "Project actions" }),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", { name: "New project…" }),
+    );
+    expect(
+      await screen.findByRole("dialog", { name: "New project" }),
+    ).toBeInTheDocument();
+
+    awayAndBackLive();
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull(),
+    );
+  });
+
+  it("toggle-archived-cards dispatched twice in one batch is back off", async () => {
+    renderLive((repo) => <ProjectsBoardPanel repoPath={repo} active />);
+    // The action is live once a board is on screen.
+    await screen.findByRole("button", { name: "View options" });
+    act(() => {
+      dispatchAction("toggle-archived-cards");
+      dispatchAction("toggle-archived-cards");
+    });
+    expect(st().listFilters.projectsArchived).toBe(false);
+
+    act(() => {
+      dispatchAction("toggle-archived-cards");
+    });
+    expect(st().listFilters.projectsArchived).toBe(true);
+  });
 });
 
 describe("the agent session list keeps its tab and search per tab", () => {
@@ -1451,7 +2250,7 @@ describe("the agent session list keeps its tab and search per tab", () => {
   });
 });
 
-describe("criterion 1: every list key has a per-tab case", () => {
+describe("every list key has a per-tab case", () => {
   it("each key of DEFAULT_LIST_FILTERS was exercised by a case above", () => {
     const missing = Object.keys(DEFAULT_LIST_FILTERS).filter(
       (k) => !covered.has(k),

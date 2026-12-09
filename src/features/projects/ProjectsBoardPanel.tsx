@@ -183,6 +183,7 @@ import {
   type BoardAnchor,
   registerNavAnchorProvider,
 } from "@/lib/stores/nav-history";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastComposedError, toastError } from "@/lib/toast";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
@@ -2002,10 +2003,11 @@ export function ProjectsBoardPanel({
     active && view !== null,
   );
   // Palette-only for the same reason — its checkbox sits in the same popover — and
-  // live wherever there is a board to toggle it on.
+  // live wherever there is a board to toggle it on. The flip reads the live store
+  // value, so two dispatches before a re-render cancel out.
   useHotkeyAction(
     "toggle-archived-cards",
-    () => setArchivedShown(!showArchived),
+    () => setArchivedShown(!useUiStore.getState().listFilters.projectsArchived),
     canRead && projectId !== null,
   );
 
@@ -3429,17 +3431,19 @@ export function ProjectsBoardPanel({
   // A repo switch closes every one of them, New project included: that dialog
   // creates under the catalog's owner, which the switch just replaced. The board
   // re-point retirement (`retireBoardDialogs`) keeps New project open, since a
-  // re-point inside one repo changes nothing it writes to. Ref-compared, so an
-  // `<Activity>` replay with the same repo does nothing.
-  const lifecycleRepoRef = useRef(repoPath);
+  // re-point inside one repo changes nothing it writes to. Compared on the visit,
+  // so a return the panel never rendered closes them too, while an `<Activity>`
+  // replay of the same visit does nothing.
+  const lifecycleVisit = useRepoVisitKey(repoPath);
+  const lifecycleVisitRef = useRef(lifecycleVisit);
   const retireLifecycleOnRepoSwitch = useEffectEvent(() => {
     if (lifecycleOpen) closeLifecycle();
   });
   useEffect(() => {
-    if (lifecycleRepoRef.current === repoPath) return;
-    lifecycleRepoRef.current = repoPath;
+    if (lifecycleVisitRef.current === lifecycleVisit) return;
+    lifecycleVisitRef.current = lifecycleVisit;
     retireLifecycleOnRepoSwitch();
-  }, [repoPath]);
+  }, [lifecycleVisit]);
   /** Whether a write's continuation still speaks for the screen: the same repo
    *  (the panel outlives a repo switch) and, when given, the same board. */
   function stillShowing(repo: string, boardId: string | null): boolean {

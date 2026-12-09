@@ -42,6 +42,7 @@ import {
 } from "@/lib/scripts/scope";
 import { INTERPRETERS, type TaskDef } from "@/lib/scripts/types";
 import { useConfirm } from "@/lib/stores/confirm";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useTaskRunStore } from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
@@ -198,17 +199,18 @@ export function TasksPanel() {
     rowKey: navRowKey,
   });
 
-  // The row cursor and the group's expansion describe the repo they were made
-  // in. Guarded on the path actually changing: this panel outlives a repo switch
+  // The row cursor and the group's expansion describe the visit they were made
+  // in. Guarded on the visit actually changing: this panel outlives a repo switch
   // (RepositoryView is one instance) and <Activity> replays effects on every tab
   // show, where an unguarded reset would collapse the group under the user.
-  const prevRepo = useRef(repoPath);
+  const visitKey = useRepoVisitKey(repoPath ?? "");
+  const prevVisit = useRef(visitKey);
   useEffect(() => {
-    if (prevRepo.current === repoPath) return;
-    prevRepo.current = repoPath;
+    if (prevVisit.current === visitKey) return;
+    prevVisit.current = visitKey;
     setActiveIndex(-1);
     setOthersOpen(false);
-  }, [repoPath]);
+  }, [visitKey]);
 
   return (
     <div ref={rootRef} className="flex min-h-0 flex-1 flex-col">

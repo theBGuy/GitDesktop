@@ -475,3 +475,34 @@ describe("Compare own remote copy", () => {
     expect(screen.queryByText(/Comparing with your branch/)).toBeNull();
   });
 });
+
+describe("Compare fetch across an away-and-back the panel never rendered", () => {
+  it("drops a parked pick, so the reconnect fetches nothing for it", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    await trigger();
+    act(() => onlineManager.setOnline(false));
+    await pickRemote(user, /^upstream\/main/);
+    await screen.findByText(
+      "You're offline, so this compares against upstream's last fetch.",
+    );
+    act(() => {
+      const s = useUiStore.getState();
+      useUiStore.setState({
+        repoPath: OTHER,
+        repoVisit: s.repoVisit + 1,
+        compareBranch: null,
+      });
+      useUiStore.setState({
+        repoPath: REPO,
+        repoVisit: s.repoVisit + 2,
+        compareBranch: s.compareBranch,
+      });
+    });
+    act(() => onlineManager.setOnline(true));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(gitFetchRemote).not.toHaveBeenCalled();
+  });
+});

@@ -35,6 +35,8 @@ import {
 } from "@/lib/git/queries";
 import type { ContributorChurn } from "@/lib/git/types";
 import { useWorkflowRuns } from "@/lib/github/actions";
+import { useListFilter } from "@/lib/stores/list-filters";
+import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import {
   type BoardCardRead,
   boardNotice,
@@ -232,10 +234,12 @@ export function InsightsBoard({
   repoPath: string;
   active: boolean;
 }) {
-  const [allTime, setAllTime] = useState(false);
+  const [allTime, setAllTime] = useListFilter(repoPath, "insightsAllTime");
   // The Retry in flight, as a token: a newer press supersedes an older one's
-  // settle. Cleared on a repo switch, whose cards it never refetched.
+  // settle. Cleared when a new visit starts, whose cards it never refetched.
   const [retrying, setRetrying] = useState<object | null>(null);
+  useRepoVisitReset(repoPath, () => setRetrying(null));
+  const visitKey = useRepoVisitKey(repoPath);
   // Each card's last real error (rememberCardErrors), kept for this repo and
   // the one before it.
   const [lastErrors, setLastErrors] = useState<CardErrorMemory>({});
@@ -260,7 +264,6 @@ export function InsightsBoard({
   if (repoChanged) {
     setRetryRepo(repoPath);
     setPreviousRepo(retryRepo);
-    setRetrying(null);
   }
   const keepRepos = [repoPath, repoChanged ? retryRepo : previousRepo].filter(
     (r): r is string => r !== null,
@@ -736,7 +739,7 @@ export function InsightsBoard({
                 )
               ) : (
                 <StarHistoryCard
-                  key={repoPath}
+                  key={visitKey}
                   state={star}
                   onRetry={() => void starRead.refetch()}
                   retryRef={starRescue.retryRef}

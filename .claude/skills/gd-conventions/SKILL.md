@@ -1188,10 +1188,21 @@ one grep away on the named symbol. Grows via Conventions-sync.
   open (`src/lib/stores/repo-place.ts`, memory only): a landing that moves
   to another folder saves the departing tab's place and restores the
   arriving tab's (only into the checkout it was saved in, else drops it),
-  its trail included, so a tab pick adds no Back stop; a re-point saves
-  and restores none. A new field a repository change resets goes in
-  `PLACE_RESET` (kept as a tab's place) or `TRANSIENT_RESET` (reset
-  every time), ui.ts; a new `NavSelectionKey` fails `tsc -b` until
+  its trail included, so a tab pick adds no Back stop; a re-point saves and
+  restores no place. Instead, the tab's `repointedPlaces` keeps the list
+  state (`listFilters`, `findingsLimits`) of each repository it was
+  re-pointed away from (a `PLACE_RESET` field, so it rides the place): only a
+  landing that re-pointed adds an entry (`repointedPatch`, after `retabAt`),
+  dropping the arriving folder's entry and every repository with no segment
+  left in the departing trail (`repointedPlacesAfter`, repo-place.ts), and
+  only a Back or Forward that re-points the tab back restores an entry, into
+  the folder it was saved in (`repointedPlaceFor`); a forward open onto such
+  a repository lands it fresh. Closing the tab of the repository on screen
+  parks its `repointedPlaces` (ui.ts); a re-list of that tab (Keep, Add to
+  tabs, a rollback, another window's list) while the same visit is on screen
+  restores them, and any later one drops them. A new field a repository change
+  resets goes in `PLACE_RESET` (kept as a tab's place) or `TRANSIENT_RESET`
+  (reset every time), ui.ts; a new `NavSelectionKey` fails `tsc -b` until
   `PLACE_RESET` holds it. A stamped segment left from under an overlay for
   another repository keeps its stamp and its stops up to the current one,
   whatever the live lens; a same-repository hop that lands under that stamp
@@ -1226,17 +1237,49 @@ one grep away on the named symbol. Grows via Conventions-sync.
   press a surface spends on something else (cancelling a drag) calls
   `vetoSideButtonNavigation` from its mousedown, so the release doesn't also
   navigate.
-- **Sidebar list state per tab** — a sidebar list's filter, search, scope,
-  picks or Load-more depth lives in `UiState.listFilters`
-  (`src/lib/stores/ui.ts`) and is carried per repository tab by the place.
-  Panels read it with `useListFilter(repoPath, key)`
-  (`src/lib/stores/list-filters.ts`) or a selector, and write it only through
-  the repoPath-stamped store actions (`setListFilter`, `patchListFilters`,
-  `toggleListFilterValue`, `flipListFilter`, `setPrListState`,
-  `settlePrAlign`), a flip or toggle computed from the live value, never a
-  render-time copy. A new key goes in `ListFilters`, `DEFAULT_LIST_FILTERS` and
-  `scripts/list-filters-roster.test.mjs`. `<RepositoryView>` is one instance
-  across tabs, so a panel `useState` for such state leaks into every tab.
+- **List state per tab** — a list's filter, search, state tab, picks or
+  Load-more depth, and the view toggles kept beside them (the Projects board's
+  Show archived cards, the Dependencies card's Direct only, the Insights
+  period), live in `UiState.listFilters` (`src/lib/stores/ui.ts`; the Findings
+  depth in `findingsLimits`) and are carried per repository tab by the place.
+  Not per tab: the Mine, team and review-grouping scope (saved per repository
+  on disk, `src/lib/conversation-filters/store.ts`), History's and Actions'
+  loaded depth (their infinite queries, in the query cache), list chrome
+  (Actions' Show all workflows and section collapse, the code-TODO groups'
+  collapse, the Tasks list's Other repositories section), the Projects board
+  picks (project, grouping, view, zoom) and list scroll position. Panels read
+  it with `useListFilter(repoPath, key)` (`src/lib/stores/list-filters.ts`) or
+  a selector, and write it only through the store actions that are stamped with
+  the repoPath (`setListFilter`, `patchListFilters`, `toggleListFilterValue`,
+  `flipListFilter`, `setPrListState`, `settlePrAlign`), a flip or toggle
+  computed from the live value, never a render-time copy. A new key goes in
+  `ListFilters`, one interface member per line, and `DEFAULT_LIST_FILTERS`,
+  with a row in `scripts/list-filters-roster.test.mjs` (the roster reads the
+  interface line by line and fails on a line it cannot read). A write equal in
+  content sets nothing and keeps the stored reference: `sameListValue` compares
+  arrays by index, plain objects (prototype `Object.prototype` or null) by
+  their enumerable own keys (`Object.keys`), recursively, and anything else by
+  `Object.is`, so an object value (`actionsFacets`) rebuilt from the same picks
+  counts as equal.
+  `<RepositoryView>` is one instance across tabs, so a panel `useState` for
+  such state leaks into every tab. A panel tells repository visits apart
+  through `UiState.repoVisit`, which every `crossRepoReset` advances, read
+  through `useRepoVisitKey(repoPath)` for a remount key or an effect's
+  compare, or `useRepoVisitReset(repoPath, reset)`, whose `reset` calls only
+  the panel's own setters in the render that first sees a new visit (both in
+  `src/lib/stores/repo-visit.ts`); or read as `repoVisit` itself where a value
+  is stamped in a handler or compared across renders (HistoryPanel's search
+  debounce and CTA stamp, ActionsPanel's focus landing, `useLoadMoreGuard`'s
+  Retry). A panel never detects a repository switch by comparing a `repoPath`
+  it rendered and holds no `key={repoPath}`, outside two recorded exceptions
+  where a return to the same repository must not count as a new visit
+  (`useAiStream`'s cancel and `SessionActivation`'s submit guard): one hidden
+  under `<Activity>` may never render a switch away and back. The
+  `rendered-repo-switch` guard in `pnpm run checks` fails a `useState` holding
+  `repoPath` and a bare `key={repoPath}` under `src/features` and `src/lib`;
+  chrome outside every tab panel, or a recorded exception (InsightsBoard's
+  error memory, SessionActivation's submit guard), takes an allowlist entry
+  with its reason.
 - **Repo-identity keying** — per-repo state keys on the repo IDENTITY
   (`useRepoIdentity` / the shared `--git-common-dir` resolver), never a raw
   checkout path; a raw-path key diverges across worktrees of one repo.

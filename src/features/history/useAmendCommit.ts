@@ -11,6 +11,7 @@ import { repoStatusOptions, repoStatusPoll } from "@/lib/git/queries";
 import type { RepoStatus } from "@/lib/git/types";
 import { useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
+import { useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { useRetained } from "@/lib/use-retained";
@@ -173,14 +174,10 @@ export function useAmendWithConfirm(repoPath: string) {
     hash: string;
     variant: AmendConfirmVariant;
   } | null>(null);
-  // A pending amend belongs to the repo it was asked in: a confirm left open
+  // A pending amend belongs to the visit it was asked in: a confirm left open
   // across a switch would amend the old repo's commit. Reset in render: an
-  // effect would paint the dialog open over the new repo first.
-  const [pendingRepo, setPendingRepo] = useState(repoPath);
-  if (pendingRepo !== repoPath) {
-    setPendingRepo(repoPath);
-    setPending(null);
-  }
+  // effect would paint the dialog open over the new visit first.
+  useRepoVisitReset(repoPath, () => setPending(null));
   // Held through the close fade, so the closing dialog keeps its copy.
   const shownVariant = useRetained<AmendConfirmVariant>(
     pending?.variant ?? "upstream",

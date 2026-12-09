@@ -1,8 +1,8 @@
-// Negative control: removing the render-time `pendingRepo` reset from
+// Negative control: removing the render-time visit reset from
 // useAmendWithConfirm (src/features/history/useAmendCommit.ts) keeps the
-// force-push confirm open across the switch, and the "closes" case goes red.
+// force-push confirm open across the switch, and the "closes" cases go red.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAmendWithConfirm } from "@/features/history/useAmendCommit";
@@ -11,6 +11,7 @@ import { gitStatus } from "@/lib/git/api";
 import type { RepoStatus } from "@/lib/git/types";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
+import { useUiStore } from "@/lib/stores/ui";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -108,6 +109,24 @@ describe("amend force-push confirm across a repo switch", () => {
     await openConfirm();
     switchTo("/repo-b");
     switchTo("/repo-a");
+    expect(openState()).toBe("false");
+  });
+
+  it("closes after an away-and-back the hook never rendered", async () => {
+    useUiStore.setState({ repoPath: "/repo-a" });
+    renderHarness("/repo-a");
+    await openConfirm();
+    act(() => {
+      const s = useUiStore.getState();
+      useUiStore.setState({
+        repoPath: "/repo-b",
+        repoVisit: s.repoVisit + 1,
+      });
+      useUiStore.setState({
+        repoPath: "/repo-a",
+        repoVisit: s.repoVisit + 2,
+      });
+    });
     expect(openState()).toBe("false");
   });
 });

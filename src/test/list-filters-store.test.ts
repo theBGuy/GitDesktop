@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { EMPTY_FACETS, withPicked } from "@/features/actions/run-filters";
 import { PAGE_SIZE } from "@/features/conversations/LoadMoreRow";
-import { DEFAULT_LIST_FILTERS, useUiStore } from "@/lib/stores/ui";
+import {
+  DEFAULT_LIST_FILTERS,
+  type ListFilters,
+  useUiStore,
+} from "@/lib/stores/ui";
 
 // The list-filter writers of the ui store: each stamped with the repository it was issued
 // for, each setting nothing when another one is live or nothing would change.
@@ -34,11 +39,11 @@ function expectNoSet(write: () => void) {
 }
 
 describe("the defaults", () => {
-  it("start every store and match the first page size", () => {
+  it("are the store's initial list filters, with one page per list", () => {
     expect(useUiStore.getInitialState().listFilters).toEqual(
       DEFAULT_LIST_FILTERS,
     );
-    expect(Object.keys(DEFAULT_LIST_FILTERS)).toHaveLength(29);
+    expect(Object.keys(DEFAULT_LIST_FILTERS)).toHaveLength(31);
     expect(DEFAULT_LIST_FILTERS.prLimit).toBe(PAGE_SIZE);
     expect(DEFAULT_LIST_FILTERS.issueLimit).toBe(PAGE_SIZE);
     expect(DEFAULT_LIST_FILTERS.discussionsLimit).toBe(PAGE_SIZE);
@@ -47,10 +52,25 @@ describe("the defaults", () => {
 
 describe("setListFilter and patchListFilters", () => {
   it("writes the live tab's key, keeping every other key's reference", () => {
+    // Off the defaults, so a writer that rebuilt from them would lose these.
+    useUiStore.setState({
+      listFilters: {
+        ...DEFAULT_LIST_FILTERS,
+        prAuthors: ["alice", "bob"],
+        actionsFacets: withPicked(EMPTY_FACETS, {
+          kind: "workflow",
+          value: "7",
+          label: "CI",
+        }),
+      },
+    });
+    sets.mockClear();
     const before = st().listFilters;
     st().setListFilter(A, "prSearch", "fix");
     expect(st().listFilters.prSearch).toBe("fix");
-    expect(st().listFilters.prAuthors).toBe(before.prAuthors);
+    for (const key of Object.keys(before) as (keyof ListFilters)[])
+      if (key !== "prSearch")
+        expect(st().listFilters[key], key).toBe(before[key]);
     expect(sets).toHaveBeenCalledTimes(1);
   });
 
@@ -70,6 +90,55 @@ describe("setListFilter and patchListFilters", () => {
     expectNoSet(() => st().setListFilter(A, "prSearch", ""));
     st().setListFilter(A, "changesKinds", ["deleted", "new"]);
     expect(st().listFilters.changesKinds).toEqual(["deleted", "new"]);
+  });
+
+  it("an equal run-filter write keeps the stored reference", () => {
+    const picks = [
+      { kind: "workflow" as const, value: "7", label: "CI" },
+      { kind: "event" as const, value: "push", label: "push" },
+      { kind: "status" as const, value: "failure", label: "failure" },
+      { kind: "branch" as const, value: "dev", label: "dev" },
+      { kind: "actor" as const, value: "42", label: "octo" },
+    ];
+    // Two independent passes: equal content, no shared nested reference.
+    const first = picks.reduce(withPicked, EMPTY_FACETS);
+    const again = picks.toReversed().reduce(withPicked, EMPTY_FACETS);
+    expect(Object.keys(again)).not.toEqual(Object.keys(first));
+    expect(again.workflow).not.toBe(first.workflow);
+    st().setListFilter(A, "actionsFacets", first);
+    const stored = st().listFilters;
+    expect(stored.actionsFacets).toBe(first);
+    sets.mockClear();
+    expectNoSet(() => st().setListFilter(A, "actionsFacets", again));
+    expect(st().listFilters).toBe(stored);
+    // A nested member that differs is a change.
+    st().setListFilter(A, "actionsFacets", {
+      ...again,
+      actor: { name: "octo", id: "43" },
+    });
+    expect(st().listFilters.actionsFacets.actor?.id).toBe("43");
+  });
+
+  it("compares only plain objects by key, anything else by reference", () => {
+    const facets = { event: "push" };
+    st().setListFilter(A, "actionsFacets", facets);
+    const stored = st().listFilters;
+    sets.mockClear();
+    // A null-prototype object is plain: equal content keeps the stored reference.
+    expectNoSet(() =>
+      st().setListFilter(
+        A,
+        "actionsFacets",
+        Object.assign(Object.create(null), { event: "push" }),
+      ),
+    );
+    // Same own keys over another prototype is a different value.
+    const other = Object.assign(Object.create({ inherited: true }), {
+      event: "push",
+    });
+    st().setListFilter(A, "actionsFacets", other);
+    expect(st().listFilters).not.toBe(stored);
+    expect(st().listFilters.actionsFacets).toBe(other);
   });
 
   it("stores a list's items once each, in the order given", () => {
@@ -162,6 +231,23 @@ describe("setPrListState", () => {
     useUiStore.setState({ pendingPrAlign: true });
     sets.mockClear();
     expectNoSet(() => st().setPrListState(B, "merged"));
+  });
+
+  it("takes only the panel's three tabs, never the legacy closed state", () => {
+    // Never called: the pins are compile-time, so the store never holds "closed".
+    const writesClosed = () => {
+      // @ts-expect-error "closed" is no tab of the pull request list
+      st().setPrListState(A, "closed");
+      st().settlePrAlign(
+        { repoPath: A, pr: pr(1) },
+        // @ts-expect-error "closed" is no tab of the pull request list
+        { tab: "closed", revealArchived: false },
+      );
+    };
+    expect(writesClosed).toBeTypeOf("function");
+    expect(["open", "merged", "unmerged"]).toContain(
+      DEFAULT_LIST_FILTERS.prState,
+    );
   });
 });
 

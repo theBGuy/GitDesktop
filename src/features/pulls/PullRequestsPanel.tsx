@@ -8,7 +8,7 @@ import {
   WarningIcon,
   XCircleIcon,
 } from "@phosphor-icons/react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { hashKey, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useEffect,
   useEffectEvent,
@@ -98,6 +98,7 @@ import {
 import {
   localPrAlignTab,
   type PrAlignProbe,
+  type PrListTab,
   prAlignStep,
   prAlignTab,
 } from "@/lib/remote-state-filter";
@@ -110,6 +111,7 @@ import {
   settlePrCreateIfCurrent,
   usePrCreates,
 } from "@/lib/stores/pr-create";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
@@ -159,7 +161,7 @@ const UNGROUPED_NOTE: Record<UngroupedReason, string> = {
   truncated: "Couldn't check every review — the list is ungrouped.",
 };
 
-const PR_STATE_TABS: readonly PrStateFilter[] = ["open", "merged", "unmerged"];
+const PR_STATE_TABS: readonly PrListTab[] = ["open", "merged", "unmerged"];
 
 /** Total over PrStateFilter so a new wire value must be labelled; "unmerged"
  *  renders as Closed, and "closed" (never a tab) keeps a label for totality. */
@@ -394,7 +396,7 @@ export function PullRequestsPanel({
   // align, and flips the list against the tab just chosen. The automatic align moves
   // the tab through `settlePrAlign`, which bumps nothing: a correction the app makes
   // for itself is not a user action.
-  const onUserStateFilter = (s: PrStateFilter) => {
+  const onUserStateFilter = (s: PrListTab) => {
     noteUserInteraction();
     setPrListState(repoPath, s);
   };
@@ -680,18 +682,26 @@ export function PullRequestsPanel({
   // the state a merged-PR notification contradicts, and nothing would refetch it inside
   // the shared 30s window. staleTime is per-OBSERVER and the key is unchanged, so this
   // still shares RemotePrView's cache entry while that view keeps its own window.
+  // An arm whose observer starts no read (the same key armed again, data the clock
+  // still calls fresh) or joins one already in flight gets no answer of its own
+  // that way: the ladder effect reads the details once more.
   const alignDetails = useQuery({
     ...prDetailsOptions(repoPath, alignRemoteNumber ?? 0, lens),
     enabled: alignRemoteNumber !== null,
     placeholderData: keepPreviousDataForKeyAxes(repoPath, [[3, lens]]),
     staleTime: 0,
   });
-  // Consume only once every axis of the deciding read has settled AND the state was
-  // fetched after the intent armed. `isPlaceholderData` refuses the previous number's
+  // Called only while the details are idle, so any read it joins started after the
+  // arm; joining never cancels another view's read in flight.
+  const rereadAlignDetails = useEffectEvent(() => {
+    void alignDetails.refetch({ cancelRefetch: false });
+  });
+  // Consume only once every axis of the deciding read has settled AND a read started
+  // after the intent armed answered it. `isPlaceholderData` refuses the previous number's
   // retained data (it describes another PR); `isFetching` and `isPaused` refuse a cached
   // pre-merge state while its refetch is fetching or paused. A fetch failure leaves status
   // "error", so the intent stays armed for a retry rather than consuming stale truth.
-  const alignDetailsSettled =
+  const alignDetailsAnswered =
     alignDetails.isSuccess &&
     !alignDetails.isPlaceholderData &&
     !alignDetails.isFetching &&
@@ -707,16 +717,18 @@ export function PullRequestsPanel({
   const [alignScrollAfter, setAlignScrollAfter] = useState(0);
   const afterAlign = (at: number) =>
     alignScrollAfter === 0 || at > alignScrollAfter;
-  // The repository and lens the request was made in; any other drops it, since
-  // the panel outlives a repository switch and row keys are only `kind:id`.
-  const scrollScope = `${repoPath}\n${lens}`;
+  // The visit and lens the request was made in; any other drops it, since the
+  // panel outlives a repository switch, rendered or not, and row keys are only
+  // `kind:id`.
+  const visitKey = useRepoVisitKey(repoPath);
+  const scrollScope = `${visitKey}\n${lens}`;
   const [alignScrollScope, setAlignScrollScope] = useState(scrollScope);
   // The store settles the align against the repository and PR this render holds
   // (refusing once either moved on) and resets paging only when the tab moves.
   // Nothing here is a dependency: the align is keyed on the PR's state landing, not
   // on the state it is correcting.
   const settleAlign = useEffectEvent(
-    (target: PrStateFilter, revealArchived: boolean) => {
+    (target: PrListTab, revealArchived: boolean) => {
       if (!selectedPr) return { acted: false, moved: false };
       const result = settlePrAlign(
         { repoPath, pr: selectedPr },
@@ -741,17 +753,60 @@ export function PullRequestsPanel({
   // details answered a state that files under the Closed tab (MERGING among
   // them), so every other align issues no extra read. The arm number is minted
   // inside a function React calls, since the compiler may cache a zero-input
-  // call made in render.
+  // call made in render. Keyed on the visit: the same MR opened again in a later
+  // visit is a new arm with a full budget.
   const alignKey =
     alignRemoteNumber === null
       ? ""
-      : `${repoPath}\n${lens}\n${alignRemoteNumber}`;
-  const [probeArm, setProbeArm] = useState(() => ({
-    key: alignKey,
-    n: nextAlignProbeArm(),
-  }));
-  if (probeArm.key !== alignKey)
-    setProbeArm(() => ({ key: alignKey, n: nextAlignProbeArm() }));
+      : `${visitKey}\n${lens}\n${alignRemoteNumber}`;
+  // The arm also notes the details read in flight when it started (a hover
+  // prefetch, the detail view's own read), whose answer predates the arm whenever
+  // it lands. Its promise names it: query-core starts a new one for every read and
+  // keeps it through a pause or a joined call.
+  const alignDetailsKey = prDetailsOptions(
+    repoPath,
+    alignRemoteNumber ?? 0,
+    lens,
+  ).queryKey;
+  const mintProbeArm = () => {
+    const details = queryClient
+      .getQueryCache()
+      .find({ queryKey: alignDetailsKey, exact: true });
+    return {
+      key: alignKey,
+      n: nextAlignProbeArm(),
+      preArmRead:
+        details && details.state.fetchStatus !== "idle"
+          ? details.promise
+          : undefined,
+    };
+  };
+  const [probeArm, setProbeArm] = useState(mintProbeArm);
+  if (probeArm.key !== alignKey) setProbeArm(mintProbeArm);
+  // The arm whose own read has answered: a fetched answer from any read but the
+  // one in flight at the arm, counted as it lands, never by a clock. An app
+  // cache write (`setQueryData`) never counts: it is no forge answer read after
+  // the arm, so the ladder effect then reads once more.
+  const [alignDetailsLanded, setAlignDetailsLanded] = useState(0);
+  useEffect(() => {
+    if (alignRemoteNumber === null) return;
+    const hash = hashKey(
+      prDetailsOptions(repoPath, alignRemoteNumber, lens).queryKey,
+    );
+    const { n, preArmRead } = probeArm;
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (
+        event.type === "updated" &&
+        event.query.queryHash === hash &&
+        event.action.type === "success" &&
+        !event.action.manual &&
+        event.query.promise !== preArmRead
+      )
+        setAlignDetailsLanded(n);
+    });
+  }, [alignRemoteNumber, probeArm, queryClient, repoPath, lens]);
+  const alignDetailsSettled =
+    alignDetailsAnswered && alignDetailsLanded === probeArm.n;
   const alignProbeOn =
     alignRemoteNumber !== null &&
     isGitLab &&
@@ -811,6 +866,9 @@ export function PullRequestsPanel({
     // completes the align; any reselection clears it.
     if (alignRemoteNumber === null || !alignDetailsSettled) {
       setAlignLockPollMs(false);
+      // Answered by no read of this arm's own: read the details once more.
+      if (alignRemoteNumber !== null && alignDetailsAnswered)
+        rereadAlignDetails();
       return;
     }
     // Every completion after a locked answer is a re-read and spends a rung,
@@ -932,6 +990,7 @@ export function PullRequestsPanel({
     alignKey,
     alignRemoteNumber,
     alignDetailsSettled,
+    alignDetailsAnswered,
     alignRemoteState,
     isGitLab,
     probeKind,

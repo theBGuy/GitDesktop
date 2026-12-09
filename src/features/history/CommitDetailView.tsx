@@ -106,6 +106,7 @@ import { useAvailableActions } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { useConfirm } from "@/lib/stores/confirm";
 import { refuseIfSwitched } from "@/lib/stores/notifications";
+import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { type HistoryDatesHold, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { parseableDate } from "@/lib/time";
@@ -354,6 +355,9 @@ export function CommitDetailView({
   // palette action, which owns the editable set, and only for the commit
   // History has selected.
   const [editDates, setEditDates] = useState<EditDatesTarget | null>(null);
+  // The dialog belongs to the repository visit it opened in.
+  useRepoVisitReset(repoPath, () => setEditDates(null));
+  const visitKey = useRepoVisitKey(repoPath);
   const datesRouteLive = useAvailableActions().has("edit-commit-dates");
   const storeSelectedHash = useUiStore((s) => s.selectedCommitHash);
   // Compare and a local pull request host this view too; there, History's
@@ -1057,7 +1061,7 @@ export function CommitDetailView({
 
         <AmendForcePushDialog {...forcePushDialog} />
         <EditDatesDialog
-          key={`edit-dates:${repoPath}`}
+          key={`edit-dates:${visitKey}`}
           repoPath={repoPath}
           target={editDates}
           onClose={() => setEditDates((t) => (t === editDates ? null : t))}
