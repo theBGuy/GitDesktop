@@ -552,15 +552,50 @@ describe("a save still running", () => {
     await screen.findByRole("dialog", { name: "Discard your changes?" });
   });
 
-  it("a local host (no attach) asks while its save runs", async () => {
+  // Control: drop the dialog's `sendingBody`; the second prompt keeps the plain line.
+  it("a local host (no attach) asks while its save runs, saying it still saves", async () => {
     const user = userEvent.setup();
     const save = vi.fn<Save>(() => new Promise(() => undefined));
+    const saving =
+      "Your changes are already being saved and will be saved anyway.";
     mount({ save });
+    await open();
+    await user.type(titleBox(), " typed");
+    await user.click(inDialog("button", "Cancel"));
+    const idle = await screen.findByRole("dialog", {
+      name: "Discard your changes?",
+    });
+    expect(idle).not.toHaveTextContent(saving);
+    await user.click(
+      within(idle).getByRole("button", { name: "Keep editing" }),
+    );
+    await waitFor(() => expect(promptDialog()).toBeNull());
+    await user.click(saveButton());
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    await user.click(inDialog("button", "Cancel"));
+    const asked = await screen.findByRole("dialog", {
+      name: "Discard your changes?",
+    });
+    expect(asked).toHaveTextContent(saving);
+  });
+
+  // Control: drop the dialog's `sendingBody`; the moved-key prompt keeps the plain line.
+  it("a keyed draft's save says it still saves, with no failure promise", async () => {
+    const user = userEvent.setup();
+    const save = vi.fn<Save>(() => new Promise(() => undefined));
+    const view = mount({ save, attach: true });
     await open();
     await user.type(titleBox(), " typed");
     await user.click(saveButton());
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    view.rerender({ save, attach: true, draftKey: OTHER_KEY });
     await user.click(inDialog("button", "Cancel"));
-    await screen.findByRole("dialog", { name: "Discard your changes?" });
+    const asked = await screen.findByRole("dialog", {
+      name: "Discard your changes?",
+    });
+    expect(asked).toHaveTextContent(
+      "Your changes are already being saved and will be saved anyway.",
+    );
+    expect(asked).not.toHaveTextContent("won't come back");
   });
 });

@@ -34,6 +34,9 @@ export const OFF_PATCH_REVIEW_REASON: Record<"line" | "range", string> = {
 
 /** Why the composer's controls hold while its own add runs. */
 export const ADD_PENDING_REASON = "Adding your comment…";
+/** The discard prompt's body while the comment's add to the review runs. */
+const ADDING_DISCARD_BODY =
+  "It's already being added to your review and will still be added. If that fails, this comment won't come back.";
 
 export interface ReviewComposerProps {
   repoPath: string;
@@ -106,14 +109,17 @@ export function ReviewComposer({
     setBusy,
   } = useKeptDraft(LINE_COMPOSER_KEEP_ID);
   const [pending, setPending] = useState(false);
-  // Cancel and Escape ask before dropping typed text. Escape asks mid-add too,
-  // since the add can still fail and hand the text back; Cancel waits for the
-  // add. Every close forgets the kept draft first, so a row rebuild in the same
-  // commit can't hand it back, and clears the text, so a failed add can't.
+  // Cancel and Escape ask before dropping typed text; Escape asks mid-add too,
+  // saying the add carries on, and Cancel waits for it. Every close forgets the
+  // kept draft first, so a row rebuild in the same commit can't hand it back,
+  // and clears the text, so a failed add can't.
   const guard = useDiscardGuard({
     open: true,
     isDirty: () => body.trim() !== "",
     prompt: { kind: "comment" },
+    // Only Add to review can be in flight here: a single comment closes the
+    // composer in the tick it posts.
+    sendingBody: () => (pending ? ADDING_DISCARD_BODY : null),
     onOpenChange: (next) => {
       if (next) return;
       forget();

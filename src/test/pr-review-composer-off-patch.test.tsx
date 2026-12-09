@@ -1,5 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -247,12 +254,18 @@ describe("review composer while its add runs", () => {
     expect(filled).toContain("line two");
     expect(filled).toContain("```suggestion");
     await user.click(cancel());
-    await screen.findByRole("button", { name: "Discard comment" });
+    const idle = await screen.findByRole("dialog", {
+      name: "Discard this comment?",
+    });
+    expect(
+      within(idle).getByText("What you've written will be lost."),
+    ).toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  // Control: drop the clear from the guard's close; the field holds "note".
-  it("a confirmed discard mid-add leaves nothing to hand back when the add fails", async () => {
+  // Controls: drop the clear from the guard's close; the field holds "note".
+  // Drop the composer's `sendingBody`; the in-flight body is missing.
+  it("Escape mid-add says the add carries on; a confirmed discard leaves nothing to hand back when it fails", async () => {
     const add = heldAdd();
     const { onClose } = renderComposer("github", "new", 2);
     const user = userEvent.setup({ pointerEventsCheck: 0 });
@@ -262,8 +275,16 @@ describe("review composer while its add runs", () => {
     await waitFor(() => expect(writes.draft).toHaveBeenCalledTimes(1));
     await user.click(editor());
     await user.keyboard("{Escape}");
+    const prompt = await screen.findByRole("dialog", {
+      name: "Discard this comment?",
+    });
+    expect(
+      within(prompt).getByText(
+        "It's already being added to your review and will still be added. If that fails, this comment won't come back.",
+      ),
+    ).toBeInTheDocument();
     await user.click(
-      await screen.findByRole("button", { name: "Discard comment" }),
+      within(prompt).getByRole("button", { name: "Discard comment" }),
     );
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     await act(async () => add.reject(new Error("add refused")));

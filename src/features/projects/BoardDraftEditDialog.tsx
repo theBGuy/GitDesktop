@@ -1,3 +1,4 @@
+import { useSelector } from "@tanstack/react-store";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -35,6 +36,8 @@ const DISCARD_PROMPT: DiscardPrompt = {
   kind: "changes",
   body: "The draft item keeps its saved title and description.",
 };
+const SAVING_DISCARD_BODY =
+  "Your changes are already being saved and will be saved anyway.";
 
 /** Whether two login lists name the same people, order ignored. Set-equality rather
  *  than a dirty flag so opening the picker and closing it unchanged still counts as
@@ -121,6 +124,9 @@ export function BoardDraftEditDialog({
       );
     },
   });
+  // The text holds only while THIS form's own save sends: `pending` also covers
+  // other card writes, which must not lock the edit's text.
+  const submitting = useSelector(form.store, (s) => s.isSubmitting);
   // Held rather than hidden, and explained where the user is looking. The reason is
   // the board's shared one rather than a copy spelled here, so this footer and the
   // card menu's held rows (this dialog's own Edit draft row among them) can't drift
@@ -143,6 +149,7 @@ export function BoardDraftEditDialog({
         body: form.state.values.body,
       }),
     prompt: DISCARD_PROMPT,
+    sendingBody: () => (form.state.isSubmitting ? SAVING_DISCARD_BODY : null),
     onOpenChange,
   });
   // keepDefaultValues: otherwise the per-render options sync clobbers the reset
@@ -215,7 +222,7 @@ export function BoardDraftEditDialog({
                 <field.TextField
                   label="Title"
                   placeholder="Name the note"
-                  readOnly={pending}
+                  readOnly={submitting}
                 />
               )}
             </form.AppField>
@@ -225,7 +232,7 @@ export function BoardDraftEditDialog({
                   label="Notes"
                   placeholder={NOTES_PLACEHOLDER[noun]}
                   rows={8}
-                  readOnly={pending}
+                  readOnly={submitting}
                   longForm
                   expand={expand.editor}
                 />

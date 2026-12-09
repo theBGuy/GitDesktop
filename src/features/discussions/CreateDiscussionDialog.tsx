@@ -41,6 +41,8 @@ import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 
 const DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
+const CREATING_DISCARD_BODY =
+  "It's already being created and will be created anyway. If that fails, this draft won't come back.";
 
 export function CreateDiscussionDialog({
   repoPath,
@@ -117,6 +119,7 @@ export function CreateDiscussionDialog({
         body: form.state.values.body,
       }),
     prompt: DISCARD_PROMPT,
+    sendingBody: () => (createHold.isRunning() ? CREATING_DISCARD_BODY : null),
     onOpenChange,
   });
 

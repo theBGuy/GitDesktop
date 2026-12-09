@@ -536,6 +536,13 @@ const STATUS_DISCARD_PROMPT: Record<"create" | "edit", DiscardPrompt> = {
   create: { kind: "draft" },
   edit: { kind: "changes", body: "The status update stays as it was." },
 };
+/** The prompt's body while the dialog's own write runs. An edit's is silent on a
+ *  failure: its entry stays editable mid-save and seeds a reopen optimistically. */
+const STATUS_SENDING_BODY: Record<"create" | "edit", string> = {
+  create:
+    "It's already being posted and will be posted anyway. If that fails, this draft won't come back.",
+  edit: "Your changes are already being saved and will be saved anyway.",
+};
 
 /** A date control's last report: its raw text and whether the browser could
  *  parse it — the pair {@link scalarDraft} reads. */
@@ -688,6 +695,10 @@ export function ProjectStatusUpdateDialog({
     open,
     isDirty: () => baseline.changed({ body: form.state.values.body }),
     prompt: STATUS_DISCARD_PROMPT[editor?.mode ?? "create"],
+    sendingBody: () =>
+      form.state.isSubmitting
+        ? STATUS_SENDING_BODY[editor?.mode ?? "create"]
+        : null,
     onOpenChange,
   });
 
@@ -845,7 +856,7 @@ export function ProjectStatusUpdateDialog({
                   label="Note"
                   placeholder="What's changed, what's next, and anything in the way"
                   rows={6}
-                  readOnly={pending || submitting}
+                  readOnly={submitting}
                   longForm
                   expand={expand.editor}
                 />

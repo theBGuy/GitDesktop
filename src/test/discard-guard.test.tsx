@@ -51,6 +51,7 @@ function Host({
   onReason,
   onDetails,
   controls,
+  sendingBody,
 }: {
   prompt?: DiscardPrompt;
   seed?: string;
@@ -62,6 +63,7 @@ function Host({
   /** Each Dialog event's details, after the guard handled them. */
   onDetails?: (details: DialogDetails) => void;
   controls?: Controls;
+  sendingBody?: () => string | null;
 }) {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState("");
@@ -75,6 +77,7 @@ function Host({
       setOpen(next);
     },
     onDiscard,
+    sendingBody,
   });
   useEffect(() => {
     if (!controls) return;
@@ -359,6 +362,50 @@ describe("prompt copy", () => {
     ).toBeInTheDocument();
     expect(within(dialog).queryByRole("button", { name: "Cancel" })).toBeNull();
   });
+
+  // Control: drop `sending ??` from the ask body; the in-flight cases fail.
+  it.each([
+    {
+      prompt: { kind: "draft" } as DiscardPrompt,
+      idle: "What you've entered here will be lost.",
+    },
+    {
+      prompt: {
+        kind: "changes",
+        body: "The release keeps its notes.",
+      } as DiscardPrompt,
+      idle: "The release keeps its notes.",
+    },
+  ])(
+    "$prompt.kind: an in-flight body replaces the idle one",
+    async ({ prompt, idle }) => {
+      let sending: string | null = null;
+      const { user } = renderHost({ prompt, sendingBody: () => sending });
+      await openHost(user);
+      await user.type(body(), "x");
+      const cancel = () =>
+        user.click(
+          within(hostDialog() as HTMLElement).getByRole("button", {
+            name: "Cancel",
+            hidden: true,
+          }),
+        );
+      await cancel();
+      expect(
+        within(
+          await screen.findByRole("dialog", { name: /^Discard/ }),
+        ).getByText(idle),
+      ).toBeInTheDocument();
+      act(() => useConfirm.getState().answer(false));
+      await waitFor(() => expect(promptDialog()).toBeNull());
+
+      sending = "It carries on.";
+      await cancel();
+      const asked = await screen.findByRole("dialog", { name: /^Discard/ });
+      expect(within(asked).getByText("It carries on.")).toBeInTheDocument();
+      expect(within(asked).queryByText(idle)).toBeNull();
+    },
+  );
 });
 
 describe("repeat closes", () => {

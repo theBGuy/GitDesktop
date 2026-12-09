@@ -169,6 +169,89 @@ describe("the four close routes", () => {
   });
 });
 
+describe("while its own create runs", () => {
+  // Control: drop the dialog's `sendingBody`; the second prompt keeps the plain line.
+  it("the prompt says it still starts, and the plain line before", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ghDiscussionCreate).mockReturnValue(new Promise(() => undefined));
+    mount();
+    const lost = "What you've entered here will be lost.";
+    const ask = async () => {
+      act(() => titleBox().focus());
+      await user.keyboard("{Escape}");
+      const prompt = await screen.findByRole("dialog", {
+        name: "Discard this draft?",
+      });
+      const text = prompt.textContent ?? "";
+      await user.click(
+        within(prompt).getByRole("button", { name: "Keep editing" }),
+      );
+      await waitFor(() => expect(promptDialog()).toBeNull());
+      return text;
+    };
+    await user.type(titleBox(), "Roadmap thoughts");
+    const idle = await ask();
+    expect(idle).toContain(lost);
+    expect(idle).not.toContain("already being created");
+    const start = within(dialog() as HTMLElement).getByRole("button", {
+      name: "Start discussion",
+      hidden: true,
+    });
+    const category = within(dialog() as HTMLElement).getByRole("combobox", {
+      name: "Category",
+      hidden: true,
+    });
+    await waitFor(() => expect(category).toHaveTextContent("General"));
+    await user.click(start);
+    await waitFor(() => expect(ghDiscussionCreate).toHaveBeenCalledTimes(1));
+    const sending = await ask();
+    expect(sending).toContain(
+      "It's already being created and will be created anyway. If that fails, this draft won't come back.",
+    );
+    expect(sending).not.toContain(lost);
+  });
+});
+
+describe("a Discard draft during its create", () => {
+  // Control: skip the dialog's seed reset; first failure: the title reads
+  // "Roadmap thoughts".
+  it("stays discarded when the create fails", async () => {
+    const user = userEvent.setup();
+    let reject: (e: unknown) => void = () => undefined;
+    vi.mocked(ghDiscussionCreate).mockReturnValue(
+      new Promise((_res, rej) => {
+        reject = rej;
+      }),
+    );
+    mount();
+    await user.type(titleBox(), "Roadmap thoughts");
+    const category = within(dialog() as HTMLElement).getByRole("combobox", {
+      name: "Category",
+      hidden: true,
+    });
+    await waitFor(() => expect(category).toHaveTextContent("General"));
+    await user.click(
+      within(dialog() as HTMLElement).getByRole("button", {
+        name: "Start discussion",
+        hidden: true,
+      }),
+    );
+    await waitFor(() => expect(ghDiscussionCreate).toHaveBeenCalledTimes(1));
+    act(() => titleBox().focus());
+    await user.keyboard("{Escape}");
+    await user.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard this draft?" }),
+      ).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    await act(async () => reject(new Error("boom")));
+    await user.click(screen.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(titleBox().value).toBe("");
+  });
+});
+
 describe("what counts as changed", () => {
   it("whitespace-only typing closes without asking", async () => {
     const user = userEvent.setup();

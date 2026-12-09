@@ -1,4 +1,5 @@
 import { MagnifyingGlassIcon } from "@phosphor-icons/react";
+import { useSelector } from "@tanstack/react-store";
 import { type ReactNode, useState } from "react";
 import { usePanelActive } from "@/components/panel-portal";
 import { Button } from "@/components/ui/button";
@@ -155,6 +156,8 @@ function CandidateRow({
 }
 
 const DRAFT_DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
+const DRAFT_CREATING_DISCARD_BODY =
+  "It's already being created and will be created anyway. If that fails, this draft won't come back.";
 
 /** The draft dialog's single-flight hold, in the board's own "Finishing…" register
  *  so the footer and the toolbar's write indicator behind it name the same wait. */
@@ -463,6 +466,9 @@ export function NewDraftDialog({
     // drives the submit button's spinner.
     onSubmit: ({ value }) => onCreate(value.title.trim(), value.body),
   });
+  // The text holds only while THIS form's own create sends: `pending` also covers
+  // a write closed over, which must not lock a reopened dialog's fresh draft.
+  const submitting = useSelector(form.store, (s) => s.isSubmitting);
   // Held rather than hidden, and explained where the user is looking. The reason is
   // the board's own "Finishing…" register, so the footer and the toolbar's write
   // indicator behind the dialog describe the same wait. The submit chord's hint
@@ -484,6 +490,8 @@ export function NewDraftDialog({
         body: form.state.values.body,
       }),
     prompt: DRAFT_DISCARD_PROMPT,
+    sendingBody: () =>
+      form.state.isSubmitting ? DRAFT_CREATING_DISCARD_BODY : null,
     onOpenChange,
   });
   // keepDefaultValues: otherwise the per-render options sync clobbers the reset
@@ -546,7 +554,7 @@ export function NewDraftDialog({
                 <field.TextField
                   label="Title"
                   placeholder="Name the note"
-                  readOnly={pending}
+                  readOnly={submitting}
                 />
               )}
             </form.AppField>
@@ -556,7 +564,7 @@ export function NewDraftDialog({
                   label="Notes"
                   placeholder={NOTES_PLACEHOLDER[noun]}
                   rows={8}
-                  readOnly={pending}
+                  readOnly={submitting}
                   longForm
                   expand={expand.editor}
                 />

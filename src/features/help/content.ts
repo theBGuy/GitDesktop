@@ -2183,7 +2183,8 @@ doesn't ask while the dialog's own create is still sending, in the dialogs that 
 pull request, merge request, local pull request, issue or Jira issue (the Jira issue
 dialog does ask if the repository's Jira link changed while it was sending), or while an
 issue's, pull request's or merge request's **Edit** dialog (not a local one's) is still
-saving; its text is read-only meanwhile. If a create or save fails after the dialog closed
+saving; its text is read-only meanwhile. Where closing asks during the dialog's own send,
+the prompt says the send carries on. If a create or save fails after the dialog closed
 without asking, your draft comes back to retry when you next open the dialog you started
 it in within the same repository. That holds in those create dialogs (for a Jira issue,
 while the repository is still linked to the same Jira site and project), when creating a

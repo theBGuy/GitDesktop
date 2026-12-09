@@ -111,6 +111,14 @@ import { useGenerateReleaseNotes } from "./useGenerateReleaseNotes";
 import { findPreviousTag, isNewTagName, validateTagName } from "./version";
 
 const DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
+/** The prompt's body while this draft's own create runs, worded like the button
+ *  that sent it: a discard can't stop it, and a failure leaves the next open fresh. */
+const SENDING_DISCARD_BODY: Record<"draft" | "publish", string> = {
+  draft:
+    "It's already being saved and will be saved anyway. If that fails, this draft won't come back.",
+  publish:
+    "It's already being published and will be published anyway. If that fails, this draft won't come back.",
+};
 
 const RELEASE_DEFAULTS = {
   tag: "",
@@ -341,6 +349,9 @@ export function CreateReleaseDialog({
   // Set by a confirmed discard, spent by the next seed: that seed resets the
   // form whatever keep arm is armed by then.
   const discardedRef = useRef(false);
+  // Whether the running create saves a draft or publishes: the toggle stays
+  // live while it runs.
+  const sentDraftRef = useRef(false);
 
   const form = useAppForm({
     defaultValues: RELEASE_DEFAULTS,
@@ -350,6 +361,7 @@ export function CreateReleaseDialog({
       if (!tag || refuseWhileOffline()) return;
       const hasTarget = !initialTag && isNewTagName(tag, tagNames);
       const run = createHold.begin();
+      sentDraftRef.current = value.draft;
       // Set once the release exists: a throw after it is no failed create.
       let created = false;
       try {
@@ -427,6 +439,10 @@ export function CreateReleaseDialog({
         notes: form.state.values.notes,
       }),
     prompt: DISCARD_PROMPT,
+    sendingBody: () =>
+      createHold.isRunning()
+        ? SENDING_DISCARD_BODY[sentDraftRef.current ? "draft" : "publish"]
+        : null,
     onOpenChange,
     onDiscard: () => {
       discardedRef.current = true;

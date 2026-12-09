@@ -406,6 +406,25 @@ describe("a kept draft", () => {
     await pressEscape(user);
     await screen.findByRole("dialog", { name: "Discard this draft?" });
   });
+
+  // Control: drop the dialog's `sendingBody`; the prompt keeps the plain line.
+  it("says its create still runs when it asks after a relink", async () => {
+    const user = userEvent.setup();
+    mount();
+    await submitPending(user, "Filed once");
+    hostState.link = { ...LINK, projectKey: "OTHER", projectName: "Other" };
+    act(() => control.rerender());
+    await pressEscape(user);
+    const prompt = await screen.findByRole("dialog", {
+      name: "Discard this draft?",
+    });
+    expect(prompt).toHaveTextContent(
+      "It's already being created and will be created anyway. If that fails, this draft won't come back.",
+    );
+    expect(prompt).not.toHaveTextContent(
+      "What you've entered here will be lost.",
+    );
+  });
 });
 
 describe("Discard draft during a generation", () => {

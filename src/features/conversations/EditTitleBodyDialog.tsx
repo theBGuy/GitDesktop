@@ -178,6 +178,10 @@ const EDIT_DISCARD_FALLBACK: DiscardPrompt = {
   kind: "changes",
   body: "The title and description stay as they were.",
 };
+/** The prompt's body while this form's own save runs, which a close can't
+ *  stop. Silent on a failure: a keyed draft can come back on a later open. */
+const SAVING_DISCARD_BODY =
+  "Your changes are already being saved and will be saved anyway.";
 
 /** Whether the shown session's item has a running save, and whether that save
  *  is the shown session's own. */
@@ -767,6 +771,7 @@ export const EditTitleBodyDialog = withForm({
         discardNoun === undefined
           ? EDIT_DISCARD_FALLBACK
           : EDIT_DISCARD_PROMPTS[discardNoun],
+      sendingBody: () => (form.state.isSubmitting ? SAVING_DISCARD_BODY : null),
       onOpenChange,
     });
     // Context-sensitive reuse of the `generate-commit-message` binding while

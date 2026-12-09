@@ -26,6 +26,9 @@ export interface DiscardGuardOptions {
    *  guard adds no keep logic of its own. */
   isDirty: () => boolean;
   prompt: DiscardPrompt;
+  /** Read at ask time: while the host's own send runs (which a discard can't stop),
+   *  the body that says so, replacing the prompt's own; otherwise null. */
+  sendingBody?: () => string | null;
   /** The host's own open handler; the guard calls it for opens, app-made closes, clean closes,
    *  and a confirmed discard (then with `(false)` and no details, right after `onDiscard`). */
   onOpenChange: (
@@ -227,8 +230,9 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
   const ask = () => {
     const live = useConfirm.getState().request;
     if (mine.current !== null && live === mine.current) return;
-    const { prompt } = latest.current;
+    const { prompt, sendingBody } = latest.current;
     const copy = COPY[prompt.kind];
+    const sending = sendingBody?.() ?? null;
     const asked = session.current;
     const focused = document.activeElement;
     const returnTo =
@@ -237,7 +241,7 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
         : null;
     const answer = useConfirm.getState().ask({
       title: copy.title,
-      body: prompt.kind === "changes" ? prompt.body : copy.body,
+      body: sending ?? (prompt.kind === "changes" ? prompt.body : copy.body),
       confirmLabel: copy.confirmLabel,
       confirmVariant: "destructive",
       cancelLabel: "Keep editing",

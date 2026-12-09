@@ -360,9 +360,10 @@ describe("under the prompt", () => {
     expect(ask).not.toHaveBeenCalled();
   });
 
-  // Control: restore `!createHold.isRunning() &&` in isDirty; first failure:
-  // no prompt is shown.
-  it("a close during its create asks; Discard closes and the create still lands", async () => {
+  // Controls: restore `!createHold.isRunning() &&` in isDirty; first failure:
+  // no prompt is shown. Drop the dialog's `sendingBody`; first failure: the
+  // in-flight body is missing.
+  it("a close during its create asks, saying the create carries on; Discard closes and the create still lands", async () => {
     const user = userEvent.setup();
     const create = deferred();
     vi.mocked(createLocalIssue).mockReturnValueOnce(create.promise);
@@ -378,6 +379,14 @@ describe("under the prompt", () => {
     const prompt = await screen.findByRole("dialog", {
       name: "Discard this draft?",
     });
+    expect(
+      within(prompt).getByText(
+        "It's already being created and will be created anyway. If that fails, this draft won't come back.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(prompt).queryByText("What you've entered here will be lost."),
+    ).toBeNull();
     expect(dialog()).not.toBeNull();
     await user.click(
       within(prompt).getByRole("button", { name: "Discard draft" }),

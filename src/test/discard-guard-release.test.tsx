@@ -290,9 +290,59 @@ describe("its own create", () => {
     expect(notes).toHaveValue("Notes");
   });
 
-  // Control: restore `!createHold.isRunning() &&` in isDirty; first failure:
-  // no prompt is shown.
-  it("a close during it asks; Keep editing keeps the draft", async () => {
+  // Controls: restore `!createHold.isRunning() &&` in isDirty; first failure:
+  // no prompt is shown. Drop the dialog's `sendingBody`; first failure: the
+  // in-flight body is missing.
+  it.each([
+    [
+      "Publish release",
+      false,
+      "It's already being published and will be published anyway. If that fails, this draft won't come back.",
+    ],
+    [
+      "Save draft",
+      true,
+      "It's already being saved and will be saved anyway. If that fails, this draft won't come back.",
+    ],
+  ] as const)(
+    "%s: a close during it asks, saying it carries on; Keep editing keeps the draft",
+    async (_, asDraft, body) => {
+      vi.mocked(forgeReleaseCreate).mockReturnValueOnce(
+        new Promise(() => undefined),
+      );
+      const user = userEvent.setup();
+      mount();
+      await user.type(titleBox(), "First stable");
+      if (asDraft)
+        await user.click(
+          within(dialog() as HTMLElement).getByRole("checkbox", {
+            name: "Save as draft",
+            hidden: true,
+          }),
+        );
+      const submit = (dialog() as HTMLElement).querySelector<HTMLButtonElement>(
+        'button[type="submit"]',
+      );
+      if (submit === null) throw new Error("no submit");
+      await user.click(submit);
+      await waitFor(() => expect(forgeReleaseCreate).toHaveBeenCalled());
+      await pressEscape(user);
+      const prompt = await screen.findByRole("dialog", {
+        name: "Discard this draft?",
+      });
+      expect(within(prompt).getByText(body)).toBeInTheDocument();
+      await user.click(
+        within(prompt).getByRole("button", { name: "Keep editing" }),
+      );
+      await waitFor(() => expect(promptDialog()).toBeNull());
+      expect(dialog()).not.toBeNull();
+      expect(titleBox().value).toBe("First stable");
+    },
+  );
+
+  // Control: read the toggle's live value in place of `sentDraftRef.current`;
+  // first failure: the body says "saved".
+  it("words the body by the toggle the create was sent with", async () => {
     vi.mocked(forgeReleaseCreate).mockReturnValueOnce(
       new Promise(() => undefined),
     );
@@ -305,16 +355,18 @@ describe("its own create", () => {
     if (submit === null) throw new Error("no submit");
     await user.click(submit);
     await waitFor(() => expect(forgeReleaseCreate).toHaveBeenCalled());
+    const toggle = within(dialog() as HTMLElement).getByRole("checkbox", {
+      name: "Save as draft",
+      hidden: true,
+    });
+    await user.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
     await pressEscape(user);
     const prompt = await screen.findByRole("dialog", {
       name: "Discard this draft?",
     });
-    await user.click(
-      within(prompt).getByRole("button", { name: "Keep editing" }),
-    );
-    await waitFor(() => expect(promptDialog()).toBeNull());
-    expect(dialog()).not.toBeNull();
-    expect(titleBox().value).toBe("First stable");
+    expect(prompt).toHaveTextContent("already being published");
+    expect(prompt).not.toHaveTextContent("already being saved");
   });
 
   // A create on a deferred, submitted with "First stable" typed; returns its

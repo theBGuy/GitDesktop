@@ -16,8 +16,9 @@ import { toastError, toastErrorWithNote } from "@/lib/toast";
 
 export type Settings = Awaited<ReturnType<typeof loadSettings>>;
 
-/** Why a create dialog's Generate holds while its own create is in flight: the
- *  draft has already been sent, and the settle closes the dialog holding it. */
+/** Why a create dialog's controls that would revise the draft being sent
+ *  (Generate, the reviewer notes' Clear) hold while its own create is in flight:
+ *  the draft has already been sent, and the settle closes the dialog holding it. */
 export const CREATE_PENDING_GENERATE_REASON = "Wait for the create to finish";
 
 export interface AiStreamRequest {
@@ -153,11 +154,12 @@ export interface FinishAndSurfaceOpts {
 }
 
 /**
- * Closing a generator dialog never cancels its run — this decides where the
- * result lands instead. A run settling while the dialog is CLOSED latches
- * skip-seed (the reopen keeps the whole draft rather than resetting it) and, on
- * success, toasts with a "View" reopen; one settling while the dialog is OPEN is
- * already visible in place, so it latches nothing.
+ * Closing a generator dialog never cancels its run, except a confirmed discard
+ * through `discard()` — this decides where the result lands instead. A run
+ * settling while the dialog is CLOSED latches skip-seed (the reopen keeps the
+ * whole draft rather than resetting it) and, on success, toasts with a "View"
+ * reopen; one settling while the dialog is OPEN is already visible in place, so
+ * it latches nothing.
  *
  * The latch is a ref, so it survives an `<Activity>` tab hide (which tears down
  * effects but keeps refs) and dies with a true unmount, where nothing is left to
@@ -204,15 +206,15 @@ export function useFinishAndSurface(
   noteRunSettled: (ok: boolean) => void;
   /** Seed-guard predicate: true ⇒ the caller's seedOnOpen must return without
    *  reseeding. A live run justifies the skip only while it still belongs here —
-   *  one discarded by an identity switch does not; failing that, a settled-unseen
-   *  latch does. Either way the FIRST open releases it: this repo's shows the
-   *  draft, a foreign repo's destroys latch and toast along with the form its
-   *  seed is about to reset. */
+   *  one discarded by an identity switch or `discard` does not; failing that, a
+   *  settled-unseen latch does. Either way the FIRST open releases it: this
+   *  repo's shows the draft, a foreign repo's destroys latch and toast along with
+   *  the form its seed is about to reset. */
   shouldSkipSeed: (generating: boolean) => boolean;
   /** Discard the latch whatever it is stamped with, reporting whether one was
    *  there. `shouldSkipSeed` is the identity-CHECKED consumer; this is the drain
-   *  for a caller that means to throw the waiting draft away — an identity axis
-   *  that moved on, or an explicit draft request that outranks it. */
+   *  for a caller that means to throw the waiting draft away — a draft request
+   *  that outranks it, or the first seed after a confirmed discard. */
   consumeSkipSeed: () => boolean;
   /** The caller threw the draft away (a confirmed discard, an identity axis that
    *  moved on with a run live): abort the live run, swallow its settle (no latch,
