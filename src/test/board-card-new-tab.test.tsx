@@ -280,6 +280,9 @@ function expectNoNavigation() {
 }
 
 beforeEach(() => {
+  useUiStore.setState({
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   vi.useFakeTimers();
   pending = [];
   keeps = [];

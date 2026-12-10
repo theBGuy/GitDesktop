@@ -5836,12 +5836,10 @@ export const CHECKS = [
     appliesTo: (file) => file.endsWith(".tsx") && notVendoredUi(file),
     scan: onlyWhen(FORM_HOST_RE, chordIgnoresSubmit),
     allowlist: [
-      // The shared title+description EDIT dialog: an edit re-saves the same
-      // entity rather than creating a second one, so by owner decision its
-      // Generate (in each host's `bodyActions`, mirrored by the chord through
-      // `generateDisabled`) stays live during the save. A host holds it only
-      // while that save is uploading images, whose partial outcome re-seeds
-      // the description.
+      // The shared title+description EDIT dialog holds its chord (and each
+      // host its Generate) on `useOwnEditSaveRunning`, which spans the save
+      // ledger's whole own save; form-core's flag covers only the validating
+      // submit there, and this scan reads that flag by name alone.
       "src/features/conversations/EditTitleBodyDialog.tsx",
     ],
     message:
@@ -5927,12 +5925,10 @@ export const CHECKS = [
       return [lineOf(source, form.index)];
     },
     allowlist: [
-      // The per-(repo, head) lane store refuses a second create at fire time,
-      // and no form reset can clear it.
-      "src/features/pulls/CreatePrDialog.tsx",
       // Holds on the pending-publish cache read, not on the form's flag.
       "src/features/repository/PublishDialog.tsx",
-      // Its seed and its hold read the create mutation's `isPending`.
+      // Its seed reads a mount-local ref naming the draft generation its own
+      // create sends, and its hold the create mutation's `isPending`.
       "src/features/issues/CreateJiraIssueDialog.tsx",
       // Holds on its host's `pending` prop.
       "src/features/projects/ProjectStatusStrip.tsx",
@@ -6286,7 +6282,7 @@ export const CHECKS = [
       "src/lib/repo-data-migration.ts",
     ],
     message:
-      "re-read a store through reloadToleratingEmptyStore (src/lib/plugin-store.ts) — a bare `store.reload()` wrapped in a catch-everything treats an unreadable file exactly like an absent one, so the read-modify-write proceeds and saves this process's cache over whatever was on disk; a caller that genuinely must swallow every failure (a POST-write cache refresh, which has no pending write to protect — see review-notes' writeBranch) wraps the helper in its own try/catch rather than calling reload directly, and a non-store `.reload()` this pattern cannot tell apart takes an allowlist entry with rationale",
+      "re-read a store through reloadToleratingEmptyStore (src/lib/plugin-store.ts) — a bare `store.reload()` wrapped in a catch-everything treats an unreadable file exactly like an absent one, so the read-modify-write proceeds and saves this process's cache over whatever was on disk; a caller that genuinely must swallow every failure (a POST-write cache refresh, which has no pending write to protect) wraps the helper in its own try/catch rather than calling reload directly, and a non-store `.reload()` this pattern cannot tell apart takes an allowlist entry with rationale",
   },
   {
     name: "inline-repo-identity-query",
@@ -6451,6 +6447,50 @@ export const CHECKS = [
     expectScanned: { atLeast: 500, hint: "every .ts/.tsx under src/" },
     message:
       "MCP keychain writes stay behind the settings Save, so a Discard can take back every MCP server edit, secrets included. Target model, holding for all three files since none is allowlisted: a keychain write reaches Rust only through src/lib/git/api/mcp.ts's two pinned definitions (MCP_SECRET_API: setMcpSecret and deleteMcpSecret, each its whole statement); those are called only from src/features/settings/mcp/flush-mcp-secrets.ts's two pinned functions (MCP_FLUSH_MODULE: the API import, the queue binding and the two exported functions, each its whole statement); that module is reachable only through SettingsScreen's one pinned import; and its functions (flushMcpSecretSets, flushMcpSecretDeletes) run only as the two pinned statements, directly inside the Save handler's body (MCP_FLUSH_CALLER: the `onSubmit: async (…) => {…}` entry of SettingsScreen's one `useAppForm({…})` call). A draft surface stages its values in the settings screen's buffer instead. Every token is matched on raw source, comments and strings included: the four names, any mcp_secret-family word (word-level, so command names and every other spelling alike) but the read-only ones (MCP_SECRET_READ_ONLY), and the module stem `flush-mcp-secrets` in any form (an import, `export * from`, `import()`, `require`). A pin's tokens and punctuation are exact; where the pin has a space the source may have any whitespace, line breaks included, or none (at least one between two name characters). Each pin is accepted once: the definitions, the flush module's code and the import at a code position anywhere in their file (a comment inside breaks the match), each Save statement on the masked source holding nothing but code, after `;` `{` or `}`, with only block braces (try, finally, else, do, catch, if/for/while/switch/catch heads, bare blocks after `;` `{` or a block's `}`) between it and the Save body's own brace. Line 1 fails when a pin has no accepted match (or a Save statement more than one), when the Save body can't be found (not exactly one `useAppForm(` call with an object-literal first argument, a `useAppForm<…>` type-argument list the walk can't read, any computed key, a spread after onSubmit, not exactly one entry named onSubmit in any spelling, a duplicate onSubmit key included, or that entry not `onSubmit: async (…)[: T] => {…}`), or when ts-mask can't lex a pinned file: re-point the pins in the same change. Threat model: these scans target accidental use, not deliberate evasion, so spellings only an evader would write are named under Not seen rather than chased. Not seen: names or commands assembled at runtime through the @/lib/git/api barrel (`api[\"set\" + name]`, a template-built command, `Object.values(api)`); unicode- or hex-escaped spellings of a name or command; what fires onSubmit (`form.handleSubmit()` from a non-Save path: the guard pins where the flush sits, not what triggers it); the exempt statements' reachability and argument provenance (after `return`, under `if (false)`); an import whose specifier is computed rather than a literal naming the flush module (a glob, a concatenated stem, or the module importing itself through `import.meta.url`); the cold-start store helpers (`coldStartSetSecret(\"mcp-server/…\")`, test mode only: an `mcp-server/` token would false-close src/lib/settings/mcp.ts and src/lib/settings/api.ts); `createCallQueue`'s own body in src/features/settings/mcp/secret-ops.ts, which names no guarded token (its tests cover its ordering), and the module the flush file imports it from; a keychain-writing Rust command whose name lacks mcp_secret; and eval, `new Function` and prototype pollution. Fails closed (false positives; re-point the pins in the same change): a comment naming a token; a comment inside any pinned statement; any other mention of a token, a same-named local (a useState setter named setMcpSecret), a string or a type position included (the remedy is a rename); any edit to the flush module's pinned code (re-point MCP_FLUSH_MODULE); a Save written any other way (a method, a concise body, extracted to a const, wrapped in useCallback); a computed key or a later spread in the form options, or an entry there the classifier can't read (an escaped key, a depth-1 comma inside type arguments); a reworded pinned statement, or one the formatter rewraps with added punctuation (a trailing comma, parentheses); and a flush statement nested in a closure, in a case or label block, or behind a prefix (`void`, `=>`, a brace-less `if`)",
+  },
+  {
+    name: "rendered-repo-switch",
+    // Tab-panel code detects a repository switch by the store's visit, never by
+    // the path it renders, except the allowlisted recorded exceptions
+    // (InsightsBoard's error memory, SessionActivation's submit guard): a panel
+    // hidden under <Activity> renders no away-and-back. Chrome outside every
+    // tab panel renders each switch.
+    appliesTo: (file) =>
+      file.startsWith("src/features/") || file.startsWith("src/lib/"),
+    scan: perFile(
+      /\buseState\s*(?:<[^<>]*>)?\s*\(\s*(?:\(\s*\)\s*=>\s*)?repoPath\s*,?\s*\)|(?<![-\w])key\s*=\s*\{\s*repoPath\s*\}(?=\s|\/?>)/g,
+    ),
+    allowlist: [
+      // The repository settings dialog and its sections, which the header
+      // menu opens outside every tab panel.
+      "src/features/repo-settings/BitbucketGeneralSection.tsx",
+      "src/features/repo-settings/FundingSection.tsx",
+      "src/features/repo-settings/GeneralSettingsSection.tsx",
+      "src/features/repo-settings/GitLabGeneralSection.tsx",
+      "src/features/repo-settings/PagesSection.tsx",
+      "src/features/repo-settings/RepoSettingsDialog.tsx",
+      "src/features/repo-settings/SecuritySection.tsx",
+      // Header chrome: the branch menu and the sync controls.
+      "src/features/repository/BranchSwitcher.tsx",
+      "src/features/repository/SyncControls.tsx",
+      // A dialog the header menu opens, outside every tab panel.
+      "src/features/repository/SubmodulesDialog.tsx",
+      // StatusLogSync sits in the view body outside every tab panel. A row
+      // skips the whole file, so the Actions RunSlots key here is unguarded.
+      "src/features/repository/RepositoryView.tsx",
+      // `retryRepo` picks which repositories' card errors are kept, a memory
+      // keyed by repository that stays valid across visits.
+      "src/features/repository/insights/InsightsBoard.tsx",
+      // Guards a submit into another repository, which a return to the same
+      // one cannot cause; a visit compare would wipe a typed draft.
+      "src/features/sessions/SessionActivation.tsx",
+    ],
+    expectScanned: {
+      atLeast: 500,
+      hint: "every .ts/.tsx under src/features and src/lib",
+    },
+    message:
+      "a panel detects a repository switch through useRepoVisitKey / useRepoVisitReset (src/lib/stores/repo-visit.ts), never a useState holding repoPath or a bare key={repoPath}: a panel hidden under <Activity> never renders an away-and-back, so a compare against the rendered path misses it and the earlier visit's dialogs, menus and selections survive into the next. Key a remount on useRepoVisitKey(repoPath) and clear per-visit state with useRepoVisitReset(repoPath, reset); chrome outside every tab panel (which renders each switch) or a recorded exception (InsightsBoard's error memory, SessionActivation's submit guard) takes an allowlist entry with its reason. Not seen: a key built in a template (key={`x:${repoPath}`}), a holder of another name (useState(repo), useState(path)), an object holder (useState({ repoPath })), a useRef holder (useRef(repoPath), also the settle-time ref idiom), a type argument holding angle brackets, an initializer with a block body, an initializer or key expression around repoPath (useState(repoPath ?? fallback), key={repoPath ?? fallback}, useState((repoPath))), the tab-panel files on the file-level allowlist (RepositoryView.tsx, whose RunSlots key goes unguarded; InsightsBoard.tsx; SessionActivation.tsx), and files outside src/features and src/lib",
   },
 ];
 

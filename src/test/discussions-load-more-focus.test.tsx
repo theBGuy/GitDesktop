@@ -105,6 +105,9 @@ function growable() {
 }
 
 beforeEach(() => {
+  useUiStore.setState({
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(forgeStatus).mockResolvedValue(READY);
   vi.mocked(ghDiscussionCategories).mockResolvedValue({

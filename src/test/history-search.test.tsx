@@ -135,6 +135,9 @@ afterAll(() => {
 });
 
 beforeEach(() => {
+  useUiStore.setState({
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   vi.clearAllMocks();
   vi.mocked(loadSettings).mockImplementation(async () =>
     structuredClone(DEFAULT_SETTINGS),

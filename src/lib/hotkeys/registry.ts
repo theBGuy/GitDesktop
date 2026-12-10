@@ -1571,6 +1571,14 @@ export const ACTIONS = [
     // bind a key.
     defaultBinding: null,
   },
+  {
+    id: "toggle-editor-expand",
+    label: "Expand or collapse the description editor",
+    category: "Navigation",
+    // Answered only by a dialog hosting a long-form description editor
+    // (useExpandableEditor), from its DialogContent keydown.
+    defaultBinding: "mod+shift+e",
+  },
 ] as const satisfies readonly ActionDef[];
 
 export type ActionId = (typeof ACTIONS)[number]["id"];

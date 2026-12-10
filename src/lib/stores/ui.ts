@@ -1,10 +1,13 @@
 import { create } from "zustand";
+import type { IssueStateFilter } from "@/lib/git/api/issues";
 import { normPath } from "@/lib/git/path";
 import type { CommitAuthor, RemoteLens, RepoInfo } from "@/lib/git/types";
 import { isMac, isWindows } from "@/lib/hotkeys/binding";
 import type { PrSection } from "@/lib/pulls/pr-section";
+import type { PrListTab } from "@/lib/remote-state-filter";
 import {
   type DepartureCell,
+  onRepoTabsChange,
   planRetarget,
   type RetargetPlan,
   tabForPath,
@@ -46,10 +49,14 @@ import {
 import { holdNavigation } from "@/lib/stores/navigator-hold";
 import {
   capturePlace,
+  EMPTY_REPOINTED_PLACES,
   placeLandingTab,
   placePatch,
   placeSelectionPatch,
+  type RepointedPlaces,
   type RepoPlace,
+  repointedPlaceFor,
+  repointedPlacesAfter,
   saveRepoPlace,
   takeRepoPlace,
 } from "@/lib/stores/repo-place";
@@ -219,6 +226,191 @@ const DEFAULT_FINDINGS_LIMITS: FindingsLimits = {
   bitbucket: 100,
 };
 
+/** The Changes list's kind chips. */
+export type ChangesFilterKind =
+  | "included"
+  | "excluded"
+  | "new"
+  | "modified"
+  | "deleted";
+
+/** Which bucket the agent session list shows. */
+export type SessionListTab = "active" | "kept" | "archived";
+
+/** The Actions run filters' branch: "This branch" follows HEAD; a branch picked by name
+ *  stays put. */
+export type RunBranchFacet = { current: true } | { name: string };
+
+/** The Actions tab's server-side run filters. */
+export interface RunFacets {
+  workflow?: { id: number; name: string };
+  event?: string;
+  status?: string;
+  branch?: RunBranchFacet;
+  actor?: { name: string; id: string };
+}
+
+/** The repository view's list filters. Part of a tab's place (repo-place.ts), so each
+ *  repository tab keeps its own; a Back/Forward entry carries none of them, though a
+ *  Back or Forward that re-points the tab back restores them from the tab's
+ *  `repointedPlaces`. A list value holds each item once, in the order it was picked. */
+export interface ListFilters {
+  prState: PrListTab;
+  prSearch: string;
+  prArchived: boolean;
+  prAuthors: readonly string[];
+  prLabels: readonly string[];
+  prLimit: number;
+  issueState: IssueStateFilter;
+  issueSearch: string;
+  issueArchived: boolean;
+  issueAuthors: readonly string[];
+  issueLabels: readonly string[];
+  issueLimit: number;
+  actionsSearch: string;
+  actionsFacets: RunFacets;
+  discussionsSearch: string;
+  discussionsCategory: string | null;
+  discussionsLimit: number;
+  historySearch: string;
+  historySearchAll: boolean;
+  changesSearch: string;
+  changesKinds: readonly ChangesFilterKind[];
+  tagsSearch: string;
+  findingsSearch: string;
+  todosSearch: string;
+  /** The markers turned off, so the default (every marker on) is empty. */
+  todoMarkersOff: readonly string[];
+  projectsArchived: boolean;
+  sessionsTab: SessionListTab;
+  sessionsSearch: string;
+  depsSearch: string;
+  depsDirectOnly: boolean;
+  insightsAllTime: boolean;
+}
+
+/** Every key but `prState`, which only the actions `setPrListState` and `settlePrAlign`
+ *  move; a repository change and a place restore replace the whole object, `prState`
+ *  included. */
+export type ListFilterKey = Exclude<keyof ListFilters, "prState">;
+/** The keys holding a list of picks. */
+type ListFilterValuesKey = {
+  [K in keyof ListFilters]: ListFilters[K] extends readonly unknown[]
+    ? K
+    : never;
+}[keyof ListFilters];
+/** The on/off keys. */
+type ListFilterFlagKey = {
+  [K in keyof ListFilters]: ListFilters[K] extends boolean ? K : never;
+}[keyof ListFilters];
+/** A patch of several keys; `prState` is refused. */
+type ListFiltersPatch = Partial<Pick<ListFilters, ListFilterKey>> & {
+  prState?: never;
+};
+
+/** Depths are one page per list — matches the shared LoadMoreRow PAGE_SIZE. */
+export const DEFAULT_LIST_FILTERS: ListFilters = {
+  prState: "open",
+  prSearch: "",
+  prArchived: false,
+  prAuthors: [],
+  prLabels: [],
+  prLimit: 100,
+  issueState: "open",
+  issueSearch: "",
+  issueArchived: false,
+  issueAuthors: [],
+  issueLabels: [],
+  issueLimit: 100,
+  actionsSearch: "",
+  actionsFacets: Object.freeze({}),
+  discussionsSearch: "",
+  discussionsCategory: null,
+  discussionsLimit: 100,
+  historySearch: "",
+  historySearchAll: false,
+  changesSearch: "",
+  changesKinds: [],
+  tagsSearch: "",
+  findingsSearch: "",
+  todosSearch: "",
+  todoMarkersOff: [],
+  projectsArchived: false,
+  sessionsTab: "active",
+  sessionsSearch: "",
+  depsSearch: "",
+  depsDirectOnly: false,
+  insightsAllTime: false,
+};
+
+/** A sidebar tab that has a list scroller: every RepoTab but "projects". */
+export type ListScrollKey = Exclude<RepoTab, "projects">;
+/** scrollTop of each sidebar list the open tab has shown; an absent key means no stored offset. */
+export type ListScroll = Readonly<Partial<Record<ListScrollKey, number>>>;
+export const DEFAULT_LIST_SCROLL: ListScroll = Object.freeze({});
+
+const isPlainObject = (v: object): boolean => {
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+
+/** Equal by content: arrays by index, plain objects (prototype `Object.prototype` or
+ *  null) by their enumerable own keys (`Object.keys`, order ignored), each member
+ *  compared the same way, anything else by `Object.is`. An object value's nested members
+ *  are rebuilt on every pick, so a reference compare would read a re-pick as a change. */
+function sameListValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((v, i) => sameListValue(v, b[i]))
+    );
+  }
+  if (
+    typeof a !== "object" ||
+    typeof b !== "object" ||
+    a === null ||
+    b === null ||
+    !isPlainObject(a) ||
+    !isPlainObject(b)
+  ) {
+    return false;
+  }
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  return (
+    ka.length === kb.length &&
+    ka.every(
+      (k) =>
+        Object.hasOwn(b, k) &&
+        sameListValue(
+          (a as Record<string, unknown>)[k],
+          (b as Record<string, unknown>)[k],
+        ),
+    )
+  );
+}
+
+/** `live` with `patch` applied, list values deduped. `live` itself when nothing would
+ *  change, and every key the patch leaves equal keeps its stored reference. */
+function mergeListFilters(
+  live: ListFilters,
+  patch: Partial<ListFilters>,
+): ListFilters {
+  const changed: Record<string, unknown> = {};
+  let any = false;
+  for (const [key, raw] of Object.entries(patch)) {
+    if (raw === undefined) continue;
+    const value = Array.isArray(raw) ? [...new Set(raw)] : raw;
+    if (sameListValue(live[key as keyof ListFilters], value)) continue;
+    changed[key] = value;
+    any = true;
+  }
+  return any ? { ...live, ...(changed as Partial<ListFilters>) } : live;
+}
+
 export interface SelectedFile {
   path: string;
   staged: boolean;
@@ -270,13 +462,24 @@ const PLACE_RESET = {
   selectedRunId: null,
   selectedFinding: null,
   findingsLimits: DEFAULT_FINDINGS_LIMITS,
+  listFilters: DEFAULT_LIST_FILTERS,
+  listScroll: DEFAULT_LIST_SCROLL,
+  repointedPlaces: EMPTY_REPOINTED_PLACES,
   selectedTag: null,
   selectedTodo: null,
   selectedFile: null,
   selectedCommitHash: null,
   compareCommitHash: null,
   navHistory: EMPTY_NAV_HISTORY,
-} satisfies Pick<UiState, NavSelectionKey | "findingsLimits" | "navHistory">;
+} satisfies Pick<
+  UiState,
+  | NavSelectionKey
+  | "findingsLimits"
+  | "listFilters"
+  | "listScroll"
+  | "repointedPlaces"
+  | "navHistory"
+>;
 
 /** The part every repository change resets, tabbed or not: open dialogs,
  *  one-shots, and the commit box's mirrors of `commitDrafts`, which reload
@@ -290,6 +493,7 @@ const TRANSIENT_RESET: Partial<UiState> = {
   pendingPrSection: null,
   pendingReviewId: null,
   pendingPrAlign: false,
+  pendingCommitReveal: null,
   pendingIssueDraft: null,
   pendingCreate: null,
   repoSettingsRequest: null,
@@ -406,14 +610,19 @@ export interface UiState {
    *  state rather than reading it per render. */
   pendingReviewId: string | null;
   /** One-shot: the Pulls list should align its state tab with the opened PR's
-   *  ACTUAL state once that state is known. Raised by `openPr`, the one door every
-   *  navigation from outside the list goes through (and `selectPrWithAlign`, its
-   *  in-view twin for stack hops and body links), because that tab is panel state
-   *  no navigation can reach, and the event behind one (a review posted on a PR
-   *  that merged later) can't name the state either. Consumed by the panel once
-   *  the state lands; a list reselection clears it, so it can only ever align the
-   *  PR it opened. */
+   *  ACTUAL state once that state is known. Raised only by `openPr` and
+   *  `selectPrWithAlign`, the opens from outside the list, since the event behind
+   *  one (a review posted on a PR that merged later) can't name the state. A
+   *  restored place and a Back/Forward step leave it down: the tab is the user's.
+   *  Consumed by the panel once the state lands (`settlePrAlign`); a list
+   *  reselection clears it, so it can only ever align the PR it opened. */
   pendingPrAlign: boolean;
+  /** One-shot: the commit hash an explicit commit open (`openCommit`: Blame, or
+   *  History's own off-branch Open commit) asks the commit list to scroll to, even on
+   *  a return whose restored offset would otherwise stand. A pick in History's list, a
+   *  restored place and a Back/Forward step leave it null. Consumed by the list's
+   *  reveal (`settleCommitReveal`). */
+  pendingCommitReveal: string | null;
   /** Selected issue on the Issues tab. */
   selectedIssue: SelectedIssue | null;
   /** Selected discussion (by number) on the Discussions tab. */
@@ -447,6 +656,13 @@ export interface UiState {
   selectedFinding: SelectedFinding | null;
   /** Per-category row limits on the Findings tab; "Load more" bumps one. */
   findingsLimits: FindingsLimits;
+  /** The open repository tab's list filters. */
+  listFilters: ListFilters;
+  /** The open repository tab's sidebar list offsets, written only by `setListScroll`. */
+  listScroll: ListScroll;
+  /** The list state of the repositories this tab was re-pointed away from, part of its
+   *  place; restored only by a Back or Forward that re-points the tab back. */
+  repointedPlaces: RepointedPlaces;
   /** A one-shot request to open Repository Settings at a section, raised by
    *  another surface (the Findings tab's "Dependabot is off" card, the
    *  description-ready toast). Stamped with the {@link normPath} repo it was
@@ -530,6 +746,11 @@ export interface UiState {
    *  budget late, only while Settings' leave guard is registered (it asks about unsaved
    *  edits, or holds the move while a save is writing; see `openPr`'s hold). */
   interactionEpoch: number;
+  /** Advances by one in the set of every landing that applies the cross-repository
+   *  reset (`crossRepoReset`), and never resets. A panel that can stay mounted but
+   *  hidden across a switch compares it instead of a repoPath change it may never
+   *  render. */
+  repoVisit: number;
   /** Registered by SettingsScreen while it holds unsaved edits or a save is
    *  writing. Every navigator that can leave Settings from elsewhere consults it
    *  instead of navigating (Settings' own landings and closes are exempt; the
@@ -720,8 +941,6 @@ export interface UiState {
   selectPrWithAlign: (pr: SelectedPr) => void;
   setPendingPrSection: (section: PrSection | null) => void;
   setPendingReviewId: (reviewId: string | null) => void;
-  /** Retire the pending tab align (consumed, or overridden by an explicit tab pick). */
-  clearPendingPrAlign: () => void;
   selectIssue: (issue: SelectedIssue | null) => void;
   selectDiscussion: (discussion: { number: number } | null) => void;
   setPendingIssueDraft: (
@@ -742,6 +961,41 @@ export interface UiState {
   selectRun: (id: number | null) => void;
   selectFinding: (finding: SelectedFinding | null) => void;
   setFindingsLimits: (limits: FindingsLimits) => void;
+  // The list-filter writers. Each is stamped with the repository it was issued for and
+  // sets nothing while another one is live (a departing tab's late render or effect must
+  // not land on the arriving tab) or when nothing would change. None bumps the epoch.
+  /** One key. */
+  setListFilter: <K extends ListFilterKey>(
+    repoPath: string,
+    key: K,
+    value: ListFilters[K],
+  ) => void;
+  /** Several keys moved by one gesture, in one set. */
+  patchListFilters: (repoPath: string, patch: ListFiltersPatch) => void;
+  /** Adds (`on` true) or removes `value` in the live list; `on` omitted flips it. Built
+   *  from the live value, so several toggles in one batch all land. */
+  toggleListFilterValue: <K extends ListFilterValuesKey>(
+    repoPath: string,
+    key: K,
+    value: ListFilters[K][number],
+    on?: boolean,
+  ) => void;
+  /** Sets the negation of the live value. */
+  flipListFilter: (repoPath: string, key: ListFilterFlagKey) => void;
+  /** The user's Pulls state-tab pick: back to the first page, and any pending align
+   *  retired, in one set. */
+  setPrListState: (repoPath: string, state: PrListTab) => void;
+  /** Consumes the pending align, only while it is armed for `expect.pr` in
+   *  `expect.repoPath`. A null outcome only disarms; otherwise the state tab moves to
+   *  `tab` (back to the first page when it moves) and the archived toggle turns on for
+   *  `revealArchived`. `acted` is whether it set anything, `moved` whether the tab moved. */
+  settlePrAlign: (
+    expect: { repoPath: string; pr: SelectedPr },
+    outcome: { tab: PrListTab; revealArchived: boolean } | null,
+  ) => { acted: boolean; moved: boolean };
+  /** Stores one sidebar list's scrollTop, stamped like the list-filter writers. Never
+   *  bumps the epoch: a scroll is no request, and a bump would retire a pending open. */
+  setListScroll: (repoPath: string, key: ListScrollKey, top: number) => void;
   /** Ask whichever surface owns the Repository Settings dialog to open it at
    *  `section`, for the repo `repoPath` names. Cleared by that surface as it
    *  opens (one-shot). */
@@ -779,6 +1033,9 @@ export interface UiState {
    *  undo removed it), not because the user chose to. A prune, so it never bumps
    *  {@link UiState.interactionEpoch}: a pending amend landing must not strand. */
   clearSelectedCommit: () => void;
+  /** Consumes {@link UiState.pendingCommitReveal}, only while it still names `hash`, so
+   *  an older reveal never clears a newer open's. Never bumps the epoch. */
+  settleCommitReveal: (hash: string) => void;
   /** Move the History selection onto a rewrite's new commit after its await lands (the
    *  edit-dates continuation). A landing, not a user action, so it never bumps
    *  {@link UiState.interactionEpoch}: a late bump would retire a newer action's continuation. */
@@ -1021,6 +1278,13 @@ export const useUiStore = create<UiState>()((set, get) => {
     return get().interactionEpoch;
   };
 
+  // Every set that changes repository spreads this, never the bare reset, so the visit
+  // advances in the landing's own set whether or not a hidden panel renders it.
+  const crossRepoReset = (): Partial<UiState> => ({
+    ...CROSS_REPO_RESET,
+    repoVisit: get().repoVisit + 1,
+  });
+
   // The repo-view navigators (openRepo, openPr, openIssue, openRun, openAgentTab,
   // openRepoView) crossfade only when they change the top-level view: a
   // repo→repo swap or an in-repo landing skips the animation, since a crossfade
@@ -1111,6 +1375,17 @@ export const useUiStore = create<UiState>()((set, get) => {
     plan !== null &&
     departure !== null &&
     plan.land(departure.state.repoPath, given);
+  // A landing that re-pointed the tab (`retabAt` true) keeps the departing repository's
+  // list state in the tab's `repointedPlaces`; spread after the reset, in the landing's
+  // one set. Any other landing writes nothing here.
+  const repointedPatch = (
+    retabbed: boolean,
+    departure: Departure | null,
+    to: string,
+  ): Partial<UiState> =>
+    retabbed && departure !== null
+      ? { repointedPlaces: repointedPlacesAfter(departure.state, to) }
+      : {};
 
   // Tab places (repo-place.ts). Called only inside a landing's transition callback,
   // before its arms and set, and never when the departing and arriving paths are one
@@ -1312,11 +1587,19 @@ export const useUiStore = create<UiState>()((set, get) => {
             get().repoPath !== crossing.repoPath &&
             !oneFolder(get().repoPath, crossing.repoPath);
           // Undoing a re-point re-points the tab back; the departing place goes with
-          // its identity, so nothing is taken or saved then.
+          // its identity, so no place is taken or saved, and the list state the tab
+          // had in the arriving folder comes back from its `repointedPlaces`.
           const retabbed =
             moving && crossing.retargets === true && retabAt(departure, plan);
           const place =
             moving && !retabbed ? takePlace(crossing.repoPath) : null;
+          const repointed = retabbed
+            ? repointedPlaceFor(
+                departure.state.repointedPlaces,
+                crossing.repoPath,
+                isWindows || isMac,
+              )
+            : null;
           if (moving && !retabbed) savePlace(departure, reader);
           // A lens whose remote is known gone is not applied, and the remote item
           // minted under it is dropped, as a lens flip drops it: its number would
@@ -1336,12 +1619,20 @@ export const useUiStore = create<UiState>()((set, get) => {
           const patch = {
             repoPath: crossing.repoPath,
             repoName: crossing.repoName,
-            ...(get().repoPath !== crossing.repoPath ? CROSS_REPO_RESET : {}),
+            ...(get().repoPath !== crossing.repoPath ? crossRepoReset() : {}),
+            ...repointedPatch(retabbed, departure, crossing.repoPath),
             ...(place
               ? placeSelectionPatch(
                   place,
                   keepsRemote(place, crossing.repoPath, landed),
                 )
+              : {}),
+            ...(repointed
+              ? {
+                  findingsLimits: repointed.findingsLimits,
+                  listFilters: repointed.listFilters,
+                  listScroll: repointed.listScroll,
+                }
               : {}),
             ...step.patch,
             ...(lensGone && step.patch.selectedPr?.kind === "remote"
@@ -1451,6 +1742,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     pendingPrSection: null,
     pendingReviewId: null,
     pendingPrAlign: false,
+    pendingCommitReveal: null,
     selectedIssue: null,
     selectedDiscussion: null,
     pendingIssueDraft: null,
@@ -1460,6 +1752,9 @@ export const useUiStore = create<UiState>()((set, get) => {
     selectedRunId: null,
     selectedFinding: null,
     findingsLimits: DEFAULT_FINDINGS_LIMITS,
+    listFilters: DEFAULT_LIST_FILTERS,
+    listScroll: DEFAULT_LIST_SCROLL,
+    repointedPlaces: EMPTY_REPOINTED_PLACES,
     repoSettingsRequest: null,
     selectedTag: null,
     selectedTodo: null,
@@ -1481,6 +1776,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     navHiddenTabs: [],
     boardReturn: null,
     interactionEpoch: 0,
+    repoVisit: 0,
     settingsLeaveGuard: null,
     setSettingsLeaveGuard: (guard) => set({ settingsLeaveGuard: guard }),
 
@@ -1513,7 +1809,8 @@ export const useUiStore = create<UiState>()((set, get) => {
         } else {
           const moving = !oneFolder(from, info.root);
           // A re-point takes and saves no place: the departing identity leaves the
-          // list, its place with it, and the arrival has none.
+          // list, its place with it, and the arrival has none. The departing list
+          // state rides the tab's `repointedPlaces`, for a Back that re-points it back.
           const retabbed = moving && retabAt(departure, opts?.retarget ?? null);
           const place = moving && !retabbed ? takePlace(info.root) : null;
           const lensGone = place !== null && placeLensGone(place, info.root);
@@ -1532,7 +1829,8 @@ export const useUiStore = create<UiState>()((set, get) => {
             // Clear the live fields; the previous repo's draft stays in
             // commitDrafts (keyed by repo+branch) and CommitBox reloads the new
             // repo's draft once its branch is known.
-            ...CROSS_REPO_RESET,
+            ...crossRepoReset(),
+            ...repointedPatch(retabbed, departure, info.root),
             ...(place
               ? restoredPlace(place, info.root, lensGone, epochAtRequest)
               : {}),
@@ -1555,7 +1853,7 @@ export const useUiStore = create<UiState>()((set, get) => {
           repoPath: null,
           repoName: null,
           repoTab: "changes",
-          ...CROSS_REPO_RESET,
+          ...crossRepoReset(),
         });
       });
     },
@@ -1611,7 +1909,8 @@ export const useUiStore = create<UiState>()((set, get) => {
             // the same repo keeps your other selections and just retargets the PR.
             // The explicit PR keys come AFTER the spread so it can't null them,
             // nor a tab's place restored beneath them.
-            ...(switchingRepo ? CROSS_REPO_RESET : {}),
+            ...(switchingRepo ? crossRepoReset() : {}),
+            ...repointedPatch(retabbed, departure, target.repoPath),
             ...(place
               ? placeSelectionPatch(
                   place,
@@ -1695,7 +1994,8 @@ export const useUiStore = create<UiState>()((set, get) => {
             // Switching repos clears the rest the way openRepo does; the issue
             // comes AFTER the spread so the reset can't null the very selection
             // this navigation is landing on, nor a place restored beneath it.
-            ...(switchingRepo ? CROSS_REPO_RESET : {}),
+            ...(switchingRepo ? crossRepoReset() : {}),
+            ...repointedPatch(retabbed, departure, target.repoPath),
             ...(place
               ? placeSelectionPatch(
                   place,
@@ -1755,7 +2055,8 @@ export const useUiStore = create<UiState>()((set, get) => {
             repoPath: target.repoPath,
             repoName: target.repoName,
             repoTab: "actions",
-            ...(switchingRepo ? CROSS_REPO_RESET : {}),
+            ...(switchingRepo ? crossRepoReset() : {}),
+            ...repointedPatch(retabbed, departure, target.repoPath),
             ...(place ? placeSelectionPatch(place, !lensGone) : {}),
             // After the reset (which nulls it) so the run stays selected.
             selectedRunId: target.runId,
@@ -1810,7 +2111,8 @@ export const useUiStore = create<UiState>()((set, get) => {
             repoPath: target.repoPath,
             repoName: target.repoName,
             repoTab: "agent",
-            ...(switchingRepo ? CROSS_REPO_RESET : {}),
+            ...(switchingRepo ? crossRepoReset() : {}),
+            ...repointedPatch(retabbed, departure, target.repoPath),
             ...(place ? placeSelectionPatch(place, !lensGone) : {}),
           });
           target.onApplied?.();
@@ -1863,7 +2165,8 @@ export const useUiStore = create<UiState>()((set, get) => {
             repoPath: target.repoPath,
             repoName: target.repoName,
             ...(target.tab ? { repoTab: target.tab } : {}),
-            ...(switchingRepo ? CROSS_REPO_RESET : {}),
+            ...(switchingRepo ? crossRepoReset() : {}),
+            ...repointedPatch(retabbed, departure, target.repoPath),
             ...(place ? placeSelectionPatch(place, !lensGone) : {}),
             // With no tab named, the place's tab is the destination, Changes when hidden.
             ...(place && !target.tab
@@ -1894,6 +2197,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       set((s) => ({
         repoTab: "history",
         selectedCommitHash: hash,
+        pendingCommitReveal: hash,
         interactionEpoch: s.interactionEpoch + 1,
       }));
     },
@@ -1934,7 +2238,6 @@ export const useUiStore = create<UiState>()((set, get) => {
         pendingPrAlign: true,
         interactionEpoch: s.interactionEpoch + 1,
       })),
-    clearPendingPrAlign: () => set({ pendingPrAlign: false }),
     selectIssue: (issue) =>
       set((s) => ({
         selectedIssue: issue,
@@ -1969,6 +2272,77 @@ export const useUiStore = create<UiState>()((set, get) => {
         interactionEpoch: s.interactionEpoch + 1,
       })),
     setFindingsLimits: (limits) => set({ findingsLimits: limits }),
+    setListFilter: (repoPath, key, value) => {
+      const s = get();
+      if (s.repoPath !== repoPath) return;
+      const next = mergeListFilters(s.listFilters, { [key]: value });
+      if (next !== s.listFilters) set({ listFilters: next });
+    },
+    patchListFilters: (repoPath, patch) => {
+      const s = get();
+      if (s.repoPath !== repoPath) return;
+      const next = mergeListFilters(s.listFilters, patch);
+      if (next !== s.listFilters) set({ listFilters: next });
+    },
+    toggleListFilterValue: (repoPath, key, value, on) => {
+      const s = get();
+      if (s.repoPath !== repoPath) return;
+      const live: readonly unknown[] = s.listFilters[key];
+      const add = on ?? !live.includes(value);
+      const list = add ? [...live, value] : live.filter((v) => v !== value);
+      const next = mergeListFilters(s.listFilters, { [key]: list });
+      if (next !== s.listFilters) set({ listFilters: next });
+    },
+    flipListFilter: (repoPath, key) => {
+      const s = get();
+      if (s.repoPath !== repoPath) return;
+      set({
+        listFilters: { ...s.listFilters, [key]: !s.listFilters[key] },
+      });
+    },
+    setPrListState: (repoPath, state) => {
+      const s = get();
+      if (s.repoPath !== repoPath) return;
+      const next = mergeListFilters(s.listFilters, {
+        prState: state,
+        prLimit: DEFAULT_LIST_FILTERS.prLimit,
+      });
+      if (next !== s.listFilters || s.pendingPrAlign)
+        set({ listFilters: next, pendingPrAlign: false });
+    },
+    // The flag and the selection are re-checked here, at the settle: the effect that
+    // calls this can run after a reselection, a list pick or a repository move.
+    settlePrAlign: (expect, outcome) => {
+      const s = get();
+      const pr = s.selectedPr;
+      if (
+        s.repoPath !== expect.repoPath ||
+        !s.pendingPrAlign ||
+        pr?.kind !== expect.pr.kind ||
+        pr.id !== expect.pr.id
+      )
+        return { acted: false, moved: false };
+      if (outcome === null) {
+        set({ pendingPrAlign: false });
+        return { acted: true, moved: false };
+      }
+      const live = s.listFilters;
+      const moved = live.prState !== outcome.tab;
+      set({
+        pendingPrAlign: false,
+        listFilters: mergeListFilters(live, {
+          prState: outcome.tab,
+          prArchived: live.prArchived || outcome.revealArchived,
+          ...(moved ? { prLimit: DEFAULT_LIST_FILTERS.prLimit } : {}),
+        }),
+      });
+      return { acted: true, moved };
+    },
+    setListScroll: (repoPath, key, top) => {
+      const s = get();
+      if (s.repoPath !== repoPath || s.listScroll[key] === top) return;
+      set({ listScroll: { ...s.listScroll, [key]: top } });
+    },
     requestRepoSettings: (section, repoPath) =>
       set({ repoSettingsRequest: { section, repo: normPath(repoPath) } }),
     clearRepoSettingsRequest: () => set({ repoSettingsRequest: null }),
@@ -1985,9 +2359,15 @@ export const useUiStore = create<UiState>()((set, get) => {
     selectCommit: (hash) =>
       set((s) => ({
         selectedCommitHash: hash,
+        pendingCommitReveal: null,
         interactionEpoch: s.interactionEpoch + 1,
       })),
-    clearSelectedCommit: () => set({ selectedCommitHash: null }),
+    clearSelectedCommit: () =>
+      set({ selectedCommitHash: null, pendingCommitReveal: null }),
+    settleCommitReveal: (hash) => {
+      if (get().pendingCommitReveal === hash)
+        set({ pendingCommitReveal: null });
+    },
     landSelectedCommit: (hash) => set({ selectedCommitHash: hash }),
     setHistoryDatesHold: (hold) => {
       if (get().historyDatesHold !== hold) set({ historyDatesHold: hold });
@@ -2328,3 +2708,48 @@ registerNavTabProbe((repoPath) => {
     return false;
   return ownTabIdentity(repoPath);
 });
+
+// `repointedPlaces` belongs to the open repository's tab: a delivered list that
+// leaves the open repository known to have no tab parks it under `repoVisit` and
+// empties it. Any list naming that tab again restores it while the same visit shows
+// that folder (`sameFolder`) with the map still empty, else discards it; memory that
+// can't tell keeps it.
+let repointedPark: {
+  repoPath: string;
+  places: RepointedPlaces;
+  visit: number;
+} | null = null;
+
+/** Test-only: forgets the parked re-pointed list state. */
+export function __resetRepointedParkForTests(): void {
+  repointedPark = null;
+}
+
+const stopRepointedPark = onRepoTabsChange(() => {
+  const isEmpty = (places: RepointedPlaces) => Object.keys(places).length === 0;
+  const park = repointedPark;
+  if (park === null && isEmpty(useUiStore.getState().repointedPlaces)) return;
+  if (park !== null && tabKnownForPath(park.repoPath)) {
+    repointedPark = null;
+    const { repoPath, repointedPlaces, repoVisit } = useUiStore.getState();
+    if (
+      repoVisit === park.visit &&
+      repoPath !== null &&
+      sameFolder(repoPath, park.repoPath, isWindows || isMac) &&
+      isEmpty(repointedPlaces)
+    )
+      useUiStore.setState({ repointedPlaces: park.places });
+  }
+  const { repoPath, repointedPlaces, repoVisit } = useUiStore.getState();
+  if (
+    repoPath === null ||
+    isEmpty(repointedPlaces) ||
+    tabKnownForPath(repoPath) !== null
+  )
+    return;
+  repointedPark = { repoPath, places: repointedPlaces, visit: repoVisit };
+  useUiStore.setState({ repointedPlaces: EMPTY_REPOINTED_PLACES });
+});
+
+// A dev re-execution of this module would otherwise stack a second listener.
+import.meta.hot?.dispose(() => stopRepointedPark());

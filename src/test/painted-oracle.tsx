@@ -11,6 +11,7 @@ import {
 import {
   act,
   fireEvent,
+  render,
   screen,
   waitFor,
   within,
@@ -18,6 +19,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { type ReactNode, useSyncExternalStore } from "react";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { HOLD_BOUND_MS } from "@/features/diff/diff-pane-slots";
 import { positionFromLine } from "@/features/pulls/CommitComments";
 import { TabPanel } from "@/features/repository/TabPanel";
@@ -879,7 +881,11 @@ export function defineOracleSuite(host: OracleHost) {
       expect(editorText()).toBe(`${F}${EDITED}`);
       expectOnce("listed edit after the flip", [F]);
       expect(placeOf(F)).toBe("listed");
+      render(<ConfirmDialogHost />);
       await user.click(screen.getByRole("button", { name: "Cancel" }));
+      await user.click(
+        await screen.findByRole("button", { name: "Discard changes" }),
+      );
       await waitFor(() => expect(placeOf(F)).toBe("inline"));
       watch.stop();
       expectOnce("edit closed", [F]);

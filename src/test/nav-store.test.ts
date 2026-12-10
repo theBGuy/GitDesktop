@@ -56,7 +56,11 @@ import {
   takeRepoPlace,
 } from "@/lib/stores/repo-place";
 import {
+  __resetRepointedParkForTests,
   claimWarmRepoShell,
+  DEFAULT_LIST_FILTERS,
+  type FindingsLimits,
+  type ListFilters,
   type RepoTab,
   registerRepoShellWarmup,
   type UiState,
@@ -284,6 +288,7 @@ afterEach(async () => {
   tabsFake.ids.clear();
   tabsFake.peek.clear();
   __resetRepoPlacesForTests();
+  __resetRepointedParkForTests();
 });
 
 describe("repo switch and close", () => {
@@ -776,7 +781,7 @@ describe("overlays", () => {
 });
 
 describe("PR restore align", () => {
-  it("arms the align and clears the reveal one-shots for a PR entry", () => {
+  it("Back onto a PR entry leaves the align unarmed and clears the reveal one-shots", () => {
     enterRepo();
     st().setRepoTab("pulls");
     st().selectPr(pr(1));
@@ -786,14 +791,16 @@ describe("PR restore align", () => {
       pendingPrSection: "files",
       pendingReviewId: "r1",
     });
+    const filters = st().listFilters;
     st().goBack();
     expect(st().selectedPr).toEqual(pr(1));
-    expect(st().pendingPrAlign).toBe(true);
+    expect(st().pendingPrAlign).toBe(false);
     expect(st().pendingPrSection).toBeNull();
     expect(st().pendingReviewId).toBeNull();
+    expect(st().listFilters).toBe(filters);
   });
 
-  it("leaves the align off for a PR-less entry, and the three alone off Pulls", () => {
+  it("retires an armed align on any entry, and leaves the reveal one-shots alone off Pulls", () => {
     enterRepo();
     st().setRepoTab("pulls");
     st().setRepoTab("issues");
@@ -807,9 +814,81 @@ describe("PR restore align", () => {
     });
     st().goForward();
     expect(st().repoTab).toBe("issues");
-    expect(st().pendingPrAlign).toBe(true);
+    expect(st().pendingPrAlign).toBe(false);
     expect(st().pendingPrSection).toBe("files");
     expect(st().pendingReviewId).toBe("r1");
+  });
+
+  it("an open's unanswered align is retired by a cross-segment step", () => {
+    readLenses({ [REPO]: "origin", [OTHER]: "origin" });
+    enterRepo();
+    st().setRepoTab("issues");
+    st().openPr({
+      kind: "remote",
+      repoPath: OTHER,
+      repoName: "other",
+      ref: "4",
+      section: null,
+      carryHistory: true,
+    });
+    expect(st().pendingPrAlign).toBe(true);
+    st().goBack();
+    expect(st().repoPath).toBe(REPO);
+    expect(st().pendingPrAlign).toBe(false);
+    st().goForward();
+    expect(st().repoPath).toBe(OTHER);
+    expect(st().selectedPr).toEqual(pr(4));
+    expect(st().pendingPrAlign).toBe(false);
+  });
+});
+
+describe("History's commit reveal marker", () => {
+  const X = "a".repeat(40);
+  const Y = "b".repeat(40);
+
+  it("openCommit arms it in the set that selects the commit", () => {
+    enterRepo();
+    st().openCommit(X);
+    expect(st().repoTab).toBe("history");
+    expect(st().selectedCommitHash).toBe(X);
+    expect(st().pendingCommitReveal).toBe(X);
+  });
+
+  it("a pick inside History, a pruned selection and a repository switch each drop it", () => {
+    enterRepo();
+    st().openCommit(X);
+    st().selectCommit(Y);
+    expect(st().pendingCommitReveal).toBeNull();
+
+    st().openCommit(X);
+    st().clearSelectedCommit();
+    expect(st().pendingCommitReveal).toBeNull();
+
+    st().openCommit(X);
+    enterRepo(OTHER);
+    expect(st().repoPath).toBe(OTHER);
+    expect(st().pendingCommitReveal).toBeNull();
+  });
+
+  it("a Back/Forward step drops an unanswered one", () => {
+    enterRepo();
+    st().setRepoTab("issues");
+    st().openCommit(X);
+    st().goBack();
+    expect(st().repoTab).toBe("issues");
+    expect(st().pendingCommitReveal).toBeNull();
+  });
+
+  it("settleCommitReveal clears only the hash it names, and never bumps the epoch", () => {
+    enterRepo();
+    st().openCommit(X);
+    st().openCommit(Y);
+    const epoch = st().interactionEpoch;
+    st().settleCommitReveal(X);
+    expect(st().pendingCommitReveal).toBe(Y);
+    st().settleCommitReveal(Y);
+    expect(st().pendingCommitReveal).toBeNull();
+    expect(st().interactionEpoch).toBe(epoch);
   });
 });
 
@@ -2417,7 +2496,7 @@ describe("a restore whose recorded lens is gone", () => {
       repoPath: REPO,
       repoTab: "pulls",
       selectedPr: local,
-      pendingPrAlign: true,
+      pendingPrAlign: false,
     });
   });
 
@@ -2534,7 +2613,7 @@ describe("a restore whose recorded lens is gone", () => {
     expect(st()).toMatchObject({
       repoTab: "pulls",
       selectedPr: pr(1),
-      pendingPrAlign: true,
+      pendingPrAlign: false,
     });
   });
 
@@ -3592,6 +3671,32 @@ describe("re-pointed boundaries in the trail", () => {
   });
 });
 
+/** The initial findings depth with every category multiplied by `n`. */
+const limitsTimes = (n: number) =>
+  Object.fromEntries(
+    Object.entries(useUiStore.getInitialState().findingsLimits).map(
+      ([k, v]) => [k, v * n],
+    ),
+  ) as unknown as FindingsLimits;
+/** Alpha's and beta's list state, each off the defaults and off the other's. */
+const ALPHA_LISTS: ListFilters = {
+  ...DEFAULT_LIST_FILTERS,
+  prState: "merged",
+  prSearch: "alpha",
+  historySearchAll: true,
+  prLimit: 200,
+};
+const ALPHA_LIMITS = limitsTimes(2);
+const BETA_LISTS: ListFilters = {
+  ...DEFAULT_LIST_FILTERS,
+  issueState: "closed",
+  prSearch: "beta",
+  issueLimit: 300,
+};
+const BETA_LIMITS = limitsTimes(3);
+const ALPHA_SCROLL = Object.freeze({ pulls: 300, issues: 12 });
+const BETA_SCROLL = Object.freeze({ history: 80 });
+
 /** A settled plan from alpha to beta, as the recorded route hands `openRepo`. */
 async function planToBeta() {
   const plan = planRetarget(REPO, { path: OTHER, name: "beta" }, "open");
@@ -3857,6 +3962,75 @@ describe("a landing that re-points the departing tab", () => {
       expect(takeRepoPlace(BETA_TAB.identity)).toBeNull();
     },
   );
+
+  const recorders: [string, () => Promise<void>][] = [
+    [
+      "openRepo",
+      async () => {
+        const retarget = await planToBeta();
+        st().openRepo({ root: OTHER, name: "beta" }, { retarget });
+      },
+    ],
+    ...navigators.map(([name, land]): [string, () => Promise<void>] => [
+      name,
+      async () => {
+        land(false);
+        await flush();
+      },
+    ]),
+  ];
+
+  it.each(recorders)(
+    "U21 %s keeps the departing folder's list state for a Back and lands on the defaults",
+    async (_n, go) => {
+      await seedTabs(ALPHA_TAB);
+      enterRepo();
+      useUiStore.setState({
+        listFilters: ALPHA_LISTS,
+        findingsLimits: ALPHA_LIMITS,
+        listScroll: ALPHA_SCROLL,
+      });
+      await go();
+      expect(st().repoPath).toBe(OTHER);
+      expect(getRepoTabs()).toEqual([BETA_TAB]);
+      expect(st().listFilters).toBe(DEFAULT_LIST_FILTERS);
+      expect(st().findingsLimits).toEqual(
+        useUiStore.getInitialState().findingsLimits,
+      );
+      expect(st().listScroll).toEqual({});
+      expect(st().repointedPlaces).toEqual({
+        "c:/repos/alpha": {
+          path: REPO,
+          findingsLimits: ALPHA_LIMITS,
+          listFilters: ALPHA_LISTS,
+          listScroll: ALPHA_SCROLL,
+        },
+      });
+      expect(st().repointedPlaces["c:/repos/alpha"]?.listFilters).toBe(
+        ALPHA_LISTS,
+      );
+    },
+  );
+
+  it("U22 openPr's re-point still arms the align", async () => {
+    await seedTabs(ALPHA_TAB);
+    enterRepo();
+    navigators[0][1](false);
+    await flush();
+    expect(getRepoTabs()).toEqual([BETA_TAB]);
+    expect(st().pendingPrAlign).toBe(true);
+  });
+
+  it("U23 a move to a tabbed repository and an open with no plan keep no list state", async () => {
+    await seedTabs(ALPHA_TAB, BETA_TAB);
+    enterRepo();
+    useUiStore.setState({ listFilters: ALPHA_LISTS });
+    enterRepo(OTHER);
+    expect(st().repointedPlaces).toEqual({});
+    enterRepo(GAMMA);
+    expect(getRepoTabs()).toEqual([ALPHA_TAB, BETA_TAB]);
+    expect(st().repointedPlaces).toEqual({});
+  });
 
   it("U7 with no tab listed a navigator looks nothing up and holds as before", async () => {
     enterRepo();
@@ -4453,6 +4627,8 @@ describe("Back and Forward over re-pointed boundaries", () => {
   const ZULU = "C:/repos/zulu";
   const ZULU_WT = "C:/repos/zulu-wt";
   const ALPHA_WT = "C:/repos/alpha-wt";
+  const DELTA = "C:/repos/delta";
+  const ECHO = "C:/repos/echo";
   const entryOf = (path: string, name: string): RepoTabEntry => ({
     identity: `${path}/.git`,
     path,
@@ -4466,6 +4642,8 @@ describe("Back and Forward over re-pointed boundaries", () => {
     [REPO, ALPHA_TAB.identity],
     [OTHER, BETA_TAB.identity],
     [GAMMA, `${GAMMA}/.git`],
+    [DELTA, `${DELTA}/.git`],
+    [ECHO, `${ECHO}/.git`],
     [ZULU, ZULU_TAB.identity],
     [ZULU_WT, ZULU_TAB.identity],
     [ALPHA_WT, ALPHA_TAB.identity],
@@ -4942,6 +5120,212 @@ describe("Back and Forward over re-pointed boundaries", () => {
     expect([st().repoPath, st().repoTab]).toEqual([OTHER, "changes"]);
     expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
     expect(marks()).toEqual(["absent", true]);
+    noToast();
+  });
+
+  /** Re-points the tab showing `from` to `to` through a settled plan, as a picked open. */
+  const repoint = async (from: string, to: string) => {
+    // A save still landing from an earlier re-point re-delivers the list, and a plan
+    // made before that delivery re-points nothing.
+    await settle();
+    const retarget = planRetarget(
+      from,
+      { path: to, name: nameOf(to) ?? undefined },
+      "open",
+    );
+    expect(retarget).not.toBeNull();
+    await retarget?.settled;
+    st().openRepo(
+      { root: to, name: nameOf(to) ?? to },
+      { retarget: retarget ?? undefined },
+    );
+    expect(st().repoPath).toBe(to);
+    const shown = getRepoTabs().map((t) => t.path);
+    expect(shown).toContain(to);
+    expect(shown).not.toContain(from);
+  };
+  const keptFor = (path: string, listFilters: ListFilters) => ({
+    "c:/repos/alpha": {
+      path,
+      findingsLimits: ALPHA_LIMITS,
+      listFilters,
+      listScroll: ALPHA_SCROLL,
+    },
+  });
+
+  it("B31 Back over a re-point brings back the earlier repository's list state", async () => {
+    await seedTabs(ALPHA_TAB, ZULU_TAB);
+    enterRepo();
+    useUiStore.setState({
+      listFilters: ALPHA_LISTS,
+      findingsLimits: ALPHA_LIMITS,
+      listScroll: ALPHA_SCROLL,
+    });
+    st().setRepoTab("pulls");
+    st().selectPr(pr(7));
+    await repoint(REPO, OTHER);
+    useUiStore.setState({
+      listFilters: BETA_LISTS,
+      findingsLimits: BETA_LIMITS,
+      listScroll: BETA_SCROLL,
+    });
+    press(-1);
+    await settle();
+    expect(st().repoPath).toBe(REPO);
+    expect(getRepoTabs()).toEqual([ALPHA_TAB, ZULU_TAB]);
+    expect(st().listFilters).toBe(ALPHA_LISTS);
+    expect(st().findingsLimits).toBe(ALPHA_LIMITS);
+    expect(st().listScroll).toBe(ALPHA_SCROLL);
+    expect([st().repoTab, st().selectedPr]).toEqual(["pulls", pr(7)]);
+    expect(st().listFilters.prState).toBe("merged");
+    expect(st().pendingPrAlign).toBe(false);
+    expect(Object.keys(st().repointedPlaces)).toEqual(["c:/repos/beta"]);
+    press(1);
+    await settle();
+    expect([st().repoPath, st().repoTab]).toEqual([OTHER, "changes"]);
+    expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+    expect(st().listFilters).toBe(BETA_LISTS);
+    expect(st().findingsLimits).toBe(BETA_LIMITS);
+    expect(st().listScroll).toBe(BETA_SCROLL);
+    expect(Object.keys(st().repointedPlaces)).toEqual(["c:/repos/alpha"]);
+    noToast();
+  });
+
+  it("B31b a re-pointed tab closed while on screen and kept again brings back the list state for Back", async () => {
+    await seedTabs(ALPHA_TAB, ZULU_TAB);
+    enterRepo();
+    useUiStore.setState({
+      listFilters: ALPHA_LISTS,
+      findingsLimits: ALPHA_LIMITS,
+    });
+    await repoint(REPO, OTHER);
+    await settle();
+    expect(await closeRepoTab(BETA_TAB.identity)).toBeNull();
+    expect(st().repointedPlaces).toEqual({});
+    // Keep adds the tab back: a saved list, not a rollback.
+    await addRepoTab({ path: OTHER, name: "beta" });
+    expect(getRepoTabs()).toEqual([ZULU_TAB, BETA_TAB]);
+    press(-1);
+    await settle();
+    expect(st().repoPath).toBe(REPO);
+    expect(getRepoTabs()).toEqual([ZULU_TAB, ALPHA_TAB]);
+    expect(st().listFilters).toBe(ALPHA_LISTS);
+    expect(st().findingsLimits).toBe(ALPHA_LIMITS);
+    noToast();
+  });
+
+  it("B31d a re-pointed tab closed while on screen and kept again after another visit brings back no list state", async () => {
+    await seedTabs(ALPHA_TAB, ZULU_TAB);
+    enterRepo();
+    useUiStore.setState({
+      listFilters: ALPHA_LISTS,
+      findingsLimits: ALPHA_LIMITS,
+    });
+    await repoint(REPO, OTHER);
+    await settle();
+    expect(await closeRepoTab(BETA_TAB.identity)).toBeNull();
+    const visit = st().repoVisit;
+    // Back and Forward with no tab on screen re-point nothing: two landings, so the
+    // repository is on screen again in a later visit.
+    press(-1);
+    await settle();
+    expect(st().repoPath).toBe(REPO);
+    press(1);
+    await settle();
+    expect(st().repoPath).toBe(OTHER);
+    expect(st().repoVisit).toBeGreaterThan(visit);
+    await addRepoTab({ path: OTHER, name: "beta" });
+    expect(getRepoTabs()).toEqual([ZULU_TAB, BETA_TAB]);
+    expect(st().repointedPlaces).toEqual({});
+    press(-1);
+    await settle();
+    expect(st().repoPath).toBe(REPO);
+    expect(getRepoTabs()).toEqual([ZULU_TAB, ALPHA_TAB]);
+    expect(st().listFilters).toBe(DEFAULT_LIST_FILTERS);
+    noToast();
+  });
+
+  it("B31c a re-pointed tab whose close fails to save keeps the list state for Back", async () => {
+    await seedTabs(ALPHA_TAB, ZULU_TAB);
+    enterRepo();
+    useUiStore.setState({
+      listFilters: ALPHA_LISTS,
+      findingsLimits: ALPHA_LIMITS,
+    });
+    await repoint(REPO, OTHER);
+    await settle();
+    const save = vi
+      .spyOn(tabsFake.store as { save: () => Promise<void> }, "save")
+      .mockRejectedValueOnce(new Error("disk full"));
+    try {
+      expect(await closeRepoTab(BETA_TAB.identity)).not.toBeNull();
+    } finally {
+      save.mockRestore();
+    }
+    expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+    press(-1);
+    await settle();
+    expect(st().repoPath).toBe(REPO);
+    expect(getRepoTabs()).toEqual([ALPHA_TAB, ZULU_TAB]);
+    expect(st().listFilters).toBe(ALPHA_LISTS);
+    noToast();
+  });
+
+  it("B32 a marked Back that re-points nothing restores nothing", async () => {
+    await seedTabs(BETA_TAB, ZULU_TAB);
+    unreadable.add(REPO);
+    lineUp(-1, OTHER, [[REPO, true]]);
+    useUiStore.setState({ repointedPlaces: keptFor(REPO, ALPHA_LISTS) });
+    press(-1);
+    await settle();
+    expect(st().repoPath).toBe(REPO);
+    expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
+    expect(st().listFilters).toBe(DEFAULT_LIST_FILTERS);
+    expect(st().findingsLimits).toEqual(
+      useUiStore.getInitialState().findingsLimits,
+    );
+    expect(st().listScroll).toEqual({});
+    expect(st().repointedPlaces).toEqual({});
+    noToast();
+  });
+
+  it("B33 an entry saved in a letter-case variant of the folder is not restored where paths are case-sensitive", async () => {
+    await seedTabs(BETA_TAB, ZULU_TAB);
+    known(REPO);
+    lineUp(-1, OTHER, [[REPO, true]]);
+    useUiStore.setState({
+      repointedPlaces: keptFor("C:/Repos/Alpha", ALPHA_LISTS),
+    });
+    press(-1);
+    await settle();
+    expect(getRepoTabs()).toEqual([ALPHA_TAB, ZULU_TAB]);
+    expect(st().listFilters).toBe(DEFAULT_LIST_FILTERS);
+    expect(Object.keys(st().repointedPlaces)).toEqual(["c:/repos/beta"]);
+    noToast();
+  });
+
+  it("B34 an entry whose repository left the trail is dropped at the next write", async () => {
+    const kept = () => Object.keys(st().repointedPlaces).sort();
+    await seedTabs(ALPHA_TAB);
+    enterRepo();
+    await repoint(REPO, OTHER);
+    await repoint(OTHER, GAMMA);
+    press(-1);
+    await settle();
+    press(-1);
+    await settle();
+    expect(st().repoPath).toBe(REPO);
+    // The departing trail still holds beta's and gamma's forward segments, which the
+    // landing's own record truncates after the set.
+    await repoint(REPO, DELTA);
+    expect(hist().segments.map((s) => s.repoPath)).toEqual([REPO, DELTA]);
+    expect(kept()).toEqual([
+      "c:/repos/alpha",
+      "c:/repos/beta",
+      "c:/repos/gamma",
+    ]);
+    await repoint(DELTA, ECHO);
+    expect(kept()).toEqual(["c:/repos/alpha", "c:/repos/delta"]);
     noToast();
   });
 

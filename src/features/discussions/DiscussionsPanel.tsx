@@ -24,6 +24,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   DegradedListNotice,
   LANDING_RING_CLASS,
+  SCROLL_SETTLED,
   useRetryFocusRescue,
 } from "@/features/conversations/ConversationListPanel";
 import { LoadMoreRow, PAGE_SIZE } from "@/features/conversations/LoadMoreRow";
@@ -49,6 +50,8 @@ import {
 } from "@/lib/git/queries";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { useListFilter } from "@/lib/stores/list-filters";
+import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -111,10 +114,24 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
         return "Discussions aren't enabled for this repository";
     }
   };
-  const [categoryId, setCategoryId] = useState<string | null>(null);
+  // The category, depth and search are the repository tab's list state, kept in its
+  // place.
+  const [storedCategoryId] = useListFilter(repoPath, "discussionsCategory");
+  // A stored category the loaded categories lack reads as none for every
+  // reader (list, label, menu), so the list and its label agree; the stored id
+  // is left as written.
+  const categoryId =
+    meta.data !== undefined &&
+    !meta.data.categories.some((c) => c.id === storedCategoryId)
+      ? null
+      : storedCategoryId;
   // How many discussions to load; "Load more" bumps it by PAGE_SIZE. A category
   // switch resets it so a filtered view starts from the first page again.
-  const [requestedLimit, setLimit] = useState(PAGE_SIZE);
+  const [requestedLimit, setLimit] = useListFilter(
+    repoPath,
+    "discussionsLimit",
+  );
+  const patchListFilters = useUiStore((s) => s.patchListFilters);
   // A failed "Load more" rolls the list back to the rows it had; `limit` is
   // the guarded one, so every reader below keys on what the list really shows.
   const more = useLoadMoreGuard({
@@ -129,7 +146,10 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
   const selectDiscussion = useUiStore((s) => s.selectDiscussion);
   const prefetch = usePrefetchDiscussion(repoPath);
   const hoverPrefetch = useHoverPrefetch();
-  const [filterText, setFilterText] = useState("");
+  const [filterText, setFilterText] = useListFilter(
+    repoPath,
+    "discussionsSearch",
+  );
   const filterRef = useRef<HTMLInputElement>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const pendingCreate = useUiStore((s) => s.pendingCreate);
@@ -147,10 +167,11 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
 
   // Switching category resets to the first page (a filtered view shouldn't
   // inherit an inflated limit from another category).
-  const chooseCategory = (id: string | null) => {
-    setCategoryId(id);
-    setLimit(PAGE_SIZE);
-  };
+  const chooseCategory = (id: string | null) =>
+    patchListFilters(repoPath, {
+      discussionsCategory: id,
+      discussionsLimit: PAGE_SIZE,
+    });
 
   const categories = meta.data?.categories ?? [];
   const activeCat = categories.find((c) => c.id === categoryId);
@@ -171,9 +192,18 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
       d.categoryName.toLowerCase().includes(query),
   );
 
-  const categoryLabel = activeCat
-    ? `${activeCat.emoji ? `${activeCat.emoji} ` : ""}${activeCat.name}`
-    : "All categories";
+  // Until the categories answer, a stored category can't be named or ruled out, so
+  // the trigger claims neither it nor "All categories".
+  const categoryLabel = (() => {
+    switch (true) {
+      case activeCat !== undefined:
+        return `${activeCat.emoji ? `${activeCat.emoji} ` : ""}${activeCat.name}`;
+      case categoryId !== null:
+        return "Category";
+      default:
+        return "All categories";
+    }
+  })();
 
   const navTargets = visible.map((d) => ({ number: d.number }));
   const onListKeyDown = listKeyboardNav({
@@ -331,6 +361,13 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
             (!list.isError || list.isFetching),
         })
       : null;
+  const scrollRoot = useRef<HTMLDivElement | null>(null);
+  useListScroll({
+    repoPath,
+    tab: "discussions",
+    scroller: () => scrollAreaViewport(scrollRoot.current),
+    ready: listState !== null && SCROLL_SETTLED.has(listState),
+  });
   // Every Retry here (ForgeNotReady's, the probe's and the list's error card)
   // resets a never-loaded read to pending, swapping its card for skeletons.
   // Keyed on the card being mounted, a superset of ForgeNotReady's Retry.
@@ -529,6 +566,7 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
           leaks into the document once it exceeds the viewport (a window
           scrollbar over a black void). The Viewport still scrolls internally. */}
       <ScrollArea
+        ref={scrollRoot}
         className={cn("min-h-0 flex-1 overflow-hidden", LANDING_RING_CLASS)}
       >
         <div
@@ -554,7 +592,12 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
               rescueRef={loadMoreRescue.retryRef}
               count={discussions.length}
               loading={list.isFetching || loadMore.growing}
-              onLoadMore={() => setLimit((n) => n + PAGE_SIZE)}
+              onLoadMore={() =>
+                setLimit(
+                  useUiStore.getState().listFilters.discussionsLimit +
+                    PAGE_SIZE,
+                )
+              }
             />
           )}
         </div>

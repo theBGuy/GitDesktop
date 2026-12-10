@@ -31,10 +31,15 @@ import {
 import {
   __resetRepoPlacesForTests,
   capturePlace,
+  EMPTY_REPOINTED_PLACES,
   placeLandingTab,
   placePatch,
   placeSelectionPatch,
+  type RepointedPlace,
+  type RepointedPlaces,
   type RepoPlace,
+  repointedPlaceFor,
+  repointedPlacesAfter,
   saveRepoPlace,
   takeRepoPlace,
 } from "@/lib/stores/repo-place";
@@ -49,26 +54,41 @@ import {
 // the patches a landing spreads, the trail helpers in nav-history.ts, and the in-memory
 // map with its tab-list listener. No landing runs here; the store wiring has its own files.
 
-const tabListeners = vi.hoisted(
-  () => new Set<(tabs: readonly RepoTabEntry[]) => void>(),
-);
+type Delivery = { rollback: boolean; change?: number };
+type TabsListener = (
+  tabs: readonly RepoTabEntry[],
+  delivery?: Delivery,
+) => void;
+const tabListeners = vi.hoisted(() => new Set<TabsListener>());
+// The store's answer to whether a parked removal is undone, and every question.
+const undone = vi.hoisted(() => ({
+  answer: false,
+  asked: [] as [string, number | undefined][],
+}));
 vi.mock("@/lib/repo-tabs/store", () => ({
   tabForPath: () => null,
-  onRepoTabsChange: (listener: (tabs: readonly RepoTabEntry[]) => void) => {
+  onRepoTabsChange: (listener: TabsListener) => {
     tabListeners.add(listener);
     return () => {
       tabListeners.delete(listener);
     };
   },
+  removalUndone: (identity: string, change: number | undefined) => {
+    undone.asked.push([identity, change]);
+    return undone.answer;
+  },
 }));
 
-function deliver(identities: readonly string[]) {
+function deliver(
+  identities: readonly string[],
+  delivery: Delivery = { rollback: false },
+) {
   const tabs = identities.map((identity) => ({
     identity,
     path: `C:/repos/${identity}`,
     name: identity,
   }));
-  for (const listener of [...tabListeners]) listener(tabs);
+  for (const listener of [...tabListeners]) listener(tabs, delivery);
 }
 
 const REPO = "C:/repos/alpha";
@@ -103,6 +123,20 @@ const LIMITS: FindingsLimits = {
   gitlab: 100,
   bitbucket: 100,
 };
+/** The list state a tab kept for gamma when it was re-pointed off it. */
+const REPOINTED: RepointedPlaces = {
+  "c:/repos/gamma": {
+    path: GAMMA,
+    findingsLimits: LIMITS,
+    listFilters: {
+      ...useUiStore.getInitialState().listFilters,
+      prSearch: "gamma",
+    },
+    listScroll: { pulls: 40 },
+  },
+};
+/** The sidebar list offsets the open tab holds. */
+const SCROLL = Object.freeze({ pulls: 300, history: 12 });
 
 const entry = (
   tab: RepoTab,
@@ -146,6 +180,8 @@ function stateOf(over: Partial<UiState> = {}): UiState {
     repoTab: "projects",
     ...SELECTIONS,
     findingsLimits: LIMITS,
+    listScroll: SCROLL,
+    repointedPlaces: REPOINTED,
     navHistory: trail(),
     ...over,
   };
@@ -408,7 +444,7 @@ describe("registerNavLensHooks", () => {
 });
 
 describe("capturePlace", () => {
-  it("holds the checkout, the sidebar tab, all eleven selections, the limits and the trail", () => {
+  it("holds the checkout, the sidebar tab, all eleven selections, the limits, the re-pointed list state and the trail", () => {
     const s = stateOf();
     const place = capturePlace(s, null, () => anchor("live"));
     expect(place.path).toBe(REPO);
@@ -418,6 +454,8 @@ describe("capturePlace", () => {
       [...NAV_SELECTION_KEYS].sort(),
     );
     expect(place.findingsLimits).toBe(LIMITS);
+    expect(place.listScroll).toBe(s.listScroll);
+    expect(place.repointedPlaces).toBe(REPOINTED);
     expect(place.navHistory).toEqual(departingTrail(s, () => anchor("live")));
   });
 
@@ -542,6 +580,11 @@ describe("placeSelectionPatch and placePatch", () => {
     "boardReturn",
     "interactionEpoch",
   ];
+  const LIST_FILTERS = {
+    ...useUiStore.getInitialState().listFilters,
+    prState: "merged",
+    prSearch: "kept",
+  } as const;
 
   function placeOf(over: Partial<RepoPlace> = {}): RepoPlace {
     return {
@@ -549,33 +592,44 @@ describe("placeSelectionPatch and placePatch", () => {
       repoTab: "issues",
       selection: SELECTIONS,
       findingsLimits: LIMITS,
+      listFilters: LIST_FILTERS,
+      listScroll: SCROLL,
+      repointedPlaces: REPOINTED,
       navHistory: trail(),
       ...over,
     };
   }
 
-  it("restores the eleven selections and the limits, aligning a kept pull request", () => {
+  it("restores the eleven selections, the limits, the list filters, the list offsets and the re-pointed list state, aligning nothing", () => {
     const patch = placeSelectionPatch(placeOf(), true);
     expect(patch).toEqual({
       ...SELECTIONS,
       findingsLimits: LIMITS,
-      pendingPrAlign: true,
+      listFilters: LIST_FILTERS,
+      listScroll: SCROLL,
+      repointedPlaces: REPOINTED,
+      pendingPrAlign: false,
+      pendingCommitReveal: null,
     });
+    expect(patch.listFilters).toBe(LIST_FILTERS);
+    expect(patch.listScroll).toBe(SCROLL);
+    expect(patch.repointedPlaces).toBe(REPOINTED);
     for (const key of [...LANDING_KEYS, "repoTab", "navHistory"]) {
       expect(patch).not.toHaveProperty(key);
     }
   });
 
-  it("drops the remote pull request and issue without keepRemote, aligning nothing", () => {
+  it("drops the remote pull request and issue without keepRemote, keeping the list filters", () => {
     const patch = placeSelectionPatch(placeOf(), false);
     expect(patch.selectedPr).toBeNull();
     expect(patch.selectedIssue).toBeNull();
     expect(patch.pendingPrAlign).toBe(false);
     expect(patch.selectedDiscussion).toEqual({ number: 3 });
     expect(patch.findingsLimits).toBe(LIMITS);
+    expect(patch.listFilters).toBe(LIST_FILTERS);
   });
 
-  it("keeps local and Jira items without keepRemote", () => {
+  it("keeps local and Jira items without keepRemote, aligning nothing", () => {
     const patch = placeSelectionPatch(
       placeOf({
         selection: {
@@ -588,10 +642,10 @@ describe("placeSelectionPatch and placePatch", () => {
     );
     expect(patch.selectedPr).toEqual({ kind: "local", id: "lp1" });
     expect(patch.selectedIssue).toEqual({ kind: "jira", id: "PROJ-1" });
-    expect(patch.pendingPrAlign).toBe(true);
+    expect(patch.pendingPrAlign).toBe(false);
   });
 
-  it("aligns nothing when no pull request was selected", () => {
+  it("leaves the align down when no pull request was selected", () => {
     const patch = placeSelectionPatch(
       placeOf({ selection: { ...SELECTIONS, selectedPr: null } }),
       true,
@@ -628,7 +682,11 @@ describe("placeSelectionPatch and placePatch", () => {
       [
         ...NAV_SELECTION_KEYS,
         "findingsLimits",
+        "listFilters",
+        "listScroll",
+        "repointedPlaces",
         "pendingPrAlign",
+        "pendingCommitReveal",
         "repoTab",
         "navHistory",
       ].sort(),
@@ -734,9 +792,106 @@ describe("placeSelectionPatch and placePatch", () => {
   });
 });
 
+describe("repointedPlacesAfter and repointedPlaceFor", () => {
+  const kept = (path: string, prSearch: string): RepointedPlace => ({
+    path,
+    findingsLimits: LIMITS,
+    listFilters: { ...useUiStore.getInitialState().listFilters, prSearch },
+    listScroll: {},
+  });
+
+  it("adds the departing folder's list state under its key, in the store's spelling", () => {
+    const s = stateOf({ repoPath: "C:/Repos/Alpha", repointedPlaces: {} });
+    const map = repointedPlacesAfter(s, GAMMA);
+    expect(Object.keys(map)).toEqual(["c:/repos/alpha"]);
+    expect(map["c:/repos/alpha"].path).toBe("C:/Repos/Alpha");
+    expect(map["c:/repos/alpha"].findingsLimits).toBe(LIMITS);
+    expect(map["c:/repos/alpha"].listFilters).toBe(s.listFilters);
+    expect(map["c:/repos/alpha"].listScroll).toBe(SCROLL);
+  });
+
+  it("drops the arriving folder's entry, under any spelling", () => {
+    const s = stateOf({
+      repointedPlaces: { "c:/repos/beta": kept(OTHER, "b") },
+    });
+    expect(repointedPlacesAfter(s, "C:\\Repos\\BETA")).toEqual({
+      "c:/repos/alpha": {
+        path: REPO,
+        findingsLimits: LIMITS,
+        listFilters: s.listFilters,
+        listScroll: SCROLL,
+      },
+    });
+  });
+
+  it("keeps an entry whose repository has a stop in the trail and drops one that has none", () => {
+    const s = stateOf({
+      repointedPlaces: {
+        "c:/repos/beta": kept(OTHER, "b"),
+        "c:/repos/gamma": kept(GAMMA, "g"),
+      },
+    });
+    const map = repointedPlacesAfter(s, "C:/repos/delta");
+    expect(Object.keys(map).sort()).toEqual([
+      "c:/repos/alpha",
+      "c:/repos/beta",
+    ]);
+    expect(map["c:/repos/beta"]).toBe(s.repointedPlaces["c:/repos/beta"]);
+  });
+
+  it("keeps the departing entry when its repository has no stop in the trail", () => {
+    const s = stateOf({
+      navHistory: EMPTY_NAV_HISTORY,
+      repointedPlaces: { "c:/repos/beta": kept(OTHER, "b") },
+    });
+    expect(Object.keys(repointedPlacesAfter(s, GAMMA))).toEqual([
+      "c:/repos/alpha",
+    ]);
+  });
+
+  it("refuses a state with no repository open", () => {
+    expect(() =>
+      repointedPlacesAfter(stateOf({ repoPath: null }), GAMMA),
+    ).toThrow();
+  });
+
+  it("a letter-case variant is another folder where paths are case-sensitive", () => {
+    const cased = kept("C:/repos/Alpha", "cased");
+    expect(
+      repointedPlaceFor({ "c:/repos/alpha": cased }, "C:/repos/alpha", false),
+    ).toBeNull();
+    expect(
+      repointedPlaceFor({ "c:/repos/alpha": cased }, "C:/repos/alpha", true),
+    ).toBe(cased);
+  });
+
+  it("finds an entry saved with backslashes on every platform", () => {
+    const slashed = kept("C:\\repos\\alpha", "slashed");
+    for (const foldCase of [false, true]) {
+      expect(
+        repointedPlaceFor({ "c:/repos/alpha": slashed }, REPO, foldCase),
+      ).toBe(slashed);
+    }
+  });
+
+  it("answers null for a folder with no entry", () => {
+    expect(
+      repointedPlaceFor({ "c:/repos/beta": kept(OTHER, "b") }, REPO, true),
+    ).toBeNull();
+    expect(
+      repointedPlaceFor(EMPTY_REPOINTED_PLACES, "constructor", true),
+    ).toBeNull();
+  });
+});
+
 describe("the place map", () => {
   const place = (path = REPO): RepoPlace =>
     capturePlace(stateOf({ repoPath: path }), null, () => undefined);
+
+  beforeEach(() => {
+    undone.answer = false;
+    undone.asked = [];
+  });
 
   it("takes a saved place once", () => {
     expect(takeRepoPlace("alpha-id")).toBeNull();
@@ -746,11 +901,102 @@ describe("the place map", () => {
     expect(takeRepoPlace("alpha-id")).toBeNull();
   });
 
+  it("takes a place saved under another spelling of the identity", () => {
+    const p = place();
+    saveRepoPlace("C:/Repos/Alpha/.git", p);
+    expect(takeRepoPlace("c:\\repos\\alpha\\.git")).toBe(p);
+    expect(takeRepoPlace("C:/Repos/Alpha/.git")).toBeNull();
+  });
+
+  it("a rollback that lists the identity under another spelling restores its place", () => {
+    undone.answer = true;
+    const p = place();
+    saveRepoPlace("C:/Repos/Alpha/.git", p);
+    deliver(["beta-id"], { rollback: false, change: 1 });
+    deliver(["C:\\REPOS\\alpha\\.git", "beta-id"], {
+      rollback: true,
+      change: 1,
+    });
+    expect(takeRepoPlace("C:/Repos/Alpha/.git")).toBe(p);
+  });
+
   it("keeps one place per identity, the latest save", () => {
     saveRepoPlace("alpha-id", place());
     const later = place("C:/repos/alpha-wt");
     saveRepoPlace("alpha-id", later);
     expect(takeRepoPlace("alpha-id")).toBe(later);
+  });
+
+  it("a rollback restores a left tab's place when the store says its removal is undone", () => {
+    undone.answer = true;
+    const alpha = place();
+    saveRepoPlace("alpha-id", alpha);
+    deliver(["beta-id"], { rollback: false, change: 1 });
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 2 });
+    expect(takeRepoPlace("alpha-id")).toBe(alpha);
+    // Asked about the change that parked the place, not the one rolling back.
+    expect(undone.asked).toEqual([["alpha-id", 1]]);
+  });
+
+  it("a rollback restores nothing when the store says the removal stands", () => {
+    saveRepoPlace("alpha-id", place());
+    deliver(["beta-id"], { rollback: false, change: 1 });
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 1 });
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+    expect(undone.asked).toEqual([["alpha-id", 1]]);
+    // The refused park is gone: leaving again with no place, then another
+    // rollback re-list, restores nothing and asks nothing more.
+    deliver(["beta-id"], { rollback: false, change: 2 });
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 2 });
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+    expect(undone.asked).toEqual([["alpha-id", 1]]);
+  });
+
+  it("any other re-list discards a left tab's place", () => {
+    undone.answer = true;
+    saveRepoPlace("alpha-id", place());
+    deliver(["beta-id"], { rollback: false, change: 1 });
+    deliver(["alpha-id", "beta-id"], { rollback: false, change: 2 });
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+    // The park is gone: leaving again with no place, then a rollback re-list,
+    // restores nothing.
+    deliver(["beta-id"], { rollback: false, change: 4 });
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 4 });
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+    saveRepoPlace("alpha-id", place());
+    deliver(["beta-id"], { rollback: false, change: 3 });
+    deliver(["alpha-id", "beta-id"]);
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+    // A non-rollback re-list never asks the store.
+    expect(undone.asked).toEqual([]);
+    // The re-list with no change discarded the park as well.
+    deliver(["beta-id"], { rollback: false, change: 5 });
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 5 });
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+  });
+
+  it("a rollback asks with no id about a place a delivery with no change parked", () => {
+    saveRepoPlace("alpha-id", place());
+    deliver(["beta-id"]);
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 5 });
+    expect(takeRepoPlace("alpha-id")).toBeNull();
+    expect(undone.asked).toEqual([["alpha-id", undefined]]);
+  });
+
+  it("a place the identity holds when its change rolls back wins over the parked one", () => {
+    undone.answer = true;
+    saveRepoPlace("alpha-id", place());
+    deliver(["beta-id"], { rollback: false, change: 1 });
+    const newer = place("C:/repos/alpha-wt");
+    saveRepoPlace("alpha-id", newer);
+    deliver(["alpha-id", "beta-id"], { rollback: true, change: 1 });
+    expect(takeRepoPlace("alpha-id")).toBe(newer);
+  });
+
+  it("a left tab's parked place is out of takeRepoPlace's reach", () => {
+    saveRepoPlace("alpha-id", place());
+    deliver(["beta-id"]);
+    expect(takeRepoPlace("alpha-id")).toBeNull();
   });
 
   it("deletes the places of identities a delivery omits, and nothing else", () => {

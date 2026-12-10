@@ -625,9 +625,9 @@ export function RenameBranchDialog({
   hasChanges,
   headExists,
   entries,
-  allBranchNames,
   committedFallback,
   committedStatus,
+  committedRev,
   onOpenSettings,
 }: {
   repoPath: string;
@@ -647,13 +647,15 @@ export function RenameBranchDialog({
   hasChanges: boolean;
   headExists: boolean;
   entries: FileEntry[];
-  allBranchNames: string[];
   /** The committed work of the branch being renamed, vs the default branch —
    *  compared against `target` itself, not HEAD. */
   committedFallback: CommittedNameSource | null;
   /** How the committed-work lookup stands (pending/error are surfaced rather
    *  than read as "there is none"). */
   committedStatus: "ready" | "pending" | "error";
+  /** `target` in rev form, which a generation's own committed-work lookup
+   *  compares. */
+  committedRev: string | null;
   onOpenSettings: (section: "ai") => void;
 }) {
   const queryClient = useQueryClient();
@@ -1251,9 +1253,9 @@ export function RenameBranchDialog({
     hasChanges,
     headExists,
     entries,
-    recentBranches: allBranchNames,
     nameTarget: targetIsCurrent ? "checked-out-branch" : "other-branch",
     committedFallback: shownCommittedFallback,
+    committedRev,
     onName: (name) => renameForm.setFieldValue("name", name),
   });
   // This dialog opens from any branch row over any tab, including Changes where
@@ -1349,15 +1351,17 @@ export function RenameBranchDialog({
             // A held Enter's repeats never submit: only a fresh press does. With
             // open requests at stake only the destructive button renames: every
             // Enter from the field, chorded or not, since a chorded Enter can
-            // still submit implicitly. A generate chord rebound to Enter with
-            // Ctrl, Alt or Meta still runs; a bare-Enter one stays with the
-            // field while the confirm is up.
+            // still submit implicitly. A fresh press of Generate's chord that
+            // fires in a text field is left to it: the generate chord prevents
+            // it on DialogContent, enabled or not, which blocks the submit too.
+            // A bare-Enter binding stays with the field while the confirm is up.
             if (
               (confirmNeeded || e.repeat) &&
               e.key === "Enter" &&
               e.target instanceof HTMLElement &&
               e.target.id === nameFieldId &&
-              !isImeKeydown(e)
+              !isImeKeydown(e) &&
+              !generateChord.takesFromField(e)
             )
               e.preventDefault();
           }}

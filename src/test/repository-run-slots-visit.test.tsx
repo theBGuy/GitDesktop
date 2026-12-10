@@ -1,0 +1,124 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { RepositoryView } from "@/features/repository/RepositoryView";
+import { useUiStore } from "@/lib/stores/ui";
+
+/** A module whose every export is an inert component or hook; `sidebar`
+ *  holds the setting the view reads. */
+const { stub, sidebar, mounts } = vi.hoisted(() => ({
+  sidebar: { collapsed: true },
+  mounts: { count: 0 },
+  stub: () =>
+    new Proxy(
+      {},
+      {
+        get: (_, key) =>
+          key === "then" || typeof key === "symbol" ? undefined : () => null,
+        has: () => true,
+      },
+    ),
+}));
+
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({ setTitle: async () => undefined }),
+}));
+vi.mock("@/lib/settings/queries", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/queries")>()),
+  useSettings: () => ({ data: { sidebarCollapsed: sidebar.collapsed } }),
+  useAiEnabled: () => false,
+  useRepoAlias: () => null,
+  useSaveSettings: () => ({ mutateAsync: async () => undefined }),
+}));
+vi.mock("@/features/actions/ActionsPanel", stub);
+vi.mock("@/features/actions/RunDetailView", stub);
+// Each mount of RunSlots takes a new number, so a remount shows in the DOM.
+vi.mock("@/features/actions/run-slots", async () => {
+  const { createElement, useState } = await import("react");
+  return {
+    RunSlots: () => {
+      const [mount] = useState(() => ++mounts.count);
+      return createElement(
+        "div",
+        { "data-testid": "run-slots" },
+        String(mount),
+      );
+    },
+  };
+});
+vi.mock("@/features/actions/useRunNotifications", stub);
+vi.mock("@/features/code-todos/CodeTodoDetailView", stub);
+vi.mock("@/features/code-todos/CodeTodosPanel", stub);
+vi.mock("@/features/commit/CommitBox", stub);
+vi.mock("@/features/commit/CommitDialog", stub);
+vi.mock("@/features/compare/BranchDiffView", stub);
+vi.mock("@/features/compare/ComparePanel", stub);
+vi.mock("@/features/discussions/DiscussionsPanel", stub);
+vi.mock("@/features/discussions/DiscussionView", stub);
+vi.mock("@/features/history/BlameDialog", stub);
+vi.mock("@/features/history/BlameFilePickerDialog", stub);
+vi.mock("@/features/history/CommitDetailView", stub);
+vi.mock("@/features/history/HistoryPanel", stub);
+vi.mock("@/features/issues/IssuesPanel", stub);
+vi.mock("@/features/issues/JiraIssueView", stub);
+vi.mock("@/features/issues/LocalIssueView", stub);
+vi.mock("@/features/issues/RemoteIssueView", stub);
+vi.mock("@/features/projects/ProjectsBoardPanel", stub);
+vi.mock("@/features/pulls/CreateLocalPrDialog", stub);
+vi.mock("@/features/pulls/LocalPrView", stub);
+vi.mock("@/features/pulls/PullRequestsPanel", stub);
+vi.mock("@/features/pulls/RemotePrView", stub);
+vi.mock("@/features/pulls/useCleanupResolveWorktrees", stub);
+vi.mock("@/features/pulls/useWatchPrHeads", stub);
+vi.mock("@/features/scripts/RunTaskPicker", stub);
+vi.mock("@/features/scripts/TaskRunConfirm", stub);
+vi.mock("@/features/scripts/TaskRunView", stub);
+vi.mock("@/features/scripts/TasksPanel", stub);
+vi.mock("@/features/security-findings/FindingDetailView", stub);
+vi.mock("@/features/security-findings/FindingsPanel", stub);
+vi.mock("@/features/tags/TagDetailView", stub);
+vi.mock("@/features/tags/TagsPanel", stub);
+vi.mock("@/features/repository/AppCreateHotkeys", stub);
+vi.mock("@/features/repository/ChangesPanel", stub);
+vi.mock("@/features/repository/insights/InsightsPanel", stub);
+vi.mock("@/features/repository/OpRecoveryBanner", stub);
+vi.mock("@/features/repository/PrCreateBanner", stub);
+vi.mock("@/features/repository/PublishPendingBanner", stub);
+vi.mock("@/features/repository/RepoHeader", stub);
+vi.mock("@/features/repository/use-nav-lens-sync", stub);
+vi.mock("@/features/repository/usePrNotifications", stub);
+vi.mock("@/features/repository/useRepoVisibilityProbe", stub);
+vi.mock("@/features/repository/WorktreeRemovalBanner", stub);
+
+const A = "C:/Repos/A";
+const B = "C:/Repos/B";
+
+afterEach(() => cleanup());
+
+describe("RepositoryView: the Actions run detail per repository visit", () => {
+  it("remounts the run slots after an away-and-back it rendered as one move", () => {
+    act(() => {
+      useUiStore.setState({
+        view: "repo",
+        repoPath: A,
+        repoName: A,
+        repoTab: "actions",
+        selectedRunId: 7,
+      });
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RepositoryView />
+      </QueryClientProvider>,
+    );
+    const before = screen.getByTestId("run-slots");
+    act(() => {
+      const visit = useUiStore.getState().repoVisit;
+      useUiStore.setState({ repoPath: B, repoVisit: visit + 1 });
+      useUiStore.setState({ repoPath: A, repoVisit: visit + 2 });
+    });
+    const after = screen.getByTestId("run-slots");
+    expect(after).not.toBe(before);
+    expect(Number(after.textContent)).toBe(Number(before.textContent) + 1);
+  });
+});

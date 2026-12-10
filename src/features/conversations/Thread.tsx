@@ -219,6 +219,10 @@ export function Thread({
   const kept = useKeptDraft(editing ? keptId : null);
   const draft = kept.text;
   const setDraft = kept.setText;
+  // The body the edit began from, so another client's revision landing under
+  // an untouched editor doesn't make Cancel ask. A remounted edit (rows
+  // rebuilt around it) has none and compares with the live body.
+  const [editBase, setEditBase] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [saving, setSaving] = useState(false);
   // The ref gates a second submit fired before the `saving` render lands.
@@ -335,6 +339,7 @@ export function Thread({
                     className={MENU_HELD_ROW_CLASS}
                     onClick={() => {
                       setDraft(thread.body);
+                      setEditBase(thread.body);
                       setEditing(true);
                     }}
                   >
@@ -409,6 +414,7 @@ export function Thread({
           <CommentEditor
             ariaLabel="Edit comment"
             value={draft}
+            original={editBase ?? thread.body}
             onChange={setDraft}
             autoFocus={!kept.restored}
             canSubmit={

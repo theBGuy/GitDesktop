@@ -214,17 +214,17 @@ export function usePendingIssueWrites(repo: string): PendingRepoWrite[] {
   return useMutationCacheSnapshot(select, NO_REPO_WRITES);
 }
 
-export function useIssueList(
+/** Shared by {@link useIssueList} and imperative reads, so both name one entry. */
+export const issueListOptions = (
   repo: string,
-  enabled: boolean,
   state: api.IssueStateFilter,
   limit: number | undefined,
   lens: RemoteLens,
   filter: RemoteListFilter | null = null,
-) {
-  return useQuery({
+) =>
+  queryOptions({
     // The filter key is APPENDED (index 6) so the existing axis indices — and the
-    // positional axes list below — don't shift.
+    // positional axes list in useIssueList — don't shift.
     queryKey: [
       ...repoKeys.issueList(repo),
       lens,
@@ -233,7 +233,6 @@ export function useIssueList(
       remoteListFilterKey(filter),
     ] as const,
     queryFn: () => api.forgeIssueList(repo, state, limit, lens, filter),
-    enabled,
     staleTime: 30_000,
     // issuesDisabled is permanent and invalidArgument deterministic per scope (filter
     // caps, magic values, GitLab's walk horizon), so a retry reaches the same refusal;
@@ -243,8 +242,21 @@ export function useIssueList(
         isAppError(err) &&
         (err.kind === "issuesDisabled" || err.kind === "invalidArgument")
       ) && shouldRetryQuery(failureCount, err),
-    // State, limit and filter stay free so a tab switch, "Load more" or a filter
-    // change keeps the current rows instead of flashing skeletons, but lens must
+  });
+
+export function useIssueList(
+  repo: string,
+  enabled: boolean,
+  state: api.IssueStateFilter,
+  limit: number | undefined,
+  lens: RemoteLens,
+  filter: RemoteListFilter | null = null,
+) {
+  return useQuery({
+    ...issueListOptions(repo, state, limit, lens, filter),
+    enabled,
+    // State, limit and filter stay free so a state-tab change, "Load more" or a
+    // filter change keeps the current rows instead of flashing skeletons, but lens must
     // match: a fork numbers issues independently of its parent, so another lens's
     // rows misdescribe the list and a click on one navigates to a different issue.
     // A page kept on this tab's own state (index 4) is filed by row state; another

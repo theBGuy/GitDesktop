@@ -3,6 +3,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import type { PaintedCut, PaintedView } from "@/features/diff/painted-view";
 import {
   SHOW_WHITESPACE_LABEL,
@@ -214,6 +215,7 @@ function renderPane({
           pinned = p;
         }}
       />
+      <ConfirmDialogHost />
     </QueryClientProvider>
   );
   const view = render(ui({ drawn: drawnDiff, cut, mounts }));
@@ -597,6 +599,15 @@ describe("an open list edit pins its row", () => {
       "note c2 more",
     );
     await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
+    );
+    // Hidden ones too: the prompt hides the editor from role queries.
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("textbox", { name: "Edit comment", hidden: true }),
+      ).toBeNull(),
+    );
     await waitFor(() => expect(listed("c2")).toBe(false));
     expect(pane.pinned()).toEqual(new Set());
   });
@@ -615,6 +626,15 @@ describe("an open list edit pins its row", () => {
     expect(screen.getByText("x:2")).toBeTruthy();
     expect(screen.queryByText(/inline after/)).toBeNull();
     await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
+    );
+    // Hidden ones too: the prompt hides the editor from role queries.
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("textbox", { name: "Edit comment", hidden: true }),
+      ).toBeNull(),
+    );
     await waitFor(() => expect(listed("c2")).toBe(false));
   });
 });

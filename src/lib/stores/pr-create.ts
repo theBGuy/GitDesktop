@@ -399,6 +399,12 @@ export function consumeLastFailed(repoPath: string, head: string): boolean {
   return lastFailed.delete(failKey(repoPath, head));
 }
 
+/** Whether {@link consumeLastFailed} would find the latch, without spending it:
+ *  a close asks this to learn whether the next open keeps its draft. */
+export function hasLastFailed(repoPath: string, head: string): boolean {
+  return lastFailed.has(failKey(repoPath, head));
+}
+
 /** Every lane entry for one repo, oldest first — guard-released holds included,
  *  since the list strip is what they exist for. A surface that speaks for the
  *  GUARD filters on {@link laneBlocks}. */

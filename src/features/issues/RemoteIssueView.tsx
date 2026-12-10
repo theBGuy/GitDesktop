@@ -1980,9 +1980,8 @@ export function RemoteIssueView({
         open={edit.open && hold.interactive}
         onOpenChange={edit.setOpen}
         title="Edit issue"
+        discardNoun="issue"
         description={`Updates the title and description of #${number} on ${remoteLabel}.`}
-        contentClassName="sm:max-w-lg"
-        bodyTextareaClassName="max-h-72 min-h-24 resize-y font-mono"
         mentions={mentions}
         attachments={editAttachments}
         hostedImages={hostedImagesFor(mentions.refs?.repoPath, mentions.ghHost)}

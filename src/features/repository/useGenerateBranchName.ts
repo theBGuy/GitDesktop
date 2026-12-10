@@ -1,6 +1,15 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
 import { toast } from "sonner";
-import { useAiStream } from "@/features/conversations/useAiStream";
+import {
+  type Settings,
+  useAiStream,
+} from "@/features/conversations/useAiStream";
+import {
+  awaitQueryInput,
+  type InputWait,
+  startInputWait,
+} from "@/lib/ai/generate-inputs";
 import {
   aiExcludePatterns,
   filterPathsByAiIgnore,
@@ -12,9 +21,15 @@ import {
   gitStagedDiff,
   readRepoInstructions,
 } from "@/lib/git/api";
-import { sanitizeRefName } from "@/lib/git/ref-name";
+import { branchesOptions } from "@/lib/git/queries";
+import { isSessionBranchName, sanitizeRefName } from "@/lib/git/ref-name";
 import type { FileEntry } from "@/lib/git/types";
 import { branchNameEmptyMessage } from "./branch-name-empty";
+import { resolveCommittedNameSource } from "./committed-name-source";
+
+/** What a generated name was built from: the in-progress changes, or the named
+ *  ref's committed work. */
+export type BranchNameSource = "working-tree" | "committed";
 
 /** Raw diff bytes requested from the backend; prompt budgeting trims further. */
 const RAW_DIFF_MAX_BYTES = 200_000;
@@ -41,31 +56,60 @@ export interface CommittedNameSource {
  * working tree vs HEAD, plus untracked file names), using the existing branches
  * as a convention reference. When the tree is clean — or when the branch being
  * named isn't the checked-out one, so the working tree doesn't describe it at
- * all (`useWorkingTree: false`) — it names the branch from `committedFallback`
- * instead. The caller gates the affordance on at least one source being
- * available and decides which of them the commit subjects describe.
+ * all (`useWorkingTree: false`) — it names the branch from its committed work
+ * (`committedRev`) instead. The branch list and the committed-work lookup
+ * are read inside the run under its input wait, never passed in. The caller
+ * gates the affordance on at least one source being available and decides
+ * which of them the commit subjects describe.
  */
 export function useGenerateBranchName(repoPath: string) {
   const { generating, cancel, run } = useAiStream(repoPath);
+  const queryClient = useQueryClient();
 
   const generate = useCallback(
     async (opts: {
       entries: FileEntry[];
-      recentBranches: string[];
       /** Whether the working tree describes the branch being named. False when
        *  renaming a branch that isn't checked out — its working tree belongs to
        *  the checked-out branch, so it must not be read at all. */
       useWorkingTree: boolean;
-      /** Subjects to accompany the WORKING-TREE prompt. Empty unless the
-       *  branch's commits describe the same work as the in-progress changes
+      /** The ref being named, in rev form; null when the host suppresses its
+       *  committed work (a create whose base isn't the branch you're on). */
+      committedRev: string | null;
+      /** Whether the branch's commit subjects accompany the WORKING-TREE prompt:
+       *  only when they describe the same work as the in-progress changes
        *  (renaming the checked-out branch) — in the create dialog they describe
        *  the parent branch and would bias the name away from the new work. */
-      workingTreeSubjects: string[];
-      /** The committed work of the branch being named, when it has any. */
-      committedFallback: CommittedNameSource | null;
-      onName: (name: string) => void;
+      subjectsDescribeTree: boolean;
+      /** `source` names what the prompt described, so a host can tell a name
+       *  that follows HEAD's commits from one that follows the working tree. */
+      onName: (name: string, source: BranchNameSource) => void;
     }) => {
-      const buffer = await run(async (settings) => {
+      const used: { source: BranchNameSource } = { source: "working-tree" };
+      const buildRequest = async (
+        settings: Settings,
+        signal: AbortSignal,
+        wait: InputWait,
+      ) => {
+        // Started before the other reads so they overlap; awaited where used.
+        const branchNames = awaitQueryInput(
+          queryClient,
+          branchesOptions(repoPath),
+          wait,
+        ).then((branches) =>
+          (branches ?? [])
+            .filter((b) => !isSessionBranchName(b.name))
+            .map((b) => b.name),
+        );
+        const committedSource =
+          opts.committedRev === null
+            ? Promise.resolve(null)
+            : resolveCommittedNameSource(
+                queryClient,
+                repoPath,
+                opts.committedRev,
+                wait,
+              );
         const exclude = await aiExcludePatterns(
           repoPath,
           settings.aiIgnorePatterns,
@@ -100,6 +144,11 @@ export function useGenerateBranchName(repoPath: string) {
         // Every pair summed below is wire-subset (`StagedDiff` and
         // `filterPathsByAiIgnore` counts), so the sums stay subset too.
         if (diff && (diff.files.length > 0 || untracked.paths.length > 0)) {
+          const [recentBranches, source] = await Promise.all([
+            branchNames,
+            opts.subjectsDescribeTree ? committedSource : null,
+          ]);
+          if (signal.aborted) return null;
           return buildBranchNamePrompt({
             diffText: diff.text,
             diffTruncated: diff.truncated,
@@ -107,8 +156,8 @@ export function useGenerateBranchName(repoPath: string) {
             untrackedPaths: untracked.paths,
             excludedFiles: diff.excludedFiles + untracked.excluded,
             unreadableFiles: diff.unreadableFiles + untracked.unreadable,
-            commitSubjects: opts.workingTreeSubjects,
-            recentBranches: opts.recentBranches,
+            commitSubjects: source?.subjects ?? [],
+            recentBranches,
             repoInstructions,
             globalInstructions: settings.globalInstructions,
           });
@@ -117,7 +166,8 @@ export function useGenerateBranchName(repoPath: string) {
         // No usable working tree: name the branch from what it has already
         // committed — the three-dot diff vs the default branch, the same set a
         // PR would show, taken against the ref actually being named.
-        const fallback = opts.committedFallback;
+        const fallback = await committedSource;
+        if (signal.aborted) return null;
         const committed = fallback
           ? await gitBranchDiff(
               repoPath,
@@ -132,6 +182,9 @@ export function useGenerateBranchName(repoPath: string) {
           committed &&
           (committed.files.length > 0 || committed.text !== "")
         ) {
+          const recentBranches = await branchNames;
+          if (signal.aborted) return null;
+          used.source = "committed";
           return buildBranchNamePrompt({
             diffText: committed.text,
             diffTruncated: committed.truncated,
@@ -150,7 +203,7 @@ export function useGenerateBranchName(repoPath: string) {
               (diff?.unreadableFiles ?? 0) +
               untracked.unreadable,
             commitSubjects: fallback.subjects,
-            recentBranches: opts.recentBranches,
+            recentBranches,
             repoInstructions,
             globalInstructions: settings.globalInstructions,
           });
@@ -185,14 +238,23 @@ export function useGenerateBranchName(repoPath: string) {
           }),
         );
         return null;
+      };
+
+      const buffer = await run(async (settings, signal) => {
+        const { wait, stop } = startInputWait(signal);
+        try {
+          return await buildRequest(settings, signal, wait);
+        } finally {
+          stop();
+        }
       });
 
       if (buffer === null) return;
       const name = sanitizeRefName(extractBranchName(buffer));
-      if (name) opts.onName(name);
+      if (name) opts.onName(name, used.source);
       else toast.error("Couldn't generate a branch name — try again.");
     },
-    [repoPath, run],
+    [repoPath, run, queryClient],
   );
 
   return { generate, cancel, generating };

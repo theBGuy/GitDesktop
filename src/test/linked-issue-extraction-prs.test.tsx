@@ -6,6 +6,7 @@ import {
   useJiraMentionChips,
   useLinkedIssueChips,
 } from "@/features/pulls/useLinkedIssueChips";
+import { startInputWait } from "@/lib/ai/generate-inputs";
 import { forgeIssueList, forgeIssueView } from "@/lib/git/api";
 import type { IssueDetails, IssueInfo } from "@/lib/git/types";
 import { jiraIssueList, jiraIssueView } from "@/lib/jira/api";
@@ -176,5 +177,302 @@ describe("Jira mention extraction", () => {
       expect(result.current.chips.map((c) => c.key)).toEqual(["PROJ-7"]),
     );
     expect(jiraIssueView).toHaveBeenCalledTimes(2);
+  });
+});
+
+function deferredOf<T>() {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((r) => (resolve = r));
+  return { promise, resolve };
+}
+
+const row = (number: number, title: string): IssueInfo => ({
+  ...OPEN_FIVE,
+  number,
+  url: `https://github.com/o/r/issues/${number}`,
+  title,
+});
+
+/** A run's input wait, ended by `stop` or after `ms`. */
+const inputWait = (ms?: number) =>
+  startInputWait(new AbortController().signal, ms);
+
+function renderPinned(opts: {
+  headBranch: string | null;
+  commitSubjects: string[];
+}) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  return renderHook(
+    () =>
+      useLinkedIssueChips({
+        repoPath: "C:/r/app",
+        lens: "origin",
+        enabled: true,
+        ...opts,
+      }),
+    { wrapper },
+  );
+}
+
+describe("pinCandidates: a run's issue candidates, read under its wait (T3)", () => {
+  beforeEach(() => {
+    vi.mocked(forgeIssueList).mockReset();
+    vi.mocked(forgeIssueView).mockReset();
+  });
+
+  // Control: drop the page-pin arm of the candidate derivation; first failure:
+  // the #12 assertion.
+  it("pins a branch-named issue from a page that answers after the pin (a)", async () => {
+    const page = deferredOf<IssueInfo[]>();
+    vi.mocked(forgeIssueList).mockImplementation(() => page.promise);
+    const { result } = renderPinned({
+      headBranch: "fix/12-labels",
+      commitSubjects: [],
+    });
+    const resolve = result.current.pinCandidates();
+    const { wait, stop } = inputWait();
+    const out = resolve(true, wait);
+    const outranking = Array.from({ length: 9 }, (_, i) =>
+      row(20 + i, `Fix labels ${i}`),
+    );
+    await act(async () => page.resolve([...outranking, row(12, "Unrelated")]));
+    const got = await out;
+    stop();
+    expect(got.map((c) => c.number)).toContain(12);
+  });
+
+  it("joins a probed issue, never a probed pull request or an unanswered probe (b)", async () => {
+    vi.mocked(forgeIssueList).mockResolvedValue([OPEN_FIVE]);
+    const unanswered = deferredOf<IssueDetails>();
+    vi.mocked(forgeIssueView).mockImplementation(async (_repo, n) => {
+      if (n === 40)
+        return {
+          ...probed("https://github.com/o/r/issues/40"),
+          number: 40,
+          title: "Forty",
+          state: "OPEN",
+        };
+      if (n === 41)
+        return { ...probed("https://github.com/o/r/pull/41"), number: 41 };
+      return unanswered.promise;
+    });
+    const { result } = renderPinned({
+      headBranch: "main",
+      commitSubjects: ["a (#40)", "b (#41)", "c (#42)"],
+    });
+    const resolve = result.current.pinCandidates();
+    const { wait, stop } = inputWait(200);
+    let got: { number: number }[] = [];
+    await act(async () => {
+      got = await resolve(true, wait);
+    });
+    stop();
+    const numbers = got.map((c) => c.number);
+    expect(numbers).toContain(40);
+    expect(numbers).not.toContain(41);
+    expect(numbers).not.toContain(42);
+    await act(async () =>
+      unanswered.resolve(probed("https://github.com/o/r/issues/42")),
+    );
+  });
+
+  it("titles an untitled chip from the page that answers after the pin (c)", async () => {
+    const page = deferredOf<IssueInfo[]>();
+    vi.mocked(forgeIssueList).mockImplementation(() => page.promise);
+    const { result } = renderPinned({ headBranch: "main", commitSubjects: [] });
+    act(() => result.current.resetWith([{ number: 5, keyword: "closes" }]));
+    const resolve = result.current.pinCandidates();
+    const { wait, stop } = inputWait();
+    const out = resolve(true, wait);
+    await act(async () => page.resolve([OPEN_FIVE]));
+    const got = await out;
+    stop();
+    expect(got[0]).toEqual({ number: 5, title: "A thing", state: "OPEN" });
+  });
+
+  it("answers nothing when unusable, and feeds nothing to a cycle reset during the wait (d)", async () => {
+    const page = deferredOf<IssueInfo[]>();
+    vi.mocked(forgeIssueList).mockImplementation(() => page.promise);
+    const { result } = renderPinned({ headBranch: "main", commitSubjects: [] });
+    const { wait, stop } = inputWait();
+    expect(await result.current.pinCandidates()(false, wait)).toEqual([]);
+    const resolve = result.current.pinCandidates();
+    const out = resolve(true, wait);
+    act(() => result.current.resetWith([]));
+    await act(async () => page.resolve([OPEN_FIVE]));
+    expect((await out).map((c) => c.number)).toEqual([5]);
+    stop();
+    act(() => result.current.upsertFromDraft({ closes: [5], relates: [] }));
+    expect(result.current.chips).toEqual([]);
+  });
+
+  it("reads the page and bucket of the lens its run names (e)", async () => {
+    vi.mocked(forgeIssueList).mockImplementation(async (_r, _s, _l, lens) =>
+      lens === "upstream" ? [row(31, "Parent crash")] : [row(77, "Fork chore")],
+    );
+    const { result } = renderPinned({ headBranch: "main", commitSubjects: [] });
+    act(() => result.current.resetWith([{ number: 7, keyword: "relates" }]));
+    const resolve = result.current.pinCandidates();
+    const { wait, stop } = inputWait();
+    let got: { number: number }[] = [];
+    await act(async () => {
+      got = await resolve(true, wait, {
+        sig: { repoPath: "C:/r/app", lens: "upstream" },
+      });
+    });
+    stop();
+    expect(got.map((c) => c.number)).toEqual([31]);
+    expect(
+      vi.mocked(forgeIssueList).mock.calls.some((c) => c[3] === "upstream"),
+    ).toBe(true);
+  });
+
+  // Control: read the generation inside the resolver call instead of in
+  // pinCandidates; first failure A2.
+  it("keeps the pressed cycle's candidates and feeds no reseeded cycle (g)", async () => {
+    vi.mocked(forgeIssueList).mockResolvedValue([row(12, "Twelve")]);
+    const { result } = renderPinned({ headBranch: "main", commitSubjects: [] });
+    await waitFor(() => expect(forgeIssueList).toHaveBeenCalled());
+    await act(async () => undefined);
+    const resolve = result.current.pinCandidates();
+    act(() => result.current.resetWith([]));
+    const { wait, stop } = inputWait();
+    let got: { number: number }[] = [];
+    await act(async () => {
+      got = await resolve(true, wait);
+    });
+    stop();
+    // A1
+    expect(got.map((c) => c.number)).toContain(12);
+    act(() => result.current.upsertFromDraft({ closes: [12], relates: [] }));
+    // A2
+    expect(result.current.chips).toEqual([]);
+  });
+
+  // Control: invert the resolver's generation check; first failure: the chip
+  // assertion.
+  it("adds the model's issue from a run of the same cycle (g, positive)", async () => {
+    vi.mocked(forgeIssueList).mockResolvedValue([row(12, "Twelve")]);
+    const { result } = renderPinned({ headBranch: "main", commitSubjects: [] });
+    await waitFor(() => expect(forgeIssueList).toHaveBeenCalled());
+    await act(async () => undefined);
+    const resolve = result.current.pinCandidates();
+    const { wait, stop } = inputWait();
+    await act(async () => {
+      await resolve(true, wait);
+    });
+    stop();
+    act(() => result.current.upsertFromDraft({ closes: [12], relates: [] }));
+    expect(result.current.chips.map((c) => c.number)).toEqual([12]);
+  });
+});
+
+const LINK = {
+  siteHost: "acme.atlassian.net",
+  projectKey: "PROJ",
+  projectName: "Project",
+};
+const jiraRow = (key: string, summary: string) =>
+  ({
+    key,
+    summary,
+    statusCategory: "new",
+    updatedAt: "2026-01-01T00:00:00Z",
+  }) as Awaited<ReturnType<typeof jiraIssueList>>[number];
+
+function renderPinnedJira(headBranch: string) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  return renderHook(
+    () =>
+      useJiraMentionChips({
+        repoPath: "C:/r/app",
+        enabled: true,
+        headBranch,
+        commitSubjects: [],
+        link: LINK,
+      }),
+    { wrapper },
+  );
+}
+
+describe("pinCandidates: a run's Jira candidates, read under its wait (T3)", () => {
+  beforeEach(() => {
+    vi.mocked(jiraIssueList).mockReset();
+    vi.mocked(jiraIssueView).mockReset();
+  });
+
+  it("orders chips, then page-hit keys, then ranked rows, with no per-key probe (f)", async () => {
+    const page = deferredOf<Awaited<ReturnType<typeof jiraIssueList>>>();
+    vi.mocked(jiraIssueList).mockImplementation(() => page.promise);
+    // The hook's own seeding probes an untitled chip; the run never does.
+    vi.mocked(jiraIssueView).mockResolvedValue({
+      ...jiraProbed,
+      key: "PROJ-1",
+    });
+    const { result } = renderPinnedJira("proj-7-fix");
+    await act(async () => result.current.resetWith(["PROJ-1"]));
+    const resolve = result.current.pinCandidates();
+    const { wait, stop } = inputWait();
+    expect(await resolve(null, wait)).toEqual([]);
+    const probesBefore = vi.mocked(jiraIssueView).mock.calls.length;
+    const out = resolve(LINK, wait);
+    await act(async () =>
+      page.resolve([
+        jiraRow("PROJ-3", "Other work"),
+        jiraRow("PROJ-7", "Fix the thing"),
+        jiraRow("PROJ-1", "The chip"),
+      ]),
+    );
+    const got = await out;
+    stop();
+    expect(got.map((c) => c.key)).toEqual(["PROJ-1", "PROJ-7", "PROJ-3"]);
+    expect(vi.mocked(jiraIssueView).mock.calls.length).toBe(probesBefore);
+  });
+
+  // Control: read the generation inside the resolver call instead of in
+  // pinCandidates; first failure: the no-chip assertion.
+  it("keeps the pressed cycle's candidates and feeds no reseeded cycle (g)", async () => {
+    vi.mocked(jiraIssueList).mockResolvedValue([jiraRow("PROJ-7", "Seven")]);
+    const { result } = renderPinnedJira("main");
+    await waitFor(() => expect(jiraIssueList).toHaveBeenCalled());
+    await act(async () => undefined);
+    const resolve = result.current.pinCandidates();
+    act(() => result.current.resetWith([]));
+    const { wait, stop } = inputWait();
+    let got: { key: string }[] = [];
+    await act(async () => {
+      got = await resolve(LINK, wait);
+    });
+    stop();
+    expect(got.map((c) => c.key)).toContain("PROJ-7");
+    act(() => result.current.upsertFromDraft({ jiraMentions: ["PROJ-7"] }));
+    expect(result.current.chips).toEqual([]);
+  });
+
+  // Control: invert the resolver's generation check; first failure: the chip
+  // assertion.
+  it("adds the model's mention from a run of the same cycle (g, positive)", async () => {
+    vi.mocked(jiraIssueList).mockResolvedValue([jiraRow("PROJ-7", "Seven")]);
+    const { result } = renderPinnedJira("main");
+    await waitFor(() => expect(jiraIssueList).toHaveBeenCalled());
+    await act(async () => undefined);
+    const resolve = result.current.pinCandidates();
+    const { wait, stop } = inputWait();
+    await act(async () => {
+      await resolve(LINK, wait);
+    });
+    stop();
+    act(() => result.current.upsertFromDraft({ jiraMentions: ["PROJ-7"] }));
+    expect(result.current.chips.map((c) => c.key)).toEqual(["PROJ-7"]);
   });
 });

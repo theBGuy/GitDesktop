@@ -223,3 +223,16 @@ describe("New discussion: created with its number or link unknown", () => {
     });
   });
 });
+
+describe("New discussion: a repository visit the dialog never rendered", () => {
+  it("closes the draft after an away-and-back", async () => {
+    mount();
+    await fillTitle("A title");
+    act(() => {
+      const visit = useUiStore.getState().repoVisit;
+      useUiStore.setState({ repoPath: "C:/other", repoVisit: visit + 1 });
+      useUiStore.setState({ repoPath: REPO, repoVisit: visit + 2 });
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+});

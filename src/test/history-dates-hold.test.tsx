@@ -93,6 +93,9 @@ afterAll(() => {
 });
 
 beforeEach(() => {
+  useUiStore.setState({
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   vi.clearAllMocks();
   vi.mocked(loadSettings).mockImplementation(async () =>
     structuredClone(DEFAULT_SETTINGS),
@@ -272,15 +275,26 @@ describe("Edit dates while History offers no single commit", () => {
     expect(item).toHaveAttribute("aria-disabled", "true");
   });
 
-  it("a search carried across a repo switch still holds the new repo's item", async () => {
+  it("a repo switch landing on a place that is searching holds the new repo's item", async () => {
     const { container, switchTo } = renderHistory();
     await waitFor(() => expect(rowOf(container, HASH_HEAD)).toBeDefined());
-    await startSearch();
-    await waitFor(() =>
-      expect(useUiStore.getState().historyDatesHold).toBe("search"),
+    fireEvent.click(rowOf(container, HASH_HEAD));
+    await waitFor(() => expect(palette()).toBe("true"));
+    expect(useUiStore.getState().historyDatesHold).toBeNull();
+    // B lands with its own place, left searching, in the same set as a landing.
+    act(() =>
+      useUiStore.setState({
+        repoPath: REPO_B,
+        repoVisit: useUiStore.getState().repoVisit + 1,
+        listFilters: {
+          ...useUiStore.getInitialState().listFilters,
+          historySearch: "zzz",
+          historySearchAll: true,
+        },
+      }),
     );
-    act(() => useUiStore.setState({ repoPath: REPO_B }));
     switchTo(REPO_B);
+    expect(screen.getByPlaceholderText(PLACEHOLDER)).toHaveValue("zzz");
     await waitFor(() =>
       expect(useUiStore.getState().historyDatesHold).toBe("search"),
     );

@@ -13,6 +13,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import type { EditorExpand } from "@/components/use-expandable-editor";
 import type { MentionSource } from "@/features/conversations/useMentionCandidates";
 import type { DraftAttachmentsHandle } from "@/lib/attachments/use-draft-attachments";
 import { clipTitleFromText } from "@/lib/clip-title";
@@ -124,6 +125,9 @@ export function MarkdownField({
   placeholder,
   rows,
   disabled,
+  readOnly,
+  longForm,
+  expand,
   textareaClassName,
   actions,
   mentions,
@@ -134,6 +138,13 @@ export function MarkdownField({
   placeholder?: string;
   rows?: number;
   disabled?: boolean;
+  /** Keeps focus but edits nothing; see `MarkdownEditor`. */
+  readOnly?: boolean;
+  /** Long-form description sizing; see `MarkdownEditor`. */
+  longForm?: boolean;
+  /** The hosting dialog's expand toggle (`useExpandableEditor`). Expanded, the
+   *  field and its editor fill the flex column the dialog's body becomes. */
+  expand?: EditorExpand;
   textareaClassName?: string;
   actions?: ReactNode;
   /** Opt in to `@`/`#`/`!` autocomplete — only forms whose forge autolinks the
@@ -146,14 +157,22 @@ export function MarkdownField({
 }) {
   const field = useFieldContext<string>();
   const id = useId();
+  const fill = expand?.expanded === true;
   return (
-    <div className="space-y-2">
+    // No `min-h-0` while filling: `min-height: auto` floors the field at its
+    // label plus the editor's own minimum, so a short window scrolls the body
+    // and the editor never paints over the fields below.
+    <div className={fill ? "flex flex-1 flex-col gap-2" : "space-y-2"}>
       {label && <Label htmlFor={id}>{label}</Label>}
       <MarkdownEditor
         id={id}
         placeholder={placeholder}
         rows={rows}
         disabled={disabled}
+        readOnly={readOnly}
+        fill={fill}
+        longForm={longForm}
+        expand={expand}
         textareaClassName={textareaClassName}
         actions={actions}
         mentions={mentions}

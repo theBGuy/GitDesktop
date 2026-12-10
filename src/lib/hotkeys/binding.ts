@@ -207,6 +207,29 @@ export function hasModifier(binding: string): boolean {
   return binding.includes("mod+") || binding.includes("alt+");
 }
 
+/** Marks a control that yields one chord (its value, in binding notation) to
+ *  the dialog around it: it keeps the key from its own handling but can't
+ *  stop its editor library preventing it, so the prevention means nothing. */
+export const YIELDS_CHORD_ATTR = "data-yields-chord";
+
+/** Whether a dialog-local chord matcher leaves an already-prevented keydown
+ *  alone: something below it acted on the key, so it declines every prevented
+ *  event but the chord the target's {@link YIELDS_CHORD_ATTR} ancestor yields.
+ *  A held button never prevents a chord (`heldButtonRender` passes every key
+ *  but a bare Enter or Space through). Controls that do keep one, so the chord
+ *  stays declined there as the window listener declines it too: a Base UI
+ *  checkbox (read-only included) keeps Space held with any modifier, and a
+ *  disabled tab, menu or option item swallows every key but Tab. */
+export function preventedByControl(
+  e: { defaultPrevented: boolean; target: EventTarget | null },
+  binding: string,
+): boolean {
+  if (!e.defaultPrevented) return false;
+  const target = e.target instanceof Element ? e.target : null;
+  const yielder = target?.closest(`[${YIELDS_CHORD_ATTR}]`);
+  return yielder?.getAttribute(YIELDS_CHORD_ATTR) !== binding;
+}
+
 /** Whether a LIVE keyboard event carries a chord modifier an app binding may
  *  own — Ctrl/Meta/Alt, NOT Shift (Shift+Space must stay swallowed on rows or
  *  it scrolls). AltGraph composes characters while reporting ctrl+alt, so it is

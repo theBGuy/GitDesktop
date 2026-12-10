@@ -17,6 +17,7 @@ import {
   type Mock,
   vi,
 } from "vitest";
+import { LONG_FORM_MAX_H } from "@/components/long-form-size";
 import { PR_SWITCH_LOADING_REASON } from "@/features/pulls/PrMergeabilityBanner";
 import { ReviewHistory } from "@/features/pulls/ReviewHistory";
 import type { RemoteLens } from "@/lib/git/types";
@@ -574,6 +575,19 @@ describe("row layout and isolation", () => {
     // DisabledReasonButton wraps the button in its reason span.
     const wrapper = postButton().parentElement;
     expect(wrapper?.parentElement?.firstElementChild).toBe(wrapper);
+  });
+
+  it("keeps the trim box at its fixed cap, under the panel's header", async () => {
+    state.done = [rec("a")];
+    const { user } = await renderOpen("a");
+    await user.click(
+      screen.getByRole("button", { name: /Trim before re-running/ }),
+    );
+    const box = screen.getByRole("textbox", {
+      name: "Edit the previous review's findings",
+    });
+    expect(box).toHaveClass("max-h-72", "min-h-24", "resize-y", "font-mono");
+    expect(box).not.toHaveClass(LONG_FORM_MAX_H);
   });
 
   it("imports nothing from the live review store", () => {

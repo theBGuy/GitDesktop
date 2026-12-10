@@ -173,6 +173,13 @@ function IssueHarness() {
 
 afterEach(cleanup);
 
+beforeEach(() => {
+  useUiStore.setState({
+    repoPath: "C:/repo",
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
+});
+
 /** Renders, then flushes the update Base UI's ScrollArea schedules after mount,
  *  so it lands inside act() rather than warning. */
 async function renderSettled(ui: ReactElement) {
@@ -832,7 +839,8 @@ describe("PullRequestsPanel align of a GitLab MR mid-merge", () => {
   }
 
   /** Mounts the panel on PR `number`, armed unless `arm` is false; `seed`
-   *  writes the client's cache before the first render. */
+   *  writes the client's cache before the first render, and `watch: false`
+   *  leaves out the detail view's own details read. */
   function renderArmed(
     number: number,
     {
@@ -840,11 +848,13 @@ describe("PullRequestsPanel align of a GitLab MR mid-merge", () => {
       arm = true,
       detailsState = "MERGING",
       seed,
+      watch = true,
     }: {
       forge?: ForgeStatus;
       arm?: boolean;
       detailsState?: string;
       seed?: (client: QueryClient) => void;
+      watch?: boolean;
     } = {},
   ) {
     vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
@@ -875,7 +885,7 @@ describe("PullRequestsPanel align of a GitLab MR mid-merge", () => {
     render(
       <QueryClientProvider client={client}>
         <SwitchablePanel />
-        <DetailsWatcher number={number} />
+        {watch ? <DetailsWatcher number={number} /> : null}
       </QueryClientProvider>,
     );
     return client;
@@ -1009,6 +1019,38 @@ describe("PullRequestsPanel align of a GitLab MR mid-merge", () => {
     expect(listCalls("merged")).toBe(mergedListBefore + 1);
     // The page the align left is not re-read.
     expect(listCalls("open")).toBe(openListBefore);
+  });
+
+  it("refreshes nothing when the store refuses a settle whose probe outranked the details", async () => {
+    // The details say MERGING (Closed) and the probe says merged (Merged), so
+    // the settle's tab differs from the details' and only `acted` holds the refresh.
+    answers[7] = [{ locked: false, state: "MERGED" }];
+    const scrolled = recordScrolls();
+    const settle = useUiStore.getState().settlePrAlign;
+    const refused = vi.fn(() => ({ acted: false, moved: false }));
+    useUiStore.setState({ settlePrAlign: refused });
+    try {
+      let invalidate: ReturnType<typeof vi.spyOn> | undefined;
+      renderArmed(7, {
+        seed: (client) => {
+          invalidate = vi.spyOn(client, "invalidateQueries");
+        },
+      });
+      await until(() => refused.mock.calls.length > 0, "the refused settle");
+      await ticks();
+      expect(probeCalls(7)).toBeGreaterThan(0);
+      expect(refused).toHaveBeenCalledWith(
+        { repoPath: "C:/repo", pr: { kind: "remote", id: "7" } },
+        { tab: "merged", revealArchived: false },
+      );
+      expect(invalidate).toBeDefined();
+      expect(invalidate).not.toHaveBeenCalled();
+      expect(useUiStore.getState().listFilters.prState).toBe("open");
+      expect(pressedTab()).toBe("Open");
+      expect(scrolled).toEqual([]);
+    } finally {
+      useUiStore.setState({ settlePrAlign: settle });
+    }
   });
 
   it("re-reads the landing page when the user already sits on that tab", async () => {
@@ -1403,8 +1445,15 @@ describe("PullRequestsPanel align of a GitLab MR mid-merge", () => {
     expect(held.calls).toBeGreaterThan(0);
     expect(scrolled).toEqual([]);
     // Repository B with the same number selected; its Merged page lists it.
+    // B lands with its own place, left on Merged, in the same set as a landing.
     await act(async () => {
-      useUiStore.setState({ repoPath: "C:/repo-b" });
+      useUiStore.setState({
+        repoPath: "C:/repo-b",
+        listFilters: {
+          ...useUiStore.getInitialState().listFilters,
+          prState: "merged",
+        },
+      });
       panelRepo.show("C:/repo-b");
     });
     await until(rowSevenDrawn, "B's row 7 drawn");
@@ -1419,6 +1468,79 @@ describe("PullRequestsPanel align of a GitLab MR mid-merge", () => {
     await ticks();
     expect(scrollsTo(scrolled, "remote:7")).toBe(0);
   });
+
+  it("drops a pending scroll after an away-and-back the panel never rendered", async () => {
+    const { client, scrolled } = await cachedMergedWithoutRow();
+    const { held, release } = holdCancels(client);
+    await settleOnMerged();
+    await ticks();
+    expect(held.calls).toBeGreaterThan(0);
+    expect(scrolled).toEqual([]);
+    act(() => {
+      const s = useUiStore.getState();
+      useUiStore.setState({
+        repoPath: "C:/repo-b",
+        repoVisit: s.repoVisit + 1,
+        selectedPr: null,
+      });
+      useUiStore.setState({
+        repoPath: "C:/repo",
+        repoVisit: s.repoVisit + 2,
+        selectedPr: s.selectedPr,
+        listFilters: s.listFilters,
+      });
+    });
+    await release();
+    await until(rowSevenDrawn, "row 7 drawn");
+    await ticks();
+    expect(scrollsTo(scrolled, "remote:7")).toBe(0);
+  });
+
+  it("gives the same MR opened again in a later visit a full lock-poll budget, on re-read details", async () => {
+    answers[7] = [
+      ...Array.from({ length: 7 }, () => LOCKED),
+      { locked: false, state: "MERGED" },
+    ];
+    renderArmed(7);
+    await until(() => probeCalls(7) === 1, "the first merge-state read");
+    // Four of the five re-reads spent: one more locked answer would disarm.
+    for (let i = 2; i <= 5; i++) {
+      await ticks();
+      await poll();
+      await until(() => probeCalls(7) === i, "merge-state read " + String(i));
+    }
+    await ticks();
+    expect(armed()).toBe(true);
+    const detailsBefore = vi.mocked(forgePrView).mock.calls.length;
+    act(() => {
+      const s = useUiStore.getState();
+      useUiStore.setState({
+        repoPath: "C:/repo-b",
+        repoVisit: s.repoVisit + 1,
+        selectedPr: null,
+        pendingPrAlign: false,
+      });
+      useUiStore.setState({
+        repoPath: "C:/repo",
+        repoVisit: s.repoVisit + 2,
+        selectedPr: { kind: "remote", id: "7" },
+        pendingPrAlign: true,
+      });
+    });
+    await until(() => probeCalls(7) === 6, "the new arm's first read");
+    // The new arm read the details again before it asked the merge state.
+    expect(vi.mocked(forgePrView).mock.calls.length).toBeGreaterThan(
+      detailsBefore,
+    );
+    await ticks();
+    await poll();
+    await until(() => probeCalls(7) === 7, "a second locked read");
+    await ticks();
+    expect(armed()).toBe(true);
+    await poll();
+    await until(() => !armed(), "the align to settle");
+    expect(pressedTab()).toBe("Merged");
+  }, 20_000);
 
   it("marks the page the align left stale again once its read in flight answers", async () => {
     answers[7] = [LOCKED, { locked: false, state: "MERGED" }];
@@ -1852,6 +1974,82 @@ describe("PullRequestsPanel align of a GitLab MR mid-merge", () => {
     expect(probeCalls()).toBe(0);
   });
 
+  it("settles on a details read started after the arm, never on one in flight at it", async () => {
+    const client = renderArmed(7, { arm: false, watch: false });
+    await until(() => listCalls("open") === 1, "the Open page");
+    await ticks();
+    // The read in flight at the arm answers the pre-merge state; every later
+    // read answers the merge.
+    const held = deferred<PrDetails>();
+    let reads = 0;
+    vi.mocked(forgePrView).mockImplementation(async (_repo, n) => {
+      reads += 1;
+      if (reads === 1) return held.promise;
+      return { number: n, state: "MERGED" } as PrDetails;
+    });
+    const settle = useUiStore.getState().settlePrAlign;
+    const settles = vi.fn(settle);
+    useUiStore.setState({ settlePrAlign: settles });
+    try {
+      // A hover prefetch's first load, still in flight when the PR opens.
+      void client.prefetchQuery(prDetailsOptions("C:/repo", 7, "origin"));
+      await until(() => reads === 1, "the prefetch");
+      await arm(7);
+      await ticks();
+      expect(reads).toBe(1);
+      expect(armed()).toBe(true);
+      await act(async () => {
+        held.resolve({ number: 7, state: "OPEN" } as PrDetails);
+      });
+      await until(() => !armed(), "the align to settle");
+      await ticks();
+      expect(pressedTab()).toBe("Merged");
+      expect(reads).toBe(2);
+      expect(settles).toHaveBeenCalledTimes(1);
+      expect(settles).toHaveBeenCalledWith(
+        { repoPath: "C:/repo", pr: { kind: "remote", id: "7" } },
+        { tab: "merged", revealArchived: false },
+      );
+    } finally {
+      useUiStore.setState({ settlePrAlign: settle });
+    }
+  });
+
+  it("settles over cached details stamped ahead of the clock with at most two reads", async () => {
+    renderArmed(7, {
+      arm: false,
+      detailsState: "MERGED",
+      seed: (client) =>
+        client.setQueryData(
+          prDetailsOptions("C:/repo", 7, "origin").queryKey,
+          { number: 7, state: "OPEN" } as PrDetails,
+          { updatedAt: Date.now() + 60_000 },
+        ),
+    });
+    await until(() => listCalls("open") === 1, "the Open page");
+    await ticks();
+    const detailsBefore = vi.mocked(forgePrView).mock.calls.length;
+    await arm(7);
+    await until(() => !armed(), "the align to settle");
+    await ticks(20);
+    expect(pressedTab()).toBe("Merged");
+    expect(
+      vi.mocked(forgePrView).mock.calls.length - detailsBefore,
+    ).toBeLessThanOrEqual(2);
+  });
+
+  it("spends one details read on a first open with nothing cached", async () => {
+    renderArmed(7, { arm: false, watch: false, detailsState: "MERGED" });
+    await until(() => listCalls("open") === 1, "the Open page");
+    await ticks();
+    expect(vi.mocked(forgePrView)).not.toHaveBeenCalled();
+    await arm(7);
+    await until(() => !armed(), "the align to settle");
+    await ticks(20);
+    expect(pressedTab()).toBe("Merged");
+    expect(vi.mocked(forgePrView)).toHaveBeenCalledTimes(1);
+  });
+
   it("is answered by no read requested before the arm", async () => {
     const held = deferred<GitLabMrMergeState>();
     answers[7] = [held.promise, LOCKED, { locked: false, state: "MERGED" }];
@@ -1910,7 +2108,7 @@ describe("PullRequestsPanel align of a GitLab MR mid-merge", () => {
     await arm(7);
     await until(() => probeCalls(7) === 1, "the first arm's read");
     await act(async () => {
-      useUiStore.getState().clearPendingPrAlign();
+      useUiStore.setState({ pendingPrAlign: false });
     });
     await ticks();
     await arm(7);

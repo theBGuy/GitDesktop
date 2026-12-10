@@ -550,6 +550,7 @@ function SubmoduleList({
         path: s.path,
         force: false,
         deleteModuleData: first.checked,
+        deleteEmbeddedRepo: false,
       });
       // Nothing was mutated by either refusal — escalate rather than report a
       // failure. An unreadable submodule is checked first: it is no evidence of
@@ -586,8 +587,43 @@ function SubmoduleList({
           path: s.path,
           force: true,
           deleteModuleData: first.checked,
+          deleteEmbeddedRepo: false,
         });
-        if (outcome.refusedDirty) {
+        if (outcome.refusedDirty || outcome.refusedUnreadable !== null) {
+          toast.error(`${s.path} wasn't removed.`);
+          return;
+        }
+      }
+      // Either call can find a repository in the folder that Remove couldn't
+      // move into .git/modules; nothing was deleted, so deleting it is asked.
+      const embedded = outcome.refusedEmbedded;
+      if (embedded !== null) {
+        if (
+          refuseIfSwitched(
+            removeIn,
+            "nothing was removed",
+            "before the removal finished",
+          )
+        )
+          return;
+        const deleteRepo = await useConfirm.getState().ask({
+          title: `Remove ${s.path}?`,
+          body: `${s.path} has its own repository in its folder, and Remove couldn't move it into .git/modules: ${embedded.replace(/\.$/, "")}. Removing it now deletes that repository with its history, including any commits or branches that exist only there. This can't be undone.`,
+          confirmLabel: "Delete repository and remove",
+          confirmVariant: "destructive",
+        });
+        if (!deleteRepo || switchedAway()) return;
+        outcome = await remove.mutateAsync({
+          path: s.path,
+          force: true,
+          deleteModuleData: first.checked,
+          deleteEmbeddedRepo: true,
+        });
+        if (
+          outcome.refusedDirty ||
+          outcome.refusedUnreadable !== null ||
+          outcome.refusedEmbedded !== null
+        ) {
           toast.error(`${s.path} wasn't removed.`);
           return;
         }

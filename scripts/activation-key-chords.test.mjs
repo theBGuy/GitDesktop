@@ -296,7 +296,7 @@ const OWNS_CHORD = [
     site: "form:inline",
     count: 1,
     reason:
-      "in the Rename anyway state every Enter from the name field is swallowed, chorded or not, since a chorded Enter can still submit implicitly, and a held Enter's repeats are swallowed in every state; a generate chord rebound to Enter with Ctrl, Alt or Meta still runs, a bare-Enter one stays with the field while the confirm is up, and other app chords are inert under the modal",
+      "in the Rename anyway state every Enter from the name field is swallowed, chorded or not, since a chorded Enter can still submit implicitly, and a held Enter's repeats are swallowed in every state; a fresh press of a generate chord rebound to Enter with Ctrl, Alt or Meta is left to the generate chord, which prevents it on DialogContent (blocking the submit) whether or not it runs, a bare-Enter one stays with the field while the confirm is up, and other app chords are inert under the modal",
   },
   {
     file: "src/features/repo-settings/TopicsField.tsx",
@@ -682,7 +682,7 @@ function generateChordProblems(raw) {
   if (/^\s*e\.preventDefault\(\);\s*$/m.test(masked))
     problems.push("the generate chord consumes unconditionally");
   const ownedAt = masked.search(
-    /if \(e\.defaultPrevented && !hasModifier\(binding\)\) return;/,
+    /if \(preventedByControl\(e, binding\)\) return;/,
   );
   if (ownedAt === -1)
     problems.push(
@@ -722,15 +722,11 @@ test("generate chord pin controls go red", () => {
       'const live = typeof enabled === "function" ? enabled() : enabled;',
       "const live = true;",
     ),
-    mutate(
-      text,
-      "      if (e.defaultPrevented && !hasModifier(binding)) return;\n",
-      "",
-    ),
+    mutate(text, "      if (preventedByControl(e, binding)) return;\n", ""),
     // Narrowed back to bare Space: Shift+Space or a bare letter would run.
     mutate(
       text,
-      "if (e.defaultPrevented && !hasModifier(binding)) return;",
+      "if (preventedByControl(e, binding)) return;",
       "if (e.defaultPrevented && consumeRequiresDispatch(binding)) return;",
     ),
     // A commented-out keydown read is not a keydown read.

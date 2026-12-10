@@ -13,8 +13,11 @@ import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { LinkedIssuesField } from "@/features/pulls/LinkedIssuesField";
 import { RemotePrView } from "@/features/pulls/RemotePrView";
+import type { PrInputs } from "@/features/pulls/useGeneratePrDescription";
+import { type InputWait, startInputWait } from "@/lib/ai/generate-inputs";
 import { attachmentDiscard, attachmentStage } from "@/lib/attachments/api";
 import {
   forgeIssueList,
@@ -38,7 +41,9 @@ import type {
   PrDetails,
 } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/handler-registry";
+import { jiraIssueList } from "@/lib/jira/api";
 import { getJiraLink } from "@/lib/jira/store";
+import type { JiraIssueInfo } from "@/lib/jira/types";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -82,6 +87,24 @@ vi.mock("@/features/pulls/useGeneratePrDescription", () => ({
     pickingLabels: false,
   }),
 }));
+/** Starts the captured run's inputs resolver under a real wait. The real hook
+ *  resolves it before any draft lands, and the chip hooks record what the
+ *  model was fed only there. */
+function startInputs(call = 0): Promise<PrInputs> {
+  const inputs = generateFromDiff.mock.calls[call][5] as (
+    wait: InputWait,
+  ) => Promise<PrInputs>;
+  const { wait, stop } = startInputWait(new AbortController().signal);
+  return inputs(wait).finally(stop);
+}
+/** Runs the captured run's inputs resolver to its end. */
+async function feedInputs(call = 0): Promise<PrInputs> {
+  let out: PrInputs | undefined;
+  await act(async () => {
+    out = await startInputs(call);
+  });
+  return out as PrInputs;
+}
 // The close is observed at its hook: the state write itself is named only by
 // the hook that re-files its row (scripts/remote-row-state-wiring.test.mjs).
 const closePr = vi.hoisted(() => vi.fn(async () => undefined));
@@ -102,6 +125,12 @@ vi.mock("@/lib/attachments/api", () => ({
 vi.mock("@/lib/jira/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/jira/store")>()),
   getJiraLink: vi.fn(),
+}));
+// The linked project's open page fails unless a test answers it, as an unmocked
+// command does.
+vi.mock("@/lib/jira/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/jira/api")>()),
+  jiraIssueList: vi.fn(() => Promise.reject(new Error("unanswered"))),
 }));
 
 const REPO = "C:/repo";
@@ -281,20 +310,23 @@ async function openPrEdit(extra: Record<string, boolean> = {}) {
 }
 
 describe("RemotePrView edit attachments", () => {
-  it("holds Generate only while a save carrying images is pending (AC30)", async () => {
+  it("holds Generate while the edit's own save is pending, images or not (AC30)", async () => {
     vi.mocked(attachmentStage).mockImplementation(async () => staged(1));
     await openPrEdit();
     // Control: before any save Generate is live.
     expect(button("Generate")).not.toHaveAttribute("aria-disabled", "true");
-    // A save with no image leaves it live (the recorded owner decision).
+    // A save with no image holds it too: the save already sent the text.
     const plain = deferred<{ failedAttachments: string[] }>();
     vi.mocked(forgePrEdit).mockReturnValueOnce(plain.promise);
     fireEvent.click(button("Save"));
     await waitFor(() => expect(forgePrEdit).toHaveBeenCalledTimes(1));
     expect(vi.mocked(forgePrEdit).mock.calls[0][6]).toBeUndefined();
-    expect(button("Generate")).not.toHaveAttribute("aria-disabled", "true");
+    await waitFor(() =>
+      expect(button("Generate")).toHaveAttribute("aria-disabled", "true"),
+    );
     await act(async () => plain.reject(new Error("refused")));
     await waitFor(() => expect(button("Save")).not.toBeDisabled());
+    expect(button("Generate")).not.toHaveAttribute("aria-disabled", "true");
 
     fireEvent.paste(editBox(), {
       clipboardData: {
@@ -666,7 +698,7 @@ describe("RemotePrView edit attachments", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  it("starts a generation from the chord unless a save carrying images is pending (AC30)", async () => {
+  it("starts a generation from the chord unless the edit's own save is pending (AC30)", async () => {
     vi.mocked(attachmentStage).mockImplementation(async () => staged(1));
     await openPrEdit();
     // Before any save.
@@ -678,7 +710,7 @@ describe("RemotePrView edit attachments", () => {
     fireEvent.click(button("Save"));
     await waitFor(() => expect(forgePrEdit).toHaveBeenCalledTimes(1));
     await generateChord();
-    expect(generateFromDiff).toHaveBeenCalledTimes(2);
+    expect(generateFromDiff).toHaveBeenCalledTimes(1);
     await act(async () => plain.reject(new Error("refused")));
     await waitFor(() => expect(button("Save")).not.toBeDisabled());
     // During a save carrying an image.
@@ -691,12 +723,13 @@ describe("RemotePrView edit attachments", () => {
       expect(button("Generate")).toHaveAttribute("aria-disabled", "true"),
     );
     await generateChord();
-    expect(generateFromDiff).toHaveBeenCalledTimes(2);
+    expect(generateFromDiff).toHaveBeenCalledTimes(1);
     await act(async () => save.resolve({ failedAttachments: [] }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
   it("lets a generation's write retire the partial-save line", async () => {
+    render(<ConfirmDialogHost />);
     vi.mocked(attachmentStage).mockImplementation(async () => staged(1));
     await openPrEdit();
     await pasteImage();
@@ -720,6 +753,11 @@ describe("RemotePrView edit attachments", () => {
     );
     await waitFor(() => expect(politeLine()).toBe(""));
     fireEvent.click(button("Cancel"));
+    fireEvent.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard your changes?" }),
+      ).getByRole("button", { name: "Discard changes" }),
+    );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
@@ -983,6 +1021,7 @@ describe("RemotePrView edit follows the pull request", () => {
     await userEvent.keyboard("{Control>}g{/Control}");
     await act(async () => undefined);
     expect(generateFromDiff).toHaveBeenCalledTimes(1);
+    await feedInputs();
     const onUpdate = generateFromDiff.mock.calls[0][4] as (d: object) => void;
     act(() =>
       onUpdate({
@@ -1498,6 +1537,7 @@ describe("RemotePrView edit follows the pull request", () => {
     await userEvent.keyboard("{Control>}g{/Control}");
     await act(async () => undefined);
     expect(generateFromDiff).toHaveBeenCalledTimes(1);
+    await feedInputs();
     const onUpdate = generateFromDiff.mock.calls[0][4] as (d: object) => void;
     act(() =>
       onUpdate({
@@ -1527,6 +1567,9 @@ describe("RemotePrView edit follows the pull request", () => {
     await userEvent.keyboard("{Control>}g{/Control}");
     await act(async () => undefined);
     expect(generateFromDiff).toHaveBeenCalledTimes(1);
+    expect(
+      (await feedInputs()).issueCandidates?.map((c) => c.number),
+    ).toContain(9);
     const onUpdate = generateFromDiff.mock.calls[0][4] as (d: object) => void;
     await clusterOff(client);
     act(() =>
@@ -2094,4 +2137,185 @@ describe("RemotePrView names the forge's item in its Edit copy (AC4)", () => {
       warning.mockRestore();
     }
   });
+});
+
+describe("RemotePrView's edit generation reads its candidates inside the run (T4)", () => {
+  const issueRow = (number: number, title: string): IssueInfo => ({
+    number,
+    url: "",
+    title,
+    state: "OPEN",
+    createdAt: "",
+    updatedAt: "",
+    author: null,
+    labels: [],
+  });
+  async function pressGenerate() {
+    act(() => screen.getByRole("textbox", { name: "Title" }).focus());
+    await userEvent.keyboard("{Control>}g{/Control}");
+    await act(async () => undefined);
+    expect(generateFromDiff).toHaveBeenCalledTimes(1);
+  }
+
+  // Control: pass `false` for the awaited `canLinkIssues` in RemotePrView's
+  // resolver; first failure: the candidates assertion.
+  it("feeds the run the open-issue page that answers after the press", async () => {
+    const page = deferred<IssueInfo[]>();
+    vi.mocked(forgeIssueList).mockImplementation(() => page.promise);
+    await openPrEdit({ issues: true });
+    await pressGenerate();
+    const resolved = startInputs();
+    await act(async () => page.resolve([issueRow(4, "Four")]));
+    const fed = await resolved;
+    expect(fed.issueCandidates?.map((c) => `${c.number} ${c.title}`)).toEqual([
+      "4 Four",
+    ]);
+  });
+
+  // Control: gate the Jira candidates on the press render's `canJiraMention`
+  // (false while the link is pending); first failure: the candidates assertion.
+  // Control: hand `deriveJiraCandidates` no page in the Jira resolver; first
+  // failure: the candidates assertion.
+  it("feeds the run Jira candidates once a link pending at the press answers", async () => {
+    vi.mocked(jiraIssueList).mockResolvedValue([
+      {
+        key: "KEY-5",
+        summary: "Five",
+        statusCategory: "new",
+        updatedAt: "",
+      } as JiraIssueInfo,
+    ]);
+    const link = deferred<{
+      siteHost: string;
+      projectKey: string;
+      projectName: string;
+    } | null>();
+    vi.mocked(getJiraLink).mockImplementation(() => link.promise);
+    vi.mocked(forgeStatus).mockResolvedValue({
+      ...GITLAB,
+      provider: "bitbucket",
+      host: "bitbucket.org",
+      implemented: { mrEdit: true },
+    } as unknown as ForgeStatus);
+    mount();
+    await screen.findByText("Merge request seven", undefined, {
+      timeout: 3000,
+    });
+    await waitFor(() => expect(getJiraLink).toHaveBeenCalled());
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit" })[0]);
+    await waitFor(() => expect(editBox()).toBeInTheDocument());
+    await pressGenerate();
+    const resolved = startInputs();
+    await act(async () =>
+      link.resolve({
+        siteHost: "acme.atlassian.net",
+        projectKey: "KEY",
+        projectName: "Key",
+      }),
+    );
+    const fed = await resolved;
+    expect(fed.provider).toBe("bitbucket");
+    expect(fed.issueCandidates).toEqual([]);
+    expect(fed.jiraCandidates?.map((c) => c.key)).toEqual(["KEY-5"]);
+    expect(jiraIssueList).toHaveBeenCalledWith(
+      "acme.atlassian.net",
+      "KEY",
+      "open",
+    );
+    // The link's answer turns the cluster on, and that follow reset stays in
+    // the run's edit session, so the proposal resolves against what it fed.
+    // The run's link read can settle before the observer's render commits, and
+    // a proposal before that commit finds no cluster on screen.
+    // Control: start a new session on every reset; first failure: the body
+    // assertion.
+    await screen.findByRole("group", { name: "Linked issues" });
+    proposeKey5();
+    expect(await saveBody()).toContain("KEY-5");
+  });
+
+  // Control: keep the edit session across a reopen; first failure: the body
+  // assertion.
+  it("drops a run's Jira proposal once a new edit session started", async () => {
+    const link = jiraLinkPendingAtPress();
+    mount();
+    await screen.findByText("Merge request seven", undefined, {
+      timeout: 3000,
+    });
+    await waitFor(() => expect(getJiraLink).toHaveBeenCalled());
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit" })[0]);
+    await waitFor(() => expect(editBox()).toBeInTheDocument());
+    await pressGenerate();
+    fireEvent.click(button("Cancel"));
+    await waitFor(() => expect(screen.queryByLabelText("Title")).toBeNull());
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit" })[0]);
+    await waitFor(() => expect(editBox()).toBeInTheDocument());
+    const resolved = startInputs();
+    await act(async () =>
+      link.resolve({
+        siteHost: "acme.atlassian.net",
+        projectKey: "KEY",
+        projectName: "Key",
+      }),
+    );
+    const fed = await resolved;
+    expect(fed.jiraCandidates?.map((c) => c.key)).toEqual(["KEY-5"]);
+    // The reopened draft is the pull request's own text, whole.
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue(
+      "Merge request seven",
+    );
+    expect(editBox()).toHaveValue("");
+    proposeKey5();
+    expect(await saveBody()).not.toContain("KEY-5");
+  });
+
+  /** A Bitbucket repo whose Jira link answers only when the test resolves it,
+   *  with KEY-5 on its open page. */
+  function jiraLinkPendingAtPress() {
+    vi.mocked(jiraIssueList).mockResolvedValue([
+      {
+        key: "KEY-5",
+        summary: "Five",
+        statusCategory: "new",
+        updatedAt: "",
+      } as JiraIssueInfo,
+    ]);
+    const link = deferred<{
+      siteHost: string;
+      projectKey: string;
+      projectName: string;
+    } | null>();
+    vi.mocked(getJiraLink).mockImplementation(() => link.promise);
+    vi.mocked(forgeStatus).mockResolvedValue({
+      ...GITLAB,
+      provider: "bitbucket",
+      host: "bitbucket.org",
+      implemented: { mrEdit: true },
+    } as unknown as ForgeStatus);
+    return link;
+  }
+
+  /** The first run's stream proposes `Relates: KEY-5`. */
+  function proposeKey5() {
+    const onUpdate = generateFromDiff.mock.calls[0][4] as (d: object) => void;
+    act(() =>
+      onUpdate({
+        title: "Generated",
+        body: "Generated body",
+        closes: [],
+        relates: [],
+        jiraMentions: ["KEY-5"],
+      }),
+    );
+  }
+
+  /** Saves the edit and answers the description it sent. */
+  async function saveBody() {
+    vi.mocked(forgePrEdit).mockResolvedValueOnce({
+      failedAttachments: [],
+      body: null,
+    } as never);
+    fireEvent.click(button("Save"));
+    await waitFor(() => expect(forgePrEdit).toHaveBeenCalledTimes(1));
+    return vi.mocked(forgePrEdit).mock.calls[0][3] as string;
+  }
 });

@@ -45,6 +45,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  type DiscardPrompt,
+  SAVING_DISCARD_BODY,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
+import { useExpandableEditor } from "@/components/use-expandable-editor";
+import {
   DATE_ONLY,
   formatFieldDate,
 } from "@/features/conversations/ProjectFieldValues";
@@ -526,6 +533,17 @@ export type StatusEditorState =
  *  create with no status as an empty request when nothing else is filled in. */
 const NO_STATUS_KEY = "none";
 
+const STATUS_DISCARD_PROMPT: Record<"create" | "edit", DiscardPrompt> = {
+  create: { kind: "draft" },
+  edit: { kind: "changes", body: "The status update stays as it was." },
+};
+/** The prompt's body while the dialog's own write runs. */
+const STATUS_SENDING_BODY: Record<"create" | "edit", string> = {
+  create:
+    "It's already being posted and will be posted anyway. If that fails, this draft won't come back.",
+  edit: SAVING_DISCARD_BODY,
+};
+
 /** A date control's last report: its raw text and whether the browser could
  *  parse it — the pair {@link scalarDraft} reads. */
 interface DateEntry {
@@ -671,6 +689,19 @@ export function ProjectStatusUpdateDialog({
   const bodyBlank = useSelector(form.store, (s) => s.values.body.trim() === "");
   const submitting = useSelector(form.store, (s) => s.isSubmitting);
 
+  // The status and the dates are picks: only the note counts toward a discard.
+  const baseline = useTextBaseline<"body">();
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () => baseline.changed({ body: form.state.values.body }),
+    prompt: STATUS_DISCARD_PROMPT[editor?.mode ?? "create"],
+    sendingBody: () =>
+      form.state.isSubmitting
+        ? STATUS_SENDING_BODY[editor?.mode ?? "create"]
+        : null,
+    onOpenChange,
+  });
+
   useSeedOnOpen(open, () => {
     const seededStart =
       editing?.startDate && DATE_ONLY.test(editing.startDate)
@@ -680,15 +711,17 @@ export function ProjectStatusUpdateDialog({
       editing?.targetDate && DATE_ONLY.test(editing.targetDate)
         ? editing.targetDate
         : "";
+    const seededBody = editing?.body ?? "";
     // keepDefaultValues: otherwise the per-render options sync clobbers the reset
     // values back to empty on an untouched form.
     form.reset(
       {
         status: editing === null ? "" : (editing.status ?? NO_STATUS_KEY),
-        body: editing?.body ?? "",
+        body: seededBody,
       },
       { keepDefaultValues: true },
     );
+    baseline.mark({ body: seededBody });
     setClosingEdit(editing);
     setDateSeed({ start: seededStart, target: seededTarget });
     setStart({ raw: seededStart, badInput: false });
@@ -742,20 +775,24 @@ export function ProjectStatusUpdateDialog({
       title: SUBMIT_HINT,
     });
 
+  const expand = useExpandableEditor(open);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
-        className="flex max-h-[85vh] flex-col sm:max-w-2xl"
+        className={cn(
+          "flex max-h-[85vh] flex-col sm:max-w-2xl",
+          expand.contentClass,
+        )}
         // mod+enter submits from anywhere in the dialog, the body included. On
         // DialogContent rather than the <form>: the X close is the form's
         // SIBLING, so a form-level handler would miss the chord pressed there.
-        onKeyDown={(e) => {
+        onKeyDown={expand.composeKeyDown((e) => {
           if (fromOtherModal(e.target, e.currentTarget)) return;
           if (eventToBinding(e) === "mod+enter") {
             e.preventDefault();
             if (heldReason === null) form.handleSubmit();
           }
-        }}
+        })}
       >
         <form
           className="flex min-h-0 min-w-0 flex-col gap-4"
@@ -776,7 +813,12 @@ export function ProjectStatusUpdateDialog({
                 : "Changes this update for everyone on the project."}
             </DialogDescription>
           </DialogHeader>
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
+          <div
+            className={cn(
+              "min-h-0 flex-1 space-y-4 overflow-y-auto pr-1",
+              expand.bodyClass,
+            )}
+          >
             <form.AppField name="status">
               {(field) => (
                 // Placeholder on purpose: a post starts with no status, and the
@@ -814,7 +856,9 @@ export function ProjectStatusUpdateDialog({
                   label="Note"
                   placeholder="What's changed, what's next, and anything in the way"
                   rows={6}
-                  textareaClassName="max-h-72 min-h-24 resize-y font-mono"
+                  readOnly={submitting}
+                  longForm
+                  expand={expand.editor}
                 />
               )}
             </form.AppField>
@@ -855,7 +899,7 @@ export function ProjectStatusUpdateDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => guard.requestClose()}
             >
               Cancel
             </Button>

@@ -445,13 +445,14 @@ export function TaskDialog({
   // own guards), including the file-source case where there's no Generate at
   // all, so the global generate-commit-message action can't run behind the
   // dialog.
+  const generateEnabled =
+    sourceKind === "inline" &&
+    aiEnabled &&
+    aiConfigured &&
+    describe.trim() !== "" &&
+    !scriptGen.generating;
   const generateChord = useGenerateChord({
-    enabled:
-      sourceKind === "inline" &&
-      aiEnabled &&
-      aiConfigured &&
-      describe.trim() !== "" &&
-      !scriptGen.generating,
+    enabled: generateEnabled,
     run: runGenerate,
   });
 
@@ -876,7 +877,19 @@ export function TaskDialog({
                   />
                 }
               >
-                <CodeEditor value={body} onChange={setBody} />
+                <CodeEditor
+                  value={body}
+                  onChange={setBody}
+                  // Generate answers its chord from the script box too, over
+                  // CodeMirror's own use of it, while it can run or is
+                  // running (a held chord's repeats do nothing); otherwise the
+                  // box keeps every key (Ctrl+G is find next).
+                  yieldChord={
+                    generateEnabled || scriptGen.generating
+                      ? generateChord.chord
+                      : null
+                  }
+                />
               </Suspense>
             </div>
             <p className="text-xs text-muted-foreground">

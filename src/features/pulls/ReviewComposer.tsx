@@ -2,7 +2,7 @@ import { type KeyboardEvent, useState } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { MarkdownEditor } from "@/components/markdown-editor";
-import { Button } from "@/components/ui/button";
+import { useDiscardGuard } from "@/components/use-discard-guard";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import {
   LINE_COMPOSER_KEEP_ID,
@@ -31,6 +31,12 @@ export const OFF_PATCH_REVIEW_REASON: Record<"line" | "range", string> = {
   range:
     "Some lines in this range aren't in the pull request's diff for this file.",
 };
+
+/** Why the composer's controls hold while its own add runs. */
+export const ADD_PENDING_REASON = "Adding your comment…";
+/** The discard prompt's body while the comment's add to the review runs. */
+const ADDING_DISCARD_BODY =
+  "It's already being added to your review and will still be added. If that fails, this comment won't come back.";
 
 export interface ReviewComposerProps {
   repoPath: string;
@@ -103,6 +109,24 @@ export function ReviewComposer({
     setBusy,
   } = useKeptDraft(LINE_COMPOSER_KEEP_ID);
   const [pending, setPending] = useState(false);
+  // Cancel and Escape ask before dropping typed text; Escape asks mid-add too,
+  // saying the add carries on, and Cancel waits for it. Every close forgets the
+  // kept draft first, so a row rebuild in the same commit can't hand it back,
+  // and clears the text, so a failed add can't.
+  const guard = useDiscardGuard({
+    open: true,
+    isDirty: () => body.trim() !== "",
+    prompt: { kind: "comment" },
+    // Only Add to review can be in flight here: a single comment closes the
+    // composer in the tick it posts.
+    sendingBody: () => (pending ? ADDING_DISCARD_BODY : null),
+    onOpenChange: (next) => {
+      if (next) return;
+      forget();
+      setBody("");
+      onClose();
+    },
+  });
   const createThread = useCreateReviewThread(repoPath, lens);
   const addDraft = useAddReviewDraft(repoPath, lens, number);
   const mentions = useMentionCandidates({ repoPath, lens, provider });
@@ -178,6 +202,8 @@ export function ReviewComposer({
   // read like the submits' wait; only held rows ask to close the editor.
   const suggestionReason = (() => {
     switch (true) {
+      case pending:
+        return ADD_PENDING_REASON;
       case rowsHeld:
         return DIFF_ROWS_HELD_REASON;
       case rowsBehind:
@@ -188,7 +214,7 @@ export function ReviewComposer({
   })();
 
   function insertSuggestion() {
-    if (!currentLines) return;
+    if (!currentLines || pending) return;
     const fence = buildSuggestionFence(
       provider,
       { from: rangeFrom, to: line },
@@ -263,10 +289,11 @@ export function ReviewComposer({
       if (draftCount > 0) addToReview();
       else if (canCreateThread) addSingleComment();
     } else if (e.key === "Escape") {
-      // Close only this widget — don't leak Escape to global handlers.
+      // Close only this widget — don't leak Escape to global handlers. A held
+      // key's repeat neither closes nor asks again.
       e.preventDefault();
       e.stopPropagation();
-      onClose();
+      if (!e.repeat) guard.requestClose();
     }
   }
 
@@ -278,6 +305,8 @@ export function ReviewComposer({
     heldReason ??
     offPatchReason ??
     (!body.trim() ? "Write a comment first" : null);
+  // The add settles by itself, so its wait outranks every other hold.
+  const submitReason = pending ? ADD_PENDING_REASON : blockedReason;
 
   return (
     <div className="space-y-2">
@@ -292,7 +321,7 @@ export function ReviewComposer({
           // Held rows, or rows a deferred render has not caught up yet, draw
           // an earlier text than `fileSection`, which the suggestion would
           // prefill from.
-          disabled={!canSuggest || rowsHeld || rowsBehind}
+          disabled={!canSuggest || rowsHeld || rowsBehind || pending}
           reason={suggestionReason}
           onClick={insertSuggestion}
         >
@@ -309,6 +338,9 @@ export function ReviewComposer({
         placeholder="Leave a comment…"
         value={body}
         onChange={setBody}
+        // Read-only while the add runs: its text is already sent, so a later
+        // edit would be dropped on the settle.
+        readOnly={pending}
         onKeyDown={onKeyDown}
         autoFocus={!restored}
         rows={3}
@@ -322,7 +354,7 @@ export function ReviewComposer({
             variant="outline"
             size="sm"
             disabled={blockedReason !== null || pending}
-            reason={blockedReason}
+            reason={submitReason}
             title={draftCount > 0 ? undefined : SUBMIT_HINT}
             onClick={addSingleComment}
           >
@@ -333,15 +365,21 @@ export function ReviewComposer({
           variant={canCreateThread ? "secondary" : "outline"}
           size="sm"
           disabled={blockedReason !== null || pending}
-          reason={blockedReason}
+          reason={submitReason}
           title={draftCount > 0 ? SUBMIT_HINT : undefined}
           onClick={addToReview}
         >
           {addToReviewLabel}
         </DisabledReasonButton>
-        <Button variant="ghost" size="sm" disabled={pending} onClick={onClose}>
+        <DisabledReasonButton
+          variant="ghost"
+          size="sm"
+          disabled={pending}
+          reason={ADD_PENDING_REASON}
+          onClick={guard.requestClose}
+        >
           Cancel
-        </Button>
+        </DisabledReasonButton>
       </div>
     </div>
   );

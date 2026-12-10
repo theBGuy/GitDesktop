@@ -155,11 +155,7 @@ function pinPanel(src) {
     2,
     "collapsedSections is a buildChangeRows argument and a memo dep",
   );
-  const reset = between(
-    src,
-    "if (prevRepo.current === repoPath) return;",
-    "}, [repoPath]);",
-  );
+  const reset = between(src, "useRepoVisitReset(repoPath, () => {", "\n  });");
   assert.ok(reset.includes("setCollapsedSections(new Set());"), "repo reset");
   const target = between(src, "  function focusAdvanceTarget(", "\n  }\n");
   assert.ok(target.includes("advanceLanding("), "landing routes the helper");
@@ -198,7 +194,7 @@ function pinPanel(src) {
   );
   assert.ok(
     scroll.includes(
-      "    if (\n      sectionsSeen.current === collapsedSections &&\n      focusMoveSeen.current === focusCursorMove\n    )\n      rowVirtualizer.scrollToIndex(activeFlatIndex",
+      "    if (\n      sectionsSeen.current === collapsedSections &&\n      focusMoveSeen.current === focusCursorMove &&\n      !scroll.returning()\n    )\n      rowVirtualizer.scrollToIndex(activeFlatIndex",
     ),
     "the cursor scroll skips a section toggle's commit",
   );
@@ -271,6 +267,7 @@ test("negative controls: the wiring pins catch their regressions", () => {
       "=> focusAdvanceTarget(key, cursorAfter, null)",
     ],
     ["      sectionsSeen.current === collapsedSections &&\n", ""],
+    ["      !scroll.returning()\n", ""],
     [
       "    sectionsSeen.current = collapsedSections;\n  });\n",
       "    sectionsSeen.current = collapsedSections;\n  }, [activeFlatIndex]);\n",

@@ -52,6 +52,9 @@ import { copyText } from "@/lib/clipboard";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { type PrAudit, usePrAuditByBranch } from "@/lib/pulls/audit";
+import { useListFilter } from "@/lib/stores/list-filters";
+import { useListScroll } from "@/lib/stores/list-scroll";
+import { type SessionListTab, useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { AGENT_LABELS } from "./AgentPickers";
@@ -364,7 +367,13 @@ function ResearchMenuItems({
 
 /** Which bucket the list shows: in-progress, finalized sessions, or implemented
  *  plans filed away as references. */
-type SessionTab = "active" | "kept" | "archived";
+type SessionTab = SessionListTab;
+
+const NEXT_SESSION_TAB: Record<SessionTab, SessionTab> = {
+  active: "kept",
+  kept: "archived",
+  archived: "active",
+};
 
 /** A row in the unified list — a read-only research run, a read-only plan run, or
  *  a write-capable session. All share the agent surface; one is selected at a
@@ -449,9 +458,17 @@ export function SessionList({ repoPath }: { repoPath: string }) {
     ensureNumbers(orderedIds);
   }, [orderedIds, ensureNumbers]);
 
-  const [tab, setTab] = useState<SessionTab>("active");
-  const [query, setQuery] = useState("");
+  const [tab, setTab] = useListFilter(repoPath, "sessionsTab");
+  const [query, setQuery] = useListFilter(repoPath, "sessionsSearch");
   const searchRef = useRef<HTMLInputElement>(null);
+  // The listbox mounts only with rows, so they are drawn whenever it is found.
+  const listboxRef = useRef<HTMLDivElement>(null);
+  useListScroll({
+    repoPath,
+    tab: "agent",
+    scroller: () => listboxRef.current,
+    ready: true,
+  });
 
   // Plans and sessions belong to the repo they were started in.
   const repoSessions = useMemo(
@@ -573,9 +590,7 @@ export function SessionList({ repoPath }: { repoPath: string }) {
   useHotkeyAction("agent-plan", openPlanComposer);
   useHotkeyAction("agent-research", openResearchComposer);
   useHotkeyAction("agent-toggle-list-tab", () =>
-    setTab((t) =>
-      t === "active" ? "kept" : t === "kept" ? "archived" : "active",
-    ),
+    setTab(NEXT_SESSION_TAB[useUiStore.getState().listFilters.sessionsTab]),
   );
   useHotkeyAction("focus-filter", () => searchRef.current?.focus());
 
@@ -704,6 +719,7 @@ export function SessionList({ repoPath }: { repoPath: string }) {
             <ListEmpty tab={effectiveTab} hasQuery={query.trim().length > 0} />
           ) : (
             <div
+              ref={listboxRef}
               role="listbox"
               aria-label="Agent research, plans, and sessions"
               onKeyDown={onKeyDown}

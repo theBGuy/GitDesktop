@@ -44,6 +44,7 @@ import { DeleteCommentDialog } from "@/features/conversations/DeleteCommentDialo
 import {
   EditTitleBodyDialog,
   useEditTitleBody,
+  useOwnEditSaveRunning,
 } from "@/features/conversations/EditTitleBodyDialog";
 import { LocalComment } from "@/features/conversations/LocalComment";
 import { useCancelOnIdentityChange } from "@/features/conversations/useAiStream";
@@ -101,6 +102,7 @@ import {
 import { providerLabel } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useGenerateChordHint } from "@/lib/hotkeys/useGenerateChord";
+import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import { type LocalPr, openPendingUpdate } from "@/lib/pulls/local";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import {
@@ -113,6 +115,7 @@ import { useAiEnabled } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { landedIn } from "@/lib/stores/notifications";
+import { useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
@@ -147,6 +150,7 @@ import {
   sortTimeline,
   type TimelineEntry,
 } from "./PrTimeline";
+import { resolvePrForgeInputs } from "./pr-generate-inputs";
 // The copy below is read only inside handlers, never at render (a test that stubs
 // this module supplies the component alone).
 import {
@@ -502,6 +506,8 @@ export function LocalPrView({
       });
     },
   });
+  // The edit's own save already sent its text: Generate would rewrite it.
+  const editSaveRunning = useOwnEditSaveRunning(edit.form);
   // The merge dialog. The strategy outlives the close so its label holds through the
   // close animation. A session is one open request: a failure is kept only for the
   // session it belongs to, so a later settle never writes onto a newer one.
@@ -532,10 +538,15 @@ export function LocalPrView({
   const mergeDraft = useMergeMessageDraft(localMergePlan);
   // A different PR must never inherit this one's drill-in, half-typed label, or
   // open delete/promote/edit/merge dialogs — a render-time state adjustment, not
-  // an effect. The merge session also belongs to its checkout: a sibling
-  // worktree shows the same record id.
+  // an effect. The merge session also belongs to its checkout's visit: a
+  // sibling worktree shows the same record id.
+  const resetMerge = () => {
+    setMergeOpen(false);
+    setMergeSession(null);
+    setMergeFailure(null);
+    mergeDraft.reset();
+  };
   const [lastId, setLastId] = useState(id);
-  const [lastRepo, setLastRepo] = useState(repoPath);
   if (id !== lastId) {
     setLastId(id);
     setSelectedCommitHash(null);
@@ -543,14 +554,9 @@ export function LocalPrView({
     setDeletingCommentId(null);
     setPromoteOpen(false);
     edit.setOpen(false);
+    resetMerge();
   }
-  if (id !== lastId || repoPath !== lastRepo) {
-    setLastRepo(repoPath);
-    setMergeOpen(false);
-    setMergeSession(null);
-    setMergeFailure(null);
-    mergeDraft.reset();
-  }
+  useRepoVisitReset(repoPath, resetMerge);
   const prGen = useGeneratePrDescription(repoPath);
   // The edit dialog's in-flight generation belongs to the PR it was started on; the
   // cancel is imperative, so it rides an effect rather than the block above.
@@ -569,7 +575,7 @@ export function LocalPrView({
     toggleKeyword: toggleIssueKeyword,
     remove: removeIssue,
     pick: pickIssue,
-    buildCandidates: buildIssueCandidates,
+    pinCandidates: pinIssueCandidates,
     upsertFromDraft: upsertAiIssues,
   } = useLinkedIssueChips({
     repoPath,
@@ -937,8 +943,8 @@ export function LocalPrView({
   function runGenerate() {
     // Local PRs have real local branches — the base..head branch-diff path works,
     // and (like create) keeps base GitHub prompt wording (no provider) and
-    // proposes no labels. The trailing args are reviewer notes (none on an edit)
-    // and the grounded issue candidates.
+    // proposes no labels. Candidates are pinned here, in the handler.
+    const resolveIssues = pinIssueCandidates();
     prGen.generate(
       prForGen.base,
       prForGen.head,
@@ -952,10 +958,18 @@ export function LocalPrView({
         if (liveCanLinkIssuesRef.current)
           upsertAiIssues({ closes: d.closes, relates: d.relates });
       },
-      undefined,
-      [],
-      undefined,
-      buildIssueCandidates(),
+      async (wait) => {
+        const { canLinkIssues } = await resolvePrForgeInputs(
+          queryClient,
+          repoPath,
+          wait,
+          { withJira: false },
+        );
+        return {
+          availableLabels: [],
+          issueCandidates: await resolveIssues(canLinkIssues, wait),
+        };
+      },
     );
   }
   const fileCount = diffFiles.data?.length;
@@ -2123,10 +2137,9 @@ export function LocalPrView({
           if (!open) prGen.cancel();
           edit.setOpen(open);
         }}
+        discardNoun="pull request"
         title="Edit pull request"
         description="Updates the title and description of this local pull request."
-        contentClassName={undefined}
-        bodyTextareaClassName="max-h-72"
         mentions={mentions}
         onGenerate={aiEnabled ? runGenerate : undefined}
         generating={prGen.generating}
@@ -2157,11 +2170,12 @@ export function LocalPrView({
               Cancel
             </Button>
           ) : (
-            <Button
+            <DisabledReasonButton
               type="button"
               variant="outline"
               size="xs"
-              disabled={ahead.length === 0}
+              disabled={ahead.length === 0 || editSaveRunning}
+              reason={editSaveRunning ? ACT_PENDING_REASON : null}
               onClick={runGenerate}
               // The chord is only offered while it would do something — a
               // disabled Generate's shortcut is dead too.
@@ -2173,7 +2187,7 @@ export function LocalPrView({
             >
               <SparkleIcon data-icon="inline-start" />
               Generate
-            </Button>
+            </DisabledReasonButton>
           )
         }
       />

@@ -14,6 +14,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import type { DiffLineAnchor } from "@/features/diff/DiffSurface";
 import { DIFF_ROWS_HELD_REASON } from "@/features/diff/whitespace-mode";
 import {
@@ -467,6 +468,7 @@ function mount() {
   render(
     <QueryClientProvider client={client}>
       <RemotePrView repoPath={REPO} number={7} />
+      <ConfirmDialogHost />
     </QueryClientProvider>,
   );
   return client;
@@ -600,7 +602,10 @@ describe("the review composer across a head move, in the view (AC-A10)", () => {
     expect(box).toHaveValue("kept");
     expectHeld(HEAD_PENDING_REVIEW_REASON.loading(NOUN));
     await user.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(wire.closed).toBe(1);
+    await user.click(
+      await screen.findByRole("button", { name: "Discard comment" }),
+    );
+    await waitFor(() => expect(wire.closed).toBe(1));
   }, 20_000);
 });
 
@@ -817,6 +822,9 @@ describe("over the real diff (AC-A10's D13 case, AC-A11)", () => {
       expect(seeded.addDraft).not.toHaveBeenCalled();
       const widget = box.closest("[data-diff-line-widget]") as HTMLElement;
       await user.click(within(widget).getByRole("button", { name: "Cancel" }));
+      await user.click(
+        await screen.findByRole("button", { name: "Discard comment" }),
+      );
       await waitFor(() => expect(document.body.textContent).toContain(shows), {
         timeout: 10_000,
       });
@@ -882,6 +890,10 @@ describe("over the real diff (AC-A10's D13 case, AC-A11)", () => {
     expect(document.body.textContent).not.toContain("line 2, pushed");
     const widget = box.closest("[data-diff-line-widget]") as HTMLElement;
     await user.click(within(widget).getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard comment" }),
+    );
+    await waitFor(() => expect(box.isConnected).toBe(false));
     const again = await composeOnLine2(user);
     expect(again).toHaveValue("kept");
     expect(document.body.textContent).toContain("line 2, pushed");

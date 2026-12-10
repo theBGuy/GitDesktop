@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { PrCommitDetail } from "@/features/pulls/PrCommitDetail";
 import {
   type FileBytes,
@@ -182,7 +183,11 @@ describe("a whitespace-only file under a listed edit", () => {
     ).toBe(`${BODY} and more`);
     expect(document.querySelector("[data-diff-anchor]")).toBeNull();
     // Closing the edit moves the comment inline, drawn once.
+    render(<ConfirmDialogHost />);
     await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
+    );
     await waitFor(() =>
       expect(
         screen.getByText(BODY).closest("[data-diff-anchor]"),

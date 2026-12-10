@@ -349,6 +349,7 @@ const bareMutate = scanner("bare-mutate");
 const menuSuppression = scanner("context-menu-suppression");
 const loneActivity = scanner("lone-activity-boundary");
 const seedOnOpen = scanner("seed-effect-on-open");
+const renderedRepoSwitch = scanner("rendered-repo-switch");
 const finishAndSurface = scanner("generator-dialog-finish-and-surface");
 const diffStatPair = scanner("hand-rolled-diff-stat");
 const diffStatSlot = scanner("list-row-diff-stat-slot");
@@ -999,6 +1000,51 @@ test("context-menu-suppression does not pair across a block boundary", () => {
   assert.deepEqual(menuSuppression(separate), []);
 });
 
+test("rendered-repo-switch flags a repoPath holder and a bare repoPath key", () => {
+  const check = CHECKS.find((c) => c.name === "rendered-repo-switch");
+  assert.ok(check);
+  for (const source of [
+    "const [prev, setPrev] = useState(repoPath);",
+    "const [prev, setPrev] = useState<string | null>(repoPath);",
+    "const [prev, setPrev] = useState(() => repoPath);",
+    "const [prev, setPrev] = useState(\n  repoPath,\n);",
+    "<Panel key={repoPath} repoPath={repoPath} />",
+    "<Panel key={\n  repoPath\n} />",
+    "<Panel key = {repoPath} />",
+    "<Panel key={repoPath}>",
+    "<Panel key={repoPath}/>",
+    "<Panel key={repoPath} />",
+  ])
+    assert.deepEqual(renderedRepoSwitch(source), [1], `should flag ${source}`);
+  for (const source of [
+    "const visitKey = useRepoVisitKey(repoPath);",
+    "useRepoVisitReset(repoPath, () => setOpen(false));",
+    "<Panel key={visitKey} repoPath={repoPath} />",
+    "const draftRepoRef = useRef(repoPath);",
+    "const [x, setX] = useState(repoPathOf(a));",
+    "// a comment naming key={repoPath}",
+    "const [prev, setPrev] = useState(repo);",
+    "<div data-key={repoPath} />",
+    "<div cachekey={repoPath} />",
+    "const key = { repoPath };",
+  ])
+    assert.deepEqual(renderedRepoSwitch(source), [], `should pass ${source}`);
+  assert.equal(check.appliesTo("src/features/history/HistoryPanel.tsx"), true);
+  assert.equal(check.appliesTo("src/lib/stores/ui.ts"), true);
+  assert.equal(check.appliesTo("src/test/repo-visit.test.tsx"), false);
+  assert.equal(check.appliesTo("src/components/path-text.tsx"), false);
+  // A feature file off the allowlist is caught; an allowlisted one is not.
+  const files = [
+    "src/features/repository/SyncControls.tsx",
+    "src/features/history/NewPanel.tsx",
+  ];
+  const source = "const [prevRepo, setPrevRepo] = useState(repoPath);";
+  const views = new Map(files.map((f) => [f, view(source)]));
+  assert.deepEqual(runCheck(check, files, views).violations, [
+    "src/features/history/NewPanel.tsx:1",
+  ]);
+});
+
 test("seed-effect-on-open flags both spellings of the open guard", () => {
   const guarded = [
     "useEffect(() => {\n  if (open) seedOnOpen();\n}, [open]);",
@@ -1396,6 +1442,7 @@ test("draft-create-hold sees exactly its real members", () => {
     "src/features/issues/CreateIssueDialog.tsx",
     "src/features/issues/CreateLocalIssueDialog.tsx",
     "src/features/pulls/CreateLocalPrDialog.tsx",
+    "src/features/pulls/CreatePrDialog.tsx",
     "src/features/tags/CreateReleaseDialog.tsx",
   ];
   const withoutHook = (source) =>

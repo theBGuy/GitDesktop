@@ -27,6 +27,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { Thread } from "@/features/conversations/Thread";
 import { DIFF_LINE_CAP, DIFF_MEGA_LINE_CHARS } from "@/features/diff/cap-diff";
 import {
@@ -1914,10 +1915,17 @@ describe("A11: a pending draft's edit lands like a comment's", () => {
     "lands on its Edit button after %s",
     async (name) => {
       render(card());
+      render(<ConfirmDialogHost />);
       await open();
       await act(async () =>
         fireEvent.click(screen.getByRole("button", { name })),
       );
+      if (name === "Cancel") {
+        const discard = await screen.findByRole("button", {
+          name: "Discard changes",
+        });
+        await act(async () => fireEvent.click(discard));
+      }
       await waitFor(() => expect(box()).toBeNull());
       expect(document.activeElement).toBe(editButton());
     },
@@ -2452,8 +2460,12 @@ describe("the anchor's open editors", () => {
     expect(headerOf("T_8")).toHaveAttribute("aria-expanded", "true");
     expect(editBox()).toHaveValue("Card words revised");
     expectNoEmptyHold();
+    render(<ConfirmDialogHost />);
     await user.click(
       within(cardOf("T_8")).getByRole("button", { name: "Cancel" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
     );
     await waitFor(() =>
       expect(headerOf("T_8")).toHaveAttribute("aria-expanded", "false"),
@@ -2480,8 +2492,12 @@ describe("the anchor's open editors", () => {
     await act(async () => rerender(at(true)));
     await settle();
     expect(editBox()).toHaveValue("Card words kept");
+    render(<ConfirmDialogHost />);
     await user.click(
       within(cardOf("T_B")).getByRole("button", { name: "Cancel" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
     );
     await waitFor(() =>
       expect(headerOf("T_B")).toHaveAttribute("aria-expanded", "false"),

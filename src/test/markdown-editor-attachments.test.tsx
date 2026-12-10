@@ -8,8 +8,19 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { MarkdownEditor } from "@/components/markdown-editor";
+import {
+  afterAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
+import {
+  EDITOR_READ_ONLY_REASON,
+  MarkdownEditor,
+} from "@/components/markdown-editor";
 import { attachmentDiscard, attachmentStage } from "@/lib/attachments/api";
 import {
   type AttachmentSurface,
@@ -74,6 +85,7 @@ function Host({
   hold = null,
   initial = {},
   disabled,
+  readOnly,
 }: {
   draftKey: string;
   surface?: AttachmentSurface;
@@ -81,6 +93,7 @@ function Host({
   hold?: string | null;
   initial?: Record<string, string>;
   disabled?: boolean;
+  readOnly?: boolean;
 }) {
   const [texts, setTexts] = useState<Record<string, string>>(initial);
   const owner = useAttachmentOwner(surface, false);
@@ -100,6 +113,7 @@ function Host({
         onChange={(v) => setTexts((t) => ({ ...t, [draftKey]: v }))}
         attachments={handle}
         disabled={disabled}
+        readOnly={readOnly}
       />
       <pre data-testid="texts">{JSON.stringify(texts)}</pre>
     </>
@@ -131,6 +145,118 @@ describe("MarkdownEditor without attachments", () => {
     expect(paste(textbox(), [png()])).toBe(true);
     expect(attachmentStage).not.toHaveBeenCalled();
     expect(hasLiveHandler("attach-image")).toBe(false);
+  });
+});
+
+describe("a read-only editor's controls", () => {
+  const LABELS = [
+    "Heading",
+    "Bold",
+    "Italic",
+    "Quote",
+    "Inline code",
+    "Link",
+    "Bulleted list",
+    "Numbered list",
+    "Task list",
+  ];
+  const tool = (label: string) =>
+    screen.getByRole("button", {
+      name: (name: string) => name === label || name.startsWith(`${label} (`),
+    });
+  const toolbar = () => LABELS.map(tool);
+  const attach = () => screen.getByRole("button", { name: "Attach image" });
+  const remove = () =>
+    screen.getByRole("button", { name: "Remove image-1.png" });
+
+  async function staged(key: string) {
+    const view = render(
+      wrap(<Host draftKey={key} initial={{ [key]: "hi" }} />),
+    );
+    await act(async () => {
+      paste(textbox(), [png()]);
+    });
+    await screen.findByRole("button", { name: "Remove image-1.png" });
+    return view;
+  }
+
+  // Controls: formatting `reason={null}` fails the first held assertion;
+  // removing the toolbar row's mousedown handler fails the mouseDown one.
+  it("holds formatting, Attach and Remove with the read-only reason, and frees them after", async () => {
+    const key = freshKey();
+    const { rerender } = await staged(key);
+    rerender(wrap(<Host draftKey={key} readOnly />));
+    for (const control of [...toolbar(), attach(), remove()]) {
+      expect(control).toHaveAttribute("aria-disabled", "true");
+      expect(control).not.toBeDisabled();
+      expect(control).toHaveAccessibleDescription(EDITOR_READ_ONLY_REASON);
+    }
+    expect(textbox()).toHaveAttribute("readonly");
+    const before = texts()[key];
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    await user.click(tool("Bold"));
+    expect(texts()[key]).toBe(before);
+    expect(fireEvent.mouseDown(tool("Bold").parentElement as HTMLElement)).toBe(
+      false,
+    );
+
+    rerender(wrap(<Host draftKey={key} />));
+    for (const control of [...toolbar(), attach(), remove()]) {
+      expect(control).not.toHaveAttribute("aria-disabled");
+      expect(control).not.toHaveAccessibleDescription(EDITOR_READ_ONLY_REASON);
+    }
+    // jsdom has no execCommand: the editor takes its controlled fallback.
+    document.execCommand = vi.fn(() => false);
+    onTestFinished(() => {
+      Reflect.deleteProperty(document, "execCommand");
+    });
+    await user.click(tool("Bold"));
+    expect(texts()[key]).toContain("**");
+  });
+
+  // Control: `readOnlyReason ?? attachReason` (precedence swapped); Attach
+  // then describes the read-only reason.
+  it("lets a handle's hold outrank the read-only reason on Attach and Remove", async () => {
+    const key = freshKey();
+    const hold = "Posting your comment…";
+    const { rerender } = await staged(key);
+    rerender(wrap(<Host draftKey={key} readOnly hold={hold} />));
+    expect(attach()).toHaveAccessibleDescription(hold);
+    expect(remove()).toHaveAccessibleDescription(hold);
+    expect(tool("Bold")).toHaveAccessibleDescription(EDITOR_READ_ONLY_REASON);
+  });
+
+  // Control: drop `&& !disabled` from the read-only reason; the disabled
+  // editor's buttons then take it.
+  it("keeps a disabled editor's controls natively disabled, read-only or not", async () => {
+    const key = freshKey();
+    const { rerender } = await staged(key);
+    for (const readOnly of [false, true]) {
+      rerender(wrap(<Host draftKey={key} disabled readOnly={readOnly} />));
+      for (const control of toolbar()) {
+        expect(control).toBeDisabled();
+        expect(control).not.toHaveAttribute("aria-disabled");
+        expect(control).not.toHaveAccessibleDescription(
+          EDITOR_READ_ONLY_REASON,
+        );
+      }
+    }
+  });
+
+  it("holds a read-only editor's formatting without attachments", () => {
+    render(
+      wrap(
+        <MarkdownEditor
+          aria-label="Comment"
+          value=""
+          onChange={vi.fn()}
+          readOnly
+        />,
+      ),
+    );
+    expect(tool("Bold")).toHaveAttribute("aria-disabled", "true");
+    expect(tool("Bold")).toHaveAccessibleDescription(EDITOR_READ_ONLY_REASON);
+    expect(screen.queryByRole("button", { name: "Attach image" })).toBeNull();
   });
 });
 

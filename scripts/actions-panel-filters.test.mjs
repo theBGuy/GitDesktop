@@ -408,30 +408,6 @@ test("liveFacets drops This branch only on a detached HEAD", () => {
   );
 });
 
-test("facets are kept per repo, newest last, cleared repos dropped, capped", () => {
-  const { facetsFor, withRepoFacets, REPO_FACETS_CAP, EMPTY_FACETS } = filters;
-  let m = withRepoFacets([], "A", { status: "failure" });
-  m = withRepoFacets(m, "B", { event: "push" });
-  assert.deepEqual(facetsFor(m, "A"), { status: "failure" });
-  assert.deepEqual(facetsFor(m, "B"), { event: "push" });
-  assert.equal(facetsFor(m, "C"), EMPTY_FACETS);
-  m = withRepoFacets(m, "A", { status: "success" });
-  assert.deepEqual(
-    m.map((e) => e.repo),
-    ["B", "A"],
-  );
-  m = withRepoFacets(m, "B", EMPTY_FACETS);
-  assert.deepEqual(
-    m.map((e) => e.repo),
-    ["A"],
-  );
-  for (let i = 0; i < REPO_FACETS_CAP + 3; i++)
-    m = withRepoFacets(m, `r${i}`, { event: "push" });
-  assert.equal(m.length, REPO_FACETS_CAP);
-  assert.equal(facetsFor(m, "A"), EMPTY_FACETS);
-  assert.deepEqual(facetsFor(m, `r${REPO_FACETS_CAP + 2}`), { event: "push" });
-});
-
 test("chipLabel names the workflow, never its path, and the raw facet values", () => {
   const f = {
     workflow: { id: 1, name: "CI" },

@@ -13,6 +13,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -109,7 +110,10 @@ import {
   useOfflineHold,
 } from "@/lib/offline-writes";
 import { useConfirm } from "@/lib/stores/confirm";
+import { useListFilter } from "@/lib/stores/list-filters";
+import { echoingScrollToFn, useListScroll } from "@/lib/stores/list-scroll";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
+import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { type HistoryDatesHold, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { isAppError } from "@/lib/tauri/invoke";
@@ -568,28 +572,67 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   const [mergePick, setMergePick] = useState<
     (MergePickTarget & { repo: string }) | null
   >(null);
-  const [filterText, setFilterText] = useState("");
+  const [filterText, setFilterText] = useListFilter(repoPath, "historySearch");
   // "Search all history" mode: a server-side message grep plus a SHA-prefix
   // lookup across every commit, not just the loaded pages. Kept separate from
   // the operational log so the rewrite/amend actions still see contiguous
   // recent history.
-  const [searchMode, setSearchMode] = useState(false);
+  const [searchMode, setSearchMode] = useListFilter(
+    repoPath,
+    "historySearchAll",
+  );
+  const patchListFilters = useUiStore((s) => s.patchListFilters);
+  const clearSearch = () =>
+    patchListFilters(repoPath, { historySearch: "", historySearchAll: false });
   // Search all reads a debounced query so typing spawns no git per keystroke.
+  // The debounce runs over (visit, repo, text). The visit is the store's
+  // repoVisit, which every cross-repository landing advances in its own set, so
+  // a hidden panel that never rendered the other repository still starts a new
+  // visit. Until the debounce settles in this visit, the query reads the text
+  // the landing left, never the departing tab's text, an earlier visit's
+  // settle or a per-keystroke one. A path may hold a newline, so the visit
+  // ends at the first one and the single-line text starts after the last.
+  // The visit is read directly, not through useRepoVisitKey: the debounced
+  // string and the CTA stamp carry it as a value compared across renders.
+  const visit = useUiStore((s) => s.repoVisit);
+  const [landed, setLanded] = useState({ visit, repoPath, text: filterText });
+  const restored =
+    landed.visit === visit && landed.repoPath === repoPath
+      ? landed
+      : { visit, repoPath, text: filterText };
+  if (restored !== landed) setLanded(restored);
+  const settled = useDebouncedValue(
+    `${visit}\n${repoPath}\n${filterText}`,
+    300,
+  );
+  const visitCut = settled.indexOf("\n");
+  const textCut = settled.lastIndexOf("\n");
+  const debouncedText =
+    settled.slice(0, visitCut) === String(visit) &&
+    settled.slice(visitCut + 1, textCut) === repoPath
+      ? settled.slice(textCut + 1)
+      : restored.text;
   // The CTA stamps the text it was pressed on, so a press runs at once on the
   // live text. The stamp holds until the debounce settles on a newer value,
   // since the value it last settled on can be older than the stamp, or until
   // the live text returns to the settled value, which no new settle reports.
-  const debouncedText = useDebouncedValue(filterText, 300);
+  // A stamp minted in another visit or repository is dropped.
   const [ctaStamp, setCtaStamp] = useState<{
+    visit: number;
+    repoPath: string;
     text: string;
     settled: string;
   } | null>(null);
-  if (
-    ctaStamp &&
-    (debouncedText !== ctaStamp.settled || debouncedText === filterText)
-  )
-    setCtaStamp(null);
-  const debouncedQuery = (ctaStamp ? ctaStamp.text : debouncedText).trim();
+  const stampLive =
+    ctaStamp !== null &&
+    ctaStamp.visit === visit &&
+    ctaStamp.repoPath === repoPath &&
+    debouncedText === ctaStamp.settled &&
+    debouncedText !== filterText;
+  if (ctaStamp && !stampLive) setCtaStamp(null);
+  const debouncedQuery = (
+    ctaStamp && stampLive ? ctaStamp.text : debouncedText
+  ).trim();
   const filterRef = useRef<HTMLInputElement>(null);
   // The native scroll container that hosts the virtualized list. Kept in STATE
   // (not a ref) so attaching it re-renders and the child's virtualizer
@@ -624,12 +667,11 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   const [menuTarget, setMenuTarget] = useState<{
     commit: CommitSummary;
   } | null>(null);
-  // This panel survives repo switches (mounted unkeyed), so its per-repo
-  // dialogs and selection reset in the render that switches; an effect would
-  // paint them open over the new repo first.
-  const [dialogsFor, setDialogsFor] = useState(repoPath);
-  if (dialogsFor !== repoPath) {
-    setDialogsFor(repoPath);
+  // This panel survives repo switches (mounted unkeyed), so its per-visit
+  // dialogs, menu and selection reset on a new repository visit, before the
+  // visit's first paint; the keyed dialogs and the menu remount on `visitKey`.
+  const visitKey = useRepoVisitKey(repoPath);
+  useRepoVisitReset(repoPath, () => {
     setEditHistoryOpen(null);
     setSquashCtx(null);
     setReset(null);
@@ -642,7 +684,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     setSelected(new Set());
     setAnchorHash(null);
     setMenuTarget(null);
-  }
+  });
 
   const searchActive = searchMode && filterText.trim().length > 0;
   // The commit detail's Edit dates holds on what this panel offers: no single
@@ -854,7 +896,8 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   // The selection and anchor keep no commit a new log answer stopped listing,
   // whichever route rewrote it, pruned in the render that lands the answer.
   // Only ids the previous answer listed go: a search hit outside the loaded
-  // pages stays.
+  // pages stays. The prune is an updater, so a visit reset queued earlier in
+  // the same render keeps its cleared selection.
   const [prunedFor, setPrunedFor] = useState(commits);
   if (prunedFor !== commits) {
     setPrunedFor(commits);
@@ -863,7 +906,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       prunedFor.filter((c) => !listed.has(c.hash)).map((c) => c.hash),
     );
     if ([...selected].some((h) => dropped.has(h))) {
-      setSelected(new Set([...selected].filter((h) => !dropped.has(h))));
+      setSelected((s) => new Set([...s].filter((h) => !dropped.has(h))));
     }
     if (anchorHash !== null && dropped.has(anchorHash)) setAnchorHash(null);
   }
@@ -1757,6 +1800,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   );
   const commitList = (
     <CommitList
+      repoPath={repoPath}
       scrollEl={scrollEl}
       commits={visibleCommits}
       selected={selected}
@@ -2215,8 +2259,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
                 size="sm"
                 className="text-muted-foreground"
                 onClick={() => {
-                  setFilterText("");
-                  setSearchMode(false);
+                  clearSearch();
                   filterRef.current?.focus();
                 }}
               >
@@ -2238,8 +2281,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
                 size="xs"
                 className="mt-2 text-muted-foreground"
                 onClick={() => {
-                  setFilterText("");
-                  setSearchMode(false);
+                  clearSearch();
                   filterRef.current?.focus();
                 }}
               >
@@ -2293,9 +2335,9 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
           )}
         </div>
       )}
-      {/* Keyed so a repo switch remounts it closed: clearing menuTarget under
-          an open menu would leave Base UI's popup empty. */}
-      <ContextMenu key={repoPath}>
+      {/* Keyed so a new repository visit remounts it closed: clearing
+          menuTarget under an open menu would leave Base UI's popup empty. */}
+      <ContextMenu key={visitKey}>
         <ContextMenuTrigger
           render={
             // Native overflow scroll container (not the Base-UI ScrollArea) so
@@ -2370,7 +2412,12 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
                     size="xs"
                     className="text-primary"
                     onClick={() => {
-                      setCtaStamp({ text: filterText, settled: debouncedText });
+                      setCtaStamp({
+                        visit,
+                        repoPath,
+                        text: filterText,
+                        settled: debouncedText,
+                      });
                       setSearchMode(true);
                     }}
                   >
@@ -2449,7 +2496,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
 
       <AmendForcePushDialog {...forcePushDialog} />
       <EditDatesDialog
-        key={`edit-dates:${repoPath}`}
+        key={`edit-dates:${visitKey}`}
         repoPath={repoPath}
         target={editDates}
         adoptSelection
@@ -2485,7 +2532,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
           would play over the new repo); their session-scoped closes keep a
           frozen instance's late settle from reaching the new repo's dialog. */}
       <DeleteTagDialog
-        key={`delete-tag:${repoPath}`}
+        key={`delete-tag:${visitKey}`}
         repoPath={repoPath}
         name={deleteTag?.name ?? null}
         openedIn={deleteTag?.repo ?? null}
@@ -2495,7 +2542,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       />
 
       <ResetCommitDialog
-        key={`reset:${repoPath}`}
+        key={`reset:${visitKey}`}
         repoPath={repoPath}
         hash={reset?.hash ?? null}
         openedIn={reset?.repo ?? null}
@@ -2511,7 +2558,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       />
 
       <CreateRefFromCommitDialog
-        key={`branch:${repoPath}`}
+        key={`branch:${visitKey}`}
         form={branchForm}
         open={branchHash !== null}
         onClose={() => {
@@ -2526,7 +2573,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       />
 
       <CreateRefFromCommitDialog
-        key={`tag:${repoPath}`}
+        key={`tag:${visitKey}`}
         form={tagForm}
         open={tagHash !== null}
         onClose={() => {
@@ -2541,7 +2588,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       />
 
       <CherryPickOntoDialog
-        key={`pick-onto:${repoPath}`}
+        key={`pick-onto:${visitKey}`}
         repoPath={repoPath}
         hashes={pickOnto?.hashes ?? null}
         isMerge={pickOnto?.isMerge ?? false}
@@ -2559,7 +2606,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       />
 
       <MergeParentDialog
-        key={`merge-parent:${repoPath}`}
+        key={`merge-parent:${visitKey}`}
         repoPath={repoPath}
         target={mergePick}
         openedIn={mergePick?.repo ?? null}
@@ -2571,9 +2618,13 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
         ref={filterRef}
         value={filterText}
         onChange={(e) => {
-          setFilterText(e.target.value);
           // Clearing the box returns to filtering the loaded pages.
-          if (!e.target.value.trim()) setSearchMode(false);
+          if (e.target.value.trim()) setFilterText(e.target.value);
+          else
+            patchListFilters(repoPath, {
+              historySearch: e.target.value,
+              historySearchAll: false,
+            });
         }}
         placeholder={FILTER_PLACEHOLDER}
         className="h-7"
@@ -2590,6 +2641,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
 // compiling; and it only mounts once `commits` is non-empty, so the virtualizer
 // never races measureElement over an empty-then-filled list.
 function CommitList({
+  repoPath,
   scrollEl,
   commits,
   selected,
@@ -2600,6 +2652,7 @@ function CommitList({
   onRowClick,
   onHoverPrefetch,
 }: {
+  repoPath: string;
   scrollEl: HTMLDivElement | null;
   commits: CommitSummary[];
   selected: Set<string>;
@@ -2617,9 +2670,11 @@ function CommitList({
     () => new Set(unpushedCommits.slice(0, unpushedCount).map((c) => c.hash)),
     [unpushedCommits, unpushedCount],
   );
+  const scrollRef = useRef<ReturnType<typeof useListScroll> | null>(null);
   const virtualizer = useVirtualizer({
     count: commits.length,
     getScrollElement: () => scrollEl,
+    scrollToFn: echoingScrollToFn(scrollRef),
     // Rows are near-uniform (~52px: two text lines + padding); measureElement
     // corrects any that wrap.
     estimateSize: () => 52,
@@ -2628,6 +2683,26 @@ function CommitList({
     // measurements instead of reusing a stale height for a different commit.
     getItemKey: (index) => commits[index].hash,
   });
+  // An explicit commit open (`openCommit`: Blame, or History's own off-branch Open
+  // commit) owns the position: the hook skips the stored offset and the reveal below
+  // scrolls to the opened row.
+  const revealArmed = useUiStore(
+    (s) =>
+      s.pendingCommitReveal !== null &&
+      s.pendingCommitReveal === selectedCommitHash,
+  );
+  // Mounted only with commits, so the rows are drawn whenever it runs.
+  const scroll = useListScroll({
+    repoPath,
+    tab: "history",
+    scroller: () => scrollEl,
+    ready: true,
+    arrival: revealArmed,
+    scrollTo: (top) => virtualizer.scrollToOffset(top),
+  });
+  useLayoutEffect(() => {
+    scrollRef.current = scroll;
+  });
 
   // Arrow-key nav moves the selection by index; the target row may be outside
   // the virtualizer's mounted window (offscreen rows unmount), so
@@ -2635,29 +2710,45 @@ function CommitList({
   // focus is dropped. On a *changed* selection we scroll the target into view,
   // then re-focus it on the next frame once it has mounted.
   const prevSelectedHash = useRef<string | null>(null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: virtualizer + scrollEl are stable refs; the guard runs only on hash change
+  // biome-ignore lint/correctness/useExhaustiveDependencies: virtualizer + scroll are read live; the guard runs on a hash change, or an armed open once the scroller attaches
   useEffect(() => {
     // Gate on the hash actually CHANGING so list growth (Load more appends to
     // `commits`) never yanks the scroll back to a selected-but-offscreen commit.
-    if (selectedCommitHash === prevSelectedHash.current) return;
+    // An explicit commit open reveals an unchanged hash too, since a return
+    // restores the selection it may name.
+    if (!revealArmed && selectedCommitHash === prevSelectedHash.current) return;
+    // An armed open waits, unseen and unsettled, for the scroller: the rows mount in
+    // its commit, and the virtualizer drops a scroll asked before it has an element.
+    if (revealArmed && !scrollEl?.isConnected) return;
     prevSelectedHash.current = selectedCommitHash;
-    if (!selectedCommitHash) return;
-    const idx = commits.findIndex((c) => c.hash === selectedCommitHash);
-    if (idx < 0) return;
-    virtualizer.scrollToIndex(idx, { align: "auto" });
-    // The row mounts after the scroll re-renders; re-focus it next frame so the
-    // focus ring + SR position follow the selection. Guard: only when focus is
-    // already inside the list, so we never steal it from the filter box.
-    const raf = requestAnimationFrame(() => {
-      if (!scrollEl?.contains(document.activeElement)) return;
-      scrollEl
-        .querySelector<HTMLElement>(
-          `[data-hash="${CSS.escape(selectedCommitHash)}"]`,
-        )
-        ?.focus();
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [selectedCommitHash, commits]);
+    const reveal = (): number | null => {
+      // A return keeps its restored offset; the hash is still taken as seen.
+      if (scroll.returning()) return null;
+      if (!selectedCommitHash) return null;
+      const idx = commits.findIndex((c) => c.hash === selectedCommitHash);
+      if (idx < 0) return null;
+      virtualizer.scrollToIndex(idx, { align: "auto" });
+      // The row mounts after the scroll re-renders; re-focus it next frame so the
+      // focus ring + SR position follow the selection. Guard: only when focus is
+      // already inside the list, so we never steal it from the filter box.
+      return requestAnimationFrame(() => {
+        if (!scrollEl?.contains(document.activeElement)) return;
+        scrollEl
+          .querySelector<HTMLElement>(
+            `[data-hash="${CSS.escape(selectedCommitHash)}"]`,
+          )
+          ?.focus();
+      });
+    };
+    const raf = reveal();
+    if (!revealArmed)
+      return raf === null ? undefined : () => cancelAnimationFrame(raf);
+    // Consumed whether or not the row is loaded, so it never outlives this open. The
+    // settle re-runs this effect as a no-op before the focus frame, so the frame is
+    // left uncancelled (it checks the list is still connected and focused).
+    if (selectedCommitHash !== null)
+      useUiStore.getState().settleCommitReveal(selectedCommitHash);
+  }, [selectedCommitHash, commits, revealArmed, scrollEl]);
 
   return (
     <div

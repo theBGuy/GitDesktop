@@ -59,6 +59,10 @@ export function DraftCommentCard({
   const kept = useKeptDraft(editing ? keptId : null);
   const body = kept.text;
   const setBody = kept.setText;
+  // The body the edit began from, so a refresh landing under an untouched
+  // editor doesn't make Cancel ask. A remounted edit (rows rebuilt around
+  // it) has none and compares with the live body.
+  const [editBase, setEditBase] = useState<string | null>(null);
   const landing = useEditorCloseLanding(editing);
   function closeEditor() {
     landing.arm();
@@ -134,6 +138,7 @@ export function DraftCommentCard({
               className="text-muted-foreground"
               onClick={() => {
                 setBody(draft.body);
+                setEditBase(draft.body);
                 setEditing(true);
               }}
             >
@@ -154,6 +159,7 @@ export function DraftCommentCard({
       {editing ? (
         <CommentEditor
           value={body}
+          original={editBase ?? draft.body}
           onChange={setBody}
           autoFocus={!kept.restored}
           onSubmit={saveEdit}

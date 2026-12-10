@@ -259,6 +259,10 @@ import {
   PROMOTION_BLOCKS_CHECKOUT,
   rowCheckoutCopy,
 } from "./checkout-copy";
+import {
+  committedNameBase,
+  committedNameSource,
+} from "./committed-name-source";
 import { DeleteWorktreeDialog } from "./DeleteWorktreeDialog";
 import { ForkPrPublishGuard } from "./ForkPrPublishGuard";
 import { KeepLocalHookDialog } from "./KeepLocalHookDialog";
@@ -1523,11 +1527,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // fallback too: a null `defaultName` while it's still loading must not read as
   // "this repo has no default branch".
   const defaultBranchSettled = !defaultBranch.isPending;
-  // Base for the fallback. Prefer the remote-tracking ref: a stale local default
-  // skews the three-dot diff, and when origin/HEAD resolved the default name the
-  // local twin may not even exist. Null (⇒ no fallback) when neither side has it.
-  // The rev is the full ref (a bare `origin/<default>` or `<default>` resolves to a
-  // same-named tag first); the label is what the copy shows.
+  // Base for the fallback; which side it prefers is `committedNameBase`'s rule.
   const committedBase = useMemo((): { rev: string; label: string } | null => {
     // An errored remote list can't be trusted as a base either: no base ⇒ no
     // fallback ⇒ the error state below renders instead of a silent local default.
@@ -1538,17 +1538,11 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       remoteBranchesQuery.isError
     )
       return null;
-    const onOrigin = (remoteBranchesQuery.data ?? []).some(
-      (b) => b.remote === "origin" && b.name === defaultName,
-    );
-    if (onOrigin)
-      return {
-        rev: `refs/remotes/origin/${defaultName}`,
-        label: `origin/${defaultName}`,
-      };
-    return localNames.has(defaultName)
-      ? { rev: `refs/heads/${defaultName}`, label: defaultName }
-      : null;
+    return committedNameBase({
+      defaultName,
+      remoteBranches: remoteBranchesQuery.data ?? [],
+      localNames,
+    });
   }, [
     branchDialogOpen,
     defaultName,
@@ -1585,17 +1579,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           (comparing && committedCompare.isError)
         ? "error"
         : "ready";
-  const committedFallback = useMemo(() => {
-    const ahead = committedCompare.data ?? [];
-    if (!committedBase || !namedRev || ahead.length === 0) return null;
-    // `ahead` is newest-first (plain `git log base..<ref>`); cap the subjects.
-    return {
-      base: committedBase.label,
-      baseRev: committedBase.rev,
-      compare: namedRev,
-      subjects: ahead.slice(0, 30).map((c) => c.subject),
-    };
-  }, [committedBase, namedRev, committedCompare.data]);
+  const committedFallback = useMemo(
+    () => committedNameSource(committedBase, namedRev, committedCompare.data),
+    [committedBase, namedRev, committedCompare.data],
+  );
   // Only label rows with their remote when there's more than one to disambiguate.
   const multipleRemotes = useMemo(
     () =>
@@ -5711,6 +5698,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         allBranchNames={allBranches.map((b) => b.name)}
         committedFallback={committedFallback}
         committedStatus={committedStatus}
+        committedRev={namedRev}
         currentName={currentName}
         defaultName={defaultName}
         onOpenSettings={openSettings}
@@ -5728,9 +5716,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         hasChanges={hasChanges}
         headExists={headExists}
         entries={status.data?.entries ?? []}
-        allBranchNames={allBranches.map((b) => b.name)}
         committedFallback={committedFallback}
         committedStatus={committedStatus}
+        committedRev={namedRev}
         onOpenSettings={openSettings}
       />
 

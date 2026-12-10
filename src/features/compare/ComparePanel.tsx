@@ -126,7 +126,9 @@ import { openExternalUrl } from "@/lib/open-external-url";
 import { prRefForNoun } from "@/lib/pulls/pr-state";
 import { useLensGate } from "@/lib/repo-lens/queries";
 import { useConfirm } from "@/lib/stores/confirm";
+import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
 import { refuseIfSwitched } from "@/lib/stores/notifications";
+import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { compareInstantsNewestFirst } from "@/lib/time";
@@ -440,6 +442,15 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
 
   const ahead = comparison.data?.ahead ?? [];
   const behind = comparison.data?.behind ?? [];
+  // The commit list's ScrollArea root; its error copy draws inside the scroller,
+  // so only this pair's own answer counts as drawn.
+  const listScrollRoot = useRef<HTMLDivElement | null>(null);
+  useListScroll({
+    repoPath,
+    tab: "compare",
+    scroller: () => scrollAreaViewport(listScrollRoot.current),
+    ready: comparison.data !== undefined && !comparison.isPlaceholderData,
+  });
   const canPr = forgeFeatureReady(gh.data, "mrCreate");
   // An open PR from the current branch into the compared branch already exists,
   // matched on the bare base in the probe's lens (the dialog's own rule).
@@ -533,11 +544,9 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
     isMerge: boolean;
   } | null>(null);
   // This panel survives repo switches, so its dialogs, picker and commit menu
-  // close in the render that switches: left open, the next repo's main arm would
-  // mount them open, and a create-ref submit would land in that repo.
-  const [prRepo, setPrRepo] = useState(repoPath);
-  if (prRepo !== repoPath) {
-    setPrRepo(repoPath);
+  // close in the first render of a new visit: left open, the next repo's main
+  // arm would mount them open, and a create-ref submit would land in that repo.
+  useRepoVisitReset(repoPath, () => {
     setPrOpen(false);
     setPrLatch(null);
     setBranchHash(null);
@@ -545,7 +554,8 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
     setMergePick(null);
     setMenuTarget(null);
     setPickerOpen(false);
-  }
+  });
+  const visitKey = useRepoVisitKey(repoPath);
   const latched = prLatch?.repo === repoPath ? prLatch : null;
   const prDialogProps = latched ?? {
     defaultBase: prTarget.defaultBase,
@@ -1193,9 +1203,9 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
         />
       )}
 
-      {/* Keyed so a repo switch remounts it closed: clearing menuTarget under
-          an open menu would leave Base UI's popup empty. */}
-      <ContextMenu key={repoPath}>
+      {/* Keyed on the visit so a new one remounts it closed: clearing
+          menuTarget under an open menu would leave Base UI's popup empty. */}
+      <ContextMenu key={visitKey}>
         <ContextMenuTrigger
           render={
             <div
@@ -1237,6 +1247,7 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
             /* overflow-hidden contains the list's natural height (vendored Root
                is `relative`-only) so a long list can't leak a window scrollbar. */
             <ScrollArea
+              ref={listScrollRoot}
               className={cn(
                 "min-h-0 flex-1 overflow-hidden",
                 PLACEHOLDER_FADE,

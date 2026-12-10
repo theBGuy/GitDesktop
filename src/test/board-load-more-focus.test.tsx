@@ -114,6 +114,9 @@ function page(from: number, count: number, more: boolean): BoardItems {
 }
 
 beforeEach(() => {
+  useUiStore.setState({
+    listFilters: useUiStore.getInitialState().listFilters,
+  });
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(forgeStatus).mockResolvedValue(READY);
   vi.mocked(ghTokenScopes).mockResolvedValue({

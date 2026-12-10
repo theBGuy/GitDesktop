@@ -14,6 +14,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { LocalComment } from "@/features/conversations/LocalComment";
 import { EDIT_SAVER_GONE, Thread } from "@/features/conversations/Thread";
 import {
@@ -54,6 +55,7 @@ function Host({ children }: { children: ReactNode }) {
   return (
     <QueryClientProvider client={new QueryClient()}>
       {children}
+      <ConfirmDialogHost />
     </QueryClientProvider>
   );
 }
@@ -102,7 +104,7 @@ describe("Thread's inline edit", () => {
     expect(document.activeElement).toBe(trigger());
   });
 
-  it("lands focus on the trigger at once on Cancel", async () => {
+  it("lands focus on the trigger when a discarded Cancel closes the editor", async () => {
     const onSaveEdit = vi.fn(() => true);
     render(
       <Host>
@@ -111,7 +113,10 @@ describe("Thread's inline edit", () => {
     );
     await openAndRevise();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(editBox()).toBeNull();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
+    );
+    await waitFor(() => expect(editBox()).toBeNull());
     expect(document.activeElement).toBe(trigger());
     expect(onSaveEdit).not.toHaveBeenCalled();
   });
@@ -344,6 +349,12 @@ describe("LocalComment's inline edit", () => {
       await act(async () =>
         fireEvent.click(screen.getByRole("button", { name: button })),
       );
+      if (button === "Cancel") {
+        const discard = await screen.findByRole("button", {
+          name: "Discard changes",
+        });
+        await act(async () => fireEvent.click(discard));
+      }
       await waitFor(() => expect(editBox()).toBeNull());
       expect(document.activeElement).toBe(trigger());
       expect(onSaveEdit).toHaveBeenCalledTimes(button === "Save" ? 1 : 0);
@@ -471,7 +482,10 @@ describe("Thread's inline edit when its saver goes away", () => {
     expect(box).toHaveValue("Revised again");
     expect(onSaveEdit).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(editBox()).toBeNull();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
+    );
+    await waitFor(() => expect(editBox()).toBeNull());
   });
 
   it("holds Save silently while the host's temporary hold withdraws it", async () => {

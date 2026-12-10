@@ -71,7 +71,8 @@ const SLOT_CLASS: Record<EntitySlotRole, string> = {
  * the last settled one painted (dimmed, inert) while the new one prepares out of
  * sight, promoted on its first settled report or the entity-hold bound. Each
  * slot is its own keyed instance, so per-run state never crosses runs. Callers
- * key this on the repo: a repo switch starts over without a hold. A reveal that
+ * key this on the repository visit: a new visit, a switch away and back
+ * included, starts over without a hold. A reveal that
  * also moves the run (openRun, the branch CI badge) renders the live run as the
  * shown slot (its view paints the loading frame until it loads), never the one
  * a hold would keep.

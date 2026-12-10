@@ -18,9 +18,16 @@ import {
 } from "@/lib/stores/nav-history";
 import {
   __resetRepoPlacesForTests,
+  type RepointedPlaces,
   takeRepoPlace,
 } from "@/lib/stores/repo-place";
-import { type FindingsLimits, type UiState, useUiStore } from "@/lib/stores/ui";
+import {
+  DEFAULT_LIST_FILTERS,
+  type FindingsLimits,
+  type ListFilters,
+  type UiState,
+  useUiStore,
+} from "@/lib/stores/ui";
 
 // The tab-memory wiring in the ui store's eight repository writers: what a leave saves,
 // what a plain return or a targeted landing restores, and what stays exactly as it is
@@ -105,6 +112,53 @@ const LIMITS = Object.fromEntries(
     v * 2,
   ]),
 ) as unknown as FindingsLimits;
+/** Every list filter off its default, the values named by `tag`. Built over the default's
+ *  keys, so a key it has no value for fails the build instead of going uncovered. */
+function listFiltersFor(tag: string): ListFilters {
+  const picks: Partial<Record<keyof ListFilters, unknown>> = {
+    prState: "merged",
+    issueState: "closed",
+    sessionsTab: "kept",
+    discussionsCategory: `${tag}-category`,
+    actionsFacets: { status: `${tag}-status`, branch: { current: true } },
+    changesKinds: ["new", "deleted"],
+    todoMarkersOff: ["HACK", "XXX"],
+    prLimit: 200,
+    issueLimit: 300,
+    discussionsLimit: 200,
+  };
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(
+    DEFAULT_LIST_FILTERS,
+  ) as (keyof ListFilters)[]) {
+    const fallback = DEFAULT_LIST_FILTERS[key];
+    let value = picks[key];
+    if (value === undefined && typeof fallback === "string")
+      value = `${tag} ${key}`;
+    if (value === undefined && typeof fallback === "boolean") value = !fallback;
+    if (value === undefined && Array.isArray(fallback))
+      value = [`${tag}-${key}-1`, `${tag}-${key}-2`];
+    if (
+      value === undefined ||
+      JSON.stringify(value) === JSON.stringify(fallback)
+    )
+      throw new Error(`listFiltersFor has no non-default value for ${key}`);
+    out[key] = value;
+  }
+  return out as unknown as ListFilters;
+}
+const LISTS = listFiltersFor("alpha");
+/** The list state alpha's tab kept for a repository it was re-pointed off. */
+const REPOINTED: RepointedPlaces = {
+  "c:/repos/gamma": {
+    path: "C:/repos/gamma",
+    findingsLimits: LIMITS,
+    listFilters: listFiltersFor("gamma"),
+    listScroll: { pulls: 9 },
+  },
+};
+/** Alpha's tab's sidebar list offsets. */
+const SCROLL_A = Object.freeze({ pulls: 300, history: 40 });
 
 let lensOf: Record<string, RemoteLens | null> = {};
 
@@ -116,7 +170,13 @@ function buildPlace(root = A) {
   enter(root);
   st().setRepoTab("history");
   st().setRepoTab("issues");
-  useUiStore.setState({ ...SELECTIONS, findingsLimits: LIMITS });
+  useUiStore.setState({
+    ...SELECTIONS,
+    findingsLimits: LIMITS,
+    listFilters: LISTS,
+    listScroll: SCROLL_A,
+    repointedPlaces: REPOINTED,
+  });
 }
 function placeOf(s: UiState = st()): Record<string, unknown> {
   const selection: Record<string, unknown> = {};
@@ -124,6 +184,9 @@ function placeOf(s: UiState = st()): Record<string, unknown> {
   return {
     repoTab: s.repoTab,
     findingsLimits: s.findingsLimits,
+    listFilters: s.listFilters,
+    listScroll: s.listScroll,
+    repointedPlaces: s.repointedPlaces,
     navHistory: s.navHistory,
     ...selection,
   };
@@ -196,6 +259,8 @@ const PLACE_KEYS = [
   "selectedRunId",
   "selectedFinding",
   "findingsLimits",
+  "listFilters",
+  "repointedPlaces",
   "selectedTag",
   "selectedTodo",
   "selectedFile",
@@ -224,8 +289,8 @@ const TRANSIENT_KEYS = [
 ] as const;
 
 describe("AC2: the reset is closed and classed", () => {
-  it("an untabbed open resets exactly the 30 fields beside the landing's own", () => {
-    expect(PLACE_KEYS.length + TRANSIENT_KEYS.length).toBe(30);
+  it("an untabbed open resets exactly the 32 fields beside the landing's own", () => {
+    expect(PLACE_KEYS.length + TRANSIENT_KEYS.length).toBe(32);
     expect(
       PLACE_KEYS.filter((k) =>
         (TRANSIENT_KEYS as readonly string[]).includes(k),
@@ -275,6 +340,7 @@ describe("AC2: the reset is closed and classed", () => {
         "repoName",
         "repoTab",
         "interactionEpoch",
+        "repoVisit",
       ].sort(),
     );
   });
@@ -341,7 +407,13 @@ const LEAVES: Record<string, { arrive: () => void; leave: () => void }> = {
         tab: "issues",
         carryHistory: true,
       });
-      useUiStore.setState({ ...SELECTIONS, findingsLimits: LIMITS });
+      useUiStore.setState({
+        ...SELECTIONS,
+        findingsLimits: LIMITS,
+        listFilters: LISTS,
+        listScroll: SCROLL_A,
+        repointedPlaces: REPOINTED,
+      });
     },
     leave: () => st().goBack(),
   },
@@ -365,7 +437,7 @@ describe("AC3: a plain return restores the place it was left in", () => {
     expect(st().repoPath).not.toBe(A);
     enter(A);
     expect(placeOf()).toEqual(left);
-    expect(st().pendingPrAlign).toBe(st().selectedPr !== null);
+    expect(st().pendingPrAlign).toBe(false);
     expect(st().boardReturn).toBeNull();
     expect(takeRepoPlace("alpha")).toBeNull();
   });
@@ -486,6 +558,7 @@ describe("AC3: a plain return restores the place it was left in", () => {
     st().setNavHiddenTabs(["agent"]);
     enter(A);
     expect(st().repoTab).toBe("changes");
+    expect(st().listFilters).toEqual(LISTS);
     expect(currentEntry(st().navHistory)).toEqual({
       tab: "changes",
       selection: { selectedFile: SELECTIONS.selectedFile },
@@ -516,6 +589,143 @@ describe("AC3: a plain return restores the place it was left in", () => {
     expect(currentSegment(st().navHistory)?.entries.map((e) => e.tab)).toEqual([
       "changes",
     ]);
+  });
+});
+
+describe("list offsets are kept per tab", () => {
+  it("start empty in a first-opened and an untabbed repository, and come back on a return", () => {
+    buildPlace();
+    enter(B);
+    expect(st().listScroll).toEqual({});
+    st().setListScroll(B, "pulls", 20);
+    enter(U);
+    expect(st().listScroll).toEqual({});
+    enter(A);
+    expect(st().listScroll).toEqual(SCROLL_A);
+    enter(B);
+    expect(st().listScroll).toEqual({ pulls: 20 });
+  });
+});
+
+describe("list filters are kept per tab", () => {
+  /** One write of each kind, stamped for `repoPath`. */
+  function typeIn(repoPath: string) {
+    st().setListFilter(repoPath, "prSearch", "typed");
+    st().patchListFilters(repoPath, {
+      historySearch: "h",
+      historySearchAll: true,
+    });
+    st().flipListFilter(repoPath, "depsDirectOnly");
+    st().toggleListFilterValue(repoPath, "prAuthors", "b1", true);
+    st().setPrListState(repoPath, "unmerged");
+  }
+
+  it("B starts at defaults on its first arrival", () => {
+    buildPlace();
+    enter(B);
+    expect(st().listFilters).toEqual(DEFAULT_LIST_FILTERS);
+    expect(st().repointedPlaces).toEqual({});
+  });
+
+  it.each(Object.keys(LEAVES))(
+    "left by %s: A's come back, and what is typed in B stays B's",
+    (route) => {
+      const { arrive, leave } = LEAVES[route];
+      arrive();
+      expect(st().listFilters).toEqual(LISTS);
+      leave();
+      expect(st().listFilters).toEqual(DEFAULT_LIST_FILTERS);
+      enter(B);
+      expect(st().listFilters).toEqual(DEFAULT_LIST_FILTERS);
+      typeIn(B);
+      const typed = st().listFilters;
+      expect(typed).toMatchObject({
+        prSearch: "typed",
+        historySearchAll: true,
+        depsDirectOnly: true,
+        prAuthors: ["b1"],
+        prState: "unmerged",
+      });
+      enter(A);
+      expect(st().listFilters).toEqual(LISTS);
+      enter(B);
+      expect(st().listFilters).toEqual(typed);
+    },
+  );
+
+  it("a write stamped for the tab just left lands on neither tab", () => {
+    buildPlace();
+    enter(B);
+    const arrived = st().listFilters;
+    typeIn(A);
+    expect(st().listFilters).toBe(arrived);
+    enter(A);
+    expect(st().listFilters).toEqual(LISTS);
+  });
+
+  it("a return to a pull request leaves the align down and the state tab as left", () => {
+    buildPlace();
+    useUiStore.setState({ pendingPrAlign: true });
+    enter(U);
+    enter(A);
+    expect(st().selectedPr).toEqual(pr(7));
+    expect(st().pendingPrAlign).toBe(false);
+    expect(st().listFilters.prState).toBe("merged");
+  });
+
+  it("an open from outside the list arms over the tab's own filters", () => {
+    buildPlace();
+    enter(B);
+    st().openPr({
+      kind: "remote",
+      repoPath: A,
+      repoName: "alpha",
+      ref: "99",
+      section: null,
+    });
+    expect(st().listFilters).toEqual(LISTS);
+    expect(st().pendingPrAlign).toBe(true);
+    const live = st().listFilters;
+    st().selectPr(pr(1));
+    expect(st().pendingPrAlign).toBe(false);
+    st().openPr({
+      kind: "remote",
+      repoPath: A,
+      repoName: "alpha",
+      ref: "100",
+      section: null,
+    });
+    expect(st().pendingPrAlign).toBe(true);
+    st().selectPr(pr(1));
+    st().selectPrWithAlign(pr(2));
+    expect(st().pendingPrAlign).toBe(true);
+    expect(st().listFilters).toBe(live);
+  });
+
+  it("a same-repository lens crossing keeps the live list filters", () => {
+    lensOf = { [A]: "origin" };
+    buildPlace();
+    st().openPr({
+      kind: "remote",
+      repoPath: A,
+      repoName: "alpha",
+      ref: "2",
+      section: null,
+      carryHistory: true,
+      beforeSelect: () => {
+        lensOf[A] = "upstream";
+      },
+    });
+    expect(st().navHistory.segments.map((s) => s.lens)).toEqual([
+      "origin",
+      "upstream",
+    ]);
+    st().setListFilter(A, "prSearch", "after the crossing");
+    const live = st().listFilters;
+    st().goBack();
+    expect(st().repoPath).toBe(A);
+    expect(st().navHistory.segment).toBe(0);
+    expect(st().listFilters).toBe(live);
   });
 });
 
@@ -588,7 +798,7 @@ describe("AC3b: openRepo on the open tabbed repository", () => {
     },
   );
 
-  it("untabbed, the same call resets all 30 as today", () => {
+  it("untabbed, the same call resets the issue selection, the list filters and the commit box", () => {
     tabMock.lookup = () => null;
     buildPlace();
     useUiStore.setState(typed);
@@ -597,6 +807,7 @@ describe("AC3b: openRepo on the open tabbed repository", () => {
     expect(st().selectedIssue).toBeNull();
     expect(st().repoTab).toBe("changes");
     expect(st().pendingPrAlign).toBe(false);
+    expect(st().listFilters).toEqual(DEFAULT_LIST_FILTERS);
   });
 });
 
@@ -617,8 +828,24 @@ describe("AC3c: the open folder under another spelling resets as today", () => {
       });
       expect(withTabs).toEqual(today);
       expect(withTabs.selectedTag).toBeNull();
+      expect(withTabs.listFilters).toEqual(DEFAULT_LIST_FILTERS);
+      expect(withTabs.repointedPlaces).toEqual({});
     },
   );
+
+  it("openPr there resets the list filters and arms the align", () => {
+    buildPlace();
+    st().openPr({
+      kind: "remote",
+      repoPath: A_SLASHED,
+      repoName: "alpha",
+      ref: "3",
+      section: null,
+    });
+    expect(st().repoPath).toBe(A_SLASHED);
+    expect(st().listFilters).toEqual(DEFAULT_LIST_FILTERS);
+    expect(st().pendingPrAlign).toBe(true);
+  });
 
   it("leaves the saved-place map as it was", () => {
     buildPlace();
@@ -794,13 +1021,15 @@ describe("AC5: a target wins and the place stays beneath it", () => {
       expect(withTabs[key], key).toEqual(expected);
     }
     expect(withTabs.findingsLimits).toEqual(LIMITS);
+    expect(withTabs.listFilters).toEqual(LISTS);
     expect(withTabs.repoTab).toEqual(today.repoTab);
     // Today's segments and stops, the arrival stop recording what it shows.
     expect(withTabs.navHistory).toEqual(
       showing(today.navHistory as NavHistory, withTabs),
     );
     expect(withTabs.boardReturn).toEqual(today.boardReturn);
-    expect(withTabs.pendingPrAlign).toBe(true);
+    // Only an open of a pull request arms; the place's own one comes back unarmed.
+    expect(withTabs.pendingPrAlign).toBe(site === "openPr");
     resetAll();
     script();
     expect(takeRepoPlace("alpha")).toBeNull();
@@ -820,9 +1049,10 @@ describe("AC5: a target wins and the place stays beneath it", () => {
       expect(withTabs[key], key).toEqual(expected);
     }
     expect(withTabs.findingsLimits).toEqual(LIMITS);
+    expect(withTabs.listFilters).toEqual(LISTS);
     expect(withTabs.repoTab).toEqual(today.repoTab);
     expect(withTabs.navHistory).toEqual(today.navHistory);
-    expect(withTabs.pendingPrAlign).toBe(true);
+    expect(withTabs.pendingPrAlign).toBe(false);
   });
 
   it("an openRepoView naming no tab lands on the place's sidebar tab", () => {
@@ -925,7 +1155,7 @@ describe("AC5b and AC6: the lens beneath a target and on a plain return", () => 
     enter(B);
     st().openIssue({ repoPath: A, repoName: "alpha", number: 3 });
     expect(st().selectedPr).toEqual(pr(7));
-    expect(st().pendingPrAlign).toBe(true);
+    expect(st().pendingPrAlign).toBe(false);
   });
 
   it("a plain return with a null stamp calls no hook", () => {
@@ -990,7 +1220,7 @@ describe("AC5b: a place's local pull request and issue are never dropped", () =>
   function expectLocal() {
     expect(st().selectedPr).toEqual(LOCAL.selectedPr);
     expect(st().selectedIssue).toEqual(LOCAL.selectedIssue);
-    expect(st().pendingPrAlign).toBe(true);
+    expect(st().pendingPrAlign).toBe(false);
   }
 
   it("a plain return under a gone lens keeps both", () => {
@@ -1039,7 +1269,7 @@ describe("AC5b: a place's local pull request and issue are never dropped", () =>
       },
     });
     expect(st().selectedPr).toEqual(LOCAL.selectedPr);
-    expect(st().pendingPrAlign).toBe(true);
+    expect(st().pendingPrAlign).toBe(false);
   });
 });
 
@@ -1193,5 +1423,39 @@ describe("hiding the sidebar tab you are on", () => {
     st().goBack();
     expect(st().repoTab).toBe("issues");
     expect(trailTabs()).not.toContain("agent");
+  });
+});
+
+describe("repoVisit advances once per cross-repository landing", () => {
+  it.each(Object.keys(LEAVES))("left by %s, then the tab's return", (route) => {
+    const { arrive, leave } = LEAVES[route];
+    arrive();
+    const before = st().repoVisit;
+    leave();
+    expect(st().repoPath).not.toBe(A);
+    expect(st().repoVisit).toBe(before + 1);
+    enter(A);
+    expect(st().listFilters).toEqual(LISTS);
+    expect(st().repoVisit).toBe(before + 2);
+  });
+
+  it("a landing that stays in the repository leaves it as it was", () => {
+    buildPlace();
+    const before = st().repoVisit;
+    enter(A);
+    st().openPr({
+      kind: "remote",
+      repoPath: A,
+      repoName: "alpha",
+      ref: "1",
+      section: null,
+    });
+    st().openIssue({ repoPath: A, repoName: "alpha", number: 1 });
+    st().openRun({ repoPath: A, repoName: "alpha", runId: 1 });
+    st().openAgentTab({ repoPath: A, repoName: "alpha" });
+    st().openRepoView({ repoPath: A, repoName: "alpha", tab: "history" });
+    st().setRepoTab("issues");
+    expect(st().repoPath).toBe(A);
+    expect(st().repoVisit).toBe(before);
   });
 });

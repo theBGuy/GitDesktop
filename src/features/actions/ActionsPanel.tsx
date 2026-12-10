@@ -67,6 +67,9 @@ import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { pendingItemReason } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
 import { useSettings } from "@/lib/settings/queries";
+import { useListFilter } from "@/lib/stores/list-filters";
+import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
@@ -87,16 +90,13 @@ import {
   type FacetKind,
   type Facets,
   FILTERED_RUN_WINDOW,
-  facetsFor,
   filtersSignature,
   liveFacets,
-  type RepoFacets,
   toRunFilters,
   windowApplies,
   withFacet,
   withoutFacet,
   withPicked,
-  withRepoFacets,
 } from "./run-filters";
 import {
   type CiRunNoun,
@@ -150,6 +150,15 @@ type ListArm =
   | "no-text-match"
   | "no-facet-match"
   | "empty";
+
+/** The arms a stored list scroll position may be restored over: rows, or a
+ *  settled empty copy. */
+const SCROLL_SETTLED_ARMS: ReadonlySet<ListArm> = new Set([
+  "rows",
+  "no-text-match",
+  "no-facet-match",
+  "empty",
+]);
 
 /** The loaded pages as one list, deduped by run id with the first occurrence
  *  winning. Page-number paging over a list that PREPENDS shifts rows across the
@@ -238,10 +247,10 @@ export function ActionsPanel({
   const status = useRepoStatus(repoPath);
   const currentBranch = status.data?.branch.name ?? null;
 
-  // The panel outlives repo switches, so facets are kept per repo: each repo
-  // reads its own (derived, never cleared by an effect).
-  const [repoFacets, setRepoFacets] = useState<RepoFacets>([]);
-  const facets = facetsFor(repoFacets, repoPath);
+  // The run filters are part of the tab's list filters, so they come back with
+  // the tab and outlive this panel's unmount.
+  const facets = useUiStore((s) => s.listFilters.actionsFacets);
+  const setListFilter = useUiStore((s) => s.setListFilter);
   const branchPressed =
     facets.branch !== undefined && "current" in facets.branch;
   // What the read is narrowed by: a pressed This branch on a detached HEAD
@@ -249,7 +258,7 @@ export function ActionsPanel({
   const live = liveFacets(facets, currentBranch);
   const [workflowsCollapsed, setWorkflowsCollapsed] = useState(false);
   const [workflowsShowAll, setWorkflowsShowAll] = useState(false);
-  const [filterText, setFilterText] = useState("");
+  const [filterText, setFilterText] = useListFilter(repoPath, "actionsSearch");
   const [runOpen, setRunOpen] = useState(false);
   // The workflow the dialog opens preselected on, when a caller asked for one
   // ("Run workflow again…"); null is the plain "pick a workflow" open.
@@ -324,16 +333,34 @@ export function ActionsPanel({
   // A chip removed under focus hands it to its neighbour, then the funnel; any
   // other way the row empties (a repo switch) lands there through the rescue.
   const chipRescue = useRetryFocusRescue(chipKinds.length > 0);
-  const landing = useRef<FacetKind | "funnel" | null>(null);
+  // A landing is armed with the repository and visit its write was made in and
+  // the stored facets that write produced, and moves focus only while all three
+  // still hold: a facets change a repository switch or a later write brings is
+  // no answer to it. It reads the store's repoVisit, not useRepoVisitKey: it is
+  // minted in a handler and checked against the live store, never a render.
+  const landing = useRef<{
+    target: FacetKind | "funnel";
+    repoPath: string;
+    visit: number;
+    facets: Facets;
+  } | null>(null);
   const facetsKey = JSON.stringify(facets);
   const landedFor = useRef(facetsKey);
   // Lands on the commit that applied the change, never on a bare re-run.
   useLayoutEffect(() => {
     if (landedFor.current === facetsKey) return;
     landedFor.current = facetsKey;
-    const target = landing.current;
-    if (target === null) return;
+    const armed = landing.current;
+    if (armed === null) return;
     landing.current = null;
+    const live = useUiStore.getState();
+    if (
+      armed.repoPath !== repoPath ||
+      armed.visit !== live.repoVisit ||
+      armed.facets !== live.listFilters.actionsFacets
+    )
+      return;
+    const { target } = armed;
     const chip =
       target === "funnel"
         ? null
@@ -341,21 +368,40 @@ export function ActionsPanel({
             `[data-chip-remove="${target}"]`,
           );
     (chip?.isConnected ? chip : funnelRef.current)?.focus();
-  }, [facetsKey]);
+  }, [facetsKey, repoPath]);
 
-  function setFacets(next: Facets) {
-    setRepoFacets((m) => withRepoFacets(m, repoPath, next));
+  // Every change is applied to the live value, read here in the handler, so
+  // several changes in one batch all land; a set that clears stores a fresh
+  // empty object, so no two writes leave the same reference for a landing to
+  // match. `land` is armed only when the write changed the stored facets, so a
+  // write that changes nothing leaves no landing for a later change to spend.
+  function updateFacets(
+    change: (live: Facets) => Facets,
+    land?: FacetKind | "funnel",
+  ) {
+    const before = useUiStore.getState();
+    const next = change(before.listFilters.actionsFacets);
+    setListFilter(repoPath, "actionsFacets", anyFacetActive(next) ? next : {});
+    const stored = useUiStore.getState().listFilters.actionsFacets;
+    if (land !== undefined && stored !== before.listFilters.actionsFacets)
+      landing.current = {
+        target: land,
+        repoPath,
+        visit: before.repoVisit,
+        facets: stored,
+      };
   }
 
   function removeFacet(kind: FacetKind) {
     const i = chipKinds.indexOf(kind);
-    landing.current = chipKinds[i + 1] ?? chipKinds[i - 1] ?? "funnel";
-    setFacets(withoutFacet(facets, kind));
+    updateFacets(
+      (f) => withoutFacet(f, kind),
+      chipKinds[i + 1] ?? chipKinds[i - 1] ?? "funnel",
+    );
   }
 
   function clearFacets() {
-    landing.current = "funnel";
-    setFacets(EMPTY_FACETS);
+    updateFacets(() => EMPTY_FACETS, "funnel");
   }
 
   // Awaited continuations, not per-call callbacks: react-query drops those once
@@ -459,15 +505,28 @@ export function ActionsPanel({
   const clearRescue = useRetryFocusRescue(
     listArm === "no-facet-match" || failedFiltered,
   );
+  useListScroll({
+    repoPath,
+    tab: "actions",
+    scroller: () => scrollAreaViewport(scrollRoot.current),
+    // A forge that answered "not ready" is settled; the same arm after a failed
+    // probe is not.
+    ready:
+      (SCROLL_SETTLED_ARMS.has(listArm) && !runs.isPlaceholderData) ||
+      (listArm === "not-ready" && forge.data !== undefined),
+  });
 
   // A facet change scrolls the list to the top and arms one announcement for
-  // when its read settles; a repo switch arms nothing (its facets derive empty).
+  // when its read settles. A new repository visit (useRepoVisitKey, which moves
+  // even for a return a hidden panel never rendered) arms nothing, whatever
+  // facets it lands. An effect, since it scrolls a node and arms a ref.
   const filtersKey = filtersSignature(filters);
+  const visitKey = useRepoVisitKey(repoPath);
   // This branch before the branch read lands: its filters move when the read
   // does, which is not the user's change.
   const branchPending = branchPressed && status.isPending;
   const lastFilters = useRef({
-    repo: repoPath,
+    visit: visitKey,
     key: filtersKey,
     pending: branchPending,
   });
@@ -478,21 +537,20 @@ export function ActionsPanel({
   useEffect(() => {
     const prev = lastFilters.current;
     lastFilters.current = {
-      repo: repoPath,
+      visit: visitKey,
       key: filtersKey,
       pending: branchPending,
     };
-    if (prev.repo === repoPath && prev.key === filtersKey) return;
-    if (prev.repo !== repoPath || prev.pending) {
+    const sameVisit = prev.visit === visitKey;
+    if (sameVisit && prev.key === filtersKey) return;
+    if (!sameVisit || prev.pending) {
       announceArm.current = null;
       return;
     }
-    const viewport = scrollRoot.current?.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-viewport"]',
-    );
+    const viewport = scrollAreaViewport(scrollRoot.current);
     if (viewport) viewport.scrollTop = 0;
     announceArm.current = { repo: repoPath, key: filtersKey };
-  }, [repoPath, filtersKey, branchPending]);
+  }, [visitKey, repoPath, filtersKey, branchPending]);
   const settled = runs.isSuccess && !runs.isPlaceholderData;
   const settleFailed = refreshFailed(runs);
   const countNoun = ciRunNoun(shown);
@@ -801,10 +859,10 @@ export function ActionsPanel({
             currentBranch ? `Show runs on ${currentBranch} only` : undefined
           }
           onClick={() =>
-            setFacets(
-              branchPressed
-                ? withoutFacet(facets, "branch")
-                : withFacet(facets, "branch", { current: true }),
+            updateFacets((f) =>
+              f.branch !== undefined && "current" in f.branch
+                ? withoutFacet(f, "branch")
+                : withFacet(f, "branch", { current: true }),
             )
           }
         >
@@ -889,8 +947,10 @@ export function ActionsPanel({
               chipRescue.hostRef(node);
               clearRescue.hostRef(node);
             }}
-            onPick={(items) => setFacets(items.reduce(withPicked, facets))}
-            onUnpick={(kinds) => setFacets(kinds.reduce(withoutFacet, facets))}
+            onPick={(items) => updateFacets((f) => items.reduce(withPicked, f))}
+            onUnpick={(kinds) =>
+              updateFacets((f) => kinds.reduce(withoutFacet, f))
+            }
           />
         </div>
       </div>
@@ -921,10 +981,10 @@ export function ActionsPanel({
             onShowAll={() => setWorkflowsShowAll(true)}
             selectedId={facets.workflow?.id}
             onSelect={(w) =>
-              setFacets(
+              updateFacets((f) =>
                 w
-                  ? withFacet(facets, "workflow", { id: w.id, name: w.name })
-                  : withoutFacet(facets, "workflow"),
+                  ? withFacet(f, "workflow", { id: w.id, name: w.name })
+                  : withoutFacet(f, "workflow"),
               )
             }
             latestRuns={

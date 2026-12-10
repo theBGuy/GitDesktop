@@ -5,7 +5,14 @@ import {
   ListChecksIcon,
 } from "@phosphor-icons/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
 import {
@@ -26,6 +33,8 @@ import { presentError } from "@/lib/error-summary";
 import { useTodoScan } from "@/lib/git/queries";
 import type { TodoScanItem } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { useListFilter } from "@/lib/stores/list-filters";
+import { echoingScrollToFn, useListScroll } from "@/lib/stores/list-scroll";
 import { useUiStore } from "@/lib/stores/ui";
 import {
   ARIA_DISABLED_CLASS,
@@ -63,11 +72,10 @@ export function CodeTodosPanel({
   const selectedTodo = useUiStore((s) => s.selectedTodo);
   const setSelectedTodo = useUiStore((s) => s.setSelectedTodo);
 
-  const [filterText, setFilterText] = useState("");
-  // Which markers are enabled (chips). All on by default.
-  const [enabledMarkers, setEnabledMarkers] = useState<Set<string>>(
-    () => new Set(DEFAULT_MARKERS),
-  );
+  const [filterText, setFilterText] = useListFilter(repoPath, "todosSearch");
+  // The marker chips turned OFF, so the default (none stored) is all on.
+  const [markersOff] = useListFilter(repoPath, "todoMarkersOff");
+  const toggleListFilterValue = useUiStore((s) => s.toggleListFilterValue);
   // Collapsed file groups, keyed by path.
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   // Native scroll element held in STATE (not a ref) so attaching it re-renders
@@ -83,8 +91,8 @@ export function CodeTodosPanel({
   // is stable regardless of toggle order — per-set results just cache. All-off
   // is guarded below: the Rust side rejects an empty markers vec.
   const markers = useMemo(
-    () => DEFAULT_MARKERS.filter((m) => enabledMarkers.has(m)),
-    [enabledMarkers],
+    () => DEFAULT_MARKERS.filter((m) => !markersOff.includes(m)),
+    [markersOff],
   );
   const noMarkers = markers.length === 0;
 
@@ -148,15 +156,28 @@ export function CodeTodosPanel({
     },
     [flatRows],
   );
+  const scrollRef = useRef<ReturnType<typeof useListScroll> | null>(null);
   const virtualizer = useVirtualizer({
     count: flatRows.length,
     getScrollElement: () => scrollEl,
+    scrollToFn: echoingScrollToFn(scrollRef),
     estimateSize: (i) => (flatRows[i].type === "header" ? 28 : 32),
     // Key by row identity, not index: the filter and collapsing a group permute
     // headers and items through the same indexes, and an index key hands a 28px
     // header the height measured for the 32px item row that sat there before.
     getItemKey,
     overscan: 16,
+  });
+  // The scroller exists only with rows, so they are drawn whenever it is found.
+  const scroll = useListScroll({
+    repoPath,
+    tab: "code-todos",
+    scroller: () => scrollEl,
+    ready: true,
+    scrollTo: (top) => virtualizer.scrollToOffset(top),
+  });
+  useLayoutEffect(() => {
+    scrollRef.current = scroll;
   });
 
   const activeKey = selectedTodo
@@ -194,20 +215,17 @@ export function CodeTodosPanel({
   });
 
   // Keep the active row scrolled into view as the selection moves — its DOM node
-  // may not be mounted under virtualization, so scroll by index.
+  // may not be mounted under virtualization, so scroll by index. A return keeps
+  // its restored offset.
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on active change
   useEffect(() => {
+    if (scroll.returning()) return;
     if (activeFlatIndex >= 0)
       virtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });
   }, [activeFlatIndex]);
 
   function toggleMarker(marker: string) {
-    setEnabledMarkers((prev) => {
-      const next = new Set(prev);
-      if (next.has(marker)) next.delete(marker);
-      else next.add(marker);
-      return next;
-    });
+    toggleListFilterValue(repoPath, "todoMarkersOff", marker);
   }
 
   function toggleGroup(path: string) {
@@ -244,7 +262,7 @@ export function CodeTodosPanel({
       </div>
       <div className="flex flex-wrap items-center gap-1 border-b p-2">
         {DEFAULT_MARKERS.map((marker) => {
-          const on = enabledMarkers.has(marker);
+          const on = !markersOff.includes(marker);
           return (
             <Button
               key={marker}

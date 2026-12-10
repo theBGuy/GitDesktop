@@ -102,6 +102,7 @@ import {
   useSaveSettings,
   useSettings,
 } from "@/lib/settings/queries";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { runForFolder, useTaskRunStore } from "@/lib/stores/taskRun";
 import {
   type RepoTab,
@@ -413,6 +414,9 @@ export function RepositoryView() {
       : deferredRunRepo === repoPath
         ? deferredRunId
         : null;
+  // A return to this repository is a new visit: the run detail starts over
+  // without a hold, as on a switch.
+  const runVisitKey = useRepoVisitKey(repoPath ?? "");
   const status = useRepoStatus(repoPath ?? "");
   const alias = useRepoAlias(repoPath);
   // The write-capable agent is an AI feature — hide its tab when AI is hidden.
@@ -811,6 +815,7 @@ export function RepositoryView() {
             gives up width down to a 288px floor (the narrowest that still fits
             its toolbars) instead of the content pane absorbing every pixel. */}
         <aside
+          data-repo-sidebar
           ref={sidebarRef}
           className={cn(
             "flex shrink-0 flex-col border-r",
@@ -845,7 +850,7 @@ export function RepositoryView() {
               value={repoTab}
               onValueChange={(value) => changeTab(value as RepoTab)}
             >
-              <TabsList className="w-full">
+              <TabsList className="w-full" data-repo-sidebar-tabs>
                 <TabsTrigger value="changes" className="min-w-0 flex-1">
                   <span className="min-w-0 truncate">Changes</span>
                 </TabsTrigger>
@@ -1118,7 +1123,7 @@ export function RepositoryView() {
           <TabPanel active={repoTab === "actions"}>
             {runId !== null ? (
               <RunSlots
-                key={repoPath}
+                key={runVisitKey}
                 runId={runId}
                 liveRunId={selectedRunId}
                 visible={repoTab === "actions"}

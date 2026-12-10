@@ -10,7 +10,7 @@ import {
   TrashIcon,
   WarningIcon,
 } from "@phosphor-icons/react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { Button } from "@/components/ui/button";
@@ -42,6 +42,8 @@ import {
 } from "@/lib/scripts/scope";
 import { INTERPRETERS, type TaskDef } from "@/lib/scripts/types";
 import { useConfirm } from "@/lib/stores/confirm";
+import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
+import { useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useTaskRunStore } from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
@@ -114,6 +116,15 @@ export function TasksPanel() {
   // The editor's close lands focus inside this panel only (data-row is shared
   // by many lists).
   const rootRef = useRef<HTMLDivElement>(null);
+  // Mounted only past the skeleton and empty arms, so the rows are drawn
+  // whenever it is found.
+  const listScrollRoot = useRef<HTMLDivElement>(null);
+  useListScroll({
+    repoPath,
+    tab: "tasks",
+    scroller: () => scrollAreaViewport(listScrollRoot.current),
+    ready: true,
+  });
   const othersId = useId();
 
   const enabled = scripts.data?.enabled ?? false;
@@ -198,17 +209,13 @@ export function TasksPanel() {
     rowKey: navRowKey,
   });
 
-  // The row cursor and the group's expansion describe the repo they were made
-  // in. Guarded on the path actually changing: this panel outlives a repo switch
-  // (RepositoryView is one instance) and <Activity> replays effects on every tab
-  // show, where an unguarded reset would collapse the group under the user.
-  const prevRepo = useRef(repoPath);
-  useEffect(() => {
-    if (prevRepo.current === repoPath) return;
-    prevRepo.current = repoPath;
+  // The row cursor and the group's expansion are per-visit state, cleared in the
+  // render that first sees a new visit; an <Activity> replay of the same visit
+  // does nothing.
+  useRepoVisitReset(repoPath ?? "", () => {
     setActiveIndex(-1);
     setOthersOpen(false);
-  }, [repoPath]);
+  });
 
   return (
     <div ref={rootRef} className="flex min-h-0 flex-1 flex-col">
@@ -279,7 +286,7 @@ export function TasksPanel() {
           </Button>
         </div>
       ) : (
-        <ScrollArea className="min-h-0 flex-1">
+        <ScrollArea ref={listScrollRoot} className="min-h-0 flex-1">
           <div
             ref={listRef}
             role="group"

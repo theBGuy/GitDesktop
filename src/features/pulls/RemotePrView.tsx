@@ -74,6 +74,7 @@ import {
   EditTitleBodyDialog,
   rereadEditedItem,
   useEditTitleBody,
+  useOwnEditSaveRunning,
 } from "@/features/conversations/EditTitleBodyDialog";
 import { LabelsPopover } from "@/features/conversations/LabelsPopover";
 import { ProjectFieldValues } from "@/features/conversations/ProjectFieldValues";
@@ -347,6 +348,7 @@ import {
   type PrWorktreeCheckoutHandle,
   plainCheckoutTarget,
 } from "./PrWorktreeCheckout";
+import { resolvePrForgeInputs } from "./pr-generate-inputs";
 import { prSectionAnswered } from "./pr-section-answered";
 import {
   MrTimeTracking,
@@ -2557,6 +2559,8 @@ export function RemotePrView({
   // A save carrying images and a generation never overlap: a partial save
   // re-seeds the description, which must not land under a stream.
   const editSavingImages = editAttachments.posting > 0;
+  // The edit's own save already sent its text: Generate would rewrite it.
+  const editSaveRunning = useOwnEditSaveRunning(edit.form);
   // Local branches for the base picker, fetched only while the dialog is open.
   // The PR's current base is force-kept: it may be archived, or (fork/upstream
   // lens) have no local branch at all, and it must stay displayable either way.
@@ -2579,7 +2583,7 @@ export function RemotePrView({
     toggleKeyword: toggleIssueKeyword,
     remove: removeIssue,
     pick: pickIssue,
-    buildCandidates: buildIssueCandidates,
+    pinCandidates: pinIssueCandidates,
     upsertFromDraft: upsertAiIssues,
   } = useLinkedIssueChips({
     repoPath,
@@ -2594,7 +2598,7 @@ export function RemotePrView({
     resetWith: resetJiraChips,
     remove: removeJiraChip,
     pick: pickJiraChip,
-    buildCandidates: buildJiraCandidates,
+    pinCandidates: pinJiraCandidates,
     upsertFromDraft: upsertAiJira,
   } = useJiraMentionChips({
     repoPath,
@@ -2603,14 +2607,16 @@ export function RemotePrView({
     commitSubjects: details.data?.commits.map((c) => c.headline) ?? [],
     link: jiraLink.data ?? null,
   });
-  /** Resets `cluster`'s chips from a stored body's parts. Either hook's reset
-   *  is safe while it is disabled: it skips its title probes then. */
-  function resetEditChips(
+  /** Follows `cluster`'s chips to a stored body's parts inside the same edit
+   *  session, so a run pressed before it still lands its proposals. Either
+   *  hook's reset is safe while it is disabled: it skips its title probes then. */
+  function followEditChips(
     parts: { refs: BodyRef[]; jiraRefs: string[] },
     cluster: EditCluster,
   ) {
-    if (cluster === "native") resetLinkedIssues(parts.refs);
-    else if (cluster === "jira") resetJiraChips(parts.jiraRefs);
+    if (cluster === "native") resetLinkedIssues(parts.refs, { follow: true });
+    else if (cluster === "jira")
+      resetJiraChips(parts.jiraRefs, { follow: true });
   }
   // Marks the active cluster changed by the user, so no follow resets it.
   function markEditChipsTouched() {
@@ -2650,7 +2656,7 @@ export function RemotePrView({
         if (baseline === "seeded") {
           const parts = editBodyParts(stored, cluster);
           record.refsKey = editRefsKey(parts);
-          resetEditChips(parts, cluster);
+          followEditChips(parts, cluster);
           return;
         }
         // A re-seed holds the stored block in the text itself, which the text
@@ -2660,11 +2666,9 @@ export function RemotePrView({
           const parts = editBodyParts(edit.form.getFieldValue("body"), cluster);
           const refs = cluster === "native" ? parts.refs : parts.jiraRefs;
           if (refs.length > 0) {
-            edit.form.setFieldValue("body", parts.text, {
-              dontRunListeners: true,
-            });
+            edit.writeUntouched("body", parts.text);
             record.refsKey = editRefsKey(parts);
-            resetEditChips(parts, cluster);
+            followEditChips(parts, cluster);
             return;
           }
         }
@@ -2675,7 +2679,7 @@ export function RemotePrView({
       const refsKey = editRefsKey(parts);
       if (record.chipsTouched || refsKey === record.refsKey) return;
       record.refsKey = refsKey;
-      resetEditChips(parts, cluster);
+      followEditChips(parts, cluster);
     },
   );
   const followBase = detailsStale ? undefined : details.data?.baseRefName;
@@ -4084,6 +4088,10 @@ export function RemotePrView({
   // AI title+description generation — shared by the Edit dialog's Generate button
   // and its mod+g chord.
   function runGenerate() {
+    // Pinned in the handler, so a reseed before the run's first read can't mix
+    // two cycles' chips and generations.
+    const resolveIssues = pinIssueCandidates();
+    const resolveJira = pinJiraCandidates();
     prGen.generateFromDiff(
       // Reuse the diff already cached by usePrDiff — and, crucially,
       // resolve it from the PR's own diff (not local base..head refs),
@@ -4150,17 +4158,28 @@ export function RemotePrView({
           upsertAiJira({ jiraMentions: d.jiraMentions });
         }
       },
-      // Provider-aware prompt copy; null host → base GitHub wording.
-      provider ?? undefined,
-      // Labels and reviewer notes aren't part of the edit path — no proposed labels.
-      [],
+      // Labels aren't part of the edit path; the provider, issue and Jira
+      // candidates are read under the run's wait.
+      async (wait) => {
+        const { forge, canLinkIssues, jiraLink } = await resolvePrForgeInputs(
+          queryClient,
+          repoPath,
+          wait,
+          { withJira: true },
+        );
+        const [issueCandidates, jiraCandidates] = await Promise.all([
+          resolveIssues(canLinkIssues, wait),
+          resolveJira(jiraLink, wait),
+        ]);
+        return {
+          provider: forge?.provider ?? undefined,
+          availableLabels: [],
+          issueCandidates,
+          jiraCandidates: jiraLink ? jiraCandidates : undefined,
+        };
+      },
+      // Reviewer notes aren't part of the edit path.
       undefined,
-      // Grounded issue candidates — chips pinned first, then top-ranked open
-      // issues (empty ⇒ the prompt's issue-reference ban stays intact).
-      buildIssueCandidates(),
-      // Grounded Jira mention candidates (Bitbucket + linked project); empty
-      // unless the Jira cluster is active.
-      canJiraMention ? buildJiraCandidates() : undefined,
       // Partial commits and files lists ride into the prompt as disclosure lines.
       prForGen.commitsUnknown,
       prForGen.filesUnknown,
@@ -6122,10 +6141,9 @@ export function RemotePrView({
           if (!open) prGen.cancel();
           edit.setOpen(open);
         }}
+        discardNoun={prNoun}
         title={`Edit ${prNoun}`}
         description={`Updates the title, description, and base branch of #${number} on ${remoteLabel}.`}
-        contentClassName="sm:max-w-lg"
-        bodyTextareaClassName="max-h-72 min-h-24 resize-y font-mono"
         mentions={mentions}
         hostedImages={hostedImagesFor(mentions.refs?.repoPath, mentions.ghHost)}
         onGenerate={aiEnabled ? runGenerate : undefined}
@@ -6198,8 +6216,10 @@ export function RemotePrView({
               variant="outline"
               size="xs"
               onClick={runGenerate}
-              disabled={editSavingImages}
-              reason={editSavingImages ? ACT_PENDING_REASON : null}
+              disabled={editSavingImages || editSaveRunning}
+              reason={
+                editSavingImages || editSaveRunning ? ACT_PENDING_REASON : null
+              }
               title={`Generate the title and description with AI${generateHint}`}
             >
               <SparkleIcon data-icon="inline-start" />

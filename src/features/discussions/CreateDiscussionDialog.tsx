@@ -12,6 +12,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  CREATING_DISCARD_BODY,
+  type DiscardPrompt,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
+import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { useCancelOnIdentityChange } from "@/features/conversations/useAiStream";
 import { ScopeRefreshHint } from "@/features/repo-settings/ScopeRefreshHint";
 import { createdNumberOf } from "@/lib/attachments/references";
@@ -24,6 +31,7 @@ import {
   useOfflineHold,
 } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import {
@@ -33,6 +41,8 @@ import {
 import { useDraftCreateHold } from "@/lib/use-draft-create-hold";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
+
+const DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
 
 export function CreateDiscussionDialog({
   repoPath,
@@ -50,9 +60,11 @@ export function CreateDiscussionDialog({
   const categories = meta.data?.categories ?? [];
   const repoId = meta.data?.repoId ?? "";
   // The host panel is retained across repo switches, so a draft left open would
-  // carry one repo's category into the next repo's create. A switch closes it;
-  // the next open reseeds.
-  useCancelOnIdentityChange(repoPath, () => onOpenChange(false));
+  // carry one repo's category into the next repo's create. A new repository
+  // visit closes it, a return the hidden panel never rendered included; the
+  // next open reseeds.
+  const visitKey = useRepoVisitKey(repoPath);
+  useCancelOnIdentityChange(visitKey, () => onOpenChange(false));
   // Which repo's draft the form holds, and which viewing session (the hold's
   // draft generation) — both stamped by the seed: a create settling after a
   // close-and-reopen (here or in another repo) closes only the draft submitted.
@@ -99,6 +111,19 @@ export function CreateDiscussionDialog({
     },
   });
   const createHold = useDraftCreateHold(form);
+  // The category is a pick: only the text counts toward a discard.
+  const baseline = useTextBaseline<"title" | "body">();
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () =>
+      baseline.changed({
+        title: form.state.values.title,
+        body: form.state.values.body,
+      }),
+    prompt: DISCARD_PROMPT,
+    sendingBody: () => (createHold.isRunning() ? CREATING_DISCARD_BODY : null),
+    onOpenChange,
+  });
 
   const categoryId = useSelector(form.store, (s) => s.values.categoryId);
   // Starting a discussion holds offline rather than park: a parked create
@@ -128,10 +153,12 @@ export function CreateDiscussionDialog({
   const seedOnOpen = useEffectEvent(() => {
     draftRepoRef.current = repoPath;
     createHold.nextDraft();
+    const seeded = { title: "", body: "" };
     form.reset(
-      { title: "", body: "", categoryId: categories[0]?.id ?? "" },
+      { ...seeded, categoryId: categories[0]?.id ?? "" },
       { keepDefaultValues: true },
     );
+    baseline.mark(seeded);
   });
   // Seed the default category once the (async) category list arrives.
   const ensureCategory = useEffectEvent(() => {
@@ -146,9 +173,16 @@ export function CreateDiscussionDialog({
     categories.map((c) => [c.id, c.emoji ? `${c.emoji} ${c.name}` : c.name]),
   );
 
+  const expand = useExpandableEditor(open);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[85vh] flex-col sm:max-w-2xl">
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
+      <DialogContent
+        className={cn(
+          "flex max-h-[85vh] flex-col sm:max-w-2xl",
+          expand.contentClass,
+        )}
+        onKeyDown={expand.composeKeyDown()}
+      >
         <form
           className="flex min-h-0 min-w-0 flex-col gap-4"
           onSubmit={(e) => {
@@ -166,7 +200,13 @@ export function CreateDiscussionDialog({
           </DialogHeader>
 
           {/* Fields scroll; header and submit footer stay pinned. */}
-          <div className={cn(DIALOG_SCROLL, "min-h-0 flex-1 space-y-4")}>
+          <div
+            className={cn(
+              DIALOG_SCROLL,
+              "min-h-0 flex-1 space-y-4",
+              expand.bodyClass,
+            )}
+          >
             <ScopeRefreshHint
               scope="write:discussion"
               action="Creating a discussion"
@@ -187,6 +227,7 @@ export function CreateDiscussionDialog({
                 <field.TextField
                   label="Title"
                   placeholder="Summarize the discussion"
+                  readOnly={isSubmitting}
                 />
               )}
             </form.AppField>
@@ -197,7 +238,9 @@ export function CreateDiscussionDialog({
                   hostedImages={bodyHostedImages}
                   placeholder="What would you like to discuss?"
                   rows={8}
-                  textareaClassName="max-h-72 min-h-24 resize-y font-mono"
+                  readOnly={isSubmitting}
+                  longForm
+                  expand={expand.editor}
                 />
               )}
             </form.AppField>
@@ -207,7 +250,7 @@ export function CreateDiscussionDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => guard.requestClose()}
             >
               Cancel
             </Button>
