@@ -1194,7 +1194,7 @@ one grep away on the named symbol. Grows via Conventions-sync.
   arriving tab's (only into the checkout it was saved in, else drops it),
   its trail included, so a tab pick adds no Back stop; a re-point saves and
   restores no place. Instead, the tab's `repointedPlaces` keeps the list
-  state (`listFilters`, `findingsLimits`) of each repository it was
+  state (`listFilters`, `findingsLimits`, `listScroll`) of each repository it was
   re-pointed away from (a `PLACE_RESET` field, so it rides the place): only a
   landing that re-pointed adds an entry (`repointedPatch`, after `retabAt`),
   dropping the arriving folder's entry and every repository with no segment
@@ -1250,10 +1250,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   on disk, `src/lib/conversation-filters/store.ts`), History's and Actions'
   loaded depth (their infinite queries, in the query cache), list chrome
   (Actions' Show all workflows and section collapse, the code-TODO groups'
-  collapse, the Tasks list's Other repositories section), the Projects board
-  picks (project, grouping, view, zoom) and list scroll position. Panels read
-  it with `useListFilter(repoPath, key)` (`src/lib/stores/list-filters.ts`) or
-  a selector, and write it only through the store actions that are stamped with
+  collapse, the Tasks list's Other repositories section) and the Projects
+  board picks (project, grouping, view, zoom). Panels read it with
+  `useListFilter(repoPath, key)` (`src/lib/stores/list-filters.ts`) or a
+  selector, and write it only through the store actions that are stamped with
   the repoPath (`setListFilter`, `patchListFilters`, `toggleListFilterValue`,
   `flipListFilter`, `setPrListState`, `settlePrAlign`), a flip or toggle
   computed from the live value, never a render-time copy. A new key goes in
@@ -1265,6 +1265,62 @@ one grep away on the named symbol. Grows via Conventions-sync.
   their enumerable own keys (`Object.keys`), recursively, and anything else by
   `Object.is`, so an object value (`actionsFacets`) rebuilt from the same picks
   counts as equal.
+  Scroll offsets live in `UiState.listScroll`, one per sidebar tab (every
+  RepoTab but `projects`; an absent key means the top), ride the place and
+  `repointedPlaces` beside `listFilters`, and are written only through
+  `setListScroll` (stamped with the repoPath, silent on an equal value, never
+  an `interactionEpoch` bump). Every sidebar list adopts `useListScroll`
+  (`src/lib/stores/list-scroll.ts`), which restores once per sidebar tab,
+  repository visit and stay in the repository view, only once the panel
+  reports `ready` (rows or a settled answer, never a skeleton or offline arm),
+  and records every scroll after that, except one within 1 px of what the
+  latest write read back (its echo, a virtualizer's sub-pixel adjustment, or
+  an adjustment announced through `expectEcho`). An offset read from the DOM
+  (a scroll, a gesture, a new scroller's attach, an arrival) is clamped to the
+  scroller's range before it is stored, since WebKit's rubber-band reports one
+  past either end; a stored target never is. A restore the browser clamps
+  short (rows still arriving) stays pending: it re-applies on a resize of the
+  scroller or its content (a child a later commit adds is observed then, and
+  its first notification re-applies) and on an `<Activity>` show, never on an
+  ordinary commit, until reached, and ends on a user scroll, a gesture, an
+  arrival (which records where the list is), a new visit or leaving the
+  repository view; the store keeps the target meanwhile. The scroll listener
+  runs in the capture phase, so it records the user's move before any
+  listener registered on the scroller without capture, a virtualizer's
+  included.
+  `returning()` is true only in a commit that writes a stored offset (the
+  pass, or a show's re-apply), so a selection's reveal in an ordinary commit
+  runs and ends the restore. A not-ready arm counts only when the forge probe
+  answered, never after a failed probe; an error arm counts only when the list
+  error is permanent (`isPermanentListError`, which the panel passes as
+  `remoteErrorSettled`), and a Jira section's error arm always counts, since a
+  broken Jira link must not hold the list. An open the list didn't make
+  passes `arrival`: the pull request align, and an explicit commit open
+  (`openCommit`, from Blame or History's own off-branch **Open commit**),
+  which arms `pendingCommitReveal` for History's reveal to consume through
+  `settleCommitReveal`. The reveal runs even for an unchanged selection,
+  since a return restores it, and an armed one waits for the scroller to
+  attach, since the rows can mount in the scroller's own commit. The visit
+  settles at the top, or a pending restore ends without a write, and the
+  align or reveal scrolls to its row when the list holds it; an off-branch
+  commit, or a row filtered out or past the loaded pages, leaves the list
+  where the arrival put it.
+  A user's gesture before the restore keeps the list where it is: a touch, a
+  primary-button pointer press or a key without Ctrl, Meta or Alt (AltGr text
+  counts), anywhere on the sidebar (`data-repo-sidebar`) but its own tab strip
+  (`data-repo-sidebar-tabs`), never a wheel, a bare modifier, CapsLock or Tab
+  (a chord or a side button is navigation). The listeners act only while the
+  hook's last committed repository is the live one, and the hook re-renders on
+  a new visit, so a batched A -> B -> A still settles it. A list that empties
+  and refills inside one visit is not restored: a new scroller starts where
+  the DOM puts it, and a retained scroller whose restore is still pending gets
+  it re-applied when its content grows back. Adopter contracts: a virtualized
+  list passes `scrollTo` as its virtualizer's `scrollToOffset` and passes
+  `echoingScrollToFn(hookRef)` as its `scrollToFn`, which routes row-measure
+  adjustments through `expectEcho`; a reveal effect that consults
+  `returning()` lives in the same component, after the hook call; a
+  ScrollArea's scroller is read through `scrollAreaViewport`. A new sidebar
+  list takes a row in `scripts/list-scroll-roster.test.mjs`.
   `<RepositoryView>` is one instance across tabs, so a panel `useState` for
   such state leaks into every tab. A panel tells repository visits apart
   through `UiState.repoVisit`, which every `crossRepoReset` advances, read

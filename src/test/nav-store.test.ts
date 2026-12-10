@@ -842,6 +842,56 @@ describe("PR restore align", () => {
   });
 });
 
+describe("History's commit reveal marker", () => {
+  const X = "a".repeat(40);
+  const Y = "b".repeat(40);
+
+  it("openCommit arms it in the set that selects the commit", () => {
+    enterRepo();
+    st().openCommit(X);
+    expect(st().repoTab).toBe("history");
+    expect(st().selectedCommitHash).toBe(X);
+    expect(st().pendingCommitReveal).toBe(X);
+  });
+
+  it("a pick inside History, a pruned selection and a repository switch each drop it", () => {
+    enterRepo();
+    st().openCommit(X);
+    st().selectCommit(Y);
+    expect(st().pendingCommitReveal).toBeNull();
+
+    st().openCommit(X);
+    st().clearSelectedCommit();
+    expect(st().pendingCommitReveal).toBeNull();
+
+    st().openCommit(X);
+    enterRepo(OTHER);
+    expect(st().repoPath).toBe(OTHER);
+    expect(st().pendingCommitReveal).toBeNull();
+  });
+
+  it("a Back/Forward step drops an unanswered one", () => {
+    enterRepo();
+    st().setRepoTab("issues");
+    st().openCommit(X);
+    st().goBack();
+    expect(st().repoTab).toBe("issues");
+    expect(st().pendingCommitReveal).toBeNull();
+  });
+
+  it("settleCommitReveal clears only the hash it names, and never bumps the epoch", () => {
+    enterRepo();
+    st().openCommit(X);
+    st().openCommit(Y);
+    const epoch = st().interactionEpoch;
+    st().settleCommitReveal(X);
+    expect(st().pendingCommitReveal).toBe(Y);
+    st().settleCommitReveal(Y);
+    expect(st().pendingCommitReveal).toBeNull();
+    expect(st().interactionEpoch).toBe(epoch);
+  });
+});
+
 describe("cap and field map", () => {
   it("never exceeds the cap, and index stays on the current location", () => {
     enterRepo();
@@ -3644,6 +3694,8 @@ const BETA_LISTS: ListFilters = {
   issueLimit: 300,
 };
 const BETA_LIMITS = limitsTimes(3);
+const ALPHA_SCROLL = Object.freeze({ pulls: 300, issues: 12 });
+const BETA_SCROLL = Object.freeze({ history: 80 });
 
 /** A settled plan from alpha to beta, as the recorded route hands `openRepo`. */
 async function planToBeta() {
@@ -3936,6 +3988,7 @@ describe("a landing that re-points the departing tab", () => {
       useUiStore.setState({
         listFilters: ALPHA_LISTS,
         findingsLimits: ALPHA_LIMITS,
+        listScroll: ALPHA_SCROLL,
       });
       await go();
       expect(st().repoPath).toBe(OTHER);
@@ -3944,11 +3997,13 @@ describe("a landing that re-points the departing tab", () => {
       expect(st().findingsLimits).toEqual(
         useUiStore.getInitialState().findingsLimits,
       );
+      expect(st().listScroll).toEqual({});
       expect(st().repointedPlaces).toEqual({
         "c:/repos/alpha": {
           path: REPO,
           findingsLimits: ALPHA_LIMITS,
           listFilters: ALPHA_LISTS,
+          listScroll: ALPHA_SCROLL,
         },
       });
       expect(st().repointedPlaces["c:/repos/alpha"]?.listFilters).toBe(
@@ -5090,7 +5145,12 @@ describe("Back and Forward over re-pointed boundaries", () => {
     expect(shown).not.toContain(from);
   };
   const keptFor = (path: string, listFilters: ListFilters) => ({
-    "c:/repos/alpha": { path, findingsLimits: ALPHA_LIMITS, listFilters },
+    "c:/repos/alpha": {
+      path,
+      findingsLimits: ALPHA_LIMITS,
+      listFilters,
+      listScroll: ALPHA_SCROLL,
+    },
   });
 
   it("B31 Back over a re-point brings back the earlier repository's list state", async () => {
@@ -5099,6 +5159,7 @@ describe("Back and Forward over re-pointed boundaries", () => {
     useUiStore.setState({
       listFilters: ALPHA_LISTS,
       findingsLimits: ALPHA_LIMITS,
+      listScroll: ALPHA_SCROLL,
     });
     st().setRepoTab("pulls");
     st().selectPr(pr(7));
@@ -5106,6 +5167,7 @@ describe("Back and Forward over re-pointed boundaries", () => {
     useUiStore.setState({
       listFilters: BETA_LISTS,
       findingsLimits: BETA_LIMITS,
+      listScroll: BETA_SCROLL,
     });
     press(-1);
     await settle();
@@ -5113,6 +5175,7 @@ describe("Back and Forward over re-pointed boundaries", () => {
     expect(getRepoTabs()).toEqual([ALPHA_TAB, ZULU_TAB]);
     expect(st().listFilters).toBe(ALPHA_LISTS);
     expect(st().findingsLimits).toBe(ALPHA_LIMITS);
+    expect(st().listScroll).toBe(ALPHA_SCROLL);
     expect([st().repoTab, st().selectedPr]).toEqual(["pulls", pr(7)]);
     expect(st().listFilters.prState).toBe("merged");
     expect(st().pendingPrAlign).toBe(false);
@@ -5123,6 +5186,7 @@ describe("Back and Forward over re-pointed boundaries", () => {
     expect(getRepoTabs()).toEqual([BETA_TAB, ZULU_TAB]);
     expect(st().listFilters).toBe(BETA_LISTS);
     expect(st().findingsLimits).toBe(BETA_LIMITS);
+    expect(st().listScroll).toBe(BETA_SCROLL);
     expect(Object.keys(st().repointedPlaces)).toEqual(["c:/repos/alpha"]);
     noToast();
   });
@@ -5220,6 +5284,7 @@ describe("Back and Forward over re-pointed boundaries", () => {
     expect(st().findingsLimits).toEqual(
       useUiStore.getInitialState().findingsLimits,
     );
+    expect(st().listScroll).toEqual({});
     expect(st().repointedPlaces).toEqual({});
     noToast();
   });

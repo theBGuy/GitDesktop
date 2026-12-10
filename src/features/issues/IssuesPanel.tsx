@@ -618,9 +618,12 @@ export function IssuesPanel({
         ghPending={gh.isPending}
         ghProbeFailed={gh.errorUpdateCount > 0}
         ghReady={ghReady}
+        scrollTab="issues"
+        remoteProbeAnswered={gh.data !== undefined}
         remoteNotReadySlot={bitbucketNotReadySlot}
         listPending={issueList.isPending}
         remoteError={issueList.isError}
+        remoteErrorSettled={isPermanentListError(issueList.error)}
         remoteErrorSlot={
           issuesDisabled ? (
             <div className="space-y-1 px-3 py-4 text-xs text-muted-foreground">

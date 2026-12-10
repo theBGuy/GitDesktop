@@ -126,6 +126,7 @@ import { openExternalUrl } from "@/lib/open-external-url";
 import { prRefForNoun } from "@/lib/pulls/pr-state";
 import { useLensGate } from "@/lib/repo-lens/queries";
 import { useConfirm } from "@/lib/stores/confirm";
+import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
 import { refuseIfSwitched } from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
@@ -441,6 +442,15 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
 
   const ahead = comparison.data?.ahead ?? [];
   const behind = comparison.data?.behind ?? [];
+  // The commit list's ScrollArea root; its error copy draws inside the scroller,
+  // so only this pair's own answer counts as drawn.
+  const listScrollRoot = useRef<HTMLDivElement | null>(null);
+  useListScroll({
+    repoPath,
+    tab: "compare",
+    scroller: () => scrollAreaViewport(listScrollRoot.current),
+    ready: comparison.data !== undefined && !comparison.isPlaceholderData,
+  });
   const canPr = forgeFeatureReady(gh.data, "mrCreate");
   // An open PR from the current branch into the compared branch already exists,
   // matched on the bare base in the probe's lens (the dialog's own rule).
@@ -1237,6 +1247,7 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
             /* overflow-hidden contains the list's natural height (vendored Root
                is `relative`-only) so a long list can't leak a window scrollbar. */
             <ScrollArea
+              ref={listScrollRoot}
               className={cn(
                 "min-h-0 flex-1 overflow-hidden",
                 PLACEHOLDER_FADE,

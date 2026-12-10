@@ -194,7 +194,7 @@ function pinPanel(src) {
   );
   assert.ok(
     scroll.includes(
-      "    if (\n      sectionsSeen.current === collapsedSections &&\n      focusMoveSeen.current === focusCursorMove\n    )\n      rowVirtualizer.scrollToIndex(activeFlatIndex",
+      "    if (\n      sectionsSeen.current === collapsedSections &&\n      focusMoveSeen.current === focusCursorMove &&\n      !scroll.returning()\n    )\n      rowVirtualizer.scrollToIndex(activeFlatIndex",
     ),
     "the cursor scroll skips a section toggle's commit",
   );
@@ -267,6 +267,7 @@ test("negative controls: the wiring pins catch their regressions", () => {
       "=> focusAdvanceTarget(key, cursorAfter, null)",
     ],
     ["      sectionsSeen.current === collapsedSections &&\n", ""],
+    ["      !scroll.returning()\n", ""],
     [
       "    sectionsSeen.current = collapsedSections;\n  });\n",
       "    sectionsSeen.current = collapsedSections;\n  }, [activeFlatIndex]);\n",

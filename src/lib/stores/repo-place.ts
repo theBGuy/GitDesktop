@@ -31,6 +31,7 @@ export interface RepoPlace {
   selection: Pick<UiState, NavSelectionKey>;
   findingsLimits: FindingsLimits;
   listFilters: UiState["listFilters"];
+  listScroll: UiState["listScroll"];
   repointedPlaces: RepointedPlaces;
   /** The tab's own trail, current on the stop that was left. */
   navHistory: NavHistory;
@@ -42,6 +43,7 @@ export interface RepointedPlace {
   path: string;
   findingsLimits: FindingsLimits;
   listFilters: UiState["listFilters"];
+  listScroll: UiState["listScroll"];
 }
 
 /** Keyed by `normPath` of each entry's `path`. */
@@ -73,6 +75,7 @@ export function repointedPlacesAfter(
     path: from.repoPath,
     findingsLimits: from.findingsLimits,
     listFilters: from.listFilters,
+    listScroll: from.listScroll,
   };
   delete next[normPath(to)];
   return next;
@@ -116,16 +119,19 @@ export function capturePlace(
     selection,
     findingsLimits: from.findingsLimits,
     listFilters: from.listFilters,
+    listScroll: from.listScroll,
     repointedPlaces: from.repointedPlaces,
     navHistory,
   };
 }
 
-/** The 14 non-trail place fields (the eleven selections, findingsLimits, listFilters,
- *  repointedPlaces) plus `pendingPrAlign`, always false: a restored pull request comes
- *  back under the list filters the tab was left with, which only an open from outside
- *  the list may move. With `keepRemote` false, a remote `selectedPr` and a remote
- *  `selectedIssue` come back null. What a targeted landing spreads. */
+/** The 15 non-trail place fields (the eleven selections, findingsLimits, listFilters,
+ *  listScroll, repointedPlaces) plus `pendingPrAlign`, always false: a restored pull
+ *  request comes back under the list filters the tab was left with, which only an open
+ *  from outside the list may move. `pendingCommitReveal` is always null for the same
+ *  reason: a restored commit keeps the list's restored offset. With `keepRemote`
+ *  false, a remote `selectedPr` and a remote `selectedIssue` come back null. What a
+ *  targeted landing spreads. */
 export function placeSelectionPatch(
   place: RepoPlace,
   keepRemote: boolean,
@@ -140,8 +146,10 @@ export function placeSelectionPatch(
     selectedIssue: issue,
     findingsLimits: place.findingsLimits,
     listFilters: place.listFilters,
+    listScroll: place.listScroll,
     repointedPlaces: place.repointedPlaces,
     pendingPrAlign: false,
+    pendingCommitReveal: null,
   };
 }
 

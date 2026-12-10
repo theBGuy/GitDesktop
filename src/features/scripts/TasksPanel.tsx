@@ -42,6 +42,7 @@ import {
 } from "@/lib/scripts/scope";
 import { INTERPRETERS, type TaskDef } from "@/lib/scripts/types";
 import { useConfirm } from "@/lib/stores/confirm";
+import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
 import { useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useTaskRunStore } from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
@@ -115,6 +116,15 @@ export function TasksPanel() {
   // The editor's close lands focus inside this panel only (data-row is shared
   // by many lists).
   const rootRef = useRef<HTMLDivElement>(null);
+  // Mounted only past the skeleton and empty arms, so the rows are drawn
+  // whenever it is found.
+  const listScrollRoot = useRef<HTMLDivElement>(null);
+  useListScroll({
+    repoPath,
+    tab: "tasks",
+    scroller: () => scrollAreaViewport(listScrollRoot.current),
+    ready: true,
+  });
   const othersId = useId();
 
   const enabled = scripts.data?.enabled ?? false;
@@ -276,7 +286,7 @@ export function TasksPanel() {
           </Button>
         </div>
       ) : (
-        <ScrollArea className="min-h-0 flex-1">
+        <ScrollArea ref={listScrollRoot} className="min-h-0 flex-1">
           <div
             ref={listRef}
             role="group"

@@ -22,6 +22,8 @@ import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { ForgeNotReady } from "@/features/repository/ForgeNotReady";
 import { focusIsLost } from "@/lib/focus-lost";
+import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
+import type { ListScrollKey } from "@/lib/stores/ui";
 import { cn } from "@/lib/utils";
 import { ListCapNote, LoadMoreRow } from "./LoadMoreRow";
 import {
@@ -29,8 +31,18 @@ import {
   type ListNoticeCause,
   listNotice,
   offlinePendingMessage,
+  type RemoteSectionState,
   resolveRemoteSection,
 } from "./remote-section-state";
+
+/** The section arms a list scroll position may be restored over: rows, or the
+ *  settled empty copy. Skeleton, offline and error arms are not. */
+export const SCROLL_SETTLED: ReadonlySet<RemoteSectionState> = new Set([
+  "rows",
+  "rows-degraded",
+  "rows-offline",
+  "empty",
+]);
 
 /** The "New ▾" dropdown's items (GitHub + local, plus an optional third for a
  *  linked Jira project on the issues panel). */
@@ -466,6 +478,18 @@ export function ConversationListPanel<
    *  list host takes focus; omitted, the list takes none when its detail closes
    *  (a Retry's rescue still lands on the same host). */
   detailKey?: string | null;
+  /** The sidebar tab whose scroll position the list keeps per repository tab;
+   *  omitted, it keeps none. */
+  scrollTab?: ListScrollKey;
+  /** An open from outside owns this visit's first position (the pull request
+   *  align): the list lands at the top and the align scrolls to its row. */
+  scrollArrival?: boolean;
+  /** The forge probe answered, so its not-ready arm is a settled answer; a
+   *  failed probe lands on the same arm and is not. */
+  remoteProbeAnswered?: boolean;
+  /** The remote list's error is permanent (issues disabled, a refused filter),
+   *  so its error arm is a settled answer; a transient one is not. */
+  remoteErrorSettled?: boolean;
 }) {
   const {
     stateFilter,
@@ -534,6 +558,10 @@ export function ConversationListPanel<
     remoteCapped,
     children,
     detailKey,
+    scrollTab,
+    scrollArrival,
+    remoteProbeAnswered,
+    remoteErrorSettled,
   } = props;
 
   const remoteRow = (item: R) => (
@@ -741,6 +769,25 @@ export function ConversationListPanel<
       paused: jira.paused,
       fetching: jira.fetching,
     });
+  const scrollRoot = useRef<HTMLDivElement | null>(null);
+  useListScroll({
+    repoPath,
+    tab: scrollTab ?? null,
+    scroller: () => scrollAreaViewport(scrollRoot.current),
+    // A forge that answered "not ready" (no remote, signed out, unsupported) is
+    // settled; the same arm after a failed probe is not. So is a permanent list
+    // error. Jira is a separate host: its error arm settles, so a broken link
+    // never holds the list's restore.
+    ready:
+      (remoteCollapsed ||
+        SCROLL_SETTLED.has(remoteState) ||
+        (remoteState === "not-ready" && remoteProbeAnswered === true) ||
+        (remoteState === "error" && remoteErrorSettled === true)) &&
+      (jiraState === undefined ||
+        jiraState === "error" ||
+        SCROLL_SETTLED.has(jiraState)),
+    arrival: scrollArrival,
+  });
   const jiraNotice = listNotice({
     noun: "Jira issues",
     failed: jiraState === "rows-degraded",
@@ -912,6 +959,7 @@ export function ConversationListPanel<
           leaks into the document once it exceeds the viewport (a window
           scrollbar over a black void). The Viewport still scrolls internally. */}
       <ScrollArea
+        ref={scrollRoot}
         className={cn("min-h-0 flex-1 overflow-hidden", LANDING_RING_CLASS)}
       >
         <div

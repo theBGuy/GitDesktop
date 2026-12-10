@@ -343,6 +343,12 @@ export const DEFAULT_LIST_FILTERS: ListFilters = {
   insightsAllTime: false,
 };
 
+/** A sidebar tab that has a list scroller: every RepoTab but "projects". */
+export type ListScrollKey = Exclude<RepoTab, "projects">;
+/** scrollTop of each sidebar list the open tab has shown; an absent key means no stored offset. */
+export type ListScroll = Readonly<Partial<Record<ListScrollKey, number>>>;
+export const DEFAULT_LIST_SCROLL: ListScroll = Object.freeze({});
+
 const isPlainObject = (v: object): boolean => {
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
@@ -457,6 +463,7 @@ const PLACE_RESET = {
   selectedFinding: null,
   findingsLimits: DEFAULT_FINDINGS_LIMITS,
   listFilters: DEFAULT_LIST_FILTERS,
+  listScroll: DEFAULT_LIST_SCROLL,
   repointedPlaces: EMPTY_REPOINTED_PLACES,
   selectedTag: null,
   selectedTodo: null,
@@ -469,6 +476,7 @@ const PLACE_RESET = {
   | NavSelectionKey
   | "findingsLimits"
   | "listFilters"
+  | "listScroll"
   | "repointedPlaces"
   | "navHistory"
 >;
@@ -485,6 +493,7 @@ const TRANSIENT_RESET: Partial<UiState> = {
   pendingPrSection: null,
   pendingReviewId: null,
   pendingPrAlign: false,
+  pendingCommitReveal: null,
   pendingIssueDraft: null,
   pendingCreate: null,
   repoSettingsRequest: null,
@@ -608,6 +617,12 @@ export interface UiState {
    *  Consumed by the panel once the state lands (`settlePrAlign`); a list
    *  reselection clears it, so it can only ever align the PR it opened. */
   pendingPrAlign: boolean;
+  /** One-shot: the commit hash an explicit commit open (`openCommit`: Blame, or
+   *  History's own off-branch Open commit) asks the commit list to scroll to, even on
+   *  a return whose restored offset would otherwise stand. A pick in History's list, a
+   *  restored place and a Back/Forward step leave it null. Consumed by the list's
+   *  reveal (`settleCommitReveal`). */
+  pendingCommitReveal: string | null;
   /** Selected issue on the Issues tab. */
   selectedIssue: SelectedIssue | null;
   /** Selected discussion (by number) on the Discussions tab. */
@@ -643,6 +658,8 @@ export interface UiState {
   findingsLimits: FindingsLimits;
   /** The open repository tab's list filters. */
   listFilters: ListFilters;
+  /** The open repository tab's sidebar list offsets, written only by `setListScroll`. */
+  listScroll: ListScroll;
   /** The list state of the repositories this tab was re-pointed away from, part of its
    *  place; restored only by a Back or Forward that re-points the tab back. */
   repointedPlaces: RepointedPlaces;
@@ -976,6 +993,9 @@ export interface UiState {
     expect: { repoPath: string; pr: SelectedPr },
     outcome: { tab: PrListTab; revealArchived: boolean } | null,
   ) => { acted: boolean; moved: boolean };
+  /** Stores one sidebar list's scrollTop, stamped like the list-filter writers. Never
+   *  bumps the epoch: a scroll is no request, and a bump would retire a pending open. */
+  setListScroll: (repoPath: string, key: ListScrollKey, top: number) => void;
   /** Ask whichever surface owns the Repository Settings dialog to open it at
    *  `section`, for the repo `repoPath` names. Cleared by that surface as it
    *  opens (one-shot). */
@@ -1013,6 +1033,9 @@ export interface UiState {
    *  undo removed it), not because the user chose to. A prune, so it never bumps
    *  {@link UiState.interactionEpoch}: a pending amend landing must not strand. */
   clearSelectedCommit: () => void;
+  /** Consumes {@link UiState.pendingCommitReveal}, only while it still names `hash`, so
+   *  an older reveal never clears a newer open's. Never bumps the epoch. */
+  settleCommitReveal: (hash: string) => void;
   /** Move the History selection onto a rewrite's new commit after its await lands (the
    *  edit-dates continuation). A landing, not a user action, so it never bumps
    *  {@link UiState.interactionEpoch}: a late bump would retire a newer action's continuation. */
@@ -1608,6 +1631,7 @@ export const useUiStore = create<UiState>()((set, get) => {
               ? {
                   findingsLimits: repointed.findingsLimits,
                   listFilters: repointed.listFilters,
+                  listScroll: repointed.listScroll,
                 }
               : {}),
             ...step.patch,
@@ -1718,6 +1742,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     pendingPrSection: null,
     pendingReviewId: null,
     pendingPrAlign: false,
+    pendingCommitReveal: null,
     selectedIssue: null,
     selectedDiscussion: null,
     pendingIssueDraft: null,
@@ -1728,6 +1753,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     selectedFinding: null,
     findingsLimits: DEFAULT_FINDINGS_LIMITS,
     listFilters: DEFAULT_LIST_FILTERS,
+    listScroll: DEFAULT_LIST_SCROLL,
     repointedPlaces: EMPTY_REPOINTED_PLACES,
     repoSettingsRequest: null,
     selectedTag: null,
@@ -2171,6 +2197,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       set((s) => ({
         repoTab: "history",
         selectedCommitHash: hash,
+        pendingCommitReveal: hash,
         interactionEpoch: s.interactionEpoch + 1,
       }));
     },
@@ -2311,6 +2338,11 @@ export const useUiStore = create<UiState>()((set, get) => {
       });
       return { acted: true, moved };
     },
+    setListScroll: (repoPath, key, top) => {
+      const s = get();
+      if (s.repoPath !== repoPath || s.listScroll[key] === top) return;
+      set({ listScroll: { ...s.listScroll, [key]: top } });
+    },
     requestRepoSettings: (section, repoPath) =>
       set({ repoSettingsRequest: { section, repo: normPath(repoPath) } }),
     clearRepoSettingsRequest: () => set({ repoSettingsRequest: null }),
@@ -2327,9 +2359,15 @@ export const useUiStore = create<UiState>()((set, get) => {
     selectCommit: (hash) =>
       set((s) => ({
         selectedCommitHash: hash,
+        pendingCommitReveal: null,
         interactionEpoch: s.interactionEpoch + 1,
       })),
-    clearSelectedCommit: () => set({ selectedCommitHash: null }),
+    clearSelectedCommit: () =>
+      set({ selectedCommitHash: null, pendingCommitReveal: null }),
+    settleCommitReveal: (hash) => {
+      if (get().pendingCommitReveal === hash)
+        set({ pendingCommitReveal: null });
+    },
     landSelectedCommit: (hash) => set({ selectedCommitHash: hash }),
     setHistoryDatesHold: (hold) => {
       if (get().historyDatesHold !== hold) set({ historyDatesHold: hold });

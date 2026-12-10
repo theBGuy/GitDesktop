@@ -13,6 +13,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -110,6 +111,7 @@ import {
 } from "@/lib/offline-writes";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useListFilter } from "@/lib/stores/list-filters";
+import { echoingScrollToFn, useListScroll } from "@/lib/stores/list-scroll";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { type HistoryDatesHold, useUiStore } from "@/lib/stores/ui";
@@ -1798,6 +1800,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   );
   const commitList = (
     <CommitList
+      repoPath={repoPath}
       scrollEl={scrollEl}
       commits={visibleCommits}
       selected={selected}
@@ -2638,6 +2641,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
 // compiling; and it only mounts once `commits` is non-empty, so the virtualizer
 // never races measureElement over an empty-then-filled list.
 function CommitList({
+  repoPath,
   scrollEl,
   commits,
   selected,
@@ -2648,6 +2652,7 @@ function CommitList({
   onRowClick,
   onHoverPrefetch,
 }: {
+  repoPath: string;
   scrollEl: HTMLDivElement | null;
   commits: CommitSummary[];
   selected: Set<string>;
@@ -2665,9 +2670,11 @@ function CommitList({
     () => new Set(unpushedCommits.slice(0, unpushedCount).map((c) => c.hash)),
     [unpushedCommits, unpushedCount],
   );
+  const scrollRef = useRef<ReturnType<typeof useListScroll> | null>(null);
   const virtualizer = useVirtualizer({
     count: commits.length,
     getScrollElement: () => scrollEl,
+    scrollToFn: echoingScrollToFn(scrollRef),
     // Rows are near-uniform (~52px: two text lines + padding); measureElement
     // corrects any that wrap.
     estimateSize: () => 52,
@@ -2676,6 +2683,26 @@ function CommitList({
     // measurements instead of reusing a stale height for a different commit.
     getItemKey: (index) => commits[index].hash,
   });
+  // An explicit commit open (`openCommit`: Blame, or History's own off-branch Open
+  // commit) owns the position: the hook skips the stored offset and the reveal below
+  // scrolls to the opened row.
+  const revealArmed = useUiStore(
+    (s) =>
+      s.pendingCommitReveal !== null &&
+      s.pendingCommitReveal === selectedCommitHash,
+  );
+  // Mounted only with commits, so the rows are drawn whenever it runs.
+  const scroll = useListScroll({
+    repoPath,
+    tab: "history",
+    scroller: () => scrollEl,
+    ready: true,
+    arrival: revealArmed,
+    scrollTo: (top) => virtualizer.scrollToOffset(top),
+  });
+  useLayoutEffect(() => {
+    scrollRef.current = scroll;
+  });
 
   // Arrow-key nav moves the selection by index; the target row may be outside
   // the virtualizer's mounted window (offscreen rows unmount), so
@@ -2683,29 +2710,45 @@ function CommitList({
   // focus is dropped. On a *changed* selection we scroll the target into view,
   // then re-focus it on the next frame once it has mounted.
   const prevSelectedHash = useRef<string | null>(null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: virtualizer + scrollEl are stable refs; the guard runs only on hash change
+  // biome-ignore lint/correctness/useExhaustiveDependencies: virtualizer + scroll are read live; the guard runs on a hash change, or an armed open once the scroller attaches
   useEffect(() => {
     // Gate on the hash actually CHANGING so list growth (Load more appends to
     // `commits`) never yanks the scroll back to a selected-but-offscreen commit.
-    if (selectedCommitHash === prevSelectedHash.current) return;
+    // An explicit commit open reveals an unchanged hash too, since a return
+    // restores the selection it may name.
+    if (!revealArmed && selectedCommitHash === prevSelectedHash.current) return;
+    // An armed open waits, unseen and unsettled, for the scroller: the rows mount in
+    // its commit, and the virtualizer drops a scroll asked before it has an element.
+    if (revealArmed && !scrollEl?.isConnected) return;
     prevSelectedHash.current = selectedCommitHash;
-    if (!selectedCommitHash) return;
-    const idx = commits.findIndex((c) => c.hash === selectedCommitHash);
-    if (idx < 0) return;
-    virtualizer.scrollToIndex(idx, { align: "auto" });
-    // The row mounts after the scroll re-renders; re-focus it next frame so the
-    // focus ring + SR position follow the selection. Guard: only when focus is
-    // already inside the list, so we never steal it from the filter box.
-    const raf = requestAnimationFrame(() => {
-      if (!scrollEl?.contains(document.activeElement)) return;
-      scrollEl
-        .querySelector<HTMLElement>(
-          `[data-hash="${CSS.escape(selectedCommitHash)}"]`,
-        )
-        ?.focus();
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [selectedCommitHash, commits]);
+    const reveal = (): number | null => {
+      // A return keeps its restored offset; the hash is still taken as seen.
+      if (scroll.returning()) return null;
+      if (!selectedCommitHash) return null;
+      const idx = commits.findIndex((c) => c.hash === selectedCommitHash);
+      if (idx < 0) return null;
+      virtualizer.scrollToIndex(idx, { align: "auto" });
+      // The row mounts after the scroll re-renders; re-focus it next frame so the
+      // focus ring + SR position follow the selection. Guard: only when focus is
+      // already inside the list, so we never steal it from the filter box.
+      return requestAnimationFrame(() => {
+        if (!scrollEl?.contains(document.activeElement)) return;
+        scrollEl
+          .querySelector<HTMLElement>(
+            `[data-hash="${CSS.escape(selectedCommitHash)}"]`,
+          )
+          ?.focus();
+      });
+    };
+    const raf = reveal();
+    if (!revealArmed)
+      return raf === null ? undefined : () => cancelAnimationFrame(raf);
+    // Consumed whether or not the row is loaded, so it never outlives this open. The
+    // settle re-runs this effect as a no-op before the focus frame, so the frame is
+    // left uncancelled (it checks the list is still connected and focused).
+    if (selectedCommitHash !== null)
+      useUiStore.getState().settleCommitReveal(selectedCommitHash);
+  }, [selectedCommitHash, commits, revealArmed, scrollEl]);
 
   return (
     <div

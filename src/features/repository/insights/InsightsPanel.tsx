@@ -20,6 +20,7 @@ import {
   useRepoStats,
   useRepoStatus,
 } from "@/lib/git/queries";
+import { useListScroll } from "@/lib/stores/list-scroll";
 import {
   DateValue,
   fmt,
@@ -81,6 +82,14 @@ export function InsightsPanel({
     if (document.activeElement === document.body)
       focusHost.current?.focus({ preventScroll: true });
   }, [viewFrame]);
+  // Every arm renders the same scroll body, so the node persists across them.
+  const scrollBody = useRef<HTMLDivElement | null>(null);
+  useListScroll({
+    repoPath,
+    tab: "insights",
+    scroller: () => scrollBody.current,
+    ready: arm === "content",
+  });
   // The host is the panel column, not the scroll body: a tabIndex on the body
   // would take the keyboard tab stop Chromium gives a scroller without one.
   const shell = (content: ReactNode) => (
@@ -108,7 +117,9 @@ export function InsightsPanel({
         onRetry={failed ? () => void stats.refetch() : undefined}
         className="shrink-0 border-b px-3 py-1.5"
       />
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">{content}</div>
+      <div ref={scrollBody} className="min-h-0 flex-1 overflow-y-auto p-3">
+        {content}
+      </div>
     </div>
   );
 

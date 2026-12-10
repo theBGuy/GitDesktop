@@ -293,7 +293,8 @@ function checkClearSelectedCommit(ui) {
   const setters = ui.match(/clearSelectedCommit:\s*\(\)\s*=>\s*set\([^\n]*/g);
   if (!setters || setters.length !== 1)
     return ["ui.ts doesn't define clearSelectedCommit once"];
-  return /^clearSelectedCommit:\s*\(\)\s*=>\s*set\(\{\s*selectedCommitHash:\s*null\s*\}\),?$/.test(
+  // The commit reveal marker belongs to the selection, so the prune drops it too.
+  return /^clearSelectedCommit:\s*\(\)\s*=>\s*set\(\{\s*selectedCommitHash:\s*null(,\s*pendingCommitReveal:\s*null)?\s*\}\),?$/.test(
     setters[0].trim(),
   )
     ? []
@@ -1126,8 +1127,8 @@ test("undo prunes the undone commit's selection without bumping", () => {
     checkClearSelectedCommit(
       mutate(
         ui,
-        "clearSelectedCommit: () => set({ selectedCommitHash: null }),",
-        "clearSelectedCommit: () => set((s) => ({ selectedCommitHash: null, interactionEpoch: s.interactionEpoch + 1 })),",
+        "set({ selectedCommitHash: null, pendingCommitReveal: null }),",
+        "set((s) => ({ selectedCommitHash: null, interactionEpoch: s.interactionEpoch + 1 })),",
       ),
     ),
     [],

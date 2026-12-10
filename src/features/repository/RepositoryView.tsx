@@ -815,6 +815,7 @@ export function RepositoryView() {
             gives up width down to a 288px floor (the narrowest that still fits
             its toolbars) instead of the content pane absorbing every pixel. */}
         <aside
+          data-repo-sidebar
           ref={sidebarRef}
           className={cn(
             "flex shrink-0 flex-col border-r",
@@ -849,7 +850,7 @@ export function RepositoryView() {
               value={repoTab}
               onValueChange={(value) => changeTab(value as RepoTab)}
             >
-              <TabsList className="w-full">
+              <TabsList className="w-full" data-repo-sidebar-tabs>
                 <TabsTrigger value="changes" className="min-w-0 flex-1">
                   <span className="min-w-0 truncate">Changes</span>
                 </TabsTrigger>
