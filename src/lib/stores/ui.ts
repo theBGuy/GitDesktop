@@ -617,10 +617,11 @@ export interface UiState {
    *  Consumed by the panel once the state lands (`settlePrAlign`); a list
    *  reselection clears it, so it can only ever align the PR it opened. */
   pendingPrAlign: boolean;
-  /** One-shot: the commit hash an open from outside History (`openCommit`) asks the
-   *  commit list to scroll to, even on a return whose restored offset would otherwise
-   *  stand. A pick inside History, a restored place and a Back/Forward step leave it
-   *  null. Consumed by the list's reveal (`settleCommitReveal`). */
+  /** One-shot: the commit hash an explicit commit open (`openCommit`: Blame, or
+   *  History's own off-branch Open commit) asks the commit list to scroll to, even on
+   *  a return whose restored offset would otherwise stand. A pick in History's list, a
+   *  restored place and a Back/Forward step leave it null. Consumed by the list's
+   *  reveal (`settleCommitReveal`). */
   pendingCommitReveal: string | null;
   /** Selected issue on the Issues tab. */
   selectedIssue: SelectedIssue | null;

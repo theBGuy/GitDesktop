@@ -1290,12 +1290,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   answered, never after a failed probe; an error arm counts only when the list
   error is permanent (`isPermanentListError`, which the panel passes as
   `remoteErrorSettled`), and a Jira section's error arm always counts, since a
-  broken Jira link must not hold the list. An open from outside passes
-  `arrival`: the pull request align, and History's explicit commit open
-  (`openCommit` arms `pendingCommitReveal`, which History's reveal consumes
-  through `settleCommitReveal`, revealing even an unchanged selection, since a
-  return restores it). The visit settles at the top, or a pending restore ends
-  without a write, and the align or reveal scrolls to its row.
+  broken Jira link must not hold the list. An open the list didn't make
+  passes `arrival`: the pull request align, and an explicit commit open
+  (`openCommit`, from Blame or History's own off-branch **Open commit**),
+  which arms `pendingCommitReveal` for History's reveal to consume through
+  `settleCommitReveal`. The reveal runs even for an unchanged selection,
+  since a return restores it, and an armed one waits for the scroller to
+  attach, since the rows can mount in the scroller's own commit. The visit
+  settles at the top, or a pending restore ends without a write, and the
+  align or reveal scrolls to its row.
   A user's gesture before the restore keeps the list where it is: a touch, a
   primary-button pointer press or a key without Ctrl, Meta or Alt (AltGr text
   counts), anywhere on the sidebar (`data-repo-sidebar`) but its own tab strip

@@ -2683,8 +2683,9 @@ function CommitList({
     // measurements instead of reusing a stale height for a different commit.
     getItemKey: (index) => commits[index].hash,
   });
-  // An open from outside History (`openCommit`) owns the position: the hook skips the
-  // stored offset and the reveal below scrolls to the opened row.
+  // An explicit commit open (`openCommit`: Blame, or History's own off-branch Open
+  // commit) owns the position: the hook skips the stored offset and the reveal below
+  // scrolls to the opened row.
   const revealArmed = useUiStore(
     (s) =>
       s.pendingCommitReveal !== null &&
@@ -2709,13 +2710,16 @@ function CommitList({
   // focus is dropped. On a *changed* selection we scroll the target into view,
   // then re-focus it on the next frame once it has mounted.
   const prevSelectedHash = useRef<string | null>(null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: virtualizer + scrollEl are stable refs; the guard runs on a hash change or an armed open
+  // biome-ignore lint/correctness/useExhaustiveDependencies: virtualizer + scroll are read live; the guard runs on a hash change, or an armed open once the scroller attaches
   useEffect(() => {
     // Gate on the hash actually CHANGING so list growth (Load more appends to
     // `commits`) never yanks the scroll back to a selected-but-offscreen commit.
-    // An open from outside History reveals an unchanged hash too, since a return
+    // An explicit commit open reveals an unchanged hash too, since a return
     // restores the selection it may name.
     if (!revealArmed && selectedCommitHash === prevSelectedHash.current) return;
+    // An armed open waits, unseen and unsettled, for the scroller: the rows mount in
+    // its commit, and the virtualizer drops a scroll asked before it has an element.
+    if (revealArmed && !scrollEl?.isConnected) return;
     prevSelectedHash.current = selectedCommitHash;
     const reveal = (): number | null => {
       // A return keeps its restored offset; the hash is still taken as seen.
@@ -2744,7 +2748,7 @@ function CommitList({
     // left uncancelled (it checks the list is still connected and focused).
     if (selectedCommitHash !== null)
       useUiStore.getState().settleCommitReveal(selectedCommitHash);
-  }, [selectedCommitHash, commits, revealArmed]);
+  }, [selectedCommitHash, commits, revealArmed, scrollEl]);
 
   return (
     <div

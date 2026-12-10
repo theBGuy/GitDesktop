@@ -2635,7 +2635,7 @@ describe("History's commit list keeps its scroll per tab", () => {
   /** A's list scrolled to 300 with row 140 selected, left on Changes for B and back:
    *  the return lands on Changes, so History has not shown in A's new visit yet. */
   async function returnOnChanges() {
-    renderLive((repo) => <ShownOnHistory repo={repo} />);
+    const client = renderLive((repo) => <ShownOnHistory repo={repo} />);
     await waitFor(() => drawn(B));
     openRepo(A);
     act(() => st().setRepoTab("history"));
@@ -2658,6 +2658,7 @@ describe("History's commit list keeps its scroll per tab", () => {
     expect(st().selectedCommitHash).toBe(hashOf(A, 140));
     expect(st().listScroll.history).toBe(300);
     shims.calls.length = 0;
+    return client;
   }
 
   /** The list scrolled far from 300 to the opened row: jsdom fires no scroll event
@@ -2696,6 +2697,28 @@ describe("History's commit list keeps its scroll per tab", () => {
     await returnOnChanges();
     act(() => st().openCommit(hashOf(A, 140)));
     await expectRevealed(hashOf(A, 140));
+  });
+
+  // The skeleton's commit mounts the scroller and the rows together, so the rows'
+  // first effects run before the list has a scroll element.
+  it("an explicit open while History's log loads reveals its row once the list mounts", async () => {
+    const client = await returnOnChanges();
+    let land: (v: void) => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      land = resolve;
+    });
+    const loaded = vi.mocked(gitLog).getMockImplementation();
+    vi.mocked(gitLog).mockImplementation(async (...args) => {
+      await held;
+      return loaded ? loaded(...args) : [];
+    });
+    act(() => client.removeQueries({ queryKey: repoKeys.log(A) }));
+
+    act(() => st().openCommit(hashOf(A, 100)));
+    await screen.findByText("Loading commits…");
+    expect(st().pendingCommitReveal).toBe(hashOf(A, 100));
+    await act(async () => land());
+    await expectRevealed(hashOf(A, 100));
   });
 
   it("an ordinary first show after the return keeps the offset, the selected row off screen", async () => {
