@@ -372,7 +372,7 @@ import {
   StackSection,
   stackMergeDisclosure,
 } from "./StackSection";
-import { SubmitReviewDialog } from "./SubmitReviewDialog";
+import { SubmitReviewDialog, useEntityOpenChange } from "./SubmitReviewDialog";
 import { useBranchPickerOptions } from "./useBranchPickerOptions";
 import {
   unmetRequiredChecks,
@@ -1488,6 +1488,8 @@ export function RemotePrView({
   );
   // The submit-review dialog's open state (the Review control + palette action).
   const [submitOpen, setSubmitOpen] = useState(false);
+  // The dialog's own closes, scoped to the PR it is keyed on (below).
+  const submitOpenChange = useEntityOpenChange(entityKey, setSubmitOpen);
   // Pending-review drafts (local-only until submitted); shared by the Files-tab
   // anchors, the PendingReviewBar count, and the ReviewComposer's draft count.
   const drafts = useReviewDrafts(repoPath, lens, shownNumber);
@@ -6277,7 +6279,7 @@ export function RemotePrView({
         repoPath={repoPath}
         number={number}
         open={submitOpen && hold.interactive}
-        onOpenChange={setSubmitOpen}
+        onOpenChange={submitOpenChange}
         caps={{
           canApprove: canWrite || canApprove,
           canRequestChanges: canWrite || canRequestChanges,

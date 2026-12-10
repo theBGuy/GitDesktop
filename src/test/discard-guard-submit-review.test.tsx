@@ -12,6 +12,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
+import { toast } from "sonner";
 import {
   afterAll,
   afterEach,
@@ -22,7 +23,11 @@ import {
   vi,
 } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
-import { SubmitReviewDialog } from "@/features/pulls/SubmitReviewDialog";
+import {
+  SubmitReviewDialog,
+  useEntityOpenChange,
+} from "@/features/pulls/SubmitReviewDialog";
+import { TabPanel } from "@/features/repository/TabPanel";
 import { forgePrReviewSubmit } from "@/lib/git/api";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import type { ReviewDraft } from "@/lib/pulls/review-drafts";
@@ -438,5 +443,141 @@ describe("own send (AC-S4)", () => {
     await act(async () => run.finish());
     await waitFor(() => expect(dialog()).toBeNull());
     expect(forgePrReviewSubmit).toHaveBeenCalledTimes(1);
+  });
+});
+
+const entity = {
+  /** The host's open flag as last rendered. */
+  open: false,
+  setNumber: (_n: number) => undefined as void,
+  setOpen: (_o: boolean) => undefined as void,
+  setVisible: (_v: boolean) => undefined as void,
+};
+
+// RemotePrView's wiring: one open flag for every pull request, closed by a
+// switch, and the dialog keyed per pull request (jsdom can't stage the switch
+// through RemotePrView itself).
+function EntityView() {
+  const [number, setNumber] = useState(7);
+  const [open, setOpen] = useState(true);
+  const entityKey = `${REPO}#origin#${number}`;
+  const [lastEntity, setLastEntity] = useState(entityKey);
+  if (entityKey !== lastEntity) {
+    setLastEntity(entityKey);
+    setOpen(false);
+  }
+  entity.setNumber = setNumber;
+  entity.setOpen = setOpen;
+  entity.open = open;
+  const onOpenChange = useEntityOpenChange(entityKey, setOpen);
+  return (
+    <SubmitReviewDialog
+      key={entityKey}
+      repoPath={REPO}
+      number={number}
+      open={open}
+      onOpenChange={onOpenChange}
+      caps={{ canApprove: true, canRequestChanges: true }}
+      remoteLabel="Bitbucket"
+      prNoun="pull request"
+      lens="origin"
+    />
+  );
+}
+
+// The view sits inside a real repo tab panel, as RemotePrView sits inside the
+// repository tab's, so a hide runs the effect cleanups of the hook's owner too.
+function EntityHost() {
+  const [visible, setVisible] = useState(true);
+  entity.setVisible = setVisible;
+  return (
+    <TabPanel active={visible}>
+      <EntityView />
+    </TabPanel>
+  );
+}
+
+function mountEntityHost() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <EntityHost />
+      <ConfirmDialogHost />
+    </QueryClientProvider>,
+  );
+  return userEvent.setup();
+}
+
+describe("a post that settles after a PR switch (AC-A2)", () => {
+  // Control: drop `live.current === entityKey` from useEntityOpenChange (set
+  // unconditionally); red: `entity.open` for B.
+  it("leaves the next pull request's open dialog and its summary alone", async () => {
+    vi.mocked(toast.success).mockClear();
+    const run = deferredSubmit();
+    const user = mountEntityHost();
+    await user.type(summaryBox(), "A's review");
+    await user.click(submitButton());
+    await waitFor(() => expect(forgePrReviewSubmit).toHaveBeenCalled());
+
+    act(() => entity.setNumber(8));
+    await waitFor(() => expect(dialog()).toBeNull());
+    act(() => entity.setOpen(true));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    await user.type(summaryBox(), "B's summary");
+
+    await act(async () => run.finish());
+    // A's success close runs just before its toast.
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(entity.open).toBe(true);
+    expect(dialog()).not.toBeNull();
+    expect(summaryBox()).toHaveValue("B's summary");
+    expect(promptDialog()).toBeNull();
+  });
+
+  // Control: `!==` for `===` in useEntityOpenChange; red: the dialog-closed
+  // waitFor.
+  it("a same-PR success still closes and resets", async () => {
+    vi.mocked(forgePrReviewSubmit).mockResolvedValue({
+      posted: 1,
+      total: 1,
+      verdictApplied: false,
+    });
+    const user = mountEntityHost();
+    await user.type(summaryBox(), "Same PR");
+    await user.click(submitButton());
+    await waitFor(() => expect(dialog()).toBeNull());
+    act(() => entity.setOpen(true));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(summaryBox()).toHaveValue("");
+  });
+
+  // A tab hide runs the effect cleanups of the dialog and of the hook's owner
+  // while the same dialog stays open. Controls: gate closeAndReset's
+  // `onOpenChange(false)` on `mounted.current` and drop the entity check; or
+  // make useEntityOpenChange return early once its owner's effect cleanup ran.
+  // Red for both: `entity.open` after the show.
+  it("a same-PR success that settles while the tab is hidden still closes and resets", async () => {
+    vi.mocked(toast.success).mockClear();
+    const run = deferredSubmit();
+    const user = mountEntityHost();
+    await user.type(summaryBox(), "Hidden settle");
+    await user.click(submitButton());
+    await waitFor(() => expect(forgePrReviewSubmit).toHaveBeenCalled());
+
+    act(() => entity.setVisible(false));
+    await act(async () => run.finish());
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    act(() => entity.setVisible(true));
+    expect(entity.open).toBe(false);
+    await waitFor(() => expect(dialog()).toBeNull());
+
+    act(() => entity.setOpen(true));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(summaryBox()).toHaveValue("");
   });
 });

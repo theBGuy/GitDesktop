@@ -610,7 +610,9 @@ export function TagDetailView({
           // The capture dies with the save it was taken for — phase 1 failing
           // means no phase 2 will ever consume it.
           disarm();
-          setEditFailed(submitted);
+          // Only the shown session's failure: a dismissed one's must not drop
+          // what the shown session recorded.
+          if (editSessionRef.current === submitted) setEditFailed(submitted);
           onError(e);
           return;
         }

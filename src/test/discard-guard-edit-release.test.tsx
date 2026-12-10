@@ -62,6 +62,7 @@ Element.prototype.scrollIntoView = vi.fn();
 
 const REPO = "C:/repo";
 const TAG = "v1.0.0";
+const OTHER_TAG = "v2.0.0";
 const DECIDED = "The release keeps its current title and notes.";
 const FALLBACK = "What you've changed here will be lost.";
 const SAVING = "Your changes are already being saved and will be saved anyway.";
@@ -103,7 +104,10 @@ function deferred<T>() {
 }
 
 function mount(rel: ReleaseDetails = release()) {
-  vi.mocked(forgeReleaseView).mockResolvedValue(rel);
+  // Any other tag reads its own release, so a switch can edit there too.
+  vi.mocked(forgeReleaseView).mockImplementation(async (_repo, tag) =>
+    tag === TAG ? rel : release({ tagName: tag, name: "Other" }),
+  );
   vi.mocked(forgeReleaseList).mockResolvedValue([
     {
       tagName: TAG,
@@ -111,6 +115,14 @@ function mount(rel: ReleaseDetails = release()) {
       isDraft: rel.isDraft,
       isPrerelease: rel.isPrerelease,
       isLatest: !rel.isDraft,
+      publishedAt: rel.publishedAt,
+    },
+    {
+      tagName: OTHER_TAG,
+      name: "Other",
+      isDraft: false,
+      isPrerelease: false,
+      isLatest: false,
       publishedAt: rel.publishedAt,
     },
   ]);
@@ -336,7 +348,42 @@ describe("Edit release discard guard", () => {
     expect(await promptTakesFocus()).toHaveTextContent(DECIDED);
   });
 
-  it("f: an armed two-phase save refuses every close with no prompt", async () => {
+  // Control: set `setEditFailed(submitted)` back to unconditional; first
+  // failure: the other tag's prompt lacks the fallback sentence.
+  it("e2: a dismissed save failing late leaves the shown session's failure in place", async () => {
+    const { user, switchTag } = mount();
+    const first = deferred<void>();
+    vi.mocked(forgeReleaseEdit)
+      .mockReturnValueOnce(first.promise)
+      .mockRejectedValueOnce(new Error("boom"));
+    await openEdit(user);
+    await setNotes(user, "New notes");
+    await save(user);
+    switchTag(OTHER_TAG);
+    await waitFor(() => expect(editDialog()).toBeNull());
+    await openEdit(user);
+    expect(titleBox()).toHaveValue("Other");
+    await setNotes(user, "Other notes");
+    await save(user, 2);
+    await flush();
+    await act(async () => first.reject(new Error("late")));
+    await flush();
+    await user.type(notesBox(), "!");
+    expect(notesBox()).toHaveValue("Other notes!");
+    await user.click(
+      within(editDialog() as HTMLElement).getByRole("button", {
+        name: "Cancel",
+      }),
+    );
+    const prompt = await promptTakesFocus();
+    expect(prompt).toHaveTextContent(FALLBACK);
+    expect(prompt).not.toHaveTextContent(DECIDED);
+  });
+
+  // Controls: drop the guard's `if (saveLatched) return;`; first failure: the
+  // dialog is gone after Escape in phase one. Call `disarm()` as soon as the
+  // edit lands; first failure: Escape in phase two opens a prompt.
+  it("f: an armed two-phase save refuses Escape, the corner X and a backdrop press with no prompt through both phases", async () => {
     const manifest = {
       name: "latest.json",
       size: 1,
@@ -346,6 +393,8 @@ describe("Edit release discard guard", () => {
     const { user } = mount(release({ assets: [manifest] }));
     const edit = deferred<void>();
     vi.mocked(forgeReleaseEdit).mockReturnValue(edit.promise);
+    const upload = deferred<void>();
+    vi.mocked(forgeReleaseSyncUpdaterNotes).mockReturnValue(upload.promise);
     const dialog = await openEdit(user);
     await setNotes(user, "New notes");
     await save(user);
@@ -354,16 +403,41 @@ describe("Edit release discard guard", () => {
         within(dialog).getByRole("button", { name: "Cancel" }),
       ).toBeDisabled(),
     );
-    await escapeFromNotes(user);
-    await flush();
+    const refusesEveryClose = async () => {
+      await escapeFromNotes(user);
+      await flush();
+      expect(prompts()).toHaveLength(0);
+      expect(editDialog()).not.toBeNull();
+      await user.click(within(dialog).getByRole("button", { name: "Close" }));
+      await flush();
+      expect(prompts()).toHaveLength(0);
+      expect(editDialog()).not.toBeNull();
+      const backdrop = document.querySelector<HTMLElement>(
+        '[data-slot="dialog-overlay"]',
+      );
+      if (backdrop === null) throw new Error("no backdrop");
+      await user.click(backdrop);
+      await flush();
+      expect(prompts()).toHaveLength(0);
+      expect(editDialog()).not.toBeNull();
+    };
+    await refusesEveryClose();
+
+    // Phase two: the edit landed and the manifest upload runs.
+    await act(async () => edit.resolve());
+    await waitFor(() =>
+      expect(forgeReleaseSyncUpdaterNotes).toHaveBeenCalledTimes(1),
+    );
+    await refusesEveryClose();
+
+    await act(async () => upload.resolve());
+    await waitFor(() => expect(editDialog()).toBeNull());
     expect(prompts()).toHaveLength(0);
-    expect(editDialog()).not.toBeNull();
   });
 
-  // Pins: neither can go red in jsdom. Dropping `editOwnSave` from
-  // `savePending` stays green for both, as does dropping the submit's own
-  // `savePending` refusal for j: query-core 5.108.4 marks the edit pending at
-  // the press and the cache read sees it in that render.
+  // Pin: cannot go red in jsdom. Dropping `editOwnSave` from `savePending`
+  // stays green: query-core 5.108.4 marks the edit pending at the press and
+  // the cache read sees it in that render.
   it("i: an armed save refuses Escape straight after the press", async () => {
     const manifest = {
       name: "latest.json",
@@ -390,6 +464,9 @@ describe("Edit release discard guard", () => {
     expect(editDialog()).not.toBeNull();
   });
 
+  // Pin: cannot go red in jsdom. Dropping the submit's own `savePending`
+  // refusal stays green: query-core 5.108.4 marks the edit pending at the
+  // press and the cache read sees it in that render.
   it("j: a second Save press before the edit settles sends it once", async () => {
     const { user } = mount();
     const edit = deferred<void>();

@@ -589,8 +589,8 @@ describe("B4-B7: its own save", () => {
     expect(toast.success).toHaveBeenCalledWith('Saved "Release v2"');
   });
 
-  // Controls: drop `readOnly={savePending}` from Name; first failure: Name
-  // reads "Ship itX". Drop `!savePending` from generateEnabled; first failure:
+  // Controls: drop `readOnly={textHeld}` from Name; first failure: Name
+  // reads "Ship itX". Drop `!textHeld` from generateEnabled; first failure:
   // `generate` was called by Enter. Drop both the Save hold and the host's
   // `savingRef.current.has(submitted)` refusal; first failure: `add` called
   // twice. Drop the isSavePending branch of sendingBody; first failure: the
@@ -620,10 +620,10 @@ describe("B4-B7: its own save", () => {
     act(() => describeBox.focus());
     await user.keyboard("{Enter}");
     expect(ai.generate).not.toHaveBeenCalled();
-    // Analyze, Generate and the scope picker.
+    // Analyze, Generate, the scope picker and Add argument.
     expect(
       inDialog().getAllByText("Wait for the create to finish"),
-    ).toHaveLength(3);
+    ).toHaveLength(4);
 
     await pressEscape(user);
     const prompt = await findPrompt("Discard this draft?");
@@ -640,10 +640,10 @@ describe("B4-B7: its own save", () => {
     expect(toast.success).toHaveBeenCalledWith('Added "Ship it"');
   });
 
-  // Controls: drop the save arm of Analyze's reason; first failure: five
-  // "Applying this change…" lines, not six. Delete `markSaving(submitted,
+  // Controls: drop the save arm of Analyze's reason; first failure: six
+  // "Applying this change…" lines, not seven. Delete `markSaving(submitted,
   // false)` from the catch; first failure: Name still reads "Release v2".
-  it("an edit's save: the ask says it saves anyway; a failure makes it editable and the next ask is plain", async () => {
+  it("an edit's save: the ask says it saves anyway; a failure makes it editable and the next ask says the task stays as it was", async () => {
     const user = userEvent.setup();
     const save = deferred<void>();
     q.update.mockReturnValue(save.promise);
@@ -652,9 +652,9 @@ describe("B4-B7: its own save", () => {
     await user.type(nameBox(), " v2");
     await user.click(button("Save"));
     await waitFor(() => expect(q.update).toHaveBeenCalledTimes(1));
-    // Save, Analyze, Generate, the scope picker and both rows' Remove each hold
-    // with the reason.
-    expect(inDialog().getAllByText("Applying this change…")).toHaveLength(6);
+    // Save, Analyze, Generate, the scope picker, both rows' Remove and Add
+    // argument each hold with the reason.
+    expect(inDialog().getAllByText("Applying this change…")).toHaveLength(7);
 
     await pressEscape(user);
     const prompt = await findPrompt("Discard your changes?");
@@ -828,6 +828,19 @@ describe("B5/B6: path and row writers hold during its own save", () => {
     expect(box("Argument 2").value).toBe("--dry");
     expect(button("Remove argument 1")).toHaveAccessibleDescription(SAVING);
   });
+
+  // Control: drop Add argument's hold and its click refusal; first failure: a
+  // third argument row was added.
+  it("Add argument adds no row", async () => {
+    const user = userEvent.setup();
+    await startEditSave(user, INLINE);
+    await pressSave(user);
+    await user.click(button("Add argument"));
+    expect(
+      inDialog().queryByRole("textbox", { name: "Argument 3", hidden: true }),
+    ).toBeNull();
+    expect(button("Add argument")).toHaveAccessibleDescription(SAVING);
+  });
 });
 
 describe("B4/B11: its own delete", () => {
@@ -890,6 +903,60 @@ describe("B4/B11: its own delete", () => {
     expect(
       within(prompt).queryByText("The task is already being deleted."),
     ).toBeNull();
+  });
+
+  // Control: drop the delete arm of `textHeld`; first failure: Name has no
+  // readonly attribute.
+  it("its text is read-only while it runs and editable again after it fails", async () => {
+    const user = userEvent.setup();
+    const remove = deferred<void>();
+    q.remove.mockReturnValue(remove.promise);
+    mountPanel();
+    await openEditInPanel(user, INLINE);
+    await user.type(nameBox(), " v2");
+    await pressDelete(user);
+    const boxes = [
+      nameBox(),
+      box(/^Description/),
+      box(/^Arguments/),
+      box("Argument 1"),
+      box("Argument 1 description"),
+      editor(),
+      inDialog().getByPlaceholderText("Describe what the script should do…"),
+    ];
+    for (const el of boxes) expect(el).toHaveAttribute("readonly");
+    await user.type(nameBox(), "!");
+    await user.type(editor(), "!");
+    expect(nameBox().value).toBe("Release v2");
+    expect(editor().value).toBe("echo hi");
+    expect(button("Add argument")).toHaveAccessibleDescription(
+      "Applying this change…",
+    );
+
+    await act(async () => remove.reject(new Error("locked")));
+    for (const el of boxes) expect(el).not.toHaveAttribute("readonly");
+    await user.type(nameBox(), "!");
+    expect(nameBox().value).toBe("Release v2!");
+  });
+
+  // Control: set the Script file input back to `readOnly={savePending}`; first
+  // failure: Script file has no readonly attribute.
+  it("a file task's path and Choose hold while it runs", async () => {
+    const user = userEvent.setup();
+    vi.mocked(openDialog).mockClear();
+    q.remove.mockReturnValue(new Promise(() => undefined));
+    mountPanel();
+    await openEditInPanel(user, FILE);
+    await pressDelete(user);
+    const pathBox = box("Script file") as HTMLInputElement;
+    expect(pathBox).toHaveAttribute("readonly");
+    await user.type(pathBox, "!");
+    expect(pathBox.value).toBe("scripts/build.mjs");
+    await user.click(button("Choose…"));
+    expect(openDialog).not.toHaveBeenCalled();
+    expect(button("Choose…")).toHaveAccessibleDescription(
+      "Applying this change…",
+    );
   });
 
   // Control: make isDirty return true while the task is deleting; first

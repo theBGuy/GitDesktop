@@ -172,8 +172,9 @@ export function ReviewHistory({
   }
   // The clear and trim holds, read from the cache by review scope: this disclosure
   // outlives a PR switch, and the cache keeps a write another scope started (or a
-  // return to this one mid-write) apart. No click-time slot: a second press before
-  // the cache notification lands repeats the same idempotent write.
+  // return to this one mid-write) apart. The trim's save also holds from its press
+  // (`ownSave`); the clear takes no click-time slot, since a second press before
+  // the cache notification lands repeats the same idempotent clear.
   const historyWrites = usePendingRepoWrites(
     REVIEW_HISTORY_WRITES_FAMILY,
     repoPath,

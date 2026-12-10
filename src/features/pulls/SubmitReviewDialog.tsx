@@ -95,6 +95,22 @@ function dropAsked(asked: RefObject<ConfirmRequest | null>) {
 }
 
 /**
+ * The dialog's `onOpenChange` for a parent that keeps one open flag across
+ * entities and keys the dialog on `entityKey`: it acts only while `entityKey` is
+ * still the parent's, so a post that settles after a switch (its dialog already
+ * unmounted) never closes the next entity's dialog.
+ */
+export function useEntityOpenChange(
+  entityKey: string,
+  setOpen: (open: boolean) => void,
+): (open: boolean) => void {
+  const live = useLatestRef(entityKey);
+  return (open) => {
+    if (live.current === entityKey) setOpen(open);
+  };
+}
+
+/**
  * The submit-a-review dialog: a verdict radio (Comment always; Approve / Request
  * changes disabled-with-reason until the provider allows them), an optional summary
  * (REQUIRED for Request changes), and a submit that posts the pending drafts as

@@ -28,12 +28,6 @@ import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import type { CustomCommand } from "@/lib/settings/api";
 import { settingsFormOpts } from "./settings-form";
 
-const EMPTY_COMMAND: Omit<CustomCommand, "id"> = {
-  name: "",
-  description: "",
-  prompt: "",
-};
-
 /** The dialog's typed fields; each counts toward a discard prompt. */
 const DRAFT_FIELDS = ["name", "description", "prompt"] as const;
 
@@ -46,6 +40,17 @@ const BUILTIN_NAMES = new Set(
   BUILTIN_COMMANDS.map((c) => c.name.toLowerCase()),
 );
 const NAME_RE = /^[a-zA-Z0-9][\w-]*$/;
+
+/** The editable fields of a stored command, each a string: the settings file
+ *  is untrusted, so a missing or non-string field opens empty. */
+function commandDraft(stored: CustomCommand | null): Omit<CustomCommand, "id"> {
+  const text = (v: unknown) => (typeof v === "string" ? v : "");
+  return {
+    name: text(stored?.name),
+    description: text(stored?.description),
+    prompt: text(stored?.prompt),
+  };
+}
 
 /** Normalizes a typed name to the allowed charset (lowercased, spaces→-). */
 function normalizeName(raw: string): string {
@@ -75,7 +80,7 @@ function CommandDialog({
 }) {
   // What this mount seeded the draft with: a close asks only once a trimmed
   // field differs from it, so whitespace-only typing closes at once.
-  const [seed] = useState<Omit<CustomCommand, "id">>(initial ?? EMPTY_COMMAND);
+  const [seed] = useState(() => commandDraft(initial));
   const [draft, setDraft] = useState(seed);
   const set = <K extends keyof Omit<CustomCommand, "id">>(
     key: K,

@@ -14,8 +14,10 @@ import { useState } from "react";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { PrTasksSection } from "@/features/pulls/PrTasksSection";
+import { TabPanel } from "@/features/repository/TabPanel";
 import {
   forgeBbPrTaskCreate,
+  forgeBbPrTaskDelete,
   forgeBbPrTaskEdit,
   forgeBbPrTaskSetState,
   forgeBbPrTasks,
@@ -72,12 +74,25 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-const control = { setNumber: (_n: number) => undefined as void };
+const control = {
+  setNumber: (_n: number) => undefined as void,
+  setVisible: (_v: boolean) => undefined as void,
+  setEditable: (_e: boolean) => undefined as void,
+};
 
+// Inside a real repo tab panel, whose hide and show replay effect setups.
 function Host() {
   const [number, setNumber] = useState(7);
+  const [visible, setVisible] = useState(true);
+  const [editable, setEditable] = useState(true);
   control.setNumber = setNumber;
-  return <PrTasksSection repoPath={REPO} number={number} editable />;
+  control.setVisible = setVisible;
+  control.setEditable = setEditable;
+  return (
+    <TabPanel active={visible}>
+      <PrTasksSection repoPath={REPO} number={number} editable={editable} />
+    </TabPanel>
+  );
 }
 
 function mount() {
@@ -101,6 +116,7 @@ beforeEach(() => {
   vi.mocked(forgeBbPrTaskCreate).mockReset();
   vi.mocked(forgeBbPrTaskEdit).mockReset();
   vi.mocked(forgeBbPrTaskSetState).mockReset();
+  vi.mocked(forgeBbPrTaskDelete).mockReset();
 });
 
 afterAll(() => {
@@ -440,5 +456,271 @@ describe("edit row", () => {
     await user.type(editInput() as HTMLInputElement, " leave");
     view.unmount();
     expect(useConfirm.getState().request).toBeNull();
+  });
+});
+
+/** Lets a write started a task later (or a deferred close) run. */
+const flush = () =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+/** Hides the section's tab panel, then shows it again with the same props. */
+function hideAndShow() {
+  act(() => control.setVisible(false));
+  act(() => control.setVisible(true));
+}
+
+/**
+ * Waits for PR 8's list to render, then lets effects run: the section draws
+ * nothing while it loads, and the mock lists the same task ids for both PRs.
+ */
+async function newPrListShows() {
+  await waitFor(() => expect(forgeBbPrTasks).toHaveBeenCalledWith(REPO, 8));
+  // B: an edit row left open on A would draw A as its field, not a checkbox.
+  await screen.findByRole("checkbox", { name: new RegExp(B.text) });
+  await flush();
+}
+
+describe("a tab panel re-show (AC-A1)", () => {
+  // Control: the reset effect without its `resetFor` check; red: the add
+  // field's value after the re-show. Control: the reset effect without
+  // `setAdding(false)`; red: the add field's absence on PR 8's list.
+  it("keeps an open add row and its text; a PR change still resets it", async () => {
+    const user = userEvent.setup();
+    mount();
+    await user.type(await openAddRow(user), "Keep me");
+    hideAndShow();
+    await flush();
+    expect(addInput()).toHaveValue("Keep me");
+    expect(draftPrompt()).toBeNull();
+
+    act(() => control.setNumber(8));
+    await newPrListShows();
+    expect(addInput()).toBeNull();
+    expect(draftPrompt()).toBeNull();
+    expect(await openAddRow(user)).toHaveValue("");
+  });
+
+  // Control: as above; red: the edit field's value after the re-show. Control:
+  // the reset effect without `setEditingId(null)`; red: the edit field's
+  // absence on PR 8's list.
+  it("keeps an open edit row and its text; a PR change still resets it", async () => {
+    const user = userEvent.setup();
+    mount();
+    await openEdit(user, A);
+    await user.type(editInput() as HTMLInputElement, " kept");
+    hideAndShow();
+    await flush();
+    expect(editInput()).toHaveValue("First task kept");
+
+    act(() => control.setNumber(8));
+    await newPrListShows();
+    expect(editInput()).toBeNull();
+    expect(changesPrompt()).toBeNull();
+  });
+
+  // Control: as above; red: the add row's waitFor (the re-show closed it).
+  // Controls: `submitEdit` calling closeEdit() before its await, `submitAdd`
+  // clearing addText before its await; red: the hidden row's field before the
+  // settle. The hidden panel keeps its DOM, so its field is still queryable.
+  it("a save or a create that settles while hidden lands as it would on screen", async () => {
+    const user = userEvent.setup();
+    const save = deferred<undefined>();
+    vi.mocked(forgeBbPrTaskEdit).mockReturnValue(
+      save.promise as unknown as ReturnType<typeof forgeBbPrTaskEdit>,
+    );
+    mount();
+    await openEdit(user, A);
+    await user.type(editInput() as HTMLInputElement, " saved");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    act(() => control.setVisible(false));
+    await waitFor(() => expect(forgeBbPrTaskEdit).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(forgeBbPrTaskEdit).mock.calls[0]).toContain(
+      "First task saved",
+    );
+    expect(editInput()).toHaveValue("First task saved");
+    await act(async () => save.resolve(undefined));
+    act(() => control.setVisible(true));
+    await waitFor(() => expect(editInput()).toBeNull());
+    expect(changesPrompt()).toBeNull();
+
+    const create = deferred<undefined>();
+    vi.mocked(forgeBbPrTaskCreate).mockReturnValue(
+      create.promise as unknown as ReturnType<typeof forgeBbPrTaskCreate>,
+    );
+    await user.type(await openAddRow(user), "Hidden add");
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    act(() => control.setVisible(false));
+    await waitFor(() => expect(forgeBbPrTaskCreate).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(forgeBbPrTaskCreate).mock.calls[0]).toContain(
+      "Hidden add",
+    );
+    expect(addInput()).toHaveValue("Hidden add");
+    await act(async () => create.resolve(undefined));
+    act(() => control.setVisible(true));
+    await waitFor(() => expect(addInput()).not.toHaveAttribute("readonly"));
+    expect(addInput()).toHaveValue("");
+  });
+});
+
+describe("Enter in the field (AC-A3)", () => {
+  // Control: drop `!e.repeat &&` from the field's Enter; red: the call count
+  // after the repeat.
+  it("a held Enter's repeats never send, after a failed send included; a fresh Enter sends", async () => {
+    const user = userEvent.setup();
+    vi.mocked(forgeBbPrTaskCreate).mockRejectedValueOnce(new Error("boom"));
+    mount();
+    const input = await openAddRow(user);
+    await user.type(input, "Retry me");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(forgeBbPrTaskCreate).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(input).not.toHaveAttribute("readonly"));
+
+    fireEvent.keyDown(input, { key: "Enter", repeat: true });
+    await flush();
+    expect(forgeBbPrTaskCreate).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(forgeBbPrTaskCreate).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe("Edit… over a dirty edit when the pull request closes (AC-A4)", () => {
+  // Control: drop the `!editable` close in the render-time adjustment; red: the
+  // prompt's absence. The Discard continuation's `editableRef` re-check is now a
+  // backstop pin: the close withdraws the prompt before it can answer.
+  it("withdraws the prompt and opens no editor", async () => {
+    const user = userEvent.setup();
+    mount();
+    await openEdit(user, A);
+    await user.type(editInput() as HTMLInputElement, " dirty");
+    await openEdit(user, B);
+    await promptTakesFocus("Discard your changes?");
+    act(() => control.setEditable(false));
+    await waitFor(() => expect(changesPrompt()).toBeNull());
+    await flush();
+    expect(editInput()).toBeNull();
+    expect(row(A)).toHaveAttribute("aria-disabled", "true");
+    expect(row(B)).toHaveAttribute("aria-disabled", "true");
+  });
+});
+
+describe("a pull request that stops being open (F1)", () => {
+  // Control: drop the `!editable` close in the render-time adjustment; red: the
+  // add field's absence.
+  it("closes an open add row with its text, asks nothing, sends nothing, and stays closed if editable again", async () => {
+    const user = userEvent.setup();
+    mount();
+    await user.type(await openAddRow(user), "Too late");
+    act(() => control.setEditable(false));
+    expect(addInput()).toBeNull();
+    expect(draftPrompt()).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add" })).toBeNull();
+    await flush();
+    expect(forgeBbPrTaskCreate).not.toHaveBeenCalled();
+
+    act(() => control.setEditable(true));
+    await flush();
+    expect(addInput()).toBeNull();
+    expect(await openAddRow(user)).toHaveValue("");
+  });
+
+  // Control: as above; red: the edit field's absence.
+  it("closes an open edit row with its text, asks nothing, and stays closed if editable again", async () => {
+    const user = userEvent.setup();
+    mount();
+    await openEdit(user, A);
+    await user.type(editInput() as HTMLInputElement, " too late");
+    act(() => control.setEditable(false));
+    expect(editInput()).toBeNull();
+    expect(changesPrompt()).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(row(A)).toHaveAttribute("aria-disabled", "true");
+    await flush();
+    expect(forgeBbPrTaskEdit).not.toHaveBeenCalled();
+
+    act(() => control.setEditable(true));
+    await flush();
+    expect(editInput()).toBeNull();
+    await openEdit(user, A);
+    expect(editInput()).toHaveValue("First task");
+  });
+
+  // Control: as above; red: the add field's absence after the show.
+  it("a hidden tab's open row is closed on its show", async () => {
+    const user = userEvent.setup();
+    mount();
+    await user.type(await openAddRow(user), "Hidden draft");
+    act(() => control.setVisible(false));
+    act(() => control.setEditable(false));
+    act(() => control.setVisible(true));
+    expect(addInput()).toBeNull();
+    await flush();
+    expect(addInput()).toBeNull();
+    expect(draftPrompt()).toBeNull();
+  });
+
+  // Control: as above; red: the edit field's absence after the flip. The
+  // settle half is a pin: it neither throws nor reopens the row either way.
+  it("a save in flight when it closes settles without reopening the row", async () => {
+    const user = userEvent.setup();
+    const save = deferred<undefined>();
+    vi.mocked(forgeBbPrTaskEdit).mockReturnValue(
+      save.promise as unknown as ReturnType<typeof forgeBbPrTaskEdit>,
+    );
+    mount();
+    await openEdit(user, A);
+    await user.type(editInput() as HTMLInputElement, " sent");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    act(() => control.setEditable(false));
+    expect(editInput()).toBeNull();
+    await act(async () => save.reject(new Error("closed")));
+    await flush();
+    expect(editInput()).toBeNull();
+    expect(changesPrompt()).toBeNull();
+    expect(forgeBbPrTaskEdit).toHaveBeenCalledTimes(1);
+  });
+
+  const deletePrompt = () =>
+    screen.queryByRole("dialog", { name: "Delete task?" });
+  async function openDelete(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(
+      await screen.findByRole("button", {
+        name: `Task actions for “${A.text}”`,
+      }),
+    );
+    await user.click(await screen.findByRole("menuitem", { name: /^Delete…/ }));
+    await screen.findByRole("dialog", { name: "Delete task?" });
+  }
+
+  // Control: drop `setDeletingId(null)` from the render-time adjustment; red:
+  // the confirm's absence after the flip.
+  it("closes the delete confirm, sends nothing, and keeps it closed if editable again", async () => {
+    const user = userEvent.setup();
+    mount();
+    await openDelete(user);
+    act(() => control.setEditable(false));
+    await waitFor(() => expect(deletePrompt()).toBeNull());
+    await flush();
+    expect(forgeBbPrTaskDelete).not.toHaveBeenCalled();
+
+    act(() => control.setEditable(true));
+    await flush();
+    expect(deletePrompt()).toBeNull();
+    expect(forgeBbPrTaskDelete).not.toHaveBeenCalled();
+  });
+
+  // Control: as above; red: the confirm's absence after the show.
+  it("a hidden tab's open delete confirm is closed on its show", async () => {
+    const user = userEvent.setup();
+    mount();
+    await openDelete(user);
+    act(() => control.setVisible(false));
+    act(() => control.setEditable(false));
+    act(() => control.setVisible(true));
+    await flush();
+    await waitFor(() => expect(deletePrompt()).toBeNull());
+    expect(forgeBbPrTaskDelete).not.toHaveBeenCalled();
   });
 });

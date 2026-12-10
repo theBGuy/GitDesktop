@@ -291,6 +291,10 @@ export function TaskDialog({
   // `deleteCounts`, a landed delete leaves nothing here.
   const deletingRef = useRef<Map<string, number> | null>(null);
   const deleting = () => (deletingRef.current ??= new Map());
+  // The same counts for render: the shown task's text holds while its delete runs.
+  const [deletingIds, setDeletingIds] = useState<ReadonlyMap<string, number>>(
+    () => new Map(),
+  );
   const baseline = useTextBaseline<
     "name" | "description" | "path" | "body" | "args" | "describe" | "argDocs"
   >();
@@ -455,11 +459,15 @@ export function TaskDialog({
       ? elsewhereCopy.analyzeReason
       : null;
 
-  // The four path and row writers below refuse while the dialog's own save runs:
-  // their text is read-only until it settles, and a held control can still be
-  // reached by a key already in flight.
+  // The dialog's own save or its delete of the shown task is sending: the text,
+  // every control that writes it and both generators hold until it settles.
+  const textHeld =
+    savePending || (editing !== null && (deletingIds.get(editing.id) ?? 0) > 0);
+
+  // Every path and row writer below refuses while `textHeld`: a held control can
+  // still be reached by a key already in flight.
   async function choose() {
-    if (savePending) return;
+    if (textHeld) return;
     const picked = await openDialog({
       title: "Choose a script to run",
       defaultPath: repoPath ?? undefined,
@@ -474,7 +482,7 @@ export function TaskDialog({
   }
 
   function changeScope(v: string) {
-    if (savePending) return;
+    if (textHeld) return;
     // Base UI reports a re-pick of the shown option too; that isn't a move, so
     // it must not dismiss a note the field still matches. The repair follows the
     // held `path`, not the visible source kind: it survives a detour through
@@ -505,7 +513,7 @@ export function TaskDialog({
   }
 
   function keepRelative() {
-    if (savePending || flipNote?.kind !== "repaired") return;
+    if (textHeld || flipNote?.kind !== "repaired") return;
     setPath(flipNote.from);
     // The button unmounts with the note; the field it restored keeps focus off
     // <body>.
@@ -534,23 +542,23 @@ export function TaskDialog({
     aiConfigured &&
     describe.trim() !== "" &&
     !scriptGen.generating &&
-    !savePending;
+    !textHeld;
   const generateChord = useGenerateChord({
     enabled: generateEnabled,
     run: runGenerate,
   });
 
   const kind: DialogKind = shownEditing ? "edit" : "new";
-  const saveHeldReason = savePending ? SAVE_PENDING_REASON[kind] : null;
-  // A scope flip can rewrite the path, so the picker holds during the save: by
+  const saveHeldReason = textHeld ? SAVE_PENDING_REASON[kind] : null;
+  // A scope flip can rewrite the path, so the picker holds with the text: by
   // readOnly and a gated open, never Base UI's `disabled`, which would take the
   // trigger and its reason out of the tab order (HeldRoleSelect's idiom).
   const scopeHold = useDisabledReason({
-    disabled: savePending,
+    disabled: textHeld,
     reason: saveHeldReason,
   });
   const [scopeOpen, setScopeOpen] = useState(false);
-  if (savePending && scopeOpen) setScopeOpen(false);
+  if (textHeld && scopeOpen) setScopeOpen(false);
   function isDirty(): boolean {
     // Every close attempt reads this before it can ask, so a prompt asked by
     // any other route never continues to Settings.
@@ -680,7 +688,7 @@ export function TaskDialog({
               id="task-name"
               autoFocus
               value={name}
-              readOnly={savePending}
+              readOnly={textHeld}
               onChange={(e) => setName(e.target.value)}
               placeholder="Release"
               autoComplete="off"
@@ -775,7 +783,7 @@ export function TaskDialog({
           <Input
             id="task-description"
             value={description}
-            readOnly={savePending}
+            readOnly={textHeld}
             onChange={(e) => setDescription(e.target.value)}
             placeholder="What running this does, in a sentence"
             autoComplete="off"
@@ -799,16 +807,16 @@ export function TaskDialog({
                 items={scopeItems}
                 value={selectedScope}
                 onValueChange={(v) => v && changeScope(v)}
-                readOnly={savePending}
+                readOnly={textHeld}
                 open={scopeOpen}
                 onOpenChange={(next) => {
-                  if (!savePending) setScopeOpen(next);
+                  if (!textHeld) setScopeOpen(next);
                 }}
               >
                 <SelectTrigger
                   id="task-scope"
                   className={cn("w-full", ARIA_DISABLED_CLASS)}
-                  aria-disabled={savePending || undefined}
+                  aria-disabled={textHeld || undefined}
                   aria-describedby={scopeHold.describedBy}
                 >
                   <SelectValue onMouseEnter={clipTitleFromText} />
@@ -883,10 +891,10 @@ export function TaskDialog({
                 size="xs"
                 className="text-muted-foreground"
                 disabled={
-                  !canAnalyze || analyzeBlockedReason !== null || savePending
+                  !canAnalyze || analyzeBlockedReason !== null || textHeld
                 }
                 reason={
-                  savePending
+                  textHeld
                     ? SAVE_PENDING_REASON[kind]
                     : (analyzeBlockedReason ?? analyzeEmptyReason)
                 }
@@ -908,7 +916,7 @@ export function TaskDialog({
                 id="task-path"
                 className="flex-1 font-mono"
                 value={path}
-                readOnly={savePending}
+                readOnly={textHeld}
                 onChange={(e) => setPath(e.target.value)}
                 placeholder="scripts/release.mjs"
                 autoComplete="off"
@@ -917,7 +925,7 @@ export function TaskDialog({
               <DisabledReasonButton
                 type="button"
                 variant="outline"
-                disabled={savePending || chooseBlockedReason !== null}
+                disabled={textHeld || chooseBlockedReason !== null}
                 reason={saveHeldReason ?? chooseBlockedReason}
                 onClick={choose}
               >
@@ -941,7 +949,7 @@ export function TaskDialog({
                     type="button"
                     variant="ghost"
                     size="xs"
-                    disabled={savePending}
+                    disabled={textHeld}
                     reason={saveHeldReason}
                     onClick={keepRelative}
                   >
@@ -985,7 +993,8 @@ export function TaskDialog({
                           openSettings("ai");
                           return;
                         }
-                        // Set after the ask, whose own isDirty read clears it.
+                        // Set after requestClose: an ask's isDirty read clears it,
+                        // and a close already under way asks nothing.
                         guard.requestClose();
                         settingsAfterDiscard.current = true;
                       }}
@@ -1013,7 +1022,7 @@ export function TaskDialog({
               <div className="flex gap-2">
                 <Input
                   value={describe}
-                  readOnly={savePending}
+                  readOnly={textHeld}
                   onChange={(e) => setDescribe(e.target.value)}
                   onKeyDown={(e) => {
                     // Same gate as the Generate button and the chord — Enter on
@@ -1030,7 +1039,7 @@ export function TaskDialog({
                   type="button"
                   variant="outline"
                   disabled={!generateEnabled}
-                  reason={savePending ? SAVE_PENDING_REASON[kind] : null}
+                  reason={textHeld ? SAVE_PENDING_REASON[kind] : null}
                   // The chord is only offered while it would do something — a
                   // disabled Generate's shortcut is dead too.
                   title={
@@ -1059,7 +1068,7 @@ export function TaskDialog({
                 <CodeEditor
                   value={body}
                   onChange={setBody}
-                  readOnly={savePending}
+                  readOnly={textHeld}
                   // Generate answers its chord from the script box too, over
                   // CodeMirror's own use of it, while it can run or is
                   // running (a held chord's repeats do nothing); otherwise the
@@ -1090,7 +1099,7 @@ export function TaskDialog({
             id="task-args"
             className="font-mono"
             value={args}
-            readOnly={savePending}
+            readOnly={textHeld}
             onChange={(e) => setArgs(e.target.value)}
             placeholder="--preview"
             autoComplete="off"
@@ -1119,7 +1128,7 @@ export function TaskDialog({
               <Input
                 className="w-40 font-mono"
                 value={row.arg}
-                readOnly={savePending}
+                readOnly={textHeld}
                 onChange={(e) => updateRow(row.key, { arg: e.target.value })}
                 placeholder="--flag"
                 autoComplete="off"
@@ -1129,7 +1138,7 @@ export function TaskDialog({
               <Input
                 className="min-w-0 flex-1"
                 value={row.description}
-                readOnly={savePending}
+                readOnly={textHeld}
                 onChange={(e) =>
                   updateRow(row.key, { description: e.target.value })
                 }
@@ -1143,10 +1152,10 @@ export function TaskDialog({
                 variant="ghost"
                 wrapperClassName="self-center"
                 className="text-muted-foreground"
-                disabled={savePending}
+                disabled={textHeld}
                 reason={saveHeldReason}
                 onClick={() => {
-                  if (savePending) return;
+                  if (textHeld) return;
                   setArgDocs((rows) => rows.filter((r) => r.key !== row.key));
                 }}
                 title={`Remove ${row.arg.trim() || "this argument"}`}
@@ -1156,21 +1165,24 @@ export function TaskDialog({
               </DisabledReasonButton>
             </div>
           ))}
-          <Button
+          <DisabledReasonButton
             type="button"
             variant="ghost"
             size="xs"
             className="text-muted-foreground"
-            onClick={() =>
+            disabled={textHeld}
+            reason={saveHeldReason}
+            onClick={() => {
+              if (textHeld) return;
               setArgDocs((rows) => [
                 ...rows,
                 { key: crypto.randomUUID(), arg: "", description: "" },
-              ])
-            }
+              ]);
+            }}
           >
             <PlusIcon data-icon="inline-start" />
             Add argument
-          </Button>
+          </DisabledReasonButton>
         </div>
 
         <label className="flex items-center gap-2 text-xs">
@@ -1219,6 +1231,7 @@ export function TaskDialog({
                   counts.set(id, (counts.get(id) ?? 0) + 1);
                   const running = deleting();
                   running.set(id, (running.get(id) ?? 0) + 1);
+                  setDeletingIds(new Map(running));
                   void onDelete(id)
                     .then((gone) => {
                       if (gone) return;
@@ -1230,6 +1243,7 @@ export function TaskDialog({
                       const left = (running.get(id) ?? 1) - 1;
                       if (left > 0) running.set(id, left);
                       else running.delete(id);
+                      setDeletingIds(new Map(running));
                     });
                 }}
               />

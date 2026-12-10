@@ -232,8 +232,8 @@ function TaskRow({
  *  cancels, whitespace-only disables the submit. Fully controlled — the parent
  *  owns `value`, so clearing after a create is a plain `setValue("")` (never a
  *  remount-toggle, which React 19 batches into a no-op). While its own send
- *  runs (`pending`) the field is read-only and Cancel and Escape hold, so
- *  nothing closes it but the send's settle. */
+ *  runs (`pending`) the field is read-only and Cancel and Escape hold; the
+ *  parent decides what the settle does with the row. */
 function TaskInput({
   value,
   onChange,
@@ -272,7 +272,9 @@ function TaskInput({
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();
-            if (canSubmit) onSubmit(value.trim());
+            // A held Enter's repeats (one from Add or Save lands here) never
+            // send: after a failed send they would send again.
+            if (!e.repeat && canSubmit) onSubmit(value.trim());
           } else if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
@@ -376,11 +378,13 @@ export function PrTasksSection({
   // The row the arrow-key nav walks from — updated as focus moves between rows.
   const [focusedId, setFocusedId] = useState<string | null>(null);
 
-  // Reset all PR-scoped UI state when the PR changes. Without this, switching
-  // PRs with the add/edit input open would leave it open and pre-filled, so
-  // submitting would create/edit a task on the NEW PR using the prior PR's text.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset intentionally keyed on `number` only.
+  // Reset all PR-scoped UI state when the PR changes, or an open add/edit row
+  // would submit the prior PR's text to the new one. Only on a real change: an
+  // `<Activity>` re-show replays this setup and must keep the user's draft.
+  const resetFor = useRef(number);
   useEffect(() => {
+    if (resetFor.current === number) return;
+    resetFor.current = number;
     setAdding(false);
     setAddText("");
     setEditingId(null);
@@ -393,8 +397,24 @@ export function PrTasksSection({
     setDeletingId(null);
     setFocusedId(null);
   }, [number]);
+  // A pull request that stops being open (merged or declined, seen or hidden)
+  // closes both editors with their text and the delete confirm, with no prompt,
+  // so nothing on the read-only list can send; all stay closed if it turns
+  // editable again. Render-time, so a hidden tab's re-show paints none of them.
+  const [wasEditable, setWasEditable] = useState(editable);
+  if (editable !== wasEditable) {
+    setWasEditable(editable);
+    if (!editable) {
+      setAdding(false);
+      setAddText("");
+      setEditingId(null);
+      setEditText("");
+      setDeletingId(null);
+    }
+  }
   const prKey = `${repoPath}#${number}`;
   const prKeyRef = useLatestRef(prKey);
+  const editableRef = useLatestRef(editable);
 
   function startEdit(task: PrTask) {
     editSessionRef.current = {};
@@ -555,7 +575,8 @@ export function PrTasksSection({
 
   // "Edit…" over a dirty editor asks only once its menu has closed (the menu's
   // focus return would take the prompt's focus), and the press then counts only
-  // for the pull request and edit it was made over, with no save started since.
+  // for the pull request and edit it was made over, while no save runs. After
+  // Discard it opens only while "Edit…" would still be offered.
   function requestStartEdit(task: PrTask, waitClosed: () => Promise<void>) {
     if (editSending) return;
     if (!editShowing || !editBaseline.changed({ text: editText })) {
@@ -573,6 +594,7 @@ export function PrTasksSection({
       )
         return;
       requestEditClose(() => {
+        if (!editableRef.current || editSendForRef.current !== null) return;
         const fresh = queryClient
           .getQueryData<PrTask[]>(prTasksKey(repoPath, number))
           ?.find((t) => t.id === task.id);

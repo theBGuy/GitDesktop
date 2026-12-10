@@ -277,9 +277,10 @@ describe("own post", () => {
     expect(prompts()).toHaveLength(0);
   });
 
-  // Control: the hold ignores the discussion and target; the second
-  // discussion's toggle opens no box.
-  it("a post on one discussion holds nothing on another", async () => {
+  // Controls: `submitReply`'s in-flight check ignores the discussion and the
+  // target (`if (inFlight !== null) return;`); the second reply never posts.
+  // Send B's reply to A's target; the second call names the wrong ids.
+  it("a post on one discussion holds nothing on another, and its reply posts", async () => {
     vi.mocked(ghDiscussionAddComment).mockImplementation(
       () => new Promise(() => undefined),
     );
@@ -294,6 +295,16 @@ describe("own post", () => {
     await user.type(box() as HTMLElement, "Hi");
     expect(box()?.value).toBe("Hi");
     expect(cancel()).not.toHaveAttribute("aria-disabled", "true");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await waitFor(() =>
+      expect(ghDiscussionAddComment).toHaveBeenCalledTimes(2),
+    );
+    expect(vi.mocked(ghDiscussionAddComment).mock.calls[1]).toEqual([
+      "C:/repo",
+      "D_8",
+      "Hi",
+      "c8a",
+    ]);
   });
 });
 

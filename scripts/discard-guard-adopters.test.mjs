@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   escapeRe,
+  hasSpread,
   lineOf,
   loadCorpus,
   maskNonCode,
@@ -491,4 +492,114 @@ test("miss: a relative namespace useExpandableEditor import hides the call", () 
   assert.deepEqual(problems, [
     `${EXPANDER}:5: namespace import of use-expandable-editor`,
   ]);
+});
+
+// RemotePrView keeps one Submit review open flag across pull requests, so the
+// dialog closes only through the entity-scoped setter: every <SubmitReviewDialog>
+// takes as onOpenChange the const bound to useEntityOpenChange(entityKey,
+// setSubmitOpen), and no attribute of it names setSubmitOpen. Not seen: the
+// binding reassigned later, or the value reaching the dialog through a wrapper.
+const PR_VIEW = "src/features/pulls/RemotePrView.tsx";
+const SUBMIT_BINDING =
+  /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*useEntityOpenChange\s*\(\s*entityKey\s*,\s*setSubmitOpen\s*\)/g;
+const SUBMIT_TAG = /<SubmitReviewDialog(?=[\s/>])/g;
+
+function submitDialogWiring(text) {
+  const problems = [];
+  const masked = maskNonCode(text, true);
+  const bound = [...masked.matchAll(SUBMIT_BINDING)];
+  if (bound.length !== 1)
+    problems.push(
+      `${PR_VIEW}: expected one const bound to useEntityOpenChange(entityKey, setSubmitOpen), found ${bound.length}`,
+    );
+  const name = bound.length === 1 ? bound[0][1] : null;
+  const tags = [...masked.matchAll(SUBMIT_TAG)];
+  if (!tags.length)
+    problems.push(`${PR_VIEW}: no <SubmitReviewDialog> element`);
+  for (const tag of tags) {
+    const at = `${PR_VIEW}:${lineOf(masked, tag.index)}`;
+    const end = tagEnd(masked, tag.index);
+    if (end < 0) {
+      problems.push(`${at}: unreadable <SubmitReviewDialog> tag`);
+      continue;
+    }
+    if (hasSpread(masked, tag.index, end))
+      problems.push(`${at}: spread attribute on <SubmitReviewDialog>`);
+    let handler = null;
+    for (let i = tag.index; i < end; i++) {
+      if (masked[i] !== "{") continue;
+      const close = matchBrace(masked, i);
+      if (close < 0 || close > end) {
+        problems.push(`${at}: unreadable <SubmitReviewDialog> attribute`);
+        break;
+      }
+      const value = masked.slice(i + 1, close);
+      if (/(?<![\w$.])setSubmitOpen(?![\w$])/.test(value))
+        problems.push(`${at}: an attribute passes setSubmitOpen`);
+      if (/\sonOpenChange\s*=\s*$/.test(masked.slice(tag.index, i)))
+        handler = value.trim();
+      i = close;
+    }
+    if (name === null || handler !== name)
+      problems.push(
+        `${at}: onOpenChange must be the useEntityOpenChange result`,
+      );
+  }
+  return problems;
+}
+
+const prView = files.find((file) => file.rel === PR_VIEW);
+
+/** RemotePrView's text with the Submit review dialog's onOpenChange value
+ *  replaced, the anchor found inside that element's opening tag. */
+function withSubmitHandler(replacement) {
+  assert.ok(prView, `${PR_VIEW}: not in corpus`);
+  const masked = maskNonCode(prView.text, true);
+  const tags = [...masked.matchAll(SUBMIT_TAG)];
+  assert.equal(tags.length, 1, `${PR_VIEW}: expected one <SubmitReviewDialog>`);
+  const start = tags[0].index;
+  const attr = /\sonOpenChange\s*=\s*\{([^{}]*)\}/.exec(
+    masked.slice(start, tagEnd(masked, start)),
+  );
+  assert.ok(attr, `${PR_VIEW}: no onOpenChange on <SubmitReviewDialog>`);
+  const from = start + attr.index + attr[0].indexOf("{") + 1;
+  return (
+    prView.text.slice(0, from) +
+    replacement +
+    prView.text.slice(from + attr[1].length)
+  );
+}
+
+test("RemotePrView's Submit review dialog closes through useEntityOpenChange", () => {
+  assert.ok(prView, `${PR_VIEW}: not in corpus`);
+  assert.deepEqual(submitDialogWiring(prView.text), []);
+});
+
+test("mutation: Submit review's onOpenChange back to the raw setter", () => {
+  const problems = submitDialogWiring(withSubmitHandler("setSubmitOpen"));
+  assert.equal(problems.length, 2, problems.join("\n"));
+  assert.match(problems[0], /:\d+: an attribute passes setSubmitOpen$/);
+  assert.match(
+    problems[1],
+    /:\d+: onOpenChange must be the useEntityOpenChange result$/,
+  );
+});
+
+test("mutation: Submit review's onOpenChange wrapping the raw setter", () => {
+  const problems = submitDialogWiring(
+    withSubmitHandler("(o) => setSubmitOpen(o)"),
+  );
+  assert.equal(problems.length, 2, problems.join("\n"));
+  assert.match(problems[0], /: an attribute passes setSubmitOpen$/);
+});
+
+test("miss: the entity-scoped setter no longer built from the hook", () => {
+  const text = prView.text.replace(
+    /useEntityOpenChange\(\s*entityKey\s*,\s*setSubmitOpen\s*\)/,
+    () => "setSubmitOpen",
+  );
+  assert.notEqual(text, prView.text);
+  const problems = submitDialogWiring(text);
+  assert.equal(problems.length, 2, problems.join("\n"));
+  assert.match(problems[0], /found 0$/);
 });

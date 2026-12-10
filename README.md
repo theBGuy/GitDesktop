@@ -1447,8 +1447,8 @@ review via its subscription login. The full list is under
   project draft item, a status update, a release, a task or a slash command;
   a review summary, or a commit message edited for a merge or squash; a diff
   line comment, a review or discussion reply, a comment edit, a pull request
-  task, a Jira worklog edit), and **Keep editing** returns to the draft with
-  everything in place.
+  task, a Jira worklog edit, a trim of a previous AI review), and **Keep
+  editing** returns to the draft with everything in place.
 - **Mention & reference autocomplete**: on GitHub and GitLab repos, type
   `@` in a comment box, reply, edit, diff line comment, release notes, or a
   local PR or issue's description and comments to pick a person and `#` to

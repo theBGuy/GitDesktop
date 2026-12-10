@@ -31,6 +31,7 @@ const STORED: CustomCommand = {
 
 const harness = {
   commands: (): CustomCommand[] => [],
+  stored: STORED,
 };
 
 function Harness() {
@@ -38,7 +39,7 @@ function Harness() {
     ...settingsFormOpts,
     defaultValues: {
       ...settingsFormOpts.defaultValues,
-      customCommands: [STORED],
+      customCommands: [harness.stored],
     },
   });
   harness.commands = () => form.state.values.customCommands ?? [];
@@ -57,6 +58,7 @@ const realAsk = useConfirm.getState().ask;
 
 beforeEach(() => {
   useConfirm.setState({ request: null, requestHold: null, ask: realAsk });
+  harness.stored = STORED;
   settingsEscape.mockClear();
   window.addEventListener("keydown", onWindowKeyDown);
 });
@@ -268,6 +270,72 @@ describe("what counts as changed (A2)", () => {
     expect(
       within(prompt).getByRole("button", { name: "Discard changes" }),
     ).toBeInTheDocument();
+  });
+});
+
+describe("a stored command with a missing or non-string field (B1)", () => {
+  const CASES: { name: string; stored: CustomCommand }[] = [
+    {
+      name: "no description",
+      stored: { id: "c1", name: "ship", prompt: "Open a PR" } as CustomCommand,
+    },
+    {
+      name: "a non-string description",
+      stored: {
+        ...STORED,
+        description: 42 as unknown as string,
+      },
+    },
+  ];
+
+  // Control: seed from the stored command as loaded (`initial ?? …`), so
+  // `isDirty` trims it: Cancel throws a TypeError and the dialog stays open.
+  it.each(CASES)(
+    "with $name, an untouched Cancel closes and an edited one asks",
+    async ({ stored }) => {
+      harness.stored = stored;
+      const user = userEvent.setup();
+      mount();
+      await openEdit(user);
+      expect(field("Description").value).toBe("");
+      const ask = vi.spyOn(useConfirm.getState(), "ask");
+      const cancel = () =>
+        user.click(
+          within(dialog() as HTMLElement).getByRole("button", {
+            name: "Cancel",
+            hidden: true,
+          }),
+        );
+      await cancel();
+      await waitFor(() => expect(dialog()).toBeNull());
+      expect(ask).not.toHaveBeenCalled();
+
+      await openEdit(user);
+      await user.type(field("Prompt"), " now");
+      await cancel();
+      await screen.findByRole("dialog", { name: "Discard your changes?" });
+      expect(dialog()).not.toBeNull();
+    },
+  );
+
+  // Control: seed from the stored command as loaded (`initial ?? …`); the
+  // saved command lacks the empty description.
+  it("Save writes a string for the missing field", async () => {
+    harness.stored = CASES[0].stored;
+    const user = userEvent.setup();
+    mount();
+    await openEdit(user);
+    await user.type(field("Prompt"), " now");
+    await user.click(
+      within(dialog() as HTMLElement).getByRole("button", {
+        name: "Save command",
+        hidden: true,
+      }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(harness.commands()).toEqual([
+      { id: "c1", name: "ship", description: "", prompt: "Open a PR now" },
+    ]);
   });
 });
 
