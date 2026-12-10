@@ -346,10 +346,15 @@ describe("useCurrentTab and useCurrentTabSettled", () => {
   });
 
   it("answers (null, true) for a known identity with no tab", async () => {
-    h.identity.mockResolvedValue("C:/repos/untabbed/.git");
+    // Held until the test answers it: an already-resolved read can settle the
+    // hook before the unsettled state is asserted.
+    const identity = deferred();
+    h.identity.mockImplementation(() => identity.promise);
     const { view } = await setup();
     await open("C:/repos/untabbed");
+    expect(h.identity).toHaveBeenCalledWith("C:/repos/untabbed");
     expect(view.result.current).toEqual({ tab: null, settled: false });
+    await act(async () => identity.resolve("C:/repos/untabbed/.git"));
     await waitFor(() =>
       expect(view.result.current).toEqual({ tab: null, settled: true }),
     );
