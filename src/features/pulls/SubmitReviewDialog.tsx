@@ -510,9 +510,7 @@ export function SubmitReviewDialog({
                   return "A summary is required to request changes.";
                 case submitInFlight:
                   return pendingWriteReason(submitPaused, ACT_PENDING_REASON);
-                case locked:
-                  return ACT_PENDING_REASON;
-                case sentLeaving:
+                case locked || sentLeaving:
                   return ACT_PENDING_REASON;
                 default:
                   return offlineHold;

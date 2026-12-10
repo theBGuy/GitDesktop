@@ -524,7 +524,10 @@ chords).
   an unmount cleanup cannot be told from an `<Activity>` hide, so its token is
   per instance instead: instance state, recorded in a module map keyed per
   entity from a layout effect with no cleanup, and the settle closes only while
-  the map still holds it.
+  the map still holds it. The map only tells two instances of the SAME
+  entity apart: after a switch to another entity the sender's own key still
+  holds it, so the parent's close callback is entity-scoped as well
+  (`useEntityOpenChange`), and the pattern needs both.
 - Worktree actions gate on in-flight removal/promote state: menu items disable
   with the parenthetical reason riding the label (a disabled menu item can't
   carry a tooltip), and mutation choke points re-check at fire time —
@@ -2842,15 +2845,15 @@ block (`src/test/help-guide-markdown.test.tsx` fails on one).
   grep its class immediately — fix every sibling in the same batch, or record
   the count with a named home. Never leave the Nth instance for a later PR. A
   grep for a JSX element ends the name with `([[:space:]/><]|$)`, as in
-  `<Button([[:space:]/><]|$)`: the formatter breaks a multi-line tag right
+  `<Button([[:space:]/><]|$)`. The formatter breaks a multi-line tag right
   after its name, so `<Button[ />]` misses it (measured at 9d901b6c with
-  `git grep -l -E` under `src`: 101 files against 218), and on a CRLF checkout
+  `git grep -l -E` under `src`: 101 files against 218). On a CRLF checkout
   a pattern ending in `$` right after the name matches nothing, because the CR
-  sits before the line end, so `[[:space:]]` is what carries the multi-line
-  case (it matches the CR too), the `<` takes a generic component such as
-  `<DiffView<AnchorRowData>`, and a class like `[^A-Za-z]` also takes a
-  dotted name such as `<form.Subscribe` for `<form>`. Run a known member as
-  the control.
+  sits before the line end; `[[:space:]]` is what carries the multi-line case,
+  since it matches the CR too. The `<` takes a generic component such as
+  `<DiffView<AnchorRowData>`. A class such as `[^A-Za-z]` in its place also
+  takes a dotted name such as `<form.Subscribe` for `<form>`. Run a known
+  member as the control.
 - **Conventions-sync:** a change that builds a reusable primitive adds its line
   to THIS file in the same change (the docs-sync rule, applied to idioms). A
   change to a hard rule also updates every file that states that rule, wherever
