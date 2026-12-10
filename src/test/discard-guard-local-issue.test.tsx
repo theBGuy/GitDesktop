@@ -337,7 +337,8 @@ describe("its own create", () => {
 
 describe("under the prompt", () => {
   // A key reaches the prompt only once it holds focus: before that it lands on
-  // the dialog behind, whose guard vetoes it.
+  // the dialog behind, whose guard vetoes an Escape and whose own key handlers
+  // see any other key.
   const promptTakesFocus = async () => {
     const prompt = await screen.findByRole("dialog", {
       name: "Discard this draft?",
