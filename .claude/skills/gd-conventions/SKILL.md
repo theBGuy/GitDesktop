@@ -1296,7 +1296,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   error is permanent (`isPermanentListError`, which the panel passes as
   `remoteErrorSettled`), and a Jira section's error arm always counts, since a
   broken Jira link must not hold the list. An open the list didn't make
-  passes `arrival`: the pull request and issue aligns, and an explicit
+  passes `arrival`: the pull request and issue aligns (their read gate, owed
+  scroll and `arrival` come from `useOpenAlignRead`, `useOwedAlignScroll` and
+  `useOwedAlignReveal` in `src/features/conversations/useOpenAlign.ts`; a list
+  that gains an align adopts them, never a copy of a panel's), and an explicit
   commit open (`openCommit`, from Blame or History's own off-branch **Open
   commit**), which arms `pendingCommitReveal` for History's reveal to consume through
   `settleCommitReveal`. The reveal runs even for an unchanged selection,

@@ -9,13 +9,7 @@ import {
   XCircleIcon,
 } from "@phosphor-icons/react";
 import { hashKey, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  useEffect,
-  useEffectEvent,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { RelativeTime } from "@/components/relative-time";
@@ -41,6 +35,11 @@ import {
 import { useLoadMoreGuard } from "@/features/conversations/useLoadMoreGuard";
 import { useLocalRemoteFilter } from "@/features/conversations/useLocalRemoteFilter";
 import {
+  useOpenAlignRead,
+  useOwedAlignReveal,
+  useOwedAlignScroll,
+} from "@/features/conversations/useOpenAlign";
+import {
   gitlabAxisCap,
   useRemoteListFilter,
 } from "@/features/conversations/useRemoteListFilter";
@@ -58,7 +57,6 @@ import {
   forgeProbeReason,
   forgeProbeState,
   glMrMergeStateAlignOptions,
-  keepPreviousDataForKeyAxes,
   pendingWriteMatching,
   prDetailsOptions,
   refreshOpenPr,
@@ -660,70 +658,41 @@ export function PullRequestsPanel({
   // arrives selected on a tab that will never list it. The target comes from the PR's
   // own state, which the event can't name — a review posted on a PR that merged
   // afterwards is the reported case. One-shot, retired as soon as it's answered.
-  // Every term gates the ARMING, so no doomed or wrong read is ever issued: the tab
-  // term is a backstop (off-tab, the hidden panel holds no observer); under a
-  // provisional "origin" lens this would fetch a fork's ORIGIN pull request #N, a
-  // different PR; and a not-ready forge can only answer errors. Readiness also
-  // supplies the disabled→enabled transition the observer needs to fetch at all.
-  // The id is untrusted — a hand-editable store feeds one route — so only a
-  // positive integer arms.
-  const alignSelectedNumber =
-    selectedPr?.kind === "remote" ? Number(selectedPr.id) : Number.NaN;
-  const alignRemoteNumber =
-    pendingPrAlign &&
-    onPullsTab &&
-    ghReady &&
-    lensSettled &&
-    Number.isInteger(alignSelectedNumber) &&
-    alignSelectedNumber > 0
-      ? alignSelectedNumber
-      : null;
-  // `usePrDetails`' observer with ONE delta: `staleTime: 0`, so data minted before the
-  // intent armed can't satisfy the gate below — a prefetched or just-viewed PR is exactly
-  // the state a merged-PR notification contradicts, and nothing would refetch it inside
-  // the shared 30s window. staleTime is per-OBSERVER and the key is unchanged, so this
-  // still shares RemotePrView's cache entry while that view keeps its own window.
   // An arm whose observer starts no read (the same key armed again, data the clock
-  // still calls fresh) or joins one already in flight gets no answer of its own
-  // that way: the ladder effect reads the details once more.
-  const alignDetails = useQuery({
-    ...prDetailsOptions(repoPath, alignRemoteNumber ?? 0, lens),
-    enabled: alignRemoteNumber !== null,
-    placeholderData: keepPreviousDataForKeyAxes(repoPath, [[3, lens]]),
-    staleTime: 0,
+  // still calls fresh) or joins one already in flight gets no read of its own:
+  // the ladder effect reads the details once more.
+  const {
+    number: alignRemoteNumber,
+    answered: alignDetailsAnswered,
+    state: alignRemoteState,
+    refetch: refetchAlignDetails,
+  } = useOpenAlignRead({
+    pending: pendingPrAlign,
+    onTab: onPullsTab,
+    forgeReady: ghReady,
+    lensSettled,
+    selected: selectedPr,
+    repoPath,
+    lens,
+    details: prDetailsOptions,
   });
   // Called only while the details are idle, so any read it joins started after the
   // arm; joining never cancels another view's read in flight.
   const rereadAlignDetails = useEffectEvent(() => {
-    void alignDetails.refetch({ cancelRefetch: false });
+    void refetchAlignDetails({ cancelRefetch: false });
   });
-  // Consume only once every axis of the deciding read has settled AND a read started
-  // after the intent armed answered it. `isPlaceholderData` refuses the previous number's
-  // retained data (it describes another PR); `isFetching` and `isPaused` refuse a cached
-  // pre-merge state while its refetch is fetching or paused. A fetch failure leaves status
-  // "error", so the intent stays armed for a retry rather than consuming stale truth.
-  const alignDetailsAnswered =
-    alignDetails.isSuccess &&
-    !alignDetails.isPlaceholderData &&
-    !alignDetails.isFetching &&
-    !alignDetails.isPaused;
-  const alignRemoteState = alignDetails.data?.state;
-  // The `data-row` key an align still owes a scroll to, consumed once the settled
-  // tab draws that row. Only `settleAlign` sets it, so plain clicks and arrow-key
-  // nav (which scrolls on its own) never gain a scroll from it.
-  const [alignScrollRow, setAlignScrollRow] = useState<string | null>(null);
+  const owedScroll = useOwedAlignScroll({
+    repoPath,
+    lens,
+    pending: pendingPrAlign,
+  });
   // A remote request is served when `alignScrollDrawn` sees its row, and given
   // up only by a page or an error dated after the align (0: any), or when the
   // selection, repository or lens changes; a local cache write counts as a page.
   const [alignScrollAfter, setAlignScrollAfter] = useState(0);
   const afterAlign = (at: number) =>
     alignScrollAfter === 0 || at > alignScrollAfter;
-  // The visit and lens the request was made in; any other drops it, since the
-  // panel outlives a repository switch, rendered or not, and row keys are only
-  // `kind:id`.
   const visitKey = useRepoVisitKey(repoPath);
-  const scrollScope = `${visitKey}\n${lens}`;
-  const [alignScrollScope, setAlignScrollScope] = useState(scrollScope);
   // The store settles the align against the repository and PR this render holds
   // (refusing once either moved on) and resets paging only when the tab moves.
   // Nothing here is a dependency: the align is keyed on the PR's state landing, not
@@ -736,9 +705,8 @@ export function PullRequestsPanel({
         { tab: target, revealArchived },
       );
       if (!result.acted) return result;
-      setAlignScrollRow(`${selectedPr.kind}:${selectedPr.id}`);
+      owedScroll.owe(`${selectedPr.kind}:${selectedPr.id}`);
       setAlignScrollAfter(0);
-      setAlignScrollScope(scrollScope);
       return result;
     },
   );
@@ -1278,20 +1246,19 @@ export function PullRequestsPanel({
         ]),
   ];
 
-  // The align's scroll lands when `navTargets` (the rows the list draws) holds its
-  // row, and retires unscrolled once the list settles without it (filtered out,
-  // collapsed, past the loaded page) or any other selection lands. Remote rows
+  // The owed row is drawn once `navTargets` (the rows the list draws) holds it
+  // (filtered out, collapsed or past the loaded page, it never is). Remote rows
   // count only off a placeholder page: that page is the previous tab's, and a
   // stale copy of the row there is about to move. A held row is never placeholder.
   const selectedRowKey = selectedPr
     ? `${selectedPr.kind}:${selectedPr.id}`
     : null;
   const alignScrollDrawn =
-    alignScrollRow !== null &&
-    navTargets.some((t) => `${t.kind}:${t.id}` === alignScrollRow) &&
+    owedScroll.row !== null &&
+    navTargets.some((t) => `${t.kind}:${t.id}` === owedScroll.row) &&
     (selectedPr?.kind === "local" ||
       !prList.isPlaceholderData ||
-      heldRows.some((c) => `remote:${c.number}` === alignScrollRow));
+      heldRows.some((c) => `remote:${c.number}` === owedScroll.row));
   const alignScrollSettled =
     selectedPr?.kind === "local" ||
     (prList.isError && afterAlign(prList.errorUpdatedAt)) ||
@@ -1299,31 +1266,12 @@ export function PullRequestsPanel({
       !prList.isPlaceholderData &&
       !prList.isFetching &&
       afterAlign(prList.dataUpdatedAt));
-  useLayoutEffect(() => {
-    if (alignScrollRow === null) return;
-    if (alignScrollRow !== selectedRowKey || alignScrollScope !== scrollScope) {
-      setAlignScrollRow(null);
-      return;
-    }
-    if (alignScrollDrawn) {
-      // A held strip can share its row's key; the list row renders after the
-      // pinned slot, so the last match is the one to reveal.
-      const rows = panelRef.current?.querySelectorAll<HTMLElement>(
-        `[data-row="${CSS.escape(alignScrollRow)}"]`,
-      );
-      rows?.[rows.length - 1]?.scrollIntoView({ block: "nearest" });
-      setAlignScrollRow(null);
-    } else if (alignScrollSettled) {
-      setAlignScrollRow(null);
-    }
-  }, [
-    alignScrollRow,
+  useOwedAlignReveal(owedScroll, {
+    root: panelRef,
     selectedRowKey,
-    alignScrollScope,
-    scrollScope,
-    alignScrollDrawn,
-    alignScrollSettled,
-  ]);
+    drawn: alignScrollDrawn,
+    settled: alignScrollSettled,
+  });
 
   // One spelling for "this number is the selection", shared by the real rows and
   // the held rows standing in for them — the swap only carries the selection
@@ -1393,12 +1341,7 @@ export function PullRequestsPanel({
         repoPath={repoPath}
         detailKey={detailKey}
         scrollTab="pulls"
-        // An align armed by the landing, or one this visit and lens still owes
-        // a scroll to, owns the list's first position.
-        scrollArrival={
-          pendingPrAlign ||
-          (alignScrollRow !== null && alignScrollScope === scrollScope)
-        }
+        scrollArrival={owedScroll.arrival}
         feature={remoteNoun}
         remoteLabel={remoteLabel}
         stateFilter={stateFilter}
