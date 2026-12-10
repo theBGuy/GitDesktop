@@ -34,7 +34,6 @@ import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ImageLightbox } from "@/components/image-lightbox";
 import {
-  caretLineVisible,
   LONG_FORM_MAX_H,
   scrollTopShowingCaret,
 } from "@/components/long-form-size";
@@ -430,6 +429,9 @@ const EDITOR_ROOT_CLASS: Record<EditorLayout, string> = {
   flow: "space-y-1.5",
 };
 
+/** Keys that alone neither move the caret nor edit. */
+const BARE_MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta"]);
+
 /**
  * A description editor with GitHub-style Write/Preview tabs and a formatting
  * toolbar. Preview renders through the same Markdown component PR bodies use,
@@ -490,8 +492,9 @@ export function MarkdownEditor({
   /** Size the box for a long-form description (issue, pull request, discussion
    *  and draft bodies): it grows and drag-resizes up to a share of the window's
    *  height, Preview capped the same, where a composer keeps the fixed cap.
-   *  With `fill` the box neither caps nor drag-resizes: it takes the column's
-   *  spare height. */
+   *  With `fit` it also stops at the room the dialog body has left. With
+   *  `fill` the box neither caps nor drag-resizes: it takes the column's spare
+   *  height. */
   longForm?: boolean;
   /** The hosting dialog's expand toggle (`useExpandableEditor`), drawn at the
    *  end of the Write/Preview row. Pair it with `fill` while expanded. */
@@ -540,36 +543,126 @@ export function MarkdownEditor({
     return () => cancelAnimationFrame(frame);
   }, [expandedNow]);
   // Fitting, the box loses height under a focused caret when a sibling grows,
-  // and Chromium leaves the caret line hidden until the next key. Only a line
-  // shown before the drop is kept in view (one scrolled away stays away), and
-  // only `scrollTop` is written: a blur/focus rescue would fire blur handlers
-  // on every resize frame.
+  // and Chromium leaves the caret line hidden until the next key. A drop keeps
+  // the line in view only when the user's last act in the box was a caret one
+  // (a key, an edit, a press in the text), never after a scroll (the wheel, a
+  // scrollbar press), and only `scrollTop` is written: a blur/focus rescue
+  // would fire blur handlers on every resize frame.
   useEffect(() => {
     const el = textareaRef.current;
     if (!fitting || !el) return;
     let lastHeight = el.clientHeight;
+    // Intent rides input events, never `scroll`: scroll also fires for the
+    // layout's own clamps, and WebView2 delivers it after the layout. Input
+    // events fire before any scroll or resize they cause, so the observer
+    // always reads the act that came first. Focused at setup (a fit toggle made
+    // from the box), the user's last act was in the box, which kept focus.
+    type Intent = "none" | "caret" | "view";
+    let intent: Intent = el === document.activeElement ? "caret" : "none";
+    // Overlay scrollbars put the thumb inside the padding box, so a press in
+    // the text is read at its end: one that moved the selection was a caret
+    // act, one that only scrolled the box a thumb drag, and one that moved
+    // neither (a thumb click) leaves the intent from before it. Its release is
+    // read on the window, since a mouse press takes no implicit capture; a
+    // later act ends the press too, so a missed release never overrules it.
+    let press: {
+      before: Intent;
+      top: number;
+      start: number;
+      end: number;
+      direction: string;
+    } | null = null;
+    const onEdit = () => {
+      intent = "caret";
+      press = null;
+    };
+    const onWheel = () => {
+      intent = "view";
+      press = null;
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (BARE_MODIFIER_KEYS.has(e.key)) return;
+      intent = "caret";
+      press = null;
+    };
+    const reclassify = () => {
+      if (
+        !press ||
+        el.selectionStart !== press.start ||
+        el.selectionEnd !== press.end ||
+        el.selectionDirection !== press.direction
+      )
+        return;
+      intent = el.scrollTop !== press.top ? "view" : press.before;
+    };
+    const stopWatchingRelease = () => {
+      window.removeEventListener("pointerup", onRelease, true);
+      window.removeEventListener("pointercancel", onRelease, true);
+    };
+    function onRelease() {
+      reclassify();
+      press = null;
+      stopWatchingRelease();
+    }
+    // A press outside the padding box lands on a scrollbar or the border. The
+    // resize grip sits in the scrollbars' corner when the box scrolls; over
+    // unscrolled text it reads as a press in the text that moves nothing. A
+    // middle press starts autoscroll, never a caret move.
+    const onPress = (e: PointerEvent) => {
+      const box = el.getBoundingClientRect();
+      const x = e.clientX - box.left - el.clientLeft;
+      const y = e.clientY - box.top - el.clientTop;
+      const inText =
+        x >= 0 && y >= 0 && x < el.clientWidth && y < el.clientHeight;
+      const before = intent;
+      intent = inText && e.button !== 1 ? "caret" : "view";
+      if (intent !== "caret") return;
+      press = {
+        before,
+        top: el.scrollTop,
+        start: el.selectionStart,
+        end: el.selectionEnd,
+        direction: el.selectionDirection,
+      };
+      window.addEventListener("pointerup", onRelease, true);
+      window.addEventListener("pointercancel", onRelease, true);
+    };
     const observer = new ResizeObserver(() => {
       const height = el.clientHeight;
       const before = lastHeight;
       lastHeight = height;
-      if (height >= before || height === 0) return;
-      if (el !== document.activeElement) return;
-      const caret =
+      if (height === 0 || height >= before) return;
+      // A drop mid-drag reads the press so far.
+      reclassify();
+      if (intent !== "caret" || el !== document.activeElement) return;
+      const at = getCaretCoordinates(
+        el,
         el.selectionDirection === "backward"
           ? el.selectionStart
-          : el.selectionEnd;
-      const line = getCaretCoordinates(el, caret);
-      const top = line.top - el.clientTop;
-      if (!caretLineVisible(el.scrollTop, before, top, line.height)) return;
+          : el.selectionEnd,
+      );
       el.scrollTop = scrollTopShowingCaret(
         el.scrollTop,
         height,
-        top,
-        line.height,
+        at.top - el.clientTop,
+        at.height,
       );
+      // The keeper's own scroll is no thumb drag.
+      if (press) press.top = el.scrollTop;
     });
+    el.addEventListener("keydown", onKey);
+    el.addEventListener("input", onEdit);
+    el.addEventListener("pointerdown", onPress);
+    el.addEventListener("wheel", onWheel, { passive: true });
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      stopWatchingRelease();
+      el.removeEventListener("keydown", onKey);
+      el.removeEventListener("input", onEdit);
+      el.removeEventListener("pointerdown", onPress);
+      el.removeEventListener("wheel", onWheel);
+    };
   }, [fitting]);
   // Selection to restore after a controlled-value update from a format action.
   const pendingSelection = useRef<[number, number] | null>(null);

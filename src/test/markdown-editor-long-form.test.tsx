@@ -4,7 +4,6 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import {
-  caretLineVisible,
   LONG_FORM_MAX_H,
   scrollTopShowingCaret,
 } from "@/components/long-form-size";
@@ -161,6 +160,9 @@ describe("long-form description editors size to the window", () => {
     );
     const pane = await previewPane();
     expect(pane).toHaveClass("shrink", LONG_FORM_CAP, "min-h-24");
+    // Like the textarea, Preview sits straight in the boxless root, so it
+    // is an item of the column too.
+    expect(pane.parentElement).toBe(root);
     expect(screen.getByRole("button", { name: "Preview" }).parentElement).toBe(
       tabs,
     );
@@ -236,13 +238,6 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
     expect(scrollTopShowingCaret(100, 50, 100, 20)).toBe(100);
   });
 
-  it("counts a caret line visible only when it lies wholly in the view", () => {
-    expect(caretLineVisible(100, 50, 100, 20)).toBe(true);
-    expect(caretLineVisible(100, 50, 130, 20)).toBe(true);
-    expect(caretLineVisible(100, 50, 90, 20)).toBe(false);
-    expect(caretLineVisible(100, 50, 140, 20)).toBe(false);
-  });
-
   /** Observers built during the test, with the elements each observes. */
   const observers: {
     callback: ResizeObserverCallback;
@@ -250,15 +245,19 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
     disconnected: boolean;
   }[] = [];
   let height = 300;
+  const width = 600;
   afterEach(() => {
     observers.length = 0;
     height = 300;
     vi.unstubAllGlobals();
     Reflect.deleteProperty(HTMLTextAreaElement.prototype, "clientHeight");
+    Reflect.deleteProperty(HTMLTextAreaElement.prototype, "clientWidth");
   });
 
-  /** Renders the editor with a controlled box height and a recorded
-   *  `scrollTop`, returning the writes and the textarea's observer. */
+  /** Renders the editor with a controlled box size and a recorded
+   *  `scrollTop` (200 at the start), returning the writes, the textarea's
+   *  observer and the user's acts. jsdom places the box at 0,0 with no
+   *  border, so a press's client point is its padding-box point. */
   function setup(fit: boolean, caretTop = 400, initial = "") {
     vi.stubGlobal(
       "ResizeObserver",
@@ -280,6 +279,10 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
     Object.defineProperty(HTMLTextAreaElement.prototype, "clientHeight", {
       configurable: true,
       get: () => height,
+    });
+    Object.defineProperty(HTMLTextAreaElement.prototype, "clientWidth", {
+      configurable: true,
+      get: () => width,
     });
     vi.mocked(getCaretCoordinates).mockReturnValue({
       top: caretTop,
@@ -304,31 +307,291 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
       height = to;
       for (const o of observed()) o.callback([], {} as ResizeObserver);
     };
-    return { view, box, writes, observed, resize };
+    const type = () => box.dispatchEvent(new Event("input", { bubbles: true }));
+    const key = (k: string) =>
+      box.dispatchEvent(
+        new KeyboardEvent("keydown", { key: k, bubbles: true }),
+      );
+    const wheel = () =>
+      box.dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true }));
+    const press = (clientX: number, clientY: number, button = 0) =>
+      box.dispatchEvent(
+        new MouseEvent("pointerdown", {
+          clientX,
+          clientY,
+          button,
+          bubbles: true,
+        }),
+      );
+    /** The box scrolls under a drag, which writes no keeper scroll. */
+    const scrolled = (to: number) => {
+      scroll = to;
+    };
+    const release = (kind = "pointerup", on: Element = box) =>
+      on.dispatchEvent(new MouseEvent(kind, { bubbles: true }));
+    return {
+      view,
+      box,
+      writes,
+      observed,
+      resize,
+      type,
+      key,
+      wheel,
+      press,
+      scrolled,
+      release,
+    };
   }
 
-  it("scrolls a focused box whose height drops to its caret line", () => {
-    const { box, writes, resize } = setup(true);
+  it("keeps the caret line in view after typing", () => {
+    const { box, writes, resize, type } = setup(true);
     box.focus();
+    type();
     resize(100);
     // The line spans 400-420; a 100px view shows it from 320.
     expect(writes).toEqual([320]);
   });
 
-  it("leaves a caret line the user scrolled away from out of view", () => {
-    // Scrolled to 200 in a 300px view: a line above it, then one below it.
-    for (const caretTop of [100, 600]) {
-      const { view, box, writes, resize } = setup(true, caretTop);
+  it("keeps it after a caret key that follows a wheel", () => {
+    const { box, writes, resize, wheel, key } = setup(true);
+    box.focus();
+    wheel();
+    key("ArrowDown");
+    resize(100);
+    expect(writes).toEqual([320]);
+  });
+
+  it("leaves the scroll alone after a wheel, a bare modifier included", () => {
+    const { box, writes, resize, type, wheel, key } = setup(true);
+    box.focus();
+    type();
+    wheel();
+    key("Shift");
+    resize(100);
+    expect(writes).toEqual([]);
+  });
+
+  it("tells a scrollbar press from a press in the text", () => {
+    const { box, writes, resize, type, press } = setup(true, 400, "abcdef");
+    box.focus();
+    // Each press follows a caret act it must overrule. The vertical
+    // scrollbar, past the client width:
+    type();
+    press(width + 4, 10);
+    resize(250);
+    // the horizontal scrollbar, past the client height:
+    type();
+    press(10, height + 4);
+    resize(200);
+    // a middle press in the text, which starts autoscroll.
+    type();
+    press(10, 10, 1);
+    resize(150);
+    expect(writes).toEqual([]);
+    // A press in the text that moves the caret.
+    press(10, 10);
+    box.setSelectionRange(3, 3);
+    resize(100);
+    expect(writes).toEqual([320]);
+  });
+
+  it("reads an overlay-thumb drag as a scroll at its release", () => {
+    const { box, writes, resize, type, press, scrolled, release } = setup(true);
+    box.focus();
+    type();
+    // An overlay thumb sits inside the client width: the press reads as
+    // text until the release finds the box scrolled and the selection kept.
+    press(width - 4, 10);
+    scrolled(260);
+    release();
+    resize(100);
+    expect(writes).toEqual([]);
+  });
+
+  it("reads an overlay-thumb drag as a scroll when the box drops mid-drag", () => {
+    const { box, writes, resize, type, press, scrolled } = setup(true);
+    box.focus();
+    type();
+    press(width - 4, 10);
+    scrolled(260);
+    resize(100);
+    expect(writes).toEqual([]);
+  });
+
+  it("keeps the caret after a text drag that selects as it scrolls", () => {
+    const { box, writes, resize, press, scrolled, release } = setup(
+      true,
+      400,
+      "abcdef",
+    );
+    box.focus();
+    press(10, 10);
+    box.setSelectionRange(2, 5);
+    scrolled(260);
+    release();
+    resize(100);
+    // The line spans 400-420; a 100px view from 260 shows it from 320.
+    expect(writes).toEqual([320]);
+  });
+
+  it("ends a press at its release, inside the box, outside it or cancelled", () => {
+    // A click that keeps the selection, then a scroll the layout clamps:
+    // once the press has ended, the clamp is no thumb drag.
+    const ends: [string, Element | undefined][] = [
+      ["pointerup", undefined],
+      ["pointerup", document.body],
+      ["pointercancel", undefined],
+    ];
+    for (const [kind, on] of ends) {
+      const { view, box, writes, resize, type, press, scrolled, release } =
+        setup(true);
       box.focus();
+      type();
+      press(10, 10);
+      release(kind, on ?? box);
+      scrolled(150);
       resize(100);
-      expect(writes).toEqual([]);
+      expect(writes).toEqual([320]);
       view.unmount();
+      height = 300;
     }
   });
 
-  it("measures the caret at the selection's moving end", () => {
-    const { box, resize } = setup(true, 400, "abcdef");
+  it("leaves the intent from before a press that moved nothing", () => {
+    // An overlay thumb clicked without a drag, after a wheel away.
+    const { box, writes, resize, wheel, press, release } = setup(true);
     box.focus();
+    wheel();
+    press(width - 4, 10);
+    release();
+    resize(100);
+    expect(writes).toEqual([]);
+  });
+
+  it("keeps the caret after a click that moved the selection", () => {
+    const { box, writes, resize, wheel, press, release } = setup(
+      true,
+      400,
+      "abcdef",
+    );
+    box.focus();
+    wheel();
+    press(10, 10);
+    box.setSelectionRange(3, 3);
+    release();
+    resize(100);
+    expect(writes).toEqual([320]);
+  });
+
+  it("keeps the caret after a drag that only turned the selection around", () => {
+    // A backward re-drag over a forward selection, autoscrolling: the ends
+    // stay put, the active end moves.
+    const { box, writes, resize, wheel, press, scrolled, release } = setup(
+      true,
+      400,
+      "abcdef",
+    );
+    box.focus();
+    box.setSelectionRange(1, 4, "forward");
+    wheel();
+    press(10, 10);
+    box.setSelectionRange(1, 4, "backward");
+    scrolled(260);
+    release();
+    resize(100);
+    expect(writes).toEqual([320]);
+  });
+
+  it("lets a later caret act overrule a press whose release went unseen", () => {
+    const { box, writes, resize, press, scrolled, key } = setup(true);
+    box.focus();
+    press(width - 4, 10);
+    scrolled(260);
+    key("ArrowDown");
+    resize(100);
+    expect(writes).toEqual([320]);
+  });
+
+  it("leaves the scroll alone when a wheel and a drop land in one frame", () => {
+    const { box, writes, resize, type, wheel } = setup(true);
+    box.focus();
+    type();
+    wheel();
+    resize(100);
+    expect(writes).toEqual([]);
+  });
+
+  it("measures the caret line once per qualifying drop and never per act", () => {
+    const { box, resize, type, key, wheel, press } = setup(true, 400, "ab");
+    box.focus();
+    const mirror = vi.mocked(getCaretCoordinates);
+    mirror.mockClear();
+    type();
+    key("ArrowLeft");
+    wheel();
+    press(10, 10);
+    type();
+    expect(mirror).not.toHaveBeenCalled();
+    resize(200);
+    expect(mirror).toHaveBeenCalledTimes(1);
+    resize(100);
+    expect(mirror).toHaveBeenCalledTimes(2);
+    // A box that grows or hides measures nothing.
+    resize(300);
+    resize(0);
+    expect(mirror).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves the scroll alone while unfocused or before any act", () => {
+    const unfocused = setup(true);
+    unfocused.type();
+    unfocused.resize(100);
+    expect(unfocused.writes).toEqual([]);
+    unfocused.view.unmount();
+    height = 300;
+    const idle = setup(true);
+    idle.box.focus();
+    idle.resize(100);
+    expect(idle.writes).toEqual([]);
+  });
+
+  it("keeps the caret across a fit toggle made from the focused box", () => {
+    const { view, box, writes, resize } = setup(true);
+    box.focus();
+    // Expanding and collapsing again re-arms the keeper with focus held.
+    view.rerender(<Editor longForm fit={false} />);
+    view.rerender(<Editor longForm fit />);
+    resize(100);
+    expect(writes).toEqual([320]);
+  });
+
+  it("starts with no act when the box is unfocused at a fit toggle", () => {
+    const { view, box, writes, resize } = setup(true);
+    view.rerender(<Editor longForm fit={false} />);
+    view.rerender(<Editor longForm fit />);
+    box.focus();
+    resize(100);
+    expect(writes).toEqual([]);
+  });
+
+  it("keeps the caret through successive drops under a held press", () => {
+    // A held press in the text (the resize grip over unscrolled text): the
+    // keeper's own scroll at the first drop is no thumb drag at the second.
+    const { box, writes, resize, type, press } = setup(true);
+    box.focus();
+    type();
+    press(10, 10);
+    resize(100);
+    resize(60);
+    // 400-420 shows from 320 in a 100px view, then from 360 in a 60px one.
+    expect(writes).toEqual([320, 360]);
+  });
+
+  it("measures the caret at the selection's moving end", () => {
+    const { box, resize, type } = setup(true, 400, "abcdef");
+    box.focus();
+    type();
     box.setSelectionRange(1, 4, "backward");
     resize(200);
     expect(vi.mocked(getCaretCoordinates)).toHaveBeenLastCalledWith(box, 1);
@@ -337,18 +600,71 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
     expect(vi.mocked(getCaretCoordinates)).toHaveBeenLastCalledWith(box, 4);
   });
 
-  it("leaves an unfocused box's scroll alone", () => {
-    const { writes, resize } = setup(true);
-    resize(100);
-    expect(writes).toEqual([]);
-  });
-
   it("leaves the scroll alone when the box grows or hides", () => {
-    const { box, writes, resize } = setup(true);
+    const { box, writes, resize, type } = setup(true);
     box.focus();
+    type();
     resize(400);
     resize(0);
     expect(writes).toEqual([]);
+  });
+
+  it("removes every listener and its observer when fit ends", () => {
+    const added = vi.spyOn(EventTarget.prototype, "addEventListener");
+    const removed = vi.spyOn(EventTarget.prototype, "removeEventListener");
+    // jsdom gives the window its own listener methods.
+    const winAdded = vi.spyOn(window, "addEventListener");
+    const winRemoved = vi.spyOn(window, "removeEventListener");
+    const types = new Set([
+      "keydown",
+      "input",
+      "pointerdown",
+      "wheel",
+      "pointerup",
+      "pointercancel",
+    ]);
+    try {
+      const { view, box, observed, press } = setup(true);
+      // A press in the text leaves its release watched on the window.
+      press(10, 10);
+      type Spy = { mock: { calls: unknown[][]; contexts: unknown[] } };
+      const pairs = (...spies: Spy[]) =>
+        spies
+          .flatMap((spy) =>
+            spy.mock.calls.map(
+              (call, i) =>
+                [
+                  spy.mock.contexts[i],
+                  call[0],
+                  call[1],
+                  call[2] === true,
+                ] as const,
+            ),
+          )
+          .filter(
+            ([target, type]) =>
+              (target === box || target === window) &&
+              types.has(type as string),
+          );
+      const mine = pairs(added, winAdded);
+      expect(mine.map(([, type]) => type).sort()).toEqual([
+        "input",
+        "keydown",
+        "pointercancel",
+        "pointerdown",
+        "pointerup",
+        "wheel",
+      ]);
+      view.rerender(<Editor longForm fit={false} />);
+      const gone = pairs(removed, winRemoved);
+      for (const pair of mine) expect(gone).toContainEqual(pair);
+      expect(observed()).toEqual([]);
+    } finally {
+      added.mockRestore();
+      removed.mockRestore();
+      winAdded.mockRestore();
+      winRemoved.mockRestore();
+    }
   });
 
   it("observes nothing without fit, and stops when fit ends", () => {

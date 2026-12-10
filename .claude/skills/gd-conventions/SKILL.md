@@ -846,19 +846,7 @@ chords).
   call, that each use is present on the result: a member read for the two
   classes, `composeKeyDown` on a `<DialogContent` tag, `editor` only as
   `expand={…}`, the argument `open`; it targets accidental omissions, not
-  where the classes land). `bodyClass` makes the body a flex column in both
-  states and, collapsed, keeps every other child from shrinking: a `longForm`
-  field given `expand` renders its wrapper and editor root with
-  `display: contents` while collapsed (`MarkdownEditor`'s `fit`), so the
-  textarea or Preview is the body's one shrinkable item, floored at
-  `min-h-24`, and the later fields stay in view. So the field is a direct
-  child of the scroll body, the body spaces its children with `space-y-4`
-  (the field restates it as its next sibling's `mt-4`; the same script pins
-  each body's `space-y-4`, `min-h-0 flex-1` and scroller), and nothing reads
-  the editor root's geometry. Flex-column wrappers can't do this:
-  `min-height: auto` takes the draft's height, and `min-h-0` loses the floor
-  (the box paints over the next field).
-  `composeKeyDown` runs the dialog's handler first,
+  where `contentClass` lands). `composeKeyDown` runs the dialog's handler first,
   and a key that handler prevents is never the chord's, so the dialog's own
   keys (mod+enter submit) win over a rebinding. Both dialog-local chords
   (Expand and `useGenerateChord`) decline any key a control inside the dialog
@@ -879,6 +867,28 @@ chords).
   render (`wasOpen`), not through `useSeedOnOpen`: an effect reset paints one
   expanded frame, and an `<Activity>` show leaves `open` unchanged, so it
   never resets.
+
+  `bodyClass` makes the body a flex column in both states and, collapsed,
+  keeps every other child from shrinking: a `longForm` field given `expand`
+  renders its wrapper and editor root with `display: contents` while
+  collapsed (`MarkdownEditor`'s `fit`), so the textarea or Preview is the
+  body's one shrinkable item and gives up its height first, down to its
+  `min-h-24` floor; only past that floor does the body scroll the later
+  fields out of view. That needs the field to be a direct child of the
+  scroll body, the body to space its children with `space-y-4` (the field
+  restates it as its next sibling's `mt-4`), and nothing to read the editor
+  root's geometry. Flex-column wrappers can't do this: `min-height: auto`
+  takes the draft's height, and `min-h-0` loses the floor (the box paints
+  over the next field). The adopters script pins the `bodyClass` read, each
+  body's `space-y-4`, `min-h-0 flex-1` and scroller as arguments its class
+  call always applies, the field's `longForm`, and that nothing but
+  `form.AppField` sits between the body and the field. Under `fit`, when the
+  focused box shrinks, a caret keeper keeps the caret line in view
+  (`scrollTopShowingCaret`, `src/components/long-form-size.ts`) only if the
+  user's last act in the box was a caret one (a key, an edit, a press in the
+  text that moved the selection), never after a scroll (the wheel, a
+  scrollbar press, a press that only scrolled); a press that moved neither
+  keeps the act before it. It measures the line once per shrink.
 
 **Layout gotchas.** `DialogContent` is a grid — truncating flex content needs
 `min-w-0` on the grid item; cap tall dialogs at `max-h-[85vh]`. A Dialog/Sheet

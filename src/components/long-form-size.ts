@@ -16,17 +16,3 @@ export function scrollTopShowingCaret(
   const overshoot = caretTop + caretHeight - (scrollTop + clientHeight);
   return overshoot > 0 ? scrollTop + overshoot : scrollTop;
 }
-
-/** Whether the caret line spanning `caretTop` to `caretTop + caretHeight`
- *  (content pixels) lies wholly inside a box `clientHeight` tall scrolled to
- *  `scrollTop`. */
-export function caretLineVisible(
-  scrollTop: number,
-  clientHeight: number,
-  caretTop: number,
-  caretHeight: number,
-): boolean {
-  return (
-    caretTop >= scrollTop && caretTop + caretHeight <= scrollTop + clientHeight
-  );
-}

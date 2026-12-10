@@ -6,27 +6,46 @@
 // pushes the later fields out of view) and
 // `onKeyDown={<result>.composeKeyDown(` on a `<DialogContent` tag (the chord;
 // a form-level handler misses the X close). The class call reading `bodyClass`
-// also holds the body's `min-h-0 flex-1`, its scroller (`DIALOG_SCROLL` or a
-// literal `overflow-y-auto`) and `space-y-4`, the gap MarkdownField's boxless
-// fit layout restates as its next sibling's margin. Bindings are read from
-// each call, so a dialog may name its result anything. ADOPTERS is the closed
-// roster, counted in calls per file: a dialog that drops the toggle, or a new
-// one, fails until the list follows. A FORWARDERS file passes its own `expand`
-// on and must spell `expand={expand}` on its `<MarkdownEditor` tag.
+// takes that read as an argument of its own and also holds the body's
+// `min-h-0 flex-1`, its scroller (`DIALOG_SCROLL` or a literal
+// `overflow-y-auto`) and `space-y-4`, the gap MarkdownField's boxless fit
+// layout restates as its next sibling's margin, each in an argument the call
+// applies in every state (the read itself, a plain string or `DIALOG_SCROLL`,
+// never inside a `?:`, `&&` or other expression). The tag passing the editor
+// also carries `longForm` (bare or `={true}`), and every element between the
+// body and that tag is a `form.AppField` (the one wrapper all ten adopters
+// use; it renders no box), so the fit field stays a direct flex item of the
+// body; a fragment, an unreadable `<` or a tag left unclosed on the way is a
+// problem. Bindings are read from each call, so a dialog may name its result
+// anything. ADOPTERS is the closed roster, counted in calls per file: a dialog
+// that drops the toggle, or a new one, fails until the list follows. A
+// FORWARDERS file passes its own `expand` on and must spell `expand={expand}`
+// on its `<MarkdownEditor` tag; the placement rules skip it, since it is the
+// field itself and its inner layout belongs to its own component tests.
 // The guard targets accidental omissions, read on masked source (comments,
 // strings and JSX text blanked), and fails closed: a call whose result isn't a
 // plain `const` or whose argument isn't `open`, two results sharing a name in
 // one file, a result used other than through one of its members, an `.editor`
 // read anywhere but `expand={…}`, an `expand={…}` that isn't a result's editor,
 // any mention of the hook but a plain call or a plain named import, an import
-// of the hook's module (any extension) other than by name, unreadable bytes and
-// an empty corpus are problems, never skips.
-// Not pinned: whether `contentClass` and `bodyClass` land on the right
-// elements (any member read counts), whether `open` is really the dialog's
-// open state, a commented-out or renamed prop inside a tag, an adopter that
-// drops the handler it wraps (`composeKeyDown()` with no argument), and
-// deliberate evasion such as a later `{...{ expand: undefined }}` spread. Each
-// dialog's own keyboard tests own its existing handler.
+// of the hook's module (any extension) other than by name, a file holding more
+// than one `bodyClass` read or editor field (no adopter hosts two dialogs, so
+// the placement rules don't pair them), unreadable bytes and an empty corpus
+// are problems, never skips. It is a source pin, not a parser: a shape beyond
+// these rules goes under "Not pinned" below rather than into a new rule.
+// Not pinned: whether `contentClass` lands on the right element (any member
+// read counts), what `DIALOG_SCROLL` and the field's fit layout resolve to
+// (their component tests own those), whether `open` is the dialog's open
+// state, a renamed prop inside a tag, an adopter that drops the handler it
+// wraps (`composeKeyDown()` with no argument), a conditional around the whole
+// class expression (`expanded ? cn(…) : "…"`), a later class argument that
+// overrides the scroller (`overflow-y-hidden` after `DIALOG_SCROLL`: cn's
+// merge order isn't modelled), a second `bodyClass` read spelled through
+// optional chaining (`expand?.bodyClass`), a fixture's uniqueness anchor
+// broken by a repeated class elsewhere in the file, and deliberate evasion
+// such as a later `{...{ expand: undefined }}` or `{...{ longForm: false }}`
+// spread.
+// Each dialog's own keyboard tests own its existing handler.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -249,45 +268,228 @@ function enclosingParen(masked, index) {
   return -1;
 }
 
+/** The `[from, to)` ranges of the depth-0 arguments of the call whose
+ *  parentheses sit at `open` and `close` in masked text. */
+function callArgs(masked, open, close) {
+  const args = [];
+  let depth = 0;
+  let from = open + 1;
+  for (let i = open + 1; i < close; i++) {
+    if (OPEN.has(masked[i])) depth++;
+    else if (CLOSE.has(masked[i])) depth--;
+    else if (masked[i] === "," && depth === 0) {
+      args.push([from, i]);
+      from = i + 1;
+    }
+  }
+  args.push([from, close]);
+  return args.filter(([a, b]) => masked.slice(a, b).trim() !== "");
+}
+
+// An argument the class call applies in every state: one plain string, an
+// interpolation-free template, or the DIALOG_SCROLL constant.
+const UNCONDITIONAL_ARG = /^\s*(?:"\s*"|'\s*'|`[^`$]*`|DIALOG_SCROLL)\s*$/;
+
+/** The `<result>.bodyClass` reads in `masked`, as `[name, index]` pairs. */
+function bodyClassReads(masked) {
+  const names = [
+    ...masked.matchAll(
+      new RegExp(`\\bconst\\s+(${IDENT})\\s*=\\s*${HOOK}\\s*\\(`, "g"),
+    ),
+  ].map((m) => m[1]);
+  return names.flatMap((name) =>
+    [
+      ...masked.matchAll(
+        new RegExp(`(?<![\\w$.])${escapeRe(name)}\\s*\\.\\s*bodyClass\\b`, "g"),
+      ),
+    ].map((m) => [name, m.index]),
+  );
+}
+
 /** The problems with the class call around each `<result>.bodyClass` read in
- *  `files`: it must hold BODY_CLASSES as literal classes and a scroller. */
+ *  `files`: it must hold BODY_CLASSES and a scroller in arguments it applies
+ *  unconditionally (UNCONDITIONAL_ARG). */
 function bodyClassProblems(files) {
   const problems = [];
   for (const [rel, text] of files) {
     const masked = maskNonCode(text, rel.endsWith(".tsx"));
     const at = (i) => `${rel}:${lineOf(text, i)}`;
-    const names = [
-      ...masked.matchAll(
-        new RegExp(`\\bconst\\s+(${IDENT})\\s*=\\s*${HOOK}\\s*\\(`, "g"),
-      ),
-    ].map((m) => m[1]);
-    let reads = 0;
-    for (const name of names)
-      for (const m of masked.matchAll(
-        new RegExp(`(?<![\\w$.])${escapeRe(name)}\\s*\\.\\s*bodyClass\\b`, "g"),
-      )) {
-        reads++;
-        const open = enclosingParen(masked, m.index);
-        const close = open === -1 ? -1 : matchBrace(masked, open);
-        if (close === -1) {
-          problems.push(`${at(m.index)}: bodyClass isn't read inside a call`);
-          continue;
-        }
-        const classes = new Set(
-          literalStrings(text, masked, open, close).flatMap((s) =>
-            s.split(/\s+/),
+    const reads = bodyClassReads(masked);
+    for (const [name, index] of reads) {
+      const open = enclosingParen(masked, index);
+      const close = open === -1 ? -1 : matchBrace(masked, open);
+      if (close === -1) {
+        problems.push(`${at(index)}: bodyClass isn't read inside a call`);
+        continue;
+      }
+      const own = callArgs(masked, open, close).find(
+        ([a, b]) => index >= a && index < b,
+      );
+      const plain = new RegExp(
+        `^\\s*${escapeRe(name)}\\s*\\.\\s*bodyClass\\s*$`,
+      );
+      if (own === undefined || !plain.test(masked.slice(own[0], own[1])))
+        problems.push(`${at(index)}: bodyClass isn't applied unconditionally`);
+      const tokens = (ranges) =>
+        new Set(
+          ranges.flatMap(([a, b]) =>
+            literalStrings(text, masked, a, b).flatMap((s) => s.split(/\s+/)),
           ),
         );
-        for (const cls of BODY_CLASSES)
-          if (!classes.has(cls))
-            problems.push(`${at(m.index)}: the scroll body lacks ${cls}`);
-        const scroller =
-          /(?<![\w$.])DIALOG_SCROLL(?![\w$])/.test(masked.slice(open, close)) ||
-          classes.has("overflow-y-auto");
-        if (!scroller)
-          problems.push(`${at(m.index)}: the scroll body has no scroller`);
+      const args = callArgs(masked, open, close);
+      const fixed = args.filter(([a, b]) =>
+        UNCONDITIONAL_ARG.test(masked.slice(a, b)),
+      );
+      const all = tokens(args);
+      const always = tokens(fixed);
+      const where = (has, hasAlways, what) => {
+        if (!has) problems.push(`${at(index)}: the scroll body lacks ${what}`);
+        else if (!hasAlways)
+          problems.push(
+            `${at(index)}: the scroll body's ${what} isn't applied unconditionally`,
+          );
+      };
+      for (const cls of BODY_CLASSES) where(all.has(cls), always.has(cls), cls);
+      const scrollerIn = (ranges, classes) =>
+        classes.has("overflow-y-auto") ||
+        ranges.some(([a, b]) =>
+          /(?<![\w$.])DIALOG_SCROLL(?![\w$])/.test(masked.slice(a, b)),
+        );
+      if (!scrollerIn(args, all))
+        problems.push(`${at(index)}: the scroll body has no scroller`);
+      else where(true, scrollerIn(fixed, always), "scroller");
+    }
+    if (reads.length === 0) problems.push(`${rel}: no bodyClass read`);
+  }
+  if (files.length === 0) problems.push("no files scanned");
+  return problems;
+}
+
+/** Elements the description field may sit inside between the scroll body and
+ *  itself: the form's field render-prop host, which renders no box. */
+const FIELD_WRAPPERS = new Set(["form.AppField"]);
+
+/** Start of the innermost JSX opening tag in masked text whose attributes
+ *  hold `index`, or -1. */
+function openingTagAround(masked, index) {
+  const starts = [...masked.slice(0, index).matchAll(/<[A-Za-z][\w.]*/g)];
+  for (let k = starts.length - 1; k >= 0; k--)
+    if (tagEnd(masked, starts[k].index) > index) return starts[k].index;
+  return -1;
+}
+
+/** The problems with each adopter's description field in `files`: the tag
+ *  carrying `expand={<result>.editor}` also carries `longForm` (bare or
+ *  `={true}`), and every element enclosing it inside the element whose class
+ *  call reads `<result>.bodyClass` is a FIELD_WRAPPERS member, so the field
+ *  stays a direct flex item of the body. Shapes it can't walk are problems. */
+function fieldPlacementProblems(files) {
+  const problems = [];
+  for (const [rel, text] of files) {
+    const masked = maskNonCode(text, rel.endsWith(".tsx"));
+    const at = (i) => `${rel}:${lineOf(text, i)}`;
+    const reads = bodyClassReads(masked);
+    let fields = 0;
+    for (const [name, read] of reads) {
+      const editors = [
+        ...masked.matchAll(
+          new RegExp(
+            `${EXPAND_ATTR}\\{\\s*${escapeRe(name)}\\.editor\\s*\\}`,
+            "g",
+          ),
+        ),
+      ];
+      if (editors.length !== 1 || reads.length !== 1) {
+        problems.push(
+          `${at(read)}: can't pair ${name}.bodyClass with one expand={${name}.editor} field`,
+        );
+        continue;
       }
-    if (reads === 0) problems.push(`${rel}: no bodyClass read`);
+      const expandAt = editors[0].index;
+      fields++;
+      const field = openingTagAround(masked, expandAt);
+      const body = openingTagAround(masked, read);
+      if (field === -1 || body === -1) {
+        problems.push(
+          `${at(expandAt)}: the field or scroll body tag isn't readable`,
+        );
+        continue;
+      }
+      // Attributes at brace depth 0, so a prop inside a value doesn't count.
+      const fieldEnd = tagEnd(masked, field);
+      let depth = 0;
+      let attrs = "";
+      for (let i = field; i < fieldEnd; i++) {
+        const c = masked[i];
+        if (c === "{") depth++;
+        else if (c === "}") depth--;
+        attrs += depth === 0 && c !== "}" ? c : " ";
+      }
+      const flag = /(?<![\w$.-])longForm(?![\w$-])/.exec(attrs);
+      if (
+        flag === null ||
+        !/^longForm(?:\s*=\s*\{\s*true\s*\}|(?!\s*=))/.test(
+          masked.slice(field + flag.index),
+        )
+      )
+        problems.push(
+          `${at(expandAt)}: the expand field doesn't carry longForm`,
+        );
+      const bodyEnd = tagEnd(masked, body);
+      if (masked[bodyEnd - 1] === "/" || field < bodyEnd) {
+        problems.push(
+          `${at(expandAt)}: the field isn't inside the scroll body`,
+        );
+        continue;
+      }
+      // Walk the children from the body's opening tag to the field's.
+      const stack = [];
+      const re = /<(\/?)([A-Za-z][\w.]*)?/g;
+      re.lastIndex = bodyEnd;
+      let broken = null;
+      for (let m = re.exec(masked); m && m.index < field; m = re.exec(masked)) {
+        const [, closing, tag] = m;
+        const next = masked[m.index + m[0].length];
+        if (tag === undefined) {
+          // A fragment, or a `<` this walk can't place.
+          if (next !== ">") {
+            broken = "an unreadable `<`";
+            break;
+          }
+          if (closing) stack.pop();
+          else stack.push("<>");
+          continue;
+        }
+        if (closing) {
+          if (stack.length === 0) {
+            broken = "the scroll body closing before it";
+            break;
+          }
+          if (stack.pop() !== tag) {
+            broken = `a </${tag}> that closes nothing open`;
+            break;
+          }
+          continue;
+        }
+        const end = tagEnd(masked, m.index);
+        if (end === -1 || end > field) {
+          broken = `<${tag}>'s attributes`;
+          break;
+        }
+        if (masked[end - 1] !== "/") stack.push(tag);
+        re.lastIndex = end + 1;
+      }
+      if (broken !== null) {
+        problems.push(`${at(expandAt)}: the walk to the field met ${broken}`);
+        continue;
+      }
+      for (const tag of stack)
+        if (!FIELD_WRAPPERS.has(tag))
+          problems.push(
+            `${at(expandAt)}: the field sits inside <${tag}>, not directly in the scroll body`,
+          );
+    }
+    if (fields === 0) problems.push(`${rel}: no expand field read`);
   }
   if (files.length === 0) problems.push("no files scanned");
   return problems;
@@ -369,6 +571,144 @@ test("mutation: a body class only in a comment, or without a scroller, fails", (
   assert.equal(unscrolled.length, 1, unscrolled.join("\n"));
   assert.match(unscrolled[0], /the scroll body has no scroller$/);
   assert.deepEqual(bodyClassProblems([]), ["no files scanned"]);
+});
+
+test("every adopter's description field is longForm and a direct body item", () => {
+  const files = Object.keys(ADOPTERS).map(real);
+  assert.deepEqual(fieldPlacementProblems(files), []);
+  assert.deepEqual(fieldPlacementProblems([]), ["no files scanned"]);
+});
+
+const PR = "src/features/pulls/CreatePrDialog.tsx";
+
+/** `rel`'s text with `from` replaced by `to`, `from` occurring exactly once. */
+function edited(rel, from, to) {
+  const [, text] = real(rel);
+  assert.equal(
+    text.split(from).length,
+    2,
+    `${rel}: anchor not unique: ${from}`,
+  );
+  return [rel, text.replace(from, () => to)];
+}
+
+/** The problems with their `path:line: ` lead dropped. */
+const bare = (problems) => problems.map((p) => p.replace(/^[^:]+:\d+: /, ""));
+
+/** CreatePrDialog with its description field's `longForm` attribute, in any
+ *  of its spellings and wherever it sits in the opening tag that holds the
+ *  field's `expand={….editor}`, replaced in place by `to` (empty drops it). */
+function prLongForm(to) {
+  const [, text] = real(PR);
+  const masked = maskNonCode(text, true);
+  const anchors = [...masked.matchAll(/\bexpand=\{\w+\.editor\}/g)];
+  assert.equal(anchors.length, 1, `${PR}: anchor not unique: expand=`);
+  const open = openingTagAround(masked, anchors[0].index);
+  assert.notEqual(open, -1, `${PR}: the field tag isn't readable`);
+  // The tag's attributes at brace depth 0, as fieldPlacementProblems reads
+  // them, so a longForm inside a prop's value is never the one replaced.
+  let depth = 0;
+  let attrs = "";
+  for (let i = open; i < tagEnd(masked, open); i++) {
+    const c = masked[i];
+    if (c === "{") depth++;
+    else if (c === "}") depth--;
+    attrs += depth === 0 && c !== "}" ? c : " ";
+  }
+  const names = [...attrs.matchAll(/(?<=\s)longForm(?![\w$-])/g)];
+  assert.equal(names.length, 1, `${PR}: no single longForm in the field tag`);
+  const at = open + names[0].index;
+  const [spelled] = /^longForm(?:=\{(?:true|false)\})?/.exec(text.slice(at));
+  return [PR, `${text.slice(0, at)}${to}${text.slice(at + spelled.length)}`];
+}
+
+test("mutation: an expand field without longForm fails", () => {
+  const dropped = prLongForm("");
+  assert.deepEqual(bare(fieldPlacementProblems([dropped])), [
+    "the expand field doesn't carry longForm",
+  ]);
+  const off = prLongForm("longForm={false}");
+  assert.deepEqual(bare(fieldPlacementProblems([off])), [
+    "the expand field doesn't carry longForm",
+  ]);
+  const on = prLongForm("longForm={true}");
+  assert.deepEqual(fieldPlacementProblems([on]), []);
+  // A longForm inside another prop's value is not the field's.
+  const nested = prLongForm("hint={<X longForm />}");
+  assert.deepEqual(bare(fieldPlacementProblems([nested])), [
+    "the expand field doesn't carry longForm",
+  ]);
+});
+
+test("mutation: a description field wrapped in a div fails", () => {
+  const [, text] = real(PR);
+  const from = text.indexOf('<form.AppField name="body">');
+  const to = text.indexOf("</form.AppField>", from) + "</form.AppField>".length;
+  assert.ok(from > 0 && to > from);
+  const around = (open, close) => [
+    PR,
+    `${text.slice(0, from)}${open}${text.slice(from, to)}${close}${text.slice(to)}`,
+  ];
+  const wrapped = around("<div ref={attachTitle}>", "</div>");
+  assert.deepEqual(bare(fieldPlacementProblems([wrapped])), [
+    "the field sits inside <div>, not directly in the scroll body",
+  ]);
+  assert.deepEqual(bare(fieldPlacementProblems([around("<>", "</>")])), [
+    "the field sits inside <<>>, not directly in the scroll body",
+  ]);
+  // The field moved after the body closes.
+  const outside = edited(
+    PR,
+    '<form.AppField name="body">',
+    '</div><div><form.AppField name="body">',
+  );
+  assert.deepEqual(bare(fieldPlacementProblems([outside])), [
+    "the walk to the field met the scroll body closing before it",
+  ]);
+});
+
+test("mutation: a body class applied only under a condition fails", () => {
+  const scroll = edited(
+    PR,
+    'DIALOG_SCROLL,\n              "min-h-0',
+    'expand.expanded && DIALOG_SCROLL,\n              "min-h-0',
+  );
+  assert.deepEqual(bare(bodyClassProblems([scroll])), [
+    "the scroll body's scroller isn't applied unconditionally",
+  ]);
+  const ternary = edited(
+    PR,
+    '"min-h-0 flex-1 space-y-4",',
+    'expand.expanded ? "min-h-0 flex-1 space-y-4" : "",',
+  );
+  assert.deepEqual(bare(bodyClassProblems([ternary])), [
+    "the scroll body's space-y-4 isn't applied unconditionally",
+    "the scroll body's min-h-0 isn't applied unconditionally",
+    "the scroll body's flex-1 isn't applied unconditionally",
+  ]);
+  const literal = edited(
+    "src/features/projects/BoardAddDialogs.tsx",
+    '"min-h-0 flex-1 space-y-4 overflow-y-auto pr-1",',
+    '"min-h-0 flex-1 space-y-4 pr-1",\n              expand.expanded && "overflow-y-auto",',
+  );
+  assert.deepEqual(bare(bodyClassProblems([literal])), [
+    "the scroll body's scroller isn't applied unconditionally",
+  ]);
+});
+
+test("mutation: a bodyClass read under a condition fails", () => {
+  // CreatePrDialog's own binding name, so a valid rename keeps the fixture.
+  const n = new RegExp(`\\bconst\\s+(${IDENT})\\s*=\\s*${HOOK}\\(`).exec(
+    real(PR)[1],
+  )?.[1];
+  assert.equal(typeof n, "string");
+  for (const read of [
+    `${n}.expanded && ${n}.bodyClass,`,
+    `${n}.expanded ? ${n}.bodyClass : "",`,
+  ]) {
+    const found = bodyClassProblems([edited(PR, `${n}.bodyClass,`, read)]);
+    assert.deepEqual(bare(found), ["bodyClass isn't applied unconditionally"]);
+  }
 });
 
 test("mutation: a dialog without its bodyClass fails", () => {
