@@ -343,6 +343,37 @@ describe("prompt copy", () => {
       text: "What you've written will be lost.",
       confirm: "Discard comment",
     },
+    // Control: restore the `changes`-only arm of the ask body; this row
+    // fails at getByText(text).
+    {
+      prompt: {
+        kind: "summary",
+        body: "What you've written will be lost. Your pending comments stay in the review.",
+      } as DiscardPrompt,
+      title: "Discard this summary?",
+      text: "What you've written will be lost. Your pending comments stay in the review.",
+      confirm: "Discard summary",
+    },
+    {
+      prompt: { kind: "summary", body: "" } as DiscardPrompt,
+      title: "Discard this summary?",
+      text: "What you've written will be lost.",
+      confirm: "Discard summary",
+    },
+    // Control: drop the trim-empty fallback; these two rows fail at
+    // getByText(text).
+    {
+      prompt: { kind: "changes", body: "" } as DiscardPrompt,
+      title: "Discard your changes?",
+      text: "What you've changed here will be lost.",
+      confirm: "Discard changes",
+    },
+    {
+      prompt: { kind: "changes", body: "  \n " } as DiscardPrompt,
+      title: "Discard your changes?",
+      text: "What you've changed here will be lost.",
+      confirm: "Discard changes",
+    },
   ])("$prompt.kind", async ({ prompt, title, text, confirm }) => {
     const { user } = renderHost({ prompt });
     await openHost(user);

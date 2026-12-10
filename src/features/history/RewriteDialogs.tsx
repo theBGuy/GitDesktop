@@ -13,6 +13,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useDiscardGuard } from "@/components/use-discard-guard";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
 import { createAiClient } from "@/lib/ai/client";
 import {
@@ -55,6 +56,11 @@ const EMPTY_RANGE_COPY: Record<HiddenCause, string> = {
 /** Why Generate holds while the squash runs: the message it would revise has
  *  already been sent. */
 const SQUASH_PENDING_GENERATE_REASON = "Wait for the squash to finish";
+
+/** A discard asked while the squash runs: the run can't be stopped, and a
+ *  failed one reopens from a fresh seed. */
+const SQUASH_RUNNING_DISCARD_BODY =
+  "The squash is already running and will carry on. If it fails, this message won't come back.";
 
 /** Whether a failed rewrite left a rebase in progress (a timed-out or interrupted
  *  run, or a rollback that couldn't abort): the banner in Changes owns it then. A
@@ -238,6 +244,8 @@ export function SquashDialog({
   // reset unmount; the live steps cover a retarget in place.
   const dismissedRef = useRef(false);
   const liveSteps = useLatestRef(steps);
+  /** True only while the rewrite call itself is in flight. */
+  const runningRef = useRef(false);
   const onDialogOpenChange = (next: boolean) => {
     if (!next) dismissedRef.current = true;
     onOpenChange(next);
@@ -264,12 +272,19 @@ export function SquashDialog({
         return;
       const startedFor = steps;
       try {
-        await rewrite.mutateAsync({
-          base,
-          steps: steps.map((s) =>
-            s.hashes.length > 1 ? { ...s, message: value.message.trim() } : s,
-          ),
-        });
+        // Spans the rewrite call alone: the failure arm's op-state read comes
+        // after the run, when a discard no longer leaves it carrying on.
+        runningRef.current = true;
+        try {
+          await rewrite.mutateAsync({
+            base,
+            steps: steps.map((s) =>
+              s.hashes.length > 1 ? { ...s, message: value.message.trim() } : s,
+            ),
+          });
+        } finally {
+          runningRef.current = false;
+        }
         toast.success(`Squashed ${count} commits into one`);
         if (!dismissedRef.current && liveSteps.current === startedFor)
           onOpenChange(false);
@@ -293,6 +308,18 @@ export function SquashDialog({
     },
   });
 
+  // Generated text counts once it differs from the seed; a confirmed discard
+  // stops a running generation before the close.
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () => form.state.values.message.trim() !== defaultMessage.trim(),
+    prompt: { kind: "draft" },
+    sendingBody: () =>
+      runningRef.current ? SQUASH_RUNNING_DISCARD_BODY : null,
+    onOpenChange: onDialogOpenChange,
+    onDiscard: () => ai.cancel(),
+  });
+
   // The generate chord writes the squashed message while this dialog is open.
   // Mounted on DialogContent so it also covers the X close button (a form
   // SIBLING inside the Popup). It is swallowed here whenever it may fire (the
@@ -308,7 +335,7 @@ export function SquashDialog({
   });
 
   return (
-    <Dialog open={open} onOpenChange={onDialogOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       {/* The Root renders no element, so this sits in the host's own DOM, not
           the popup's portal: it tells the generator a tab hide from a close. */}
       <span hidden ref={ai.hostRef} />
@@ -335,6 +362,7 @@ export function SquashDialog({
               <field.TextareaField
                 label="Commit message"
                 rows={6}
+                readOnly={isSubmitting}
                 className="max-h-60 min-h-24 resize-y font-mono"
               />
             )}
@@ -382,7 +410,7 @@ export function SquashDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onDialogOpenChange(false)}
+              onClick={() => guard.requestClose()}
             >
               Cancel
             </Button>

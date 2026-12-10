@@ -93,12 +93,16 @@ export function TextareaField({
   placeholder,
   rows,
   disabled,
+  readOnly,
   className,
 }: {
   label?: ReactNode;
   placeholder?: string;
   rows?: number;
   disabled?: boolean;
+  /** Freezes the value but keeps the textarea focusable — for a hold that can
+   *  start while it has focus, where `disabled` would drop focus to the body. */
+  readOnly?: boolean;
   className?: string;
 }) {
   const field = useFieldContext<string>();
@@ -111,6 +115,7 @@ export function TextareaField({
         placeholder={placeholder}
         rows={rows}
         disabled={disabled}
+        readOnly={readOnly}
         className={className}
         value={field.state.value}
         onChange={(e) => field.handleChange(e.target.value)}

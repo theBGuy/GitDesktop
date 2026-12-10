@@ -817,7 +817,7 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
-      "Ask before discarding a draft — many create and edit dialogs and comment boxes confirm before a close drops text you've written, and Keep editing returns to it",
+      "Ask before discarding a draft — many create and edit dialogs, comment and reply boxes, review summaries and edited merge or squash messages confirm before a close drops text you've written, and Keep editing returns to it",
   },
   {
     group: "Keyboard & Markdown",

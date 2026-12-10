@@ -12,11 +12,13 @@ import { useLatestRef } from "@/lib/use-latest-ref";
 
 type ConfirmStoreState = ReturnType<typeof useConfirm.getState>;
 
-/** Which prompt a discarding close asks. `changes` names what is lost in the
- *  caller's own words. */
+/** Which prompt a discarding close asks. `changes` and `summary` name what is
+ *  lost in the caller's own words; a body that is empty after trimming shows the
+ *  kind's own sentence instead, so no prompt renders an empty description. */
 export type DiscardPrompt =
   | { kind: "draft" }
   | { kind: "changes"; body: string }
+  | { kind: "summary"; body: string }
   | { kind: "comment" };
 
 /** A create's `sendingBody` while its own send runs, which a close can't stop;
@@ -28,6 +30,8 @@ export const CREATING_DISCARD_BODY =
  *  text and a keyed Edit draft can come back. */
 export const SAVING_DISCARD_BODY =
   "Your changes are already being saved and will be saved anyway.";
+/** The summary prompt's body, shared with callers that extend that prompt. */
+export const SUMMARY_DISCARD_BODY = "What you've written will be lost.";
 
 /** Read at close time from live form state; never a render-time snapshot. */
 export interface DiscardGuardOptions {
@@ -69,8 +73,13 @@ const COPY = {
   },
   changes: {
     title: "Discard your changes?",
-    body: "",
+    body: "What you've changed here will be lost.",
     confirmLabel: "Discard changes",
+  },
+  summary: {
+    title: "Discard this summary?",
+    body: SUMMARY_DISCARD_BODY,
+    confirmLabel: "Discard summary",
   },
   comment: {
     title: "Discard this comment?",
@@ -243,6 +252,8 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
     const { prompt, sendingBody } = latest.current;
     const copy = COPY[prompt.kind];
     const sending = sendingBody?.() ?? null;
+    const own =
+      "body" in prompt && prompt.body.trim() !== "" ? prompt.body : null;
     const asked = session.current;
     const focused = document.activeElement;
     const returnTo =
@@ -251,7 +262,7 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
         : null;
     const answer = useConfirm.getState().ask({
       title: copy.title,
-      body: sending ?? (prompt.kind === "changes" ? prompt.body : copy.body),
+      body: sending ?? own ?? copy.body,
       confirmLabel: copy.confirmLabel,
       confirmVariant: "destructive",
       cancelLabel: "Keep editing",

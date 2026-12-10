@@ -76,6 +76,9 @@ type NavRow =
 
 const GROUP_ROW_KEY = "other-repos-header";
 
+/** One object per editor open. */
+type EditorSession = { target: TaskDef | "new" };
+
 /** DOM key per row. The two task kinds are prefixed apart: the same task id can
  *  never appear in both buckets, but a shared key space across row TYPES is the
  *  collision React resolves by keeping the first row's DOM alive. */
@@ -105,9 +108,19 @@ export function TasksPanel() {
 
   // One object per open: a settling write compares sessions by identity, so
   // even two back-to-back "New task" sessions never match each other.
-  const [session, setSession] = useState<{ target: TaskDef | "new" } | null>(
-    null,
+  const [session, setSession] = useState<EditorSession | null>(null);
+  // Sessions whose save call is awaiting: state for what renders, the ref for
+  // the dialog's ask-time read and the second-press refusal. Keyed by session,
+  // so a reopen never reads an earlier open's save as its own.
+  const [saving, setSaving] = useState<ReadonlySet<EditorSession>>(
+    () => new Set(),
   );
+  const savingRef = useRef<Set<EditorSession>>(new Set());
+  const markSaving = (s: EditorSession, on: boolean) => {
+    if (on) savingRef.current.add(s);
+    else savingRef.current.delete(s);
+    setSaving(new Set(savingRef.current));
+  };
   const editing = session?.target ?? null;
   const openEditor = (target: TaskDef | "new") => setSession({ target });
   const [activeIndex, setActiveIndex] = useState(-1);
@@ -140,14 +153,18 @@ export function TasksPanel() {
 
   async function saveTask(task: TaskDef) {
     const submitted = session;
-    const isNew = submitted?.target === "new";
+    if (submitted === null || savingRef.current.has(submitted)) return;
+    const isNew = submitted.target === "new";
     const mutation = isNew ? addTask : updateTask;
+    markSaving(submitted, true);
     try {
       await mutation.mutateAsync(task);
     } catch (e) {
+      markSaving(submitted, false);
       toastError(e);
       return;
     }
+    markSaving(submitted, false);
     closeEditorIf(submitted);
     toast.success(isNew ? `Added "${task.name}"` : `Saved "${task.name}"`);
   }
@@ -467,6 +484,16 @@ export function TasksPanel() {
         onSave={(task) => void saveTask(task)}
         onDelete={deleteTask}
         focusRoot={rootRef}
+        savePending={session !== null && saving.has(session)}
+        isSavePending={() => session !== null && savingRef.current.has(session)}
+        otherSavePending={
+          editing !== null &&
+          editing !== "new" &&
+          [...saving].some(
+            (s) =>
+              s !== session && s.target !== "new" && s.target.id === editing.id,
+          )
+        }
         // This task's own delete only: the one mutation serves every row.
         deletePending={
           removeTask.isPending &&
