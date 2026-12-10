@@ -890,12 +890,15 @@ chords).
   scrollbar press, a press that only scrolled); a press that moved the
   selection is a caret act whenever it is read (a shrink mid-press or its
   release), and one that moved neither keeps the act before it. A value set
-  under the press (a generated draft) is no evidence of it. Other pointers'
+  under the press (a generated draft) is no evidence of it: the commit that
+  sets it re-bases the press, so only later moves count. Other pointers'
   releases are ignored; the press ends at its own release (its scroll read
-  then, a selection move still counted a task later, after the browser's own
-  selection change), at its cancel (a view act: the browser took the gesture
-  over), or at a later key other than a bare modifier, an edit, a wheel or a
-  press. It measures the line once per shrink.
+  then and never after, since a layout clamp in the gap is no thumb drag; a
+  selection move after it, such as the browser's own selection change a task
+  later, still counts, whether a shrink in that gap or the task reads it), at
+  its cancel (a view act: the browser took the gesture over), or at a later
+  key other than a bare modifier, an edit, a wheel or a press. It measures the
+  line once per shrink.
 
 **Layout gotchas.** `DialogContent` is a grid — truncating flex content needs
 `min-w-0` on the grid item; cap tall dialogs at `max-h-[85vh]`. A Dialog/Sheet

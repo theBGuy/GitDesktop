@@ -542,6 +542,8 @@ export function MarkdownEditor({
     });
     return () => cancelAnimationFrame(frame);
   }, [expandedNow]);
+  // The caret keeper's hook for a value set from outside, live while it runs.
+  const keeperValueSet = useRef<(() => void) | null>(null);
   // Fitting, the box loses height under a focused caret when a sibling grows,
   // and Chromium leaves the caret line hidden until the next key. A drop keeps
   // the line in view only when the user's last act in the box was a caret one
@@ -566,12 +568,12 @@ export function MarkdownEditor({
     // intent from before it. Its release is read on the window, since a mouse
     // press takes no implicit capture. Chromium applies a release's own
     // selection change (a click collapsing a range) after the event, so the
-    // release judges the press then and a selection move a task later still
-    // counts; the scroll is read only at the release, since a layout clamp in
-    // that gap is no thumb drag. Its cancel means the browser took the gesture
-    // over (a pan), a view act. Another pointer's release is ignored; a later
-    // key other than a bare modifier, an edit, a wheel or a press ends it too,
-    // so a missed release never overrules it.
+    // release judges the press then, and after it only a selection move counts
+    // (read by a drop in that gap or a task later), never the scroll: a layout
+    // clamp in the gap is no thumb drag. Its cancel means the browser took the
+    // gesture over (a pan), a view act. Another pointer's release is ignored; a
+    // later key other than a bare modifier, an edit, a wheel or a press ends it
+    // too, so a missed release never overrules it.
     const snapshot = () => ({
       top: el.scrollTop,
       start: el.selectionStart,
@@ -580,7 +582,11 @@ export function MarkdownEditor({
       value: el.value,
     });
     let press:
-      | (ReturnType<typeof snapshot> & { before: Intent; pointerId: number })
+      | (ReturnType<typeof snapshot> & {
+          before: Intent;
+          pointerId: number;
+          released: boolean;
+        })
       | null = null;
     let settle: ReturnType<typeof setTimeout> | undefined;
     const endPress = () => {
@@ -607,23 +613,26 @@ export function MarkdownEditor({
       el.selectionStart !== p.start ||
       el.selectionEnd !== p.end ||
       el.selectionDirection !== p.direction;
+    // A value set while pressed (a generated draft landing) moves the selection
+    // with no input event, so it is no evidence of the press: the verdict so
+    // far stands and later moves are judged from the new state. The commit
+    // that sets it re-bases the press (`keeperValueSet`); a read re-bases any
+    // the commit missed.
+    const rebase = () => {
+      if (press) press = { ...press, ...snapshot(), before: intent };
+    };
     const reclassify = () => {
       if (!press) return;
-      // A value set while pressed (a generated draft landing) moves the
-      // selection with no input event, so it is no evidence of the press: the
-      // verdict so far stands and later moves are judged from the new state.
-      if (el.value !== press.value)
-        press = { ...press, ...snapshot(), before: intent };
+      if (el.value !== press.value) rebase();
       if (selectionMoved(press)) {
         intent = "caret";
         return;
       }
-      intent = el.scrollTop !== press.top ? "view" : press.before;
+      if (!press.released)
+        intent = el.scrollTop !== press.top ? "view" : press.before;
     };
-    // A value set in the gap moved the selection itself, so it proves nothing.
     const settleRelease = () => {
-      if (press && el.value === press.value && selectionMoved(press))
-        intent = "caret";
+      reclassify();
       endPress();
     };
     function onRelease(e: PointerEvent) {
@@ -634,6 +643,7 @@ export function MarkdownEditor({
         return;
       }
       reclassify();
+      press.released = true;
       clearTimeout(settle);
       settle = setTimeout(settleRelease, 0);
     }
@@ -654,7 +664,12 @@ export function MarkdownEditor({
       }
       // Every read of an open press judges it first, so until then the
       // intent holds the act before it.
-      press = { ...snapshot(), before: intent, pointerId: e.pointerId };
+      press = {
+        ...snapshot(),
+        before: intent,
+        pointerId: e.pointerId,
+        released: false,
+      };
       window.addEventListener("pointerup", onRelease, true);
       window.addEventListener("pointercancel", onRelease, true);
     };
@@ -686,7 +701,11 @@ export function MarkdownEditor({
     el.addEventListener("pointerdown", onPress);
     el.addEventListener("wheel", onWheel, { passive: true });
     observer.observe(el);
+    keeperValueSet.current = () => {
+      if (press && el.value !== press.value) rebase();
+    };
     return () => {
+      keeperValueSet.current = null;
       observer.disconnect();
       endPress();
       el.removeEventListener("keydown", onKey);
@@ -803,6 +822,12 @@ export function MarkdownEditor({
       ta.focus({ preventScroll: true });
       ta.setSelectionRange(pending[0], pending[1]);
     }
+  }, [value]);
+  // After the restore above, so a re-based press starts from the restored
+  // selection. A user edit ends the press at its input event, before this runs.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `value` is the trigger — the keeper re-bases once the controlled update has landed.
+  useLayoutEffect(() => {
+    keeperValueSet.current?.();
   }, [value]);
 
   function runAction(action: FormatAction) {

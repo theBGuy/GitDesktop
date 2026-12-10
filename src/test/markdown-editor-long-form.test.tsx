@@ -668,6 +668,38 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
     expect(writes).toEqual([320]);
   });
 
+  it("reads no scroll from a drop in the gap after the release", () => {
+    const { box, writes, resize, type, press, scrolled, release } = setup(true);
+    box.focus();
+    type();
+    press(10, 10);
+    release("pointerup", box, 1, false);
+    // The box shrinks before the verdict, and the layout clamps its scroll.
+    scrolled(150);
+    resize(200);
+    // 400-420 shows from 220 in a 200px view, then from 320 in a 100px one.
+    expect(writes).toEqual([220]);
+    vi.runOnlyPendingTimers();
+    resize(100);
+    expect(writes).toEqual([220, 320]);
+  });
+
+  it("judges a drag made after a value set under the press, with no read between", () => {
+    const { box, writes, resize, wheel, press, release, draft } = setup(
+      true,
+      400,
+      "abcdef",
+    );
+    box.focus();
+    wheel();
+    press(10, 10);
+    draft("a generated draft");
+    box.setSelectionRange(2, 2);
+    release();
+    resize(100);
+    expect(writes).toEqual([320]);
+  });
+
   it("lets a later caret act overrule a press whose release went unseen", () => {
     const { box, writes, resize, press, scrolled, key } = setup(true);
     box.focus();
