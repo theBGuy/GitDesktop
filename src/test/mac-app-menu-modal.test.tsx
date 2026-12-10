@@ -101,6 +101,16 @@ function blurToBody() {
   });
 }
 
+/** The dialog takes focus a frame after it opens. An action fired sooner
+ *  arrives while the body still has focus, the placement the blurred pass is
+ *  for. */
+async function dialogHoldsFocus() {
+  const dialog = screen.getByRole("dialog");
+  await waitFor(() =>
+    expect(dialog.contains(document.activeElement)).toBe(true),
+  );
+}
+
 describe("macOS menu actions under a modal", () => {
   it("M8 a menu action runs with no dialog open", async () => {
     const openSettings = await mount(false);
@@ -110,8 +120,10 @@ describe("macOS menu actions under a modal", () => {
 
   it("M8 a menu action runs nothing under an open dialog, body focus included", async () => {
     const openSettings = await mount(true);
+    await dialogHoldsFocus();
     fire("app-menu-action", "open-settings");
     blurToBody();
+    expect(document.activeElement).toBe(document.body);
     fire("app-menu-action", "open-settings");
     expect(openSettings).not.toHaveBeenCalled();
   });
@@ -124,8 +136,10 @@ describe("macOS menu actions under a modal", () => {
 
   it("M8b Open Recent opens nothing under an open dialog", async () => {
     await mount(true);
+    await dialogHoldsFocus();
     fire("app-menu-open-recent", "C:/repos/alpha");
     blurToBody();
+    expect(document.activeElement).toBe(document.body);
     fire("app-menu-open-recent", "C:/repos/alpha");
     expect(openByPath).not.toHaveBeenCalled();
   });

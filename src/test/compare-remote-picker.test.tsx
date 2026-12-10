@@ -474,12 +474,15 @@ describe("Compare main arm swap keeps focus off the body", () => {
     const user = userEvent.setup();
     renderPanel();
     await openPicker(user);
+    // Focus must leave the trigger first, or its return proves nothing.
+    await waitFor(() => expect(filterInput()).toHaveFocus());
     const shell = trigger().closest('[tabindex="-1"]');
     await user.keyboard("{Escape}");
     await waitFor(() => expect(findPopup()).toBeUndefined());
     await waitFor(() => expect(document.activeElement).toBe(trigger()));
     expect(document.activeElement).not.toBe(shell);
     const list = await openPicker(user);
+    await waitFor(() => expect(filterInput()).toHaveFocus());
     await user.click(
       within(within(list).getByRole("group", { name: "Local" })).getByRole(
         "option",

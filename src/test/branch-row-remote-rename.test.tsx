@@ -413,7 +413,10 @@ const rowButton = (name: string) =>
 
 async function openRowMenu(user: User, name: string) {
   await user.pointer({ keys: "[MouseRight]", target: await rowButton(name) });
-  return screen.findByRole("menu");
+  const menu = await screen.findByRole("menu");
+  // The menu takes focus a frame after it opens; a key sent sooner misses it.
+  await waitFor(() => expect(menu.contains(document.activeElement)).toBe(true));
+  return menu;
 }
 
 /** The row's spinner, by its label; null when the row paints none. */

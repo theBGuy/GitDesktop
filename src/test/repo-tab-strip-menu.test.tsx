@@ -255,6 +255,13 @@ const tabCount = (n: number) => {
   h.tabs = many(n);
 };
 const menuItem = (name: string) => screen.findByRole("menuitem", { name });
+/** The menu holding `row` takes focus a frame after it opens; keys wait. */
+const menuHoldsFocus = (row: HTMLElement) =>
+  waitFor(() =>
+    expect(row.closest('[role="menu"]')?.contains(document.activeElement)).toBe(
+      true,
+    ),
+  );
 const repoTabOpened = () =>
   vi
     .mocked(track)
@@ -726,7 +733,9 @@ describe("the row menu (AC-S13)", () => {
       item(A.identity).focus();
       fireEvent.contextMenu(item(A.identity));
     });
-    expect(await menuItem(MOVE_LEFT_FIRST)).toBeInTheDocument();
+    const moveLeft = await menuItem(MOVE_LEFT_FIRST);
+    expect(moveLeft).toBeInTheDocument();
+    await menuHoldsFocus(moveLeft);
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     await settleFocus();
@@ -1132,7 +1141,7 @@ describe("a row menu reopened inside the last one's exit (D11)", () => {
     renderStrip();
     act(() => item(B.identity).focus());
     fireEvent.contextMenu(item(A.identity));
-    await menuItem(CLOSE_TAB);
+    await menuHoldsFocus(await menuItem(CLOSE_TAB));
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     await settleFocus();
@@ -1149,7 +1158,9 @@ describe("a row menu reopened inside the last one's exit (D11)", () => {
       fireEvent.click(close);
       fireEvent.contextMenu(item(A.identity));
     });
-    expect(await menuItem(MOVE_LEFT_FIRST)).toBeInTheDocument();
+    const moveLeft = await menuItem(MOVE_LEFT_FIRST);
+    expect(moveLeft).toBeInTheDocument();
+    await menuHoldsFocus(moveLeft);
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     await settleFocus();
@@ -1185,7 +1196,9 @@ describe("a row menu reopened inside the last one's exit (D11)", () => {
       fireEvent.click(close);
       fireEvent.contextMenu(item(A.identity));
     });
-    expect(await menuItem(MOVE_LEFT_FIRST)).toBeInTheDocument();
+    const moveLeft = await menuItem(MOVE_LEFT_FIRST);
+    expect(moveLeft).toBeInTheDocument();
+    await menuHoldsFocus(moveLeft);
     // Shift+Tab closes a menu with Base UI's focus-out reason.
     await user.keyboard("{Shift>}{Tab}{/Shift}");
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());

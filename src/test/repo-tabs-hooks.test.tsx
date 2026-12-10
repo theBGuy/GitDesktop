@@ -320,7 +320,7 @@ describe("useCurrentTab and useCurrentTabSettled", () => {
     h.identity.mockImplementation((p) =>
       p === WT ? first.promise : p === WT2 ? second.promise : never(),
     );
-    const { view } = await setup();
+    const { view, client } = await setup();
     await open(DEMO.path);
     expect(view.result.current).toEqual({ tab: DEMO, settled: true });
     await open(WT);
@@ -328,7 +328,13 @@ describe("useCurrentTab and useCurrentTabSettled", () => {
     await open(WT2);
     expect(view.result.current).toEqual({ tab: null, settled: false });
     // A late answer for the checkout left behind never answers for this one.
+    // It lands in that checkout's read; a hook still subscribed to it would
+    // hear it on react-query's next timer-turn notify, so let one pass.
     await act(async () => first.resolve(DEMO.identity));
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+    expect(client.getQueryData(repoIdentityQueryOptions(WT).queryKey)).toBe(
+      DEMO.identity,
+    );
     expect(view.result.current).toEqual({ tab: null, settled: false });
     await act(async () => second.resolve(OTHER.identity));
     await waitFor(() =>

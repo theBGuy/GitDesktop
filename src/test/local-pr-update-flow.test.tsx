@@ -1534,6 +1534,10 @@ describe("LocalPrView: the merge dialog", () => {
     renderView();
     const dialog = await openDialog(user);
     expect(within(dialog).getByText("Merge local pull request?")).toBeVisible();
+    // The dialog takes focus a frame after it opens and keeps it once settled.
+    await waitFor(() =>
+      expect(dialog).toContainElement(document.activeElement as HTMLElement),
+    );
     await settle();
     expect(dialog).toContainElement(document.activeElement as HTMLElement);
     expect(gitMergeLocalPr).not.toHaveBeenCalled();
