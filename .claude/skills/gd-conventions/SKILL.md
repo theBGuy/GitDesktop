@@ -2851,9 +2851,9 @@ block (`src/test/help-guide-markdown.test.tsx` fails on one).
   a pattern ending in `$` right after the name matches nothing, because the CR
   sits before the line end; `[[:space:]]` is what carries the multi-line case,
   since it matches the CR too. The `<` takes a generic component such as
-  `<DiffView<AnchorRowData>`. A class such as `[^A-Za-z]` in its place also
-  takes a dotted name such as `<form.Subscribe` for `<form>`. Run a known
-  member as the control.
+  `<DiffView<AnchorRowData>`. With `[^A-Za-z]` as the bracket class, as in
+  `<form([^A-Za-z]|$)`, the pattern also takes a dotted name such as
+  `<form.Subscribe` for `<form>`. Run a known member as the control.
 - **Conventions-sync:** a change that builds a reusable primitive adds its line
   to THIS file in the same change (the docs-sync rule, applied to idioms). A
   change to a hard rule also updates every file that states that rule, wherever
