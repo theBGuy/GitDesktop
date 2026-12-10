@@ -30,6 +30,8 @@ export const CREATING_DISCARD_BODY =
  *  text and a keyed Edit draft can come back. */
 export const SAVING_DISCARD_BODY =
   "Your changes are already being saved and will be saved anyway.";
+/** The summary prompt's body, shared with callers that extend that prompt. */
+export const SUMMARY_DISCARD_BODY = "What you've written will be lost.";
 
 /** Read at close time from live form state; never a render-time snapshot. */
 export interface DiscardGuardOptions {
@@ -76,7 +78,7 @@ const COPY = {
   },
   summary: {
     title: "Discard this summary?",
-    body: "What you've written will be lost.",
+    body: SUMMARY_DISCARD_BODY,
     confirmLabel: "Discard summary",
   },
   comment: {

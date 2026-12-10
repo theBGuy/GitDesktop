@@ -959,6 +959,28 @@ describe("B4/B11: its own delete", () => {
     );
   });
 
+  // Control: key Save's hold on `savePending` and drop `textHeld` from
+  // `save()`; first failure: update was called.
+  it("Save holds while it runs and is live again after it fails", async () => {
+    const user = userEvent.setup();
+    const remove = deferred<void>();
+    q.remove.mockReturnValue(remove.promise);
+    q.update.mockResolvedValue(undefined);
+    mountPanel();
+    await openEditInPanel(user, INLINE);
+    await pressDelete(user);
+    await user.click(button("Save"));
+    expect(q.update).not.toHaveBeenCalled();
+    expect(button("Save")).toHaveAccessibleDescription("Applying this change…");
+
+    await act(async () => remove.reject(new Error("locked")));
+    expect(button("Save")).not.toHaveAccessibleDescription(
+      "Applying this change…",
+    );
+    await user.click(button("Save"));
+    await waitFor(() => expect(q.update).toHaveBeenCalledTimes(1));
+  });
+
   // Control: make isDirty return true while the task is deleting; first
   // failure: the dialog is still open.
   it("a clean close during it closes at once", async () => {

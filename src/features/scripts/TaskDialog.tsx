@@ -621,7 +621,7 @@ export function TaskDialog({
   }
 
   function save() {
-    if (!canSave) return;
+    if (!canSave || textHeld) return;
     const source: TaskSource =
       sourceKind === "file"
         ? { kind: "file", path: path.trim() }
@@ -1203,10 +1203,10 @@ export function TaskDialog({
               if (task === null) return;
               save();
             }}
-            // Held focusable while its own save runs, so focus and Escape stay
-            // live; the host also refuses a second save of this open.
-            disabled={!canSave || savePending}
-            reason={savePending ? ACT_PENDING_REASON : null}
+            // Held focusable while its own save or Delete runs, so focus and
+            // Escape stay live; a save during the Delete could land on a gone task.
+            disabled={!canSave || textHeld}
+            reason={textHeld ? ACT_PENDING_REASON : null}
           >
             {shownEditing ? "Save" : "Create task"}
           </DisabledReasonButton>

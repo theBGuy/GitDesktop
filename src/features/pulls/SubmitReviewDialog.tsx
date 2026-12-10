@@ -13,7 +13,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Radio, RadioGroup } from "@/components/ui/radio-group";
-import { useDiscardGuard } from "@/components/use-discard-guard";
+import {
+  SUMMARY_DISCARD_BODY,
+  useDiscardGuard,
+} from "@/components/use-discard-guard";
 import { presentError, reviewMayHavePosted } from "@/lib/error-summary";
 import type { ReviewVerdict } from "@/lib/git/api";
 import { useForgeGhHost } from "@/lib/git/host";
@@ -82,8 +85,7 @@ function VerdictOption({
 
 /** The discard prompt's body while pending comments exist: a discard drops only
  *  the summary. With none, the hook's own one-sentence body is the whole truth. */
-const DISCARD_WITH_DRAFTS_BODY =
-  "What you've written will be lost. Your pending comments stay in the review.";
+const DISCARD_WITH_DRAFTS_BODY = `${SUMMARY_DISCARD_BODY} Your pending comments stay in the review.`;
 
 /** Cancels the prompt `asked` holds, only while it is still the open one: once
  *  answered, the store's live request belongs to whoever asked next. */
