@@ -803,14 +803,25 @@ fn left_at(kept: &Path) -> Option<String> {
 }
 
 /// After a deletion of the embedded repository, a repository at the module dir for `name`,
-/// the trusted name, which git reuses for it, is reported, never touched. `None` when there
-/// is none; otherwise the reason.
+/// the trusted name, which git reuses for it, is reported; this report never touches the dir.
+/// `None` when there is none: git reads no repository without a `HEAD` that passes its check
+/// (setup.c 2.56.1 :350-400, checked first at :423). Can't tell where git may still read one:
+/// a valid `HEAD` in a dir the stricter [`is_git_dir`] refuses (a `commondir`, or a `refs`
+/// that is a file, which git reads only where it drops X_OK or the file is executable,
+/// :443-445), a special-file `HEAD` the app never reads, a failed read (the removal already
+/// ran), or `extensions.submodulePathConfig` (git may keep the repository at a configured path).
 async fn stored_under_name(repo_path: &str, name: &str) -> Option<String> {
+    if !matches!(submodule_path_config(repo_path).await, Ok(false)) {
+        return Some(UNKNOWN_MODULE_DATA.to_string());
+    }
     match module_data_dir(repo_path, name).await {
-        Ok(Some(dir)) => match is_git_dir(&dir) {
-            Ok(false) => None,
-            Ok(true) => Some(stored_at(&dir)),
-            Err(_) => Some(UNKNOWN_MODULE_DATA.to_string()),
+        Ok(Some(dir)) => match head_kind(&dir) {
+            Ok(Head::Absent | Head::Invalid) => None,
+            Ok(Head::Valid) => match holds_parts(&dir) {
+                Ok(true) => Some(stored_at(&dir)),
+                Ok(false) | Err(_) => Some(UNKNOWN_MODULE_DATA.to_string()),
+            },
+            Ok(Head::Special) | Err(_) => Some(UNKNOWN_MODULE_DATA.to_string()),
         },
         _ => Some(UNKNOWN_MODULE_DATA.to_string()),
     }
@@ -984,15 +995,53 @@ fn linked_worktrees(git_dir: &Path) -> std::io::Result<bool> {
 /// be directories, links followed, where git checks `access(X_OK)`: deliberately stricter
 /// than git for Windows, which drops X_OK (compat/mingw.c `mingw_access`, 2.51.1 :1090-1099)
 /// and so takes a file, while on unix a directory git can't search still passes. Not
-/// mirrored: `commondir` and `GIT_OBJECT_DIRECTORY`, which module dirs never carry, so such
-/// a dir reads as not one. Ok(false) when something is absent or `HEAD` is another kind of
-/// file; Err when a lookup or read fails otherwise.
+/// mirrored: `commondir` and `GIT_OBJECT_DIRECTORY`, so such a dir reads as not one
+/// ([`stored_under_name`] reports one holding a valid `HEAD` as can't tell). Ok(false) when
+/// something is absent or `HEAD` is another kind of file; Err when a lookup or read fails
+/// otherwise.
 fn is_git_dir(dir: &Path) -> std::io::Result<bool> {
+    if !matches!(head_kind(dir)?, Head::Valid) {
+        return Ok(false);
+    }
+    holds_parts(dir)
+}
+
+/// Whether `dir` holds `objects` and `refs` as [`is_git_dir`] requires: both directories,
+/// links followed. Ok(false) when either is absent or another kind; Err when a lookup fails
+/// otherwise.
+fn holds_parts(dir: &Path) -> std::io::Result<bool> {
+    for part in ["objects", "refs"] {
+        match std::fs::metadata(dir.join(part)) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(e) if absent(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// A dir's `HEAD` as git's `validate_headref` reads it (setup.c 2.56.1 :350-400).
+enum Head {
+    /// Nothing there: git's `lstat` fails.
+    Absent,
+    /// The ref link or ref file [`is_git_dir`] describes.
+    Valid,
+    /// Git reads no ref there: a link outside `refs/`, a file holding anything else, or a
+    /// directory, which git can't open and read.
+    Invalid,
+    /// A FIFO, socket or device: git opens and reads it, the app never does (an open can
+    /// block), so its answer is unknown.
+    Special,
+}
+
+/// The [`Head`] of `dir`; Err when a lookup or read fails other than as absent.
+fn head_kind(dir: &Path) -> std::io::Result<Head> {
     use std::io::Read;
     let head = dir.join("HEAD");
     let meta = match std::fs::symlink_metadata(&head) {
         Ok(meta) => meta,
-        Err(e) if absent(&e) => return Ok(false),
+        Err(e) if absent(&e) => return Ok(Head::Absent),
         Err(e) => return Err(e),
     };
     let valid = if meta.file_type().is_symlink() {
@@ -1021,21 +1070,12 @@ fn is_git_dir(dir: &Path) -> std::io::Result<bool> {
             || text
                 .get(..40)
                 .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-    } else {
+    } else if meta.is_dir() {
         false
+    } else {
+        return Ok(Head::Special);
     };
-    if !valid {
-        return Ok(false);
-    }
-    for part in ["objects", "refs"] {
-        match std::fs::metadata(dir.join(part)) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Ok(false),
-            Err(e) if absent(&e) => return Ok(false),
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
+    Ok(if valid { Head::Valid } else { Head::Invalid })
 }
 
 /// A remove refused because git couldn't read the submodule: nothing was mutated, and
@@ -1215,8 +1255,9 @@ fn taken(name: &str) -> String {
 
 /// Whether the parent keeps submodule repositories at configured paths
 /// (`extensions.submodulePathConfig`), which git reads from the repository's own config
-/// only. Remove then neither moves a repository into, nor deletes, the module dir for a
-/// name, which isn't where git keeps it. A value git can't read as a boolean is git's error.
+/// only. Remove then neither moves a repository into, nor deletes, nor reports on, the module
+/// dir for a name, which may not be where git keeps it (the configured path, which may still
+/// be `modules/<name>`). A value git can't read as a boolean is git's error.
 async fn submodule_path_config(repo_path: &str) -> AppResult<bool> {
     let args = [
         "config",
@@ -4476,6 +4517,51 @@ mod tests {
         );
     }
 
+    /// A module dir for the name holding only `HEAD` and a `commondir` is a repository to git
+    /// but not to `is_git_dir`; the `HEAD` gate keeps the data from counting as deleted.
+    /// NC: `Ok(false) => None` → "not counted as deleted".
+    #[tokio::test]
+    async fn remove_deleting_an_embedded_repository_cant_tell_with_a_commondir_cache() {
+        let path = ".github/dep";
+        let (dir, host, folder, _local, dep) =
+            embedded_with("rm-embedded-commondir", path, Prep::Plain).await;
+        let common = dir.path().join("common.git");
+        bare_clone_at(&dep, &common).await;
+        let common_text = common.to_string_lossy().replace('\\', "/");
+        let stored = modules_of(&host).await.join(path);
+        std::fs::create_dir_all(&stored).unwrap();
+        std::fs::write(stored.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(stored.join("commondir"), format!("{common_text}\n")).unwrap();
+        assert!(
+            !is_git_dir(&stored).unwrap(),
+            "premise: not one to is_git_dir"
+        );
+        let stored_s = stored.to_string_lossy().into_owned();
+        let probe = ["--git-dir", &stored_s, "rev-parse", "--git-dir"];
+        let read = run_git_raw(None, &probe, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(read.code, 0, "premise: git reads one: {}", read.stderr);
+        let dep_head = head_of(&dep).await;
+
+        let state = AppState::default();
+        let outcome =
+            git_submodule_remove_core(&state, host.clone(), path.into(), true, true, true)
+                .await
+                .unwrap();
+        assert!(!outcome.module_data_deleted, "not counted as deleted");
+        assert_eq!(outcome.module_data_error.as_deref(), Some(CANT_TELL));
+        assert!(!folder.join(".git").exists(), "embedded .git gone");
+        let head = std::fs::read_to_string(stored.join("HEAD")).unwrap();
+        assert_eq!(head, "ref: refs/heads/main\n", "HEAD untouched");
+        let named = std::fs::read_to_string(stored.join("commondir")).unwrap();
+        assert_eq!(named, format!("{common_text}\n"), "commondir untouched");
+        assert!(
+            holds_commit(&common, &dep_head).await,
+            "common dir holds its commit"
+        );
+    }
+
     /// With no name to trust while one could apply, a deletion of the embedded repository
     /// can't read the module dir git may reuse, so the data isn't counted as deleted: (a) a
     /// section whose name isn't UTF-8, (b) a second section naming the same path, (c) no
@@ -4688,6 +4774,102 @@ mod tests {
         assert!(!submodule_path_config(&repo).await.unwrap(), "false");
         git(&repo, &["config", "extensions.submodulePathConfig", "junk"]).await;
         assert!(submodule_path_config(&repo).await.is_err(), "junk");
+    }
+
+    /// The report on the module dir for a name: unset or `false` reads the dir (nothing
+    /// there), while `true`, or a value git can't read as a boolean, can't tell, since git
+    /// may keep the repository at a configured path or the read failed after the removal.
+    /// NC: drop the path-config check → "true: can't tell".
+    #[tokio::test]
+    async fn stored_under_name_cant_tell_under_submodule_path_config() {
+        let dir = temp("rm-stored-path-config");
+        let repo = seed_repo(dir.path(), "plain").await;
+        assert_eq!(stored_under_name(&repo, "libs/dep").await, None, "unset");
+        set_path_config(&repo, "true", &[]).await;
+        let cant_tell = Some(CANT_TELL.to_string());
+        let read = stored_under_name(&repo, "libs/dep").await;
+        assert_eq!(read, cant_tell, "true: can't tell");
+        set_path_config(&repo, "false", &[]).await;
+        assert_eq!(stored_under_name(&repo, "libs/dep").await, None, "false");
+        git(&repo, &["config", "extensions.submodulePathConfig", "junk"]).await;
+        let read = stored_under_name(&repo, "libs/dep").await;
+        assert_eq!(read, cant_tell, "junk: can't tell");
+    }
+
+    /// The report reads the module dir as git may: git reads no repository without a `HEAD`
+    /// that passes its check (absent, junk, empty, a directory, a link outside `refs/`), so
+    /// nothing is stored, even beside `objects` and `refs`; a valid `HEAD` in a dir
+    /// `is_git_dir` refuses, or a FIFO `HEAD` the app never opens, can't tell; a real
+    /// repository is named.
+    /// NC: Absent → can't tell → "no dir", then "no HEAD"; Invalid → can't tell → "junk HEAD:
+    /// nothing"; Valid → None → "refs a file: can't tell"; Special → None → "FIFO HEAD: can't
+    /// tell" (unix).
+    #[tokio::test]
+    async fn stored_under_name_reads_a_head_as_git_may() {
+        let dir = temp("rm-stored-head-gate");
+        let repo = seed_repo(dir.path(), "plain").await;
+        let module = modules_of(&repo).await.join("libs/dep");
+        let cant_tell = Some(CANT_TELL.to_string());
+        let read = || stored_under_name(&repo, "libs/dep");
+        // A fresh module dir holding `objects` and `refs`, so only `HEAD` decides.
+        let shaped = || {
+            if module.exists() {
+                std::fs::remove_dir_all(&module).unwrap();
+            }
+            std::fs::create_dir_all(module.join("objects")).unwrap();
+            std::fs::create_dir_all(module.join("refs")).unwrap();
+        };
+        assert_eq!(read().await, None, "no dir");
+
+        shaped();
+        assert_eq!(read().await, None, "no HEAD");
+
+        std::fs::remove_dir_all(&module).unwrap();
+        std::fs::create_dir_all(module.join("objects")).unwrap();
+        std::fs::write(module.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(module.join("refs"), "").unwrap();
+        assert!(
+            !is_git_dir(&module).unwrap(),
+            "premise: refused by is_git_dir"
+        );
+        assert_eq!(read().await, cant_tell, "refs a file: can't tell");
+
+        shaped();
+        std::fs::write(module.join("HEAD"), "junk\n").unwrap();
+        assert_eq!(read().await, None, "junk HEAD: nothing");
+
+        shaped();
+        std::fs::write(module.join("HEAD"), "").unwrap();
+        assert_eq!(read().await, None, "empty HEAD: nothing");
+
+        shaped();
+        std::fs::create_dir(module.join("HEAD")).unwrap();
+        assert_eq!(read().await, None, "HEAD a directory: nothing");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            shaped();
+            std::os::unix::fs::symlink("../elsewhere", module.join("HEAD")).unwrap();
+            assert_eq!(read().await, None, "HEAD -> ../elsewhere: nothing");
+
+            shaped();
+            let fifo = std::ffi::CString::new(module.join("HEAD").as_os_str().as_bytes()).unwrap();
+            // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0, "mkfifo");
+            assert_eq!(read().await, cant_tell, "FIFO HEAD: can't tell");
+        }
+
+        std::fs::remove_dir_all(&module).unwrap();
+        let parent = module.parent().unwrap().to_string_lossy().into_owned();
+        let at = module.to_string_lossy().into_owned();
+        git(&parent, &["init", "-q", "--bare", &at]).await;
+        let shown = dunce::canonicalize(&module).unwrap();
+        let want = format!(
+            "a repository is still stored under its name at {}",
+            shown.display()
+        );
+        assert_eq!(read().await, Some(want), "a repository: named");
     }
 
     /// The documented refusal state: git's absorb has moved a nested submodule's own
