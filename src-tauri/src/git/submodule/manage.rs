@@ -815,13 +815,13 @@ async fn stored_under_name(repo_path: &str, name: &str) -> Option<String> {
         return Some(UNKNOWN_MODULE_DATA.to_string());
     }
     match module_data_dir(repo_path, name).await {
-        Ok(Some(dir)) => match is_git_dir(&dir) {
-            Ok(false) => match head_kind(&dir) {
-                Ok(Head::Absent | Head::Invalid) => None,
-                Ok(Head::Valid | Head::Special) | Err(_) => Some(UNKNOWN_MODULE_DATA.to_string()),
+        Ok(Some(dir)) => match head_kind(&dir) {
+            Ok(Head::Absent | Head::Invalid) => None,
+            Ok(Head::Valid) => match holds_parts(&dir) {
+                Ok(true) => Some(stored_at(&dir)),
+                Ok(false) | Err(_) => Some(UNKNOWN_MODULE_DATA.to_string()),
             },
-            Ok(true) => Some(stored_at(&dir)),
-            Err(_) => Some(UNKNOWN_MODULE_DATA.to_string()),
+            Ok(Head::Special) | Err(_) => Some(UNKNOWN_MODULE_DATA.to_string()),
         },
         _ => Some(UNKNOWN_MODULE_DATA.to_string()),
     }
@@ -1003,6 +1003,13 @@ fn is_git_dir(dir: &Path) -> std::io::Result<bool> {
     if !matches!(head_kind(dir)?, Head::Valid) {
         return Ok(false);
     }
+    holds_parts(dir)
+}
+
+/// Whether `dir` holds `objects` and `refs` as [`is_git_dir`] requires: both directories,
+/// links followed. Ok(false) when either is absent or another kind; Err when a lookup fails
+/// otherwise.
+fn holds_parts(dir: &Path) -> std::io::Result<bool> {
     for part in ["objects", "refs"] {
         match std::fs::metadata(dir.join(part)) {
             Ok(meta) if meta.is_dir() => {}
@@ -4794,8 +4801,9 @@ mod tests {
     /// nothing is stored, even beside `objects` and `refs`; a valid `HEAD` in a dir
     /// `is_git_dir` refuses, or a FIFO `HEAD` the app never opens, can't tell; a real
     /// repository is named.
-    /// NC: Invalid → can't tell → "junk HEAD: nothing"; Valid → None → "refs a file: can't
-    /// tell"; Special → None → "FIFO HEAD: can't tell" (unix).
+    /// NC: Absent → can't tell → "no dir", then "no HEAD"; Invalid → can't tell → "junk HEAD:
+    /// nothing"; Valid → None → "refs a file: can't tell"; Special → None → "FIFO HEAD: can't
+    /// tell" (unix).
     #[tokio::test]
     async fn stored_under_name_reads_a_head_as_git_may() {
         let dir = temp("rm-stored-head-gate");
@@ -4813,7 +4821,7 @@ mod tests {
         };
         assert_eq!(read().await, None, "no dir");
 
-        std::fs::create_dir_all(module.join("member")).unwrap();
+        shaped();
         assert_eq!(read().await, None, "no HEAD");
 
         std::fs::remove_dir_all(&module).unwrap();
