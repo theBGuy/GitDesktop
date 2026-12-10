@@ -378,14 +378,14 @@ function focusMoveScrollFailures(panel) {
   if (
     codeSearch(
       panel,
-      'focusMoveSeen.current === focusCursorMove && !scroll.returning() ) rowVirtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });',
+      "collapsedSections && focusMoveSeen.current === focusCursorMove",
     ) === -1
   )
     failures.push("the cursor scroll doesn't skip a focus move's commit");
   if (
     codeSearch(
       panel,
-      'focusCursorMove && !scroll.returning() ) rowVirtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });',
+      '&& !scroll.returning() ) rowVirtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });',
     ) === -1
   )
     failures.push("the cursor scroll doesn't skip a return's restore commit");
@@ -678,6 +678,16 @@ test("focus-move pin rejects each broken skip", () => {
       `survived or misattributed: ${find} -> ${JSON.stringify(failures)}`,
     );
   }
+  // Each clause fails on its own: dropping the return's guard reports it alone.
+  assert.deepEqual(
+    focusMoveScrollFailures(
+      mutatedPanel(
+        "focusMoveSeen.current === focusCursorMove && !scroll.returning()",
+        "focusMoveSeen.current === focusCursorMove",
+      ),
+    ),
+    ["the cursor scroll doesn't skip a return's restore commit"],
+  );
 });
 
 test("resolve pin rejects a handler that starts from the cached read", () => {

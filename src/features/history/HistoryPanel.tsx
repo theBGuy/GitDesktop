@@ -6,13 +6,14 @@ import {
   TagIcon,
 } from "@phosphor-icons/react";
 import { type Query, useQueryClient } from "@tanstack/react-query";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { elementScroll, useVirtualizer } from "@tanstack/react-virtual";
 import {
   type MouseEvent,
   type ReactNode,
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -2669,9 +2670,17 @@ function CommitList({
     () => new Set(unpushedCommits.slice(0, unpushedCount).map((c) => c.hash)),
     [unpushedCommits, unpushedCount],
   );
+  const scrollRef = useRef<ReturnType<typeof useListScroll> | null>(null);
   const virtualizer = useVirtualizer({
     count: commits.length,
     getScrollElement: () => scrollEl,
+    // A row measured above the offset moves it by the size difference: that
+    // write is the restore's own echo, not the user's scroll.
+    scrollToFn: (offset, options, instance) => {
+      if (options.adjustments)
+        scrollRef.current?.expectEcho(offset + options.adjustments);
+      elementScroll(offset, options, instance);
+    },
     // Rows are near-uniform (~52px: two text lines + padding); measureElement
     // corrects any that wrap.
     estimateSize: () => 52,
@@ -2687,6 +2696,9 @@ function CommitList({
     scroller: () => scrollEl,
     ready: true,
     scrollTo: (top) => virtualizer.scrollToOffset(top),
+  });
+  useLayoutEffect(() => {
+    scrollRef.current = scroll;
   });
 
   // Arrow-key nav moves the selection by index; the target row may be outside

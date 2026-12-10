@@ -150,13 +150,15 @@ export function TagsPanel({ repoPath }: { repoPath: string }) {
   const headOid = status.data?.branch?.oid ?? null;
 
   const scrollRoot = useRef<HTMLDivElement | null>(null);
-  // Settled once the tag list has answered: a failed first read draws the empty copy
-  // but restores nothing.
+  // Settled once the tag list has answered, or once its first read failed and the
+  // releases answered, since the panel then draws the release rows.
   useListScroll({
     repoPath,
     tab: "tags",
     scroller: () => scrollAreaViewport(scrollRoot.current),
-    ready: tagList.data !== undefined,
+    ready:
+      tagList.data !== undefined ||
+      (tagList.isError && releaseList.data !== undefined),
   });
 
   const onListKeyDown = listKeyboardNav({

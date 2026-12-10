@@ -4,8 +4,15 @@ import {
   CaretRightIcon,
   ListChecksIcon,
 } from "@phosphor-icons/react";
-import { useVirtualizer } from "@tanstack/react-virtual";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { elementScroll, useVirtualizer } from "@tanstack/react-virtual";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
 import {
@@ -149,9 +156,17 @@ export function CodeTodosPanel({
     },
     [flatRows],
   );
+  const scrollRef = useRef<ReturnType<typeof useListScroll> | null>(null);
   const virtualizer = useVirtualizer({
     count: flatRows.length,
     getScrollElement: () => scrollEl,
+    // A row measured above the offset moves it by the size difference: that
+    // write is the restore's own echo, not the user's scroll.
+    scrollToFn: (offset, options, instance) => {
+      if (options.adjustments)
+        scrollRef.current?.expectEcho(offset + options.adjustments);
+      elementScroll(offset, options, instance);
+    },
     estimateSize: (i) => (flatRows[i].type === "header" ? 28 : 32),
     // Key by row identity, not index: the filter and collapsing a group permute
     // headers and items through the same indexes, and an index key hands a 28px
@@ -166,6 +181,9 @@ export function CodeTodosPanel({
     scroller: () => scrollEl,
     ready: true,
     scrollTo: (top) => virtualizer.scrollToOffset(top),
+  });
+  useLayoutEffect(() => {
+    scrollRef.current = scroll;
   });
 
   const activeKey = selectedTodo

@@ -1,6 +1,14 @@
 import { act, fireEvent, render } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { Activity, createElement, useEffect, useRef } from "react";
+import {
+  Activity,
+  createElement,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { flushSync } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __resetListScrollForTests,
@@ -22,6 +30,10 @@ const st = () => useUiStore.getState();
 type HarnessProps = Partial<Omit<ListScrollOptions, "scroller">> & {
   scroller?: () => HTMLElement | null;
   log?: boolean[];
+  /** Draws a second child, as rows arriving in a commit do. */
+  extra?: boolean;
+  /** A selection's reveal: scrolls the list there unless the hook is returning. */
+  reveal?: number;
 };
 
 function Harness({
@@ -32,6 +44,8 @@ function Harness({
   scrollTo,
   scroller,
   log,
+  extra,
+  reveal,
 }: HarnessProps) {
   const ref = useRef<HTMLDivElement>(null);
   const scroll = useListScroll({
@@ -42,12 +56,19 @@ function Harness({
     scrollTo,
     scroller: scroller ?? (() => ref.current),
   });
+  const revealed = useRef<number | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (reveal === undefined || reveal === revealed.current) return;
+    revealed.current = reveal;
+    if (ref.current && !scroll.returning()) ref.current.scrollTop = reveal;
+  });
   useEffect(() => {
     log?.push(scroll.returning());
   });
   return (
     <div ref={ref} data-testid="list">
       <div data-testid="content" />
+      {extra && <div data-testid="extra" />}
     </div>
   );
 }
@@ -267,7 +288,7 @@ describe("recording", () => {
     expect(st().listScroll.pulls).toBe(90);
   });
 
-  it("gesture settle stores 77", () => {
+  it("a gesture before the pass records where the list is", () => {
     const { el, activate } = mountInert();
     activate({ ready: false });
     fireEvent.pointerDown(el);
@@ -380,7 +401,7 @@ describe("hide, stay and remounts", () => {
     expect(st().listScroll.pulls).toBe(50);
   });
 
-  it("refill attach stores 77", () => {
+  it("a refilled list records its new scroller's offset on attach", () => {
     const first = mountInert();
     first.activate();
     scrollTo(first.el, 420);
@@ -412,50 +433,137 @@ function clampedList() {
   return { state, scrollTo };
 }
 
+// A ResizeObserver that delivers a resize only to a connected observer watching the
+// resized element, and counts disconnects. As in a browser, observing an element
+// queues an initial notification, delivered later (here by `flush`).
+function stubResizeObserver() {
+  const observers: {
+    cb: () => void;
+    targets: Set<Element>;
+    initial: Set<Element>;
+    disconnects: number;
+  }[] = [];
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      readonly o: (typeof observers)[number];
+      constructor(cb: () => void) {
+        this.o = { cb, targets: new Set(), initial: new Set(), disconnects: 0 };
+        observers.push(this.o);
+      }
+      observe(target: Element) {
+        this.o.targets.add(target);
+        this.o.initial.add(target);
+      }
+      unobserve(target: Element) {
+        this.o.targets.delete(target);
+        this.o.initial.delete(target);
+      }
+      disconnect() {
+        this.o.targets.clear();
+        this.o.initial.clear();
+        this.o.disconnects += 1;
+      }
+    },
+  );
+  return {
+    observers,
+    resize: (target: Element) => {
+      for (const o of observers) if (o.targets.has(target)) o.cb();
+    },
+    flush: () => {
+      for (const o of observers) {
+        if (o.initial.size === 0) continue;
+        o.initial.clear();
+        o.cb();
+      }
+    },
+  };
+}
+
 describe("a restore the browser clamps short", () => {
-  /** Mounts, then runs the pass clamped at 100 against the stored 300. */
+  /** Mounts, then runs the pass clamped at 100 against the stored 300. `write`
+   *  spies every write the hook makes. */
   function pendingAt100(extra: HarnessProps = {}) {
     const clamp = clampedList();
-    const props = { scrollTo: clamp.scrollTo, ...extra };
+    const write = vi.fn(clamp.scrollTo);
+    const props = { scrollTo: write, ...extra };
     const r = mountInert(props);
     r.activate(props);
     expect(r.el.scrollTop).toBe(100);
     expect(st().listScroll.pulls).toBe(300);
-    return { ...r, clamp, props };
+    write.mockClear();
+    return { ...r, clamp, props, write };
   }
 
-  it("re-applies on later commits until reached", () => {
-    const { el, clamp, props, activate } = pendingAt100();
-    clamp.state.max = 200;
-    activate({ ...props });
-    expect(el.scrollTop).toBe(200);
+  it("writes nothing on an ordinary commit while pending", () => {
+    const { el, clamp, props, activate, write } = pendingAt100();
     clamp.state.max = 1000;
     activate({ ...props });
-    expect(el.scrollTop).toBe(300);
-    // Reached: a later commit writes nothing.
-    el.scrollTop = 250;
-    activate({ ...props });
-    expect(el.scrollTop).toBe(250);
+    expect(write).not.toHaveBeenCalled();
+    expect(el.scrollTop).toBe(100);
   });
 
-  it("re-applies when the content resizes", () => {
-    const callbacks: (() => void)[] = [];
-    vi.stubGlobal(
-      "ResizeObserver",
-      class {
-        constructor(cb: () => void) {
-          callbacks.push(cb);
-        }
-        observe = () => undefined;
-        unobserve = () => undefined;
-        disconnect = () => undefined;
-      },
-    );
+  it("re-applies when the content resizes, until reached", () => {
+    const ro = stubResizeObserver();
+    try {
+      const { el, clamp, getByTestId } = pendingAt100();
+      clamp.state.max = 200;
+      ro.resize(getByTestId("content"));
+      expect(el.scrollTop).toBe(200);
+      clamp.state.max = 1000;
+      ro.resize(getByTestId("content"));
+      expect(el.scrollTop).toBe(300);
+      // Reached: the observer is gone, so a later resize writes nothing.
+      el.scrollTop = 250;
+      ro.resize(getByTestId("content"));
+      expect(el.scrollTop).toBe(250);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("re-applies when the scroller itself resizes", () => {
+    const ro = stubResizeObserver();
     try {
       const { el, clamp } = pendingAt100();
       clamp.state.max = 1000;
-      for (const cb of callbacks) cb();
+      ro.resize(el);
       expect(el.scrollTop).toBe(300);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("re-applies through the first notification of a child a commit adds", () => {
+    const ro = stubResizeObserver();
+    try {
+      const { el, clamp, props, activate, write } = pendingAt100();
+      ro.flush();
+      expect(el.scrollTop).toBe(100);
+      clamp.state.max = 1000;
+      write.mockClear();
+      activate({ ...props, extra: true });
+      expect(write).not.toHaveBeenCalled();
+      ro.flush();
+      expect(el.scrollTop).toBe(300);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("leaves a selection's reveal where it put the list, and records it", () => {
+    const ro = stubResizeObserver();
+    try {
+      const { el, clamp, props, activate, getByTestId } = pendingAt100();
+      clamp.state.max = 1000;
+      activate({ ...props, reveal: 60 });
+      expect(el.scrollTop).toBe(60);
+      fireEvent.scroll(el);
+      expect(st().listScroll.pulls).toBe(60);
+      activate({ ...props, reveal: 60 });
+      ro.resize(getByTestId("content"));
+      expect(el.scrollTop).toBe(60);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -463,11 +571,108 @@ describe("a restore the browser clamps short", () => {
 
   it("ends on a user scroll and records it", () => {
     const { el, clamp, props, activate } = pendingAt100();
-    scrollTo(el, 150);
-    expect(st().listScroll.pulls).toBe(150);
+    scrollTo(el, 60);
+    expect(st().listScroll.pulls).toBe(60);
     clamp.state.max = 1000;
     activate({ ...props });
-    expect(el.scrollTop).toBe(150);
+    expect(el.scrollTop).toBe(60);
+  });
+
+  it("stops watching resizes once a user scroll ends it", () => {
+    const ro = stubResizeObserver();
+    try {
+      const { el } = pendingAt100();
+      expect(ro.observers.at(-1)?.targets.size).toBe(2);
+      scrollTo(el, 60);
+      expect(ro.observers.at(-1)?.disconnects).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reports returning only in a commit that writes: the pass and a show", () => {
+    const log: boolean[] = [];
+    const { clamp, props, activate } = pendingAt100({ log });
+    clamp.state.max = 200;
+    activate({ ...props });
+    activate({ ...props, hidden: true });
+    activate({ ...props, hidden: false });
+    expect(log.slice(-3)).toEqual([true, false, true]);
+  });
+
+  it("ends on a same-repository arrival without writing", () => {
+    const ro = stubResizeObserver();
+    try {
+      const { el, clamp, props, activate, getByTestId } = pendingAt100();
+      activate({ ...props, arrival: true });
+      expect(el.scrollTop).toBe(100);
+      // The align scrolls to its row before its scroll event arrives.
+      el.scrollTop = 40;
+      clamp.state.max = 1000;
+      activate({ ...props, arrival: false });
+      ro.resize(getByTestId("content"));
+      expect(el.scrollTop).toBe(40);
+      fireEvent.scroll(el);
+      expect(st().listScroll.pulls).toBe(40);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("records where the list is when an arrival ends it", () => {
+    const { el, props, activate, write } = pendingAt100();
+    activate({ ...props, arrival: true });
+    expect(write).not.toHaveBeenCalled();
+    expect(el.scrollTop).toBe(100);
+    expect(st().listScroll.pulls).toBe(100);
+  });
+
+  // A synchronous resize stands in for any re-apply that lands inside the
+  // virtualizer's own scroll handling, ahead of a bubble-phase listener.
+  it("takes a user scroll ahead of a virtualizer's synchronous commit", () => {
+    const ro = stubResizeObserver();
+    try {
+      const clamp = clampedList();
+      // Stands in for a virtualizer: its scroll listener, added before the
+      // hook's, commits synchronously and resizes its content.
+      function Virtualized() {
+        const ref = useRef<HTMLDivElement>(null);
+        const [, setTick] = useState(0);
+        useLayoutEffect(() => {
+          const el = ref.current;
+          if (el === null) return;
+          const onScroll = () => {
+            flushSync(() => setTick((n) => n + 1));
+            if (el.firstElementChild) ro.resize(el.firstElementChild);
+          };
+          el.addEventListener("scroll", onScroll, { passive: true });
+          return () => el.removeEventListener("scroll", onScroll);
+        }, []);
+        useListScroll({
+          repoPath: A,
+          tab: "pulls",
+          ready: true,
+          scrollTo: clamp.scrollTo,
+          scroller: () => ref.current,
+        });
+        return (
+          <div ref={ref} data-testid="list">
+            <div />
+          </div>
+        );
+      }
+      const r = render(<Virtualized />);
+      const el = r.getByTestId("list");
+      expect(el.scrollTop).toBe(100);
+      scrollTo(el, 60);
+      expect(st().listScroll.pulls).toBe(60);
+      expect(el.scrollTop).toBe(60);
+      clamp.state.max = 1000;
+      r.rerender(<Virtualized />);
+      expect(el.scrollTop).toBe(60);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("ends on a gesture and records where the list is", () => {
@@ -513,6 +718,56 @@ describe("the echo band", () => {
     expect(st().listScroll.pulls).toBe(300);
     scrollTo(el, 340);
     expect(st().listScroll.pulls).toBe(340);
+  });
+
+  it("stays anchored on the write, so a slow scroll records", () => {
+    const { el, activate } = mountInert();
+    activate();
+    scrollTo(el, 301);
+    expect(st().listScroll.pulls).toBe(300);
+    scrollTo(el, 302);
+    expect(st().listScroll.pulls).toBe(302);
+    // The restore ended: a move back within 1 px of the write records too.
+    scrollTo(el, 301);
+    expect(st().listScroll.pulls).toBe(301);
+  });
+
+  it("takes an expected echo, clamped to the range, as the restore's own", () => {
+    const echo: { current: ((top: number) => void) | null } = {
+      current: null,
+    };
+    function Echoing({ tab }: { tab: "pulls" | null }) {
+      const ref = useRef<HTMLDivElement>(null);
+      const scroll = useListScroll({
+        repoPath: A,
+        tab,
+        ready: true,
+        scroller: () => ref.current,
+      });
+      echo.current = scroll.expectEcho;
+      return <div ref={ref} data-testid="list" />;
+    }
+    const r = render(<Echoing tab={null} />);
+    const el = r.getByTestId("list");
+    // A 900 px range: 1000 of content in a 100 px viewport.
+    Object.defineProperty(el, "scrollHeight", { value: 1000 });
+    Object.defineProperty(el, "clientHeight", { value: 100 });
+    el.scrollTop = 77;
+    r.rerender(<Echoing tab="pulls" />);
+    expect(el.scrollTop).toBe(300);
+    // A negative adjustment lands at the top, where the browser clamps it.
+    echo.current?.(-20);
+    scrollTo(el, 0);
+    expect(st().listScroll.pulls).toBe(300);
+    echo.current?.(324);
+    scrollTo(el, 324);
+    expect(st().listScroll.pulls).toBe(300);
+    scrollTo(el, 340);
+    expect(st().listScroll.pulls).toBe(340);
+    // No restore stands after the user's move: an expected echo is ignored.
+    echo.current?.(360);
+    scrollTo(el, 360);
+    expect(st().listScroll.pulls).toBe(360);
   });
 });
 

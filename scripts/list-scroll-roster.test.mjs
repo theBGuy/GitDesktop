@@ -5,13 +5,17 @@
 // the file that renders it with `scrollTab="<key>"`. Fails on a tab with no row,
 // a row for a tab the union lost, a file with no call or whose calls carry
 // another tab, a prop file without the tab's `scrollTab`, an unreadable union,
-// call or file, and an empty roster.
+// call or file, and an empty roster. Calls and props are found in the source as
+// `maskNonCode` leaves it, so one inside a comment or a string never counts: a
+// sidebar tab whose call or prop was never added, was removed or was commented
+// out fails.
 // Not covered: whether the call's other members (scroller, ready, scrollTo) are
 // right; the panel tests and the hook tests own that.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
+import { maskNonCode } from "./lib/ts-mask.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const UI = "src/lib/stores/ui.ts";
@@ -61,64 +65,47 @@ export function unionTabs(uiText) {
   throw new Error(`${UI}: RepoTab union never closes`);
 }
 
-/** Skips a string or comment starting at `i`; returns the index after it, or
- *  `i` when none starts there, or -1 when it never closes. */
-function skipInert(text, i) {
-  const c = text[i];
-  if (c === "/" && text[i + 1] === "/") {
-    const end = text.indexOf("\n", i);
-    return end < 0 ? text.length : end;
+/** `text` with comments, strings, template text and (for .tsx) JSX text blanked,
+ *  every offset kept; throws, naming the file, on source the mask cannot read. */
+function masked(text, file) {
+  try {
+    return maskNonCode(text, file.endsWith(".tsx"));
+  } catch (e) {
+    throw new Error(`${file}: unreadable source (${e.message})`);
   }
-  if (c === "/" && text[i + 1] === "*") {
-    const end = text.indexOf("*/", i + 2);
-    return end < 0 ? -1 : end + 2;
-  }
-  if (c === '"' || c === "'" || c === "`") {
-    for (let j = i + 1; j < text.length; j++) {
-      if (text[j] === "\\") j++;
-      else if (text[j] === c) return j + 1;
-      else if (c !== "`" && text[j] === "\n") return -1;
-    }
-    return -1;
-  }
-  return i;
 }
 
 /** The `tab:` value of every `useListScroll(` call in `text`, as written (the
- *  text up to the member's top-level `,` or the object's `}`). Throws on a call
- *  it cannot read: an argument that is not one object literal, a bracket that
- *  never closes, or no `tab:` member. */
+ *  text up to the member's top-level `,` or the object's `}`). Calls and
+ *  brackets are found in the masked source, so a call inside a comment or a
+ *  string never counts; the value is read from the original at the same
+ *  offsets. Throws on a call it cannot read: an argument that is not one object
+ *  literal, a bracket that never closes, or no `tab:` member. */
 export function callTabs(text, file) {
+  const code = masked(text, file);
   const tabs = [];
-  for (const m of text.matchAll(/\buseListScroll\(/g)) {
+  for (const m of code.matchAll(/\buseListScroll\(/g)) {
     let i = m.index + m[0].length;
-    while (/\s/.test(text[i] ?? "")) i++;
-    if (text[i] !== "{")
+    while (/\s/.test(code[i] ?? "")) i++;
+    if (code[i] !== "{")
       throw new Error(`${file}: a useListScroll( call takes no object literal`);
     const open = i;
     let depth = 0;
     let value = null;
     let member = open + 1;
-    for (; i < text.length; i++) {
-      const next = skipInert(text, i);
-      if (next < 0)
-        throw new Error(`${file}: a useListScroll( call never closes`);
-      if (next !== i) {
-        i = next - 1;
-        continue;
-      }
-      const c = text[i];
+    for (; i < code.length; i++) {
+      const c = code[i];
       if ("{[(".includes(c)) depth++;
       else if ("}])".includes(c)) depth--;
       // A member ends at a top-level `,` or at the object's closing brace.
       const ends = (c === "," && depth === 1) || (c === "}" && depth === 0);
       if (ends) {
-        const part = text
-          .slice(member, i)
-          .replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "")
-          .trim();
-        const tab = /^tab\s*:\s*([\s\S]+)$/.exec(part);
-        if (tab) value = tab[1].trim();
+        const key = /^\s*tab\s*:/.exec(code.slice(member, i));
+        if (key)
+          value = text
+            .slice(member + key[0].length, i)
+            .replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "")
+            .trim();
         member = i + 1;
       }
       if (depth === 0) break;
@@ -130,6 +117,19 @@ export function callTabs(text, file) {
     tabs.push(value);
   }
   return tabs;
+}
+
+/** The value of every `scrollTab="<key>"` JSX attribute in code (not in a
+ *  comment or text), read from the original at the masked match's offsets. */
+export function propTabs(text, file) {
+  const code = masked(text, file);
+  const out = [];
+  for (const m of code.matchAll(/\bscrollTab="/g)) {
+    const at = m.index + m[0].length;
+    const end = code.indexOf('"', at);
+    if (end >= 0) out.push(text.slice(at, end));
+  }
+  return out;
 }
 
 /** Every roster problem, given the union's tabs and a file reader that returns
@@ -175,7 +175,7 @@ export function rosterProblems(tabs, roster, readFile) {
     if (propFile === undefined) continue;
     const props = readFile(propFile);
     if (props === null) problems.push(`${tab}: cannot read ${propFile}`);
-    else if (!props.includes(`scrollTab="${tab}"`))
+    else if (!propTabs(props, propFile).includes(tab))
       problems.push(`${tab}: ${propFile} passes no scrollTab="${tab}"`);
   }
   return problems;
@@ -261,7 +261,39 @@ test("controls: each failure arm names what failed", () => {
     /no object literal/,
   );
   assert.throws(() => callTabs("useListScroll({ tab: f(", "f"), /never closes/);
-  assert.throws(() => callTabs('useListScroll({ tab: "a', "f"), /never closes/);
+  assert.throws(
+    () => callTabs('useListScroll({ tab: "a', "f"),
+    /unreadable source/,
+  );
+  // A commented-out call or prop is no wiring.
+  assert.deepEqual(
+    rosterProblems(
+      tabs,
+      ROSTER,
+      editing(TAGS, (t) =>
+        t
+          .split("useListScroll(")
+          .join("useOtherHook(")
+          .concat('\n// useListScroll({ tab: "tags" })\n'),
+      ),
+    ),
+    [`tags: ${TAGS} has no useListScroll( call`],
+  );
+  assert.deepEqual(
+    rosterProblems(
+      tabs,
+      ROSTER,
+      editing(PR_PANEL, (t) =>
+        t
+          .replace('scrollTab="pulls"', 'scrollTab="issues"')
+          .concat('\nconst c = <div>{/* scrollTab="pulls" */}</div>;\n'),
+      ),
+    ),
+    [`pulls: ${PR_PANEL} passes no scrollTab="pulls"`],
+  );
+  assert.deepEqual(propTabs('const a = <P scrollTab="pulls" />;', "f.tsx"), [
+    "pulls",
+  ]);
   assert.throws(
     () => callTabs("useListScroll({ repoPath, ready: true });", "f"),
     /no tab: member/,

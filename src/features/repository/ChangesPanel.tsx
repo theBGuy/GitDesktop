@@ -8,6 +8,7 @@ import {
 } from "@phosphor-icons/react";
 import {
   defaultRangeExtractor,
+  elementScroll,
   type Range,
   useVirtualizer,
 } from "@tanstack/react-virtual";
@@ -3474,9 +3475,17 @@ function VirtualizedChangeList({
       mergePinnedIndexes(defaultRangeExtractor(range), [tabStopIndex], count),
     [tabStopIndex, count],
   );
+  const scrollRef = useRef<ReturnType<typeof useListScroll> | null>(null);
   const rowVirtualizer = useVirtualizer({
     count,
     getScrollElement: () => scrollEl,
+    // A row measured above the offset moves it by the size difference: that
+    // write is the restore's own echo, not the user's scroll.
+    scrollToFn: (offset, options, instance) => {
+      if (options.adjustments)
+        scrollRef.current?.expectEcho(offset + options.adjustments);
+      elementScroll(offset, options, instance);
+    },
     estimateSize: (i) => {
       const r = flatRows[i];
       if (r.type === "file") return 28;
@@ -3499,6 +3508,9 @@ function VirtualizedChangeList({
     scroller: () => scrollEl,
     ready: true,
     scrollTo: (top) => rowVirtualizer.scrollToOffset(top),
+  });
+  useLayoutEffect(() => {
+    scrollRef.current = scroll;
   });
   // Flat index of the cursor row, so we can keep it scrolled into view under
   // virtualization (its own DOM node may not be mounted). Folder rows count: in

@@ -33,6 +33,7 @@ import {
   forgeIssueListPage,
   forgePrListPage,
   forgePrView,
+  forgeReleaseList,
   forgeStatus,
   ghDiscussionCategories,
   ghDiscussionList,
@@ -43,6 +44,7 @@ import {
   ghProjectViews,
   ghTokenScopes,
   gitFindCommitsByPrefix,
+  gitListTags,
   gitLog,
   gitOpState,
   gitRemotes,
@@ -104,6 +106,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitRemoteUrl: vi.fn(),
   repoOriginPath: vi.fn(),
   gitTodoScan: vi.fn(),
+  gitListTags: vi.fn(),
+  forgeReleaseList: vi.fn(),
 }));
 vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
@@ -2429,6 +2433,54 @@ describe("the pull request list keeps its scroll per tab", () => {
       if (original) Object.defineProperty(proto, "scrollIntoView", original);
       else Reflect.deleteProperty(proto, "scrollIntoView");
     }
+  });
+});
+
+describe("the Tags list keeps its scroll per tab", () => {
+  beforeEach(() => {
+    scrollSetup(A);
+    useUiStore.setState({ repoTab: "tags", listScroll: { tags: 300 } });
+    vi.mocked(forgeStatus).mockResolvedValue({
+      ...READY,
+      implemented: { ...READY.implemented, releases: true },
+    });
+    vi.mocked(forgeReleaseList).mockResolvedValue(
+      Array.from({ length: 60 }, (_, i) => ({
+        tagName: `v${i}`,
+        name: `Release ${i}`,
+        publishedAt: "2026-11-01T10:00:00Z",
+        isDraft: false,
+        isPrerelease: false,
+        isLatest: false,
+      })) as never,
+    );
+  });
+  afterEach(scrollTeardown);
+
+  const viewport = () => {
+    const port = document.querySelector<HTMLElement>(
+      '[data-slot="scroll-area-viewport"]',
+    );
+    if (!port) throw new Error("no list viewport");
+    return port;
+  };
+
+  it("restores over the release rows when the first tag read failed", async () => {
+    vi.mocked(gitListTags).mockRejectedValue(new Error("tags unreadable"));
+    renderLive((repo) => <TagsPanel repoPath={repo} />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-row="v59"]')).not.toBeNull(),
+    );
+    await waitFor(() => expect(viewport().scrollTop).toBe(300));
+  });
+
+  it("restores nothing while the tag read is pending", async () => {
+    vi.mocked(gitListTags).mockReturnValue(new Promise<never>(() => undefined));
+    renderLive((repo) => <TagsPanel repoPath={repo} />);
+    await waitFor(() => expect(forgeReleaseList).toHaveBeenCalled());
+    await ticks(3);
+    expect(viewport().scrollTop).toBe(0);
+    expect(st().listScroll.tags).toBe(300);
   });
 });
 
