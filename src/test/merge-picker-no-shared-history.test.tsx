@@ -25,7 +25,6 @@ import {
   type PickerMode,
 } from "@/features/repository/BranchMergePickerDialog";
 import { gitMergeAncestry, gitMergePreview, gitStatus } from "@/lib/git/api";
-import { mergeAncestryOptions } from "@/lib/git/queries";
 import type {
   Branch,
   BranchAncestry,
@@ -53,23 +52,40 @@ const CHECK_FAILED =
   "Couldn't check whether these branches share history — try again.";
 const HEAD_MOVED =
   "HEAD moved while the dialog was open — nothing was rebased.";
+const HEAD_MOVED_MERGE =
+  "HEAD moved while the dialog was open — nothing was merged.";
 const MERGE_LINE = "No shared history — Git won't merge these branches";
 const ALLOWED_LINE = "No shared history — your merge options let Git join them";
 const REBASE_LINE = "No shared history — rebasing replays every commit onto it";
-// The answers of `git_merge_preview` and `git_merge_ancestry` in the wire
-// shapes git/ops.rs's serialization tests pin, verbatim.
+// The answers of `git_merge_preview` and `git_merge_ancestry`, parsed from wire
+// JSON with the key names and optional-key rules git/ops.rs's serialization
+// tests pin; the values are each test's own. UNRELATED_12, UNRELATED_SHALLOW,
+// UNRELATED_ALLOWED and the UNRELATED_FF_* answers carry every key the backend
+// sends with "unrelated"; the ones named for a missing key test tolerance.
 const wire = (s: string) => JSON.parse(s) as BranchMergePreview;
 const UNRELATED_12 = wire(
-  '{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":false,"mergeAllowed":false}',
+  '{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":false,"mergeAllowed":false,"mergeFfOnly":false}',
 );
 const UNRELATED_SHALLOW = wire(
-  '{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":true,"mergeAllowed":false}',
+  '{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":true,"mergeAllowed":false,"mergeFfOnly":false}',
 );
 const UNRELATED_NO_OPTIONAL_KEYS = wire(
   '{"status":"unrelated","conflicts":[],"replayCount":12}',
 );
 const UNRELATED_ALLOWED = wire(
+  '{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":false,"mergeAllowed":true,"mergeFfOnly":false}',
+);
+const UNRELATED_ALLOWED_NO_FF_KEY = wire(
   '{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":false,"mergeAllowed":true}',
+);
+const UNRELATED_FF_ONLY = wire(
+  '{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":false,"mergeAllowed":true,"mergeFfOnly":true}',
+);
+const UNRELATED_FF_ONLY_REFUSED = wire(
+  '{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":false,"mergeAllowed":false,"mergeFfOnly":true}',
+);
+const UNRELATED_FF_ONLY_NO_ALLOW_KEY = wire(
+  '{"status":"unrelated","conflicts":[],"replayCount":12,"shallow":false,"mergeFfOnly":true}',
 );
 const CLEAN = wire('{"status":"clean","conflicts":[]}');
 const answer = (status: string): BranchMergePreview => ({
@@ -85,6 +101,10 @@ const A_UNRELATED_SHALLOW = ancestryWire(
 );
 const A_RELATED = ancestryWire('{"status":"related"}');
 const A_UNKNOWN = ancestryWire('{"status":"unknown"}');
+const A_UNBORN = ancestryWire('{"status":"unborn"}');
+const A_MISSING = ancestryWire('{"status":"missing"}');
+// A status this build doesn't name.
+const A_GONE = ancestryWire('{"status":"gone"}');
 
 const headAt = (name: string, oid: string) =>
   ({ name, oid, detached: false, upstream: null }) as BranchHead;
@@ -93,7 +113,11 @@ let preview: () => Promise<BranchMergePreview>;
 let ancestry: () => Promise<BranchAncestry>;
 const onRun = vi.fn();
 const onClose = vi.fn();
-const branches = [{ name: "alien" }, { name: "feature" }] as Branch[];
+const branches = [
+  { name: "alien" },
+  { name: "feature" },
+  { name: "release" },
+] as Branch[];
 
 function deferred<T>() {
   let resolve!: (v: T) => void;
@@ -107,6 +131,12 @@ function deferred<T>() {
 
 function Harness({ initial }: { initial: PickerMode }) {
   const [mode, setMode] = useState<PickerMode | null>(initial);
+  const [repoPath, setRepoPath] = useState(REPO);
+  // The dialog's prop and the store move together, as a real switch does.
+  const switchTo = (repo: string) => {
+    setRepoPath(repo);
+    useUiStore.setState({ repoPath: repo });
+  };
   return (
     <>
       <button type="button" onClick={() => setMode(null)}>
@@ -118,8 +148,14 @@ function Harness({ initial }: { initial: PickerMode }) {
       <button type="button" onClick={() => setMode("rebase")}>
         open rebase
       </button>
+      <button type="button" onClick={() => switchTo(OTHER_REPO)}>
+        switch away
+      </button>
+      <button type="button" onClick={() => switchTo(REPO)}>
+        switch back
+      </button>
       <BranchMergePickerDialog
-        repoPath={REPO}
+        repoPath={repoPath}
         mode={mode}
         onClose={() => {
           onClose();
@@ -167,11 +203,14 @@ async function renderPicker(initial: PickerMode = "merge") {
   return { user, queryClient, view };
 }
 
-/** The line a settled merge verdict renders, or null for one that renders none. */
+/** The line a settled merge verdict renders with the merge-commit option
+ *  unticked, or null for one that renders none. */
 function mergeLineFor(v: BranchMergePreview): RegExp | string | null {
   switch (v.status) {
     case "unrelated":
-      return v.mergeAllowed === true ? ALLOWED_LINE : MERGE_LINE;
+      return v.mergeAllowed === true && v.mergeFfOnly !== true
+        ? ALLOWED_LINE
+        : MERGE_LINE;
     case "clean":
       return /^Clean merge/;
     case "conflict":
@@ -206,11 +245,19 @@ async function settledOnRebase(first: BranchAncestry) {
   ancestry = async () => first;
   const r = await renderPicker("rebase");
   await waitFor(() => expect(aCalls()).toBe(1));
+  // The key spelled out, not built by the code under test, so a key that
+  // loses HEAD fails here.
   await waitFor(() => {
     expect(
-      r.queryClient.getQueryData(
-        mergeAncestryOptions(REPO, "alien", head).queryKey,
-      ),
+      r.queryClient.getQueryData([
+        "repo",
+        REPO,
+        "merge-preview",
+        "alien",
+        "ancestry",
+        head.name,
+        head.oid,
+      ]),
     ).toEqual(first);
     if (first.status === "unrelated")
       expect(screen.getByText(REBASE_LINE)).toBeInTheDocument();
@@ -271,21 +318,89 @@ describe("Merge mode", () => {
     );
   });
 
-  it("leaves Merge free when HEAD's merge options join the histories", async () => {
-    const { user } = await settledOn(UNRELATED_ALLOWED);
+  it("holds Merge when HEAD's merge options allow the join but only fast-forward", async () => {
+    preview = async () => UNRELATED_FF_ONLY;
+    const { user } = await renderPicker();
+    await waitFor(() => expect(calls()).toBe(1));
+    const merge = action("Merge");
+    await waitFor(() => expect(merge).toHaveAttribute("aria-disabled", "true"));
+    expect(merge).toHaveAccessibleDescription(
+      "main and alien share no history",
+    );
+    expect(screen.getByText(MERGE_LINE)).toBeInTheDocument();
+    expect(screen.queryByText(ALLOWED_LINE)).toBeNull();
+    merge.focus();
+    await user.keyboard("{Enter}");
+    await user.keyboard(" ");
+    await user.click(merge);
+    await act(() => Promise.resolve());
+    expect(onRun).not.toHaveBeenCalled();
+    expect(calls()).toBe(1);
+  });
+
+  it("frees a fast-forward-only join while the merge-commit option is ticked", async () => {
+    const { user } = await settledOn(UNRELATED_FF_ONLY);
+    expect(action("Merge")).toHaveAttribute("aria-disabled", "true");
+    const box = screen.getByRole("checkbox", {
+      name: "Always create a merge commit",
+    });
+    await user.click(box);
+    expect(action("Merge")).not.toHaveAttribute("aria-disabled");
     expect(screen.getByText(ALLOWED_LINE)).toBeInTheDocument();
     expect(screen.queryByText(MERGE_LINE)).toBeNull();
-    const merge = action("Merge");
-    expect(merge).not.toHaveAttribute("aria-disabled");
-    await user.click(merge);
+    // The option is not in the read's key: the tick re-judges the cached answer.
+    expect(calls()).toBe(1);
+    await user.click(action("Merge"));
     await waitFor(() =>
       expect(onRun).toHaveBeenCalledWith("merge", "alien", {
-        noFf: false,
+        noFf: true,
         strategy: "none",
       }),
     );
     expect(onRun).toHaveBeenCalledTimes(1);
+    expect(calls()).toBe(2);
+    await user.click(box);
+    expect(action("Merge")).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByText(MERGE_LINE)).toBeInTheDocument();
   });
+
+  it.each([
+    ["mergeAllowed: false", UNRELATED_FF_ONLY_REFUSED],
+    ["no mergeAllowed key", UNRELATED_FF_ONLY_NO_ALLOW_KEY],
+  ])(
+    "keeps Merge held with the merge-commit option ticked (%s)",
+    async (_, verdict) => {
+      const { user } = await settledOn(verdict);
+      await user.click(
+        screen.getByRole("checkbox", { name: "Always create a merge commit" }),
+      );
+      expect(action("Merge")).toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByText(MERGE_LINE)).toBeInTheDocument();
+      expect(calls()).toBe(1);
+    },
+  );
+
+  it.each([
+    ["mergeFfOnly: false", UNRELATED_ALLOWED],
+    ["no mergeFfOnly key", UNRELATED_ALLOWED_NO_FF_KEY],
+  ])(
+    "leaves Merge free when HEAD's merge options join the histories (%s)",
+    async (_, verdict) => {
+      const { user } = await settledOn(verdict);
+      expect(screen.getByText(ALLOWED_LINE)).toBeInTheDocument();
+      expect(screen.queryByText(MERGE_LINE)).toBeNull();
+      const merge = action("Merge");
+      expect(merge).not.toHaveAttribute("aria-disabled");
+      await user.click(merge);
+      await waitFor(() =>
+        expect(onRun).toHaveBeenCalledWith("merge", "alien", {
+          noFf: false,
+          strategy: "none",
+        }),
+      );
+      expect(onRun).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("hides the discarded-changes note for an unrelated pick", async () => {
     const { user } = await settledOn(CLEAN);
@@ -316,6 +431,55 @@ describe("Merge mode", () => {
     expect(screen.getByText(/incoming side are discarded/)).toBeInTheDocument();
   });
 
+  it("shows the discarded-changes note over a fast-forward-only join only while the option is ticked", async () => {
+    const { user } = await settledOn(CLEAN);
+    preview = async () => UNRELATED_FF_ONLY;
+    await user.click(screen.getByRole("combobox", { name: "On conflict" }));
+    await user.click(
+      await screen.findByRole("option", { name: "Prefer current branch" }),
+    );
+    await screen.findByText(MERGE_LINE);
+    expect(screen.queryByText(/side are discarded/)).toBeNull();
+    await user.click(
+      screen.getByRole("checkbox", { name: "Always create a merge commit" }),
+    );
+    expect(screen.getByText(ALLOWED_LINE)).toBeInTheDocument();
+    expect(screen.getByText(/incoming side are discarded/)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["clean", CLEAN, true],
+    ["conflict", answer("conflict"), true],
+    ["a joinable unrelated", UNRELATED_ALLOWED, true],
+    ["a held unrelated", UNRELATED_12, false],
+    ["fast-forward", answer("fast-forward"), false],
+    ["up-to-date", answer("up-to-date"), false],
+    ["a failed read", null, true],
+  ] as const)(
+    "keeps the discarded-changes note off until the re-keyed preview answers (%s)",
+    async (_, verdict, shown) => {
+      const { user } = await settledOn(CLEAN);
+      const next = deferred<BranchMergePreview>();
+      preview = () => next.promise;
+      await user.click(screen.getByRole("combobox", { name: "On conflict" }));
+      await user.click(
+        await screen.findByRole("option", { name: "Prefer current branch" }),
+      );
+      await waitFor(() => expect(calls()).toBe(2));
+      expect(screen.getByText("Checking…")).toBeInTheDocument();
+      expect(screen.queryByText(/side are discarded/)).toBeNull();
+      await act(async () =>
+        verdict ? next.resolve(verdict) : next.reject(new Error("boom")),
+      );
+      await waitFor(() => expect(screen.queryByText("Checking…")).toBeNull());
+      if (shown)
+        expect(
+          screen.getByText(/incoming side are discarded/),
+        ).toBeInTheDocument();
+      else expect(screen.queryByText(/side are discarded/)).toBeNull();
+    },
+  );
+
   it("keeps the other states as they were", async () => {
     const first = deferred<BranchMergePreview>();
     preview = () => first.promise;
@@ -324,19 +488,24 @@ describe("Merge mode", () => {
     await act(async () => first.resolve(answer("unknown")));
     await waitFor(() => expect(screen.queryByText("Checking…")).toBeNull());
     expect(action("Merge")).not.toHaveAttribute("aria-disabled");
-    // Another pick whose verdict is unrelated, then back to a clean one.
+    // Another pick whose verdict is unrelated, then a third that reads clean
+    // (alien's cached "unknown" is still fresh, so returning to it reads
+    // nothing).
     preview = async () => UNRELATED_12;
     await user.click(screen.getByRole("combobox", { name: "Branch" }));
     await user.click(await screen.findByRole("option", { name: "feature" }));
     await waitFor(() =>
       expect(action("Merge")).toHaveAttribute("aria-disabled", "true"),
     );
+    expect(calls()).toBe(2);
     preview = async () => CLEAN;
     await user.click(screen.getByRole("combobox", { name: "Branch" }));
-    await user.click(await screen.findByRole("option", { name: "alien" }));
+    await user.click(await screen.findByRole("option", { name: "release" }));
+    await waitFor(() => expect(calls()).toBe(3));
     await waitFor(() =>
-      expect(action("Merge")).not.toHaveAttribute("aria-disabled"),
+      expect(screen.getByText(/^Clean merge/)).toBeInTheDocument(),
     );
+    expect(action("Merge")).not.toHaveAttribute("aria-disabled");
   });
 
   it("leaves Merge enabled over a failed preview", async () => {
@@ -418,12 +587,13 @@ describe("Merge mode", () => {
   );
 
   it.each([
-    ["clean", CLEAN, 1],
-    ["unrelated", UNRELATED_12, 0],
-    ["a rejection", null, 1],
+    ["clean", CLEAN, 1, false],
+    ["unrelated", UNRELATED_12, 0, true],
+    ["unrelated, fast-forward only", UNRELATED_FF_ONLY, 0, true],
+    ["a rejection", null, 1, false],
   ] as const)(
     "joins the read in flight and acts on its answer (%s)",
-    async (_, verdict, runs) => {
+    async (_, verdict, runs, held) => {
       const first = deferred<BranchMergePreview>();
       preview = () => first.promise;
       const { user } = await renderPicker();
@@ -439,26 +609,42 @@ describe("Merge mode", () => {
       );
       await waitFor(() => expect(onRun).toHaveBeenCalledTimes(runs));
       expect(calls()).toBe(1);
-      if (verdict === UNRELATED_12)
+      if (held)
         await waitFor(() =>
           expect(action("Merge")).toHaveAttribute("aria-disabled", "true"),
         );
+      await act(() => Promise.resolve());
+      expect(onRun).toHaveBeenCalledTimes(runs);
     },
   );
 
   it.each([
-    ["clean", CLEAN, 1],
-    ["unrelated", UNRELATED_12, 0],
-    ["a rejection", null, 1],
+    ["clean", CLEAN, false, 1, false],
+    ["unrelated", UNRELATED_12, false, 0, true],
+    ["unrelated, fast-forward only", UNRELATED_FF_ONLY, false, 0, true],
+    [
+      "unrelated, fast-forward only, merge commit ticked",
+      UNRELATED_FF_ONLY,
+      true,
+      1,
+      false,
+    ],
+    ["a rejection", null, false, 1, false],
   ] as const)(
     "reads once from an idle query with no data (%s)",
-    async (_, verdict, runs) => {
+    async (_, verdict, noFf, runs, held) => {
       preview = async () => {
         throw new Error("first read fails");
       };
       const { user } = await renderPicker();
       await waitFor(() => expect(calls()).toBe(1));
       await waitFor(() => expect(screen.queryByText("Checking…")).toBeNull());
+      if (noFf)
+        await user.click(
+          screen.getByRole("checkbox", {
+            name: "Always create a merge commit",
+          }),
+        );
       preview = async () => {
         if (verdict) return verdict;
         throw new Error("boom");
@@ -466,11 +652,57 @@ describe("Merge mode", () => {
       await user.click(action("Merge"));
       await waitFor(() => expect(calls()).toBe(2));
       await waitFor(() => expect(onRun).toHaveBeenCalledTimes(runs));
-      if (verdict === UNRELATED_12)
+      if (held)
         await waitFor(() =>
           expect(action("Merge")).toHaveAttribute("aria-disabled", "true"),
         );
+      await act(() => Promise.resolve());
       expect(onRun).toHaveBeenCalledTimes(runs);
+      if (runs)
+        expect(onRun).toHaveBeenCalledWith("merge", "alien", {
+          noFf,
+          strategy: "none",
+        });
+    },
+  );
+
+  it.each([
+    ["a clean answer", CLEAN, headAt("main", "c".repeat(40))],
+    [
+      "an allowed unrelated answer",
+      UNRELATED_ALLOWED,
+      headAt("main", "c".repeat(40)),
+    ],
+    ["a held unrelated answer", UNRELATED_12, headAt("main", "c".repeat(40))],
+    ["a rejected read", null, headAt("main", "c".repeat(40))],
+    [
+      "a clean answer, only the branch name moved",
+      CLEAN,
+      headAt("dev", "a".repeat(40)),
+    ],
+  ] as const)(
+    "refuses when HEAD moved while the fresh read ran (%s)",
+    async (_, verdict, moved) => {
+      const info = vi.spyOn(toast, "info");
+      const { user, queryClient } = await settledOn(UNRELATED_ALLOWED);
+      const fresh = deferred<BranchMergePreview>();
+      preview = () => fresh.promise;
+      await user.click(action("Merge"));
+      await waitFor(() => expect(calls()).toBe(2));
+      // The move re-keys the hook; its own read never settles.
+      preview = () => new Promise(() => undefined);
+      act(() =>
+        queryClient.setQueryData(["repo", REPO, "status"], {
+          branch: moved,
+          entries: [],
+        }),
+      );
+      await act(async () =>
+        verdict ? fresh.resolve(verdict) : fresh.reject(new Error("boom")),
+      );
+      await waitFor(() => expect(info).toHaveBeenCalledWith(HEAD_MOVED_MERGE));
+      expect(info).not.toHaveBeenCalledWith(HEAD_MOVED);
+      expect(onRun).not.toHaveBeenCalled();
     },
   );
 });
@@ -557,17 +789,64 @@ describe("a fresh read that settles late", () => {
     expect(onRun).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["merge", "rebase"] as const)(
-    "does nothing after a repository switch (%s)",
-    async (mode) => {
+  it.each([
+    ["merge", "the store alone", "nothing was merged"],
+    ["merge", "the store and the prop", "nothing was merged"],
+    ["rebase", "the store alone", "nothing was rebased"],
+    ["rebase", "the store and the prop", "nothing was rebased"],
+  ] as const)(
+    "says nothing was done after a repository switch (%s, %s)",
+    async (mode, how, outcome) => {
       const info = vi.spyOn(toast, "info");
+      const error = vi.spyOn(toast, "error");
       const { first, firstA } = await pendingPress(mode);
-      act(() => useUiStore.setState({ repoPath: OTHER_REPO }));
+      if (how === "the store alone")
+        act(() => useUiStore.setState({ repoPath: OTHER_REPO }));
+      else harness("switch away");
       if (mode === "merge") await settle(first, CLEAN);
       else await settle(firstA, A_UNRELATED_12);
       expect(onRun).not.toHaveBeenCalled();
       expect(useConfirm.getState().request).toBeNull();
+      expect(info).toHaveBeenCalledWith(
+        `You switched repositories while the dialog was open — ${outcome} in picker.`,
+      );
+      expect(info).toHaveBeenCalledTimes(1);
+      expect(error).not.toHaveBeenCalled();
+    },
+  );
+
+  it("says nothing was rebased after a switch that lands as the confirm is answered", async () => {
+    const info = vi.spyOn(toast, "info");
+    const { firstA } = await pendingPress("rebase");
+    await settle(firstA, A_UNRELATED_12);
+    await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
+    act(() => {
+      useConfirm.getState().answer(true);
+      useUiStore.setState({ repoPath: OTHER_REPO });
+    });
+    await waitFor(() =>
+      expect(info).toHaveBeenCalledWith(
+        "You switched repositories while the dialog was open — nothing was rebased in picker.",
+      ),
+    );
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
+  it.each(["merge", "rebase"] as const)(
+    "does nothing after a switch to another repository and back (%s)",
+    async (mode) => {
+      const info = vi.spyOn(toast, "info");
+      const error = vi.spyOn(toast, "error");
+      const { first, firstA } = await pendingPress(mode);
+      harness("switch away");
+      harness("switch back");
+      if (mode === "merge") await settle(first, CLEAN);
+      else await settle(firstA, A_RELATED);
+      expect(onRun).not.toHaveBeenCalled();
+      expect(useConfirm.getState().request).toBeNull();
       expect(info).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
     },
   );
 });
@@ -765,11 +1044,59 @@ describe("Rebase mode", () => {
   });
 
   it.each([
+    // The same commit under another branch name: only the name moved.
+    ["branch", headAt("dev", "a".repeat(40))],
+    ["commit", headAt("main", "c".repeat(40))],
+  ])(
+    "re-reads under a new HEAD %s, never showing the old verdict",
+    async (_, moved) => {
+      const { queryClient } = await settledOnRebase(A_UNRELATED_12);
+      ancestry = () => new Promise(() => undefined);
+      act(() =>
+        queryClient.setQueryData(["repo", REPO, "status"], {
+          branch: moved,
+          entries: [],
+        }),
+      );
+      await waitFor(() => expect(aCalls()).toBe(2));
+      await waitFor(() => expect(screen.queryByText(REBASE_LINE)).toBeNull());
+      expect(action("Rebase")).not.toHaveAttribute("aria-disabled");
+    },
+  );
+
+  it.each([
+    [
+      "unborn",
+      A_UNBORN,
+      "main has no commits yet, so there's nothing to rebase.",
+    ],
+    ["missing", A_MISSING, "alien no longer exists. Pick another branch."],
+  ] as const)(
+    "names an %s answer and runs nothing",
+    async (_, verdict, message) => {
+      const error = vi.spyOn(toast, "error");
+      const { user } = await settledOnRebase(verdict);
+      // Only the press reads it: the box stays empty and Rebase enabled.
+      expect(screen.queryByText(/No shared history/)).toBeNull();
+      expect(action("Rebase")).not.toHaveAttribute("aria-disabled");
+      await user.click(action("Rebase"));
+      await waitFor(() => expect(error).toHaveBeenCalledWith(message));
+      expect(error).not.toHaveBeenCalledWith(CHECK_FAILED);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(aCalls()).toBe(2);
+      expect(useConfirm.getState().request).toBeNull();
+      expect(onRun).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
     ["related", A_RELATED],
     ["unrelated", A_UNRELATED_12],
+    ["unborn", A_UNBORN],
   ] as const)(
     "refuses when HEAD moved while the fresh read ran (%s)",
     async (_, verdict) => {
+      const error = vi.spyOn(toast, "error");
       const info = vi.spyOn(toast, "info");
       const { user, queryClient } = await settledOnRebase(A_RELATED);
       const fresh = deferred<BranchAncestry>();
@@ -784,6 +1111,7 @@ describe("Rebase mode", () => {
       );
       await act(async () => fresh.resolve(verdict));
       await waitFor(() => expect(info).toHaveBeenCalledWith(HEAD_MOVED));
+      expect(error).not.toHaveBeenCalled();
       expect(onRun).not.toHaveBeenCalled();
       expect(useConfirm.getState().request).toBeNull();
     },
@@ -791,6 +1119,7 @@ describe("Rebase mode", () => {
 
   it.each([
     ["an unknown answer", "unknown"],
+    ["a status this build doesn't name", "gone"],
     ["a rejected read", "rejected"],
   ])(
     "fails closed on %s: toasts, asks nothing, runs nothing",
@@ -799,7 +1128,7 @@ describe("Rebase mode", () => {
       const { user } = await settledOnRebase(A_UNRELATED_12);
       ancestry = async () => {
         if (how === "rejected") throw new Error("boom");
-        return A_UNKNOWN;
+        return how === "gone" ? A_GONE : A_UNKNOWN;
       };
       await user.click(action("Rebase"));
       await waitFor(() => expect(error).toHaveBeenCalledWith(CHECK_FAILED));

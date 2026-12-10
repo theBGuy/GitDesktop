@@ -1064,14 +1064,15 @@ impl GitDesktopMcp {
             return ok_text(stale_echo_report(&drop));
         }
         // Every SHA comes from THIS guard run: re-resolving HEAD or the upstream
-        // here would decide about a state the caller was never shown.
+        // here would decide about a state the caller was never shown. Keep rebases from
+        // the new tip, as the app's Keep does, so git skips a commit the upstream holds.
         crate::git::pull_guard::git_pull_rebase_decided_core(
             &self.state,
             self.repo.clone(),
             drop.branch.clone(),
             decision.clone(),
             drop.new_tip.clone(),
-            drop.merge_base.clone(),
+            drop.new_tip.clone(),
             drop.fork_point.clone(),
             drop.branch_tip.clone(),
         )
@@ -3558,6 +3559,58 @@ mod tests {
             subjects(&clone).await,
             vec!["V the victim", "teammate rewrite", "base"]
         );
+    }
+
+    /// Keep lands what the app's Keep lands: rebased from the new tip, so a commit the
+    /// rewritten upstream re-applied is skipped instead of conflicting with a later edit.
+    #[tokio::test]
+    async fn pull_rebase_decision_keep_lands_what_the_apps_keep_lands() {
+        async fn reapplied(tag: &str) -> (tempfile::TempDir, String) {
+            let (dir, clone) = vaporize_repo(tag).await;
+            let work_dir = dir.path().join("work");
+            let work = work_dir.to_string_lossy().into_owned();
+            std::fs::write(work_dir.join("v.txt"), "v\n").unwrap();
+            git(&work, &["add", "-A"]).await;
+            git(&work, &["commit", "-qm", "V again"]).await;
+            std::fs::write(work_dir.join("v.txt"), "w\n").unwrap();
+            git(&work, &["commit", "-qam", "edit v"]).await;
+            git(&work, &["push", "-q"]).await;
+            (dir, clone)
+        }
+        let want = vec!["edit v", "V again", "teammate rewrite", "base"];
+
+        let (_dir, clone) = reapplied("keep-twin-mcp").await;
+        let h = GitDesktopMcp::with_options(clone.clone(), false, false, true, false);
+        h.pull(Parameters(PullArgs {
+            mode: Some("rebase".into()),
+            decision: Some("keep".into()),
+            expected_drop_shas: Some(vec![at_risk_sha(&clone).await]),
+        }))
+        .await
+        .expect("keeping rebases cleanly");
+        assert_eq!(subjects(&clone).await, want, "MCP keep");
+
+        // The app's Keep (usePullDropGuard.tsx): keepBase = newTip, dropBase = forkPoint.
+        let (_gdir, gui) = reapplied("keep-twin-gui").await;
+        let g = GitDesktopMcp::with_options(gui.clone(), false, false, true, false);
+        let drop =
+            match crate::git::remote::git_pull_core(&g.state, gui.clone(), "rebase".into()).await {
+                Err(AppError::PullRebaseWouldDrop(drop)) => drop,
+                other => panic!("expected the guard's question, got {other:?}"),
+            };
+        crate::git::pull_guard::git_pull_rebase_decided_core(
+            &g.state,
+            gui.clone(),
+            drop.branch.clone(),
+            "keep".into(),
+            drop.new_tip.clone(),
+            drop.new_tip.clone(),
+            drop.fork_point.clone(),
+            drop.branch_tip.clone(),
+        )
+        .await
+        .expect("the app's keep rebases cleanly");
+        assert_eq!(subjects(&gui).await, want, "app keep");
     }
 
     /// Dropping is the answer that rewrites commits away, so it needs the destructive

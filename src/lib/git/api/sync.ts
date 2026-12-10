@@ -116,7 +116,9 @@ export interface PullWouldDrop {
   branchTip: string;
   /** The upstream tip a rebase would land on. */
   newTip: string;
-  /** Base BELOW the doomed commits, so a rebase from it replays them — `keep`. */
+  /** The commit the branch and the upstream share. Informational: Keep rebases
+   *  from `newTip`, so git skips any commit whose change the upstream already
+   *  holds. */
   mergeBase: string;
   /** Base ABOVE them, so a rebase from it leaves them behind — `drop`. */
   forkPoint: string;
@@ -128,7 +130,8 @@ export interface PullWouldDrop {
  *  would replay every local commit onto it. Wire shape pinned by error.rs's
  *  tests; narrow a thrown value to it with `isPullWouldReplay`
  *  (lib/error-summary.ts). It is answered through `gitPullRebaseDecided` with
- *  `keepBase` and `dropBase` both set to `newTip`. */
+ *  `keepBase` and `dropBase` both set to `newTip`, the pair the backend reads
+ *  as this replay. */
 export interface PullWouldReplay {
   kind: "pullRebaseWouldReplay";
   message: string;
@@ -143,8 +146,9 @@ export interface PullWouldReplay {
   branchTip: string;
   /** The upstream tip the replay lands on. */
   newTip: string;
-  /** Non-merge commits on the branch, at least one. It can exceed what git
-   *  replays: a commit whose patch the upstream already holds is skipped. */
+  /** The most commits the rebase would replay, at least one: merges included
+   *  when `rebase.rebaseMerges` may recreate them. Git skips any commit whose
+   *  change the upstream already holds. */
   count: number;
   /** Whether the repository is a shallow clone, false when that read failed. */
   shallow: boolean;
@@ -155,9 +159,10 @@ export interface PullWouldReplay {
 export type PullDecision = "keep" | "drop";
 
 /** What a decided pull rebases against. Every SHA is copied verbatim off the
- *  `PullWouldDrop` that raised the question — the app auto-fetches in the
- *  background, so re-deriving any of them would answer about a different state
- *  than the user was shown. */
+ *  refusal that raised the question — the app auto-fetches in the background,
+ *  so re-deriving any of them would answer about a different state than the
+ *  user was shown. Keep sends `newTip` as `keepBase`, Drop's `dropBase` is the
+ *  refusal's `forkPoint`, and a replay sends `newTip` for both. */
 export interface PullDecisionShas {
   /** The branch the guard asked about, so the answer can only ever land on it. */
   branch: string;

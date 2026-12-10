@@ -6741,14 +6741,23 @@ test("merge guard allowlists only the named non-argv const item", () => {
   assert.equal(fnHits[0].allowlisted, false);
 });
 
-test("merge guard accepts a checked function and both literal exemptions", () => {
+test("merge guard accepts a checked function and the control-op exemption", () => {
   for (const src of [
     'async fn guarded() { ignored_files_in_the_way(repo, sha, timeout).await?; run(&["merge", sha]); }',
     'fn abort() { run(&["merge", "--abort"]); }',
-    'fn ff() { run(&["merge", "--ff-only", "--no-overwrite-ignore", sha]); }',
   ]) {
     assert.deepEqual(mergeGuardHits(src), []);
   }
+});
+
+test("merge guard flags an ff-only merge with no guard call", () => {
+  const hits = mergeGuardHits(
+    'fn ff() { run(&["merge", "--ff-only", "--no-overwrite-ignore", sha]); }',
+  );
+  assert.deepEqual(
+    hits.map((h) => [h.fn, h.allowlisted]),
+    [["ff", false]],
+  );
 });
 
 test("merge guard requires its own executable guard call", () => {
@@ -6911,7 +6920,7 @@ test("merge guard ignores builder prose and declarations", () => {
   assert.deepEqual(mergeGuardHits(src), []);
 });
 
-test("merge guard limits fast-forward exemptions and skips control ops", () => {
+test("merge guard flags ff-only merges and pulls and skips control ops", () => {
   assert.equal(
     mergeGuardHits(
       'fn pull() { run(&["pull", "--ff-only", ' +
@@ -6930,12 +6939,12 @@ test("merge guard limits fast-forward exemptions and skips control ops", () => {
       );
     }
   }
-  assert.deepEqual(
+  assert.equal(
     mergeGuardHits(
       'fn ff() { run(&["-c", "a=b", "merge", "--ff-only", ' +
         '"--no-overwrite-ignore"]); }',
-    ),
-    [],
+    ).length,
+    1,
   );
 });
 
@@ -7291,33 +7300,46 @@ test("merge guard finds arrays wherever they sit", () => {
   }
 });
 
-test("merge guard voids the ff-only exemption beside an --overwrite-ignore", () => {
-  const ff = 'run(&["merge", "--ff-only", "--no-overwrite-ignore", sha]);';
-  assert.deepEqual(mergeGuardHits(unguarded(ff)), []);
-  for (const extra of [
-    'let flag = "--overwrite-ignore";',
-    'other.arg("--overwrite-ignore");',
-    'let raw = r"--overwrite-ignore";',
+test("merge guard flags an unguarded ff-only merge in every spelling", () => {
+  const ff = '"merge", "--ff-only", "--no-overwrite-ignore", sha';
+  const OW = 'const OW: &str = "--overwrite-ignore";\n';
+  for (const [pre, body] of [
+    ["", "run(&[" + ff + "]);"],
+    ["", "let a = vec![" + ff + "];\nrun(&a);"],
+    ["", 'run(&["-c", "a=b", ' + ff + "]);"],
+    ["", 'let flag = "--overwrite-ignore";\nrun(&[' + ff + "]);"],
+    [
+      "",
+      'Command::new("git").arg("merge").arg("--ff-only").arg("--no-overwrite-ignore");',
+    ],
+    [
+      "",
+      'let mut a = vec!["merge"]; a.push("--ff-only"); a.push("--no-overwrite-ignore");',
+    ],
+    ["", "let mut a = vec![" + ff + '];\na.push("--no-ff");'],
+    [
+      "",
+      'run(&["merge", "--no-ff", "--ff-only", "--no-overwrite-ignore", sha]);',
+    ],
+    ["", "let mut a = vec![" + ff + "];\na.extend(extra);"],
+    [OW, "let mut a = vec![" + ff + "];\na.push(OW);"],
+    [OW, 'run(&["merge", OW, "--ff-only", "--no-overwrite-ignore", sha]);'],
   ]) {
-    assert.equal(mergeGuardHits(unguarded(extra + "\n" + ff)).length, 1, extra);
+    const hits = mergeGuardHits(pre + unguarded(body));
+    assert.deepEqual(
+      hits.map((h) => [h.fn, h.allowlisted]),
+      [["unsafe_merge", false]],
+      body,
+    );
+    assert.deepEqual(
+      mergeGuardHits(
+        pre + unguarded("ignored_files_in_the_way(r, s, t);\n" + body),
+      ),
+      [],
+      body,
+    );
   }
-  assert.equal(
-    mergeGuardHits(
-      unguarded(
-        'Command::new("git").arg("merge").arg("--ff-only").arg("--no-overwrite-ignore");',
-      ),
-    ).length,
-    1,
-  );
-  // Flags in a separate push may be conditional, so they grant nothing.
-  assert.equal(
-    mergeGuardHits(
-      unguarded(
-        'let mut a = vec!["merge"]; a.push("--ff-only"); a.push("--no-overwrite-ignore");',
-      ),
-    ).length,
-    1,
-  );
+  // A control flag in a separate push may be conditional, so it grants nothing.
   assert.equal(
     mergeGuardHits(
       unguarded('let mut a = vec!["merge"]; if stop { a.push("--abort"); }'),
@@ -7385,6 +7407,8 @@ test("merge guard states its function scope and its blind spots", () => {
   assert.match(hit.fix, /no dominance/);
   assert.match(hit.fix, /pre-authorizes/);
   assert.match(MERGE_GUARD_NOTE, /^Not seen: /);
+  // No fast-forward exemption is left for a blind spot to void.
+  assert.doesNotMatch(MERGE_GUARD_NOTE, /ff-only|overwrite-ignore|--no-ff/);
 });
 
 test("merge guard resolves a verb through same-name shadowing", () => {
@@ -7511,62 +7535,6 @@ test("merge guard reads insert as argv only on an argv-shaped receiver", () => {
   ]) {
     assert.equal(mergeGuardHits(unguarded(body)).length, 1, body);
   }
-});
-
-test("merge guard voids the ff-only exemption on a later fast-forward flag", () => {
-  const ff = '"merge", "--ff-only", "--no-overwrite-ignore", sha';
-  for (const body of [
-    "let mut a = vec![" + ff + '];\na.push("--no-ff");',
-    "let mut a = vec![" + ff + '];\na.push("--ff");',
-    'run(&["merge", "--ff-only", "--no-overwrite-ignore", "--no-ff", sha]);',
-    "let mut a = vec![" + ff + "];\na.extend(extra);",
-    "let mut a = vec![" + ff + "];\na.extend_from_slice(&flags);",
-    'let f = if x { "--ff" } else { "--stat" };\nlet mut a = vec![' +
-      ff +
-      "];\na.push(f);",
-  ]) {
-    assert.equal(mergeGuardHits(unguarded(body)).length, 1, body);
-  }
-  // A fast-forward flag BEFORE --ff-only loses to it.
-  assert.deepEqual(
-    mergeGuardHits(
-      unguarded(
-        'run(&["merge", "--no-ff", "--ff-only", "--no-overwrite-ignore", sha]);',
-      ),
-    ),
-    [],
-  );
-});
-
-test("merge guard voids the ff-only exemption on a resolved --overwrite-ignore", () => {
-  for (const src of [
-    [
-      'const OW: &str = "--overwrite-ignore";',
-      unguarded(
-        'let mut a = vec!["merge", "--ff-only", "--no-overwrite-ignore", sha];\na.push(OW);',
-      ),
-    ].join("\n"),
-    [
-      'const OW: &str = "--overwrite-ignore";',
-      unguarded(
-        'run(&["merge", "--ff-only", "--no-overwrite-ignore", OW, sha]);',
-      ),
-    ].join("\n"),
-  ]) {
-    assert.equal(mergeGuardHits(src).length, 1, src);
-  }
-  // An --overwrite-ignore BEFORE the last --no-overwrite-ignore loses to it.
-  assert.deepEqual(
-    mergeGuardHits(
-      [
-        'const OW: &str = "--overwrite-ignore";',
-        unguarded(
-          'run(&["merge", OW, "--ff-only", "--no-overwrite-ignore", sha]);',
-        ),
-      ].join("\n"),
-    ),
-    [],
-  );
 });
 
 test("merge guard skips --shallow-file and its value before the verb", () => {
@@ -7846,7 +7814,7 @@ test("merge guard resets a receiver at a collection-removal call", () => {
   }
 });
 
-test("merge guard bounds later flags at a reset that runs first", () => {
+test("merge guard flags an ff-only merge whatever follows its run", () => {
   const safe =
     'let mut a = vec!["merge", "--ff-only", "--no-overwrite-ignore", sha];\nrun(&a);\n';
   for (const body of [
@@ -7855,11 +7823,6 @@ test("merge guard bounds later flags at a reset that runs first", () => {
     safe + 'a.clear();\na.push("--no-ff");',
     safe + 'let a = vec!["log", "--no-ff"];\nrun(&a);',
     safe + 'a = vec!["log", "--no-ff"];',
-  ]) {
-    assert.deepEqual(mergeGuardHits(unguarded(body)), [], body);
-  }
-  // A bound that may not run, or a partial removal, ends nothing.
-  for (const body of [
     safe + 'if x { a = vec!["log"]; }\na.push("--no-ff");\nrun(&a);',
     safe + 'if x { a.clear(); }\na.push("--no-ff");\nrun(&a);',
     safe + 'a.pop();\na.push("--no-ff");',
@@ -7873,9 +7836,10 @@ test("merge guard keeps its exemptions and flag non-hits under the new passes", 
   for (const body of [
     'let mut args = vec!["merge", "--no-overwrite-ignore"];\nargs.extend(["-X", "ours"]);\nignored_files_in_the_way(r, s, t);',
     'let mut args: Vec<&str> = Vec::new();\nargs.extend(["-X", "ours"]);',
-    'run(&["merge", "--ff-only", "--no-overwrite-ignore", sha]);',
-    'let a = vec!["merge", "--ff-only", "--no-overwrite-ignore", sha];\nrun(&a);',
-    'run(&["-c", "a=b", "merge", "--ff-only", "--no-overwrite-ignore", sha]);',
+    'run(&["merge", "--abort"]);',
+    'let a = vec!["merge", "--continue"];\nrun(&a);',
+    'run(&["-c", "a=b", "merge", "--quit"]);',
+    'let a = vec!["merge", "--ff-only", "--no-overwrite-ignore", sha];\nrun(&a);\nignored_files_in_the_way(r, s, t);',
     'let mut a = vec!["merge"];\nif stop { a.push("--abort"); }\nignored_files_in_the_way(r, s, t);',
   ]) {
     assert.deepEqual(mergeGuardHits(unguarded(body)), [], body);

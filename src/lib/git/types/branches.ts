@@ -156,27 +156,40 @@ export interface MergePreview {
 }
 
 /** `git_merge_preview`'s answer for the branch picker: `MergePreview`'s statuses
- *  plus "unrelated" (no commit in common with HEAD). `replayCount` (the
- *  non-merge commits on HEAD) is sent only with "unrelated"; `shallow` only with
- *  "unrelated" and only when its read answered, so readers test
- *  `shallow === true` and an absent key reads as not shallow. */
+ *  plus "unrelated" (no commit in common with HEAD). `replayCount` (the most a
+ *  rebase would replay: HEAD's commits, merges left out only while
+ *  `rebase.rebaseMerges` is unset or false) is sent only with "unrelated";
+ *  `shallow` only with "unrelated" and only when its read answered, so readers
+ *  test `shallow === true` and an absent key reads as not shallow. */
 export interface BranchMergePreview {
   status: MergePreview["status"] | "unrelated";
   conflicts: string[];
   replayCount?: number;
   shallow?: boolean;
-  /** Sent only with "unrelated", and only when its read answered: whether
-   *  HEAD's `branch.<name>.mergeoptions` lets a plain `git merge` join the
-   *  two histories. Readers test `mergeAllowed === true`. */
+  /** Sent only with "unrelated", and only when its read answered: whether the
+   *  allow-unrelated-histories flag is effective in HEAD's merge options
+   *  (`branch.<name>.mergeoptions`); false too when those options give a
+   *  commit message git stops as empty, or one that holds only whitespace.
+   *  Readers test `mergeAllowed === true`. */
   mergeAllowed?: boolean;
+  /** Sent only with "unrelated": true when the fast-forward policy before
+   *  command-line flags reads "only" as the backend reads it (an unreadable
+   *  policy reads true), so a merge without `--no-ff` is held even when
+   *  `mergeAllowed`. A strategy that never fast-forwards (`-s ours` or
+   *  `-s subtree`, or `pull.twohead` naming either) is not read here and lifts
+   *  the refusal in git. The dialog's "Always create a merge commit" option
+   *  overrides it. */
+  mergeFfOnly?: boolean;
 }
 
 /** `git_merge_ancestry`'s answer for the picker's Rebase: whether HEAD and the
- *  branch share a commit, read without predicting a merge. "unknown" is any
- *  read that answered neither way. `replayCount` (HEAD's non-merge commits) and
- *  `shallow` ride only "unrelated", each absent when its own read failed. */
+ *  branch share a commit, read without predicting a merge. "unborn" is a HEAD
+ *  with no commit, "missing" a picked branch that no longer resolves to one, and
+ *  "unknown" every other read that answered neither way. `replayCount` (the most
+ *  a rebase would replay, counted as on `BranchMergePreview`) and `shallow` ride
+ *  only "unrelated", each absent when its own read failed. */
 export interface BranchAncestry {
-  status: "unrelated" | "related" | "unknown";
+  status: "unrelated" | "related" | "unborn" | "missing" | "unknown";
   replayCount?: number;
   shallow?: boolean;
 }

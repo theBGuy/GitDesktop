@@ -2245,14 +2245,14 @@ test("the replay refusal presents Rust's sentence under Pull blocked", () => {
 
 test("isPullWouldReplay accepts the pinned payloads", () => {
   const one = wire(
-    String.raw`{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 1 local commit onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":1,"shallow":true}`,
+    String.raw`{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 1 local commit onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":"https://github.com/acme/app.git","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":1,"shallow":false}`,
+  );
+  const noUrl = wire(
+    String.raw`{"kind":"pullRebaseWouldReplay","message":"Pulling with rebase would replay 12 local commits onto origin/main, which shares no history with main.","branch":"main","upstream":"origin/main","remoteUrl":null,"branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","count":12,"shallow":true}`,
   );
   assert.equal(noShared.isPullWouldReplay(one), true);
   assert.equal(noShared.isPullWouldReplay(REPLAY_12), true);
-  assert.equal(
-    noShared.isPullWouldReplay({ ...REPLAY_12, remoteUrl: null }),
-    true,
-  );
+  assert.equal(noShared.isPullWouldReplay(noUrl), true);
 });
 
 test("isPullWouldReplay rejects what the confirm can't act on", () => {

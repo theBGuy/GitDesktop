@@ -6,12 +6,12 @@ use tauri::State;
 
 use crate::error::{AppError, AppResult};
 use crate::git::branches::{restore_upstream, UPSTREAM_ATOM_INDEX, UPSTREAM_WRITE_FAILED};
-use crate::git::ignored_guard::{self, ignored_files_in_the_way};
+use crate::git::ignored_guard;
 use crate::git::runner::{
     acquire_repo_lock, config_lock_busy, holder_label, is_config_lock_contention, run_git,
     run_git_config_write_held, run_git_mutating_config_write, run_git_raw, subcommand_of,
     with_config_write_lock, ConfigWriteHeld, GitOutput, CONFIG_LOCK_BUSY_LEAD, DEFAULT_TIMEOUT,
-    LOCK_WAIT_TIMEOUT, NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    LOCK_WAIT_TIMEOUT, NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT,
 };
 use crate::state::AppState;
 

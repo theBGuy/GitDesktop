@@ -1893,15 +1893,14 @@ function useDeclarationSpans(masked) {
 // (`for op in ["merge", …]`, `[…].contains(x)`, `[op, "in progress"].join(" ")`
 // with `op` chosen by if/else) — an `item` or fn row; a non-git receiver
 // taking the word (`PathBuf::push("merge")`, `path_segments_mut().push(…)`,
-// `Arg::new("merge")`); safe ff-only shapes outside one array literal (a
-// `.args([…])` chain, error text naming --overwrite-ignore, `-c merge.ff=only`);
-// `#[cfg(any(test, …))]` items and `#![cfg(test)]` files, scanned as
-// production; a const TABLE of argvs, whose inner arrays report `<unresolved>`;
-// a closure parameter shadowing an outer `let` of the verb's name; a union of
-// two control flags (`if a { "--abort" } else { "--quit" }`), which grants no
-// exemption; an integer-keyed map's `insert(0, "merge")`; `insert(1, "--ff")`
-// on an argv, modelled as an append; a merge/pull-led literal spliced in after
-// another verb (`vec!["log"]` then `.extend(["merge", x])`), a site by design.
+// `Arg::new("merge")`); `#[cfg(any(test, …))]` items and `#![cfg(test)]`
+// files, scanned as production; a const TABLE of argvs, whose inner arrays
+// report `<unresolved>`; a closure parameter shadowing an outer `let` of the
+// verb's name; a union of two control flags
+// (`if a { "--abort" } else { "--quit" }`), which grants no exemption; an
+// integer-keyed map's `insert(0, "merge")`; a merge/pull-led literal spliced
+// in after another verb (`vec!["log"]` then `.extend(["merge", x])`), a site
+// by design.
 export const MERGE_GUARD_ALLOWLIST = [
   {
     file: "forge/gitlab.rs",
@@ -1935,7 +1934,14 @@ export const MERGE_GUARD_ALLOWLIST = [
     fn: "plain_merge_argv",
     builder: true,
     rationale:
-      "argv builder; merge_pinned and merge_pinned_autostash run the guard",
+      "argv builder; merge_pinned, merge_pinned_autostash and merge_fetched run the guard",
+  },
+  {
+    file: "git/ignored_guard.rs",
+    fn: "refuse_ignored_before_bare_pull",
+    guard: true,
+    rationale:
+      "the bare-pull check over the fallback's fetched for-merge records and the upstream",
   },
 ];
 
@@ -1964,11 +1970,8 @@ export const MERGE_GUARD_NOTE =
   "stringify!, format! with arguments, `as &str`, Into::into, a `{ … }` block, " +
   "tuple destructuring; argv split out of one string or built by concat! or a " +
   "macro_rules! expansion; a merge option's VALUE (-m, -F, -s, -X, " +
-  "--into-name) spelling --no-overwrite-ignore or a control op; an " +
-  "--overwrite-ignore, --ff or --no-ff held in a variable the resolver cannot " +
-  "read, or an opaque single push/arg after --ff-only; a long option " +
-  "abbreviated (`--overwrite-ignor`, `--ff-onl`); a builder " +
-  "re-exported under another name and called from a third file; git run " +
+  "--into-name) spelling a control op; a builder re-exported under another " +
+  "name and called from a third file; git run " +
   "through a shell command string";
 
 // git's global options that take their value as the NEXT element (git.c
@@ -1985,7 +1988,6 @@ const GIT_VALUE_OPTIONS = new Set([
   "--shallow-file",
 ]);
 const CONTROL_FLAGS = ["--abort", "--continue", "--quit"];
-const OVERWRITE_IGNORE_RE = /(?<![\w-])--overwrite-ignore(?![\w-])/;
 // Words after which a `[` opens an array rather than indexing. Not `let`: a
 // `[` after `let`, `if let` or `while let` is always a slice pattern.
 const EXPR_KEYWORDS = new Set([
@@ -2299,8 +2301,7 @@ function rustFunctions(masked) {
 // the first element past git's global options; a `merge`/`pull` verb makes a
 // site. Control-op flags exempt only from inside the verb's own UNIT (its
 // literal or its one chained call expression), since a separate push may be
-// conditional; the ff-only pair exempts only from inside the verb's literal.
-// Every pass can only ADD sites (fail closed): each literal alone, each
+// conditional. Every pass can only ADD sites (fail closed): each literal alone, each
 // receiver's whole fold, and each receiver event against just the elements
 // that dominate it.
 export function checkMergeIgnoredGuard(
@@ -2393,11 +2394,6 @@ export function checkMergeIgnoredGuard(
       });
     }
   }
-  const overwritesIgnored = (at) => {
-    const fn = innermost(at);
-    return OVERWRITE_IGNORE_RE.test(fn ? code.slice(fn.open, fn.close) : code);
-  };
-
   // const/static items, anchored at a statement start so the `static` of a
   // `&'static str` annotation is never read as one.
   const items = [];
@@ -2845,37 +2841,10 @@ export function checkMergeIgnoredGuard(
     if (!itemUnits.has(unit)) sequences.push(unit.elements);
   }
 
-  // Whether the ff-only pair in the verb's own literal still holds: git takes
-  // the LAST fast-forward flag and the last overwrite flag, so a later --ff or
-  // --no-ff, an opaque splice after --ff-only, or an --overwrite-ignore after
-  // the last --no-overwrite-ignore (resolved, or anywhere in the function's
-  // text) turns the run back into a strategy merge.
-  const ffOnlyHolds = (seq, k) => {
-    const own = (el, i) => i > k && el.unit === seq[k].unit;
-    const ff = seq.findIndex(
-      (el, i) => own(el, i) && definite(el) === "--ff-only",
-    );
-    if (
-      ff < 0 ||
-      !seq.some(
-        (el, i) => own(el, i) && definite(el) === "--no-overwrite-ignore",
-      )
-    )
-      return false;
-    const keep = seq.findLastIndex(
-      (el) => definite(el) === "--no-overwrite-ignore",
-    );
-    for (let i = ff + 1; i < seq.length; i++) {
-      const el = seq[i];
-      if (el.opaque || el.values?.some((v) => v === "--ff" || v === "--no-ff"))
-        return false;
-    }
-    for (let i = keep + 1; i < seq.length; i++) {
-      if (seq[i].values?.includes("--overwrite-ignore")) return false;
-    }
-    return !overwritesIgnored(seq[k].at);
-  };
-  // The verb's index when `seq` runs merge/pull with no exemption, else -1.
+  // The verb's index when `seq` runs merge/pull with no exemption, else -1. A
+  // --ff-only merge is a site too: a never-fast-forward strategy merges
+  // anyway, and under `subtree` that merge replaces ignored files through
+  // --no-overwrite-ignore.
   const mergeVerb = (seq) => {
     const k = argvVerb(seq);
     if (k === null) return -1;
@@ -2885,12 +2854,6 @@ export function checkMergeIgnoredGuard(
       .filter((el) => el.unit === seq[k].unit)
       .map(definite);
     if (own.some((flag) => CONTROL_FLAGS.includes(flag))) return -1;
-    if (
-      definite(seq[k]) === "merge" &&
-      seq[k].unit.literal &&
-      ffOnlyHolds(seq, k)
-    )
-      return -1;
     return k;
   };
   for (const seq of sequences) {
@@ -2913,9 +2876,9 @@ export function checkMergeIgnoredGuard(
   // Context only ADDS sites. Each receiver event is judged again against just
   // the earlier elements that dominate it since the last reset or removal, so
   // a sibling branch's verb or a cleared receiver can't dismiss what it adds.
-  // Later elements stay in view, since they can only void an exemption, until
-  // the receiver's lifetime ends: a reset's own elements and whatever a reset
-  // or `.clear()` dominates build another argv.
+  // Later elements are inert, since `mergeVerb` reads control flags only from
+  // the verb's own unit; a reset's own elements and whatever a reset or
+  // `.clear()` dominates build another argv.
   const byKey = new Map();
   for (const event of events) {
     if (!byKey.has(event.key)) byKey.set(event.key, []);

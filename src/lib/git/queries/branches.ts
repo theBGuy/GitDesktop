@@ -434,8 +434,8 @@ export function useMergeBranch(repo: string) {
  *  Strategy-aware, so the prediction matches what the merge will actually do.
  *  The key carries HEAD's branch and commit: a verdict renders only for the HEAD
  *  it was read under. A cached "unrelated" is always stale, so a reopen, a
- *  returning pick or a refocus re-reads it; Merge stays held on it until the
- *  fresh answer lands. */
+ *  returning pick or a refocus re-reads it; until the fresh answer lands the
+ *  picker shows the cached one, held or free as it says. */
 export function mergePreviewOptions(
   repo: string,
   branch: string,

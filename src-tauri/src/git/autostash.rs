@@ -83,6 +83,60 @@ pub(crate) async fn autostash_push(repo: &str) -> AppResult<bool> {
     Ok(!crate::git::ops::stash_saved_nothing(&out.stdout_lossy()))
 }
 
+/// The refusal [`stashed_compound`] reports when its stash changed what git config reads.
+pub(crate) fn stash_changes_config(what: &str) -> String {
+    format!(
+        "Stashing your changes would change the Git settings this {what} runs with: a file in \
+         your working tree that your Git config includes has uncommitted changes. Commit or \
+         discard those changes, then try again."
+    )
+}
+
+/// Every value git config reads here, includes resolved by git itself.
+async fn config_dump(repo: &str) -> AppResult<Vec<u8>> {
+    Ok(
+        run_git(Some(repo), &["config", "--list", "-z"], DEFAULT_TIMEOUT)
+            .await?
+            .stdout,
+    )
+}
+
+/// stash → `run` → settle for the pull and merge compounds. A stash can rewrite a tracked
+/// file the config includes, and the app read that config before the stash, so `run` runs
+/// only when the dump read before the stash equals the one after it; otherwise the
+/// operation fails with [`stash_changes_config`] and the stash is popped back with its index.
+pub(crate) async fn stashed_compound<F, Fut>(
+    repo: &str,
+    op_name: &str,
+    what: &str,
+    run: F,
+) -> AppResult<AutostashOutcome>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = AppResult<GitOutput>>,
+{
+    let before = config_dump(repo).await?;
+    let stashed = autostash_push(repo).await?;
+    if stashed && !matches!(config_dump(repo).await, Ok(after) if after == before) {
+        let stderr = stash_changes_config(what);
+        // Nothing ran on top of the stash, so `--index` can put the staged half back as it
+        // was; a pop it refuses keeps the entry, the user's copy of both halves.
+        let restored = matches!(
+            run_git_raw(Some(repo), &["stash", "pop", "--index"], DEFAULT_TIMEOUT).await,
+            Ok(out) if out.code == 0
+        );
+        return Ok(if restored {
+            AutostashOutcome::OpFailedRestored { stderr }
+        } else {
+            AutostashOutcome::OpFailedStashKept {
+                stderr,
+                in_progress: false,
+            }
+        });
+    }
+    settle(repo, op_name, stashed, true, run().await).await
+}
+
 /// Raw so a conflicted pop (exit 1) can be classified rather than propagated.
 async fn autostash_pop(repo: &str) -> AppResult<GitOutput> {
     run_git_raw(Some(repo), &["stash", "pop"], DEFAULT_TIMEOUT).await
@@ -260,31 +314,51 @@ pub(crate) async fn git_pull_autostash_core(
         "merge" => "--no-rebase",
         _ => "--ff-only",
     };
-    // Same label as `git_pull_core`: the operation a conflicted pull pauses is the
-    // mode it RAN. A refused `--ff-only` leaves nothing unmerged, so its label
-    // never surfaces.
-    let paused = if mode == "rebase" { "rebase" } else { "merge" };
+    crate::git::pull_guard::refuse_invalid_autostash_keys(&repo_path).await?;
     // Every mode splits into a network phase and a local one (git::pull_guard), so the
     // transfer runs before anything is stashed and holds the network domain alone.
     // Rebase mode additionally runs the fork-point guard there — bare
     // `git pull --rebase` can silently drop a pushed commit a force-push rewrote away.
-    if mode == "rebase" {
-        if let Some(outcome) =
-            crate::git::pull_guard::guarded_pull_autostash(state, &repo_path).await?
-        {
-            return Ok(outcome);
+    // A configured subtree strategy or option refuses the rebase pull before the guard runs.
+    let examined = if mode == "rebase" {
+        crate::git::pull_guard::refuse_subtree_rebase_pull(&repo_path).await?;
+        match crate::git::pull_guard::guarded_pull_autostash(state, &repo_path).await? {
+            crate::git::pull_guard::Guarded::Done(outcome) => return Ok(outcome),
+            crate::git::pull_guard::Guarded::StoodDown(examined) => Some(examined),
         }
     } else if let Some(plain) =
         crate::git::pull_guard::pin_plain_pull(state, &repo_path, mode != "merge").await?
     {
         return crate::git::pull_guard::merge_pinned_autostash(state, &repo_path, &plain).await;
-    }
+    } else {
+        None
+    };
+    stash_pull_fallthrough(state, &repo_path, &mode, flag, examined.as_ref()).await
+}
+
+/// [`git_pull_autostash_core`] past its split phases; `examined` is what a rebase-mode
+/// guard stood down on.
+pub(crate) async fn stash_pull_fallthrough(
+    state: &AppState,
+    repo_path: &str,
+    mode: &str,
+    flag: &str,
+    examined: Option<&crate::git::pull_guard::Examined>,
+) -> AppResult<AutostashOutcome> {
+    let repo_path = repo_path.to_string();
+    // Same label as `git_pull_core`: the operation a conflicted pull pauses is the
+    // mode it RAN. A refused `--ff-only` leaves nothing unmerged, so its label
+    // never surfaces.
+    let paused = if mode == "rebase" { "rebase" } else { "merge" };
     // A read that shells out to git itself — resolve it BEFORE taking the lock.
     let cred = crate::forge::credential_config_for_remote(&repo_path, "origin").await?;
 
     let domain = state.working_tree_lock(&repo_path).await;
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a pull").await?;
     crate::git::ops::refuse_mid_op(&repo_path).await?;
+    if let Some(examined) = examined {
+        crate::git::pull_guard::ensure_examined_current(&repo_path, examined).await?;
+    }
 
     // The fall-through's transfer serializes with the network domain (the auto-fetch
     // runs there), and the hold is taken BEFORE the stash so it spans
@@ -294,22 +368,31 @@ pub(crate) async fn git_pull_autostash_core(
     let network = state.network_lock(&repo_path).await;
     let _net_guard = acquire_repo_lock(&network, NETWORK_LOCK_WAIT_TIMEOUT, "a pull").await?;
 
-    // Commits the pull's own transfer brings are not checked.
+    // Fetch once and merge the fetched commit where git's pull can be reproduced, so the
+    // check reads what the merge brings; otherwise bare pull runs below, its check against
+    // the commits the fallback's fetch marked for merge (none on Arm L) and the upstream,
+    // and the commits its own transfer brings are not checked.
+    let fetched = match crate::git::pull_guard::fallback_pull(
+        state,
+        &repo_path,
+        &cred,
+        mode,
+        crate::git::pull_guard::FallbackRoute::Autostash,
+    )
+    .await?
+    {
+        crate::git::pull_guard::Fallback::Merged(result) => return result,
+        crate::git::pull_guard::Fallback::Bare { fetched, .. } => fetched,
+        crate::git::pull_guard::Fallback::Legacy => Vec::new(),
+    };
     if mode != "rebase" {
-        if let Some(target) = ignored_guard::upstream_commit(&repo_path).await? {
-            if ignored_guard::pull_can_merge(&repo_path, &target, mode != "merge").await? {
-                let paths = ignored_files_in_the_way(&repo_path, &target, WORKTREE_OP_TIMEOUT)
-                    .await
-                    .map_err(|e| ignored_guard::check_failed("Pull", e))?;
-                if !paths.is_empty() {
-                    return Err(ignored_guard::pull_refusal(&paths));
-                }
-            }
-        }
+        ignored_guard::refuse_ignored_before_bare_pull(&repo_path, mode != "merge", &fetched)
+            .await?;
     }
-    let stashed = autostash_push(&repo_path).await?;
-    let op = run_git_with_creds_once(&repo_path, &cred, &["pull", flag], NETWORK_TIMEOUT).await;
-    settle(&repo_path, paused, stashed, true, op).await
+    stashed_compound(&repo_path, paused, "pull", || async {
+        run_git_with_creds_once(&repo_path, &cred, &["pull", flag], NETWORK_TIMEOUT).await
+    })
+    .await
 }
 
 /// Merge `branch` into the current one with the uncommitted changes stashed across
@@ -336,28 +419,38 @@ pub(crate) async fn git_merge_autostash_core(
     let network = state.network_lock(&repo_path).await;
     let _net_guard = acquire_repo_lock(&network, NETWORK_LOCK_WAIT_TIMEOUT, "a merge").await?;
     let rev = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
-    if let Some(incoming_sha) =
-        ignored_guard::target_commit(&repo_path, &rev, DEFAULT_TIMEOUT, "Merge").await?
-    {
-        let paths = ignored_files_in_the_way(&repo_path, &incoming_sha, DEFAULT_TIMEOUT)
-            .await
-            .map_err(|e| ignored_guard::check_failed("Merge", e))?;
-        if !paths.is_empty() {
-            return Err(ignored_guard::merge_refusal(&branch, &paths));
-        }
-    }
+    let refuses_unrelated =
+        match ignored_guard::target_commit(&repo_path, &rev, DEFAULT_TIMEOUT, "Merge").await? {
+            Some(incoming_sha) => {
+                // A subtree merge writes where the ignored-file check can't follow.
+                if crate::git::ops::merge_config_names_subtree(&repo_path, false)
+                    .await
+                    .map_err(|e| ignored_guard::check_failed("Merge", e))?
+                {
+                    return Err(ignored_guard::subtree_refusal("Merge"));
+                }
+                let paths = ignored_files_in_the_way(&repo_path, &incoming_sha, DEFAULT_TIMEOUT)
+                    .await
+                    .map_err(|e| ignored_guard::check_failed("Merge", e))?;
+                if !paths.is_empty() {
+                    return Err(ignored_guard::merge_refusal(&branch, &paths));
+                }
+                ignored_guard::refuses_as_unrelated(&repo_path, &incoming_sha, DEFAULT_TIMEOUT)
+                    .await
+            }
+            None => false,
+        };
 
-    let stashed = autostash_push(&repo_path).await?;
-    // Read AFTER the push: it can mint `refs/stash`, which a bare `stash` resolves
-    // to before refs/heads, so only the post-push read sees that ambiguity.
-    let rev = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
-    let op = run_git_raw(
-        Some(&repo_path),
-        &["merge", "--no-edit", "--no-overwrite-ignore", &rev],
-        DEFAULT_TIMEOUT,
-    )
-    .await;
-    settle(&repo_path, "merge", stashed, true, op).await
+    stashed_compound(&repo_path, "merge", "merge", || async {
+        // Read AFTER the push: it can mint `refs/stash`, which a bare `stash` resolves
+        // to before refs/heads, so only the post-push read sees that ambiguity.
+        let rev = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
+        let mut argv = vec!["merge", "--no-edit", "--no-overwrite-ignore"];
+        ignored_guard::pin_unrelated(&mut argv, refuses_unrelated);
+        argv.push(&rev);
+        run_git_raw(Some(&repo_path), &argv, WORKTREE_OP_TIMEOUT).await
+    })
+    .await
 }
 
 /// Rebase the current branch onto `branch` with the uncommitted changes stashed
@@ -393,7 +486,7 @@ pub(crate) async fn git_rebase_autostash_core(
     let op = run_git_raw(
         Some(&repo_path),
         &["-c", "core.editor=true", "rebase", &rev],
-        DEFAULT_TIMEOUT,
+        WORKTREE_OP_TIMEOUT,
     )
     .await;
     settle(&repo_path, "rebase", stashed, true, op).await
@@ -439,7 +532,7 @@ pub(crate) async fn git_rebase_onto_autostash_core(
             &new_base,
             &old_base,
         ],
-        DEFAULT_TIMEOUT,
+        WORKTREE_OP_TIMEOUT,
     )
     .await;
     settle(&repo_path, "rebase", stashed, true, op).await
@@ -776,6 +869,15 @@ mod tests {
             .stdout_lossy()
     }
 
+    /// The config-changing-stash refusal for a pull, character for character.
+    #[test]
+    fn the_stash_changes_config_refusal_is_the_ruled_text_for_a_pull() {
+        assert_eq!(
+            stash_changes_config("pull"),
+            "Stashing your changes would change the Git settings this pull runs with: a file in your working tree that your Git config includes has uncommitted changes. Commit or discard those changes, then try again."
+        );
+    }
+
     /// `core.autocrlf=false` keeps every checkout/stash-pop byte-exact regardless of
     /// the machine's global git config — content assertions below depend on it.
     async fn configure(repo: &str) {
@@ -953,7 +1055,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pull_autostash_restores_changes_when_ff_only_refuses() {
+    async fn pull_autostash_refuses_a_diverged_ff_only_pull_before_stashing() {
         let (dir, work, clone) = setup_clone("pull-restore").await;
         write(&dir.path().join("work"), "a.txt", "upstream\n");
         commit_all(&work, "upstream").await;
@@ -965,15 +1067,16 @@ mod tests {
         commit_all(&clone, "local").await;
         write(&clone_dir, "b.txt", "dirty\n");
 
+        // The app reads the divergence itself and refuses before the stash.
         let state = AppState::default();
-        let outcome = git_pull_autostash_core(&state, clone.clone(), "ffOnly".into())
+        let err = git_pull_autostash_core(&state, clone.clone(), "ffOnly".into())
             .await
-            .unwrap();
+            .unwrap_err();
         assert!(
-            matches!(outcome, AutostashOutcome::OpFailedRestored { .. }),
-            "{outcome:?}"
+            matches!(&err, AppError::Git { code: 128, stderr }
+                if stderr == crate::git::ops::FF_ONLY_REFUSAL_LINE),
+            "{err:?}"
         );
-        assert!(!stderr_of(&outcome).is_empty());
         assert_eq!(read(&clone_dir, "b.txt"), "dirty\n");
         assert!(stash_list(&clone).await.is_empty());
     }
@@ -1256,6 +1359,137 @@ mod tests {
         assert!(!stderr_of(&outcome).is_empty());
         assert_eq!(read(dir.path(), "b.txt"), "dirty\n");
         assert!(stash_list(&repo).await.is_empty());
+    }
+
+    /// `main` whose tracked `shared.gitconfig`, included into `.git/config`, sets
+    /// `branch.main.mergeoptions = --allow-unrelated-histories`, under an uncommitted edit
+    /// that sets `--no-ff` instead; an ignored `local.cfg` holding `SECRET`; and an
+    /// unrelated branch `other` that tracks `local.cfg`.
+    async fn setup_join_after_the_stash(marker: &str) -> (tempfile::TempDir, String) {
+        let dir = temp(marker);
+        let repo = dir.path().to_string_lossy().into_owned();
+        let shared = |word: &str| format!("[branch \"main\"]\n\tmergeoptions = {word}\n");
+        git(&repo, &["init", "-b", "main"]).await;
+        configure(&repo).await;
+        write(dir.path(), ".gitignore", "local.cfg\n");
+        write(
+            dir.path(),
+            "shared.gitconfig",
+            &shared("--allow-unrelated-histories"),
+        );
+        commit_all(&repo, "base").await;
+        git(&repo, &["checkout", "-q", "--orphan", "other"]).await;
+        git(&repo, &["rm", "-rq", "--cached", "."]).await;
+        std::fs::remove_file(dir.path().join(".gitignore")).unwrap();
+        std::fs::remove_file(dir.path().join("shared.gitconfig")).unwrap();
+        write(dir.path(), "local.cfg", "THEIRS\n");
+        commit_all(&repo, "unrelated").await;
+        git(&repo, &["checkout", "-q", "main"]).await;
+        write(dir.path(), "local.cfg", "SECRET\n");
+        git(&repo, &["config", "include.path", "../shared.gitconfig"]).await;
+        write(dir.path(), "shared.gitconfig", &shared("--no-ff"));
+        (dir, repo)
+    }
+
+    /// The merge route: the ignored-file check skips `other` as git would refuse it
+    /// before the stash; the stash puts back the config that lets git join it, so the
+    /// merge must not run.
+    #[tokio::test]
+    async fn merge_autostash_refuses_a_stash_that_changes_the_config() {
+        let (dir, repo) = setup_join_after_the_stash("merge-unrelated-pin").await;
+        let head = git(&repo, &["rev-parse", "HEAD"]).await;
+
+        let state = AppState::default();
+        let outcome = git_merge_autostash_core(&state, repo.clone(), "other".into())
+            .await
+            .unwrap();
+        assert_eq!(read(dir.path(), "local.cfg"), "SECRET\n", "{outcome:?}");
+        let AutostashOutcome::OpFailedRestored { stderr } = &outcome else {
+            panic!("expected the config refusal, restored: {outcome:?}");
+        };
+        assert_eq!(stderr, &stash_changes_config("merge"));
+        assert!(!crate::git::ops::op_in_progress(&repo).await);
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).await, head);
+        assert!(read(dir.path(), "shared.gitconfig").contains("--no-ff"));
+        assert!(stash_list(&repo).await.is_empty());
+    }
+
+    /// Commits `mm.txt` and `gone.txt`, then leaves `mm.txt` staged in part (`MM`), a
+    /// staged new `new.txt`, `gone.txt` staged as deleted and an untracked `loose.txt`.
+    /// Answers the `status --porcelain=v1 -z` bytes those changes print.
+    async fn stage_mixed(repo: &str) -> String {
+        let dir = std::path::Path::new(repo);
+        write(dir, "mm.txt", "committed\n");
+        write(dir, "gone.txt", "gone\n");
+        git(repo, &["add", "mm.txt", "gone.txt"]).await;
+        git(repo, &["commit", "-qm", "mixed base"]).await;
+        write(dir, "mm.txt", "staged\n");
+        write(dir, "new.txt", "new\n");
+        git(repo, &["add", "mm.txt", "new.txt"]).await;
+        git(repo, &["rm", "-q", "gone.txt"]).await;
+        write(dir, "mm.txt", "worktree\n");
+        write(dir, "loose.txt", "loose\n");
+        git(repo, &["status", "--porcelain=v1", "-z"]).await
+    }
+
+    /// The config refusal puts the stash back with its index, so the staged half of
+    /// every change is staged again.
+    #[tokio::test]
+    async fn merge_autostash_config_refusal_restores_the_index() {
+        let (dir, repo) = setup_join_after_the_stash("merge-config-index").await;
+        let status = stage_mixed(&repo).await;
+        let head = git(&repo, &["rev-parse", "HEAD"]).await;
+
+        let outcome = git_merge_autostash_core(&AppState::default(), repo.clone(), "other".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            git(&repo, &["status", "--porcelain=v1", "-z"]).await,
+            status,
+            "{outcome:?}"
+        );
+        assert_eq!(git(&repo, &["show", ":mm.txt"]).await, "staged\n");
+        assert_eq!(read(dir.path(), "mm.txt"), "worktree\n");
+        assert!(stash_list(&repo).await.is_empty());
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).await, head);
+        let AutostashOutcome::OpFailedRestored { stderr } = &outcome else {
+            panic!("expected the config refusal, restored: {outcome:?}");
+        };
+        assert_eq!(stderr, &stash_changes_config("merge"));
+    }
+
+    /// A `--index` pop git refuses (a change planted in the stashed file just before
+    /// it) keeps the entry and reports it kept.
+    #[tokio::test]
+    async fn merge_autostash_config_refusal_keeps_a_stash_it_cannot_pop() {
+        let (dir, repo) = setup_join_after_the_stash("merge-config-kept").await;
+        stage_mixed(&repo).await;
+        let head = git(&repo, &["rev-parse", "HEAD"]).await;
+        let planted = dir.path().join("mm.txt");
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            if args == ["stash", "pop", "--index"] {
+                std::fs::write(&planted, "planted\n").unwrap();
+            }
+        });
+
+        let outcome = crate::git::runner::GIT_SPAWN_LOG
+            .scope(
+                hook,
+                git_merge_autostash_core(&AppState::default(), repo.clone(), "other".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stash_list(&repo).await.lines().count(), 1, "{outcome:?}");
+        assert_eq!(read(dir.path(), "mm.txt"), "planted\n");
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).await, head);
+        let AutostashOutcome::OpFailedStashKept {
+            stderr,
+            in_progress: false,
+        } = &outcome
+        else {
+            panic!("expected the config refusal, stash kept: {outcome:?}");
+        };
+        assert_eq!(stderr, &stash_changes_config("merge"));
     }
 
     #[tokio::test]
@@ -3319,6 +3553,179 @@ mod tests {
         assert_eq!(read(dir.path(), "a.txt"), "dirty\n", "nor the working tree");
     }
 
+    /// `file`'s production half: everything above its test module.
+    fn production_cut(text: &str) -> String {
+        let text = text.replace("\r\n", "\n");
+        let end = text
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("the test module");
+        text[..end].to_string()
+    }
+
+    /// The fns that may call `autostash_push`: the config guard, and the three compounds
+    /// that read no config before their stash.
+    const STASH_PUSH_CALLERS: [&str; 4] = [
+        "stashed_compound",
+        "git_rebase_autostash_core",
+        "git_rebase_onto_autostash_core",
+        "git_switch_autostash_core",
+    ];
+
+    /// Every production `autostash_push` call outside [`STASH_PUSH_CALLERS`], and every
+    /// listed fn of autostash.rs that does not call it. pull_guard.rs lists none.
+    fn stash_push_violations(files: &[(&str, &str)]) -> Vec<String> {
+        use crate::source_scan::Scan;
+        let mut violations = Vec::new();
+        for (file, text) in files {
+            let indexed = crate::source_scan::index(file, text);
+            let mut callers = Vec::new();
+            for item in indexed.fns() {
+                let scan = Scan::of_item(&item.name, &indexed, item);
+                if !scan.reach("autostash_push").is_empty() {
+                    callers.push(item.name.clone());
+                }
+            }
+            let listed: &[&str] = if *file == "autostash.rs" {
+                &STASH_PUSH_CALLERS
+            } else {
+                &[]
+            };
+            for name in &callers {
+                if !listed.contains(&name.as_str()) {
+                    violations.push(format!(
+                        "{file} {name}: `autostash_push` outside `stashed_compound`"
+                    ));
+                }
+            }
+            for name in listed {
+                if !callers.iter().any(|c| c == name) {
+                    violations.push(format!("{file} {name}: listed, no call found"));
+                }
+            }
+        }
+        violations
+    }
+
+    /// Every pull and merge compound stashes through `stashed_compound`.
+    #[test]
+    fn pull_and_merge_compounds_stash_only_through_the_config_guard() {
+        let autostash = production_cut(include_str!("autostash.rs"));
+        let pull_guard = production_cut(include_str!("pull_guard.rs"));
+        let files = [
+            ("autostash.rs", autostash.as_str()),
+            ("pull_guard.rs", pull_guard.as_str()),
+        ];
+        assert_eq!(stash_push_violations(&files), Vec::<String>::new());
+        let mutant = format!(
+            "{pull_guard}\nasync fn sneaky(repo: &str) {{\n    let _ = autostash_push(repo).await;\n}}\n"
+        );
+        assert_eq!(
+            stash_push_violations(&[("autostash.rs", &autostash), ("pull_guard.rs", &mutant)]),
+            vec!["pull_guard.rs sneaky: `autostash_push` outside `stashed_compound`".to_string()]
+        );
+    }
+
+    #[test]
+    fn pin_unrelated_puts_the_flag_after_the_verb_only_when_git_refuses() {
+        let mut words = vec!["merge", "--no-edit", "x"];
+        ignored_guard::pin_unrelated(&mut words, false);
+        assert_eq!(words, ["merge", "--no-edit", "x"]);
+        ignored_guard::pin_unrelated(&mut words, true);
+        assert_eq!(
+            words,
+            [
+                "merge",
+                ignored_guard::PIN_UNRELATED_REFUSAL,
+                "--no-edit",
+                "x"
+            ]
+        );
+        let mut owned: Vec<String> = vec!["merge".into(), "x".into()];
+        ignored_guard::pin_unrelated(&mut owned, false);
+        assert_eq!(owned, ["merge", "x"]);
+        ignored_guard::pin_unrelated(&mut owned, true);
+        assert_eq!(owned, ["merge", ignored_guard::PIN_UNRELATED_REFUSAL, "x"]);
+    }
+
+    /// One merge compound's unrelated pin: one `refuses_as_unrelated` read, one
+    /// `pin_unrelated` call fed that read (directly or through the `let` binding it), and
+    /// the pin made no later than the `stashed_compound` call that runs the merge.
+    fn unrelated_pin_violation(scan: &crate::source_scan::Scan) -> Result<(), String> {
+        use crate::source_scan::Kind;
+        let reads = scan.reach("refuses_as_unrelated");
+        let pins = scan.reach("pin_unrelated");
+        let runs = scan.reach("stashed_compound");
+        let (Some(read), Some(pin), Some(run)) = (reads.first(), pins.first(), runs.first()) else {
+            return crate::source_scan::first_failing(&[
+                (reads.len() == 1, "one `refuses_as_unrelated` read"),
+                (pins.len() == 1, "one `pin_unrelated` call"),
+                (runs.len() == 1, "one `stashed_compound` run"),
+            ]);
+        };
+        let binding = std::iter::successors(read.parent(), |n| n.parent())
+            .find(|n| n.kind() == Kind::Local)
+            .and_then(|local| local.pat());
+        let fed = pin.arg(1).is_some_and(|arg| {
+            (arg.at().start <= read.at().start && read.at().end <= arg.at().end)
+                || binding.as_deref().is_some_and(|name| arg.is(name.trim()))
+        });
+        crate::source_scan::first_failing(&[
+            (reads.len() == 1, "one `refuses_as_unrelated` read"),
+            (pins.len() == 1, "one `pin_unrelated` call"),
+            (runs.len() == 1, "one `stashed_compound` run"),
+            (fed, "the pin is fed the read"),
+            (
+                pin.at().start < run.at().end,
+                "the pin precedes the run's end",
+            ),
+        ])
+    }
+
+    /// The three merges that stash after the ignored-file check carry the unrelated pin.
+    #[test]
+    fn each_stashing_merge_pins_the_unrelated_verdict() {
+        use crate::source_scan::{flips, open_text, Scan};
+        let autostash = production_cut(include_str!("autostash.rs"));
+        let pull_guard = production_cut(include_str!("pull_guard.rs"));
+        let sites = [
+            ("autostash.rs", &autostash, "git_merge_autostash_core"),
+            ("pull_guard.rs", &pull_guard, "merge_pinned_autostash"),
+            ("pull_guard.rs", &pull_guard, "merge_fetched"),
+        ];
+        for (file, text, name) in sites {
+            let scan = Scan::of_fn(file, text, name);
+            assert_eq!(unrelated_pin_violation(&scan), Ok(()), "{name}");
+            let open = open_text(&scan);
+            flips(
+                &unrelated_pin_violation,
+                &scan,
+                &open.replacen("pin_unrelated(", "drop_unrelated(", 1),
+                "the pin call removed",
+                "one `pin_unrelated` call",
+            );
+            flips(
+                &unrelated_pin_violation,
+                &scan,
+                &open.replacen("refuses_as_unrelated(", "related_anyway(", 1),
+                "the read removed",
+                "one `refuses_as_unrelated` read",
+            );
+        }
+        let scan = Scan::of_fn("pull_guard.rs", &pull_guard, "merge_fetched");
+        let fed = open_text(&scan).replacen(
+            "ignored_guard::refuses_as_unrelated(repo, sha, WORKTREE_OP_TIMEOUT).await,",
+            "false,\n        );\n        let _ = ignored_guard::refuses_as_unrelated(repo, sha, WORKTREE_OP_TIMEOUT).await;\n        (",
+            1,
+        );
+        flips(
+            &unrelated_pin_violation,
+            &scan,
+            &fed,
+            "a constant fed to the pin",
+            "the pin is fed the read",
+        );
+    }
+
     /// An untracked Windows-reserved name would make `stash push` write the entry
     /// and then fail removing the unreachable file (exit 1), aborting the whole
     /// compound around an orphan stash. Excluded, the compound stashes and reapplies
@@ -3522,6 +3929,17 @@ mod tests {
                 "dirty tracked edit\n"
             );
         }
+    }
+
+    /// At the stashed Merge picker, under `pull.twohead=subtree` a dirty tree's merge
+    /// of a branch that shifts the tree is refused before anything is stashed.
+    #[tokio::test]
+    async fn a_subtree_config_refuses_the_stashed_merge_before_any_stash() {
+        use crate::git::ops::subtree_shift_fixtures::{shift_repo, Shift};
+        let f = shift_repo(&[("pull.twohead", "subtree")], Shift::Pkg, true).await;
+        let state = AppState::default();
+        let merged = git_merge_autostash_core(&state, f.repo.clone(), "incoming".into()).await;
+        f.assert_refused("Merge", merged, "stashed merge").await;
     }
 
     #[tokio::test]

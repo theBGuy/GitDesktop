@@ -18,7 +18,9 @@ import {
   vi,
 } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
+import { PULL_DECISION_COPY } from "@/features/repository/PullRebaseDropDialog";
 import { SyncControls } from "@/features/repository/SyncControls";
+import { presentError } from "@/lib/error-summary";
 import {
   forgeDetectForkPrForBranch,
   forgeStatus,
@@ -256,6 +258,48 @@ async function holdMenuClose(user: ReturnType<typeof userEvent.setup>) {
   };
 }
 
+/** Captures useCloseSettled's 500 ms fallback (`CLOSE_SETTLE_BOUND_MS`)
+ *  instead of arming it. That timer is armed only inside `waitClosed()`, so
+ *  one capture proves a caller is parked there; `release` then frees it
+ *  deterministically, held frames first. */
+function holdCloseFallback() {
+  const captured: (() => void)[] = [];
+  const realSetTimeout = globalThis.setTimeout;
+  const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    fn: () => void,
+    ms?: number,
+    ...rest: unknown[]
+  ) => {
+    if (ms === 500) {
+      captured.push(fn);
+      return 0;
+    }
+    return realSetTimeout(fn, ms, ...rest);
+  }) as typeof setTimeout);
+  const restore = () => timer.mockRestore();
+  return {
+    captured,
+    restore,
+    release: async (flush: () => Promise<void>) => {
+      await flush();
+      restore();
+      await act(async () => {
+        for (const fn of captured.splice(0)) fn();
+      });
+    },
+  };
+}
+
+function deferred() {
+  let resolve!: () => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 const pullOptions = () => screen.getByRole("button", { name: "Pull options" });
 
 async function pullWithRebase(user: ReturnType<typeof userEvent.setup>) {
@@ -343,16 +387,17 @@ describe("the replay confirm", () => {
   });
 
   it.each([
-    [true, `${REPLAY_12_BODY} ${SHALLOW}`],
-    [false, REPLAY_12_BODY],
-  ])(
-    "a shallow refusal (%s) appends the shallow next step",
-    async (shallow, body) => {
-      vi.mocked(gitPull).mockRejectedValue({ ...REPLAY_12, shallow });
-      await askedReplay();
-      expect(useConfirm.getState().request?.body).toBe(body);
-    },
-  );
+    [
+      "a shallow refusal appends the shallow next step",
+      true,
+      `${REPLAY_12_BODY} ${SHALLOW}`,
+    ],
+    ["a refusal that isn't shallow appends nothing", false, REPLAY_12_BODY],
+  ])("%s", async (_, shallow, body) => {
+    vi.mocked(gitPull).mockRejectedValue({ ...REPLAY_12, shallow });
+    await askedReplay();
+    expect(useConfirm.getState().request?.body).toBe(body);
+  });
 
   it("a push of the branch running at Replay refuses and rebases nothing", async () => {
     const { queryClient } = await askedReplay();
@@ -366,28 +411,15 @@ describe("the replay confirm", () => {
   });
 
   it("asks once the menu's close completes, never on the fallback timer", async () => {
-    const caps: unknown[] = [];
-    const realSetTimeout = globalThis.setTimeout;
     const { user } = await renderBar();
-    // Holds useCloseSettled's 500 ms fallback, so only the close-complete
-    // frame can release the ask.
-    const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
-      fn: () => void,
-      ms?: number,
-      ...rest: unknown[]
-    ) => {
-      if (ms === 500) {
-        caps.push(fn);
-        return 0;
-      }
-      return realSetTimeout(fn, ms, ...rest);
-    }) as typeof setTimeout);
+    // Only the close-complete frame can release the ask.
+    const fallback = holdCloseFallback();
     const { flush } = await holdMenuClose(user);
-    await waitFor(() => expect(caps).toHaveLength(1));
+    await waitFor(() => expect(fallback.captured).toHaveLength(1));
     expect(useConfirm.getState().request).toBeNull();
     await flush();
     await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
-    timer.mockRestore();
+    fallback.restore();
     await waitFor(() =>
       expect(document.activeElement).toHaveTextContent(/^Cancel$/),
     );
@@ -395,15 +427,59 @@ describe("the replay confirm", () => {
 
   it("an unmount while the menu closes asks nothing and toasts the refusal", async () => {
     const { user, view } = await renderBar();
+    const fallback = holdCloseFallback();
     const { flush } = await holdMenuClose(user);
+    // The fallback is armed only inside `waitClosed()`, so the ask is parked
+    // there, and the caller's own arms have raised nothing.
+    await waitFor(() => expect(fallback.captured).toHaveLength(1));
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(useConfirm.getState().request).toBeNull();
     view.unmount();
-    await flush();
-    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1), {
-      timeout: 1500,
-    });
+    await fallback.release(flush);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
     expect(vi.mocked(toast.error).mock.calls[0]?.[0]).toBe(REPLAY_12.message);
     expect(useConfirm.getState().request).toBeNull();
     expect(gitPullRebaseDecided).not.toHaveBeenCalled();
+  });
+
+  it("a dirty-tree failure settling after an unmount toasts it and starts no recovery", async () => {
+    const failure = {
+      kind: "git",
+      message: "error: cannot pull with rebase: You have unstaged changes.",
+      stderr: "error: cannot pull with rebase: You have unstaged changes.",
+    };
+    const decidedRun = deferred();
+    vi.mocked(gitPullRebaseDecided).mockReturnValue(decidedRun.promise);
+    const { view } = await askedReplay();
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() => expect(gitPullRebaseDecided).toHaveBeenCalledTimes(1));
+    view.unmount();
+    await act(async () => decidedRun.reject(failure));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(toast.error).mock.calls[0]?.[0]).toBe(
+      presentError(failure).summary,
+    );
+    expect(gitPullRebaseDecidedAutostash).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /stash/i })).toBeNull();
+  });
+
+  it("a stale decision settling after an unmount still toasts the branch-moved line", async () => {
+    const decidedRun = deferred();
+    vi.mocked(gitPullRebaseDecided).mockReturnValue(decidedRun.promise);
+    const { view } = await askedReplay();
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() => expect(gitPullRebaseDecided).toHaveBeenCalledTimes(1));
+    view.unmount();
+    await act(async () =>
+      decidedRun.reject({
+        kind: "command",
+        message: "PULL_DECISION_STALE: HEAD moved",
+      }),
+    );
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith("The branch moved — pull again."),
+    );
+    expect(toast.error).not.toHaveBeenCalled();
   });
 
   it("a stale decision toasts the branch-moved line", async () => {
@@ -459,30 +535,16 @@ describe("the replay confirm", () => {
   });
 
   it("a repo switch while the menu closes asks nothing and toasts the refusal", async () => {
-    // Holds the menu's close-settled frame so the switch lands inside it.
-    const frames: FrameRequestCallback[] = [];
     const { user } = await renderBar();
-    await user.click(pullOptions());
-    const item = await screen.findByRole("menuitem", {
-      name: /^Pull with rebase/,
-    });
-    const raf = vi
-      .spyOn(window, "requestAnimationFrame")
-      .mockImplementation((cb) => {
-        frames.push(cb);
-        return frames.length;
-      });
-    await user.click(item);
-    await waitFor(() => expect(gitPull).toHaveBeenCalled());
-    await act(() => Promise.resolve());
+    const fallback = holdCloseFallback();
+    const { flush } = await holdMenuClose(user);
+    // Parked in `waitClosed()`, as in the unmount case above.
+    await waitFor(() => expect(fallback.captured).toHaveLength(1));
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(useConfirm.getState().request).toBeNull();
     act(() => useUiStore.setState({ repoPath: OTHER_REPO }));
-    raf.mockRestore();
-    await act(async () => {
-      for (const cb of frames.splice(0)) cb(performance.now());
-    });
-    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1), {
-      timeout: 1500,
-    });
+    await fallback.release(flush);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
     expect(toast.error).toHaveBeenCalledWith(
       REPLAY_12.message,
       expect.objectContaining({ description: "In sync" }),
@@ -498,4 +560,38 @@ describe("the replay confirm", () => {
     expect(toast.error).not.toHaveBeenCalled();
     expect(gitPullRebaseDecided).not.toHaveBeenCalled();
   });
+});
+
+// Shaped as error.rs's pinned drop refusal, with four distinct SHAs so a swap
+// of any two decision arguments changes the call.
+const DROP = wire(
+  '{"kind":"pullRebaseWouldDrop","message":"Pulling with rebase would drop 1 commit that origin/main no longer contains.","branch":"main","upstream":"origin/main","branchTip":"1111111111111111111111111111111111111111","newTip":"3333333333333333333333333333333333333333","mergeBase":"4444444444444444444444444444444444444444","forkPoint":"5555555555555555555555555555555555555555","commits":[{"sha":"5555555555555555555555555555555555555555","subject":"V the victim","author":"Ada","authorDate":"2026-08-28T23:37:38-04:00"}]}',
+);
+
+describe("the drop question", () => {
+  it.each([
+    ["keep", PULL_DECISION_COPY.keep.action],
+    ["drop", PULL_DECISION_COPY.drop.action],
+  ] as const)(
+    "%s sends the new tip, both bases and the branch tip",
+    async (decision, label) => {
+      vi.mocked(gitPull).mockRejectedValue(DROP);
+      const { user } = await renderBar();
+      await pullWithRebase(user);
+      const button = await screen.findByRole("button", { name: label });
+      await user.click(button);
+      await waitFor(() =>
+        expect(gitPullRebaseDecided).toHaveBeenCalledTimes(1),
+      );
+      expect(gitPullRebaseDecided).toHaveBeenCalledWith(REPO, {
+        branch: "main",
+        decision,
+        newTip: "3333333333333333333333333333333333333333",
+        keepBase: "3333333333333333333333333333333333333333",
+        dropBase: "5555555555555555555555555555555555555555",
+        expectedTip: "1111111111111111111111111111111111111111",
+      });
+      expect(useConfirm.getState().request).toBeNull();
+    },
+  );
 });

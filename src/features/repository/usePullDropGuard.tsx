@@ -55,8 +55,10 @@ const OTHER_REPO_QUESTION =
  * stash prompt on the surface instead of two.
  *
  * A rebase pull onto an upstream that shares no history, with no fork point,
- * asks through the shared confirm instead; Replay runs the same decided rebase
- * with `keepBase = dropBase = newTip`, which is what a bare pull would run.
+ * asks through the shared confirm instead; Replay runs the decided rebase with
+ * `keepBase = dropBase = newTip`. The backend recognises that pair and
+ * recreates the branch's merges on the upstream unless `rebase.rebaseMerges`
+ * provably reads off.
  * `waitClosed` is the Pull options menu's close: the confirm waits for it, so
  * the menu's focus return can't take the prompt's focus.
  */
@@ -205,6 +207,11 @@ export function usePullDropGuard(
     } catch (e) {
       if (isStalePullDecision(e)) {
         toast(PULL_DECISION_STALE_MESSAGE);
+      } else if (!mounted.current) {
+        // The recovery's prompt needs this host, and its auto-stash retry would
+        // run with nothing left to report it: an unmounted host only toasts,
+        // as the plain pull does.
+        toastError(e);
       } else if (!recovery.handleError(e, retry)) {
         toastError(e);
       }
@@ -251,7 +258,7 @@ export function usePullDropGuard(
           branch: refusal.branch,
           decision,
           newTip: refusal.newTip,
-          keepBase: refusal.mergeBase,
+          keepBase: refusal.newTip,
           dropBase: refusal.forkPoint,
           expectedTip: refusal.branchTip,
         },
