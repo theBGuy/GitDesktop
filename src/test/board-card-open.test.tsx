@@ -112,6 +112,7 @@ const opened = vi.mocked(openUrl);
 const openPr = vi.fn();
 const openIssue = vi.fn();
 const selectIssue = vi.fn();
+const selectIssueWithAlign = vi.fn();
 const setRepoTab = vi.fn();
 
 interface Pending {
@@ -305,6 +306,7 @@ beforeEach(() => {
   openPr.mockReset();
   openIssue.mockReset();
   selectIssue.mockReset();
+  selectIssueWithAlign.mockReset();
   setRepoTab.mockReset();
   useUiStore.setState({
     view: "repo",
@@ -315,6 +317,7 @@ beforeEach(() => {
     openPr,
     openIssue,
     selectIssue,
+    selectIssueWithAlign,
     setRepoTab,
   });
 });
@@ -328,6 +331,7 @@ function expectNoNavigation() {
   expect(openPr).not.toHaveBeenCalled();
   expect(openIssue).not.toHaveBeenCalled();
   expect(selectIssue).not.toHaveBeenCalled();
+  expect(selectIssueWithAlign).not.toHaveBeenCalled();
 }
 
 function expectNoToast() {
@@ -340,10 +344,14 @@ describe("a card of the open repository", () => {
     const h = renderOpen();
     open(h, HERE_ISSUE);
     expect(h.noteOpener).toHaveBeenCalledWith("PVTI_here_issue");
-    expect(selectIssue).toHaveBeenCalledWith({ kind: "remote", id: "7" });
+    expect(selectIssueWithAlign).toHaveBeenCalledWith({
+      kind: "remote",
+      id: "7",
+    });
+    expect(selectIssue).not.toHaveBeenCalled();
     expect(setRepoTab).toHaveBeenCalledWith("issues");
-    expect(order(h.noteOpener)).toBeLessThan(order(selectIssue));
-    expect(order(selectIssue)).toBeLessThan(order(setRepoTab));
+    expect(order(h.noteOpener)).toBeLessThan(order(selectIssueWithAlign));
+    expect(order(selectIssueWithAlign)).toBeLessThan(order(setRepoTab));
     expect(openPr).not.toHaveBeenCalled();
     expect(openIssue).not.toHaveBeenCalled();
     expect(claims.claim).not.toHaveBeenCalled();

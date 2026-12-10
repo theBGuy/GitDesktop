@@ -379,7 +379,7 @@ export function IssueSubIssues({
   const relations = useIssueRelations(repoPath, number, lens);
   const addSub = useAddSubIssue();
   const removeSub = useRemoveSubIssue(repoPath);
-  const selectIssue = useUiStore((s) => s.selectIssue);
+  const selectIssueWithAlign = useUiStore((s) => s.selectIssueWithAlign);
   const markLinkHop = useUiStore((s) => s.markLinkHop);
   const [mode, setMode] = useState<null | "existing">(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -438,7 +438,7 @@ export function IssueSubIssues({
 
   function open(n: number) {
     markLinkHop();
-    selectIssue({ kind: "remote", id: String(n) });
+    selectIssueWithAlign({ kind: "remote", id: String(n) });
   }
 
   async function pickExisting(n: number) {
@@ -612,7 +612,7 @@ export function IssueRelationships({
 }) {
   const dependencies = useIssueDependencies(repoPath, number, lens);
   const setDep = useSetIssueDependency(repoPath, lens);
-  const selectIssue = useUiStore((s) => s.selectIssue);
+  const selectIssueWithAlign = useUiStore((s) => s.selectIssueWithAlign);
   const markLinkHop = useUiStore((s) => s.markLinkHop);
   const [addRelation, setAddRelation] = useState<IssueRelation | null>(null);
   // From the cache, so a write still pending survives this section's remount.
@@ -668,7 +668,7 @@ export function IssueRelationships({
 
   function open(n: number) {
     markLinkHop();
-    selectIssue({ kind: "remote", id: String(n) });
+    selectIssueWithAlign({ kind: "remote", id: String(n) });
   }
 
   function removeDependency(relation: IssueRelation, target: number) {

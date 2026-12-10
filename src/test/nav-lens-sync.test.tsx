@@ -260,6 +260,23 @@ describe("useNavLensSync when the upstream remote is gone", () => {
     expect(lens()).toBe("origin");
   });
 
+  it("drops a remote issue with its align", () => {
+    trailIn(REPO);
+    const hook = mountOnUpstream();
+    act(() => {
+      st().setRepoTab("issues");
+      st().selectIssueWithAlign({ kind: "remote", id: "12" });
+    });
+    expect(st().pendingIssueAlign).toBe(true);
+    setRemoteGone();
+    act(() => hook.rerender({ repo: REPO }));
+    expect(st()).toMatchObject({
+      selectedIssue: null,
+      pendingIssueAlign: false,
+    });
+    expect(lens()).toBe("origin");
+  });
+
   it("keeps a local pull request under the same reads", () => {
     trailIn(REPO);
     const hook = mountOnUpstream();

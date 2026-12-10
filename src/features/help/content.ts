@@ -171,7 +171,8 @@ comes back scrolled where you left it, after a trip to **Settings**, **My work**
 **Explore** or **Help** too. **History** and **Actions** come back only as far down as
 the commits and runs they still have loaded. A pull request opened from elsewhere in
 the app, such as a notification or **My work**, scrolls the list to it instead, when the
-list shows it. A commit opened from **Blame** scrolls **History** to it the same way, when
+list shows it; an issue opened from **My work**, a board card or a link does the same in
+the issue list. A commit opened from **Blame** scrolls **History** to it the same way, when
 **History** shows it. When {{kbd:go-back}} or {{kbd:go-forward}} takes the tab back to a
 repository it showed before, that repository's list filters and scroll positions come back
 too. A repository without a tab starts its lists at the top and on the default filters
@@ -3045,7 +3046,10 @@ all issues** and **Filter issues: assigned to me**. **Refresh issues**, beside t
 search box, re-reads the list you're looking at along with your local issues and a
 linked Jira project's list; it spins while the forge or Jira read is in flight.
 *Refresh issues* in the command palette does the same (palette-only by default — bind a
-key in **Settings → Keyboard**).
+key in **Settings → Keyboard**). An issue opened from outside the list (from **My work**, a
+board card, a \`#\` reference or another issue's links) switches the list to the **Open** or
+**Closed** tab that lists it and scrolls to its row once the list shows it. {{kbd:go-back}},
+{{kbd:go-forward}} and coming back to a repository tab leave the list on the tab it had.
 **Create** an issue, comment with the Markdown editor, edit,
 add labels, **close / reopen** (closing asks first; either way your drafted comment posts
 alongside), **lock**, and **transfer** an issue to another repo.

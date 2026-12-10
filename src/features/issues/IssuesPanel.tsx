@@ -5,8 +5,14 @@ import {
   CircleDashedIcon,
   KanbanIcon,
 } from "@phosphor-icons/react";
-import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { ForgeUserAvatar } from "@/components/forge-user-avatar";
 import { RelativeTime } from "@/components/relative-time";
 import { Button } from "@/components/ui/button";
@@ -35,6 +41,8 @@ import {
   forgeFeatureReady,
   forgeProbeReason,
   forgeProbeState,
+  issueDetailsOptions,
+  keepPreviousDataForKeyAxes,
   repoKeys,
   useForgeStatus,
   useHoverPrefetch,
@@ -64,12 +72,17 @@ import { formatStoryPoints, type JiraIssueInfo } from "@/lib/jira/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { openExternalUrl } from "@/lib/open-external-url";
 import {
+  localStateMatches,
+  remoteStateMatches,
+} from "@/lib/remote-state-filter";
+import {
   useLensState,
   useRemoteSlug,
   useSetRepoLens,
 } from "@/lib/repo-lens/queries";
 import { useSettings } from "@/lib/settings/queries";
 import { useListFilter } from "@/lib/stores/list-filters";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { isAppError } from "@/lib/tauri/invoke";
 import { parseableDate } from "@/lib/time";
@@ -148,7 +161,7 @@ export function IssuesPanel({
   // The origin|upstream lens (GitHub forks only) scopes ONLY the remote section
   // below — local + Jira issues are lens-independent. It decides which repo feeds
   // `remotes`, not how rows are partitioned.
-  const { lens, gate: lensGate } = useLensState(repoPath);
+  const { lens, gate: lensGate, settled: lensSettled } = useLensState(repoPath);
   const setLens = useSetRepoLens(repoPath);
   const upstreamSlug = useRemoteSlug(repoPath, "upstream", lens === "upstream");
   const providerName = hostName ?? UNKNOWN_HOST;
@@ -172,10 +185,11 @@ export function IssuesPanel({
   // nothing for the forge to filter by — the pick runs client-side there.
   const canFilterLabel = forgeFeatureReady(gh.data, "issueLabels");
   // The tab and the depth are the repository tab's list state, kept in its place.
-  const [stateFilter] = useListFilter(repoPath, "issueState");
+  const stateFilter = useUiStore((s) => s.listFilters.issueState);
   // How many remote issues to load; "Load more" bumps it. A state-tab pick resets it.
   const [requestedLimit, setLimit] = useListFilter(repoPath, "issueLimit");
-  const patchListFilters = useUiStore((s) => s.patchListFilters);
+  const setIssueListState = useUiStore((s) => s.setIssueListState);
+  const noteUserInteraction = useUiStore((s) => s.noteUserInteraction);
   const onIssuesTab = useUiStore((s) => s.repoTab) === "issues";
   // Issues carry the assignee axis only — no reviewers, no teams, no grouping.
   const listFilter = useRemoteListFilter({
@@ -258,8 +272,13 @@ export function IssuesPanel({
         return "Connect this repository to GitHub to open an issue.";
     }
   })();
-  const onStateFilter = (s: IssueStateFilter) =>
-    patchListFilters(repoPath, { issueState: s, issueLimit: PAGE_SIZE });
+  // The user's own pick: bump FIRST, as the Pulls panel does, so a settling
+  // continuation can't re-arm the align against the tab just chosen;
+  // `setIssueListState` retires a pending align in the same set.
+  const onUserStateFilter = (s: IssueStateFilter) => {
+    noteUserInteraction();
+    setIssueListState(repoPath, s);
+  };
   const selectedIssue = useUiStore((s) => s.selectedIssue);
   const selectIssue = useUiStore((s) => s.selectIssue);
   const prefetchIssue = usePrefetchIssue(repoPath, lens);
@@ -318,6 +337,112 @@ export function IssuesPanel({
   // The local arm contributes nothing here: a store reload has no `isFetching`
   // to read (same as the PR twin).
   const refreshing = issueList.isFetching || jiraIssues.isFetching;
+
+  // Land on the tab that lists an issue opened from outside the list: the tab is
+  // list state such an open doesn't set, so a closed issue can arrive selected on
+  // a tab that never lists it. One-shot, retired as soon as it's answered. Every
+  // term gates the read, so no doomed or wrong-lens read is issued; the tab term
+  // is a backstop (a hidden panel holds no observer). The id is untrusted, so
+  // only a positive integer reads.
+  const pendingIssueAlign = useUiStore((s) => s.pendingIssueAlign);
+  const settleIssueAlign = useUiStore((s) => s.settleIssueAlign);
+  const alignSelectedNumber =
+    selectedIssue?.kind === "remote" ? Number(selectedIssue.id) : Number.NaN;
+  const alignRemoteNumber =
+    pendingIssueAlign &&
+    onIssuesTab &&
+    ghReady &&
+    lensSettled &&
+    Number.isInteger(alignSelectedNumber) &&
+    alignSelectedNumber > 0
+      ? alignSelectedNumber
+      : null;
+  // The detail view's entry with `staleTime: 0`, so data minted before the arm
+  // can't answer it; staleTime is per observer, so the view keeps its own window.
+  const alignDetails = useQuery({
+    ...issueDetailsOptions(repoPath, alignRemoteNumber ?? 0, lens),
+    enabled: alignRemoteNumber !== null,
+    placeholderData: keepPreviousDataForKeyAxes(repoPath, [[3, lens]]),
+    staleTime: 0,
+  });
+  // Another number's retained data, or a cached state whose refetch is still
+  // fetching or parked, never answers; a failure leaves the align armed.
+  const alignDetailsAnswered =
+    alignDetails.isSuccess &&
+    !alignDetails.isPlaceholderData &&
+    !alignDetails.isFetching &&
+    !alignDetails.isPaused;
+  const alignRemoteState = alignDetails.data?.state;
+  // The `data-row` key a settled align still owes a scroll to; only `settleAlign`
+  // sets it, so plain clicks and arrow-key nav never gain a scroll from it.
+  const [alignScrollRow, setAlignScrollRow] = useState<string | null>(null);
+  // The visit and lens the scroll is owed in: the panel outlives a repository
+  // switch, and row keys are only `kind:id`.
+  const visitKey = useRepoVisitKey(repoPath);
+  const scrollScope = `${visitKey}\n${lens}`;
+  const [alignScrollScope, setAlignScrollScope] = useState(scrollScope);
+  // The store settles against the repository and issue this render holds, and the
+  // panel acts only on a settle the store took. A moved remote settle re-reads the
+  // landing tab's pages once: one younger than its stale time can predate the
+  // issue's state change and lack its row.
+  const settleAlign = useEffectEvent((target: IssueStateFilter) => {
+    if (!selectedIssue) return;
+    const result = settleIssueAlign(
+      { repoPath, issue: selectedIssue },
+      { tab: target },
+    );
+    if (!result.acted) return;
+    if (result.moved && selectedIssue.kind === "remote")
+      void queryClient
+        .invalidateQueries({
+          queryKey: [...repoKeys.issueList(repoPath), lens, target],
+        })
+        .catch(() => {
+          // Best-effort, as in `refreshIssueList`.
+        });
+    setAlignScrollRow(`${selectedIssue.kind}:${selectedIssue.id}`);
+    setAlignScrollScope(scrollScope);
+  });
+  /** Retires the align without moving the tab, under the same checks as a settle. */
+  const disarmAlign = useEffectEvent(() => {
+    if (selectedIssue)
+      settleIssueAlign({ repoPath, issue: selectedIssue }, null);
+  });
+  useEffect(() => {
+    if (alignRemoteNumber === null || !alignDetailsAnswered) return;
+    settleAlign(
+      remoteStateMatches(alignRemoteState ?? "", "open") ? "open" : "closed",
+    );
+  }, [alignRemoteNumber, alignDetailsAnswered, alignRemoteState]);
+  const selectedLocalIssue =
+    selectedIssue?.kind === "local"
+      ? localIssues.data?.find((i) => i.id === selectedIssue.id)
+      : undefined;
+  useEffect(() => {
+    if (!pendingIssueAlign || selectedIssue?.kind !== "local") return;
+    // The records are served while refetching, so a status changed since that
+    // snapshot would be consumed as final; a failure keeps the align armed.
+    if (!localIssues.isSuccess || localIssues.isFetching) return;
+    // No tab can show a record that is gone.
+    if (!selectedLocalIssue) {
+      disarmAlign();
+      return;
+    }
+    settleAlign(
+      localStateMatches(selectedLocalIssue.status, "open") ? "open" : "closed",
+    );
+  }, [
+    pendingIssueAlign,
+    selectedIssue,
+    localIssues.isSuccess,
+    localIssues.isFetching,
+    selectedLocalIssue,
+  ]);
+  // A Jira issue's state is not read here, so its align retires at once rather
+  // than stay armed with nothing to settle it.
+  useEffect(() => {
+    if (pendingIssueAlign && selectedIssue?.kind === "jira") disarmAlign();
+  }, [pendingIssueAlign, selectedIssue]);
 
   useHotkeyAction("focus-filter", () => filterRef.current?.focus());
   // Tab-gated like the scope actions below: both panels stay mounted under
@@ -447,6 +572,51 @@ export function IssuesPanel({
     ...visibleJira.map((i) => ({ kind: "jira" as const, id: i.key })),
   ];
 
+  // The align's scroll lands when `navTargets` holds its row, and retires
+  // unscrolled once the list settles without it (filtered out, collapsed, past
+  // the loaded page) or another selection lands. A remote row counts only off a
+  // placeholder page, which is the previous tab's. A re-read in flight or parked
+  // hasn't settled on either arm: an entry errored with data keeps `isError`
+  // through its next fetch.
+  const selectedRowKey = selectedIssue
+    ? `${selectedIssue.kind}:${selectedIssue.id}`
+    : null;
+  const alignScrollDrawn =
+    alignScrollRow !== null &&
+    navTargets.some((t) => `${t.kind}:${t.id}` === alignScrollRow) &&
+    (selectedIssue?.kind !== "remote" || !issueList.isPlaceholderData);
+  const alignScrollSettled =
+    selectedIssue?.kind !== "remote" ||
+    (!issueList.isFetching &&
+      !issueList.isPaused &&
+      (issueList.isError ||
+        (issueList.isSuccess && !issueList.isPlaceholderData)));
+  const panelRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (alignScrollRow === null) return;
+    if (alignScrollRow !== selectedRowKey || alignScrollScope !== scrollScope) {
+      setAlignScrollRow(null);
+      return;
+    }
+    if (alignScrollDrawn) {
+      panelRef.current
+        ?.querySelector<HTMLElement>(
+          `[data-row="${CSS.escape(alignScrollRow)}"]`,
+        )
+        ?.scrollIntoView({ block: "nearest" });
+      setAlignScrollRow(null);
+    } else if (alignScrollSettled) {
+      setAlignScrollRow(null);
+    }
+  }, [
+    alignScrollRow,
+    selectedRowKey,
+    alignScrollScope,
+    scrollScope,
+    alignScrollDrawn,
+    alignScrollSettled,
+  ]);
+
   const onListKeyDown = listKeyboardNav({
     items: navTargets,
     activeIndex: navTargets.findIndex(
@@ -499,15 +669,21 @@ export function IssuesPanel({
   ) : undefined;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div ref={panelRef} className="flex min-h-0 flex-1 flex-col">
       <SessionExpiryNotice repoPath={repoPath} />
       <ConversationListPanel
         repoPath={repoPath}
         detailKey={detailKey}
+        // An align armed by the landing, or one this visit and lens still owes
+        // a scroll to, owns the list's first position.
+        scrollArrival={
+          pendingIssueAlign ||
+          (alignScrollRow !== null && alignScrollScope === scrollScope)
+        }
         feature="issues"
         remoteLabel={remoteLabel}
         stateFilter={stateFilter}
-        onStateFilter={onStateFilter}
+        onStateFilter={onUserStateFilter}
         presetControl={
           <ConversationPresetSwitcher
             feature="issues"

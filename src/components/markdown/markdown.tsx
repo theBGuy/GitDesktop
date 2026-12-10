@@ -1689,10 +1689,10 @@ export function Markdown({
     const { number } = target;
     // Fire-time reads of stable store actions: subscribing would put a listener
     // per action on every rendered body, most of which never carry a reference.
-    // A PR opens through selectPrWithAlign: the list's state tab can't contain
-    // every PR a body links to, so the panel resolves the real state and aligns.
+    // Both open through their align: a list's state tab can't contain every PR
+    // or issue a body links to, so the panel resolves the real state and aligns.
     // Each opener marks the select it makes as a link hop, so Back returns here.
-    const { selectPrWithAlign, selectIssue, setRepoTab, markLinkHop } =
+    const { selectPrWithAlign, selectIssueWithAlign, setRepoTab, markLinkHop } =
       useUiStore.getState();
     const openPr = () => {
       markLinkHop();
@@ -1701,7 +1701,7 @@ export function Markdown({
     };
     const openIssue = () => {
       markLinkHop();
-      selectIssue({ kind: "remote", id: String(number) });
+      selectIssueWithAlign({ kind: "remote", id: String(number) });
       setRepoTab("issues");
     };
     // GitLab's two kinds skip the lens check below: the origin/upstream lens is
