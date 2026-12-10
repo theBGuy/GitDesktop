@@ -235,6 +235,49 @@ export async function clearDrafts(
   });
 }
 
+/** What a submitted review sent of one draft: enough to tell it from a later edit. */
+export type SentReviewDraft = Pick<ReviewDraft, "id" | "body">;
+
+/** Clears only the drafts a submitted review sent: a stored draft goes only when its
+ *  id AND body both equal a sent one, so a draft added or edited while the review
+ *  was posting stays pending. Compares against the store as reloaded under the lock,
+ *  and makes no write of its own when no stored draft matched (the once-per-session
+ *  checkout-path fold may still save). */
+export async function clearSentDrafts(
+  repo: string,
+  lens: RemoteLens,
+  number: number,
+  sent: readonly SentReviewDraft[],
+): Promise<void> {
+  if (sent.length === 0) return;
+  return serialize(async () => {
+    const identity = await repoIdentity(repo);
+    await withAppStoreLock(STORE_FILE, async () => {
+      await reloadRaw();
+      const store = await getStore();
+      return writeWithRollback(store, async () => {
+        const repoKey = await keyFor(repo, identity);
+        const all = foldLegacyKey(await readByKey(repoKey), lens, number);
+        const k = draftKey(lens, number);
+        const stored = all[k] ?? [];
+        const remaining = stored.filter(
+          (d) => !sent.some((s) => s.id === d.id && s.body === d.body),
+        );
+        // Nothing dropped: no write of its own (`keyFor`'s fold may still save).
+        if (remaining.length === stored.length) return;
+        if (remaining.length > 0) {
+          await writeRepo(repoKey, { ...all, [k]: remaining });
+          return;
+        }
+        // Copied before the delete: the fold may hand back the store's own object.
+        const next = { ...all };
+        delete next[k];
+        await writeRepo(repoKey, next);
+      });
+    });
+  });
+}
+
 // ── React-query wrappers ─────────────────────────────────────────────────────
 
 const reviewDraftsKey = (repo: string, lens: RemoteLens, number: number) =>
@@ -317,12 +360,17 @@ export function useRemoveReviewDraft(
 export const LOCAL_REVIEW_WRITES_FAMILY = "local-review-write";
 
 /** A draft clear's variables, shared by the mutation's generic and the readers' casts. */
-export type ClearReviewDraftsVars = { number: number };
+export type ClearReviewDraftsVars = {
+  number: number;
+  sent?: readonly SentReviewDraft[];
+};
 
-/** Discards every pending draft for a PR/MR. The PR rides the variables, so a view
- *  holds only its own PR's clear. `silent` suppresses the hook-level failure toast —
- *  for a caller that reports the failure in its own words (react-query fires this
- *  callback for `mutateAsync` too, so without the opt-out that caller double-toasts). */
+/** Discards a PR/MR's pending drafts: every one when `sent` is absent (the user's
+ *  discard-all), else only those a submitted review sent ({@link clearSentDrafts}).
+ *  The PR rides the variables, so a view holds only its own PR's clear. `silent`
+ *  suppresses the hook-level failure toast — for a caller that reports the failure
+ *  in its own words (react-query fires this callback for `mutateAsync` too, so
+ *  without the opt-out that caller double-toasts). */
 export function useClearReviewDrafts(
   repo: string,
   lens: RemoteLens,
@@ -333,7 +381,9 @@ export function useClearReviewDrafts(
   return useMutation({
     mutationKey: [LOCAL_REVIEW_WRITES_FAMILY, "clear-drafts", repo],
     mutationFn: (args: ClearReviewDraftsVars) =>
-      clearDrafts(repo, lens, args.number),
+      args.sent === undefined
+        ? clearDrafts(repo, lens, args.number)
+        : clearSentDrafts(repo, lens, args.number, args.sent),
     // Local draft write — never park it offline.
     networkMode: "always",
     // Mutation-level: see useUpdateReviewDraft. The pending-review bar unmounts on a

@@ -518,7 +518,13 @@ chords).
   the settle CLOSES the dialog it is never minted in an `[open]` effect whose
   cleanup clears it: an `<Activity>` hide runs that cleanup, so a create
   settling while hidden would leave its dialog open. A settle that only
-  navigates may (`RunWorkflowDialog`): a cleared token lands its safe arm.
+  navigates may (`RunWorkflowDialog`): a cleared token lands its safe arm. A
+  dialog its parent re-keys per entity under one shared open flag
+  (`SubmitReviewDialog`) is unmounted by a switch without seeing a close, and
+  an unmount cleanup cannot be told from an `<Activity>` hide, so its token is
+  per instance instead: instance state, recorded in a module map keyed per
+  entity from a layout effect with no cleanup, and the settle closes only while
+  the map still holds it.
 - Worktree actions gate on in-flight removal/promote state: menu items disable
   with the parenthetical reason riding the label (a disabled menu item can't
   carry a tooltip), and mutation choke points re-check at fire time —
@@ -1771,7 +1777,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `!e.repeat` in its own Enter handler. A row whose safe control is a
   component that takes no DOM props marks it with `markSwapStop(selector)` on
   the row ref. The act button holds by reason while pending, so it keeps
-  focus through the write.
+  focus through the write. A swap between two host elements of the same type
+  keys the swapped container; unkeyed, React reuses the node and removes its
+  children before it detaches the ref, so focus drops to the page with nothing
+  armed (`key="trim"` in `src/features/pulls/ReviewHistory.tsx` is the
+  reference).
 - **Invalidation keys** — cache invalidation goes through the shared key
   builders in `src/lib/git/queries/`; a hand-built key or raw-path key
   silently fails to co-invalidate siblings.
@@ -2830,7 +2840,16 @@ block (`src/test/help-guide-markdown.test.tsx` fails on one).
   tripwire has re-opened before; the sweep alone is not the fix.
 - **Class-grep at accept time:** when a review or session finding is accepted,
   grep its class immediately — fix every sibling in the same batch, or record
-  the count with a named home. Never leave the Nth instance for a later PR.
+  the count with a named home. Never leave the Nth instance for a later PR. A
+  grep for a JSX element ends the name with `([[:space:]/>]|$)`, as in
+  `<Button([[:space:]/>]|$)`: the formatter breaks a multi-line tag right
+  after its name, so `<Button[ />]` misses it (measured at 9d901b6c with
+  `git grep -l -E` under `src`: 101 files against 218), and on a CRLF checkout
+  a pattern ending in `$` right after the name matches nothing, because the CR
+  sits before the line end, so `[[:space:]]` is what carries the multi-line
+  case (it matches the CR too), and a class like `[^A-Za-z]` also takes a
+  dotted name such as `<form.Subscribe` for `<form>`. Run a known member as
+  the control.
 - **Conventions-sync:** a change that builds a reusable primitive adds its line
   to THIS file in the same change (the docs-sync rule, applied to idioms). A
   change to a hard rule also updates every file that states that rule, wherever
