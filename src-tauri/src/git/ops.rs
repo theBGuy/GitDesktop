@@ -4544,811 +4544,6 @@ pub(crate) async fn classify_failure(
     }
 }
 
-/// Where an unrelated-histories refusal's `remote` comes from.
-pub(crate) enum UnrelatedRemote<'a> {
-    /// The caller already knows it (a pinned pull's own remote).
-    Known(Option<String>),
-    /// Derived from this rev ([`remote_of_rev`]).
-    Rev(&'a str),
-    /// Derived from this local branch name's [`branch_first_rev`](crate::git::branches::branch_first_rev).
-    Branch(&'a str),
-}
-
-/// What [`unrelated_verdict`] found beside git's "no common commit".
-pub(crate) struct UnrelatedVerdict {
-    pub remote: Option<String>,
-    pub shallow: bool,
-}
-
-/// One of git's own refusal lines a failed command is read for. The runner pins
-/// `LC_ALL=C`, so each is git's untranslated text (measured, git 2.51.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
-    /// `fatal: refusing to merge unrelated histories`, which every `git merge` form
-    /// (plain, `--ff-only`, `--no-ff`, `--squash`) prints, while a refusal git raises
-    /// first for another reason (`merge.verifySignatures`) does not.
-    UnrelatedMerge,
-    /// `fatal: Not possible to fast-forward, aborting.`, which an `--ff-only` pull
-    /// prints in place of the merge's own refusal.
-    FfOnlyPull,
-}
-
-/// git's refusal of a merge whose two sides share no commit.
-pub(crate) const UNRELATED_MERGE_REFUSAL: Refusal = Refusal::UnrelatedMerge;
-
-/// git's refusal of an `--ff-only` pull that cannot fast-forward.
-pub(crate) const FF_ONLY_REFUSAL: Refusal = Refusal::FfOnlyPull;
-
-/// [`FF_ONLY_REFUSAL`]'s line: what git prints, and what the app's own diverged-tip
-/// refusals carry (the pull sites, held-branch Update, `sync_held`'s fallback and the
-/// open checkout's post-switch read), so one reader classifies both.
-pub(crate) const FF_ONLY_REFUSAL_LINE: &str = "fatal: Not possible to fast-forward, aborting.";
-
-/// Whether `failure` carries git's own `refusal` as a line of its own: a hook or a
-/// remote that quotes the words inside a longer line is not git's verdict. Each line is
-/// trimmed, so a CRLF report or an indented line still reads.
-pub(crate) fn carries_refusal(failure: &str, refusal: Refusal) -> bool {
-    failure.lines().map(str::trim).any(|line| match refusal {
-        Refusal::UnrelatedMerge => line == "fatal: refusing to merge unrelated histories",
-        Refusal::FfOnlyPull => line == FF_ONLY_REFUSAL_LINE,
-    })
-}
-
-/// Whether `ours` and `theirs` share no commit, read in `dir` after a command failed
-/// with `failure`: `Some` only when that text carries git's own `refusal` line
-/// ([`carries_refusal`]) AND `merge-base` answered exit 1. Every other outcome (another
-/// refusal, a found base, exit 128, a runner error) is `None`, so a refusal is renamed
-/// only on git's own verdict: a pair with no common commit can still fail for another
-/// reason first. The shallow and remote reads run only after both, so related failures
-/// pay one `merge-base` at most.
-pub(crate) async fn unrelated_verdict(
-    dir: &str,
-    ours: &str,
-    theirs: &str,
-    remote: UnrelatedRemote<'_>,
-    failure: &str,
-    refusal: Refusal,
-) -> Option<UnrelatedVerdict> {
-    if !carries_refusal(failure, refusal) {
-        return None;
-    }
-    let out = run_git_raw(Some(dir), &["merge-base", ours, theirs], DEFAULT_TIMEOUT)
-        .await
-        .ok()?;
-    if out.code != 1 {
-        return None;
-    }
-    let shallow = is_shallow_repository(dir).await.unwrap_or(false);
-    let remote = match remote {
-        UnrelatedRemote::Known(remote) => remote,
-        UnrelatedRemote::Rev(rev) => remote_of_rev(dir, rev).await,
-        UnrelatedRemote::Branch(name) => {
-            let rev = crate::git::branches::branch_first_rev(dir, name).await;
-            remote_of_rev(dir, &rev).await
-        }
-    };
-    Some(UnrelatedVerdict { remote, shallow })
-}
-
-/// Renames a refusal git raised for two unrelated histories into
-/// [`AppError::UnrelatedHistories`], keeping git's report as `stderr`; every other
-/// error passes through unchanged. `refusal` is git's own refusal line for the command
-/// that ran ([`UNRELATED_MERGE_REFUSAL`] for any `git merge`). The verdict compares
-/// `HEAD` with `theirs`, a full ref, a sha or a `branch_first_rev` result, never a bare
-/// branch name. Callers skip it when an unfinished operation blocked the merge, which
-/// git refuses for first.
-pub(crate) async fn name_unrelated(
-    repo: &str,
-    theirs: &str,
-    branch: &str,
-    other: &str,
-    remote: UnrelatedRemote<'_>,
-    refusal: Refusal,
-    err: AppError,
-) -> AppError {
-    let AppError::Git { stderr, .. } = &err else {
-        return err;
-    };
-    match unrelated_verdict(repo, "HEAD", theirs, remote, stderr, refusal).await {
-        Some(verdict) => AppError::UnrelatedHistories {
-            branch: branch.to_string(),
-            other: other.to_string(),
-            remote: verdict.remote,
-            shallow: verdict.shallow,
-            stderr: stderr.clone(),
-        },
-        None => err,
-    }
-}
-
-/// Whether `rebase.rebaseMerges` provably reads off: unset, or `false` under `--bool`.
-/// Every other answer may recreate merges: `true`, `rebase-cousins` and
-/// `no-rebase-cousins` (which `--bool` refuses), and an unread setting. The replay count
-/// and the confirmed replay read it at different times, so they agree unless the setting
-/// changes in between.
-pub(crate) async fn rebase_merges_off(dir: &str) -> bool {
-    run_git_raw(
-        Some(dir),
-        &["config", "--bool", "rebase.rebaseMerges"],
-        DEFAULT_TIMEOUT,
-    )
-    .await
-    .is_ok_and(|out| out.code == 1 || (out.code == 0 && out.stdout_lossy().trim() == "false"))
-}
-
-/// The most commits a rebase of `head_sha` onto an unrelated branch would replay:
-/// `rev-list --count`, with `--no-merges` only while [`rebase_merges_off`] holds, so an
-/// unread setting keeps the larger count. `None` when the count itself was not read.
-pub(crate) async fn replay_count(dir: &str, head_sha: &str) -> Option<usize> {
-    let mut argv = vec!["rev-list", "--count"];
-    if rebase_merges_off(dir).await {
-        argv.push("--no-merges");
-    }
-    argv.push(head_sha);
-    run_git_raw(Some(dir), &argv, DEFAULT_TIMEOUT)
-        .await
-        .ok()
-        .filter(|out| out.code == 0)
-        .and_then(|out| out.stdout_lossy().trim().parse::<usize>().ok())
-}
-
-/// The `<name>` of the `branch.<name>.mergeoptions` key `git merge` reads for HEAD
-/// (builtin/merge.c): the symbolic ref with `refs/heads/` stripped when present, else
-/// the full ref, and `HEAD` itself when detached.
-async fn merge_options_key_name(dir: &str) -> AppResult<String> {
-    let out = run_git_raw(Some(dir), &["symbolic-ref", "-q", "HEAD"], DEFAULT_TIMEOUT).await?;
-    match out.code {
-        0 => {
-            let full = out.stdout_lossy();
-            let full = full.trim_end_matches(['\n', '\r']);
-            Ok(full.strip_prefix("refs/heads/").unwrap_or(full).to_string())
-        }
-        1 => Ok("HEAD".to_string()),
-        _ => Err(git_read_failure(&out)),
-    }
-}
-
-/// A read git answered with a failure, carried as git's own report.
-fn git_read_failure(out: &crate::git::runner::GitOutput) -> AppError {
-    AppError::Git {
-        code: out.code,
-        stderr: out.full_failure_text(),
-    }
-}
-
-/// HEAD's `branch.<name>.mergeoptions` value, `None` when unset. Read with `-z` and
-/// exactly its one terminator dropped, so a trailing backslash or space reaches the
-/// splitter as git stored it.
-async fn merge_options_read(dir: &str) -> AppResult<Option<String>> {
-    let name = merge_options_key_name(dir).await?;
-    config_value_read(dir, &format!("branch.{name}.mergeoptions")).await
-}
-
-/// One config key's last value, `None` when unset; any other exit is an error.
-async fn config_value_read(dir: &str, key: &str) -> AppResult<Option<String>> {
-    let out = run_git_raw(Some(dir), &["config", "-z", "--get", key], DEFAULT_TIMEOUT).await?;
-    match out.code {
-        0 => {
-            let value = out.stdout_lossy();
-            match value.strip_suffix('\0') {
-                Some(value) => Ok(Some(value.to_string())),
-                None => Err(git_read_failure(&out)),
-            }
-        }
-        1 => Ok(None),
-        _ => Err(git_read_failure(&out)),
-    }
-}
-
-/// [`merge_options_read`] with a failed read as `None`: `Some(None)` when unset.
-async fn merge_options_value(dir: &str) -> Option<Option<String>> {
-    merge_options_read(dir).await.ok()
-}
-
-/// Whether HEAD's mergeoptions may let a plain `git merge` join two unrelated histories.
-/// `Unread` stays apart from `Yes`: the ignored-file check reads the whole tree on both,
-/// while only a value read as joining may leave a post-stash merge unpinned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MayJoin {
-    Yes,
-    No,
-    Unread,
-}
-
-/// HEAD's mergeoptions verdict. Wider than [`merge_config`] on purpose: any word starting
-/// `--al` counts, as does a value git cannot split, since a wrong "no" lets a merge
-/// replace an ignored file the incoming side tracks.
-pub(crate) async fn merge_options_may_join(dir: &str) -> MayJoin {
-    match merge_options_value(dir).await {
-        None => MayJoin::Unread,
-        Some(None) => MayJoin::No,
-        Some(Some(value)) => {
-            if split_merge_options(&value)
-                .is_none_or(|words| words.iter().any(|word| word.starts_with("--al")))
-            {
-                MayJoin::Yes
-            } else {
-                MayJoin::No
-            }
-        }
-    }
-}
-
-/// Whether a strategy or strategy-option value names `subtree`, read as a substring once
-/// every `'`, `"` and `\` is gone: git names the strategy and the option only by exact
-/// `subtree` words, and its option splitter's unquoting removes nothing but those bytes.
-pub(crate) fn names_subtree(value: &str) -> bool {
-    value
-        .chars()
-        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
-        .collect::<String>()
-        .contains("subtree")
-}
-
-/// Whether a merge in `dir` would run under a configured subtree strategy or option:
-/// `pull.twohead`, HEAD's mergeoptions, and `pull.octopus` when several heads merge. A
-/// failed read is an error, since the ignored-file check cannot follow a subtree shift.
-pub(crate) async fn merge_config_names_subtree(dir: &str, several_heads: bool) -> AppResult<bool> {
-    let mut keys = vec!["pull.twohead"];
-    if several_heads {
-        keys.push("pull.octopus");
-    }
-    for key in keys {
-        if config_value_read(dir, key)
-            .await?
-            .is_some_and(|value| names_subtree(&value))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(merge_options_read(dir)
-        .await?
-        .is_some_and(|value| names_subtree(&value)))
-}
-
-/// A merge message in a file under the merging checkout's git dir, for `-F <path>`: as an
-/// argument a long shortlog fails to spawn, and `git merge -F -` is unsupported. The file
-/// is removed on drop, so the caller holds this until the merge run returns.
-#[derive(Debug)]
-pub(crate) struct MergeMessageFile {
-    path: std::path::PathBuf,
-}
-
-impl MergeMessageFile {
-    /// The `-F` argument.
-    pub(crate) fn arg(&self) -> String {
-        self.path.to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for MergeMessageFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// Numbers the message files within this process; the process id tells processes apart.
-static MERGE_MESSAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The message `git merge` writes when it merges `record` in `dir`, for an argv carrying it
-/// as `--no-log --no-edit -F <file>`: `git fmt-merge-msg` in `dir` (the merging checkout,
-/// whose HEAD names the `into` side) over `record`, one `<sha>\t\t<description>` line as
-/// `FETCH_HEAD` or merge.c's by-name merge spells it, with the log word and `--into-name`
-/// HEAD's mergeoptions keep and without credit lines. `--no-log` rides exactly with it,
-/// or git's own shortlog would double the one fmt-merge-msg wrote.
-///
-/// `Ok(None)` when mergeoptions keep a message or hold a value git cannot parse, so git
-/// words the commit itself. `Err` when a read, fmt-merge-msg or the file write failed.
-pub(crate) async fn merge_message(dir: &str, record: &str) -> AppResult<Option<MergeMessageFile>> {
-    let parsed = match merge_options_read(dir).await? {
-        Some(value) => split_merge_options(&value).and_then(|words| parse_merge_options(&words)),
-        None => Some(MergeOptions::default()),
-    };
-    let Some(parsed) = parsed.filter(|parsed| !parsed.have_message) else {
-        return Ok(None);
-    };
-    let comment = comment_string(dir).await?;
-    let mut argv = vec!["fmt-merge-msg".to_string()];
-    argv.extend(parsed.log);
-    argv.extend(parsed.into_name.map(|name| format!("--into-name={name}")));
-    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let out = run_git_raw_input(
-        Some(dir),
-        &argv,
-        Some(&format!("{record}\n")),
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    if out.code != 0 {
-        return Err(git_read_failure(&out));
-    }
-    let text = drop_credit_lines(&out.stdout_lossy(), &comment);
-    // Exactly one final LF off, which bare pull's merge leaves out under
-    // `commit.cleanup=verbatim`; every other valid-UTF-8 byte is kept.
-    let text = text.strip_suffix('\n').unwrap_or(&text);
-    // Create-or-truncate: a same-named file is taken for a dead process's leftover, on the
-    // premise that no live process shares its id, which holds within one process namespace;
-    // the counter is unique within one process.
-    let name = format!(
-        "GD_MERGE_MSG_{}_{}",
-        std::process::id(),
-        MERGE_MESSAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
-    let path = git_dir_path(dir, &name).await.ok_or_else(|| {
-        AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("couldn't resolve {name} in the git directory"),
-        ))
-    })?;
-    let file = MergeMessageFile { path };
-    tokio::fs::write(&file.path, text)
-        .await
-        .map_err(AppError::Io)?;
-    Ok(Some(file))
-}
-
-/// The comment string git writes into messages, read as git reads it: `core.commentChar`
-/// and `core.commentString` share one value and the LAST assignment in config order wins
-/// (a multi-character value verbatim), `auto` in any case writes `#`, and `#` when
-/// neither is set.
-async fn comment_string(dir: &str) -> AppResult<String> {
-    let out = run_git_raw(
-        Some(dir),
-        &[
-            "config",
-            "-z",
-            "--get-regexp",
-            r"^core\.comment(char|string)$",
-        ],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    match out.code {
-        1 => Ok("#".to_string()),
-        0 => {
-            let text = out.stdout_lossy();
-            match text
-                .split_terminator('\0')
-                .next_back()
-                .and_then(|record| record.split_once('\n'))
-            {
-                Some((_, value)) if value.eq_ignore_ascii_case("auto") => Ok("#".to_string()),
-                Some((_, value)) => Ok(value.to_string()),
-                None => Err(git_read_failure(&out)),
-            }
-        }
-        _ => Err(git_read_failure(&out)),
-    }
-}
-
-/// `git fmt-merge-msg`'s output without its credit lines: a line that starts with
-/// `comment` and ` By ` or ` Via `, with only such lines between it and the next `* `
-/// heading (fmt-merge-msg.c `credit_people`). Standalone fmt-merge-msg credits people;
-/// `git merge` builds its message with crediting off.
-fn drop_credit_lines(message: &str, comment: &str) -> String {
-    let lines: Vec<&str> = message.split_inclusive('\n').collect();
-    let is_credit = |line: &str| {
-        line.strip_prefix(comment)
-            .is_some_and(|rest| rest.starts_with(" By ") || rest.starts_with(" Via "))
-    };
-    let mut kept = String::with_capacity(message.len());
-    for (at, line) in lines.iter().enumerate() {
-        let credit = is_credit(line)
-            && lines[at..]
-                .iter()
-                .find(|next| !is_credit(next))
-                .is_some_and(|next| next.starts_with("* "));
-        if !credit {
-            kept.push_str(line);
-        }
-    }
-    kept
-}
-
-/// What HEAD's merge configuration does to a plain `git merge` of an unrelated branch.
-struct MergeConfig {
-    /// The mergeoptions parse did not die, left `--allow-unrelated-histories` set, and
-    /// gave no commit message git stops as empty; `None` when unread.
-    allowed: Option<bool>,
-    /// `merge.ff`, then the mergeoptions' last fast-forward flag, leave the merge
-    /// fast-forward only AS READ HERE (`true` when unread): a strategy that never
-    /// fast-forwards (`-s ours` or `-s subtree`, or `pull.twohead` naming either) is not
-    /// read and lifts it.
-    ff_only: bool,
-}
-
-/// HEAD's mergeoptions and `merge.ff`, folded as `git merge` folds them: every `merge.ff`
-/// value in config order, then the mergeoptions (a parse that dies applies nothing and
-/// allows nothing); the merge's own flags come after both.
-///
-/// Out of reach: the option table and its unique prefixes are git 2.51.1's;
-/// `--abort`, `--quit` and `--continue` (git dies on the extra argument); `-F`, whose
-/// file may be unreadable or empty; a message only `--cleanup` empties; a whitespace-only
-/// message, held here though git takes it under `commit.cleanup=verbatim`, `--no-commit`
-/// and `--squash`; `--log` and `merge.log`, which give an empty `-m` a body (held here,
-/// joined by git); `-s` (an unknown strategy dies, `ours` joins without merging content)
-/// and `pull.twohead`, which lifts fast-forward only when it names `ours` or `subtree`;
-/// `-S`, `commit.gpgSign` and `--verify-signatures`, which can fail or refuse first;
-/// `--squash` with `--no-ff`; malformed `--log=` and `--cleanup=` values; the flags the
-/// app's own argv adds after the mergeoptions (`--squash`, `--no-ff`, `-X`; the command
-/// line wins); `GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS`; and `git_merge_preview`'s related
-/// statuses, which read neither key.
-async fn merge_config(dir: &str) -> MergeConfig {
-    const UNREAD: MergeConfig = MergeConfig {
-        allowed: None,
-        ff_only: true,
-    };
-    let Some(value) = merge_options_value(dir).await else {
-        return UNREAD;
-    };
-    // git's own reading of each value (`git_parse_maybe_bool`, else the string), so no
-    // boolean spelling is re-derived here; `--type=bool-or-str` is git 2.29.0+, and an
-    // older git fails the read and holds.
-    let ff_values = match run_git_raw(
-        Some(dir),
-        &[
-            "config",
-            "-z",
-            "--type=bool-or-str",
-            "--get-all",
-            "merge.ff",
-        ],
-        DEFAULT_TIMEOUT,
-    )
-    .await
-    {
-        Ok(out) if out.code == 0 => out.stdout_lossy().to_string(),
-        Ok(out) if out.code == 1 => String::new(),
-        _ => return UNREAD,
-    };
-    let mut ff_only = false;
-    for value in ff_values.split_terminator('\0') {
-        match value {
-            "only" => ff_only = true,
-            "true" | "false" => ff_only = false,
-            _ => {}
-        }
-    }
-    let parsed = match value {
-        Some(value) => split_merge_options(&value).and_then(|words| parse_merge_options(&words)),
-        None => Some(MergeOptions::default()),
-    };
-    if let Some(ff) = parsed.as_ref().and_then(|parsed| parsed.ff) {
-        ff_only = ff == FastForward::Only;
-    }
-    MergeConfig {
-        allowed: Some(
-            parsed.is_some_and(|parsed| parsed.allow_unrelated && !parsed.empty_message()),
-        ),
-        ff_only,
-    }
-}
-
-/// How an option of the table takes its value.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OptionArg {
-    None,
-    /// The attached `=v`, else the next word.
-    Required,
-    /// The attached `=v` only (`PARSE_OPT_OPTARG`).
-    Optional,
-}
-
-/// One option of git 2.51.1's `builtin_merge_options`; `long` is empty for a short-only one.
-struct MergeOption {
-    long: &'static str,
-    short: Option<char>,
-    arg: OptionArg,
-    /// `PARSE_OPT_NONEG`: no `--no-` form.
-    noneg: bool,
-}
-
-const fn merge_option(
-    long: &'static str,
-    short: Option<char>,
-    arg: OptionArg,
-    noneg: bool,
-) -> MergeOption {
-    MergeOption {
-        long,
-        short,
-        arg,
-        noneg,
-    }
-}
-
-/// git 2.51.1's `builtin_merge_options`, in table order: abbreviations resolve by it.
-const MERGE_OPTIONS: [MergeOption; 30] = {
-    use OptionArg::{None as N, Optional as O, Required as R};
-    [
-        merge_option("", Some('n'), N, false),
-        merge_option("stat", None, N, false),
-        merge_option("summary", None, N, false),
-        merge_option("compact-summary", None, N, false),
-        merge_option("log", None, O, false),
-        merge_option("squash", None, N, false),
-        merge_option("commit", None, N, false),
-        merge_option("edit", Some('e'), N, false),
-        merge_option("cleanup", None, R, false),
-        merge_option("ff", None, N, false),
-        merge_option("ff-only", None, N, true),
-        merge_option("rerere-autoupdate", None, N, false),
-        merge_option("verify-signatures", None, N, false),
-        merge_option("strategy", Some('s'), R, false),
-        merge_option("strategy-option", Some('X'), R, false),
-        merge_option("message", Some('m'), R, false),
-        merge_option("file", Some('F'), R, true),
-        merge_option("into-name", None, R, false),
-        merge_option("verbose", Some('v'), N, false),
-        merge_option("quiet", Some('q'), N, false),
-        merge_option("abort", None, N, false),
-        merge_option("quit", None, N, false),
-        merge_option("continue", None, N, false),
-        merge_option("allow-unrelated-histories", None, N, false),
-        merge_option("progress", None, N, false),
-        merge_option("gpg-sign", Some('S'), O, false),
-        merge_option("autostash", None, N, false),
-        merge_option("overwrite-ignore", None, N, false),
-        merge_option("signoff", None, N, false),
-        merge_option("no-verify", None, N, false),
-    ]
-};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FastForward {
-    Allow,
-    No,
-    Only,
-}
-
-/// The effects of a mergeoptions parse this module reads.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct MergeOptions {
-    allow_unrelated: bool,
-    /// The last of `--ff`, `--no-ff` and `--ff-only`.
-    ff: Option<FastForward>,
-    /// The text `-m` / `--message` built (merge.c `option_parse_message`): each value
-    /// appended, a blank line between; `--no-message` clears the text only.
-    message: String,
-    /// `-F` / `--file` text sits in `message`, its bytes unread here.
-    file_message: bool,
-    /// Sticky once a message or a file was given (merge.c `have_message`).
-    have_message: bool,
-    /// The last `--log`, `--log=<n>` or `--no-log`, in its canonical spelling.
-    log: Option<String>,
-    /// The last `--into-name` name; `--no-into-name` clears it.
-    into_name: Option<String>,
-}
-
-impl MergeOptions {
-    /// One option's effect, `value` its attached or taken value.
-    fn apply(&mut self, option: &MergeOption, unset: bool, value: Option<&str>) {
-        match (option.long, unset) {
-            ("allow-unrelated-histories", _) => self.allow_unrelated = !unset,
-            ("ff", true) => self.ff = Some(FastForward::No),
-            ("ff", false) => self.ff = Some(FastForward::Allow),
-            ("ff-only", _) => self.ff = Some(FastForward::Only),
-            ("message", true) => {
-                self.message.clear();
-                self.file_message = false;
-            }
-            ("message", false) => {
-                if !self.message.is_empty() {
-                    self.message.push_str("\n\n");
-                }
-                self.message.push_str(value.unwrap_or_default());
-                self.have_message = true;
-            }
-            ("file", _) => {
-                self.file_message = true;
-                self.have_message = true;
-            }
-            ("log", true) => self.log = Some("--no-log".to_string()),
-            ("log", false) => {
-                self.log = Some(match value {
-                    Some(n) => format!("--log={n}"),
-                    None => "--log".to_string(),
-                })
-            }
-            ("into-name", true) => self.into_name = None,
-            ("into-name", false) => self.into_name = value.map(str::to_string),
-            _ => {}
-        }
-    }
-
-    /// A message was given and holds only whitespace, which git stops as "Empty commit
-    /// message." after writing the merged tree (merge.c). Held even where git takes it
-    /// (`commit.cleanup=verbatim`, `--no-commit`, `--squash`); a file's text is out of reach.
-    fn empty_message(&self) -> bool {
-        self.have_message && !self.file_message && self.message.chars().all(git_space)
-    }
-}
-
-/// git's `isspace` (ctype.c `sane_ctype`): space, tab, LF and CR only, so a form feed
-/// stays inside a word.
-fn git_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r')
-}
-
-/// A long option word (without its `--`) matched as git 2.51.1's `parse_long_opt`
-/// (parse-options.c) matches it, step for step. A second registration is always an
-/// ambiguity: `git merge` sets no alias groups, so `is_alias` answers 0. `None` for an
-/// unknown or ambiguous word, both deaths.
-fn match_long(arg: &str) -> Option<(&'static MergeOption, bool, Option<&str>)> {
-    let arg_end = arg.find('=').unwrap_or(arg.len());
-    let mut arg_start = arg;
-    let mut unset = false;
-    let mut no_no = false;
-    if let Some(rest) = arg_start.strip_prefix("no-") {
-        arg_start = rest;
-        match rest.strip_prefix("no-") {
-            Some(rest) => {
-                arg_start = rest;
-                no_no = true;
-            }
-            None => unset = true,
-        }
-    }
-    let abbreviated = &arg[arg.len() - arg_start.len()..arg_end.max(arg.len() - arg_start.len())];
-    let mut abbrev: Option<(&'static MergeOption, bool)> = None;
-    let mut ambiguous = false;
-    let mut register = |option: &'static MergeOption, unset: bool| {
-        ambiguous |= abbrev.is_some();
-        abbrev = Some((option, unset));
-    };
-    for option in &MERGE_OPTIONS {
-        if option.long.is_empty() {
-            continue;
-        }
-        let mut long = option.long;
-        let mut opt_unset = false;
-        if let Some(rest) = long.strip_prefix("no-") {
-            long = rest;
-            opt_unset = true;
-        } else if no_no {
-            continue;
-        }
-        if unset != opt_unset && option.noneg {
-            continue;
-        }
-        if let Some(rest) = arg_start.strip_prefix(long) {
-            if let Some(value) = rest.strip_prefix('=') {
-                return Some((option, unset != opt_unset, Some(value)));
-            }
-            if rest.is_empty() {
-                return Some((option, unset != opt_unset, None));
-            }
-            continue;
-        }
-        if long.starts_with(abbreviated) {
-            register(option, unset != opt_unset);
-        }
-        if !option.noneg && "no-".starts_with(arg) {
-            register(option, !opt_unset);
-        }
-    }
-    if ambiguous {
-        return None;
-    }
-    let (option, unset) = abbrev?;
-    Some((option, unset, arg.get(arg_end + 1..)))
-}
-
-/// The mergeoptions words read as `parse_options(.., 0)` reads them over
-/// [`MERGE_OPTIONS`]: `--` and `--end-of-options` stop, a word not starting with `-` (an
-/// empty one included) is skipped, and a value-taking option takes its attached value or
-/// the next word. `None` where git dies: an unknown or ambiguous option (`-h`, `--help`
-/// and `--help-all` among them), a missing value, or a value given to an option that
-/// takes none.
-fn parse_merge_options(words: &[String]) -> Option<MergeOptions> {
-    let mut parsed = MergeOptions::default();
-    let mut words = words.iter().map(String::as_str);
-    while let Some(word) = words.next() {
-        if word == "--" || word == "--end-of-options" {
-            break;
-        }
-        if let Some(arg) = word.strip_prefix("--") {
-            let (option, unset, attached) = match_long(arg)?;
-            if attached.is_some() && (unset || option.arg == OptionArg::None) {
-                return None;
-            }
-            let value = match (option.arg, attached) {
-                (OptionArg::Required, None) if !unset => Some(words.next()?),
-                (_, attached) => attached,
-            };
-            parsed.apply(option, unset, value);
-        } else if let Some(cluster) = word.strip_prefix('-').filter(|c| !c.is_empty()) {
-            for (at, c) in cluster.char_indices() {
-                let option = MERGE_OPTIONS.iter().find(|o| o.short == Some(c))?;
-                let rest = &cluster[at + c.len_utf8()..];
-                match option.arg {
-                    OptionArg::None => parsed.apply(option, false, None),
-                    OptionArg::Required => {
-                        let value = if rest.is_empty() { words.next()? } else { rest };
-                        parsed.apply(option, false, Some(value));
-                        break;
-                    }
-                    OptionArg::Optional => {
-                        parsed.apply(option, false, (!rest.is_empty()).then_some(rest));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    Some(parsed)
-}
-
-/// git's `split_cmdline` (alias.c v2.51.1), which `git merge` applies to a branch's
-/// mergeoptions: the first word starts at offset 0 and every unquoted run of whitespace
-/// ([`git_space`]) ends one word and starts the next, so leading or trailing whitespace
-/// makes an empty word, as does `''`; `'…'` and `"…"` quote, and a backslash outside
-/// single quotes takes the next character as is. `None` for an unclosed quote or a
-/// trailing backslash, which git refuses.
-fn split_merge_options(value: &str) -> Option<Vec<String>> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quoted: Option<char> = None;
-    let mut chars = value.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (quoted, c) {
-            (None, c) if git_space(c) => {
-                while chars.next_if(|&next| git_space(next)).is_some() {}
-                words.push(std::mem::take(&mut word));
-            }
-            (None, '\'' | '"') => quoted = Some(c),
-            (Some(q), c) if c == q => quoted = None,
-            (q, '\\') if q != Some('\'') => word.push(chars.next()?),
-            (_, c) => word.push(c),
-        }
-    }
-    if quoted.is_some() {
-        return None;
-    }
-    words.push(word);
-    Some(words)
-}
-
-/// `rev-parse --is-shallow-repository` from a run that exited 0, or `None` when the
-/// read failed.
-pub(crate) async fn is_shallow_repository(dir: &str) -> Option<bool> {
-    let out = run_git_raw(
-        Some(dir),
-        &["rev-parse", "--is-shallow-repository"],
-        DEFAULT_TIMEOUT,
-    )
-    .await
-    .ok()?;
-    (out.code == 0).then(|| out.stdout_lossy().trim() == "true")
-}
-
-/// The remote whose tracking ref `rev` names, or `None` for anything else (a local
-/// branch, a sha) and on any failed read. A remote name may contain `/`, so the ref is
-/// never split at its first slash: the LONGEST configured remote whose `name/`
-/// prefixes the rest of the ref wins.
-pub(crate) async fn remote_of_rev(dir: &str, rev: &str) -> Option<String> {
-    let out = run_git_raw(
-        Some(dir),
-        &["rev-parse", "--symbolic-full-name", rev],
-        DEFAULT_TIMEOUT,
-    )
-    .await
-    .ok()
-    .filter(|out| out.code == 0)?;
-    let full = out.stdout_lossy();
-    let rest = full.lines().next()?.trim().strip_prefix("refs/remotes/")?;
-    let remotes = crate::git::remote::git_remotes(dir.to_string())
-        .await
-        .ok()?;
-    remotes
-        .into_iter()
-        .filter(|name| {
-            rest.strip_prefix(name.as_str())
-                .is_some_and(|tail| tail.starts_with('/'))
-        })
-        .max_by_key(String::len)
-}
-
 /// A short, stable hash of a repo key, kept in sync BY HAND with
 /// `worktree.rs::repo_hash` (both hash the lower-cased key with `DefaultHasher`) —
 /// `ops_and_worktree_repo_hash_agree` is what enforces that by-hand sync.
@@ -11203,6 +10398,811 @@ pub async fn git_list_tags(repo_path: String) -> AppResult<Vec<TagInfo>> {
         })
         .collect();
     Ok(tags)
+}
+
+/// Where an unrelated-histories refusal's `remote` comes from.
+pub(crate) enum UnrelatedRemote<'a> {
+    /// The caller already knows it (a pinned pull's own remote).
+    Known(Option<String>),
+    /// Derived from this rev ([`remote_of_rev`]).
+    Rev(&'a str),
+    /// Derived from this local branch name's [`branch_first_rev`](crate::git::branches::branch_first_rev).
+    Branch(&'a str),
+}
+
+/// What [`unrelated_verdict`] found beside git's "no common commit".
+pub(crate) struct UnrelatedVerdict {
+    pub remote: Option<String>,
+    pub shallow: bool,
+}
+
+/// One of git's own refusal lines a failed command is read for. The runner pins
+/// `LC_ALL=C`, so each is git's untranslated text (measured, git 2.51.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// `fatal: refusing to merge unrelated histories`, which every `git merge` form
+    /// (plain, `--ff-only`, `--no-ff`, `--squash`) prints, while a refusal git raises
+    /// first for another reason (`merge.verifySignatures`) does not.
+    UnrelatedMerge,
+    /// `fatal: Not possible to fast-forward, aborting.`, which an `--ff-only` pull
+    /// prints in place of the merge's own refusal.
+    FfOnlyPull,
+}
+
+/// git's refusal of a merge whose two sides share no commit.
+pub(crate) const UNRELATED_MERGE_REFUSAL: Refusal = Refusal::UnrelatedMerge;
+
+/// git's refusal of an `--ff-only` pull that cannot fast-forward.
+pub(crate) const FF_ONLY_REFUSAL: Refusal = Refusal::FfOnlyPull;
+
+/// [`FF_ONLY_REFUSAL`]'s line: what git prints, and what the app's own diverged-tip
+/// refusals carry (the pull sites, held-branch Update, `sync_held`'s fallback and the
+/// open checkout's post-switch read), so one reader classifies both.
+pub(crate) const FF_ONLY_REFUSAL_LINE: &str = "fatal: Not possible to fast-forward, aborting.";
+
+/// Whether `failure` carries git's own `refusal` as a line of its own: a hook or a
+/// remote that quotes the words inside a longer line is not git's verdict. Each line is
+/// trimmed, so a CRLF report or an indented line still reads.
+pub(crate) fn carries_refusal(failure: &str, refusal: Refusal) -> bool {
+    failure.lines().map(str::trim).any(|line| match refusal {
+        Refusal::UnrelatedMerge => line == "fatal: refusing to merge unrelated histories",
+        Refusal::FfOnlyPull => line == FF_ONLY_REFUSAL_LINE,
+    })
+}
+
+/// Whether `ours` and `theirs` share no commit, read in `dir` after a command failed
+/// with `failure`: `Some` only when that text carries git's own `refusal` line
+/// ([`carries_refusal`]) AND `merge-base` answered exit 1. Every other outcome (another
+/// refusal, a found base, exit 128, a runner error) is `None`, so a refusal is renamed
+/// only on git's own verdict: a pair with no common commit can still fail for another
+/// reason first. The shallow and remote reads run only after both, so related failures
+/// pay one `merge-base` at most.
+pub(crate) async fn unrelated_verdict(
+    dir: &str,
+    ours: &str,
+    theirs: &str,
+    remote: UnrelatedRemote<'_>,
+    failure: &str,
+    refusal: Refusal,
+) -> Option<UnrelatedVerdict> {
+    if !carries_refusal(failure, refusal) {
+        return None;
+    }
+    let out = run_git_raw(Some(dir), &["merge-base", ours, theirs], DEFAULT_TIMEOUT)
+        .await
+        .ok()?;
+    if out.code != 1 {
+        return None;
+    }
+    let shallow = is_shallow_repository(dir).await.unwrap_or(false);
+    let remote = match remote {
+        UnrelatedRemote::Known(remote) => remote,
+        UnrelatedRemote::Rev(rev) => remote_of_rev(dir, rev).await,
+        UnrelatedRemote::Branch(name) => {
+            let rev = crate::git::branches::branch_first_rev(dir, name).await;
+            remote_of_rev(dir, &rev).await
+        }
+    };
+    Some(UnrelatedVerdict { remote, shallow })
+}
+
+/// Renames a refusal git raised for two unrelated histories into
+/// [`AppError::UnrelatedHistories`], keeping git's report as `stderr`; every other
+/// error passes through unchanged. `refusal` is git's own refusal line for the command
+/// that ran ([`UNRELATED_MERGE_REFUSAL`] for any `git merge`). The verdict compares
+/// `HEAD` with `theirs`, a full ref, a sha or a `branch_first_rev` result, never a bare
+/// branch name. Callers skip it when an unfinished operation blocked the merge, which
+/// git refuses for first.
+pub(crate) async fn name_unrelated(
+    repo: &str,
+    theirs: &str,
+    branch: &str,
+    other: &str,
+    remote: UnrelatedRemote<'_>,
+    refusal: Refusal,
+    err: AppError,
+) -> AppError {
+    let AppError::Git { stderr, .. } = &err else {
+        return err;
+    };
+    match unrelated_verdict(repo, "HEAD", theirs, remote, stderr, refusal).await {
+        Some(verdict) => AppError::UnrelatedHistories {
+            branch: branch.to_string(),
+            other: other.to_string(),
+            remote: verdict.remote,
+            shallow: verdict.shallow,
+            stderr: stderr.clone(),
+        },
+        None => err,
+    }
+}
+
+/// Whether `rebase.rebaseMerges` provably reads off: unset, or `false` under `--bool`.
+/// Every other answer may recreate merges: `true`, `rebase-cousins` and
+/// `no-rebase-cousins` (which `--bool` refuses), and an unread setting. The replay count
+/// and the confirmed replay read it at different times, so they agree unless the setting
+/// changes in between.
+pub(crate) async fn rebase_merges_off(dir: &str) -> bool {
+    run_git_raw(
+        Some(dir),
+        &["config", "--bool", "rebase.rebaseMerges"],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .is_ok_and(|out| out.code == 1 || (out.code == 0 && out.stdout_lossy().trim() == "false"))
+}
+
+/// The most commits a rebase of `head_sha` onto an unrelated branch would replay:
+/// `rev-list --count`, with `--no-merges` only while [`rebase_merges_off`] holds, so an
+/// unread setting keeps the larger count. `None` when the count itself was not read.
+pub(crate) async fn replay_count(dir: &str, head_sha: &str) -> Option<usize> {
+    let mut argv = vec!["rev-list", "--count"];
+    if rebase_merges_off(dir).await {
+        argv.push("--no-merges");
+    }
+    argv.push(head_sha);
+    run_git_raw(Some(dir), &argv, DEFAULT_TIMEOUT)
+        .await
+        .ok()
+        .filter(|out| out.code == 0)
+        .and_then(|out| out.stdout_lossy().trim().parse::<usize>().ok())
+}
+
+/// The `<name>` of the `branch.<name>.mergeoptions` key `git merge` reads for HEAD
+/// (builtin/merge.c): the symbolic ref with `refs/heads/` stripped when present, else
+/// the full ref, and `HEAD` itself when detached.
+async fn merge_options_key_name(dir: &str) -> AppResult<String> {
+    let out = run_git_raw(Some(dir), &["symbolic-ref", "-q", "HEAD"], DEFAULT_TIMEOUT).await?;
+    match out.code {
+        0 => {
+            let full = out.stdout_lossy();
+            let full = full.trim_end_matches(['\n', '\r']);
+            Ok(full.strip_prefix("refs/heads/").unwrap_or(full).to_string())
+        }
+        1 => Ok("HEAD".to_string()),
+        _ => Err(git_read_failure(&out)),
+    }
+}
+
+/// A read git answered with a failure, carried as git's own report.
+fn git_read_failure(out: &crate::git::runner::GitOutput) -> AppError {
+    AppError::Git {
+        code: out.code,
+        stderr: out.full_failure_text(),
+    }
+}
+
+/// HEAD's `branch.<name>.mergeoptions` value, `None` when unset. Read with `-z` and
+/// exactly its one terminator dropped, so a trailing backslash or space reaches the
+/// splitter as git stored it.
+async fn merge_options_read(dir: &str) -> AppResult<Option<String>> {
+    let name = merge_options_key_name(dir).await?;
+    config_value_read(dir, &format!("branch.{name}.mergeoptions")).await
+}
+
+/// One config key's last value, `None` when unset; any other exit is an error.
+async fn config_value_read(dir: &str, key: &str) -> AppResult<Option<String>> {
+    let out = run_git_raw(Some(dir), &["config", "-z", "--get", key], DEFAULT_TIMEOUT).await?;
+    match out.code {
+        0 => {
+            let value = out.stdout_lossy();
+            match value.strip_suffix('\0') {
+                Some(value) => Ok(Some(value.to_string())),
+                None => Err(git_read_failure(&out)),
+            }
+        }
+        1 => Ok(None),
+        _ => Err(git_read_failure(&out)),
+    }
+}
+
+/// [`merge_options_read`] with a failed read as `None`: `Some(None)` when unset.
+async fn merge_options_value(dir: &str) -> Option<Option<String>> {
+    merge_options_read(dir).await.ok()
+}
+
+/// Whether HEAD's mergeoptions may let a plain `git merge` join two unrelated histories.
+/// `Unread` stays apart from `Yes`: the ignored-file check reads the whole tree on both,
+/// while only a value read as joining may leave a post-stash merge unpinned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MayJoin {
+    Yes,
+    No,
+    Unread,
+}
+
+/// HEAD's mergeoptions verdict. Wider than [`merge_config`] on purpose: any word starting
+/// `--al` counts, as does a value git cannot split, since a wrong "no" lets a merge
+/// replace an ignored file the incoming side tracks.
+pub(crate) async fn merge_options_may_join(dir: &str) -> MayJoin {
+    match merge_options_value(dir).await {
+        None => MayJoin::Unread,
+        Some(None) => MayJoin::No,
+        Some(Some(value)) => {
+            if split_merge_options(&value)
+                .is_none_or(|words| words.iter().any(|word| word.starts_with("--al")))
+            {
+                MayJoin::Yes
+            } else {
+                MayJoin::No
+            }
+        }
+    }
+}
+
+/// Whether a strategy or strategy-option value names `subtree`, read as a substring once
+/// every `'`, `"` and `\` is gone: git names the strategy and the option only by exact
+/// `subtree` words, and its option splitter's unquoting removes nothing but those bytes.
+pub(crate) fn names_subtree(value: &str) -> bool {
+    value
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect::<String>()
+        .contains("subtree")
+}
+
+/// Whether a merge in `dir` would run under a configured subtree strategy or option:
+/// `pull.twohead`, HEAD's mergeoptions, and `pull.octopus` when several heads merge. A
+/// failed read is an error, since the ignored-file check cannot follow a subtree shift.
+pub(crate) async fn merge_config_names_subtree(dir: &str, several_heads: bool) -> AppResult<bool> {
+    let mut keys = vec!["pull.twohead"];
+    if several_heads {
+        keys.push("pull.octopus");
+    }
+    for key in keys {
+        if config_value_read(dir, key)
+            .await?
+            .is_some_and(|value| names_subtree(&value))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(merge_options_read(dir)
+        .await?
+        .is_some_and(|value| names_subtree(&value)))
+}
+
+/// A merge message in a file under the merging checkout's git dir, for `-F <path>`: as an
+/// argument a long shortlog fails to spawn, and `git merge -F -` is unsupported. The file
+/// is removed on drop, so the caller holds this until the merge run returns.
+#[derive(Debug)]
+pub(crate) struct MergeMessageFile {
+    path: std::path::PathBuf,
+}
+
+impl MergeMessageFile {
+    /// The `-F` argument.
+    pub(crate) fn arg(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for MergeMessageFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Numbers the message files within this process; the process id tells processes apart.
+static MERGE_MESSAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The message `git merge` writes when it merges `record` in `dir`, for an argv carrying it
+/// as `--no-log --no-edit -F <file>`: `git fmt-merge-msg` in `dir` (the merging checkout,
+/// whose HEAD names the `into` side) over `record`, one `<sha>\t\t<description>` line as
+/// `FETCH_HEAD` or merge.c's by-name merge spells it, with the log word and `--into-name`
+/// HEAD's mergeoptions keep and without credit lines. `--no-log` rides exactly with it,
+/// or git's own shortlog would double the one fmt-merge-msg wrote.
+///
+/// `Ok(None)` when mergeoptions keep a message or hold a value git cannot parse, so git
+/// words the commit itself. `Err` when a read, fmt-merge-msg or the file write failed.
+pub(crate) async fn merge_message(dir: &str, record: &str) -> AppResult<Option<MergeMessageFile>> {
+    let parsed = match merge_options_read(dir).await? {
+        Some(value) => split_merge_options(&value).and_then(|words| parse_merge_options(&words)),
+        None => Some(MergeOptions::default()),
+    };
+    let Some(parsed) = parsed.filter(|parsed| !parsed.have_message) else {
+        return Ok(None);
+    };
+    let comment = comment_string(dir).await?;
+    let mut argv = vec!["fmt-merge-msg".to_string()];
+    argv.extend(parsed.log);
+    argv.extend(parsed.into_name.map(|name| format!("--into-name={name}")));
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let out = run_git_raw_input(
+        Some(dir),
+        &argv,
+        Some(&format!("{record}\n")),
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    if out.code != 0 {
+        return Err(git_read_failure(&out));
+    }
+    let text = drop_credit_lines(&out.stdout_lossy(), &comment);
+    // Exactly one final LF off, which bare pull's merge leaves out under
+    // `commit.cleanup=verbatim`; every other valid-UTF-8 byte is kept.
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    // Create-or-truncate: a same-named file is taken for a dead process's leftover, on the
+    // premise that no live process shares its id, which holds within one process namespace;
+    // the counter is unique within one process.
+    let name = format!(
+        "GD_MERGE_MSG_{}_{}",
+        std::process::id(),
+        MERGE_MESSAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let path = git_dir_path(dir, &name).await.ok_or_else(|| {
+        AppError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("couldn't resolve {name} in the git directory"),
+        ))
+    })?;
+    let file = MergeMessageFile { path };
+    tokio::fs::write(&file.path, text)
+        .await
+        .map_err(AppError::Io)?;
+    Ok(Some(file))
+}
+
+/// The comment string git writes into messages, read as git reads it: `core.commentChar`
+/// and `core.commentString` share one value and the LAST assignment in config order wins
+/// (a multi-character value verbatim), `auto` in any case writes `#`, and `#` when
+/// neither is set.
+async fn comment_string(dir: &str) -> AppResult<String> {
+    let out = run_git_raw(
+        Some(dir),
+        &[
+            "config",
+            "-z",
+            "--get-regexp",
+            r"^core\.comment(char|string)$",
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await?;
+    match out.code {
+        1 => Ok("#".to_string()),
+        0 => {
+            let text = out.stdout_lossy();
+            match text
+                .split_terminator('\0')
+                .next_back()
+                .and_then(|record| record.split_once('\n'))
+            {
+                Some((_, value)) if value.eq_ignore_ascii_case("auto") => Ok("#".to_string()),
+                Some((_, value)) => Ok(value.to_string()),
+                None => Err(git_read_failure(&out)),
+            }
+        }
+        _ => Err(git_read_failure(&out)),
+    }
+}
+
+/// `git fmt-merge-msg`'s output without its credit lines: a line that starts with
+/// `comment` and ` By ` or ` Via `, with only such lines between it and the next `* `
+/// heading (fmt-merge-msg.c `credit_people`). Standalone fmt-merge-msg credits people;
+/// `git merge` builds its message with crediting off.
+fn drop_credit_lines(message: &str, comment: &str) -> String {
+    let lines: Vec<&str> = message.split_inclusive('\n').collect();
+    let is_credit = |line: &str| {
+        line.strip_prefix(comment)
+            .is_some_and(|rest| rest.starts_with(" By ") || rest.starts_with(" Via "))
+    };
+    let mut kept = String::with_capacity(message.len());
+    for (at, line) in lines.iter().enumerate() {
+        let credit = is_credit(line)
+            && lines[at..]
+                .iter()
+                .find(|next| !is_credit(next))
+                .is_some_and(|next| next.starts_with("* "));
+        if !credit {
+            kept.push_str(line);
+        }
+    }
+    kept
+}
+
+/// What HEAD's merge configuration does to a plain `git merge` of an unrelated branch.
+struct MergeConfig {
+    /// The mergeoptions parse did not die, left `--allow-unrelated-histories` set, and
+    /// gave no commit message git stops as empty; `None` when unread.
+    allowed: Option<bool>,
+    /// `merge.ff`, then the mergeoptions' last fast-forward flag, leave the merge
+    /// fast-forward only AS READ HERE (`true` when unread): a strategy that never
+    /// fast-forwards (`-s ours` or `-s subtree`, or `pull.twohead` naming either) is not
+    /// read and lifts it.
+    ff_only: bool,
+}
+
+/// HEAD's mergeoptions and `merge.ff`, folded as `git merge` folds them: every `merge.ff`
+/// value in config order, then the mergeoptions (a parse that dies applies nothing and
+/// allows nothing); the merge's own flags come after both.
+///
+/// Out of reach: the option table and its unique prefixes are git 2.51.1's;
+/// `--abort`, `--quit` and `--continue` (git dies on the extra argument); `-F`, whose
+/// file may be unreadable or empty; a message only `--cleanup` empties; a whitespace-only
+/// message, held here though git takes it under `commit.cleanup=verbatim`, `--no-commit`
+/// and `--squash`; `--log` and `merge.log`, which give an empty `-m` a body (held here,
+/// joined by git); `-s` (an unknown strategy dies, `ours` joins without merging content)
+/// and `pull.twohead`, which lifts fast-forward only when it names `ours` or `subtree`;
+/// `-S`, `commit.gpgSign` and `--verify-signatures`, which can fail or refuse first;
+/// `--squash` with `--no-ff`; malformed `--log=` and `--cleanup=` values; the flags the
+/// app's own argv adds after the mergeoptions (`--squash`, `--no-ff`, `-X`; the command
+/// line wins); `GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS`; and `git_merge_preview`'s related
+/// statuses, which read neither key.
+async fn merge_config(dir: &str) -> MergeConfig {
+    const UNREAD: MergeConfig = MergeConfig {
+        allowed: None,
+        ff_only: true,
+    };
+    let Some(value) = merge_options_value(dir).await else {
+        return UNREAD;
+    };
+    // git's own reading of each value (`git_parse_maybe_bool`, else the string), so no
+    // boolean spelling is re-derived here; `--type=bool-or-str` is git 2.29.0+, and an
+    // older git fails the read and holds.
+    let ff_values = match run_git_raw(
+        Some(dir),
+        &[
+            "config",
+            "-z",
+            "--type=bool-or-str",
+            "--get-all",
+            "merge.ff",
+        ],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    {
+        Ok(out) if out.code == 0 => out.stdout_lossy().to_string(),
+        Ok(out) if out.code == 1 => String::new(),
+        _ => return UNREAD,
+    };
+    let mut ff_only = false;
+    for value in ff_values.split_terminator('\0') {
+        match value {
+            "only" => ff_only = true,
+            "true" | "false" => ff_only = false,
+            _ => {}
+        }
+    }
+    let parsed = match value {
+        Some(value) => split_merge_options(&value).and_then(|words| parse_merge_options(&words)),
+        None => Some(MergeOptions::default()),
+    };
+    if let Some(ff) = parsed.as_ref().and_then(|parsed| parsed.ff) {
+        ff_only = ff == FastForward::Only;
+    }
+    MergeConfig {
+        allowed: Some(
+            parsed.is_some_and(|parsed| parsed.allow_unrelated && !parsed.empty_message()),
+        ),
+        ff_only,
+    }
+}
+
+/// How an option of the table takes its value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptionArg {
+    None,
+    /// The attached `=v`, else the next word.
+    Required,
+    /// The attached `=v` only (`PARSE_OPT_OPTARG`).
+    Optional,
+}
+
+/// One option of git 2.51.1's `builtin_merge_options`; `long` is empty for a short-only one.
+struct MergeOption {
+    long: &'static str,
+    short: Option<char>,
+    arg: OptionArg,
+    /// `PARSE_OPT_NONEG`: no `--no-` form.
+    noneg: bool,
+}
+
+const fn merge_option(
+    long: &'static str,
+    short: Option<char>,
+    arg: OptionArg,
+    noneg: bool,
+) -> MergeOption {
+    MergeOption {
+        long,
+        short,
+        arg,
+        noneg,
+    }
+}
+
+/// git 2.51.1's `builtin_merge_options`, in table order: abbreviations resolve by it.
+const MERGE_OPTIONS: [MergeOption; 30] = {
+    use OptionArg::{None as N, Optional as O, Required as R};
+    [
+        merge_option("", Some('n'), N, false),
+        merge_option("stat", None, N, false),
+        merge_option("summary", None, N, false),
+        merge_option("compact-summary", None, N, false),
+        merge_option("log", None, O, false),
+        merge_option("squash", None, N, false),
+        merge_option("commit", None, N, false),
+        merge_option("edit", Some('e'), N, false),
+        merge_option("cleanup", None, R, false),
+        merge_option("ff", None, N, false),
+        merge_option("ff-only", None, N, true),
+        merge_option("rerere-autoupdate", None, N, false),
+        merge_option("verify-signatures", None, N, false),
+        merge_option("strategy", Some('s'), R, false),
+        merge_option("strategy-option", Some('X'), R, false),
+        merge_option("message", Some('m'), R, false),
+        merge_option("file", Some('F'), R, true),
+        merge_option("into-name", None, R, false),
+        merge_option("verbose", Some('v'), N, false),
+        merge_option("quiet", Some('q'), N, false),
+        merge_option("abort", None, N, false),
+        merge_option("quit", None, N, false),
+        merge_option("continue", None, N, false),
+        merge_option("allow-unrelated-histories", None, N, false),
+        merge_option("progress", None, N, false),
+        merge_option("gpg-sign", Some('S'), O, false),
+        merge_option("autostash", None, N, false),
+        merge_option("overwrite-ignore", None, N, false),
+        merge_option("signoff", None, N, false),
+        merge_option("no-verify", None, N, false),
+    ]
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastForward {
+    Allow,
+    No,
+    Only,
+}
+
+/// The effects of a mergeoptions parse this module reads.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MergeOptions {
+    allow_unrelated: bool,
+    /// The last of `--ff`, `--no-ff` and `--ff-only`.
+    ff: Option<FastForward>,
+    /// The text `-m` / `--message` built (merge.c `option_parse_message`): each value
+    /// appended, a blank line between; `--no-message` clears the text only.
+    message: String,
+    /// `-F` / `--file` text sits in `message`, its bytes unread here.
+    file_message: bool,
+    /// Sticky once a message or a file was given (merge.c `have_message`).
+    have_message: bool,
+    /// The last `--log`, `--log=<n>` or `--no-log`, in its canonical spelling.
+    log: Option<String>,
+    /// The last `--into-name` name; `--no-into-name` clears it.
+    into_name: Option<String>,
+}
+
+impl MergeOptions {
+    /// One option's effect, `value` its attached or taken value.
+    fn apply(&mut self, option: &MergeOption, unset: bool, value: Option<&str>) {
+        match (option.long, unset) {
+            ("allow-unrelated-histories", _) => self.allow_unrelated = !unset,
+            ("ff", true) => self.ff = Some(FastForward::No),
+            ("ff", false) => self.ff = Some(FastForward::Allow),
+            ("ff-only", _) => self.ff = Some(FastForward::Only),
+            ("message", true) => {
+                self.message.clear();
+                self.file_message = false;
+            }
+            ("message", false) => {
+                if !self.message.is_empty() {
+                    self.message.push_str("\n\n");
+                }
+                self.message.push_str(value.unwrap_or_default());
+                self.have_message = true;
+            }
+            ("file", _) => {
+                self.file_message = true;
+                self.have_message = true;
+            }
+            ("log", true) => self.log = Some("--no-log".to_string()),
+            ("log", false) => {
+                self.log = Some(match value {
+                    Some(n) => format!("--log={n}"),
+                    None => "--log".to_string(),
+                })
+            }
+            ("into-name", true) => self.into_name = None,
+            ("into-name", false) => self.into_name = value.map(str::to_string),
+            _ => {}
+        }
+    }
+
+    /// A message was given and holds only whitespace, which git stops as "Empty commit
+    /// message." after writing the merged tree (merge.c). Held even where git takes it
+    /// (`commit.cleanup=verbatim`, `--no-commit`, `--squash`); a file's text is out of reach.
+    fn empty_message(&self) -> bool {
+        self.have_message && !self.file_message && self.message.chars().all(git_space)
+    }
+}
+
+/// git's `isspace` (ctype.c `sane_ctype`): space, tab, LF and CR only, so a form feed
+/// stays inside a word.
+fn git_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// A long option word (without its `--`) matched as git 2.51.1's `parse_long_opt`
+/// (parse-options.c) matches it, step for step. A second registration is always an
+/// ambiguity: `git merge` sets no alias groups, so `is_alias` answers 0. `None` for an
+/// unknown or ambiguous word, both deaths.
+fn match_long(arg: &str) -> Option<(&'static MergeOption, bool, Option<&str>)> {
+    let arg_end = arg.find('=').unwrap_or(arg.len());
+    let mut arg_start = arg;
+    let mut unset = false;
+    let mut no_no = false;
+    if let Some(rest) = arg_start.strip_prefix("no-") {
+        arg_start = rest;
+        match rest.strip_prefix("no-") {
+            Some(rest) => {
+                arg_start = rest;
+                no_no = true;
+            }
+            None => unset = true,
+        }
+    }
+    let abbreviated = &arg[arg.len() - arg_start.len()..arg_end.max(arg.len() - arg_start.len())];
+    let mut abbrev: Option<(&'static MergeOption, bool)> = None;
+    let mut ambiguous = false;
+    let mut register = |option: &'static MergeOption, unset: bool| {
+        ambiguous |= abbrev.is_some();
+        abbrev = Some((option, unset));
+    };
+    for option in &MERGE_OPTIONS {
+        if option.long.is_empty() {
+            continue;
+        }
+        let mut long = option.long;
+        let mut opt_unset = false;
+        if let Some(rest) = long.strip_prefix("no-") {
+            long = rest;
+            opt_unset = true;
+        } else if no_no {
+            continue;
+        }
+        if unset != opt_unset && option.noneg {
+            continue;
+        }
+        if let Some(rest) = arg_start.strip_prefix(long) {
+            if let Some(value) = rest.strip_prefix('=') {
+                return Some((option, unset != opt_unset, Some(value)));
+            }
+            if rest.is_empty() {
+                return Some((option, unset != opt_unset, None));
+            }
+            continue;
+        }
+        if long.starts_with(abbreviated) {
+            register(option, unset != opt_unset);
+        }
+        if !option.noneg && "no-".starts_with(arg) {
+            register(option, !opt_unset);
+        }
+    }
+    if ambiguous {
+        return None;
+    }
+    let (option, unset) = abbrev?;
+    Some((option, unset, arg.get(arg_end + 1..)))
+}
+
+/// The mergeoptions words read as `parse_options(.., 0)` reads them over
+/// [`MERGE_OPTIONS`]: `--` and `--end-of-options` stop, a word not starting with `-` (an
+/// empty one included) is skipped, and a value-taking option takes its attached value or
+/// the next word. `None` where git dies: an unknown or ambiguous option (`-h`, `--help`
+/// and `--help-all` among them), a missing value, or a value given to an option that
+/// takes none.
+fn parse_merge_options(words: &[String]) -> Option<MergeOptions> {
+    let mut parsed = MergeOptions::default();
+    let mut words = words.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if word == "--" || word == "--end-of-options" {
+            break;
+        }
+        if let Some(arg) = word.strip_prefix("--") {
+            let (option, unset, attached) = match_long(arg)?;
+            if attached.is_some() && (unset || option.arg == OptionArg::None) {
+                return None;
+            }
+            let value = match (option.arg, attached) {
+                (OptionArg::Required, None) if !unset => Some(words.next()?),
+                (_, attached) => attached,
+            };
+            parsed.apply(option, unset, value);
+        } else if let Some(cluster) = word.strip_prefix('-').filter(|c| !c.is_empty()) {
+            for (at, c) in cluster.char_indices() {
+                let option = MERGE_OPTIONS.iter().find(|o| o.short == Some(c))?;
+                let rest = &cluster[at + c.len_utf8()..];
+                match option.arg {
+                    OptionArg::None => parsed.apply(option, false, None),
+                    OptionArg::Required => {
+                        let value = if rest.is_empty() { words.next()? } else { rest };
+                        parsed.apply(option, false, Some(value));
+                        break;
+                    }
+                    OptionArg::Optional => {
+                        parsed.apply(option, false, (!rest.is_empty()).then_some(rest));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Some(parsed)
+}
+
+/// git's `split_cmdline` (alias.c v2.51.1), which `git merge` applies to a branch's
+/// mergeoptions: the first word starts at offset 0 and every unquoted run of whitespace
+/// ([`git_space`]) ends one word and starts the next, so leading or trailing whitespace
+/// makes an empty word, as does `''`; `'…'` and `"…"` quote, and a backslash outside
+/// single quotes takes the next character as is. `None` for an unclosed quote or a
+/// trailing backslash, which git refuses.
+fn split_merge_options(value: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted: Option<char> = None;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quoted, c) {
+            (None, c) if git_space(c) => {
+                while chars.next_if(|&next| git_space(next)).is_some() {}
+                words.push(std::mem::take(&mut word));
+            }
+            (None, '\'' | '"') => quoted = Some(c),
+            (Some(q), c) if c == q => quoted = None,
+            (q, '\\') if q != Some('\'') => word.push(chars.next()?),
+            (_, c) => word.push(c),
+        }
+    }
+    if quoted.is_some() {
+        return None;
+    }
+    words.push(word);
+    Some(words)
+}
+
+/// `rev-parse --is-shallow-repository` from a run that exited 0, or `None` when the
+/// read failed.
+pub(crate) async fn is_shallow_repository(dir: &str) -> Option<bool> {
+    let out = run_git_raw(
+        Some(dir),
+        &["rev-parse", "--is-shallow-repository"],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    (out.code == 0).then(|| out.stdout_lossy().trim() == "true")
+}
+
+/// The remote whose tracking ref `rev` names, or `None` for anything else (a local
+/// branch, a sha) and on any failed read. A remote name may contain `/`, so the ref is
+/// never split at its first slash: the LONGEST configured remote whose `name/`
+/// prefixes the rest of the ref wins.
+pub(crate) async fn remote_of_rev(dir: &str, rev: &str) -> Option<String> {
+    let out = run_git_raw(
+        Some(dir),
+        &["rev-parse", "--symbolic-full-name", rev],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()
+    .filter(|out| out.code == 0)?;
+    let full = out.stdout_lossy();
+    let rest = full.lines().next()?.trim().strip_prefix("refs/remotes/")?;
+    let remotes = crate::git::remote::git_remotes(dir.to_string())
+        .await
+        .ok()?;
+    remotes
+        .into_iter()
+        .filter(|name| {
+            rest.strip_prefix(name.as_str())
+                .is_some_and(|tail| tail.starts_with('/'))
+        })
+        .max_by_key(String::len)
 }
 
 #[cfg(test)]
