@@ -1298,7 +1298,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   since a return restores it, and an armed one waits for the scroller to
   attach, since the rows can mount in the scroller's own commit. The visit
   settles at the top, or a pending restore ends without a write, and the
-  align or reveal scrolls to its row.
+  align or reveal scrolls to its row when the list holds it; an off-branch
+  commit, or a row filtered out or past the loaded pages, leaves the list
+  where the arrival put it.
   A user's gesture before the restore keeps the list where it is: a touch, a
   primary-button pointer press or a key without Ctrl, Meta or Alt (AltGr text
   counts), anywhere on the sidebar (`data-repo-sidebar`) but its own tab strip
