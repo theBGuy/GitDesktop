@@ -31,6 +31,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
+import {
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { LABELS_PICKER_COPY } from "@/features/conversations/LabelsPopover";
 import {
@@ -120,6 +124,7 @@ import {
 import {
   consumeReviewNote,
   hasCachedReviewNote,
+  reviewNoteOptions,
 } from "@/lib/review-notes/queries";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import {
@@ -129,6 +134,7 @@ import {
 } from "@/lib/stores/notifications";
 import {
   consumeLastFailed,
+  hasLastFailed,
   laneBlocks,
   markPrCreated,
   type PrCreate,
@@ -149,6 +155,7 @@ import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
 } from "@/lib/use-disabled-reason";
+import { useDraftCreateHold } from "@/lib/use-draft-create-hold";
 import { useRetained } from "@/lib/use-retained";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
@@ -431,9 +438,10 @@ export function CreatePrDialog({
   const { generate, cancel, generating, pickingLabels } =
     useGeneratePrDescription(repoPath);
   const aiEnabled = useAiEnabled();
-  // Closing mid-generation never cancels the run: it finishes into the retained
-  // form state, and this surfaces the result while the dialog is away. Both
-  // hosts pass a plain open setter, so `onOpenChange(true)` reopens.
+  // Closing mid-generation never cancels the run (a confirmed discard does):
+  // it finishes into the retained form state, and this surfaces the result
+  // while the dialog is away. Both hosts pass a plain open setter, so
+  // `onOpenChange(true)` reopens.
   const surface = useFinishAndSurface(repoPath, open, {
     cancel,
     generating,
@@ -448,6 +456,9 @@ export function CreatePrDialog({
   // Whether THIS mount has seeded, so the skip below can tell a reopen (form
   // state may hold a draft the user typed) from a fresh mount (it cannot).
   const seededRef = useRef(false);
+  // Set by a confirmed discard, spent by the next seed: that seed resets the
+  // form whatever keep arm is armed by then.
+  const discardedRef = useRef(false);
   // Which repo the retained draft belongs to — the repo whose seed last wrote
   // the form. The dialog is retained across a repo switch (the host re-renders
   // it with a new `repoPath`), so this is what tells a reopen here from a
@@ -457,12 +468,21 @@ export function CreatePrDialog({
   // Counts drafts, not opens: bumped only where the seed actually resets the
   // form, so a reopen that skips the seed keeps the number its submit captured.
   const seedGenRef = useRef(0);
+  // The live `open` for a submit's refusals, whose closure holds the submit-time one.
+  const openRef = useRef(open);
+  useLayoutEffect(() => {
+    openRef.current = open;
+  }, [open]);
+  // This mount's own submit, both mount-local: the draft generation whose PR
+  // the forge created (its follow-ups may still run), and a submit that ended
+  // without creating while the dialog was closed, which the next seed spends.
+  const createdGenRef = useRef<number | null>(null);
+  const endedSendRef = useRef(false);
+  // The text the open seeded; a user close asks only when it changed.
+  const baseline = useTextBaseline<"title" | "body">();
   // ReviewerNotesField's answer to whether the user owns the notes' value;
   // reset with the draft's notes.
   const notesOwnedRef = useRef(false);
-  // Mirrors the failed-create latch this mount set for its own draft: set with
-  // it, cleared wherever this mount spends it. A reopen keeps that draft.
-  const createFailedRef = useRef(false);
 
   const currentName = status.data?.branch?.name ?? null;
   // The picker's own list read (one shared query): the create catch asks it
@@ -538,376 +558,427 @@ export function CreatePrDialog({
           : undefined,
     },
     onSubmit: async ({ value }) => {
-      setSubmittedGate({ repo: repoPath, gate: lensGate });
-      // The push and create would park offline; the button holds on the same
-      // verdict, and this refuses a submit that lands before it repaints.
-      if (refuseWhileOffline()) return;
-      // This submit belongs to the repo it fired in: the form's options are
-      // re-applied every render, so `repoPath` here is pinned to that repo while
-      // the retained dialog goes on serving whichever one is on screen. Every
-      // write to GLOBAL state past an await asks this first.
-      const stillHere = () => useUiStore.getState().repoPath === repoPath;
-      const submitGen = seedGenRef.current;
-      // Decided before the first await, so a read landing or evicted mid-create
-      // can't change whether the create consumes the head's note.
-      const noteCached = hasCachedReviewNote(queryClient, repoPath, value.head);
-      // The probe speaks only for duplicates it has FRESHLY seen: a submit during
-      // its first fetch, or on a page cached before the PR was opened on the forge,
-      // would push a head the forge then refuses. One awaited re-check closes that
-      // window and lands in the probe's own cache, so the View offer appears with
-      // the refusal. Freezing the identity controls for the submit is what keeps
-      // the await from moving the target; the guards below are the backstop.
-      if (!probeFresh) {
-        // `cancelRefetch: false` joins an in-flight fetch instead of restarting it.
-        const recheck = await branchPrs.refetch({ cancelRefetch: false });
-        // This await is the flow's only pre-create window, and the hosts feed
-        // this dialog the store's repoPath in place: a repo switch across it
-        // retargets both observers, so the verdict below would describe the new
-        // repo and the create would open there. Abort before the lane claim, so
-        // an aborted submit owns nothing. Silent — the user navigated away.
-        if (useUiStore.getState().repoPath !== repoPath) return;
-        // The head select stays live across the await and is a probe KEY axis, so
-        // changing it retargets the observer and `recheck` then describes a head
-        // this submit isn't creating. `form.state` is a live getter on the stable
-        // form, unlike the render-snapshot `head`. Like a probe error, a moved
-        // head drops the verdict rather than refusing: the forge is the duplicate
-        // authority and the lane guard below still covers in-app attempts.
-        const sameHead = form.state.values.head === value.head;
-        const duplicate =
-          recheck.isError || !sameHead
-            ? undefined
-            : duplicateOf(recheck.data, value.base, createLens);
-        if (duplicate) {
-          toast.error(
-            `A ${prNoun} for this branch already exists — ${prRefForNoun(prNoun, duplicate.number)}.`,
-            {
-              description: duplicate.url,
-              action: {
-                label: "View",
-                onClick: () => openExternalUrl(duplicate.url),
+      const run = createHold.begin();
+      try {
+        setSubmittedGate({ repo: repoPath, gate: lensGate });
+        // The push and create would park offline; the button holds on the same
+        // verdict, and this refuses a submit that lands before it repaints.
+        if (refuseWhileOffline()) return;
+        // This submit belongs to the repo it fired in: the form's options are
+        // re-applied every render, so `repoPath` here is pinned to that repo while
+        // the retained dialog goes on serving whichever one is on screen. Every
+        // write to GLOBAL state past an await asks this first.
+        const stillHere = () => useUiStore.getState().repoPath === repoPath;
+        const submitGen = seedGenRef.current;
+        // An end without a create can land with the dialog closed, a close this
+        // running submit kept silent: while the form still holds its draft, the
+        // next open of this repo keeps it.
+        const keepEndedSend = () => {
+          if (
+            !openRef.current &&
+            draftRepoRef.current === repoPath &&
+            form.state.values.head === value.head &&
+            seedGenRef.current === submitGen &&
+            createdGenRef.current !== submitGen
+          )
+            endedSendRef.current = true;
+        };
+        // Decided before the first await, so a read landing or evicted mid-create
+        // can't change whether the create consumes the head's note.
+        const noteCached = hasCachedReviewNote(
+          queryClient,
+          repoPath,
+          value.head,
+        );
+        // The probe speaks only for duplicates it has FRESHLY seen: a submit during
+        // its first fetch, or on a page cached before the PR was opened on the forge,
+        // would push a head the forge then refuses. One awaited re-check closes that
+        // window and lands in the probe's own cache, so the View offer appears with
+        // the refusal. Freezing the identity controls for the submit is what keeps
+        // the await from moving the target; the guards below are the backstop.
+        if (!probeFresh) {
+          // `cancelRefetch: false` joins an in-flight fetch instead of restarting it.
+          const recheck = await branchPrs.refetch({ cancelRefetch: false });
+          // This await is the flow's only pre-create window, and the hosts feed
+          // this dialog the store's repoPath in place: a repo switch across it
+          // retargets both observers, so the verdict below would describe the new
+          // repo and the create would open there. Abort before the lane claim, so
+          // an aborted submit owns nothing. Silent — the user navigated away.
+          if (useUiStore.getState().repoPath !== repoPath) {
+            keepEndedSend();
+            return;
+          }
+          // The head select stays live across the await and is a probe KEY axis, so
+          // changing it retargets the observer and `recheck` then describes a head
+          // this submit isn't creating. `form.state` is a live getter on the stable
+          // form, unlike the render-snapshot `head`. Like a probe error, a moved
+          // head drops the verdict rather than refusing: the forge is the duplicate
+          // authority and the lane guard below still covers in-app attempts.
+          const sameHead = form.state.values.head === value.head;
+          const duplicate =
+            recheck.isError || !sameHead
+              ? undefined
+              : duplicateOf(recheck.data, value.base, createLens);
+          if (duplicate) {
+            toast.error(
+              `A ${prNoun} for this branch already exists — ${prRefForNoun(prNoun, duplicate.number)}.`,
+              {
+                description: duplicate.url,
+                action: {
+                  label: "View",
+                  onClick: () => openExternalUrl(duplicate.url),
+                },
               },
-            },
-          );
+            );
+            keepEndedSend();
+            return;
+          }
+        }
+        // Again below the duplicate re-check, which is an await the connection can
+        // drop during; ahead of the lane claim, so a refusal owns nothing.
+        if (refuseWhileOffline()) {
+          keepEndedSend();
           return;
         }
-      }
-      // Again below the duplicate re-check, which is an await the connection can
-      // drop during; ahead of the lane claim, so a refusal owns nothing.
-      if (refuseWhileOffline()) return;
-      // The create pushes its head, which a running repository publish holds.
-      if (refuseWhilePublishing(queryClient, repoPath)) return;
-      // Fire-time admission, claimed before the create's first await: the push
-      // plus the forge call runs for minutes and the user can dismiss the dialog
-      // the moment it starts, so a second attempt on the same head would queue
-      // on the repo lock and then open a duplicate PR.
-      const refusal = startPrCreate(repoPath, value.head, value.base, {
-        // The trimmed spelling is what the mutation sends below, so the strip
-        // shows the title the PR will actually carry.
-        title: value.title.trim(),
-        draft: value.draft,
-        lens: createLens,
-        noun: prNoun,
-      });
-      if (refusal) {
-        toast.error(refusal);
-        return;
-      }
-      // Captured before any await, so the `finally` arms exactly this claim.
-      const claimedAt = prCreateStartedAt(repoPath, value.head);
-      let outcome: "success" | "error" = "error";
-      // Hoisted so the `finally` can arm the hand-off for a PR that exists even
-      // when a step after it threw.
-      let created: { number: number; url: string } | null = null;
-      try {
-        // Append the linked-issue chips as their exact keyword lines via the shared
-        // composer (the single ref-block composition used by every create/edit save
-        // path) — the forge does the real linking/auto-closing on merge. On a
-        // Bitbucket repo with a Jira link the mention chips compose `Relates to KEY`
-        // lines instead (the two clusters are mutually exclusive).
-        const finalBody =
-          canJiraMention && jiraChips.length > 0
-            ? composeBodyWithJiraRefs(value.body, jiraChips)
-            : composeBodyWithRefs(value.body, linkedIssues);
-        // Begun after every early return, so a refusal leaves the chips as they were.
-        const ticket = beginAttachmentPost(attachDraftKey, finalBody, false);
-        let createdRef: Awaited<ReturnType<typeof createPr.mutateAsync>>;
-        try {
-          createdRef = await createPr.mutateAsync({
-            base: value.base,
-            // Head stays a bare LOCAL branch name either way: the backend pushes it
-            // to origin and composes the `owner:branch` head ref itself on the
-            // upstream path. Org-owned forks aren't supported by `gh pr create`
-            // ("Using an organization as the <user> is currently not supported",
-            // cli/cli#10093) — we don't pre-gate; gh's own error surfaces via
-            // toastError below.
-            head: value.head,
-            title: value.title.trim(),
-            body: finalBody,
-            draft: value.draft,
-            // Targets the fork ("origin") or its parent ("upstream"); the parent path
-            // rejects reviewers/labels/assignees backend-side, so those keys are
-            // omitted there.
-            lens: createLens,
-            // Bitbucket-only; omit the key otherwise (GitHub/GitLab byte-identical).
-            // An empty selection also omits it, preserving server-side default reviewers.
-            ...(canPickReviewers && reviewers.length > 0
-              ? { reviewers: reviewers.map((r) => r.id) }
-              : {}),
-            // GitHub/GitLab only; omit the key (and for empty selections) so the
-            // backend leaves create behavior untouched. The displayed chips, not
-            // the raw selection: a name the target doesn't carry fails the
-            // forge's whole post-create label edit.
-            ...(canPickLabels && selectedChips.length > 0
-              ? { labels: selectedChips.map((l) => l.name) }
-              : {}),
-            ...(canPickAssignees && assignees.length > 0
-              ? { assignees: assignees.map((a) => a.id) }
-              : {}),
-            ...(ticket ? { attachments: ticket.refs } : {}),
-          });
-        } catch (e) {
-          // Rust keeps every staged file on any Err, so the chips still hold.
-          if (ticket)
-            settleAttachmentPost(ticket, { posted: false, failed: [] });
-          throw e;
+        // The create pushes its head, which a running repository publish holds.
+        if (refuseWhilePublishing(queryClient, repoPath)) {
+          keepEndedSend();
+          return;
         }
-        const { url } = createdRef;
-        // Null when the PR exists but its number couldn't be read: nothing below
-        // may print, link, watch for or comment on PR 0.
-        const number = createdNumberOf(createdRef);
-        const failedImages = failedAttachmentsOf(createdRef);
-        // The PR exists, so a failed labels/assignees step only warns.
-        const followupError = followupErrorOf(createdRef);
-        // Failed images can't follow the PR: the toast names the one image, or
-        // counts several, and the whole session goes with the draft. Without a
-        // ticket a reseed may already own the key, so only this submit's draft ends.
-        if (ticket)
-          settleAttachmentPost(ticket, {
-            posted: true,
-            failed: failedImages,
-            discardFailed: true,
-          });
-        else if (
-          draftRepoRef.current === repoPath &&
-          seedGenRef.current === submitGen
-        )
-          endDraftAttachments(attachDraftKey);
-        outcome = "success";
-        if (number !== null) {
-          created = { number, url };
-          // Flip here, arm in the `finally`: the lane outlives the forge's answer,
-          // so the strip needs the number now, while the steps below still run.
-          markPrCreated(repoPath, value.head, { number, url });
-        }
-        const notes = value.notes.trim();
-        track({
-          name: "pull_request_created",
-          properties: {
-            is_draft: value.draft,
-            has_ai_description: aiDescriptionRef.current,
-            has_review_notes: notes.length > 0,
-          },
-        });
-        // Reviewer notes are an AI-only surface (the field renders only when AI
-        // is enabled), so the whole post + consume is gated on `aiEnabled` —
-        // Hide-AI must post nothing and consume no deposit (no behavior change).
-        // Without a number there is no PR to post on, so the notes stay deposited.
-        if (aiEnabled && number !== null) {
-          // Post the author's reviewer notes as the FIRST comment, BEFORE the review
-          // fires — the automated review reads the conversation, so ordering is the
-          // whole point. `asBot: false` (the user's own content). Its own try/catch:
-          // a failed post must not abort the create — the review still gets the notes
-          // via the `reviewNotes` event below.
-          if (notes) {
-            try {
-              await api.forgePrComment(
-                repoPath,
-                number,
-                `${REVIEWER_NOTES_MARKER}\n\n${notes}`,
-                false,
-                createLens,
-              );
-              // Narrow to this PR's own key family under its lens: the
-              // create's whole-repo settle refreshes the list, and a new PR
-              // has no review of the viewer's for its review state to move.
-              await queryClient.invalidateQueries({
-                queryKey: ["repo", repoPath, "pr", createLens, number],
-              });
-            } catch (e) {
-              // Fires wherever the user is by then, so it names the repo it
-              // belongs to when that isn't the one on screen.
-              toastComposedError({
-                title: "PR created — posting reviewer notes failed.",
-                errors: [e],
-                description: originNoteFor(repoPath),
-              });
-            }
-          }
-          // Consume the deposit regardless of whether the comment posted, but
-          // only when the cache held this head's note at submit.
-          if (noteCached) consumeReviewNote(queryClient, repoPath, value.head);
-        }
-        // Creating on the parent means the PR lives under the upstream lens — flip
-        // the persisted lens so the PRs tab shows it (no-op when already "upstream").
-        // The disk write and the cache write are this repo's own and land whatever
-        // is on screen; the interaction epoch and the selection clears are GLOBAL,
-        // so off-screen they would cancel the live repo's in-flight navigation and
-        // drop its selected pull request instead. Noted before the apply, as
-        // `useSetRepoLens` does: a settling navigation would otherwise land its
-        // lens over this one.
-        if (createLens === "upstream") {
-          const live = stillHere();
-          if (live) useUiStore.getState().noteUserInteraction();
-          applyRepoLens(queryClient, repoPath, "upstream", {
-            clearSelections: live,
-            persist: true,
-          });
-        }
-        // Where it landed: the target slug for a fork contribution, else the
-        // repository itself once this settles somewhere the user no longer is.
-        // The slug arm is the narrow one — both remote reads behind it are gated
-        // on the fork lens, so a plain repo never resolves one.
-        const where = targetSlug
-          ? ` in ${targetSlug}`
-          : landedIn(repoPath).away;
-        const view = url
-          ? { label: "View", url, onClick: () => openExternalUrl(url) }
-          : undefined;
-        // Typed notes a missing number left unposted, named in the warning.
-        const skipped: SkippedFollowup[] =
-          aiEnabled && number === null && notes ? ["reviewer-notes"] : [];
-        const warning = createdWarning("pr", failedImages, followupError, {
-          skipped,
+        // Fire-time admission, claimed before the create's first await: the push
+        // plus the forge call runs for minutes and the user can dismiss the dialog
+        // the moment it starts, so a second attempt on the same head would queue
+        // on the repo lock and then open a duplicate PR.
+        const refusal = startPrCreate(repoPath, value.head, value.base, {
+          // The trimmed spelling is what the mutation sends below, so the strip
+          // shows the title the PR will actually carry.
+          title: value.title.trim(),
+          draft: value.draft,
+          lens: createLens,
           noun: prNoun,
         });
-        if (warning !== null)
-          toastCreatedWarning({
-            kind: "pr",
-            title: warning,
-            followupError,
-            // The warning's title has no `where`, so a settle elsewhere names
-            // the origin repo here.
-            description:
-              [originNoteFor(repoPath), url].filter(Boolean).join(" · ") ||
-              undefined,
-            view,
-          });
-        else
-          toast.success(
-            `Opened ${prNoun}${number === null ? "" : ` ${prRefForNoun(prNoun, number)}`}${where}`,
-            {
-              description: url || undefined,
-              action: view && { label: view.label, onClick: view.onClick },
-            },
-          );
-        // Close only: under <Activity>, setRepoTab/selectPr here would defer the close and
-        // unmount until the panel is next shown (hoist navigation to RepositoryView, like
-        // CreateLocalPrDialog). `open` is one host state across repos, so stillHere() and
-        // the seed generation keep a late close off another repo's or a reseeded dialog.
-        // flushSync: the close must commit before form-core clears `isSubmitting`, or the
-        // retained twins hold the re-entry hint through the fade.
-        if (stillHere() && seedGenRef.current === submitGen)
-          flushSync(() => onOpenChange(false));
-        // Draft gate: a draft PR fires no review unless the user opted into reviewing
-        // drafts. A gated-out draft is NOT a lost review — an in-app Mark-ready fires
-        // pr-open directly, and an EXTERNAL ready flip rides the catch-up poller's
-        // 14-day window. Don't "fix" this by dropping the gate.
-        const reviewDraftPrs = settings.data?.reviewDraftPrs ?? false;
-        if (number !== null && (!value.draft || reviewDraftPrs)) {
-          triggerAutomations({
-            kind: "pr-open",
-            repoPath,
-            base: value.base,
-            head: value.head,
-            // `ahead` (git log) is newest-first, so the head is the first entry.
-            headSha: ahead[0]?.hash,
-            title: value.title.trim(),
-            body: finalBody,
-            commitSubjects: ahead.map((c) => c.subject),
-            target: { type: "remote", number },
-            reviewNotes: notes || undefined,
-          });
+        if (refusal) {
+          toast.error(refusal);
+          keepEndedSend();
+          return;
         }
-      } catch (e) {
-        // Name the branch when the CREATE is what failed: two creates can be
-        // stacked, and a bare forge error doesn't say which one died. No note when
-        // the write may have landed (the error says to check), nor for a throw
-        // from a step after the PR exists — that PR was created, whatever
-        // followed it. Unconditional, guard or no guard: the
-        // failure happened, so a landing in another repo names the one it
-        // belongs to rather than going unsaid.
-        const awayRepo = landedIn(repoPath).live
-          ? null
-          : repoNameFromPath(repoPath);
-        // A renamed copy's refusal names the control this head's routing
-        // offers. Every toast form and the notification carry this one sentence.
-        const guided = withCrossNameGuidance(e, {
-          head: status.data?.branch,
-          branches: branches.data,
-          remoteNames: remotes.data,
-        });
-        if (outcome === "error") {
-          if (mayHaveLanded(guided)) {
-            if (awayRepo) toastErrorWithNote(guided, `In ${awayRepo}`);
-            else toastError(guided);
-          } else {
-            // A failed push says so; the notification's title is the same
-            // sentence.
-            const sentence = prCreateFailedSentence(prNoun, value.head, guided);
-            toastErrorWithNote(
-              guided,
-              awayRepo
-                ? `In ${awayRepo}, ${sentence.charAt(0).toLowerCase()}${sentence.slice(1)}.`
-                : `${sentence}.`,
-            );
+        // Captured before any await, so the `finally` arms exactly this claim.
+        const claimedAt = prCreateStartedAt(repoPath, value.head);
+        let outcome: "success" | "error" = "error";
+        // Hoisted so the `finally` can arm the hand-off for a PR that exists even
+        // when a step after it threw.
+        let created: { number: number; url: string } | null = null;
+        try {
+          // Append the linked-issue chips as their exact keyword lines via the shared
+          // composer (the single ref-block composition used by every create/edit save
+          // path) — the forge does the real linking/auto-closing on merge. On a
+          // Bitbucket repo with a Jira link the mention chips compose `Relates to KEY`
+          // lines instead (the two clusters are mutually exclusive).
+          const finalBody =
+            canJiraMention && jiraChips.length > 0
+              ? composeBodyWithJiraRefs(value.body, jiraChips)
+              : composeBodyWithRefs(value.body, linkedIssues);
+          // Begun after every early return, so a refusal leaves the chips as they were.
+          const ticket = beginAttachmentPost(attachDraftKey, finalBody, false);
+          let createdRef: Awaited<ReturnType<typeof createPr.mutateAsync>>;
+          try {
+            createdRef = await createPr.mutateAsync({
+              base: value.base,
+              // Head stays a bare LOCAL branch name either way: the backend pushes it
+              // to origin and composes the `owner:branch` head ref itself on the
+              // upstream path. Org-owned forks aren't supported by `gh pr create`
+              // ("Using an organization as the <user> is currently not supported",
+              // cli/cli#10093) — we don't pre-gate; gh's own error surfaces via
+              // toastError below.
+              head: value.head,
+              title: value.title.trim(),
+              body: finalBody,
+              draft: value.draft,
+              // Targets the fork ("origin") or its parent ("upstream"); the parent path
+              // rejects reviewers/labels/assignees backend-side, so those keys are
+              // omitted there.
+              lens: createLens,
+              // Bitbucket-only; omit the key otherwise (GitHub/GitLab byte-identical).
+              // An empty selection also omits it, preserving server-side default reviewers.
+              ...(canPickReviewers && reviewers.length > 0
+                ? { reviewers: reviewers.map((r) => r.id) }
+                : {}),
+              // GitHub/GitLab only; omit the key (and for empty selections) so the
+              // backend leaves create behavior untouched. The displayed chips, not
+              // the raw selection: a name the target doesn't carry fails the
+              // forge's whole post-create label edit.
+              ...(canPickLabels && selectedChips.length > 0
+                ? { labels: selectedChips.map((l) => l.name) }
+                : {}),
+              ...(canPickAssignees && assignees.length > 0
+                ? { assignees: assignees.map((a) => a.id) }
+                : {}),
+              ...(ticket ? { attachments: ticket.refs } : {}),
+            });
+          } catch (e) {
+            // Rust keeps every staged file on any Err, so the chips still hold.
+            if (ticket)
+              settleAttachmentPost(ticket, { posted: false, failed: [] });
+            throw e;
           }
-          // The toast fades in seconds; this outlives it for a user who moved on.
-          notifyPrCreateFailed({
-            repoPath,
-            head: value.head,
-            noun: prNoun,
-            error: guided,
-          });
-        } else if (awayRepo) toastErrorWithNote(guided, `In ${awayRepo}`);
-        else toastError(guided);
-      } finally {
-        // The lane is also the duplicate-create admission guard, so the watcher
-        // arms only once this flow's last step is done — armed at the forge's
-        // answer, a fast list refetch could settle it mid-continuation and a
-        // remounted dialog would re-arm Create over a PR that already exists.
-        // Armed with the stamp captured at claim time: a stale one only yields a
-        // watcher that no-ops and reaps itself, which is the designed outcome.
-        if (outcome === "error") {
-          // "error" latches to protect the retained draft, so it has to still
-          // have one: a seed for another repo, or this mount moving on to
-          // another head, already destroyed it, and latching over that strands
-          // an entry the next open for this pair would spend on nothing.
-          // "release" frees the lane and leaves other mounts' latches standing.
-          const draftAlive =
-            draftRepoRef.current === repoPath &&
-            form.state.values.head === value.head;
-          if (draftAlive) createFailedRef.current = true;
-          settlePrCreate(
-            repoPath,
-            value.head,
-            draftAlive ? "error" : "release",
+          // The PR exists: a reopen during the steps below starts a fresh draft.
+          // Only ever forward: an older create settling after a newer one keeps the
+          // newer draft marked created.
+          createdGenRef.current = Math.max(
+            createdGenRef.current ?? submitGen,
+            submitGen,
           );
-        } else if (created && claimedAt !== null) {
-          armPrCreateHandOff(queryClient, {
-            repoPath,
-            head: value.head,
-            lens: createLens,
-            number: created.number,
-            startedAt: claimedAt,
+          const { url } = createdRef;
+          // Null when the PR exists but its number couldn't be read: nothing below
+          // may print, link, watch for or comment on PR 0.
+          const number = createdNumberOf(createdRef);
+          const failedImages = failedAttachmentsOf(createdRef);
+          // The PR exists, so a failed labels/assignees step only warns.
+          const followupError = followupErrorOf(createdRef);
+          // Failed images can't follow the PR: the toast names the one image, or
+          // counts several, and the whole session goes with the draft. Without a
+          // ticket a reseed may already own the key, so only this submit's draft ends.
+          if (ticket)
+            settleAttachmentPost(ticket, {
+              posted: true,
+              failed: failedImages,
+              discardFailed: true,
+            });
+          else if (
+            draftRepoRef.current === repoPath &&
+            seedGenRef.current === submitGen
+          )
+            endDraftAttachments(attachDraftKey);
+          outcome = "success";
+          if (number !== null) {
+            created = { number, url };
+            // Flip here, arm in the `finally`: the lane outlives the forge's answer,
+            // so the strip needs the number now, while the steps below still run.
+            markPrCreated(repoPath, value.head, { number, url });
+          }
+          const notes = value.notes.trim();
+          track({
+            name: "pull_request_created",
+            properties: {
+              is_draft: value.draft,
+              has_ai_description: aiDescriptionRef.current,
+              has_review_notes: notes.length > 0,
+            },
           });
-        } else if (created === null) {
-          // Created without a readable number: no row can ever match a hand-off,
-          // so the lane frees now ("success" also clears a stale failed latch).
-          settlePrCreate(repoPath, value.head, "success");
+          // Reviewer notes are an AI-only surface (the field renders only when AI
+          // is enabled), so the whole post + consume is gated on `aiEnabled` —
+          // Hide-AI must post nothing and consume no deposit (no behavior change).
+          // Without a number there is no PR to post on, so the notes stay deposited.
+          if (aiEnabled && number !== null) {
+            // Post the author's reviewer notes as the FIRST comment, BEFORE the review
+            // fires — the automated review reads the conversation, so ordering is the
+            // whole point. `asBot: false` (the user's own content). Its own try/catch:
+            // a failed post must not abort the create — the review still gets the notes
+            // via the `reviewNotes` event below.
+            if (notes) {
+              try {
+                await api.forgePrComment(
+                  repoPath,
+                  number,
+                  `${REVIEWER_NOTES_MARKER}\n\n${notes}`,
+                  false,
+                  createLens,
+                );
+                // Narrow to this PR's own key family under its lens: the
+                // create's whole-repo settle refreshes the list, and a new PR
+                // has no review of the viewer's for its review state to move.
+                await queryClient.invalidateQueries({
+                  queryKey: ["repo", repoPath, "pr", createLens, number],
+                });
+              } catch (e) {
+                // Fires wherever the user is by then, so it names the repo it
+                // belongs to when that isn't the one on screen.
+                toastComposedError({
+                  title: "PR created — posting reviewer notes failed.",
+                  errors: [e],
+                  description: originNoteFor(repoPath),
+                });
+              }
+            }
+            // Consume the deposit regardless of whether the comment posted, but
+            // only when the cache held this head's note at submit.
+            if (noteCached)
+              consumeReviewNote(queryClient, repoPath, value.head);
+          }
+          // Creating on the parent means the PR lives under the upstream lens — flip
+          // the persisted lens so the PRs tab shows it (no-op when already "upstream").
+          // The disk write and the cache write are this repo's own and land whatever
+          // is on screen; the interaction epoch and the selection clears are GLOBAL,
+          // so off-screen they would cancel the live repo's in-flight navigation and
+          // drop its selected pull request instead. Noted before the apply, as
+          // `useSetRepoLens` does: a settling navigation would otherwise land its
+          // lens over this one.
+          if (createLens === "upstream") {
+            const live = stillHere();
+            if (live) useUiStore.getState().noteUserInteraction();
+            applyRepoLens(queryClient, repoPath, "upstream", {
+              clearSelections: live,
+              persist: true,
+            });
+          }
+          // Where it landed: the target slug for a fork contribution, else the
+          // repository itself once this settles somewhere the user no longer is.
+          // The slug arm is the narrow one — both remote reads behind it are gated
+          // on the fork lens, so a plain repo never resolves one.
+          const where = targetSlug
+            ? ` in ${targetSlug}`
+            : landedIn(repoPath).away;
+          const view = url
+            ? { label: "View", url, onClick: () => openExternalUrl(url) }
+            : undefined;
+          // Typed notes a missing number left unposted, named in the warning.
+          const skipped: SkippedFollowup[] =
+            aiEnabled && number === null && notes ? ["reviewer-notes"] : [];
+          const warning = createdWarning("pr", failedImages, followupError, {
+            skipped,
+            noun: prNoun,
+          });
+          if (warning !== null)
+            toastCreatedWarning({
+              kind: "pr",
+              title: warning,
+              followupError,
+              // The warning's title has no `where`, so a settle elsewhere names
+              // the origin repo here.
+              description:
+                [originNoteFor(repoPath), url].filter(Boolean).join(" · ") ||
+                undefined,
+              view,
+            });
+          else
+            toast.success(
+              `Opened ${prNoun}${number === null ? "" : ` ${prRefForNoun(prNoun, number)}`}${where}`,
+              {
+                description: url || undefined,
+                action: view && { label: view.label, onClick: view.onClick },
+              },
+            );
+          // Close only: under <Activity>, setRepoTab/selectPr here would defer the close and
+          // unmount until the panel is next shown (hoist navigation to RepositoryView, like
+          // CreateLocalPrDialog). `open` is one host state across repos, so stillHere() and
+          // the seed generation keep a late close off another repo's or a reseeded dialog.
+          // flushSync: the close must commit before the create's hold ends, or the
+          // retained twins hold the re-entry hint through the fade.
+          if (stillHere() && seedGenRef.current === submitGen)
+            flushSync(() => onOpenChange(false));
+          // Draft gate: a draft PR fires no review unless the user opted into reviewing
+          // drafts. A gated-out draft is NOT a lost review — an in-app Mark-ready fires
+          // pr-open directly, and an EXTERNAL ready flip rides the catch-up poller's
+          // 14-day window. Don't "fix" this by dropping the gate.
+          const reviewDraftPrs = settings.data?.reviewDraftPrs ?? false;
+          if (number !== null && (!value.draft || reviewDraftPrs)) {
+            triggerAutomations({
+              kind: "pr-open",
+              repoPath,
+              base: value.base,
+              head: value.head,
+              // `ahead` (git log) is newest-first, so the head is the first entry.
+              headSha: ahead[0]?.hash,
+              title: value.title.trim(),
+              body: finalBody,
+              commitSubjects: ahead.map((c) => c.subject),
+              target: { type: "remote", number },
+              reviewNotes: notes || undefined,
+            });
+          }
+        } catch (e) {
+          // Name the branch when the CREATE is what failed: two creates can be
+          // stacked, and a bare forge error doesn't say which one died. No note when
+          // the write may have landed (the error says to check), nor for a throw
+          // from a step after the PR exists — that PR was created, whatever
+          // followed it. Unconditional, guard or no guard: the
+          // failure happened, so a landing in another repo names the one it
+          // belongs to rather than going unsaid.
+          const awayRepo = landedIn(repoPath).live
+            ? null
+            : repoNameFromPath(repoPath);
+          // A renamed copy's refusal names the control this head's routing
+          // offers. Every toast form and the notification carry this one sentence.
+          const guided = withCrossNameGuidance(e, {
+            head: status.data?.branch,
+            branches: branches.data,
+            remoteNames: remotes.data,
+          });
+          if (outcome === "error") {
+            keepEndedSend();
+            if (mayHaveLanded(guided)) {
+              if (awayRepo) toastErrorWithNote(guided, `In ${awayRepo}`);
+              else toastError(guided);
+            } else {
+              // A failed push says so; the notification's title is the same
+              // sentence.
+              const sentence = prCreateFailedSentence(
+                prNoun,
+                value.head,
+                guided,
+              );
+              toastErrorWithNote(
+                guided,
+                awayRepo
+                  ? `In ${awayRepo}, ${sentence.charAt(0).toLowerCase()}${sentence.slice(1)}.`
+                  : `${sentence}.`,
+              );
+            }
+            // The toast fades in seconds; this outlives it for a user who moved on.
+            notifyPrCreateFailed({
+              repoPath,
+              head: value.head,
+              noun: prNoun,
+              error: guided,
+            });
+          } else if (awayRepo) toastErrorWithNote(guided, `In ${awayRepo}`);
+          else toastError(guided);
+        } finally {
+          // The lane is also the duplicate-create admission guard, so the watcher
+          // arms only once this flow's last step is done — armed at the forge's
+          // answer, a fast list refetch could settle it mid-continuation and a
+          // remounted dialog would re-arm Create over a PR that already exists.
+          // Armed with the stamp captured at claim time: a stale one only yields a
+          // watcher that no-ops and reaps itself, which is the designed outcome.
+          if (outcome === "error") {
+            // "error" latches to protect the retained draft, so it has to still
+            // have one: a seed for another repo, a reseed after a return here,
+            // or this mount moving on to another head already destroyed it, and
+            // latching over that strands an entry the next open for this pair
+            // would spend on nothing, or spends it keeping a newer draft.
+            // "release" frees the lane and leaves other mounts' latches standing.
+            const draftAlive =
+              draftRepoRef.current === repoPath &&
+              seedGenRef.current === submitGen &&
+              form.state.values.head === value.head;
+            settlePrCreate(
+              repoPath,
+              value.head,
+              draftAlive ? "error" : "release",
+            );
+          } else if (created && claimedAt !== null) {
+            armPrCreateHandOff(queryClient, {
+              repoPath,
+              head: value.head,
+              lens: createLens,
+              number: created.number,
+              startedAt: claimedAt,
+            });
+          } else if (created === null) {
+            // Created without a readable number: no row can ever match a hand-off,
+            // so the lane frees now ("success" also clears a stale failed latch).
+            settlePrCreate(repoPath, value.head, "success");
+          }
         }
+      } finally {
+        run.end();
       }
     },
   });
+  // Whether the draft on screen has its own create running: form-core's one
+  // `isSubmitting` is cleared by a reseed, and again by the settle of a create
+  // from the repo just left while this repo's draft sends.
+  const createHold = useDraftCreateHold(form);
 
   // Each open lands on Title only while it is empty, since Enter there submits
   // the whole create: a kept draft (an AI draft still streaming or settled, a
@@ -969,8 +1040,9 @@ export function CreatePrDialog({
   // can't name stays unchosen and focused, except a Base the parent fills.
   // keepDefaultValues: otherwise the per-render options sync clobbers the
   // seeded values back to empty on an untouched form.
-  const seedOnOpen = useEffectEvent(() => {
-    // The target as it is now; nothing refills Merge if it turns parent later.
+  // The pair an open seeds, from the opener's inputs as they are now; the
+  // target as it is now too, so nothing refills Merge if it turns parent later.
+  const seedPair = () => {
     const parentTarget =
       lensGate && (preset?.target ?? "upstream") === "upstream";
     const seeded = defaultPrPair({
@@ -980,42 +1052,72 @@ export function CreatePrDialog({
       defaultBranch: defaultBranch.data,
       parentTarget,
     });
+    return { parentTarget, seeded };
+  };
+  // The head a kept draft is keyed on: the form's, or while the form holds
+  // none, the head an open would seed.
+  const retainedHead = () => form.state.values.head || seedPair().seeded.head;
+  // This mount's own submit still running, before its lane claim too, until
+  // the forge created its PR.
+  const ownSendKeeps = () =>
+    createHold.isRunning() && createdGenRef.current !== seedGenRef.current;
+  // Whether an open keeps the draft the form holds: the seed's skip, and the
+  // close-edge image discard, which predicts it for the images' lifetime. The
+  // discard guard never reads it: a kept draft that no send still carries is
+  // lost by a close, so that close asks. The seed passes its consuming reads;
+  // the close passes `generating` and `hasLastFailed`, which spend nothing.
+  //
+  // A generation still streaming (or settled while closed), this repo's own
+  // send (`ownSendKeeps`), one that ended without creating while closed, a
+  // create on the retained head in the background, or a failed create's latch
+  // (whichever mount set it) all keep. A `created` lane does not: the PR
+  // shipped. The lane arms read the retained head, not this open's default,
+  // and are gated on the draft being THIS repo's, or a head retained from the
+  // repo just left would read and spend this repo's same-named lane. The
+  // generation arm stays ungated: it owns its repo check, and a foreign open
+  // must reach it to retire the AI draft the seed is about to destroy. The
+  // `||` order is deliberate: a create in flight leaves the failed latch
+  // unspent for a later reopen.
+  const keepsDraft = (
+    generation: boolean,
+    failed: (repo: string, head: string) => boolean,
+    endedSend: boolean,
+  ) => {
+    if (generation) return true;
+    if (draftRepoRef.current !== repoPath) return false;
+    const retained = retainedHead();
+    return (
+      ownSendKeeps() ||
+      endedSend ||
+      prCreatePhase(repoPath, retained) === "creating" ||
+      failed(repoPath, retained)
+    );
+  };
+  const seedOnOpen = useEffectEvent(() => {
+    // Spent by this seed whatever it decides.
+    const endedSend = endedSendRef.current;
+    endedSendRef.current = false;
+    const discarded = discardedRef.current;
+    discardedRef.current = false;
+    const { parentTarget, seeded } = seedPair();
     const h = seeded.head;
-    // What the form is holding, which is what the retire below is keyed on. On
-    // a fresh mount the form holds its defaults, so this is just `h`.
-    const retained = form.state.values.head || h;
-    const spendFailedLatch = (repo: string) => {
-      createFailedRef.current = false;
-      return consumeLastFailed(repo, retained);
-    };
-    // A generation still streaming — or one that settled while the dialog was
-    // closed — and a create still RUNNING in the background, or one that failed
-    // while closed, all leave everything the user typed in form state, and this
-    // reset would blank it on reopen. A lane in the `created` phase is the
-    // opposite case: the PR shipped, so the submitted draft must not come back.
-    // The draft's identity is the RETAINED form head, not this open's default:
-    // the user may have submitted a head that differs from the branch they are
-    // on now. The `||` short-circuit is deliberate — while a create is in flight
-    // the failed-create latch stays unconsumed, so a reopen after a later
-    // failure still preserves the draft. Both lane arms are gated on the draft
-    // being THIS repo's: keyed on a head retained from the repo the user just
-    // left, they would read this repo's lane and spend its latch whenever the
-    // two repos share a branch name. `shouldSkipSeed` stays ungated — it owns
-    // its own repo check, and a foreign open has to reach it to retire the AI
-    // draft this seed is about to destroy.
-    if (seededRef.current) {
+    // A latch armed after the discard (its run settling before this open) goes
+    // with the draft the user threw away.
+    if (discarded) surface.consumeSkipSeed();
+    else if (seededRef.current) {
       if (
-        surface.shouldSkipSeed(generating) ||
-        (draftRepoRef.current === repoPath &&
-          (prCreatePhase(repoPath, retained) === "creating" ||
-            spendFailedLatch(repoPath)))
+        keepsDraft(
+          surface.shouldSkipSeed(generating),
+          consumeLastFailed,
+          endedSend,
+        )
       ) {
         // A kept draft still takes the opener's target and base, which its
         // label promised, as a fresh open seeds them; everything else stays the
         // draft's. This mount's own running create keeps its pair: its identity
         // controls are frozen. An opener with neither a preset nor a default
         // base (the pull requests list) leaves the draft's pair alone.
-        if (!form.state.isSubmitting) {
+        if (!createHold.isRunning()) {
           setAppliedPreset(preset);
           if (preset) {
             setTarget(preset.target);
@@ -1035,10 +1137,13 @@ export function CreatePrDialog({
     // Compare tab's mount keeps its own waiting latch, which holds while its
     // head differs from this one; on a shared head the two are one key and this
     // spends it, as they always have.
-    spendFailedLatch(draftRepoRef.current ?? repoPath);
+    consumeLastFailed(draftRepoRef.current ?? repoPath, retainedHead());
     seededRef.current = true;
     draftRepoRef.current = repoPath;
+    // The hold's draft moves in step: both count from zero and only this reset
+    // bumps either, so a submit's `seedGenRef` capture names its run's draft.
     seedGenRef.current += 1;
+    createHold.nextDraft();
     aiDescriptionRef.current = false;
     setReviewers([]);
     setAiProposal(null);
@@ -1078,6 +1183,7 @@ export function CreatePrDialog({
       },
       { keepDefaultValues: true },
     );
+    baseline.mark({ title: "", body: "" });
     // On the parent target an empty Base is the reconcile's transient, filled
     // once the parent's branches load, so only Merge takes focus there.
     const side = unchosenSide(seeded.head, seeded.base);
@@ -1087,17 +1193,26 @@ export function CreatePrDialog({
   });
   useSeedOnOpen(open, seedOnOpen);
 
+  // Owned notes that differ from the head's cached deposit, emptied ones
+  // included: the deposit is what a reopen on that head seeds again, and the
+  // field's Clear empties it too.
+  const notesTyped = (notes: string, notesHead: string) => {
+    const deposit = notesHead
+      ? queryClient.getQueryData(
+          reviewNoteOptions(repoPath, notesHead).queryKey,
+        )
+      : undefined;
+    return notes.trim() !== (deposit?.body ?? "").trim();
+  };
   // A close whose draft the next open's seed will reset ends its staged images
-  // now. Each draft that seed keeps holds them: a generation running (it latches
-  // when it settles), a create in flight, or this mount's failed create. Edge
-  // only, so an `<Activity>` re-show's replay ends nothing.
+  // now; a kept draft holds them. Read at close time, spending no latch: a
+  // running generation stands in for the settled-while-closed latch it sets
+  // when it ends. A confirmed discard keeps nothing. Edge only, so an
+  // `<Activity>` re-show's replay ends nothing.
   const wasOpenRef = useRef(open);
   const endDiscardedAttachments = useEffectEvent(() => {
-    if (generating || form.state.isSubmitting || createFailedRef.current)
+    if (!discardedRef.current && keepsDraft(generating, hasLastFailed, false))
       return;
-    const head = form.state.values.head;
-    const repo = draftRepoRef.current ?? repoPath;
-    if (head !== "" && prCreatePhase(repo, head) === "creating") return;
     endDraftAttachments(attachDraftKey);
   });
   useEffect(() => {
@@ -1112,7 +1227,7 @@ export function CreatePrDialog({
   // Live notes feed the AI-description prompt (so a generated description can
   // reflect the reviewer notes) and the ReviewerNotesField's seeding provenance.
   const notes = useSelector(form.store, (s) => s.values.notes);
-  const isSubmitting = useSelector(form.store, (s) => s.isSubmitting);
+  const isSubmitting = createHold.running;
   const shownSubmitting = useRetained(isSubmitting, open);
   const attachOwner = useAttachmentOwner("pr-create", true, host);
   const createAccess = useRepoWriteAccess(repoPath, createLens, open);
@@ -1148,7 +1263,7 @@ export function CreatePrDialog({
     })(),
   );
   // Released with the retained flag: a successful create closes the dialog
-  // before form-core clears isSubmitting, and the fade keeps the submitted pair.
+  // before its hold ends, and the fade keeps the submitted pair.
   if (!shownSubmitting && submittedGate !== null) setSubmittedGate(null);
   // Why the identity controls freeze: they pick what the create targets, and the
   // push plus the forge call can run for minutes, so the picker reads as dead
@@ -1403,7 +1518,7 @@ export function CreatePrDialog({
   // does Title take it; focus the user moved elsewhere stays there.
   useLandStrandedFocus(titleId);
   const landReadRecovered = useEffectEvent(() => {
-    if (!open || !targetIsParent || form.state.isSubmitting) return;
+    if (!open || !targetIsParent || createHold.isRunning()) return;
     const active = document.activeElement;
     if (active !== null && active !== document.body) return;
     document.getElementById(titleId)?.focus();
@@ -1640,8 +1755,32 @@ export function CreatePrDialog({
   const generateHint = generateChord.hint;
 
   const expand = useExpandableEditor(open);
+  // Only this mount's own send skips the prompt: its title, body and reviewer
+  // notes are read-only while it runs, and the next open keeps its draft until
+  // the PR exists.
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () => {
+      if (createHold.isRunning()) return false;
+      const v = form.state.values;
+      return (
+        baseline.changed({ title: v.title, body: v.body }) ||
+        (notesOwnedRef.current && notesTyped(v.notes, v.head))
+      );
+    },
+    prompt: { kind: "draft" },
+    onOpenChange,
+    // The draft goes for good: the run, its latch, the failed-create latch on
+    // the head the next seed would read, and (at the close edge) staged images.
+    onDiscard: () => {
+      if (createHold.isRunning()) return;
+      discardedRef.current = true;
+      surface.discard();
+      consumeLastFailed(draftRepoRef.current ?? repoPath, retainedHead());
+    },
+  });
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
@@ -2068,6 +2207,7 @@ export function CreatePrDialog({
                     id={titleId}
                     label="Title"
                     placeholder="Summarize the change"
+                    readOnly={isSubmitting}
                   />
                 </div>
               )}
@@ -2080,6 +2220,7 @@ export function CreatePrDialog({
                   attachments={descAttachments}
                   hostedImages={descHostedImages}
                   rows={7}
+                  readOnly={isSubmitting}
                   longForm
                   expand={expand.editor}
                   textareaClassName="ph-no-capture"
@@ -2156,6 +2297,7 @@ export function CreatePrDialog({
                     field={field}
                     ownedRef={notesOwnedRef}
                     hostedImages={descHostedImages}
+                    readOnly={isSubmitting}
                   />
                 )}
               </form.AppField>
@@ -2185,7 +2327,7 @@ export function CreatePrDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={guard.requestClose}
             >
               Cancel
             </Button>

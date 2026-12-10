@@ -5836,12 +5836,10 @@ export const CHECKS = [
     appliesTo: (file) => file.endsWith(".tsx") && notVendoredUi(file),
     scan: onlyWhen(FORM_HOST_RE, chordIgnoresSubmit),
     allowlist: [
-      // The shared title+description EDIT dialog: an edit re-saves the same
-      // entity rather than creating a second one, so by owner decision its
-      // Generate (in each host's `bodyActions`, mirrored by the chord through
-      // `generateDisabled`) stays live during the save. A host holds it only
-      // while that save is uploading images, whose partial outcome re-seeds
-      // the description.
+      // The shared title+description EDIT dialog holds its chord (and each
+      // host its Generate) on `useOwnEditSaveRunning`, which spans the save
+      // ledger's whole own save; form-core's flag covers only the validating
+      // submit there, and this scan reads that flag by name alone.
       "src/features/conversations/EditTitleBodyDialog.tsx",
     ],
     message:
@@ -5927,12 +5925,10 @@ export const CHECKS = [
       return [lineOf(source, form.index)];
     },
     allowlist: [
-      // The per-(repo, head) lane store refuses a second create at fire time,
-      // and no form reset can clear it.
-      "src/features/pulls/CreatePrDialog.tsx",
       // Holds on the pending-publish cache read, not on the form's flag.
       "src/features/repository/PublishDialog.tsx",
-      // Its seed and its hold read the create mutation's `isPending`.
+      // Its seed reads a mount-local ref naming the draft generation its own
+      // create sends, and its hold the create mutation's `isPending`.
       "src/features/issues/CreateJiraIssueDialog.tsx",
       // Holds on its host's `pending` prop.
       "src/features/projects/ProjectStatusStrip.tsx",

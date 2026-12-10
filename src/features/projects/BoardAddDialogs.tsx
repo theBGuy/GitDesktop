@@ -1,4 +1,5 @@
 import { MagnifyingGlassIcon } from "@phosphor-icons/react";
+import { useSelector } from "@tanstack/react-store";
 import { type ReactNode, useState } from "react";
 import { usePanelActive } from "@/components/panel-portal";
 import { Button } from "@/components/ui/button";
@@ -12,6 +13,12 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  CREATING_DISCARD_BODY,
+  type DiscardPrompt,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { StateIcon } from "@/features/issues/IssueRelations";
 import { PINNED_DIALOG_CLASS } from "@/features/shortcuts/palette-dialog";
@@ -148,6 +155,8 @@ function CandidateRow({
     </button>
   );
 }
+
+const DRAFT_DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
 
 /** The draft dialog's single-flight hold, in the board's own "Finishing…" register
  *  so the footer and the toolbar's write indicator behind it name the same wait. */
@@ -456,6 +465,9 @@ export function NewDraftDialog({
     // drives the submit button's spinner.
     onSubmit: ({ value }) => onCreate(value.title.trim(), value.body),
   });
+  // The text holds only while THIS form's own create sends: `pending` also covers
+  // a write closed over, which must not lock a reopened dialog's fresh draft.
+  const submitting = useSelector(form.store, (s) => s.isSubmitting);
   // Held rather than hidden, and explained where the user is looking. The reason is
   // the board's own "Finishing…" register, so the footer and the toolbar's write
   // indicator behind the dialog describe the same wait. The submit chord's hint
@@ -468,15 +480,29 @@ export function NewDraftDialog({
       title: SUBMIT_HINT,
     });
 
+  const baseline = useTextBaseline<"title" | "body">();
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () =>
+      baseline.changed({
+        title: form.state.values.title,
+        body: form.state.values.body,
+      }),
+    prompt: DRAFT_DISCARD_PROMPT,
+    sendingBody: () => (form.state.isSubmitting ? CREATING_DISCARD_BODY : null),
+    onOpenChange,
+  });
   // keepDefaultValues: otherwise the per-render options sync clobbers the reset
   // values back to empty on an untouched form.
-  useSeedOnOpen(open, () =>
-    form.reset({ title: "", body: "" }, { keepDefaultValues: true }),
-  );
+  useSeedOnOpen(open, () => {
+    const seeded = { title: "", body: "" };
+    form.reset(seeded, { keepDefaultValues: true });
+    baseline.mark(seeded);
+  });
 
   const expand = useExpandableEditor(open);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
@@ -523,7 +549,11 @@ export function NewDraftDialog({
               validators={{ onChange: ({ value }) => required(value) }}
             >
               {(field) => (
-                <field.TextField label="Title" placeholder="Name the note" />
+                <field.TextField
+                  label="Title"
+                  placeholder="Name the note"
+                  readOnly={submitting}
+                />
               )}
             </form.AppField>
             <form.AppField name="body">
@@ -532,6 +562,7 @@ export function NewDraftDialog({
                   label="Notes"
                   placeholder={NOTES_PLACEHOLDER[noun]}
                   rows={8}
+                  readOnly={submitting}
                   longForm
                   expand={expand.editor}
                 />
@@ -550,7 +581,7 @@ export function NewDraftDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => guard.requestClose()}
             >
               Cancel
             </Button>

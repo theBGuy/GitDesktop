@@ -3,8 +3,13 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { JiraCommentItem } from "@/features/issues/JiraIssueView";
 import type { JiraComment } from "@/lib/jira/types";
+import {
+  COMMENT_EDIT_PENDING_REASON,
+  OFFLINE_QUEUED_REASON,
+} from "@/lib/offline-writes";
 
 const writes = vi.hoisted(() => {
   const listeners = new Set<() => void>();
@@ -74,6 +79,7 @@ function renderItem() {
         canDeleteAll={false}
         {...extra}
       />
+      <ConfirmDialogHost />
     </QueryClientProvider>
   );
   const view = render(ui({}));
@@ -93,11 +99,43 @@ async function openEdit() {
   return { user, field };
 }
 
+describe("a Jira comment edit parked offline", () => {
+  // Control: drop JiraIssueView's `pendingReason` pass-through; Save and
+  // Cancel then say "Saving a comment edit…" while the write is queued.
+  it("holds Save and Cancel with the queued wording, then the saving one once it runs", async () => {
+    writes.edit.mockImplementationOnce((vars) => {
+      writes.setPending([{ kind: "comment-edit", vars, paused: true }]);
+      return new Promise<undefined>(() => undefined);
+    });
+    renderItem();
+    const { user } = await openEdit();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const held = () => [
+      screen.getByRole("button", { name: "Save" }),
+      screen.getByRole("button", { name: "Cancel" }),
+    ];
+    for (const control of held()) {
+      expect(control).toHaveAttribute("aria-disabled", "true");
+      expect(control).toHaveAccessibleDescription(OFFLINE_QUEUED_REASON);
+    }
+    const vars = writes.edit.mock.calls[0]?.[0];
+    act(() =>
+      writes.setPending([{ kind: "comment-edit", vars, paused: false }]),
+    );
+    for (const control of held())
+      expect(control).toHaveAccessibleDescription(COMMENT_EDIT_PENDING_REASON);
+  });
+});
+
 describe("a Jira comment edit lands on its actions trigger", () => {
   it.each(["Save", "Cancel"])("after %s", async (name) => {
     renderItem();
     const { user } = await openEdit();
     await user.click(screen.getByRole("button", { name }));
+    if (name === "Cancel")
+      await user.click(
+        await screen.findByRole("button", { name: "Discard changes" }),
+      );
     await waitFor(() => expect(box()).toBeNull());
     expect(document.activeElement).toBe(trigger());
   });
@@ -166,6 +204,9 @@ describe("a Jira comment edit whose menu goes away while it is open", () => {
     item.update(extra);
     expect(box()).not.toBeNull();
     await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
+    );
     await waitFor(() => expect(box()).toBeNull());
     expect(
       screen.queryByRole("button", { name: "Comment actions" }),
@@ -186,6 +227,9 @@ describe("a Jira comment edit whose menu goes away while it is open", () => {
     const { user } = await openEdit();
     item.update({ canEditOwn: false, canDeleteOwn: false });
     await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
+    );
     await waitFor(() => expect(box()).toBeNull());
     const landing = screen.getByRole("group", { name: "unknown" });
     expect(document.activeElement).toBe(landing);

@@ -817,6 +817,11 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
+      "Ask before discarding a draft — many create and edit dialogs and comment boxes confirm before a close drops text you've written, and Keep editing returns to it",
+  },
+  {
+    group: "Keyboard & Markdown",
+    label:
       "Jump to either end of a long thread — scroll-aware buttons on PR, issue & discussion conversations",
   },
   {

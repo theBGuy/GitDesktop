@@ -16,6 +16,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import {
   EditTitleBodyDialog,
   REREAD_WAIT_MS,
@@ -701,6 +702,13 @@ describe("edit dialog holds and late settles", () => {
 describe("edit dialog reopened over its own save", () => {
   const cancel = () =>
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  /** Answers the discard prompt a user close of changed text raises. */
+  const confirmDiscard = async () =>
+    fireEvent.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard your changes?" }),
+      ).getByRole("button", { name: "Discard changes" }),
+    );
 
   /** Opens, types a title, stages one image and starts a save, then closes. */
   async function saveThenClose(save: Save) {
@@ -743,6 +751,7 @@ describe("edit dialog reopened over its own save", () => {
   });
 
   it("shows a draft whose save failed while closed on the first reopen, ready to retry", async () => {
+    render(<ConfirmDialogHost />);
     const first = deferred<unknown>();
     const save = vi.fn<Save>(() => first.promise);
     const { open, typed } = await saveThenClose(save);
@@ -765,6 +774,7 @@ describe("edit dialog reopened over its own save", () => {
     });
     // A failure in view is not kept past the close.
     cancel();
+    await confirmDiscard();
     await waitFor(() => expect(dialog()).toBeNull());
     expect(draftEntry(KEY)).toBeUndefined();
     await open("Fresh record");
@@ -774,6 +784,7 @@ describe("edit dialog reopened over its own save", () => {
   });
 
   it("drops a draft whose save failed in view at the close, and reopens fresh", async () => {
+    render(<ConfirmDialogHost />);
     const pending = deferred<unknown>();
     const save = vi.fn<Save>(() => pending.promise);
     const { open } = mount({ save });
@@ -784,6 +795,7 @@ describe("edit dialog reopened over its own save", () => {
     await act(async () => pending.reject(new Error("edit refused")));
     await waitFor(expectSaveLive);
     cancel();
+    await confirmDiscard();
     await waitFor(() => expect(dialog()).toBeNull());
     expect(draftEntry(KEY)).toBeUndefined();
     await open("Fresh record");

@@ -13,6 +13,7 @@ import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { LinkedIssuesField } from "@/features/pulls/LinkedIssuesField";
 import { RemotePrView } from "@/features/pulls/RemotePrView";
 import type { PrInputs } from "@/features/pulls/useGeneratePrDescription";
@@ -309,20 +310,23 @@ async function openPrEdit(extra: Record<string, boolean> = {}) {
 }
 
 describe("RemotePrView edit attachments", () => {
-  it("holds Generate only while a save carrying images is pending (AC30)", async () => {
+  it("holds Generate while the edit's own save is pending, images or not (AC30)", async () => {
     vi.mocked(attachmentStage).mockImplementation(async () => staged(1));
     await openPrEdit();
     // Control: before any save Generate is live.
     expect(button("Generate")).not.toHaveAttribute("aria-disabled", "true");
-    // A save with no image leaves it live (the recorded owner decision).
+    // A save with no image holds it too: the save already sent the text.
     const plain = deferred<{ failedAttachments: string[] }>();
     vi.mocked(forgePrEdit).mockReturnValueOnce(plain.promise);
     fireEvent.click(button("Save"));
     await waitFor(() => expect(forgePrEdit).toHaveBeenCalledTimes(1));
     expect(vi.mocked(forgePrEdit).mock.calls[0][6]).toBeUndefined();
-    expect(button("Generate")).not.toHaveAttribute("aria-disabled", "true");
+    await waitFor(() =>
+      expect(button("Generate")).toHaveAttribute("aria-disabled", "true"),
+    );
     await act(async () => plain.reject(new Error("refused")));
     await waitFor(() => expect(button("Save")).not.toBeDisabled());
+    expect(button("Generate")).not.toHaveAttribute("aria-disabled", "true");
 
     fireEvent.paste(editBox(), {
       clipboardData: {
@@ -694,7 +698,7 @@ describe("RemotePrView edit attachments", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  it("starts a generation from the chord unless a save carrying images is pending (AC30)", async () => {
+  it("starts a generation from the chord unless the edit's own save is pending (AC30)", async () => {
     vi.mocked(attachmentStage).mockImplementation(async () => staged(1));
     await openPrEdit();
     // Before any save.
@@ -706,7 +710,7 @@ describe("RemotePrView edit attachments", () => {
     fireEvent.click(button("Save"));
     await waitFor(() => expect(forgePrEdit).toHaveBeenCalledTimes(1));
     await generateChord();
-    expect(generateFromDiff).toHaveBeenCalledTimes(2);
+    expect(generateFromDiff).toHaveBeenCalledTimes(1);
     await act(async () => plain.reject(new Error("refused")));
     await waitFor(() => expect(button("Save")).not.toBeDisabled());
     // During a save carrying an image.
@@ -719,12 +723,13 @@ describe("RemotePrView edit attachments", () => {
       expect(button("Generate")).toHaveAttribute("aria-disabled", "true"),
     );
     await generateChord();
-    expect(generateFromDiff).toHaveBeenCalledTimes(2);
+    expect(generateFromDiff).toHaveBeenCalledTimes(1);
     await act(async () => save.resolve({ failedAttachments: [] }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
   it("lets a generation's write retire the partial-save line", async () => {
+    render(<ConfirmDialogHost />);
     vi.mocked(attachmentStage).mockImplementation(async () => staged(1));
     await openPrEdit();
     await pasteImage();
@@ -748,6 +753,11 @@ describe("RemotePrView edit attachments", () => {
     );
     await waitFor(() => expect(politeLine()).toBe(""));
     fireEvent.click(button("Cancel"));
+    fireEvent.click(
+      within(
+        await screen.findByRole("dialog", { name: "Discard your changes?" }),
+      ).getByRole("button", { name: "Discard changes" }),
+    );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 

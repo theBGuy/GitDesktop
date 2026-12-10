@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Button } from "@/components/ui/button";
 import {
@@ -27,10 +28,12 @@ export function ConfirmDialog({
   body,
   confirmLabel,
   confirmVariant = "default",
+  cancelLabel = "Cancel",
   pending = false,
   paused = false,
   heldReason,
   onConfirm,
+  onOpenChangeComplete,
 }: {
   open: boolean;
   onCancel: () => void;
@@ -38,6 +41,7 @@ export function ConfirmDialog({
   body: ReactNode;
   confirmLabel: ReactNode;
   confirmVariant?: "default" | "destructive";
+  cancelLabel?: ReactNode;
   pending?: boolean;
   /** The pending write is parked offline — the `isPaused` of the same mutation
    *  that feeds `pending`, so its reason says it is waiting, not running. */
@@ -46,13 +50,24 @@ export function ConfirmDialog({
    *  `pending` write outranks it. */
   heldReason?: string;
   onConfirm: () => void;
+  onOpenChangeComplete?: (open: boolean) => void;
 }) {
   return (
     <Dialog
       open={open}
-      onOpenChange={(o) => {
-        if (!o) onCancel();
+      onOpenChange={(o, details) => {
+        if (o) return;
+        // An auto-repeat of a key held since before the prompt opened (the
+        // Escape that asked it) must not dismiss it; a fresh press still does.
+        // Cancelling skips Base UI's own preventDefault, so it is done here.
+        if (details.reason === "escape-key" && details.event.repeat) {
+          details.cancel();
+          details.event.preventDefault();
+          return;
+        }
+        onCancel();
       }}
+      onOpenChangeComplete={onOpenChangeComplete}
     >
       <DialogContent>
         <DialogHeader>
@@ -60,10 +75,18 @@ export function ConfirmDialog({
           <DialogDescription>{body}</DialogDescription>
         </DialogHeader>
         <DialogFooter>
-          <Button variant="outline" onClick={onCancel}>
-            Cancel
+          <Button
+            variant="outline"
+            onClick={onCancel}
+            // Chromium activates a focused button on every Enter keydown,
+            // repeats included, so a key held since the press that asked
+            // can't answer (here and on the confirm button).
+            onKeyDown={ignoreHeldEnter}
+          >
+            {cancelLabel}
           </Button>
           <DisabledReasonButton
+            onKeyDown={ignoreHeldEnter}
             variant={confirmVariant}
             disabled={pending || !!heldReason}
             reason={

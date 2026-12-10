@@ -12,6 +12,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  CREATING_DISCARD_BODY,
+  type DiscardPrompt,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { useCancelOnIdentityChange } from "@/features/conversations/useAiStream";
 import { ScopeRefreshHint } from "@/features/repo-settings/ScopeRefreshHint";
@@ -35,6 +41,8 @@ import {
 import { useDraftCreateHold } from "@/lib/use-draft-create-hold";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
+
+const DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
 
 export function CreateDiscussionDialog({
   repoPath,
@@ -103,6 +111,19 @@ export function CreateDiscussionDialog({
     },
   });
   const createHold = useDraftCreateHold(form);
+  // The category is a pick: only the text counts toward a discard.
+  const baseline = useTextBaseline<"title" | "body">();
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () =>
+      baseline.changed({
+        title: form.state.values.title,
+        body: form.state.values.body,
+      }),
+    prompt: DISCARD_PROMPT,
+    sendingBody: () => (createHold.isRunning() ? CREATING_DISCARD_BODY : null),
+    onOpenChange,
+  });
 
   const categoryId = useSelector(form.store, (s) => s.values.categoryId);
   // Starting a discussion holds offline rather than park: a parked create
@@ -132,10 +153,12 @@ export function CreateDiscussionDialog({
   const seedOnOpen = useEffectEvent(() => {
     draftRepoRef.current = repoPath;
     createHold.nextDraft();
+    const seeded = { title: "", body: "" };
     form.reset(
-      { title: "", body: "", categoryId: categories[0]?.id ?? "" },
+      { ...seeded, categoryId: categories[0]?.id ?? "" },
       { keepDefaultValues: true },
     );
+    baseline.mark(seeded);
   });
   // Seed the default category once the (async) category list arrives.
   const ensureCategory = useEffectEvent(() => {
@@ -152,7 +175,7 @@ export function CreateDiscussionDialog({
 
   const expand = useExpandableEditor(open);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
@@ -204,6 +227,7 @@ export function CreateDiscussionDialog({
                 <field.TextField
                   label="Title"
                   placeholder="Summarize the discussion"
+                  readOnly={isSubmitting}
                 />
               )}
             </form.AppField>
@@ -214,6 +238,7 @@ export function CreateDiscussionDialog({
                   hostedImages={bodyHostedImages}
                   placeholder="What would you like to discuss?"
                   rows={8}
+                  readOnly={isSubmitting}
                   longForm
                   expand={expand.editor}
                 />
@@ -225,7 +250,7 @@ export function CreateDiscussionDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => guard.requestClose()}
             >
               Cancel
             </Button>

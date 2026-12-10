@@ -109,6 +109,7 @@ import {
 } from "@/lib/jira/types";
 import {
   ACT_PENDING_REASON,
+  COMMENT_EDIT_PENDING_REASON,
   COMMENT_POST_PENDING_REASON,
   pendingWriteReason,
   refuseWhileOffline,
@@ -891,6 +892,9 @@ export function JiraCommentItem({
   );
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  // The body the edit began from, so a refresh landing under an untouched
+  // editor doesn't make Cancel ask.
+  const [editBase, setEditBase] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const landing = useEditorCloseLanding(editing);
   function closeEditor() {
@@ -912,6 +916,7 @@ export function JiraCommentItem({
 
   function beginEdit() {
     setDraft(comment.bodyMd);
+    setEditBase(comment.bodyMd);
     setEditing(true);
   }
 
@@ -1010,6 +1015,7 @@ export function JiraCommentItem({
         <CommentEditor
           ariaLabel="Edit comment"
           value={draft}
+          original={editBase}
           onChange={setDraft}
           onSubmit={saveEdit}
           onCancel={closeEditor}
@@ -1019,6 +1025,10 @@ export function JiraCommentItem({
             !stale
           }
           pending={editHold !== undefined}
+          pendingReason={pendingWriteReason(
+            editHold?.paused ?? false,
+            COMMENT_EDIT_PENDING_REASON,
+          )}
           textareaClassName="max-h-48 min-h-16 resize-y"
         />
       ) : comment.bodyMd.trim() ? (

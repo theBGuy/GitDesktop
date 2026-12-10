@@ -4,6 +4,7 @@ import {
   useEffect,
   useEffectEvent,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -28,6 +29,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  CREATING_DISCARD_BODY,
+  type DiscardPrompt,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import {
@@ -52,7 +59,7 @@ import { openExternalUrl } from "@/lib/open-external-url";
 import { useAiEnabled } from "@/lib/settings/queries";
 import { originNoteFor } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
-import { toastErrorWithNote } from "@/lib/toast";
+import { toastError, toastErrorWithNote } from "@/lib/toast";
 import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
@@ -60,6 +67,8 @@ import {
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import { useGenerateIssueDraft } from "./useGenerateIssueDraft";
+
+const DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
 
 /**
  * Create an issue in the linked Jira project. Mirrors the local/GitHub create
@@ -88,8 +97,9 @@ export function CreateJiraIssueDialog({
   const repoName = useUiStore((s) => s.repoName) ?? "";
   const aiEnabled = useAiEnabled();
   const { generate, cancel, generating } = useGenerateIssueDraft(repoPath);
-  // Closing mid-generation never cancels the run: it finishes into the retained
-  // form state, and this surfaces the result while the dialog is away.
+  // Closing mid-generation never cancels the run (a confirmed discard does):
+  // it finishes into the retained form state, and this surfaces the result
+  // while the dialog is away.
   const surface = useFinishAndSurface(repoPath, open, {
     cancel,
     generating,
@@ -128,18 +138,46 @@ export function CreateJiraIssueDialog({
   // repo stamp can't tell drafts apart within one repo: an A→B→A round trip
   // restores the same path behind different content.
   const seedGenRef = useRef(0);
+  // The live `open` for the create's settle, whose closure holds the submit-time one.
+  const openRef = useRef(open);
+  useLayoutEffect(() => {
+    openRef.current = open;
+  }, [open]);
+  // Set when this dialog's own draft failed to create while it was closed, so the
+  // next open shows it again (unless a confirmed discard came first); that open
+  // consumes it.
+  const failedWhileClosedRef = useRef(false);
+  // Set by a confirmed discard, spent by the next seed: that seed resets the
+  // form whatever keep arm is armed by then.
+  const discardedRef = useRef(false);
+  // The link the form's draft was seeded under: a relink keeps no draft.
+  const draftLinkRef = useRef(link);
+  // This mount's own create, by the draft generation it sends: a reseed clears
+  // form-core's flag, and a repo or link switch re-keys the mutation's.
+  const sendingGenRef = useRef<number | null>(null);
+  const ownSendRunning = () => sendingGenRef.current === seedGenRef.current;
+  // The link this mount's create was sent under: a relink during it ends the
+  // close's exemption, since the next open drops that draft.
+  const sendingLinkRef = useRef(link);
+  const sameLink = (a: typeof link, b: typeof link) =>
+    a.siteHost === b.siteHost && a.projectKey === b.projectKey;
 
   const form = useAppForm({
     defaultValues: { summary: "", body: "" },
     onSubmit: async ({ value }) => {
       const submitGen = seedGenRef.current;
+      sendingGenRef.current = submitGen;
+      sendingLinkRef.current = link;
       setCreateError(null);
+      // Set once the issue exists: a throw after it is no failed create.
+      let created = false;
       try {
         const { key, url } = await create.mutateAsync({
           issueTypeId,
           summary: value.summary.trim(),
           descriptionMd: value.body.trim() || undefined,
         });
+        created = true;
         // The create can settle after a repo switch, and this dialog is retained
         // across one: the selection below answers to the live repo, the close to
         // the draft's. The toast fires either way, naming where it was filed.
@@ -159,12 +197,50 @@ export function CreateJiraIssueDialog({
       } catch (e) {
         // Keep the dialog open so the draft survives; surface the reason inline.
         setCreateError({ repo: repoPath, message: presentError(e).summary });
-        // The inline message renders only in the repo this fired in, so a
-        // failure landing after a switch would be silent — the toast is the one
-        // surface that still reaches the user, and it names that repo.
+        // Closed, the form still holds this submit's draft for the next open to
+        // keep for a retry.
+        const closed = !openRef.current;
+        if (
+          !created &&
+          closed &&
+          draftRepoRef.current === repoPath &&
+          seedGenRef.current === submitGen
+        )
+          failedWhileClosedRef.current = true;
+        // The inline message renders only in the repo this fired in, and never
+        // while the dialog is closed (the next open clears it), so either
+        // failure would be silent: the toast reaches the user, naming the repo
+        // when it isn't the one on screen.
         const originNote = originNoteFor(repoPath);
         if (originNote) toastErrorWithNote(e, originNote);
+        else if (closed) toastError(e);
+      } finally {
+        if (sendingGenRef.current === submitGen) sendingGenRef.current = null;
       }
+    },
+  });
+
+  const baseline = useTextBaseline<"summary" | "body">();
+  // Only this mount's own create, to the link it was sent under, skips the
+  // prompt: its fields are frozen while it runs, and the next open keeps its
+  // draft.
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () =>
+      !(ownSendRunning() && sameLink(sendingLinkRef.current, link)) &&
+      baseline.changed({
+        summary: form.state.values.summary,
+        body: form.state.values.body,
+      }),
+    prompt: DISCARD_PROMPT,
+    // Asked mid-create only after a relink: a confirmed discard then resets the
+    // next open, failure or not.
+    sendingBody: () => (ownSendRunning() ? CREATING_DISCARD_BODY : null),
+    onOpenChange,
+    onDiscard: () => {
+      if (ownSendRunning() && sameLink(sendingLinkRef.current, link)) return;
+      discardedRef.current = true;
+      surface.discard();
     },
   });
 
@@ -175,19 +251,35 @@ export function CreateJiraIssueDialog({
   // keepDefaultValues: otherwise the per-render options sync clobbers the reset
   // values back to empty on an untouched form.
   const seedOnOpen = useEffectEvent(() => {
+    // This repo's and project's draft, its own create still running or failed
+    // while closed, is kept to retry; another repo's or project's draft resets,
+    // or a retry would land there.
+    const sameDraft =
+      draftRepoRef.current === repoPath &&
+      draftLinkRef.current.siteHost === link.siteHost &&
+      draftLinkRef.current.projectKey === link.projectKey;
+    const keptSend =
+      (ownSendRunning() || failedWhileClosedRef.current) && sameDraft;
+    failedWhileClosedRef.current = false;
+    const discarded = discardedRef.current;
+    discardedRef.current = false;
     draftRepoRef.current = repoPath;
+    draftLinkRef.current = link;
     // The previous attempt's error is stale on every open transition, guarded or
     // not — it must clear even when the draft below is kept.
     setCreateError(null);
     // A generation still streaming — or one that settled while the dialog was
     // closed — leaves the whole draft in form state, which this reset would blank
-    // on reopen.
-    if (surface.shouldSkipSeed(generating)) return;
-    // A create still pending (or parked offline) owns the draft on screen: a
-    // reseed would offer a blank form to file the same issue again.
-    if (create.isPending) return;
+    // on reopen. A create still pending (or parked offline) owns the draft on
+    // screen, and one that failed while closed keeps it to retry: a reseed would
+    // offer a blank form to file the same issue again, or lose the failed text.
+    // After a confirmed discard none of them keeps, and a latch armed since goes.
+    if (discarded) surface.consumeSkipSeed();
+    else if (surface.shouldSkipSeed(generating) || keptSend) return;
     seedGenRef.current += 1;
-    form.reset({ summary: "", body: "" }, { keepDefaultValues: true });
+    const seeded = { summary: "", body: "" };
+    form.reset(seeded, { keepDefaultValues: true });
+    baseline.mark(seeded);
   });
   useSeedOnOpen(open, seedOnOpen);
 
@@ -280,7 +372,7 @@ export function CreateJiraIssueDialog({
 
   const expand = useExpandableEditor(open);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
@@ -462,7 +554,7 @@ export function CreateJiraIssueDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => guard.requestClose()}
             >
               Cancel
             </Button>

@@ -31,6 +31,10 @@ export const COMMENT_DELETE_PENDING_REASON = "Deleting a comment…";
  *  surface's composer hold. */
 export const COMMENT_POST_PENDING_REASON = "Posting your comment…";
 
+/** The in-flight copy for a comment edit's save, shared by the comment editor
+ *  and the commit composer's hold. */
+export const COMMENT_EDIT_PENDING_REASON = "Saving a comment edit…";
+
 /** The in-flight copy for any control or row whose last change is still saving,
  *  shared so every such hold words it alike. */
 export const SAVING_LAST_CHANGE_REASON = "Saving your last change…";

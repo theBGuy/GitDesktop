@@ -2176,6 +2176,37 @@ Write / Preview row) or {{kbd:toggle-editor-expand}} grows the dialog to nearly 
 window's full height and gives the description all its spare height;
 the same button or shortcut shrinks it back, and every dialog opens at its usual size.
 
+Many dialogs and comment boxes ask before discarding text you've typed{{ai}} or
+generated{{/ai}} when you close them: **Discard this draft?** when the dialog creates
+something, **Discard your changes?** for an edit, and **Discard this comment?** for a new
+comment, while **Keep editing** returns with everything in place. The dialogs that create
+an issue, local issue, Jira issue, pull request, merge request, local pull request,
+discussion, project draft item, status update or release, and that edit an issue's, pull
+request's or merge request's title and description (local ones included), a project draft
+item or a status update, ask whether you press {{key:escape}}, click outside, or use the
+close button or **Cancel**. A line comment on a commit's diff (in **History** or a pull
+request's **Commits** tab) and a review comment on a pull request's **Files** tab ask on
+{{key:escape}} or **Cancel**; editing a comment you've posted or a pending review comment,
+and a reply in a review thread, ask on **Cancel**. Text a dialog fills in for you when it
+opens (a plan, a duplicate, the item's current title and description) doesn't count, and
+neither do picks on their own (labels, branches, a category, a status or dates). Closing
+doesn't ask while the dialog's own create is still sending, in the dialogs that create a
+pull request, merge request, local pull request, issue or Jira issue (the Jira issue
+dialog does ask if the repository's Jira link changed while it was sending), or while an
+issue's, pull request's or merge request's **Edit** dialog (not a local one's) is still
+saving; its text is read-only meanwhile. Where closing asks during the dialog's own send,
+the prompt says the send carries on. If a create or save fails after the dialog closed
+without asking, your draft comes back to retry when you next open the dialog you started
+it in within the same repository. That holds in those create dialogs (for a Jira issue,
+while the repository is still linked to the same Jira site and project), when creating a
+local issue, when creating a release for the same tag, and in the same item's **Edit**
+dialog (not a local one's). An open that hands the dialog new content (a duplicate, or
+the draft of a plan, a to-do or a session) shows that content instead. Opening
+**Compare**'s pull request or merge request dialog over a kept draft keeps its title and
+description and gives it the comparison's target and base branch, except while its create
+is still sending, when it keeps the branches it sent; a local pull request opened for
+named branches starts over on them{{ai}}, unless a generated draft waits there{{/ai}}.
+
 On **GitHub** and **GitLab**, images go in the comment box of a pull request, merge
 request or issue, in the description of a new pull request or issue (a sub-issue created
 from an issue's relations included), and in the **Edit** dialog for an issue's, pull
@@ -3020,9 +3051,12 @@ images, just as a pull request's comment box does, and so do the description fie
 the **Create issue** and **Edit** dialogs. In those dialogs, and in the local issue create
 and **Edit** dialogs and the Jira issue create dialog, **Expand editor** or
 {{kbd:toggle-editor-expand}} grows the dialog to nearly the window's full height, with
-the description taking its spare height. On a long thread (local and Jira issues
-included), the arrow buttons by the scrollbar jump to its top or bottom, and the
-command palette's **Jump to the top of the thread** and **Jump to the bottom of the
+the description taking its spare height. The create dialogs for an issue, local issue
+and Jira issue, and the **Edit** dialog of an issue or local issue, ask before discarding
+text you've typed, whether you press {{key:escape}}, click outside, or use the close
+button or **Cancel** (*Pull requests* covers what counts). On a long thread (local and
+Jira issues included), the arrow buttons by the scrollbar jump to its top or bottom, and
+the command palette's **Jump to the top of the thread** and **Jump to the bottom of the
 thread** do the same.
 
 Comments share the issue with a **date-sorted activity feed**: timeline events interleave
@@ -3281,7 +3315,10 @@ as **Add issue or pull request to board…** and **New board draft…**.
   title and **Markdown** notes, kept exactly as you write them — the card's own popover
   renders them. {{key:mod+enter}} creates it from anywhere in the dialog, and
   **Expand editor** or {{kbd:toggle-editor-expand}} grows the dialog (and **Edit draft…**)
-  to nearly the window's full height, with the notes taking its spare height.
+  to nearly the window's full height, with the notes taking its spare height. Closing
+  either one asks before discarding a project draft item's title or notes you've typed,
+  whether you press {{key:escape}}, click outside, or use the close button or **Cancel**;
+  assignees picked on their own don't count.
 
 While any of this is on its way, a spinner in the toolbar, just left of **View
 options**, says what the board is waiting on (the count, when there's more than one thing; the spinner alone, in a
@@ -3316,8 +3353,11 @@ GitHub**. The history starts folded each time you pick a project.
 one until you do), write a Markdown note if you like, and set a start or target date
 with the date fields; **Clear** beside each empties it. {{key:mod+enter}} posts from
 anywhere in the dialog, and **Expand editor** or {{kbd:toggle-editor-expand}} grows it to
-nearly the window's full height, with the note taking its spare height. The new update
-leads the strip straight away while GitHub takes it.
+nearly the window's full height, with the note taking its spare height. Closing the
+dialog asks before discarding a note you've typed or changed, whether you press
+{{key:escape}}, click outside, or use the close button or **Cancel**; a status or dates
+picked on their own don't count. The new update leads the strip straight away while
+GitHub takes it.
 
 The updates **you** posted carry a menu, from the **⋯** button on the entry or
 {{secondaryclick}}: **Edit update…** reopens the dialog with everything filled in (an
@@ -3822,7 +3862,9 @@ part in GitHub Discussions for the repo. (Discussions must be enabled on the rep
 - **Create a discussion**, or **create an issue from a discussion** when a thread turns
   into actionable work (the new issue links back to it). For a long write-up,
   **Expand editor** or {{kbd:toggle-editor-expand}} grows the New discussion dialog to
-  nearly the window's full height, with the body taking its spare height.
+  nearly the window's full height, with the body taking its spare height. Closing that
+  dialog asks before discarding a title or body you've typed, whether you press
+  {{key:escape}}, click outside, or use the close button or **Cancel**.
 - If GitDesktop can see that your GitHub sign-in can't write discussions, the
   discussion list, the New discussion dialog, and the thread all say so up front and
   offer an in-app reconnect (or a copyable refresh command) before a write fails.
@@ -3845,7 +3887,9 @@ provider differences).
   **draft**, and publish. Releases show badges (**Latest**, **Pre-release**, **Draft**).
   A new tag name is checked as you type, and a **target** picker appears once you
   leave the field; a **previous tag** that doesn't exist is flagged as ignored
-  (generated notes use their default range).
+  (generated notes use their default range). Closing the dialog asks before discarding
+  a title or notes you've typed or generated, whether you press {{key:escape}}, click
+  outside, or use the close button or **Cancel**.
 - **Edit a release** — revise its title and notes any time, in an editor that fills the
   dialog. When a **GitHub** release carries a \`latest.json\` updater manifest, the dialog
   offers to update the manifest's notes in the same save, so the "what's new" that
@@ -4644,11 +4688,13 @@ AI streams into the same inputs you'd type in, so it's always editable: **commit
 messages**, **branch names**, **PR titles and descriptions**, **issue drafts**, **release
 notes**, and **repository descriptions**.
 
-Closing a dialog leaves its generation running. Draft an issue, a pull request, or
-release notes, close the dialog while it streams, and the run still finishes: a toast
-announces the draft when it lands, its **View** action brings the dialog back, and
-everything is waiting there, your own typing included. Switching repositories discards a
-draft that's still in flight, since it belongs to the repository it started in.
+The dialogs that draft an issue, a pull request, or release notes keep generating after
+you close them before any of the draft has arrived. Close one with nothing typed and
+nothing generated yet, and the run still finishes: a toast announces the draft when it
+lands, and its **View** action brings the dialog back with the draft in place. Once
+there's text to lose, closing asks first: **Keep editing** leaves the run going, and
+**Discard draft** stops it, so no draft and no toast follow. Switching repositories
+discards a draft that's still in flight, since it belongs to the repository it started in.
 
 A repository description generated in **Repository settings** keeps running across a
 repository switch, held for the repository it started in. Close that dialog while it

@@ -52,6 +52,9 @@ export function LocalComment({
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  // The body the edit began from, so a refresh landing under an untouched
+  // editor doesn't make Cancel ask.
+  const [editBase, setEditBase] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [saving, setSaving] = useState(false);
   // The ref gates a second submit fired before the `saving` render lands.
@@ -126,6 +129,7 @@ export function LocalComment({
                 <DropdownMenuItem
                   onClick={() => {
                     setDraft(comment.body);
+                    setEditBase(comment.body);
                     setEditing(true);
                   }}
                 >
@@ -148,6 +152,7 @@ export function LocalComment({
         <CommentEditor
           ariaLabel="Edit comment"
           value={draft}
+          original={editBase}
           onChange={setDraft}
           canSubmit={!!draft.trim() && draft.trim() !== comment.body.trim()}
           pending={saving}

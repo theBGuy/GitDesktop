@@ -125,6 +125,7 @@ export function MarkdownField({
   placeholder,
   rows,
   disabled,
+  readOnly,
   longForm,
   expand,
   textareaClassName,
@@ -137,6 +138,8 @@ export function MarkdownField({
   placeholder?: string;
   rows?: number;
   disabled?: boolean;
+  /** Keeps focus but edits nothing; see `MarkdownEditor`. */
+  readOnly?: boolean;
   /** Long-form description sizing; see `MarkdownEditor`. */
   longForm?: boolean;
   /** The hosting dialog's expand toggle (`useExpandableEditor`). Expanded, the
@@ -166,6 +169,7 @@ export function MarkdownField({
         placeholder={placeholder}
         rows={rows}
         disabled={disabled}
+        readOnly={readOnly}
         fill={fill}
         longForm={longForm}
         expand={expand}

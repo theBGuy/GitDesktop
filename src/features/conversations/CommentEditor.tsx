@@ -1,16 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import type { MarkdownHostedImages } from "@/components/markdown/markdown";
 import {
   MarkdownEditor,
   type MarkdownEditorHandle,
 } from "@/components/markdown-editor";
-import { Button } from "@/components/ui/button";
+import { useDiscardGuard } from "@/components/use-discard-guard";
 import { focusIsLost } from "@/lib/focus-lost";
 import { eventToBinding, SUBMIT_HINT } from "@/lib/hotkeys/binding";
-import {
-  ARIA_DISABLED_CLASS,
-  heldButtonRender,
-} from "@/lib/use-disabled-reason";
+import { COMMENT_EDIT_PENDING_REASON } from "@/lib/offline-writes";
 import type { MentionSource } from "./useMentionCandidates";
 
 /**
@@ -20,15 +18,19 @@ import type { MentionSource } from "./useMentionCandidates";
  *
  * Controlled and close-agnostic: the caller owns the draft and decides when to
  * leave edit mode. Every host holds the editor open and `pending` until its
- * write lands, and keeps it open with the text when the write fails.
+ * write lands, and keeps it open with the text when the write fails. Cancel
+ * asks before dropping a draft that differs from `original`; the caller's
+ * `onCancel` runs only once the close is clean or confirmed.
  */
 export function CommentEditor({
   value,
+  original,
   onChange,
   onSubmit,
   onCancel,
   canSubmit,
   pending,
+  pendingReason = COMMENT_EDIT_PENDING_REASON,
   ariaLabel,
   textareaClassName,
   mentions,
@@ -36,6 +38,11 @@ export function CommentEditor({
   autoFocus = true,
 }: {
   value: string;
+  /** The text the edit began from, the value the host seeded `value` with, never
+   *  the live body a refresh can change under it. An edit a rebuild of its row
+   *  restored has no seed left, so it compares with the live body instead.
+   *  Cancel asks before dropping a draft whose trimmed text differs from it. */
+  original: string;
   onChange: (value: string) => void;
   /** A returned promise resolving `false`, or rejecting, says the save failed:
    *  the field takes focus back whether or not a pending frame rendered. */
@@ -46,6 +53,9 @@ export function CommentEditor({
   /** A save is in flight: freezes the editor and both buttons, which stay
    *  focusable. */
   pending?: boolean;
+  /** Save's and Cancel's hold reason while `pending`; a host whose save can
+   *  park offline passes its queued wording. */
+  pendingReason?: string;
   ariaLabel?: string;
   textareaClassName?: string;
   /** Opt in to `@`/`#`/`!` autocomplete — only surfaces whose forge autolinks the
@@ -58,6 +68,16 @@ export function CommentEditor({
   autoFocus?: boolean;
 }) {
   const editorRef = useRef<MarkdownEditorHandle>(null);
+  // Every host mounts the editor only while editing, so its mount is the open
+  // session and an unmount withdraws a live prompt.
+  const guard = useDiscardGuard({
+    open: true,
+    isDirty: () => value.trim() !== original.trim(),
+    prompt: { kind: "changes", body: "The comment keeps its current text." },
+    onOpenChange: (next) => {
+      if (!next) onCancel();
+    },
+  });
 
   // Focus one frame LATE: the actions DropdownMenu that opened this editor
   // returns focus to its trigger as it closes, landing AFTER the textarea mounts
@@ -131,30 +151,27 @@ export function CommentEditor({
         hostedImages={hostedImages}
       />
       <div className="flex items-center gap-2">
-        <Button
+        <DisabledReasonButton
           ref={saveRef}
           size="xs"
           variant="outline"
           disabled={!canSubmit || pending}
-          focusableWhenDisabled={!!pending}
-          render={heldButtonRender(!!pending)}
-          className={ARIA_DISABLED_CLASS}
+          // An unsavable draft alone stays a native disable: no write runs.
+          reason={pending ? pendingReason : null}
           onClick={submit}
           title={SUBMIT_HINT}
         >
           Save
-        </Button>
-        <Button
+        </DisabledReasonButton>
+        <DisabledReasonButton
           size="xs"
           variant="ghost"
           disabled={pending}
-          focusableWhenDisabled={!!pending}
-          render={heldButtonRender(!!pending)}
-          className={ARIA_DISABLED_CLASS}
-          onClick={onCancel}
+          reason={pendingReason}
+          onClick={guard.requestClose}
         >
           Cancel
-        </Button>
+        </DisabledReasonButton>
       </div>
     </div>
   );

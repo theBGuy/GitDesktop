@@ -1,6 +1,6 @@
 import { SparkleIcon, XIcon } from "@phosphor-icons/react";
 import { useSelector } from "@tanstack/react-store";
-import { useEffectEvent, useRef } from "react";
+import { useEffectEvent, useLayoutEffect, useRef } from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -13,6 +13,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  CREATING_DISCARD_BODY,
+  type DiscardPrompt,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useExpandableEditor } from "@/components/use-expandable-editor";
 import {
   CREATE_PENDING_GENERATE_REASON,
@@ -35,6 +41,8 @@ import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import { useGenerateIssueDraft } from "./useGenerateIssueDraft";
 
+const DISCARD_PROMPT: DiscardPrompt = { kind: "draft" };
+
 export function CreateLocalIssueDialog({
   repoPath,
   open,
@@ -52,8 +60,9 @@ export function CreateLocalIssueDialog({
   const repoName = useUiStore((s) => s.repoName) ?? "";
   const aiEnabled = useAiEnabled();
   const { generate, cancel, generating } = useGenerateIssueDraft(repoPath);
-  // Closing mid-generation never cancels the run: it finishes into the retained
-  // form state, and this surfaces the result while the dialog is away.
+  // Closing mid-generation never cancels the run (a confirmed discard does):
+  // it finishes into the retained form state, and this surfaces the result
+  // while the dialog is away.
   const surface = useFinishAndSurface(repoPath, open, {
     cancel,
     generating,
@@ -68,16 +77,31 @@ export function CreateLocalIssueDialog({
    *  never re-seeds, so this still reads the submit's repo and the settle's close
    *  is the right one. */
   const draftRepoRef = useRef(repoPath);
+  // The live `open` for the create's settle, whose closure holds the submit-time one.
+  const openRef = useRef(open);
+  useLayoutEffect(() => {
+    openRef.current = open;
+  }, [open]);
+  // Set when this dialog's own draft failed to create while it was closed, so the
+  // next open shows it again (unless a confirmed discard came first, mid-create
+  // included); that open consumes it.
+  const failedWhileClosedRef = useRef(false);
+  // Set by a confirmed discard, spent by the next seed: that seed resets the
+  // form whatever keep arm is armed by then.
+  const discardedRef = useRef(false);
 
   const form = useAppForm({
     defaultValues: { title: "", body: "" },
     onSubmit: async ({ value }) => {
       const run = createHold.begin();
+      // Set once the issue exists: a throw after it is no failed create.
+      let created = false;
       try {
         const issue = await createIssue.mutateAsync({
           title: value.title.trim(),
           body: value.body,
         });
+        created = true;
         // The create can settle after a repo switch, and this dialog is retained
         // across one: the selection answers to the live repo, the close to the
         // draft's. The toast fires either way, naming where it came from.
@@ -93,6 +117,13 @@ export function CreateLocalIssueDialog({
           onOpenChange(false);
         if (stillHere) selectIssue({ kind: "local", id: issue.id });
       } catch (e) {
+        if (
+          !created &&
+          !openRef.current &&
+          draftRepoRef.current === repoPath &&
+          createHold.holds(run.gen)
+        )
+          failedWhileClosedRef.current = true;
         // The failure names its repo too, so one that landed away from the live
         // one isn't read as belonging to whatever is on screen.
         const originNote = originNoteFor(repoPath);
@@ -107,6 +138,24 @@ export function CreateLocalIssueDialog({
    *  can't tell drafts apart within one repo: closing and reopening mid-create
    *  puts a fresh draft behind the same path. */
   const createHold = useDraftCreateHold(form);
+  const baseline = useTextBaseline<"title" | "body">();
+  // A close during the create asks too: a reopen mid-create offers a fresh
+  // form, so a silent close would lose the text if the create then failed.
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () =>
+      baseline.changed({
+        title: form.state.values.title,
+        body: form.state.values.body,
+      }),
+    prompt: DISCARD_PROMPT,
+    sendingBody: () => (createHold.isRunning() ? CREATING_DISCARD_BODY : null),
+    onOpenChange,
+    onDiscard: () => {
+      discardedRef.current = true;
+      surface.discard();
+    },
+  });
 
   // Live title/body drive the AI drafter's input and its enabled state.
   const titleVal = useSelector(form.store, (s) => s.values.title);
@@ -116,6 +165,13 @@ export function CreateLocalIssueDialog({
   // keepDefaultValues: otherwise the per-render options sync clobbers the
   // reset values back to empty on an untouched form.
   const seedOnOpen = useEffectEvent(() => {
+    // This repo's draft whose own create failed while closed is kept; another
+    // repo's draft resets. A reopen during the create takes a newer draft.
+    const ownSend =
+      failedWhileClosedRef.current && draftRepoRef.current === repoPath;
+    failedWhileClosedRef.current = false;
+    const discarded = discardedRef.current;
+    discardedRef.current = false;
     draftRepoRef.current = repoPath;
     const key = initialDraft
       ? JSON.stringify([initialDraft.title, initialDraft.body])
@@ -127,17 +183,22 @@ export function CreateLocalIssueDialog({
     if (isNewRequest) {
       if (generating) cancel();
       void surface.consumeSkipSeed();
-    } else if (surface.shouldSkipSeed(generating)) {
+    } else if (discarded) {
+      // A latch armed since the discard goes with the draft it threw away.
+      void surface.consumeSkipSeed();
+    } else if (surface.shouldSkipSeed(generating) || ownSend) {
       // A generation still streaming — or one that settled while the dialog was
       // closed — leaves the whole draft in form state, which this reset would
       // blank on reopen.
       return;
     }
     createHold.nextDraft();
-    form.reset(
-      { title: initialDraft?.title ?? "", body: initialDraft?.body ?? "" },
-      { keepDefaultValues: true },
-    );
+    const seeded = {
+      title: initialDraft?.title ?? "",
+      body: initialDraft?.body ?? "",
+    };
+    form.reset(seeded, { keepDefaultValues: true });
+    baseline.mark(seeded);
     seededDraftRef.current = key;
   });
   useSeedOnOpen(open, seedOnOpen);
@@ -188,7 +249,7 @@ export function CreateLocalIssueDialog({
 
   const expand = useExpandableEditor(open);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
@@ -229,6 +290,7 @@ export function CreateLocalIssueDialog({
                 <field.TextField
                   label="Title"
                   placeholder="Summarize the issue"
+                  readOnly={isSubmitting}
                 />
               )}
             </form.AppField>
@@ -238,6 +300,7 @@ export function CreateLocalIssueDialog({
                   label="Description"
                   placeholder="Jot down rough notes, then draft with AI"
                   rows={8}
+                  readOnly={isSubmitting}
                   longForm
                   expand={expand.editor}
                   actions={
@@ -286,7 +349,7 @@ export function CreateLocalIssueDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => onOpenChange(false)}
+              onClick={() => guard.requestClose()}
             >
               Cancel
             </Button>

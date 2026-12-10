@@ -19,6 +19,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import {
   FILE_FILTER_SURFACES,
   useFileFilterStore,
@@ -382,8 +383,12 @@ describe("a thread resolved elsewhere while its comment edit is open", () => {
     expect(header("T_E")).toHaveAttribute("aria-expanded", "true");
     expect(editBox()).toHaveValue("kept edit");
     // Closing the edit applies the resolved default; focus lands on the header.
+    render(<ConfirmDialogHost />);
     await user.click(
       within(card("T_E")).getByRole("button", { name: "Cancel" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Discard changes" }),
     );
     await waitFor(() =>
       expect(header("T_E")).toHaveAttribute("aria-expanded", "false"),
