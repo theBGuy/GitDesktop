@@ -343,7 +343,7 @@ describe("PR split checkout", () => {
     const confirm = within(dialog).getByRole("button", {
       name: "Discard 1 commit and reset",
     });
-    // The confirm takes focus a frame after it opens; Tab only from inside it.
+    // The dialog takes focus a frame after it opens; Tab only from inside it.
     await waitFor(() =>
       expect(dialog.contains(document.activeElement)).toBe(true),
     );

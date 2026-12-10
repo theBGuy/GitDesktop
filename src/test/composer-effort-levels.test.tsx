@@ -169,13 +169,12 @@ describe("ComposerOptions per-model effort", () => {
     const max = await screen.findByRole("radio", { name: "Max (unavailable)" });
     expect(max).toHaveAttribute("aria-checked", "true");
     expect(max).toHaveAttribute("tabindex", "0");
-    const radios = [...group().querySelectorAll<HTMLElement>('[role="radio"]')];
-    expect(radios.filter((r) => r.tabIndex >= 0)).toEqual([max]);
+    expect(radios().filter((r) => r.tabIndex >= 0)).toEqual([max]);
     // A real Tab press lands on it: the group's one tab stop. The popup takes
     // focus a frame after it opens; the walk starts before Max, never on it.
-    const popup = max.closest('[role="dialog"]') as HTMLElement;
+    const popup = max.closest('[role="dialog"]');
     await waitFor(() =>
-      expect(popup.contains(document.activeElement)).toBe(true),
+      expect(popup?.contains(document.activeElement)).toBe(true),
     );
     if (max.matches(":focus")) await user.tab({ shift: true });
     expect(max).not.toHaveFocus();
