@@ -34,16 +34,20 @@ export const EXPANDED_MAX_WIDTH_BASE = "max(calc(100%-2rem),min(90vw,1100px))";
 export const EXPANDED_CONTENT_CLASS =
   "h-[90vh] max-h-[90vh] max-w-[max(calc(100%-2rem),min(90vw,1100px))] sm:max-w-[max(min(100%,42rem),min(90vw,1100px))] [&>form]:flex-1";
 const EXPANDED_BODY_CLASS = "flex flex-col";
+// Collapsed, the body's own children never shrink: the description field
+// renders no box (MarkdownField's fit layout), so its textarea or Preview is
+// the one item that gives up height to keep the later fields in view.
+const COLLAPSED_BODY_CLASS = "flex flex-col [&>*]:shrink-0";
 // The primitive's duration-100 would transition every property (max-width and
 // max-height included) a toggle changes; keyframe open and close effects stay.
 const CONTENT_BASE_CLASS = "transition-none";
 
 /**
  * The expand toggle of a dialog hosting one long-form description editor. The
- * dialog appends `contentClass` to its DialogContent and `bodyClass` to its
- * scroll body, passes `editor` to the description's MarkdownField, and wraps its
- * DialogContent keydown with `composeKeyDown`. Expanded is per open: every open
- * starts collapsed.
+ * dialog appends `contentClass` to its DialogContent and `bodyClass` (a flex
+ * column in both states) to its scroll body, passes `editor` to the
+ * description's MarkdownField, and wraps its DialogContent keydown with
+ * `composeKeyDown`. Expanded is per open: every open starts collapsed.
  *
  * The `toggle-editor-expand` chord answers the effective binding (null =
  * inert) while this action is the chord's first holder, never from a nested
@@ -58,7 +62,7 @@ export function useExpandableEditor(open: boolean): {
   expanded: boolean;
   editor: EditorExpand;
   contentClass: string;
-  bodyClass: string | false;
+  bodyClass: string;
   composeKeyDown: (
     handler?: (e: KeyboardEvent<HTMLDivElement>) => void,
   ) => (e: KeyboardEvent<HTMLDivElement>) => void;
@@ -102,7 +106,7 @@ export function useExpandableEditor(open: boolean): {
     contentClass: expanded
       ? `${CONTENT_BASE_CLASS} ${EXPANDED_CONTENT_CLASS}`
       : CONTENT_BASE_CLASS,
-    bodyClass: expanded && EXPANDED_BODY_CLASS,
+    bodyClass: expanded ? EXPANDED_BODY_CLASS : COLLAPSED_BODY_CLASS,
     composeKeyDown: (handler) => (e) => {
       // A key the dialog's own handler prevents is the dialog's, even a chord a
       // control below yields; one prevented below is judged by onChord.

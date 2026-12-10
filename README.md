@@ -1437,9 +1437,11 @@ review via its subscription login. The full list is under
   release-notes field, rendered to match GitHub's own styling for task
   lists and heading hierarchy, with code blocks syntax-highlighted in ~190
   languages using the same colors as diffs and blame (light and dark).
-  Description boxes grow and drag taller up to most of the window, and
-  **Expand editor** (`Ctrl`/`⌘`+`Shift`+`E`) grows an issue, pull request,
-  discussion, Jira issue, project draft or status update dialog to nearly the
+  Description boxes in issue, pull request, discussion, Jira issue, project
+  draft and status update dialogs grow and drag taller, up to most of the
+  window's height, and give up their own height first so the fields below
+  them stay in view until even a small box no longer fits, while **Expand
+  editor** (`Ctrl`/`⌘`+`Shift`+`E`) grows such a dialog to nearly the
   window's full height for a long write-up. Many dialogs and comment boxes
   ask before a close discards text you've written (creating an issue, pull
   request, discussion, release, project draft, status update, task or slash
