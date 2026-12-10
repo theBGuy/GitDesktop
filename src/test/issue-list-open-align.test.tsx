@@ -1,4 +1,8 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -161,6 +165,91 @@ const pressed = (name: "Open" | "Closed") =>
 const closedListCalls = () =>
   vi.mocked(forgeIssueListPage).mock.calls.filter((c) => c[1] === "closed")
     .length;
+const openListCalls = () =>
+  vi.mocked(forgeIssueListPage).mock.calls.filter((c) => c[1] === "open")
+    .length;
+const pick = (user: ReturnType<typeof userEvent.setup>, name: string) =>
+  user.click(
+    within(screen.getByRole("group", { name: "Issue state" })).getByRole(
+      "button",
+      { name },
+    ),
+  );
+
+type IssuePage = Awaited<ReturnType<typeof forgeIssueListPage>>;
+
+/** Answers every non-`closed` page with `open` at once, the first `closed`
+ *  reads with `immediate` in order, and each later `closed` read only when
+ *  `answer(n, rows)` runs (`n` counts `closed` reads from 0). The stamp is
+ *  strict, so a re-read a test waits on is answered after a real tick. */
+function deferClosedReads(open: IssueInfo[], immediate: IssueInfo[][] = []) {
+  const waiting: ((rows: IssueInfo[]) => void)[] = [];
+  let calls = 0;
+  vi.mocked(forgeIssueListPage).mockImplementation(async (_r, state) => {
+    if (state !== "closed") return { rows: open, capped: false };
+    const n = calls++;
+    const now = immediate[n];
+    if (now) return { rows: now, capped: false };
+    return new Promise<IssuePage>((resolve) => {
+      waiting[n] = (rows) => resolve({ rows, capped: false });
+    });
+  });
+  return {
+    answer: (n: number, rows: IssueInfo[]) =>
+      act(async () => {
+        const resolve = waiting[n];
+        if (!resolve) throw new Error(`closed read ${n} is not waiting`);
+        resolve(rows);
+      }),
+  };
+}
+
+type ListState = "open" | "closed";
+
+/** Per state, answers that state's first reads with `immediate` in order and
+ *  holds each later read until `answer(state, n, rows)` runs (`n` counts that
+ *  state's reads from 0). */
+function deferReads(immediate: Partial<Record<ListState, IssueInfo[][]>>) {
+  const waiting: Record<ListState, ((rows: IssueInfo[]) => void)[]> = {
+    open: [],
+    closed: [],
+  };
+  const calls: Record<ListState, number> = { open: 0, closed: 0 };
+  vi.mocked(forgeIssueListPage).mockImplementation(async (_r, state) => {
+    const s: ListState = state === "closed" ? "closed" : "open";
+    const n = calls[s]++;
+    const now = immediate[s]?.[n];
+    if (now) return { rows: now, capped: false };
+    return new Promise<IssuePage>((resolve) => {
+      waiting[s][n] = (rows) => resolve({ rows, capped: false });
+    });
+  });
+  return {
+    answer: (s: ListState, n: number, rows: IssueInfo[]) =>
+      act(async () => {
+        const resolve = waiting[s][n];
+        if (!resolve) throw new Error(`${s} read ${n} is not waiting`);
+        resolve(rows);
+      }),
+  };
+}
+
+/** Holds the continuation of every `cancelQueries` (the real cancel runs at
+ *  once) until the returned release; counts the held calls. */
+function holdCancels(client: QueryClient) {
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  const cancel = client.cancelQueries.bind(client);
+  const held = { calls: 0 };
+  client.cancelQueries = ((...args: Parameters<typeof cancel>) => {
+    held.calls += 1;
+    return cancel(...args).then(() => gate);
+  }) as typeof client.cancelQueries;
+  const release = () => act(async () => open());
+  return { held, release };
+}
 
 /** The details read answers only when the returned function runs. */
 function deferDetails() {
@@ -222,9 +311,19 @@ describe("the user's Open/Closed pick", () => {
     await screen.findByText("Issue 1");
     await act(async () => undefined);
     const epoch = st().interactionEpoch;
-    const group = screen.getByRole("group", { name: "Issue state" });
-    // The pick writes the store synchronously inside the click.
-    await user.click(within(group).getByRole("button", { name: "Closed" }));
+    // The epoch each tab change landed under: the bump must already be there.
+    const seen: number[] = [];
+    const unsubscribe = useUiStore.subscribe((s, prev) => {
+      if (s.listFilters.issueState !== prev.listFilters.issueState)
+        seen.push(s.interactionEpoch);
+    });
+    try {
+      // The pick writes the store synchronously inside the click.
+      await pick(user, "Closed");
+    } finally {
+      unsubscribe();
+    }
+    expect(seen).toEqual([epoch + 1]);
     expect(st().interactionEpoch).toBe(epoch + 1);
     expect(st().pendingIssueAlign).toBe(false);
     expect(st().listFilters.issueState).toBe("closed");
@@ -234,7 +333,7 @@ describe("the user's Open/Closed pick", () => {
 describe("an issue opened from outside the list", () => {
   const SEVEN = { kind: "remote", id: "7" } as const;
 
-  it("settles only on a details read issued after the arm", async () => {
+  it("a cached answer never settles while its read is in flight", async () => {
     const details = deferDetails();
     st().setIssueListState(REPO, "closed");
     // A cached answer minted before the arm, contradicting the forge.
@@ -282,15 +381,17 @@ describe("an issue opened from outside the list", () => {
     expect(armed()).toBe(true);
   });
 
-  it.each(["abc", "0", "-3", "7.5"])(
-    "reads nothing for the id %s",
+  // " 7" is an id the detail view still reads as issue 7.
+  it.each(["abc", "0", "-3", "7.5", " 7", "9".repeat(400)])(
+    "reads nothing for the id %s and retires the align",
     async (id) => {
       renderPanel();
       await screen.findByText("Issue 1");
       act(() => st().selectIssueWithAlign({ kind: "remote", id }));
+      await waitFor(() => expect(armed()).toBe(false));
       await ticks();
       expect(forgeIssueView).not.toHaveBeenCalled();
-      expect(armed()).toBe(true);
+      expect(st().listFilters.issueState).toBe("open");
     },
   );
 
@@ -311,20 +412,23 @@ describe("an issue opened from outside the list", () => {
     expect(pressed("Closed")).toBe("true");
   });
 
-  it("moves the tab but scrolls nowhere when the search filters the row out", async () => {
+  it("moves the tab but scrolls nowhere when the search filters the row out, and stays put once the search is cleared", async () => {
     const scrolled = recordScrolls();
     answerDetails("CLOSED");
-    vi.mocked(forgeIssueListPage).mockImplementation(async (_r, state) => ({
-      rows: state === "closed" ? [row(7, "CLOSED")] : [],
-      capped: false,
-    }));
+    const closed = deferClosedReads([]);
     st().setListFilter(REPO, "issueSearch", "no such issue");
     renderPanel();
     await ticks();
     act(() => st().selectIssueWithAlign(SEVEN));
     await waitFor(() => expect(armed()).toBe(false));
     expect(st().listFilters.issueState).toBe("closed");
-    await waitFor(() => expect(closedListCalls()).toBeGreaterThan(0));
+    await waitFor(() => expect(closedListCalls()).toBe(1));
+    await ticks();
+    await closed.answer(0, [row(7, "CLOSED")]);
+    await ticks();
+    expect(scrolled).not.toContain("remote:7");
+    act(() => st().setListFilter(REPO, "issueSearch", ""));
+    await screen.findByText("Issue 7");
     await ticks();
     expect(scrolled).not.toContain("remote:7");
   });
@@ -429,6 +533,36 @@ describe("an issue opened from outside the list", () => {
     }
   });
 
+  it("an align the store refuses at the settle re-reads nothing though the page lacks the issue", async () => {
+    const scrolled = recordScrolls();
+    const settle = st().settleIssueAlign;
+    const refused = vi.fn(() => ({ acted: false, moved: false }));
+    try {
+      const details = deferDetails();
+      // The details answer CLOSED, so an acted settle would move to Closed,
+      // mark the Open page stale and re-read the Closed page.
+      const client = renderPanel();
+      await screen.findByText("Issue 1");
+      act(() => st().selectIssueWithAlign(SEVEN));
+      await waitFor(() => expect(forgeIssueView).toHaveBeenCalledTimes(1));
+      act(() => useUiStore.setState({ settleIssueAlign: refused }));
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      await details.answer("CLOSED");
+      await waitFor(() =>
+        expect(refused).toHaveBeenCalledWith(
+          { repoPath: REPO, issue: SEVEN },
+          { tab: "closed" },
+        ),
+      );
+      await ticks();
+      expect(invalidate).not.toHaveBeenCalled();
+      expect(st().listFilters.issueState).toBe("open");
+      expect(scrolled).not.toContain("remote:7");
+    } finally {
+      useUiStore.setState({ settleIssueAlign: settle });
+    }
+  });
+
   it("a local issue moves the tab by its record's status", async () => {
     const scrolled = recordScrolls();
     vi.mocked(listLocalIssues).mockResolvedValue([localIssue("L1", "closed")]);
@@ -464,7 +598,10 @@ describe("an issue opened from outside the list", () => {
     answerDetails("CLOSED");
     let closedCalls = 0;
     vi.mocked(forgeIssueListPage).mockImplementation(async (_r, state) => {
-      if (state !== "closed") return { rows: [], capped: false };
+      // The departing Open page holds #7 already filed as closed, so the row
+      // test reads it as held and only the move requests the re-read.
+      if (state !== "closed")
+        return { rows: [row(7, "CLOSED")], capped: false };
       closedCalls++;
       return {
         rows: closedCalls === 1 ? [] : [row(7, "CLOSED")],
@@ -476,12 +613,7 @@ describe("an issue opened from outside the list", () => {
     renderPanel();
     await waitFor(() => expect(closedListCalls()).toBe(1));
     await ticks();
-    await user.click(
-      within(screen.getByRole("group", { name: "Issue state" })).getByRole(
-        "button",
-        { name: "Open" },
-      ),
-    );
+    await pick(user, "Open");
     await ticks();
     act(() => st().selectIssueWithAlign(SEVEN));
     await waitFor(() => expect(st().listFilters.issueState).toBe("closed"));
@@ -490,9 +622,9 @@ describe("an issue opened from outside the list", () => {
   });
 
   /** The `closed` page loads once without #7, then a refetch of it fails, so
-   *  the entry holds data with `status: "error"`; the list is left on Open.
-   *  Every later `closed` read waits on the returned `reread`. */
-  async function erroredClosedPageWithData() {
+   *  the entry holds data with `status: "error"`; the list is left on Open
+   *  unless `stay`. Every later `closed` read waits on the returned `reread`. */
+  async function erroredClosedPageWithData(stay = false) {
     let closedCalls = 0;
     let answer!: (rows: IssueInfo[]) => void;
     let fail!: (e: unknown) => void;
@@ -517,12 +649,13 @@ describe("an issue opened from outside the list", () => {
     await act(async () => {
       await client.refetchQueries({ queryKey: closedKey });
     });
-    await user.click(
-      within(screen.getByRole("group", { name: "Issue state" })).getByRole(
-        "button",
-        { name: "Open" },
-      ),
-    );
+    if (!stay)
+      await user.click(
+        within(screen.getByRole("group", { name: "Issue state" })).getByRole(
+          "button",
+          { name: "Open" },
+        ),
+      );
     await ticks();
     const entries = client.getQueryCache().findAll({ queryKey: closedKey });
     expect(entries).toHaveLength(1);
@@ -578,8 +711,75 @@ describe("an issue opened from outside the list", () => {
     expect(scrolled).not.toContain("remote:7");
   });
 
-  it("a settle that keeps the tab re-reads nothing", async () => {
+  it("an errored page at rest does not retire the scroll before the re-read starts", async () => {
+    const scrolled = recordScrolls();
     answerDetails("CLOSED");
+    // Kept on Closed, so no tab move remounts the read: the errored page
+    // stays at rest while the cancel is held.
+    const { client, reread } = await erroredClosedPageWithData(true);
+    const { held, release } = holdCancels(client);
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(armed()).toBe(false));
+    await ticks();
+    expect(held.calls).toBeGreaterThan(0);
+    expect(closedListCalls()).toBe(2);
+    expect(scrolled).not.toContain("remote:7");
+    await release();
+    await waitFor(() => expect(closedListCalls()).toBe(3));
+    await ticks();
+    await reread.answer([row(7, "CLOSED")]);
+    await waitFor(() => expect(scrolled).toContain("remote:7"));
+  });
+
+  it("a settle that re-reads leaves the page the issue left stale", async () => {
+    recordScrolls();
+    answerDetails("CLOSED");
+    vi.mocked(forgeIssueListPage).mockImplementation(async (_r, state) => ({
+      rows: [row(7, state === "closed" ? "CLOSED" : "OPEN")],
+      capped: false,
+    }));
+    const user = userEvent.setup();
+    const client = renderPanel();
+    await screen.findByText("Issue 7");
+    await ticks();
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(st().listFilters.issueState).toBe("closed"));
+    await waitFor(() => expect(closedListCalls()).toBeGreaterThan(0));
+    await ticks();
+    // The Open page is younger than its stale time and still lists #7 as open.
+    expect(openPageInvalidated(client)).toEqual([true]);
+    const before = openListCalls();
+    await pick(user, "Open");
+    await waitFor(() => expect(openListCalls()).toBe(before + 1));
+  });
+
+  it("a read of the departing page that answers after the settle leaves that page stale", async () => {
+    recordScrolls();
+    answerDetails("CLOSED");
+    const reads = deferReads({ closed: [[row(7, "CLOSED")]] });
+    const user = userEvent.setup();
+    const client = renderPanel();
+    await waitFor(() => expect(openListCalls()).toBe(1));
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(st().listFilters.issueState).toBe("closed"));
+    await screen.findByText("Issue 7");
+    await ticks();
+    // The Open read was in flight at the settle; its answer lists #7 as open.
+    await reads.answer("open", 0, [row(7, "OPEN")]);
+    await ticks();
+    expect(openPageInvalidated(client)).toEqual([true]);
+    const before = openListCalls();
+    await pick(user, "Open");
+    await waitFor(() => expect(openListCalls()).toBe(before + 1));
+  });
+
+  it("a settle that keeps the tab re-reads nothing while the page lists the issue", async () => {
+    const scrolled = recordScrolls();
+    answerDetails("CLOSED");
+    vi.mocked(forgeIssueListPage).mockImplementation(async (_r, state) => ({
+      rows: state === "closed" ? [row(7, "CLOSED")] : [],
+      capped: false,
+    }));
     st().setIssueListState(REPO, "closed");
     renderPanel();
     await waitFor(() => expect(closedListCalls()).toBe(1));
@@ -588,5 +788,281 @@ describe("an issue opened from outside the list", () => {
     await waitFor(() => expect(armed()).toBe(false));
     await ticks();
     expect(closedListCalls()).toBe(1);
+    expect(scrolled).toContain("remote:7");
+  });
+
+  it("a settle that keeps the tab re-reads the page once when it lacks the issue, and the scroll waits for that read", async () => {
+    const scrolled = recordScrolls();
+    answerDetails("CLOSED");
+    const closed = deferClosedReads([], [[row(1, "CLOSED")]]);
+    st().setIssueListState(REPO, "closed");
+    const client = renderPanel();
+    await screen.findByText("Issue 1");
+    await ticks();
+    const { held, release } = holdCancels(client);
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(armed()).toBe(false));
+    await ticks();
+    expect(held.calls).toBeGreaterThan(0);
+    expect(closedListCalls()).toBe(1);
+    expect(scrolled).not.toContain("remote:7");
+    await release();
+    await waitFor(() => expect(closedListCalls()).toBe(2));
+    await ticks();
+    await closed.answer(1, [row(1, "CLOSED"), row(7, "CLOSED")]);
+    await waitFor(() => expect(scrolled).toContain("remote:7"));
+    await ticks();
+    expect(closedListCalls()).toBe(2);
+  });
+
+  it("a settle that keeps the tab re-reads the page once when it lacks the issue, and retires the scroll when that read comes back without it", async () => {
+    const scrolled = recordScrolls();
+    answerDetails("CLOSED");
+    const closed = deferClosedReads([], [[row(1, "CLOSED")]]);
+    st().setIssueListState(REPO, "closed");
+    const client = renderPanel();
+    await screen.findByText("Issue 1");
+    await ticks();
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(closedListCalls()).toBe(2));
+    await ticks();
+    await closed.answer(1, [row(1, "CLOSED")]);
+    await ticks();
+    // A row that lands on a later read is no longer owed a scroll.
+    vi.mocked(forgeIssueListPage).mockImplementation(async (_r, state) => ({
+      rows: state === "closed" ? [row(1, "CLOSED"), row(7, "CLOSED")] : [],
+      capped: false,
+    }));
+    await act(async () => {
+      await client.refetchQueries({
+        queryKey: [...repoKeys.issueList(REPO), "origin", "closed"],
+      });
+    });
+    await screen.findByText("Issue 7");
+    await ticks();
+    expect(scrolled).not.toContain("remote:7");
+  });
+
+  it("a first landing read in flight at the settle is not the read that answers", async () => {
+    const scrolled = recordScrolls();
+    answerDetails("CLOSED");
+    const closed = deferClosedReads([]);
+    const user = userEvent.setup();
+    st().setIssueListState(REPO, "closed");
+    renderPanel();
+    await waitFor(() => expect(closedListCalls()).toBe(1));
+    await pick(user, "Open");
+    await ticks();
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(st().listFilters.issueState).toBe("closed"));
+    await waitFor(() => expect(closedListCalls()).toBe(2));
+    await ticks();
+    await closed.answer(0, []);
+    await ticks();
+    expect(scrolled).not.toContain("remote:7");
+    await closed.answer(1, [row(7, "CLOSED")]);
+    await waitFor(() => expect(scrolled).toContain("remote:7"));
+  });
+
+  it("a placeholder page never counts as holding the issue", async () => {
+    const scrolled = recordScrolls();
+    answerDetails("CLOSED");
+    // The Open page holds #7 already filed as closed, so only the placeholder
+    // term keeps it from reading as held on the Closed tab.
+    const closed = deferClosedReads([row(7, "CLOSED")]);
+    const user = userEvent.setup();
+    renderPanel();
+    await waitFor(() => expect(forgeIssueListPage).toHaveBeenCalledTimes(1));
+    await ticks();
+    await pick(user, "Closed");
+    await waitFor(() => expect(closedListCalls()).toBe(1));
+    await ticks();
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(armed()).toBe(false));
+    expect(st().listFilters.issueState).toBe("closed");
+    await waitFor(() => expect(closedListCalls()).toBe(2));
+    await ticks();
+    expect(scrolled).toEqual([]);
+    await closed.answer(1, [row(7, "CLOSED")]);
+    await waitFor(() => expect(scrolled).toContain("remote:7"));
+  });
+
+  it("the user's own tab pick drops a scroll still owed to a re-read", async () => {
+    const scrolled = recordScrolls();
+    answerDetails("CLOSED");
+    const reads = deferReads({ open: [[]], closed: [[row(1, "CLOSED")]] });
+    const user = userEvent.setup();
+    renderPanel();
+    await waitFor(() => expect(openListCalls()).toBe(1));
+    await ticks();
+    await pick(user, "Closed");
+    await screen.findByText("Issue 1");
+    await ticks();
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(closedListCalls()).toBe(2));
+    await ticks();
+    // The settle marked the Open page stale, so the press reads it again; that
+    // read stays held, so no answer on Open can retire the scroll.
+    await pick(user, "Open");
+    await waitFor(() => expect(openListCalls()).toBe(2));
+    await ticks();
+    await pick(user, "Closed");
+    await ticks();
+    await reads.answer("closed", 1, [row(1, "CLOSED"), row(7, "CLOSED")]);
+    await screen.findByText("Issue 7");
+    await ticks();
+    expect(scrolled).not.toContain("remote:7");
+  });
+
+  it("a row the page holds under another tab's state is re-read", async () => {
+    const scrolled = recordScrolls();
+    answerDetails("CLOSED");
+    // #7 is in the Closed page but files on Open, so the list hides it.
+    const closed = deferClosedReads([], [[row(1, "CLOSED"), row(7, "OPEN")]]);
+    st().setIssueListState(REPO, "closed");
+    renderPanel();
+    await screen.findByText("Issue 1");
+    await ticks();
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(closedListCalls()).toBe(2));
+    await ticks();
+    await closed.answer(1, [row(1, "CLOSED"), row(7, "CLOSED")]);
+    await waitFor(() => expect(scrolled).toContain("remote:7"));
+  });
+
+  const closedKey = () => [...repoKeys.issueList(REPO), "origin", "closed"];
+  /** Whether each cached Open page is marked stale. */
+  const openPageInvalidated = (client: QueryClient) =>
+    client
+      .getQueryCache()
+      .findAll({ queryKey: [...repoKeys.issueList(REPO), "origin", "open"] })
+      .map((q) => q.state.isInvalidated);
+  /** A manual write to the Closed page, as a close or reopen re-file makes:
+   *  it re-dates the page and leaves the read's fetch status alone. Waits a
+   *  few milliseconds first, so the write is dated after the settle's stamp. */
+  async function writeClosedPage(client: QueryClient) {
+    await act(() => new Promise((r) => setTimeout(r, 5)));
+    act(() => {
+      client.setQueriesData<IssuePage>({ queryKey: closedKey() }, (page) =>
+        page ? { ...page } : undefined,
+      );
+    });
+    await ticks();
+  }
+
+  it("a cache write during the re-read does not retire the scroll", async () => {
+    const scrolled = recordScrolls();
+    answerDetails("CLOSED");
+    const closed = deferClosedReads([], [[row(1, "CLOSED")]]);
+    st().setIssueListState(REPO, "closed");
+    const client = renderPanel();
+    await screen.findByText("Issue 1");
+    await ticks();
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(closedListCalls()).toBe(2));
+    await ticks();
+    await writeClosedPage(client);
+    expect(scrolled).not.toContain("remote:7");
+    await closed.answer(1, [row(1, "CLOSED"), row(7, "CLOSED")]);
+    await waitFor(() => expect(scrolled).toContain("remote:7"));
+  });
+
+  it("a cache write while the re-read is parked does not retire the scroll", async () => {
+    const scrolled = recordScrolls();
+    answerDetails("CLOSED");
+    const closed = deferClosedReads([], [[row(1, "CLOSED")]]);
+    st().setIssueListState(REPO, "closed");
+    const client = renderPanel();
+    await screen.findByText("Issue 1");
+    await ticks();
+    const { release } = holdCancels(client);
+    try {
+      act(() => st().selectIssueWithAlign(SEVEN));
+      await waitFor(() => expect(armed()).toBe(false));
+      await ticks();
+      // Offline before the re-read starts, so it parks instead of fetching.
+      act(() => onlineManager.setOnline(false));
+      await release();
+      await ticks();
+      expect(closedListCalls()).toBe(1);
+      expect(
+        client
+          .getQueryCache()
+          .findAll({ queryKey: closedKey() })
+          .map((q) => q.state.fetchStatus),
+      ).toEqual(["paused"]);
+      await writeClosedPage(client);
+      expect(scrolled).not.toContain("remote:7");
+      act(() => onlineManager.setOnline(true));
+      await waitFor(() => expect(closedListCalls()).toBe(2));
+      await ticks();
+      await closed.answer(1, [row(1, "CLOSED"), row(7, "CLOSED")]);
+      await waitFor(() => expect(scrolled).toContain("remote:7"));
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it("a settle over a page being refreshed waits for that refresh", async () => {
+    const scrolled = recordScrolls();
+    answerDetails("CLOSED");
+    // #7 is in the page under a title the search hides, so it is not drawn.
+    const closed = deferClosedReads([], [[row(1, "CLOSED"), row(7, "CLOSED")]]);
+    st().setListFilter(REPO, "issueSearch", "fresh");
+    st().setIssueListState(REPO, "closed");
+    const client = renderPanel();
+    await waitFor(() => expect(closedListCalls()).toBe(1));
+    await ticks();
+    act(() => {
+      void client.refetchQueries({ queryKey: closedKey() });
+    });
+    await waitFor(() => expect(closedListCalls()).toBe(2));
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(armed()).toBe(false));
+    await ticks();
+    expect(closedListCalls()).toBe(2);
+    expect(scrolled).not.toContain("remote:7");
+    await closed.answer(1, [
+      row(1, "CLOSED"),
+      { ...row(7, "CLOSED"), title: "Issue 7 fresh" },
+    ]);
+    await waitFor(() => expect(scrolled).toContain("remote:7"));
+  });
+
+  it("a row the page holds and a search hides needs no re-read", async () => {
+    answerDetails("CLOSED");
+    vi.mocked(forgeIssueListPage).mockImplementation(async (_r, state) => ({
+      rows: state === "closed" ? [row(1, "CLOSED"), row(7, "CLOSED")] : [],
+      capped: false,
+    }));
+    st().setListFilter(REPO, "issueSearch", "Issue 1");
+    st().setIssueListState(REPO, "closed");
+    renderPanel();
+    await screen.findByText("Issue 1");
+    await ticks();
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(armed()).toBe(false));
+    await ticks();
+    expect(closedListCalls()).toBe(1);
+  });
+
+  it("a press on the active tab also drops a scroll still owed", async () => {
+    const scrolled = recordScrolls();
+    answerDetails("CLOSED");
+    const closed = deferClosedReads([], [[row(1, "CLOSED")]]);
+    const user = userEvent.setup();
+    st().setIssueListState(REPO, "closed");
+    renderPanel();
+    await screen.findByText("Issue 1");
+    await ticks();
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(closedListCalls()).toBe(2));
+    await ticks();
+    await pick(user, "Closed");
+    await ticks();
+    await closed.answer(1, [row(1, "CLOSED"), row(7, "CLOSED")]);
+    await screen.findByText("Issue 7");
+    await ticks();
+    expect(scrolled).not.toContain("remote:7");
   });
 });

@@ -1889,16 +1889,21 @@ describe("PullRequestsPanel align of a GitLab MR mid-merge", () => {
     }
   });
 
-  it("refreshes nothing when the probe agrees with the details on the tab it sits on", async () => {
+  it("refreshes nothing when the probe agrees with the details and the page lists the row", async () => {
     const answer = deferred<GitLabMrMergeState>();
     answers[7] = [answer.promise];
-    renderArmed(7, { arm: false });
+    const client = renderArmed(7, { arm: false });
+    vi.mocked(forgePrListPage).mockImplementation(async (_repo, state) =>
+      state === "unmerged" ? closedPage("Closed row seven", 7) : EMPTY_PAGE,
+    );
+    const scrolled = recordScrolls();
     const user = userEvent.setup();
     await until(() => listCalls("open") === 1, "the Open page");
     // The landing tab's page is cached and fresh before the align arms.
     await pickTab(user, "Closed");
     await until(() => listCalls("unmerged") === 1, "the Closed page");
     await ticks();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
     await arm(7);
     await until(() => probeCalls(7) === 1, "the merge-state read");
     await ticks();
@@ -1913,6 +1918,159 @@ describe("PullRequestsPanel align of a GitLab MR mid-merge", () => {
     expect(vi.mocked(forgePrView).mock.calls.length).toBe(detailsBefore);
     expect(listCalls("unmerged")).toBe(1);
     expect(listCalls("open")).toBe(openListBefore);
+    expect(scrollsTo(scrolled, "remote:7")).toBe(1);
+    // Not even a stale mark: no list or review-state entry is invalidated.
+    expect(invalidate).not.toHaveBeenCalled();
+  });
+
+  it("re-reads the landing page once when the probe agrees with the details and the page lacks the row; the scroll waits for that read", async () => {
+    const answer = deferred<GitLabMrMergeState>();
+    answers[7] = [answer.promise];
+    const client = renderArmed(7, { arm: false });
+    const reread = deferred<PrListPage>();
+    listReads({ unmerged: [Promise.resolve(EMPTY_PAGE), reread.promise] });
+    const scrolled = recordScrolls();
+    const user = userEvent.setup();
+    await until(() => listCalls("open") === 1, "the Open page");
+    await pickTab(user, "Closed");
+    await until(() => listCalls("unmerged") === 1, "the Closed page");
+    await ticks();
+    await arm(7);
+    await until(() => probeCalls(7) === 1, "the merge-state read");
+    await ticks();
+    const { held, release } = holdCancels(client);
+    const detailsBefore = vi.mocked(forgePrView).mock.calls.length;
+    await act(async () => {
+      answer.resolve(mergeState({ locked: false, state: "CLOSED" }));
+    });
+    await until(() => !armed(), "the align to settle");
+    await ticks();
+    expect(held.calls).toBeGreaterThan(0);
+    expect(pressedTab()).toBe("Closed");
+    expect(listCalls("unmerged")).toBe(1);
+    expect(scrolled).toEqual([]);
+    await release();
+    await until(() => listCalls("unmerged") === 2, "the landing re-read");
+    await ticks();
+    expect(scrolled).toEqual([]);
+    await act(async () => {
+      reread.resolve(closedPage("Closed row seven", 7));
+    });
+    await until(() => scrolled.includes("remote:7"), "the row's scroll");
+    await ticks();
+    expect(scrollsTo(scrolled, "remote:7")).toBe(1);
+    expect(listCalls("unmerged")).toBe(2);
+    expect(vi.mocked(forgePrView).mock.calls.length).toBe(detailsBefore);
+  });
+
+  it("re-reads the landing page when the probe outranks the details though the page lists the row", async () => {
+    answers[7] = [LOCKED, { locked: false, state: "MERGED" }];
+    renderArmed(7, { arm: false });
+    listReads({
+      merged: [
+        Promise.resolve(mergedPage("Merged row seven", 7)),
+        Promise.resolve(mergedPage("Merged row seven", 7)),
+      ],
+    });
+    recordScrolls();
+    const user = userEvent.setup();
+    await until(() => listCalls("open") === 1, "the Open page");
+    await pickTab(user, "Merged");
+    await until(rowSevenDrawn, "row 7 drawn");
+    await ticks();
+    await arm(7);
+    await until(() => probeCalls(7) === 1, "the first merge-state read");
+    await ticks();
+    const detailsBefore = vi.mocked(forgePrView).mock.calls.length;
+    const mergedListBefore = listCalls("merged");
+    await poll();
+    await until(() => !armed(), "the align to settle");
+    expect(pressedTab()).toBe("Merged");
+    await until(
+      () => listCalls("merged") > mergedListBefore,
+      "the landing page's re-read",
+    );
+    await until(
+      () => vi.mocked(forgePrView).mock.calls.length > detailsBefore,
+      "the details re-read",
+    );
+    await ticks();
+    expect(listCalls("merged")).toBe(mergedListBefore + 1);
+    expect(vi.mocked(forgePrView).mock.calls.length).toBe(detailsBefore + 1);
+  });
+
+  it("re-reads the landing page when the tab moves though the page it left lists the row", async () => {
+    renderArmed(7, { arm: false, detailsState: "MERGED" });
+    // The Open page still holds row 7, already filed as merged (hidden there),
+    // so only the tab move asks for the re-read.
+    listReads({
+      open: [Promise.resolve(mergedPage("Open row seven", 7))],
+      merged: [
+        Promise.resolve(EMPTY_PAGE),
+        Promise.resolve(mergedPage("Merged row seven", 7)),
+      ],
+    });
+    recordScrolls();
+    const user = userEvent.setup();
+    await until(() => listCalls("open") === 1, "the Open page");
+    await pickTab(user, "Merged");
+    await until(() => listCalls("merged") === 1, "the Merged page");
+    await pickTab(user, "Open");
+    await ticks();
+    const mergedListBefore = listCalls("merged");
+    await arm(7);
+    await until(() => !armed(), "the align to settle");
+    expect(pressedTab()).toBe("Merged");
+    await until(
+      () => listCalls("merged") > mergedListBefore,
+      "the landing page's re-read",
+    );
+    await ticks();
+    expect(listCalls("merged")).toBe(mergedListBefore + 1);
+  });
+
+  it("re-reads the landing page when it holds the row under another tab's state", async () => {
+    answers[7] = [{ locked: false, state: "CLOSED" }];
+    renderArmed(7, { arm: false });
+    const reread = deferred<PrListPage>();
+    listReads({
+      unmerged: [
+        Promise.resolve(mergedPage("Reopened row seven", 7, "OPEN")),
+        reread.promise,
+      ],
+    });
+    const scrolled = recordScrolls();
+    const user = userEvent.setup();
+    await until(() => listCalls("open") === 1, "the Open page");
+    await pickTab(user, "Closed");
+    await until(() => listCalls("unmerged") === 1, "the Closed page");
+    await ticks();
+    await arm(7);
+    await until(() => !armed(), "the align to settle");
+    expect(pressedTab()).toBe("Closed");
+    await until(() => listCalls("unmerged") === 2, "the landing re-read");
+    await ticks();
+    expect(scrolled).toEqual([]);
+    await act(async () => {
+      reread.resolve(closedPage("Closed row seven", 7));
+    });
+    await until(() => scrolled.includes("remote:7"), "the row's scroll");
+    await ticks();
+    expect(scrollsTo(scrolled, "remote:7")).toBe(1);
+  });
+
+  it("retires an align armed on an id no read can be issued for", async () => {
+    renderArmed(7, { arm: false, watch: false });
+    await until(() => listCalls("open") === 1, "the Open page");
+    await act(async () => {
+      useUiStore.getState().selectPrWithAlign({ kind: "remote", id: "0" });
+    });
+    await until(() => !armed(), "the align to retire");
+    await ticks();
+    expect(vi.mocked(forgePrView)).not.toHaveBeenCalled();
+    expect(pressedTab()).toBe("Open");
+    expect(useUiStore.getState().listFilters.prState).toBe("open");
+    expect(probeCalls()).toBe(0);
   });
 
   it("re-reads the landing page when the details alone move the tab", async () => {

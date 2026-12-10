@@ -25,6 +25,8 @@ import { useCollapsedSections } from "@/features/conversations/useCollapsedSecti
 import { useLoadMoreGuard } from "@/features/conversations/useLoadMoreGuard";
 import { useLocalRemoteFilter } from "@/features/conversations/useLocalRemoteFilter";
 import {
+  openAlignNumber,
+  rereadAfterAlign,
   useOpenAlignRead,
   useOwedAlignReveal,
   useOwedAlignScroll,
@@ -269,13 +271,6 @@ export function IssuesPanel({
         return "Connect this repository to GitHub to open an issue.";
     }
   })();
-  // The user's own pick: bump FIRST, as the Pulls panel does, so a settling
-  // continuation can't re-arm the align against the tab just chosen;
-  // `setIssueListState` retires a pending align in the same set.
-  const onUserStateFilter = (s: IssueStateFilter) => {
-    noteUserInteraction();
-    setIssueListState(repoPath, s);
-  };
   const selectedIssue = useUiStore((s) => s.selectedIssue);
   const selectIssue = useUiStore((s) => s.selectIssue);
   const prefetchIssue = usePrefetchIssue(repoPath, lens);
@@ -359,10 +354,26 @@ export function IssuesPanel({
     lens,
     pending: pendingIssueAlign,
   });
+  // The user's own pick: bump FIRST, as the Pulls panel does, so a settling
+  // continuation can't re-arm the align against the tab just chosen;
+  // `setIssueListState` retires a pending align in the same set. Any press here,
+  // the active tab's included, also gives up a scroll still owed: the user has
+  // taken the list over, and another tab's page can predate the re-read the
+  // settle requested.
+  const onUserStateFilter = (s: IssueStateFilter) => {
+    noteUserInteraction();
+    setIssueListState(repoPath, s);
+    owedScroll.drop();
+  };
   // The store settles against the repository and issue this render holds, and the
-  // panel acts only on a settle the store took. A moved remote settle re-reads the
-  // landing tab's pages once: one younger than its stale time can predate the
-  // issue's state change and lack its row.
+  // panel acts only on a settle the store took. A remote settle re-reads the
+  // landing tab's page once when the tab moved (a page younger than its stale
+  // time can predate the issue's state change) or when the loaded page lacks the
+  // row under the landing state. The loaded page, not the drawn rows: a row the
+  // client's own picks hide is still in it, and a placeholder or pending page
+  // holds none of this tab's rows. A settle that re-reads also marks the lens's
+  // other pages stale without reading them: the page the issue left can still
+  // list it under its old state.
   const settleAlign = useEffectEvent((target: IssueStateFilter) => {
     if (!selectedIssue) return;
     const result = settleIssueAlign(
@@ -370,15 +381,26 @@ export function IssuesPanel({
       { tab: target },
     );
     if (!result.acted) return;
-    if (result.moved && selectedIssue.kind === "remote")
-      void queryClient
-        .invalidateQueries({
-          queryKey: [...repoKeys.issueList(repoPath), lens, target],
-        })
-        .catch(() => {
-          // Best-effort, as in `refreshIssueList`.
-        });
     owedScroll.owe(`${selectedIssue.kind}:${selectedIssue.id}`);
+    const pageHoldsRow =
+      alignRemoteNumber !== null &&
+      !issueList.isPlaceholderData &&
+      (issueRows?.some(
+        (i) =>
+          i.number === alignRemoteNumber && remoteStateMatches(i.state, target),
+      ) ??
+        false);
+    if (selectedIssue.kind === "remote" && (result.moved || !pageHoldsRow)) {
+      owedScroll.awaitReread();
+      rereadAfterAlign(
+        queryClient,
+        { queryKey: [...repoKeys.issueList(repoPath), lens] },
+        "none",
+      );
+      rereadAfterAlign(queryClient, {
+        queryKey: [...repoKeys.issueList(repoPath), lens, target],
+      });
+    }
   });
   /** Retires the align without moving the tab, under the same checks as a settle. */
   const disarmAlign = useEffectEvent(() => {
@@ -419,6 +441,15 @@ export function IssuesPanel({
   // than stay armed with nothing to settle it.
   useEffect(() => {
     if (pendingIssueAlign && selectedIssue?.kind === "jira") disarmAlign();
+  }, [pendingIssueAlign, selectedIssue]);
+  // Nor can a remote id no read is issued for, so that align retires at once too.
+  useEffect(() => {
+    if (
+      pendingIssueAlign &&
+      selectedIssue?.kind === "remote" &&
+      openAlignNumber(selectedIssue.id) === null
+    )
+      disarmAlign();
   }, [pendingIssueAlign, selectedIssue]);
 
   useHotkeyAction("focus-filter", () => filterRef.current?.focus());
@@ -551,9 +582,12 @@ export function IssuesPanel({
 
   // The owed row is drawn once `navTargets` holds it (filtered out, collapsed or
   // past the loaded page, it never is); a remote row counts only off a
-  // placeholder page, which is the previous tab's. A re-read in flight or parked
-  // hasn't settled on either arm: an entry errored with data keeps `isError`
-  // through its next fetch.
+  // placeholder page, which holds another query's rows (another tab's, filter's
+  // or page size's). The list settles only at rest: a cache write (a close or
+  // reopen re-filing a row) re-dates the page while a read is in flight or
+  // parked. When the settle requested a re-read, the page or error must also be
+  // dated after the request, which covers the gap before that read starts, the
+  // list still at rest on the old page.
   const selectedRowKey = selectedIssue
     ? `${selectedIssue.kind}:${selectedIssue.id}`
     : null;
@@ -565,8 +599,11 @@ export function IssuesPanel({
     selectedIssue?.kind !== "remote" ||
     (!issueList.isFetching &&
       !issueList.isPaused &&
-      (issueList.isError ||
-        (issueList.isSuccess && !issueList.isPlaceholderData)));
+      ((issueList.isError &&
+        owedScroll.answeredSince(issueList.errorUpdatedAt)) ||
+        (issueList.isSuccess &&
+          !issueList.isPlaceholderData &&
+          owedScroll.answeredSince(issueList.dataUpdatedAt))));
   const panelRef = useRef<HTMLDivElement>(null);
   useOwedAlignReveal(owedScroll, {
     root: panelRef,

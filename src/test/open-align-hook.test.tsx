@@ -2,6 +2,7 @@ import {
   onlineManager,
   QueryClient,
   QueryClientProvider,
+  QueryObserver,
   queryOptions,
 } from "@tanstack/react-query";
 import {
@@ -16,6 +17,8 @@ import {
 import { type ReactNode, useLayoutEffect, useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  openAlignNumber,
+  rereadAfterAlign,
   useOpenAlignRead,
   useOwedAlignReveal,
   useOwedAlignScroll,
@@ -129,6 +132,35 @@ describe("useOpenAlignRead", () => {
     expect(result.current.answered).toBe(false);
   });
 
+  it("never answers for a number it is not reading", async () => {
+    // A closed gate observes the sentinel number 0; a cached entry there is
+    // a success at rest.
+    const { result } = renderRead({ pending: false }, (client) =>
+      client.setQueryData(thingKey(0), { state: "CLOSED" }),
+    );
+    await ticks();
+    expect(result.current.number).toBeNull();
+    expect(forgeRead).not.toHaveBeenCalled();
+    expect(result.current.answered).toBe(false);
+  });
+
+  it("a cancelled first read leaves the previous number's placeholder unanswered", async () => {
+    forgeRead.mockImplementation(async () => ({ state: "CLOSED" }));
+    const { result, rerender, client } = renderRead();
+    await ticks();
+    expect(result.current.answered).toBe(true);
+    forgeRead.mockImplementation(() => new Promise(() => undefined));
+    rerender({ ...ARMED, selected: { kind: "remote", id: "8" } });
+    await ticks();
+    await act(() =>
+      client.cancelQueries({ queryKey: thingKey(8), exact: true }),
+    );
+    await ticks();
+    expect(result.current.number).toBe(8);
+    expect(result.current.state).toBe("CLOSED");
+    expect(result.current.answered).toBe(false);
+  });
+
   it("reads the armed key once every gate term holds", async () => {
     const { result, client } = renderRead();
     await ticks();
@@ -138,7 +170,7 @@ describe("useOpenAlignRead", () => {
     expect(client.getQueryCache().find({ queryKey: thingKey(7) })).toBeTruthy();
   });
 
-  it("answers only on a read issued after the arm, never while it is in flight", async () => {
+  it("never answers from a cached state while its read is in flight", async () => {
     const read = deferRead();
     // Fresh by the factory's own window, and contradicting the read.
     const { result } = renderRead({}, (c) =>
@@ -224,6 +256,90 @@ describe("useOpenAlignRead", () => {
   });
 });
 
+describe("openAlignNumber", () => {
+  it("reads only decimal digits with no leading zero", () => {
+    expect(openAlignNumber("1")).toBe(1);
+    expect(openAlignNumber([7] as unknown as string)).toBeNull();
+    expect(openAlignNumber("7")).toBe(7);
+    expect(openAlignNumber("70")).toBe(70);
+    expect(openAlignNumber("0x7")).toBeNull();
+    expect(openAlignNumber("1e1")).toBeNull();
+    expect(openAlignNumber(" 7")).toBeNull();
+    for (const id of ["abc", "0", "-3", "7.5", "", "07"])
+      expect(openAlignNumber(id)).toBeNull();
+    expect(openAlignNumber("9007199254740991")).toBe(Number.MAX_SAFE_INTEGER);
+    expect(openAlignNumber("9007199254740993")).toBeNull();
+    expect(openAlignNumber("9".repeat(400))).toBeNull();
+  });
+});
+
+describe("rereadAfterAlign", () => {
+  /** Plain macrotask turns: no React tree is mounted here. */
+  const flush = async (n = 6) => {
+    for (let i = 0; i < n; i++) await new Promise((r) => setTimeout(r, 0));
+  };
+  /** Each `forgeRead` call answers when the test resolves its index. */
+  function deferEach() {
+    const answers: ((d: Data) => void)[] = [];
+    forgeRead.mockImplementation(
+      () => new Promise<Data>((resolve) => answers.push(resolve)),
+    );
+    return (i: number, state: string) => answers[i]?.({ state });
+  }
+  const newClient = () =>
+    new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+  it("answers a first read in flight from a request started after the call", async () => {
+    const answer = deferEach();
+    const client = newClient();
+    const observer = new QueryObserver(client, thingOptions(R, 7, "origin"));
+    const unsubscribe = observer.subscribe(() => undefined);
+    try {
+      await flush();
+      expect(forgeRead).toHaveBeenCalledTimes(1);
+      rereadAfterAlign(client, { queryKey: thingKey(7) });
+      await flush();
+      expect(forgeRead).toHaveBeenCalledTimes(2);
+      answer(0, "OLD");
+      await flush();
+      expect(client.getQueryData(thingKey(7))).toBeUndefined();
+      answer(1, "NEW");
+      await flush();
+      expect(client.getQueryData(thingKey(7))).toEqual({ state: "NEW" });
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('with "none" leaves an active read alone, marks its answer stale again, and cancels an inactive one', async () => {
+    const answer = deferEach();
+    const client = newClient();
+    const observer = new QueryObserver(client, thingOptions(R, 7, "origin"));
+    const unsubscribe = observer.subscribe(() => undefined);
+    try {
+      await flush();
+      void client.prefetchQuery(thingOptions(R, 8, "origin"));
+      await flush();
+      expect(forgeRead).toHaveBeenCalledTimes(2);
+      rereadAfterAlign(client, { queryKey: ["repo", R, "thing"] }, "none");
+      await flush();
+      expect(forgeRead).toHaveBeenCalledTimes(2);
+      answer(0, "ACTIVE");
+      answer(1, "INACTIVE");
+      await flush();
+      expect(client.getQueryData(thingKey(7))).toEqual({ state: "ACTIVE" });
+      const active = client.getQueryCache().find({ queryKey: thingKey(7) });
+      expect(active?.state.isInvalidated).toBe(true);
+      expect(forgeRead).toHaveBeenCalledTimes(2);
+      const inactive = client.getQueryCache().find({ queryKey: thingKey(8) });
+      expect(inactive?.state.data).toBeUndefined();
+      expect(inactive?.state.isInvalidated).toBe(true);
+    } finally {
+      unsubscribe();
+    }
+  });
+});
+
 /** Records each `[scope, arrival]` pair in a layout effect, as the list does:
  *  a child's layout effects run before its parent's reveal. */
 function ArrivalRecorder({
@@ -249,6 +365,8 @@ type HarnessProps = {
   settled: boolean;
   lens?: RemoteLens;
   pending?: boolean;
+  /** When the list's settled page was written; it settles only past the stamp. */
+  pageAt?: number;
   log: [string, boolean][];
 };
 
@@ -260,6 +378,7 @@ function ScrollHarness({
   settled,
   lens = "origin",
   pending = false,
+  pageAt = 0,
   log,
 }: HarnessProps) {
   const root = useRef<HTMLDivElement>(null);
@@ -268,13 +387,25 @@ function ScrollHarness({
     root,
     selectedRowKey: selected,
     drawn,
-    settled,
+    settled: settled && owed.answeredSince(pageAt),
   });
   return (
     <div ref={root} data-testid={name}>
       <ArrivalRecorder scope={owed.scope} arrival={owed.arrival} log={log} />
       <button type="button" onClick={() => owed.owe("remote:7")}>
         {`Owe ${name}`}
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          owed.owe("remote:7");
+          owed.awaitReread();
+        }}
+      >
+        {`Reread ${name}`}
+      </button>
+      <button type="button" onClick={() => owed.drop()}>
+        {`Drop ${name}`}
       </button>
       {rows.map((row, i) => (
         <div key={i} data-row={row} />
@@ -426,5 +557,72 @@ describe("useOwedAlignScroll and useOwedAlignReveal", () => {
       true,
     );
     expect(logB.some(([, arrival]) => arrival)).toBe(false);
+  });
+
+  const press = (label: "Reread" | "Drop", name = "A") =>
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: `${label} ${name}` }));
+    });
+
+  it("with no re-read requested, any settled page retires an undrawn row", () => {
+    const log: [string, boolean][] = [];
+    const { rerender } = render(<ScrollHarness {...base(log)} />);
+    owe();
+    expect(last(log)?.[1]).toBe(true);
+    rerender(<ScrollHarness {...base(log, { settled: true, pageAt: 5 })} />);
+    expect(last(log)?.[1]).toBe(false);
+  });
+
+  it("a requested re-read refuses pages dated at or before it", () => {
+    const T = 1_000_000;
+    const now = vi.spyOn(Date, "now").mockReturnValue(T);
+    try {
+      const log: [string, boolean][] = [];
+      const { rerender } = render(<ScrollHarness {...base(log)} />);
+      press("Reread");
+      expect(last(log)?.[1]).toBe(true);
+      rerender(
+        <ScrollHarness {...base(log, { settled: true, pageAt: T - 1 })} />,
+      );
+      expect(last(log)?.[1]).toBe(true);
+      rerender(<ScrollHarness {...base(log, { settled: true, pageAt: T })} />);
+      expect(last(log)?.[1]).toBe(true);
+      rerender(
+        <ScrollHarness {...base(log, { settled: true, pageAt: T + 1 })} />,
+      );
+      expect(last(log)?.[1]).toBe(false);
+      expect(scrolled).toEqual([]);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("a later plain owe clears the re-read stamp", () => {
+    const T = 1_000_000;
+    const now = vi.spyOn(Date, "now").mockReturnValue(T);
+    try {
+      const log: [string, boolean][] = [];
+      const { rerender } = render(<ScrollHarness {...base(log)} />);
+      press("Reread");
+      owe();
+      expect(last(log)?.[1]).toBe(true);
+      rerender(
+        <ScrollHarness {...base(log, { settled: true, pageAt: T - 5 })} />,
+      );
+      expect(last(log)?.[1]).toBe(false);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("drop gives the debt up, and a later draw scrolls nothing", () => {
+    const log: [string, boolean][] = [];
+    const { rerender } = render(<ScrollHarness {...base(log)} />);
+    press("Reread");
+    expect(last(log)?.[1]).toBe(true);
+    press("Drop");
+    expect(last(log)?.[1]).toBe(false);
+    rerender(<ScrollHarness {...base(log, { drawn: true })} />);
+    expect(scrolled).toEqual([]);
   });
 });
