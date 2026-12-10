@@ -2841,13 +2841,14 @@ block (`src/test/help-guide-markdown.test.tsx` fails on one).
 - **Class-grep at accept time:** when a review or session finding is accepted,
   grep its class immediately — fix every sibling in the same batch, or record
   the count with a named home. Never leave the Nth instance for a later PR. A
-  grep for a JSX element ends the name with `([[:space:]/>]|$)`, as in
-  `<Button([[:space:]/>]|$)`: the formatter breaks a multi-line tag right
+  grep for a JSX element ends the name with `([[:space:]/><]|$)`, as in
+  `<Button([[:space:]/><]|$)`: the formatter breaks a multi-line tag right
   after its name, so `<Button[ />]` misses it (measured at 9d901b6c with
   `git grep -l -E` under `src`: 101 files against 218), and on a CRLF checkout
   a pattern ending in `$` right after the name matches nothing, because the CR
   sits before the line end, so `[[:space:]]` is what carries the multi-line
-  case (it matches the CR too), and a class like `[^A-Za-z]` also takes a
+  case (it matches the CR too), the `<` takes a generic component such as
+  `<DiffView<AnchorRowData>`, and a class like `[^A-Za-z]` also takes a
   dotted name such as `<form.Subscribe` for `<form>`. Run a known member as
   the control.
 - **Conventions-sync:** a change that builds a reusable primitive adds its line
