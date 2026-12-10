@@ -52,6 +52,7 @@ const NAMESPACE_BANNED = [
 const DIALOG_ADOPTERS = {
   "src/features/conversations/EditTitleBodyDialog.tsx": 1,
   "src/features/discussions/CreateDiscussionDialog.tsx": 1,
+  "src/features/history/RewriteDialogs.tsx": 1,
   "src/features/issues/CreateIssueDialog.tsx": 1,
   "src/features/issues/CreateJiraIssueDialog.tsx": 1,
   "src/features/issues/CreateLocalIssueDialog.tsx": 1,
@@ -60,14 +61,23 @@ const DIALOG_ADOPTERS = {
   "src/features/projects/ProjectStatusStrip.tsx": 1,
   "src/features/pulls/CreateLocalPrDialog.tsx": 1,
   "src/features/pulls/CreatePrDialog.tsx": 1,
+  "src/features/pulls/MergePrDialog.tsx": 1,
+  "src/features/pulls/SubmitReviewDialog.tsx": 1,
+  "src/features/scripts/TaskDialog.tsx": 1,
+  "src/features/settings/CommandsSection.tsx": 1,
   "src/features/tags/CreateReleaseDialog.tsx": 1,
+  "src/features/tags/TagDetailView.tsx": 1,
 };
 
 const DISCARD_ADOPTERS = {
   ...DIALOG_ADOPTERS,
   "src/features/conversations/CommentEditor.tsx": 1,
+  "src/features/discussions/DiscussionView.tsx": 1,
+  "src/features/issues/JiraIssueView.tsx": 1,
   "src/features/pulls/CommitComments.tsx": 1,
+  "src/features/pulls/PrTasksSection.tsx": 2,
   "src/features/pulls/ReviewComposer.tsx": 1,
+  "src/features/pulls/ReviewHistory.tsx": 1,
   "src/features/pulls/ReviewThreads.tsx": 1,
 };
 

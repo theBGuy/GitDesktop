@@ -4,8 +4,15 @@ import {
   CheckCircleIcon,
   DotsThreeIcon,
 } from "@phosphor-icons/react";
-import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
@@ -36,6 +43,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { useDiscardGuard } from "@/components/use-discard-guard";
 import { CommentComposer } from "@/features/conversations/CommentComposer";
 import {
   DegradedListNotice,
@@ -295,6 +303,16 @@ export function DiscussionView({
     EMPTY_REPLY,
     (v) => v.targetId === null && v.body === "",
   );
+  // The reply this view is posting, from the press: the cache's `commenting`
+  // shows it one notification late. Keyed by discussion and comment, since the
+  // view outlives a discussion switch.
+  const [replySending, setReplySending] = useState<{
+    identity: string;
+    targetId: string;
+  } | null>(null);
+  const replySendingRef = useRef<{ identity: string; targetId: string } | null>(
+    null,
+  );
   // A different discussion must never inherit this one's delete confirm — a
   // render-time state adjustment, not an effect.
   const [lastIdentity, setLastIdentity] = useState(discussionIdentity);
@@ -341,6 +359,50 @@ export function DiscussionView({
   // Degraded content is the same arm, so a failed or recovered refresh never
   // moves focus.
   const arm = detailPane === "content-degraded" ? "content" : detailPane;
+  const replyOwnSend =
+    replySending !== null &&
+    replySending.identity === discussionIdentity &&
+    replySending.targetId === reply.value.targetId;
+  const replyShown =
+    arm === "content" &&
+    reply.value.targetId !== null &&
+    (d?.comments.some((c) => c.id === reply.value.targetId) ?? false);
+  // The comment a Reply press on another comment moves the box to, read when
+  // the close lands; every `requestClose` call sets it first.
+  const retargetRef = useRef<string | null>(null);
+  const replyGuard = useDiscardGuard({
+    open: replyShown,
+    isDirty: () => reply.value.body.trim() !== "",
+    prompt: { kind: "comment" },
+    onOpenChange: (next) => {
+      if (next) return;
+      const to = retargetRef.current;
+      retargetRef.current = null;
+      reply.set(to === null ? EMPTY_REPLY : { targetId: to, body: "" });
+    },
+  });
+  // A reply box that closes under focus hands it to its comment's Reply toggle,
+  // which stays mounted. The box records that it held focus in its own ref
+  // cleanup, which runs before its removal.
+  const replyToggles = useRef(new Map<string, HTMLElement>());
+  const replyBoxHeldFocus = useRef(false);
+  const replyBoxRef = useCallback(
+    (node: HTMLDivElement | null) => () => {
+      if (node?.contains(document.activeElement))
+        replyBoxHeldFocus.current = true;
+    },
+    [],
+  );
+  const replyTarget = reply.value.targetId;
+  const lastReplyTarget = useRef(replyTarget);
+  useLayoutEffect(() => {
+    const left = lastReplyTarget.current;
+    lastReplyTarget.current = replyTarget;
+    const held = replyBoxHeldFocus.current;
+    replyBoxHeldFocus.current = false;
+    if (left !== null && held && focusIsLost())
+      replyToggles.current.get(left)?.focus();
+  }, [replyTarget]);
   // An arm swap that unmounts the focused node would drop focus to <body>; land
   // it on the host. Change-only, so a mount never takes focus from elsewhere.
   const focusHost = useRef<HTMLDivElement | null>(null);
@@ -498,6 +560,12 @@ export function DiscussionView({
         return undefined;
     }
   })();
+  // The reply box's own post holds its Cancel and every Reply toggle from the
+  // press, so no close of it can be asked while it posts.
+  const replyPostReason = pendingWriteReason(
+    commenting?.paused ?? false,
+    COMMENT_POST_PENDING_REASON,
+  );
   const upvoteHeld = upvotePending.pending || detailsStale;
   // Ranked like `busyReason`: the switch window outranks the write the viewer
   // started, being the hold they can't have caused themselves.
@@ -585,6 +653,18 @@ export function DiscussionView({
   async function submitReply(commentId: string) {
     if (!d || detailsStale || !reply.value.body.trim()) return;
     const submittedFor = discussionIdentity;
+    // The ref, not the state: a second press in the same tick runs before the
+    // render that would show the token.
+    const inFlight = replySendingRef.current;
+    if (
+      inFlight !== null &&
+      inFlight.identity === submittedFor &&
+      inFlight.targetId === commentId
+    )
+      return;
+    const sending = { identity: submittedFor, targetId: commentId };
+    replySendingRef.current = sending;
+    setReplySending(sending);
     try {
       await addComment.mutateAsync({
         discussionId: d.id,
@@ -594,6 +674,9 @@ export function DiscussionView({
     } catch (e) {
       onError(e);
       return;
+    } finally {
+      if (replySendingRef.current === sending) replySendingRef.current = null;
+      setReplySending((cur) => (cur === sending ? null : cur));
     }
     reply.clearFor(submittedFor);
   }
@@ -1198,16 +1281,27 @@ export function DiscussionView({
                   onClick={() => toggleUpvote(c.id, c.viewerHasUpvoted)}
                 />
                 <DisabledReasonButton
+                  ref={(node: HTMLButtonElement | null) => {
+                    if (node === null) return;
+                    replyToggles.current.set(c.id, node);
+                    return () => {
+                      replyToggles.current.delete(c.id);
+                    };
+                  }}
                   size="xs"
                   variant="ghost"
-                  disabled={busy}
-                  reason={busyReason}
-                  onClick={() =>
-                    reply.set((prev) => ({
-                      targetId: prev.targetId === c.id ? null : c.id,
-                      body: "",
-                    }))
-                  }
+                  disabled={busy || replyOwnSend}
+                  reason={busyReason ?? replyPostReason}
+                  onKeyDown={ignoreHeldEnter}
+                  onClick={() => {
+                    if (!replyShown) {
+                      reply.set({ targetId: c.id, body: "" });
+                      return;
+                    }
+                    retargetRef.current =
+                      reply.value.targetId === c.id ? null : c.id;
+                    replyGuard.requestClose();
+                  }}
                 >
                   Reply
                 </DisabledReasonButton>
@@ -1265,12 +1359,13 @@ export function DiscussionView({
                     />
                   ))}
                   {reply.value.targetId === c.id && (
-                    <div className="space-y-2">
+                    <div ref={replyBoxRef} className="space-y-2">
                       <MarkdownEditor
                         autoFocus
                         aria-label="Write a reply"
                         placeholder="Write a reply…"
                         value={reply.value.body}
+                        readOnly={replyOwnSend}
                         onChange={(v) =>
                           reply.set((prev) => ({ ...prev, body: v }))
                         }
@@ -1306,13 +1401,18 @@ export function DiscussionView({
                         >
                           Reply
                         </DisabledReasonButton>
-                        <Button
+                        <DisabledReasonButton
                           size="xs"
                           variant="ghost"
-                          onClick={() => reply.set(EMPTY_REPLY)}
+                          disabled={replyOwnSend}
+                          reason={replyPostReason}
+                          onClick={() => {
+                            retargetRef.current = null;
+                            replyGuard.requestClose();
+                          }}
                         >
                           Cancel
-                        </Button>
+                        </DisabledReasonButton>
                       </div>
                     </div>
                   )}

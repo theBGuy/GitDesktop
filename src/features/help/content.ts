@@ -2177,28 +2177,38 @@ window's full height and gives the description all its spare height;
 the same button or shortcut shrinks it back, and every dialog opens at its usual size.
 
 Many dialogs and comment boxes ask before discarding text you've typed{{ai}} or
-generated{{/ai}} when you close them: **Discard this draft?** when the dialog creates
-something, **Discard your changes?** for an edit, and **Discard this comment?** for a new
-comment, while **Keep editing** returns with everything in place. The dialogs that create
-an issue, local issue, Jira issue, pull request, merge request, local pull request,
-discussion, project draft item, status update or release, and that edit an issue's, pull
-request's or merge request's title and description (local ones included), a project draft
-item or a status update, ask whether you press {{key:escape}}, click outside, or use the
-close button or **Cancel**. A line comment on a commit's diff (in **History** or a pull
-request's **Commits** tab) and a review comment on a pull request's **Files** tab ask on
-{{key:escape}} or **Cancel**; editing a comment you've posted or a pending review comment,
-and a reply in a review thread, ask on **Cancel**. Text a dialog fills in for you when it
-opens (a plan, a duplicate, the item's current title and description) doesn't count, and
-neither do picks on their own (labels, branches, a category, a status or dates). Closing
-doesn't ask while the dialog's own create is still sending, in the dialogs that create a
-pull request, merge request, local pull request, issue or Jira issue (the Jira issue
-dialog does ask if the repository's Jira link changed while it was sending), or while an
-issue's, pull request's or merge request's **Edit** dialog (not a local one's) is still
-saving; its text is read-only meanwhile. Where closing asks during the dialog's own send,
-the prompt says the send carries on. If a create or save fails after the dialog closed
-without asking, your draft comes back to retry when you next open the dialog you started
-it in within the same repository. That holds in those create dialogs (for a Jira issue,
-while the repository is still linked to the same Jira site and project), when creating a
+generated{{/ai}} when you close them: **Discard this draft?** for something new (an item
+you're creating, or a commit message you've edited before a merge or squash), **Discard
+your changes?** for an edit, **Discard this comment?** for a new comment and **Discard
+this summary?** for a review's summary, while **Keep editing** returns with everything in
+place. The dialogs that create an issue, local issue, Jira issue, pull request, merge
+request, local pull request, discussion, project draft item, status update, release, task
+or slash command, that edit an issue's, pull request's or merge request's title and
+description (local ones included), a project draft item, a status update, a release, a
+task or a slash command, and the **Submit review**, merge and **Squash** dialogs, ask
+whether you press {{key:escape}}, click outside, or use the close button or **Cancel**. A
+line comment on a commit's diff (in **History** or a pull request's **Commits** tab), a
+review comment on a pull request's **Files** tab, a Bitbucket pull request task and a Jira
+worklog edit ask on {{key:escape}} or **Cancel**; editing a comment you've posted or a
+pending review comment, a reply in a review thread or a discussion{{ai}}, and a trim of a
+previous AI review{{/ai}} ask on **Cancel**. Choosing another task's **Edit…** or another
+comment's **Reply** while one holds unsaved text asks too, and after **Discard** it goes
+on to what you chose. Text a dialog fills in for you when it opens (a plan, a duplicate,
+the item's current title and description, a suggested commit message) doesn't count, and
+neither do picks on their own (labels, branches, a category, a status or dates, a review
+verdict, a task's interpreter or scope). Closing doesn't ask while the dialog's own create
+is still sending, in the dialogs that create a pull request, merge request, local pull
+request, issue or Jira issue (the Jira issue dialog does ask if the repository's Jira link
+changed while it was sending), or while an issue's, pull request's or merge request's
+**Edit** dialog (not a local one's) is still saving; its text is read-only meanwhile. The
+merge dialog doesn't ask while its merge runs either: a merge that fails keeps your
+message for the same merge method. A pull request task, a worklog edit, a discussion
+reply{{ai}} and a review trim{{/ai}} hold **Cancel** and {{key:escape}} while their own
+save or post is running. Where closing asks during the dialog's own send, the prompt says
+the send carries on. If a create or save fails after the dialog closed without asking,
+your draft comes back to retry when you next open the dialog you started it in within the
+same repository. That holds in those create dialogs (for a Jira issue, while the
+repository is still linked to the same Jira site and project), when creating a
 local issue, when creating a release for the same tag, and in the same item's **Edit**
 dialog (not a local one's). An open that hands the dialog new content (a duplicate, or
 the draft of a plan, a to-do or a session) shows that content instead. Opening
@@ -2580,12 +2590,14 @@ or **Request changes**. All three always show: one that isn't usable yet stays o
 disabled, and names what it's waiting on — *available once GitDesktop connects to GitLab*
 (or Bitbucket) — so you can see the option exists and what makes it work.
 **Request changes** requires a summary. Submit posts all your pending drafts as one batch
-review (it works with no drafts too, for a plain verdict + summary). To keep a retry from
-posting your comments twice, a submit that fails after posting some of its comments or
-summary (or that may have) makes the next **Submit review** ask before sending again, as
-long as the dialog stays open. **Submit review…** and **Discard pending review** (the
-app's own review flow, not the unfinished GitHub review below) are also available from
-the command palette ({{kbd:command-palette}}).
+review (it works with no drafts too, for a plain verdict + summary). Closing the dialog
+with a summary typed asks **Discard this summary?** first; your pending comments stay in
+the review either way. To keep a retry from posting your comments twice, a submit that
+fails after posting some of its comments or summary (or that may have) makes the next
+**Submit review** ask before sending again, as long as the dialog stays open. **Submit
+review…** and **Discard pending review** (the app's own review flow, not the unfinished
+GitHub review below) are also available from the command palette
+({{kbd:command-palette}}).
 
 The dialog's **Submit**, and the pull request's own **Approve** and **Request changes**
 buttons, wait the same way while an update's new diff loads. Line comments and those

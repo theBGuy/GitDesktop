@@ -18,6 +18,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { LocalPrView } from "@/features/pulls/LocalPrView";
 import { sharedBranchRulesOptions } from "@/lib/branch-rules/queries";
 import {
@@ -1535,6 +1536,32 @@ describe("LocalPrView: the merge dialog", () => {
     expect(within(dialog).getByText("Merge local pull request?")).toBeVisible();
     await settle();
     expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    expect(gitMergeLocalPr).not.toHaveBeenCalled();
+  });
+
+  it("an edited close answered with Discard reopens the same method at rest", async () => {
+    const user = userEvent.setup();
+    records = [makePr({ approved: true })];
+    renderView();
+    render(<ConfirmDialogHost />);
+    const dialog = await openDialog(user);
+    await editTitle(user, dialog, "Edited title");
+    await user.keyboard("{Escape}");
+    const prompt = await screen.findByRole("dialog", {
+      name: "Discard this draft?",
+    });
+    await waitFor(() =>
+      expect(prompt).toContainElement(document.activeElement as HTMLElement),
+    );
+    await user.click(
+      within(prompt).getByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const again = await openDialog(user);
+    expect(
+      within(again).queryByRole("textbox", { name: "Commit title" }),
+    ).toBeNull();
+    expect(within(again).getByText("PR A")).toBeVisible();
     expect(gitMergeLocalPr).not.toHaveBeenCalled();
   });
 

@@ -30,6 +30,11 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
+import {
+  SAVING_DISCARD_BODY,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
@@ -187,6 +192,13 @@ export function TagDetailView({
   // that the clobber has momentarily deleted would flip the gate and drop the latch
   // while the upload is still running.
   const [syncArmed, setSyncArmed] = useState(false);
+  // The session whose save is running, compare-and-cleared when it settles: a
+  // token, since this view swaps tags without remounting.
+  const [editSaving, setEditSaving] = useState<object | null>(null);
+  // The session whose save last failed: it may have landed, so that session's
+  // discard prompt stops promising the release keeps its text.
+  const [editFailed, setEditFailed] = useState<object | null>(null);
+  const editBaseline = useTextBaseline<"title" | "notes">();
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [cleanupTag, setCleanupTag] = useState(false);
   const [createReleaseOpen, setCreateReleaseOpen] = useState(false);
@@ -213,6 +225,8 @@ export function TagDetailView({
     setEditLatest(false);
     setEditSyncUpdater(true);
     setSyncArmed(false);
+    setEditSaving(null);
+    setEditFailed(null);
     setDeleteOpen(false);
     setCleanupTag(false);
     setCreateReleaseOpen(false);
@@ -313,6 +327,41 @@ export function TagDetailView({
     paintedLocal,
   });
   if (latchLocal && !paintedLocal) setPaintedLocal(true);
+
+  // An armed sync makes Save two-phase; dismissing between the phases would fire the
+  // manifest upload at a closed dialog, so the whole operation latches. A plain edit
+  // (nothing armed) stays dismissible exactly as it always was. The own-save token
+  // holds from the press, since the cache shows the write one notification late.
+  const editOwnSave = editSaving !== null && editSaving === editSession;
+  const savePending = editPending || writeOnTag("sync-updater") || editOwnSave;
+  const saveLatched = syncArmed && savePending;
+  // The "keeps its current" sentence holds only while nothing may change the
+  // release under it: no failed save of this session, and no other save of the
+  // release in flight (a token a tag switch dropped still shows in the cache).
+  const editBodyless =
+    (editFailed !== null && editFailed === editSession) ||
+    (editSaving !== null && editSaving !== editSession) ||
+    (editPending && !editOwnSave);
+  // Above the early returns; open follows the dialog's render in the release arm.
+  const editGuard = useDiscardGuard({
+    open: editOpen && phase === "release" && rel !== undefined,
+    isDirty: () =>
+      !saveLatched &&
+      editBaseline.changed({ title: editTitle, notes: editNotes }),
+    prompt: {
+      kind: "changes",
+      body: editBodyless
+        ? ""
+        : "The release keeps its current title and notes.",
+    },
+    sendingBody: () => (editOwnSave ? SAVING_DISCARD_BODY : null),
+    onOpenChange: (o) => {
+      if (saveLatched) return;
+      if (!o) setEditSession(null);
+      setEditOpen(o);
+    },
+  });
+
   // The action bar belongs to the plain-tag arm alone.
   const tagBarRef = useRef<HTMLDivElement>(null);
   useToastClearance(tagBarRef, phase === "plain");
@@ -487,11 +536,6 @@ export function TagDetailView({
     // there is no GitLab arm to fall back to here.
     const canSyncUpdater =
       canWrite && rel.assets.some((a) => a.name === UPDATER_MANIFEST_NAME);
-    // An armed sync makes Save two-phase; dismissing between the phases would fire the
-    // manifest upload at a closed dialog, so the whole operation latches. A plain edit
-    // (nothing armed) stays dismissible exactly as it always was.
-    const savePending = editPending || writeOnTag("sync-updater");
-    const saveLatched = syncArmed && savePending;
 
     // Arrow consts, not declarations: only an expression created after the
     // narrowing keeps `rel` non-nullable inside the closure.
@@ -522,8 +566,9 @@ export function TagDetailView({
 
     const saveEdit = async () => {
       // `draft`/`latest` below are read off the rendered release at submit
-      // time, so an older answer behind the open dialog holds the save.
-      if (relStale || refuseWhileOffline()) return;
+      // time, so an older answer behind the open dialog holds the save. Enter in
+      // a read-only field still submits the form past a held Save.
+      if (savePending || relStale || refuseWhileOffline()) return;
       // Emptied notes clear the body only when the release had notes; either
       // way there's nothing to carry into the manifest, which keeps its notes.
       const syncManifest =
@@ -544,68 +589,75 @@ export function TagDetailView({
           setEditOpen(false);
         }
       };
+      setEditSaving(submitted);
       try {
-        await editRelease.mutateAsync({
-          tag,
-          title: editTitle.trim(),
-          notes: editNotes,
-          prerelease: editPrerelease,
-          draft: rel.isDraft,
-          // Only round-trip Latest for published releases (real user intent on
-          // an eligible release). A draft can't be Latest, so omit the flag and
-          // let GitHub decide on publish.
-          latest: rel.isDraft ? undefined : editLatest,
-          // Compared with the seeded notes, not the live release body.
-          clearNotes: editSeededNotes.trim() !== "" && editNotes.trim() === "",
-        });
-      } catch (e) {
-        // The capture dies with the save it was taken for — phase 1 failing
-        // means no phase 2 will ever consume it.
-        disarm();
-        onError(e);
-        return;
-      }
-      if (!syncManifest) {
+        try {
+          await editRelease.mutateAsync({
+            tag,
+            title: editTitle.trim(),
+            notes: editNotes,
+            prerelease: editPrerelease,
+            draft: rel.isDraft,
+            // Only round-trip Latest for published releases (real user intent on
+            // an eligible release). A draft can't be Latest, so omit the flag and
+            // let GitHub decide on publish.
+            latest: rel.isDraft ? undefined : editLatest,
+            // Compared with the seeded notes, not the live release body.
+            clearNotes:
+              editSeededNotes.trim() !== "" && editNotes.trim() === "",
+          });
+        } catch (e) {
+          // The capture dies with the save it was taken for — phase 1 failing
+          // means no phase 2 will ever consume it.
+          disarm();
+          setEditFailed(submitted);
+          onError(e);
+          return;
+        }
+        if (!syncManifest) {
+          disarm();
+          toast.success("Release updated");
+          close();
+          return;
+        }
+        // The body edit has already landed, so a manifest failure is partial
+        // state, not a failed save: close and disclose it — re-submitting would
+        // only repeat the edit.
+        try {
+          // The connection can drop during phase 1; a manifest upload sent then
+          // would park, so it takes the partial-state path below instead. Nothing
+          // retries it, so the line says how to.
+          if (isOfflineNow())
+            throw new Error(
+              "You were offline, so the manifest wasn't uploaded. Save the release again once you're back online to update it.",
+            );
+          // The upload builds from the live repo's options once the edit lands;
+          // a switch or close during it takes the same partial-state path.
+          const { live, away, closed } = landedIn(saveIn);
+          if (!live)
+            throw new Error(
+              `You ${closed ? "closed the repository" : "switched repositories"}, so the manifest wasn't uploaded${away}. Save the release again to update it.`,
+            );
+          await syncUpdaterNotes.mutateAsync({ tag, notes: editNotes.trim() });
+        } catch (err) {
+          disarm();
+          // Which stage failed decides what recovery is possible — only a failed
+          // upload leaves a parked copy — so the summary stays arm-neutral and the
+          // backend's own text (carried into Details by toastError) names the specifics.
+          toastError(
+            new Error(
+              `Release updated, but the updater manifest may not have been.\n\n${presentError(err).fullText}`,
+            ),
+          );
+          close();
+          return;
+        }
         disarm();
         toast.success("Release updated");
         close();
-        return;
+      } finally {
+        setEditSaving((cur) => (cur === submitted ? null : cur));
       }
-      // The body edit has already landed, so a manifest failure is partial
-      // state, not a failed save: close and disclose it — re-submitting would
-      // only repeat the edit.
-      try {
-        // The connection can drop during phase 1; a manifest upload sent then
-        // would park, so it takes the partial-state path below instead. Nothing
-        // retries it, so the line says how to.
-        if (isOfflineNow())
-          throw new Error(
-            "You were offline, so the manifest wasn't uploaded. Save the release again once you're back online to update it.",
-          );
-        // The upload builds from the live repo's options once the edit lands;
-        // a switch or close during it takes the same partial-state path.
-        const { live, away, closed } = landedIn(saveIn);
-        if (!live)
-          throw new Error(
-            `You ${closed ? "closed the repository" : "switched repositories"}, so the manifest wasn't uploaded${away}. Save the release again to update it.`,
-          );
-        await syncUpdaterNotes.mutateAsync({ tag, notes: editNotes.trim() });
-      } catch (err) {
-        disarm();
-        // Which stage failed decides what recovery is possible — only a failed
-        // upload leaves a parked copy — so the summary stays arm-neutral and the
-        // backend's own text (carried into Details by toastError) names the specifics.
-        toastError(
-          new Error(
-            `Release updated, but the updater manifest may not have been.\n\n${presentError(err).fullText}`,
-          ),
-        );
-        close();
-        return;
-      }
-      disarm();
-      toast.success("Release updated");
-      close();
     };
 
     const onDeleteRelease = async () => {
@@ -666,6 +718,7 @@ export function TagDetailView({
                     setEditTitle(rel.name);
                     setEditNotes(rel.body);
                     setEditSeededNotes(rel.body);
+                    editBaseline.mark({ title: rel.name, notes: rel.body });
                     setEditPrerelease(rel.isPrerelease);
                     setEditLatest(isLatest);
                     setEditSyncUpdater(true);
@@ -861,14 +914,7 @@ export function TagDetailView({
           </div>
         </ScrollArea>
 
-        <Dialog
-          open={editOpen}
-          onOpenChange={(o) => {
-            if (saveLatched) return;
-            if (!o) setEditSession(null);
-            setEditOpen(o);
-          }}
-        >
+        <Dialog open={editOpen} onOpenChange={editGuard.onOpenChange}>
           {/* A fixed height (not a cap): release bodies routinely run thousands of
               lines, so the notes editor claims the dialog's whole spare height. */}
           <DialogContent className="flex h-[85vh] flex-col sm:max-w-2xl">
@@ -896,12 +942,14 @@ export function TagDetailView({
                   value={editTitle}
                   onChange={(e) => setEditTitle(e.target.value)}
                   placeholder="Title"
+                  readOnly={editOwnSave}
                 />
                 <div className="flex flex-1 flex-col">
                   <MarkdownEditor
                     aria-label="Release notes"
                     value={editNotes}
                     onChange={setEditNotes}
+                    readOnly={editOwnSave}
                     placeholder="Notes…"
                     fill
                     // No `rows`/`resize-y` in fill mode: the explicit floor plus
@@ -982,10 +1030,7 @@ export function TagDetailView({
                   type="button"
                   variant="outline"
                   disabled={saveLatched}
-                  onClick={() => {
-                    setEditSession(null);
-                    setEditOpen(false);
-                  }}
+                  onClick={() => editGuard.requestClose()}
                 >
                   Cancel
                 </Button>

@@ -19,6 +19,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { RemotePrView } from "@/features/pulls/RemotePrView";
 import { sharedBranchRulesOptions } from "@/lib/branch-rules/queries";
 import { EMPTY_BRANCH_RULES } from "@/lib/branch-rules/types";
@@ -710,9 +711,20 @@ describe("RemotePrView: the merge message", () => {
   it("a close with no failure reopens at rest", async () => {
     const user = userEvent.setup();
     mount();
+    render(<ConfirmDialogHost />);
     const dialog = await openMerge(user, "Squash and merge");
     await editTitle(user, dialog, "Edited squash");
     await user.keyboard("{Escape}");
+    // An edited message asks first; Discard is the close (AC-M8).
+    const prompt = await screen.findByRole("dialog", {
+      name: "Discard this draft?",
+    });
+    await waitFor(() =>
+      expect(prompt).toContainElement(document.activeElement as HTMLElement),
+    );
+    await user.click(
+      within(prompt).getByRole("button", { name: "Discard draft" }),
+    );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     const again = await openMerge(user, "Squash and merge");
     await within(again).findByText("Squash 7");
@@ -720,6 +732,34 @@ describe("RemotePrView: the merge message", () => {
       within(again).queryByRole("textbox", { name: "Commit title" }),
     ).toBeNull();
     expect(wireCommands()).toEqual([]);
+  });
+
+  // The dialog holds from the press: the view's own slot, OR'd with the
+  // cache's pending read. A pin of the held state: dropping the slot term stays
+  // green here, since jsdom lands the cache read inside the click's act.
+  it("an edited merge closed straight after the press closes with no prompt", async () => {
+    const user = userEvent.setup();
+    mount();
+    render(<ConfirmDialogHost />);
+    const dialog = await openMerge(user, "Squash and merge");
+    await editTitle(user, dialog, "Edited squash");
+    const title = within(dialog).getByRole("textbox", { name: "Commit title" });
+    const run = deferred<unknown>();
+    vi.mocked(invoke).mockImplementationOnce(() => run.promise);
+    fireEvent.click(confirmIn(dialog));
+    expect(title).toHaveAttribute("readonly");
+    fireEvent.keyDown(title, { key: "Escape", code: "Escape" });
+    expect(useConfirm.getState().request).toBeNull();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(wireCommands()).toHaveLength(1));
+    expect(useConfirm.getState().request).toBeNull();
+    await act(async () =>
+      run.resolve({ queued: false, cleanupWarning: null, stacked: false }),
+    );
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith("Merged #7"),
+    );
+    await settle();
   });
 
   it("a press on the closing dialog after a switch to another PR merges nothing", async () => {

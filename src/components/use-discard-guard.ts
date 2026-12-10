@@ -12,11 +12,13 @@ import { useLatestRef } from "@/lib/use-latest-ref";
 
 type ConfirmStoreState = ReturnType<typeof useConfirm.getState>;
 
-/** Which prompt a discarding close asks. `changes` names what is lost in the
- *  caller's own words. */
+/** Which prompt a discarding close asks. `changes` and `summary` name what is
+ *  lost in the caller's own words; a body that is empty after trimming shows the
+ *  kind's own sentence instead, so no prompt renders an empty description. */
 export type DiscardPrompt =
   | { kind: "draft" }
   | { kind: "changes"; body: string }
+  | { kind: "summary"; body: string }
   | { kind: "comment" };
 
 /** A create's `sendingBody` while its own send runs, which a close can't stop;
@@ -69,8 +71,13 @@ const COPY = {
   },
   changes: {
     title: "Discard your changes?",
-    body: "",
+    body: "What you've changed here will be lost.",
     confirmLabel: "Discard changes",
+  },
+  summary: {
+    title: "Discard this summary?",
+    body: "What you've written will be lost.",
+    confirmLabel: "Discard summary",
   },
   comment: {
     title: "Discard this comment?",
@@ -243,6 +250,8 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
     const { prompt, sendingBody } = latest.current;
     const copy = COPY[prompt.kind];
     const sending = sendingBody?.() ?? null;
+    const own =
+      "body" in prompt && prompt.body.trim() !== "" ? prompt.body : null;
     const asked = session.current;
     const focused = document.activeElement;
     const returnTo =
@@ -251,7 +260,7 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
         : null;
     const answer = useConfirm.getState().ask({
       title: copy.title,
-      body: sending ?? (prompt.kind === "changes" ? prompt.body : copy.body),
+      body: sending ?? own ?? copy.body,
       confirmLabel: copy.confirmLabel,
       confirmVariant: "destructive",
       cancelLabel: "Keep editing",

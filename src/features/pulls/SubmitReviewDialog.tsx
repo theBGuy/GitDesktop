@@ -13,6 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Radio, RadioGroup } from "@/components/ui/radio-group";
+import { useDiscardGuard } from "@/components/use-discard-guard";
 import { presentError, reviewMayHavePosted } from "@/lib/error-summary";
 import type { ReviewVerdict } from "@/lib/git/api";
 import { useForgeGhHost } from "@/lib/git/host";
@@ -79,6 +80,11 @@ function VerdictOption({
   );
 }
 
+/** The discard prompt's body while pending comments exist: a discard drops only
+ *  the summary. With none, the hook's own one-sentence body is the whole truth. */
+const DISCARD_WITH_DRAFTS_BODY =
+  "What you've written will be lost. Your pending comments stay in the review.";
+
 /** Cancels the prompt `asked` holds, only while it is still the open one: once
  *  answered, the store's live request belongs to whoever asked next. */
 function dropAsked(asked: RefObject<ConfirmRequest | null>) {
@@ -133,6 +139,9 @@ export function SubmitReviewDialog({
   const [verdict, setVerdict] = useState<ReviewVerdict>("comment");
   const [summary, setSummary] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // Set before the post's await, so the lock holds from the press rather than one
+  // observer notification later. A boolean suffices: the parent keys this per PR.
+  const [sending, setSending] = useState(false);
   // The parent re-keys this dialog on the PR identity, so a switch can unmount it
   // mid-submit — past `handleOpenChange`'s pending guard. That takes away BOTH of
   // this component's report channels: the inline error below has nowhere to render
@@ -173,6 +182,7 @@ export function SubmitReviewDialog({
   // Locks the dialog open, so it reads this mount's own writes: a submit an
   // earlier mount started (before a PR switch) must not trap a reopened dialog.
   const pending = submitReview.isPending || clearDrafts.isPending;
+  const locked = pending || sending;
   // Holds Submit, so it reads the cache: the parent remounts this dialog per PR,
   // and a fresh observer would re-arm Submit beside a submit still posting. The
   // variables carry no lens, so the same number in the other lens holds too.
@@ -194,7 +204,9 @@ export function SubmitReviewDialog({
       number,
       lens,
     );
-  const submitHeld = pending || submitInFlight || headHeldReason !== null;
+  // `locked` carries the press-time `sending`, so a second press before the
+  // cache notification lands can't post the review twice.
+  const submitHeld = locked || submitInFlight || headHeldReason !== null;
   // Submit holds offline rather than park: a parked post keeps `pending` set,
   // which locks this dialog open until the connection returns.
   const offlineHold = useOfflineHold();
@@ -218,19 +230,34 @@ export function SubmitReviewDialog({
     effectiveVerdict,
   });
 
-  // Reset transient state whenever the dialog closes (for ANY reason — Cancel,
-  // Esc, backdrop, or a successful submit), so a reopen never shows a stale
-  // verdict/summary/error. Blocked while a submit is in flight.
-  function handleOpenChange(next: boolean) {
-    if (pending) return;
-    if (!next) {
-      setVerdict("comment");
-      setSummary("");
-      setError(null);
-      mayHavePosted.current = false;
-    }
-    onOpenChange(next);
+  // Every close this dialog makes resets its transient state, so a reopen never
+  // shows a stale verdict/summary/error. The success close calls it directly:
+  // it runs past the lock below, and asks nothing.
+  function closeAndReset() {
+    setVerdict("comment");
+    setSummary("");
+    setError(null);
+    mayHavePosted.current = false;
+    onOpenChange(false);
   }
+
+  // Refused while a submit runs: Escape, the X and a backdrop press can't be
+  // disabled, so they reach here and stop.
+  function handleOpenChange(next: boolean) {
+    if (locked) return;
+    if (next) onOpenChange(true);
+    else closeAndReset();
+  }
+
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () => !locked && summary.trim() !== "",
+    prompt: {
+      kind: "summary",
+      body: count > 0 ? DISCARD_WITH_DRAFTS_BODY : "",
+    },
+    onOpenChange: handleOpenChange,
+  });
 
   async function submit() {
     if (summaryMissing || submitHeld || refuseWhileOffline()) return;
@@ -269,6 +296,7 @@ export function SubmitReviewDialog({
     }));
     const sentSummary = state.summary.trim() || undefined;
     let result: Awaited<ReturnType<typeof submitReview.mutateAsync>>;
+    setSending(true);
     try {
       result = await submitReview.mutateAsync({
         number,
@@ -292,11 +320,13 @@ export function SubmitReviewDialog({
         toastError(e);
       }
       return;
+    } finally {
+      setSending(false);
     }
     // The review posted. From here Submit must NEVER re-arm — a second click
     // would double-post the batch. Always close + confirm, regardless of what
     // clearing the local drafts does next.
-    handleOpenChange(false);
+    closeAndReset();
     toast.success(
       `Review submitted — ${result.posted} comment${result.posted === 1 ? "" : "s"} posted on ${remoteLabel}`,
     );
@@ -313,7 +343,7 @@ export function SubmitReviewDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={handleOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent className="grid max-h-[85vh] sm:max-w-md">
         <DialogHeader className="min-w-0">
           <DialogTitle>Submit review</DialogTitle>
@@ -359,6 +389,7 @@ export function SubmitReviewDialog({
             }
             value={summary}
             onChange={setSummary}
+            readOnly={locked}
             rows={4}
             textareaClassName="max-h-48 min-h-20 resize-y"
             hostedImages={hostedImagesFor(repoPath, ghHost)}
@@ -374,14 +405,14 @@ export function SubmitReviewDialog({
         <DialogFooter>
           <DisabledReasonButton
             variant="outline"
-            disabled={pending}
+            disabled={locked}
             // Paused from the same observer as the lock it explains.
             reason={
-              pending
+              locked
                 ? pendingWriteReason(submitReview.isPaused, ACT_PENDING_REASON)
                 : undefined
             }
-            onClick={() => handleOpenChange(false)}
+            onClick={guard.requestClose}
           >
             Cancel
           </DisabledReasonButton>
@@ -392,13 +423,13 @@ export function SubmitReviewDialog({
             reason={(() => {
               switch (true) {
                 // Below a running submit, which explains its own lock.
-                case headHeldReason !== null && !submitInFlight && !pending:
+                case headHeldReason !== null && !submitInFlight && !locked:
                   return headHeldReason;
                 case summaryMissing:
                   return "A summary is required to request changes.";
                 case submitInFlight:
                   return pendingWriteReason(submitPaused, ACT_PENDING_REASON);
-                case pending:
+                case locked:
                   return ACT_PENDING_REASON;
                 default:
                   return offlineHold;

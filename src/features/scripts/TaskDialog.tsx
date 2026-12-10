@@ -41,9 +41,18 @@ import {
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
+import {
+  CREATING_DISCARD_BODY,
+  type DiscardPrompt,
+  SAVING_DISCARD_BODY,
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
+import { CREATE_PENDING_GENERATE_REASON } from "@/features/conversations/useAiStream";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { isMac, isWindows } from "@/lib/hotkeys/binding";
 import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
+import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import {
   useDetectedInterpreters,
   useResolvedInterpreter,
@@ -72,6 +81,10 @@ import {
 } from "@/lib/scripts/types";
 import { useAiConfigured, useAiEnabled } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
+import {
+  ARIA_DISABLED_CLASS,
+  useDisabledReason,
+} from "@/lib/use-disabled-reason";
 import { useRetained } from "@/lib/use-retained";
 import { cn } from "@/lib/utils";
 import { useAnalyzeScript } from "./useAnalyzeScript";
@@ -93,6 +106,38 @@ type ArgDocRow = ArgDoc & { key: string };
 
 const toRows = (docs: ArgDoc[]): ArgDocRow[] =>
   docs.map((d) => ({ ...d, key: crypto.randomUUID() }));
+
+/** The documented arguments as the discard guard compares them: trimmed, in
+ *  order, rows empty on both sides dropped, so an added row left blank is no change. */
+const argDocsText = (rows: readonly ArgDoc[]): string =>
+  JSON.stringify(
+    rows
+      .map((r) => [r.arg.trim(), r.description.trim()])
+      .filter(([arg, d]) => arg !== "" || d !== ""),
+  );
+
+type DialogKind = "new" | "edit";
+
+const DISCARD_PROMPTS: Record<DialogKind, DiscardPrompt> = {
+  new: { kind: "draft" },
+  edit: { kind: "changes", body: "The task stays as it was." },
+};
+/** An edit asked while an earlier open's save of the same task still runs: that
+ *  save may still change the task, so the prompt falls back to the kind's own line. */
+const OTHER_SAVE_PROMPT: DiscardPrompt = { kind: "changes", body: "" };
+/** What a close asked during this dialog's own save says: the write carries on. */
+const SAVING_BODY: Record<DialogKind, string> = {
+  new: CREATING_DISCARD_BODY,
+  edit: SAVING_DISCARD_BODY,
+};
+/** A close asked while the dialog's own Delete runs, which a discard can't stop. */
+const DELETING_DISCARD_BODY = "The task is already being deleted.";
+/** Why Analyze and Generate wait while the dialog's own save runs: they write
+ *  the fields that save already sent. */
+const SAVE_PENDING_REASON: Record<DialogKind, string> = {
+  new: CREATE_PENDING_GENERATE_REASON,
+  edit: ACT_PENDING_REASON,
+};
 
 /**
  * How a draft scoped outside the open repo describes itself: its Select option,
@@ -185,6 +230,9 @@ export function TaskDialog({
   onSave,
   onDelete,
   deletePending,
+  savePending,
+  isSavePending,
+  otherSavePending,
   focusRoot,
 }: {
   /** An existing task to edit, `"new"` to create, or null when closed. */
@@ -196,6 +244,13 @@ export function TaskDialog({
   onDelete: (id: string) => Promise<boolean>;
   /** The delete write is in flight; holds the confirm so it can't fire twice. */
   deletePending: boolean;
+  /** This open's own save call is awaiting: text is read-only and the
+   *  generators wait until it settles. */
+  savePending: boolean;
+  /** The same fact read live, for the discard prompt asked during the save. */
+  isSavePending: () => boolean;
+  /** A save of this task started by an earlier open is still in flight. */
+  otherSavePending: boolean;
   /** The task list behind this dialog, where its close lands focus. */
   focusRoot: RefObject<HTMLElement | null>;
 }) {
@@ -232,6 +287,16 @@ export function TaskDialog({
   // deleted row can outlive the settle by a render; ids are UUIDs, never reused.
   const deleteCountsRef = useRef<Map<string, number> | null>(null);
   const deleteCounts = () => (deleteCountsRef.current ??= new Map());
+  // Deletes per task id still awaiting, given back on either outcome: unlike
+  // `deleteCounts`, a landed delete leaves nothing here.
+  const deletingRef = useRef<Map<string, number> | null>(null);
+  const deleting = () => (deletingRef.current ??= new Map());
+  const baseline = useTextBaseline<
+    "name" | "description" | "path" | "body" | "args" | "describe" | "argDocs"
+  >();
+  // Set by "Set up AI to generate" once it asked; only a confirmed Discard of
+  // that prompt reads it, every other close attempt clears it.
+  const settingsAfterDiscard = useRef(false);
   const [scope, setScope] = useState<string>(TASK_SCOPE_GLOBAL);
   const [flipNote, setFlipNote] = useState<FlipNote | null>(null);
   const pathInputRef = useRef<HTMLInputElement>(null);
@@ -319,6 +384,7 @@ export function TaskDialog({
   useEffect(() => {
     if (!open) {
       seededFor.current = null;
+      settingsAfterDiscard.current = false;
       // Abort any in-flight Generate/Analyze: this component instance stays
       // mounted across open/close (only the Dialog hides), so a stream left
       // running would resolve into whichever task is opened NEXT — its
@@ -330,15 +396,27 @@ export function TaskDialog({
     const key = editing?.id ?? "new";
     if (seededFor.current === key) return;
     seededFor.current = key;
-    setName(editing?.name ?? "");
-    setDescription(editing?.description ?? "");
+    settingsAfterDiscard.current = false;
+    const seed = {
+      name: editing?.name ?? "",
+      description: editing?.description ?? "",
+      path: editing?.source.kind === "file" ? editing.source.path : "",
+      body: editing?.source.kind === "inline" ? editing.source.body : "",
+      args: editing?.args ?? "",
+      describe: "",
+    };
+    const seedDocs = editing?.argDocs ?? [];
+    // The discard guard compares against exactly what this open seeds.
+    baseline.mark({ ...seed, argDocs: argDocsText(seedDocs) });
+    setName(seed.name);
+    setDescription(seed.description);
     setInterpreter(editing?.interpreter ?? DEFAULT_INTERPRETER);
     setSourceKind(editing?.source.kind ?? "file");
-    setPath(editing?.source.kind === "file" ? editing.source.path : "");
-    setBody(editing?.source.kind === "inline" ? editing.source.body : "");
-    setArgs(editing?.args ?? "");
-    setArgDocs(toRows(editing?.argDocs ?? []));
-    setDescribe("");
+    setPath(seed.path);
+    setBody(seed.body);
+    setArgs(seed.args);
+    setArgDocs(toRows(seedDocs));
+    setDescribe(seed.describe);
     setConfirmBeforeRun(editing?.confirmBeforeRun ?? true);
     setConfirmDelete(false);
     // The task's stored scope verbatim; a new task belongs to the open repo.
@@ -347,7 +425,7 @@ export function TaskDialog({
     // still lands on the right option once it does.
     setScope(editing ? taskScope(editing) : (thisRepoKey ?? TASK_SCOPE_GLOBAL));
     setFlipNote(null);
-  }, [open, editing, cancelGenerate, cancelAnalyze, thisRepoKey]);
+  }, [open, editing, cancelGenerate, cancelAnalyze, thisRepoKey, baseline]);
 
   const trimmedName = name.trim();
   // Saving mid-stream would persist a half-written script, so an in-flight
@@ -377,7 +455,11 @@ export function TaskDialog({
       ? elsewhereCopy.analyzeReason
       : null;
 
+  // The four path and row writers below refuse while the dialog's own save runs:
+  // their text is read-only until it settles, and a held control can still be
+  // reached by a key already in flight.
   async function choose() {
+    if (savePending) return;
     const picked = await openDialog({
       title: "Choose a script to run",
       defaultPath: repoPath ?? undefined,
@@ -392,6 +474,7 @@ export function TaskDialog({
   }
 
   function changeScope(v: string) {
+    if (savePending) return;
     // Base UI reports a re-pick of the shown option too; that isn't a move, so
     // it must not dismiss a note the field still matches. The repair follows the
     // held `path`, not the visible source kind: it survives a detour through
@@ -422,7 +505,7 @@ export function TaskDialog({
   }
 
   function keepRelative() {
-    if (flipNote?.kind !== "repaired") return;
+    if (savePending || flipNote?.kind !== "repaired") return;
     setPath(flipNote.from);
     // The button unmounts with the note; the field it restored keeps focus off
     // <body>.
@@ -450,10 +533,63 @@ export function TaskDialog({
     aiEnabled &&
     aiConfigured &&
     describe.trim() !== "" &&
-    !scriptGen.generating;
+    !scriptGen.generating &&
+    !savePending;
   const generateChord = useGenerateChord({
     enabled: generateEnabled,
     run: runGenerate,
+  });
+
+  const kind: DialogKind = shownEditing ? "edit" : "new";
+  const saveHeldReason = savePending ? SAVE_PENDING_REASON[kind] : null;
+  // A scope flip can rewrite the path, so the picker holds during the save: by
+  // readOnly and a gated open, never Base UI's `disabled`, which would take the
+  // trigger and its reason out of the tab order (HeldRoleSelect's idiom).
+  const scopeHold = useDisabledReason({
+    disabled: savePending,
+    reason: saveHeldReason,
+  });
+  const [scopeOpen, setScopeOpen] = useState(false);
+  if (savePending && scopeOpen) setScopeOpen(false);
+  function isDirty(): boolean {
+    // Every close attempt reads this before it can ask, so a prompt asked by
+    // any other route never continues to Settings.
+    settingsAfterDiscard.current = false;
+    return baseline.changed({
+      name,
+      description,
+      path,
+      body,
+      args,
+      describe,
+      argDocs: argDocsText(argDocs),
+    });
+  }
+  const guard = useDiscardGuard({
+    open,
+    isDirty,
+    prompt: otherSavePending ? OTHER_SAVE_PROMPT : DISCARD_PROMPTS[kind],
+    sendingBody: () => {
+      if (isSavePending()) return SAVING_BODY[kind];
+      if (editing && (deleting().get(editing.id) ?? 0) > 0)
+        return DELETING_DISCARD_BODY;
+      return null;
+    },
+    onOpenChange: (next) => {
+      onOpenChange(next);
+      // Side effect: the confirmed Discard of the prompt "Set up AI to
+      // generate" asked goes on to Settings, once.
+      if (!next && settingsAfterDiscard.current) {
+        settingsAfterDiscard.current = false;
+        openSettings("ai");
+      }
+    },
+    // Ahead of the close, so no chunk lands between the answer and the close
+    // effect's own abort.
+    onDiscard: () => {
+      scriptGen.cancel();
+      scriptAnalyze.cancel();
+    },
   });
 
   function runAnalyze() {
@@ -520,7 +656,7 @@ export function TaskDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         className="max-h-[85vh] overflow-y-auto sm:max-w-2xl"
         onKeyDown={generateChord.onKeyDown}
@@ -544,6 +680,7 @@ export function TaskDialog({
               id="task-name"
               autoFocus
               value={name}
+              readOnly={savePending}
               onChange={(e) => setName(e.target.value)}
               placeholder="Release"
               autoComplete="off"
@@ -638,6 +775,7 @@ export function TaskDialog({
           <Input
             id="task-description"
             value={description}
+            readOnly={savePending}
             onChange={(e) => setDescription(e.target.value)}
             placeholder="What running this does, in a sentence"
             autoComplete="off"
@@ -648,25 +786,49 @@ export function TaskDialog({
         {repoPath && (
           <div className="space-y-1.5">
             <Label htmlFor="task-scope">Available in</Label>
-            <Select
-              // Without `items`, Base UI's SelectValue renders the RAW value —
-              // for an identity-keyed scope that's a bare "…/.git" path. The map
-              // makes the trigger show the option label.
-              items={scopeItems}
-              value={selectedScope}
-              onValueChange={(v) => v && changeScope(v)}
+            <div
+              className={cn(
+                scopeHold.blockedReason !== null && "cursor-not-allowed",
+              )}
+              title={scopeHold.wrapperTitle}
             >
-              <SelectTrigger id="task-scope" className="w-full">
-                <SelectValue onMouseEnter={clipTitleFromText} />
-              </SelectTrigger>
-              <SelectContent>
-                {scopeOptions.map((o) => (
-                  <SelectItem key={o.value} value={o.value}>
-                    <SelectClipText>{o.label}</SelectClipText>
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+              <Select
+                // Without `items`, Base UI's SelectValue renders the RAW value —
+                // for an identity-keyed scope that's a bare "…/.git" path. The
+                // map makes the trigger show the option label.
+                items={scopeItems}
+                value={selectedScope}
+                onValueChange={(v) => v && changeScope(v)}
+                readOnly={savePending}
+                open={scopeOpen}
+                onOpenChange={(next) => {
+                  if (!savePending) setScopeOpen(next);
+                }}
+              >
+                <SelectTrigger
+                  id="task-scope"
+                  className={cn("w-full", ARIA_DISABLED_CLASS)}
+                  aria-disabled={savePending || undefined}
+                  aria-describedby={scopeHold.describedBy}
+                >
+                  <SelectValue onMouseEnter={clipTitleFromText} />
+                </SelectTrigger>
+                <SelectContent>
+                  {scopeOptions.map((o) => (
+                    <SelectItem key={o.value} value={o.value}>
+                      <SelectClipText>{o.label}</SelectClipText>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {/* `hidden`, not sr-only: a description may point at hidden text,
+                  and an sr-only copy would be read again after the trigger. */}
+              {scopeHold.blockedReason !== null && (
+                <span id={scopeHold.reasonId} hidden>
+                  {scopeHold.blockedReason}
+                </span>
+              )}
+            </div>
             <p className="text-xs text-muted-foreground">
               A task is offered in the repository it belongs to. Choose all
               repositories to reach it from every repo you open.
@@ -720,8 +882,14 @@ export function TaskDialog({
                 variant="ghost"
                 size="xs"
                 className="text-muted-foreground"
-                disabled={!canAnalyze || analyzeBlockedReason !== null}
-                reason={analyzeBlockedReason ?? analyzeEmptyReason}
+                disabled={
+                  !canAnalyze || analyzeBlockedReason !== null || savePending
+                }
+                reason={
+                  savePending
+                    ? SAVE_PENDING_REASON[kind]
+                    : (analyzeBlockedReason ?? analyzeEmptyReason)
+                }
                 title="Read the script and fill in the name, description, and documented arguments"
                 onClick={runAnalyze}
               >
@@ -740,6 +908,7 @@ export function TaskDialog({
                 id="task-path"
                 className="flex-1 font-mono"
                 value={path}
+                readOnly={savePending}
                 onChange={(e) => setPath(e.target.value)}
                 placeholder="scripts/release.mjs"
                 autoComplete="off"
@@ -748,8 +917,8 @@ export function TaskDialog({
               <DisabledReasonButton
                 type="button"
                 variant="outline"
-                disabled={chooseBlockedReason !== null}
-                reason={chooseBlockedReason}
+                disabled={savePending || chooseBlockedReason !== null}
+                reason={saveHeldReason ?? chooseBlockedReason}
                 onClick={choose}
               >
                 Choose…
@@ -768,14 +937,16 @@ export function TaskDialog({
               {shownFlipNote?.kind === "repaired" && (
                 <p className="flex flex-wrap items-center gap-x-2 text-muted-foreground">
                   <span>{FLIP_NOTE.repaired}</span>
-                  <Button
+                  <DisabledReasonButton
                     type="button"
                     variant="ghost"
                     size="xs"
+                    disabled={savePending}
+                    reason={saveHeldReason}
                     onClick={keepRelative}
                   >
                     Keep relative
-                  </Button>
+                  </DisabledReasonButton>
                 </p>
               )}
               {shownFlipNote?.kind === "unrepairable" && (
@@ -809,8 +980,14 @@ export function TaskDialog({
                       className="text-muted-foreground"
                       title="Connect an AI provider to generate scripts"
                       onClick={() => {
-                        onOpenChange(false);
-                        openSettings("ai");
+                        if (!isDirty()) {
+                          onOpenChange(false);
+                          openSettings("ai");
+                          return;
+                        }
+                        // Set after the ask, whose own isDirty read clears it.
+                        guard.requestClose();
+                        settingsAfterDiscard.current = true;
                       }}
                     >
                       <SparkleIcon data-icon="inline-start" />
@@ -836,11 +1013,12 @@ export function TaskDialog({
               <div className="flex gap-2">
                 <Input
                   value={describe}
+                  readOnly={savePending}
                   onChange={(e) => setDescribe(e.target.value)}
                   onKeyDown={(e) => {
                     // Same gate as the Generate button and the chord — Enter on
                     // an empty description would otherwise generate from nothing.
-                    if (e.key === "Enter" && describe.trim() !== "") {
+                    if (e.key === "Enter" && generateEnabled) {
                       e.preventDefault();
                       runGenerate();
                     }
@@ -848,14 +1026,15 @@ export function TaskDialog({
                   placeholder="Describe what the script should do…"
                   autoComplete="off"
                 />
-                <Button
+                <DisabledReasonButton
                   type="button"
                   variant="outline"
-                  disabled={describe.trim() === ""}
+                  disabled={!generateEnabled}
+                  reason={savePending ? SAVE_PENDING_REASON[kind] : null}
                   // The chord is only offered while it would do something — a
                   // disabled Generate's shortcut is dead too.
                   title={
-                    describe.trim() !== ""
+                    generateEnabled
                       ? `Write the script with AI${generateChord.hint}`
                       : "Write the script with AI"
                   }
@@ -863,7 +1042,7 @@ export function TaskDialog({
                 >
                   <SparkleIcon data-icon="inline-start" />
                   Generate
-                </Button>
+                </DisabledReasonButton>
               </div>
             )}
 
@@ -880,6 +1059,7 @@ export function TaskDialog({
                 <CodeEditor
                   value={body}
                   onChange={setBody}
+                  readOnly={savePending}
                   // Generate answers its chord from the script box too, over
                   // CodeMirror's own use of it, while it can run or is
                   // running (a held chord's repeats do nothing); otherwise the
@@ -910,6 +1090,7 @@ export function TaskDialog({
             id="task-args"
             className="font-mono"
             value={args}
+            readOnly={savePending}
             onChange={(e) => setArgs(e.target.value)}
             placeholder="--preview"
             autoComplete="off"
@@ -938,6 +1119,7 @@ export function TaskDialog({
               <Input
                 className="w-40 font-mono"
                 value={row.arg}
+                readOnly={savePending}
                 onChange={(e) => updateRow(row.key, { arg: e.target.value })}
                 placeholder="--flag"
                 autoComplete="off"
@@ -947,6 +1129,7 @@ export function TaskDialog({
               <Input
                 className="min-w-0 flex-1"
                 value={row.description}
+                readOnly={savePending}
                 onChange={(e) =>
                   updateRow(row.key, { description: e.target.value })
                 }
@@ -954,19 +1137,23 @@ export function TaskDialog({
                 autoComplete="off"
                 aria-label={`Argument ${index + 1} description`}
               />
-              <Button
+              <DisabledReasonButton
                 type="button"
                 size="icon-xs"
                 variant="ghost"
-                className="shrink-0 self-center text-muted-foreground"
-                onClick={() =>
-                  setArgDocs((rows) => rows.filter((r) => r.key !== row.key))
-                }
+                wrapperClassName="self-center"
+                className="text-muted-foreground"
+                disabled={savePending}
+                reason={saveHeldReason}
+                onClick={() => {
+                  if (savePending) return;
+                  setArgDocs((rows) => rows.filter((r) => r.key !== row.key));
+                }}
                 title={`Remove ${row.arg.trim() || "this argument"}`}
                 aria-label={`Remove argument ${index + 1}`}
               >
                 <XIcon />
-              </Button>
+              </DisabledReasonButton>
             </div>
           ))}
           <Button
@@ -995,7 +1182,7 @@ export function TaskDialog({
         </label>
 
         <div className="flex items-center gap-2">
-          <Button
+          <DisabledReasonButton
             size="sm"
             // The label rides the retained task, so the dispatch carries the
             // liveness: after close `save()` would write under an unmatched id
@@ -1004,11 +1191,14 @@ export function TaskDialog({
               if (task === null) return;
               save();
             }}
-            disabled={!canSave}
+            // Held focusable while its own save runs, so focus and Escape stay
+            // live; the host also refuses a second save of this open.
+            disabled={!canSave || savePending}
+            reason={savePending ? ACT_PENDING_REASON : null}
           >
             {shownEditing ? "Save" : "Create task"}
-          </Button>
-          <Button size="sm" variant="ghost" onClick={() => onOpenChange(false)}>
+          </DisabledReasonButton>
+          <Button size="sm" variant="ghost" onClick={guard.requestClose}>
             Cancel
           </Button>
           <span className="flex-1" />
@@ -1027,12 +1217,20 @@ export function TaskDialog({
                   const id = editing.id;
                   const counts = deleteCounts();
                   counts.set(id, (counts.get(id) ?? 0) + 1);
-                  void onDelete(id).then((gone) => {
-                    if (gone) return;
-                    const left = (counts.get(id) ?? 1) - 1;
-                    if (left > 0) counts.set(id, left);
-                    else counts.delete(id);
-                  });
+                  const running = deleting();
+                  running.set(id, (running.get(id) ?? 0) + 1);
+                  void onDelete(id)
+                    .then((gone) => {
+                      if (gone) return;
+                      const left = (counts.get(id) ?? 1) - 1;
+                      if (left > 0) counts.set(id, left);
+                      else counts.delete(id);
+                    })
+                    .finally(() => {
+                      const left = (running.get(id) ?? 1) - 1;
+                      if (left > 0) running.set(id, left);
+                      else running.delete(id);
+                    });
                 }}
               />
             ) : (
