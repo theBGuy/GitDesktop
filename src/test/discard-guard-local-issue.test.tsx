@@ -336,12 +336,23 @@ describe("its own create", () => {
 });
 
 describe("under the prompt", () => {
+  // A key reaches the prompt only once it holds focus: before that it lands on
+  // the dialog behind, whose guard vetoes it.
+  const promptTakesFocus = async () => {
+    const prompt = await screen.findByRole("dialog", {
+      name: "Discard this draft?",
+    });
+    await waitFor(() =>
+      expect(prompt).toContainElement(document.activeElement as HTMLElement),
+    );
+  };
+
   it("the generate chord never runs", async () => {
     const user = userEvent.setup();
     mount();
     await user.type(titleBox(), "Notes");
     await pressEscape(user);
-    await screen.findByRole("dialog", { name: "Discard this draft?" });
+    await promptTakesFocus();
     await user.keyboard("{Control>}g{/Control}");
     expect(gen.generate).not.toHaveBeenCalled();
   });
@@ -351,7 +362,7 @@ describe("under the prompt", () => {
     mount();
     await user.type(titleBox(), "Keep me");
     await pressEscape(user);
-    await screen.findByRole("dialog", { name: "Discard this draft?" });
+    await promptTakesFocus();
     const ask = vi.spyOn(useConfirm.getState(), "ask");
     await user.keyboard("{Escape}");
     await waitFor(() => expect(promptDialog()).toBeNull());

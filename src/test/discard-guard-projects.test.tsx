@@ -211,7 +211,13 @@ describe("New draft", () => {
     await user.type(field("Title"), "Spike idea");
     act(() => field("Title").focus());
     await user.keyboard("{Escape}");
-    await screen.findByRole("dialog", { name: "Discard this draft?" });
+    const prompt = await screen.findByRole("dialog", {
+      name: "Discard this draft?",
+    });
+    // The chord must reach the prompt, which it does only once focus is there.
+    await waitFor(() =>
+      expect(prompt).toContainElement(document.activeElement as HTMLElement),
+    );
     await user.keyboard("{Control>}{Enter}{/Control}");
     expect(onCreate).not.toHaveBeenCalled();
   });
