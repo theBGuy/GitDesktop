@@ -33,7 +33,11 @@ import {
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ImageLightbox } from "@/components/image-lightbox";
-import { LONG_FORM_MAX_H } from "@/components/long-form-size";
+import {
+  caretLineVisible,
+  LONG_FORM_MAX_H,
+  scrollTopShowingCaret,
+} from "@/components/long-form-size";
 import {
   Markdown,
   type MarkdownHostedImages,
@@ -69,6 +73,7 @@ import {
   isImeKeydown,
 } from "@/lib/hotkeys/binding";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import { getCaretCoordinates } from "@/lib/textarea-caret";
 import { isActivationKey } from "@/lib/use-disabled-reason";
 import { cn } from "@/lib/utils";
 
@@ -322,15 +327,20 @@ function AttachmentChips({
   removeReason,
   onPreview,
   onRemove,
+  className,
 }: {
   images: readonly StagedRecord[];
   removeDisabled: boolean;
   removeReason: string | null;
   onPreview: (index: number) => void;
   onRemove: (name: string, index: number) => void;
+  className?: string;
 }) {
   return (
-    <ul aria-label="Attached images" className="flex flex-wrap gap-1.5">
+    <ul
+      aria-label="Attached images"
+      className={cn("flex flex-wrap gap-1.5", className)}
+    >
       {images.map((image, i) => (
         <li
           key={image.name}
@@ -381,20 +391,44 @@ function AttachmentChips({
 function AttachmentStatusLine({
   kind,
   text,
+  className,
 }: {
   kind: AttachStatusKind;
   text: string;
+  className?: string;
 }) {
-  const { Glyph, className } = ATTACH_STATUS_ICON[kind];
+  const { Glyph, className: glyphClass } = ATTACH_STATUS_ICON[kind];
   return (
-    <p aria-hidden className="flex items-start gap-1.5 text-xs">
-      <Glyph aria-hidden className={cn("mt-px size-3.5 shrink-0", className)} />
+    <p
+      aria-hidden
+      className={cn("flex items-start gap-1.5 text-xs", className)}
+    >
+      <Glyph
+        aria-hidden
+        className={cn("mt-px size-3.5 shrink-0", glyphClass)}
+      />
       <span>{text}</span>
     </p>
   );
 }
 
 const LONG_FORM_TEXTAREA_CLASS = `${LONG_FORM_MAX_H} min-h-24 resize-y font-mono`;
+
+type EditorLayout = "fill" | "fit" | "flow";
+
+function editorLayout(fill?: boolean, fit?: boolean): EditorLayout {
+  if (fill) return "fill";
+  return fit ? "fit" : "flow";
+}
+
+// Fitting, the root renders no box, so its rows space themselves: flex items'
+// margins don't collapse, and `space-y-1.5` would leave a gap under the last
+// shown row whenever hidden nodes follow it.
+const EDITOR_ROOT_CLASS: Record<EditorLayout, string> = {
+  fill: "flex flex-1 flex-col gap-1.5",
+  fit: "contents",
+  flow: "space-y-1.5",
+};
 
 /**
  * A description editor with GitHub-style Write/Preview tabs and a formatting
@@ -414,6 +448,7 @@ export function MarkdownEditor({
   readOnly,
   autoFocus,
   fill,
+  fit,
   longForm,
   expand,
   textareaClassName,
@@ -446,6 +481,12 @@ export function MarkdownEditor({
    *  `textareaClassName`); Preview's stays fixed at `min-h-24`, so a call site that
    *  raises the textarea's floor gets a slightly shorter minimum in Preview. */
   fill?: boolean;
+  /** The collapsed long-form box of an expandable dialog: the root renders no
+   *  box, so the rows and the input are items of the dialog body's flex column
+   *  and only the input or Preview shrinks, floored at `min-h-24`. Never set
+   *  together with `fill`, and nothing may read the root's geometry while it is
+   *  set (a `display: contents` box has none). */
+  fit?: boolean;
   /** Size the box for a long-form description (issue, pull request, discussion
    *  and draft bodies): it grows and drag-resizes up to a share of the window's
    *  height, Preview capped the same, where a composer keeps the fixed cap.
@@ -476,6 +517,8 @@ export function MarkdownEditor({
   // basis resolves to their content height while the column sizes intrinsically,
   // which puts the draft's length into the field's minimum and grows the box.
   const expandedFill = fill && expand?.expanded === true;
+  const layout = editorLayout(fill, fit);
+  const fitting = layout === "fit";
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // A resize keeps the textarea's scroll, which can leave the caret out of view.
   // WebView2 ignores a same-range setSelectionRange; only focus() scrolls a
@@ -496,6 +539,38 @@ export function MarkdownEditor({
     });
     return () => cancelAnimationFrame(frame);
   }, [expandedNow]);
+  // Fitting, the box loses height under a focused caret when a sibling grows,
+  // and Chromium leaves the caret line hidden until the next key. Only a line
+  // shown before the drop is kept in view (one scrolled away stays away), and
+  // only `scrollTop` is written: a blur/focus rescue would fire blur handlers
+  // on every resize frame.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!fitting || !el) return;
+    let lastHeight = el.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const height = el.clientHeight;
+      const before = lastHeight;
+      lastHeight = height;
+      if (height >= before || height === 0) return;
+      if (el !== document.activeElement) return;
+      const caret =
+        el.selectionDirection === "backward"
+          ? el.selectionStart
+          : el.selectionEnd;
+      const line = getCaretCoordinates(el, caret);
+      const top = line.top - el.clientTop;
+      if (!caretLineVisible(el.scrollTop, before, top, line.height)) return;
+      el.scrollTop = scrollTopShowingCaret(
+        el.scrollTop,
+        height,
+        top,
+        line.height,
+      );
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [fitting]);
   // Selection to restore after a controlled-value update from a format action.
   const pendingSelection = useRef<[number, number] | null>(null);
   // A focus() requested while in Preview mode, honored once Write remounts.
@@ -893,7 +968,7 @@ export function MarkdownEditor({
       // minimum (rows, chips, status line, and the textarea's floor while
       // expanded), so a short window scrolls the parent instead of shrinking the
       // editor and painting it over the fields below.
-      className={fill ? "flex flex-1 flex-col gap-1.5" : "space-y-1.5"}
+      className={EDITOR_ROOT_CLASS[layout]}
       onFocus={
         attachments
           ? () => {
@@ -902,7 +977,9 @@ export function MarkdownEditor({
           : undefined
       }
     >
-      <div className="flex items-center gap-1">
+      <div
+        className={cn("flex items-center gap-1", fitting && "mb-1.5 shrink-0")}
+      >
         <Button
           type="button"
           variant={mode === "write" ? "secondary" : "ghost"}
@@ -941,7 +1018,10 @@ export function MarkdownEditor({
       </div>
       {mode === "write" && (
         <div
-          className="flex flex-wrap items-center gap-0.5"
+          className={cn(
+            "flex flex-wrap items-center gap-0.5",
+            fitting && "mb-1.5 shrink-0",
+          )}
           // A held button drops its own mousedown, so the press lands on its
           // wrapper: keep the textarea's focus and selection from here too.
           onMouseDown={(e) => e.preventDefault()}
@@ -1038,6 +1118,8 @@ export function MarkdownEditor({
           // height a flex basis would override.
           longForm &&
             (fill ? "resize-none font-mono" : LONG_FORM_TEXTAREA_CLASS),
+          // The body column's one shrinkable item, floored by its `min-h-24`.
+          fitting && "shrink",
           textareaClassName,
           mode === "preview" && "hidden",
         )}
@@ -1052,6 +1134,7 @@ export function MarkdownEditor({
             "min-h-24",
             fill ? "flex-1" : previewCap,
             expandedFill && "flex-[1_1_0px]",
+            fitting && "shrink",
             "overflow-y-auto border border-input px-3 py-2",
           )}
         >
@@ -1089,10 +1172,15 @@ export function MarkdownEditor({
             setLightbox({ draftKey: attachments.draftKey, index })
           }
           onRemove={(name, index) => removeChip(name, index, chipNames)}
+          className={fitting ? "mt-1.5 shrink-0" : undefined}
         />
       )}
       {statusLine && (
-        <AttachmentStatusLine kind={statusLine.kind} text={statusLine.text} />
+        <AttachmentStatusLine
+          kind={statusLine.kind}
+          text={statusLine.text}
+          className={fitting ? "mt-1.5 shrink-0" : undefined}
+        />
       )}
       {attachments && (
         <>

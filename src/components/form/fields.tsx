@@ -120,6 +120,27 @@ export function TextareaField({
   );
 }
 
+type MarkdownFieldLayout = "fill" | "fit" | "flow";
+
+/** Expanded, the field fills the dialog body's column; a collapsed long-form
+ *  field of an expandable dialog fits the body's room; any other flows. */
+function markdownFieldLayout(
+  longForm: boolean | undefined,
+  expand: EditorExpand | undefined,
+): MarkdownFieldLayout {
+  if (expand?.expanded === true) return "fill";
+  return longForm === true && expand !== undefined ? "fit" : "flow";
+}
+
+// Fitting, the field renders no box, so its label and editor rows are items of
+// the body's flex column; the body's `space-y-4` margin on the field is lost
+// with its box, so the field puts it on its next sibling's top.
+const MARKDOWN_FIELD_CLASS: Record<MarkdownFieldLayout, string> = {
+  fill: "flex flex-1 flex-col gap-2",
+  fit: "contents space-y-2 [&+*]:mt-4",
+  flow: "space-y-2",
+};
+
 export function MarkdownField({
   label,
   placeholder,
@@ -157,20 +178,28 @@ export function MarkdownField({
 }) {
   const field = useFieldContext<string>();
   const id = useId();
-  const fill = expand?.expanded === true;
+  const layout = markdownFieldLayout(longForm, expand);
   return (
     // No `min-h-0` while filling: `min-height: auto` floors the field at its
     // label plus the editor's own minimum, so a short window scrolls the body
     // and the editor never paints over the fields below.
-    <div className={fill ? "flex flex-1 flex-col gap-2" : "space-y-2"}>
-      {label && <Label htmlFor={id}>{label}</Label>}
+    <div className={MARKDOWN_FIELD_CLASS[layout]}>
+      {label && (
+        <Label
+          htmlFor={id}
+          className={layout === "fit" ? "shrink-0" : undefined}
+        >
+          {label}
+        </Label>
+      )}
       <MarkdownEditor
         id={id}
         placeholder={placeholder}
         rows={rows}
         disabled={disabled}
         readOnly={readOnly}
-        fill={fill}
+        fill={layout === "fill"}
+        fit={layout === "fit"}
         longForm={longForm}
         expand={expand}
         textareaClassName={textareaClassName}

@@ -2168,8 +2168,9 @@ surface's own actions stay on the strip and a saved draft shows its first line t
 the choice is remembered across every conversation surface and across restarts, and the
 command palette's **Collapse or expand the comment box** toggles it too.
 
-A description box grows with what you write, and its corner drags it taller, up to most
-of the window's height. In a dialog that creates an issue, pull request, discussion,
+A description box grows with what you write, and its corner drags it taller, as far as
+the dialog has room; a longer draft then scrolls inside the box. In a dialog that
+creates an issue, pull request, discussion,
 Jira issue, project draft or status update, or edits an issue, pull request, project
 draft or status update, **Expand editor** (the arrows button at the right end of the
 Write / Preview row) or {{kbd:toggle-editor-expand}} grows the dialog to nearly the

@@ -1,14 +1,18 @@
 // Every `useExpandableEditor(open)` call in src/ (outside src/test/) wires the
 // whole hook through its own result: `expand={<result>.editor}` on the
 // description field, `<result>.contentClass` (the grown DialogContent),
-// `<result>.bodyClass` (the scroll body's flex column, without which the
-// expanded textarea collapses to its floor) and
+// `<result>.bodyClass` (the scroll body's flex column in both states: without
+// it the expanded textarea collapses to its floor, and a collapsed long draft
+// pushes the later fields out of view) and
 // `onKeyDown={<result>.composeKeyDown(` on a `<DialogContent` tag (the chord;
-// a form-level handler misses the X close). Bindings are read from each call,
-// so a dialog may name its result anything. ADOPTERS is the closed roster,
-// counted in calls per file: a dialog that drops the toggle, or a new one,
-// fails until the list follows. A FORWARDERS file passes its own `expand` on
-// and must spell `expand={expand}` on its `<MarkdownEditor` tag.
+// a form-level handler misses the X close). The class call reading `bodyClass`
+// also holds the body's `min-h-0 flex-1`, its scroller (`DIALOG_SCROLL` or a
+// literal `overflow-y-auto`) and `space-y-4`, the gap MarkdownField's boxless
+// fit layout restates as its next sibling's margin. Bindings are read from
+// each call, so a dialog may name its result anything. ADOPTERS is the closed
+// roster, counted in calls per file: a dialog that drops the toggle, or a new
+// one, fails until the list follows. A FORWARDERS file passes its own `expand`
+// on and must spell `expand={expand}` on its `<MarkdownEditor` tag.
 // The guard targets accidental omissions, read on masked source (comments,
 // strings and JSX text blanked), and fails closed: a call whose result isn't a
 // plain `const` or whose argument isn't `open`, two results sharing a name in
@@ -29,10 +33,14 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  CLOSE,
   escapeRe,
   lineOf,
+  literalStrings,
   loadCorpus,
   maskNonCode,
+  matchBrace,
+  OPEN,
   srcEntries,
   tagEnd,
 } from "./lib/ts-mask.mjs";
@@ -225,6 +233,66 @@ function scan(files) {
   return { problems, calls };
 }
 
+/** The classes every adopter's scroll body carries beside `bodyClass`. */
+const BODY_CLASSES = ["space-y-4", "min-h-0", "flex-1"];
+
+/** Index of the innermost `(` enclosing `index` in masked text, or -1. */
+function enclosingParen(masked, index) {
+  let depth = 0;
+  for (let i = index - 1; i >= 0; i--) {
+    if (CLOSE.has(masked[i])) depth++;
+    else if (OPEN.has(masked[i])) {
+      if (depth === 0) return masked[i] === "(" ? i : -1;
+      depth--;
+    }
+  }
+  return -1;
+}
+
+/** The problems with the class call around each `<result>.bodyClass` read in
+ *  `files`: it must hold BODY_CLASSES as literal classes and a scroller. */
+function bodyClassProblems(files) {
+  const problems = [];
+  for (const [rel, text] of files) {
+    const masked = maskNonCode(text, rel.endsWith(".tsx"));
+    const at = (i) => `${rel}:${lineOf(text, i)}`;
+    const names = [
+      ...masked.matchAll(
+        new RegExp(`\\bconst\\s+(${IDENT})\\s*=\\s*${HOOK}\\s*\\(`, "g"),
+      ),
+    ].map((m) => m[1]);
+    let reads = 0;
+    for (const name of names)
+      for (const m of masked.matchAll(
+        new RegExp(`(?<![\\w$.])${escapeRe(name)}\\s*\\.\\s*bodyClass\\b`, "g"),
+      )) {
+        reads++;
+        const open = enclosingParen(masked, m.index);
+        const close = open === -1 ? -1 : matchBrace(masked, open);
+        if (close === -1) {
+          problems.push(`${at(m.index)}: bodyClass isn't read inside a call`);
+          continue;
+        }
+        const classes = new Set(
+          literalStrings(text, masked, open, close).flatMap((s) =>
+            s.split(/\s+/),
+          ),
+        );
+        for (const cls of BODY_CLASSES)
+          if (!classes.has(cls))
+            problems.push(`${at(m.index)}: the scroll body lacks ${cls}`);
+        const scroller =
+          /(?<![\w$.])DIALOG_SCROLL(?![\w$])/.test(masked.slice(open, close)) ||
+          classes.has("overflow-y-auto");
+        if (!scroller)
+          problems.push(`${at(m.index)}: the scroll body has no scroller`);
+      }
+    if (reads === 0) problems.push(`${rel}: no bodyClass read`);
+  }
+  if (files.length === 0) problems.push("no files scanned");
+  return problems;
+}
+
 const corpus = () =>
   loadCorpus(
     srcEntries(
@@ -264,6 +332,43 @@ test("every call passing the expand editor wires the whole hook", () => {
   const { problems, calls } = scan(corpus());
   assert.deepEqual(problems, []);
   assert.deepEqual(calls, ADOPTERS);
+});
+
+test("every adopter's scroll body spaces its fields with space-y-4", () => {
+  const files = Object.keys(ADOPTERS).map(real);
+  assert.deepEqual(bodyClassProblems(files), []);
+});
+
+test("mutation: an adopter body spaced other than space-y-4 fails", () => {
+  const { problems, calls } = scan([mutant("space-y-4", "space-y-3")]);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(calls, { [EDIT]: 1 });
+  const found = bodyClassProblems([mutant("space-y-4", "space-y-3")]);
+  assert.equal(found.length, 1, found.join("\n"));
+  assert.match(
+    found[0],
+    new RegExp(`^${escapeRe(EDIT)}:\\d+: the scroll body lacks space-y-4$`),
+  );
+});
+
+test("mutation: a body class only in a comment, or without a scroller, fails", () => {
+  const commented = bodyClassProblems([
+    mutant('"min-h-0 flex-1 space-y-4",', '/* "min-h-0 flex-1 space-y-4", */'),
+  ]);
+  assert.deepEqual(
+    commented.map((p) => p.replace(/^[^:]+:\d+: /, "")),
+    [
+      "the scroll body lacks space-y-4",
+      "the scroll body lacks min-h-0",
+      "the scroll body lacks flex-1",
+    ],
+  );
+  const unscrolled = bodyClassProblems([
+    mutant('DIALOG_SCROLL,\n                "min', '"min'),
+  ]);
+  assert.equal(unscrolled.length, 1, unscrolled.join("\n"));
+  assert.match(unscrolled[0], /the scroll body has no scroller$/);
+  assert.deepEqual(bodyClassProblems([]), ["no files scanned"]);
 });
 
 test("mutation: a dialog without its bodyClass fails", () => {

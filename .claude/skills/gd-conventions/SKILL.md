@@ -846,7 +846,19 @@ chords).
   call, that each use is present on the result: a member read for the two
   classes, `composeKeyDown` on a `<DialogContent` tag, `editor` only as
   `expand={…}`, the argument `open`; it targets accidental omissions, not
-  where the classes land). `composeKeyDown` runs the dialog's handler first,
+  where the classes land). `bodyClass` makes the body a flex column in both
+  states and, collapsed, keeps every other child from shrinking: a `longForm`
+  field given `expand` renders its wrapper and editor root with
+  `display: contents` while collapsed (`MarkdownEditor`'s `fit`), so the
+  textarea or Preview is the body's one shrinkable item, floored at
+  `min-h-24`, and the later fields stay in view. So the field is a direct
+  child of the scroll body, the body spaces its children with `space-y-4`
+  (the field restates it as its next sibling's `mt-4`; the same script pins
+  each body's `space-y-4`, `min-h-0 flex-1` and scroller), and nothing reads
+  the editor root's geometry. Flex-column wrappers can't do this:
+  `min-height: auto` takes the draft's height, and `min-h-0` loses the floor
+  (the box paints over the next field).
+  `composeKeyDown` runs the dialog's handler first,
   and a key that handler prevents is never the chord's, so the dialog's own
   keys (mod+enter submit) win over a rebinding. Both dialog-local chords
   (Expand and `useGenerateChord`) decline any key a control inside the dialog
