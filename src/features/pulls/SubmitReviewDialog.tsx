@@ -1,4 +1,11 @@
-import { type RefObject, useEffect, useId, useRef, useState } from "react";
+import {
+  type RefObject,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL_X_HIDDEN } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -22,7 +29,9 @@ import type { ReviewVerdict } from "@/lib/git/api";
 import { useForgeGhHost } from "@/lib/git/host";
 import {
   isPendingFor,
+  pendingWriteMatching,
   usePendingPrWrites,
+  usePendingRepoWrites,
   useSubmitReview,
 } from "@/lib/git/queries";
 import type { DraftCommentIn, RemoteLens } from "@/lib/git/types";
@@ -34,6 +43,8 @@ import {
 } from "@/lib/offline-writes";
 import type { PrNoun } from "@/lib/pulls/pr-state";
 import {
+  type ClearReviewDraftsVars,
+  LOCAL_REVIEW_WRITES_FAMILY,
   useClearReviewDrafts,
   useReviewDrafts,
 } from "@/lib/pulls/review-drafts";
@@ -99,8 +110,8 @@ function dropAsked(asked: RefObject<ConfirmRequest | null>) {
 /**
  * The dialog's `onOpenChange` for a parent that keeps one open flag across
  * entities and keys the dialog on `entityKey`: it acts only while `entityKey` is
- * still the parent's, so a post that settles after a switch (its dialog already
- * unmounted) never closes the next entity's dialog.
+ * still the parent's, so a post that settles after a switch never closes another
+ * entity's dialog. A later instance of the SAME entity is `shownInstance`'s job.
  */
 export function useEntityOpenChange(
   entityKey: string,
@@ -113,13 +124,25 @@ export function useEntityOpenChange(
 }
 
 /**
+ * The dialog instance last SHOWN for each pull request (`repoPath#lens#number`):
+ * a post's success closes the parent's flag only while its sender is still that
+ * instance, so one shown since (a switch away and back, a remount) keeps its text.
+ * An instance mounted while its tab is hidden is recorded once shown; until then
+ * the previous one's success still closes the flag, as nobody has seen the new
+ * one. Never deleted, since an `<Activity>` hide runs cleanups while the sender
+ * stays mounted. Read in handlers and continuations only, never during render.
+ */
+const shownInstance = new Map<string, object>();
+
+/**
  * The submit-a-review dialog: a verdict radio (Comment always; Approve / Request
  * changes disabled-with-reason until the provider allows them), an optional summary
  * (REQUIRED for Request changes), and a submit that posts the pending drafts as
- * one batch review. On success it clears the drafts, closes, and toasts the
- * posted count; on error it stays open and shows the error's one-line summary,
- * which keeps a partial-posting headline from GitLab/Bitbucket ahead of any
- * rewrite. Usable with zero drafts too (a plain verdict + summary review).
+ * one batch review. On success it closes (while it is still the instance shown for
+ * its PR), toasts the posted count, then clears the drafts it sent; on error it
+ * stays open and shows the error's one-line summary, which keeps a
+ * partial-posting headline from GitLab/Bitbucket ahead of any rewrite. Usable with
+ * zero drafts too (a plain verdict + summary review).
  */
 export function SubmitReviewDialog({
   repoPath,
@@ -161,12 +184,19 @@ export function SubmitReviewDialog({
   // observer notification later. A boolean suffices: the parent keys this per PR.
   const [sending, setSending] = useState(false);
   // The parent re-keys this dialog on the PR identity, so a switch can unmount it
-  // mid-submit — past `handleOpenChange`'s pending guard. That takes away BOTH of
-  // this component's report channels: the inline error below has nowhere to render
-  // (hence the catch's toast fallback), and react-query stops delivering `mutate`
-  // callbacks once the observer loses its listeners (hence `mutateAsync` in the
-  // cleanup). Either loss would let a failed or PARTIAL post read as success.
+  // mid-submit, past `handleOpenChange`'s pending guard. That takes away the inline
+  // error (hence the catch's toast fallback) and `mutate`'s per-call callbacks
+  // (hence `mutateAsync`). False while a tab hides the dialog too, so it is no
+  // instance identity: that is `instance` below.
   const mounted = useRef(true);
+  // One object for this instance's whole life; a remount under the same key gets
+  // a new one. Recorded from a layout effect, in the commit that shows it and
+  // before any press reaches it, with no cleanup (see `shownInstance`).
+  const [instance] = useState(() => ({}));
+  const instanceKey = `${repoPath}#${lens}#${number}`;
+  useLayoutEffect(() => {
+    shownInstance.set(instanceKey, instance);
+  }, [instanceKey, instance]);
   // The prompt this dialog opened. It is repo-scoped, so it would outlive a
   // same-repo PR switch (which re-keys this dialog) or a parent-side close.
   const asked = useRef<ConfirmRequest | null>(null);
@@ -222,9 +252,24 @@ export function SubmitReviewDialog({
       number,
       lens,
     );
+  // Until an earlier post's sent comments have left the list, a dialog left open
+  // through that post's success would send them again. Also holds while the user's
+  // own discard-all for this number runs, and during any read of the list (first
+  // load, a retry, a re-read after an invalidation).
+  const localReviewWrites = usePendingRepoWrites(
+    LOCAL_REVIEW_WRITES_FAMILY,
+    repoPath,
+  );
+  const sentLeaving =
+    pendingWriteMatching(
+      localReviewWrites,
+      "clear-drafts",
+      (v: ClearReviewDraftsVars) => v.number === number,
+    ) !== undefined || drafts.isFetching;
   // `locked` carries the press-time `sending`, so a second press before the
   // cache notification lands can't post the review twice.
-  const submitHeld = locked || submitInFlight || headHeldReason !== null;
+  const submitHeld =
+    locked || submitInFlight || sentLeaving || headHeldReason !== null;
   // Submit holds offline rather than park: a parked post keeps `pending` set,
   // which locks this dialog open until the connection returns.
   const offlineHold = useOfflineHold();
@@ -249,14 +294,26 @@ export function SubmitReviewDialog({
   });
 
   // Every close this dialog makes resets its transient state, so a reopen never
-  // shows a stale verdict/summary/error. The success close calls it directly:
-  // it runs past the lock below, and asks nothing.
-  function closeAndReset() {
+  // shows a stale verdict/summary/error.
+  function resetTransient() {
     setVerdict("comment");
     setSummary("");
     setError(null);
     mayHavePosted.current = false;
+  }
+
+  // The user's close, reached through `handleOpenChange`.
+  function closeAndReset() {
+    resetTransient();
     onOpenChange(false);
+  }
+
+  // The success close: it runs past the lock and asks nothing, and closes the
+  // parent's flag only while this instance is still the one last shown for its
+  // PR, so a newer instance of the same PR stays open with its text.
+  function closeAfterPost() {
+    resetTransient();
+    if (shownInstance.get(instanceKey) === instance) onOpenChange(false);
   }
 
   // Refused while a submit runs: Escape, the X and a backdrop press can't be
@@ -312,6 +369,7 @@ export function SubmitReviewDialog({
       ...(d.startLine ? { startLine: d.startLine } : {}),
       body: d.body,
     }));
+    const sent = state.draftList.map(({ id, body }) => ({ id, body }));
     const sentSummary = state.summary.trim() || undefined;
     let result: Awaited<ReturnType<typeof submitReview.mutateAsync>>;
     setSending(true);
@@ -342,22 +400,27 @@ export function SubmitReviewDialog({
       setSending(false);
     }
     // The review posted. From here Submit must NEVER re-arm — a second click
-    // would double-post the batch. Always close + confirm, regardless of what
-    // clearing the local drafts does next.
-    closeAndReset();
+    // would double-post the batch. The sender always resets and toasts, whatever
+    // the clear does next, and closes the parent's flag only while it is still the
+    // instance last shown for its PR.
+    closeAfterPost();
     toast.success(
       `Review submitted — ${result.posted} comment${result.posted === 1 ? "" : "s"} posted on ${remoteLabel}`,
     );
     // Clearing the (client-only) drafts is a best-effort cleanup AFTER the post
     // landed; a failure here can't un-post, so surface it as a non-blocking
     // warning pointing at the pending bar's Discard — never as a submit error.
-    clearDrafts
-      .mutateAsync({ number })
-      .catch(() =>
-        toast.warning(
-          "Review posted, but clearing the pending comments failed — discard them from the pending review bar so they aren't submitted again.",
-        ),
-      );
+    // It clears only what was sent, matched by id and body: a comment added or
+    // edited since the press stays pending, and a post that sent none clears none.
+    if (sent.length > 0) {
+      clearDrafts
+        .mutateAsync({ number, sent })
+        .catch(() =>
+          toast.warning(
+            "Review posted, but clearing the pending comments failed — discard them from the pending review bar so they aren't submitted again.",
+          ),
+        );
+    }
   }
 
   return (
@@ -447,7 +510,7 @@ export function SubmitReviewDialog({
                   return "A summary is required to request changes.";
                 case submitInFlight:
                   return pendingWriteReason(submitPaused, ACT_PENDING_REASON);
-                case locked:
+                case locked || sentLeaving:
                   return ACT_PENDING_REASON;
                 default:
                   return offlineHold;

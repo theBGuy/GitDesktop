@@ -30,7 +30,10 @@ import {
 import { TabPanel } from "@/features/repository/TabPanel";
 import { forgePrReviewSubmit } from "@/lib/git/api";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
-import type { ReviewDraft } from "@/lib/pulls/review-drafts";
+import type {
+  ClearReviewDraftsVars,
+  ReviewDraft,
+} from "@/lib/pulls/review-drafts";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
@@ -55,14 +58,17 @@ const { DRAFTS, NO_DRAFTS, shownDrafts, clearDrafts } = vi.hoisted(() => {
     DRAFTS,
     NO_DRAFTS: [] as ReviewDraft[],
     shownDrafts: { list: DRAFTS },
-    clearDrafts: { mutateAsync: async (_: { number: number }) => undefined },
+    clearDrafts: {
+      mutateAsync: async (_: ClearReviewDraftsVars) => undefined,
+    },
   };
 });
 vi.mock("@/lib/pulls/review-drafts", () => ({
+  LOCAL_REVIEW_WRITES_FAMILY: "local-review-write",
   useReviewDrafts: () => ({ data: shownDrafts.list }),
   useClearReviewDrafts: () => ({
     isPending: false,
-    mutateAsync: (v: { number: number }) => clearDrafts.mutateAsync(v),
+    mutateAsync: (v: ClearReviewDraftsVars) => clearDrafts.mutateAsync(v),
   }),
 }));
 // The editor stands in as a textarea; the dialog reads value/onChange/readOnly.
@@ -352,7 +358,7 @@ describe("Keep editing and Discard (AC-S3 prompt half, AC-S5)", () => {
 
 describe("app closes (AC-S3)", () => {
   // Control: the success path calls `guard.requestClose()` in place of
-  // `closeAndReset()`; first failure: the closed-call count.
+  // `closeAfterPost()`; first failure: the closed-call count.
   it("a successful submit over a typed summary closes without asking and resets", async () => {
     vi.mocked(forgePrReviewSubmit).mockResolvedValue({
       posted: 1,
@@ -367,9 +373,48 @@ describe("app closes (AC-S3)", () => {
     await waitFor(() => expect(dialog()).toBeNull());
     expect(ask).not.toHaveBeenCalled();
     ask.mockRestore();
+    // The post carried the shown draft, so a clear of it clears what was sent.
+    const [shown] = DRAFTS;
+    expect(forgePrReviewSubmit).toHaveBeenCalledWith(
+      REPO,
+      expect.objectContaining({
+        number: 7,
+        comments: [
+          {
+            path: shown.path,
+            line: shown.line,
+            side: shown.side,
+            body: shown.body,
+          },
+        ],
+      }),
+      "origin",
+    );
+    // Only what was sent clears, named by id and body.
+    expect(clearDrafts.mutateAsync).toHaveBeenCalledTimes(1);
+    expect(clearDrafts.mutateAsync).toHaveBeenCalledWith({
+      number: 7,
+      sent: [{ id: "d1", body: "Rename this." }],
+    });
     await user.click(screen.getByRole("button", { name: "Reopen" }));
     await waitFor(() => expect(dialog()).not.toBeNull());
     expect(summaryBox()).toHaveValue("");
+  });
+
+  it("a successful submit that sent no comments starts no clear", async () => {
+    shownDrafts.list = NO_DRAFTS;
+    vi.mocked(toast.success).mockClear();
+    vi.mocked(forgePrReviewSubmit).mockResolvedValue({
+      posted: 0,
+      total: 0,
+      verdictApplied: false,
+    });
+    const { user, onOpenChange } = mount();
+    await user.type(summaryBox(), "Summary only");
+    await user.click(submitButton());
+    await waitFor(() => expect(closedCalls(onOpenChange)).toBe(1));
+    expect(toast.success).toHaveBeenCalled();
+    expect(clearDrafts.mutateAsync).not.toHaveBeenCalled();
   });
 
   it("a parent-side close under the prompt withdraws it", async () => {
@@ -452,14 +497,18 @@ const entity = {
   setNumber: (_n: number) => undefined as void,
   setOpen: (_o: boolean) => undefined as void,
   setVisible: (_v: boolean) => undefined as void,
+  setShown: (_s: boolean) => undefined as void,
 };
 
 // RemotePrView's wiring: one open flag for every pull request, closed by a
 // switch, and the dialog keyed per pull request (jsdom can't stage the switch
-// through RemotePrView itself).
+// through RemotePrView itself). `shown` stands in for RemotePrView's pane
+// returns that render no dialog: the element goes, the open flag stays.
 function EntityView() {
   const [number, setNumber] = useState(7);
   const [open, setOpen] = useState(true);
+  const [shown, setShown] = useState(true);
+  entity.setShown = setShown;
   const entityKey = `${REPO}#origin#${number}`;
   const [lastEntity, setLastEntity] = useState(entityKey);
   if (entityKey !== lastEntity) {
@@ -470,6 +519,7 @@ function EntityView() {
   entity.setOpen = setOpen;
   entity.open = open;
   const onOpenChange = useEntityOpenChange(entityKey, setOpen);
+  if (!shown) return null;
   return (
     <SubmitReviewDialog
       key={entityKey}
@@ -539,6 +589,89 @@ describe("a post that settles after a PR switch (AC-A2)", () => {
     expect(promptDialog()).toBeNull();
   });
 
+  // The reopened dialog is PR 7's again, so the entity key alone can't tell it
+  // from the one that sent the post. Submit there holds on the pending post;
+  // the summary box stays editable.
+  it("leaves a dialog reopened on the same pull request after a switch away and back alone", async () => {
+    vi.mocked(toast.success).mockClear();
+    const run = deferredSubmit();
+    const user = mountEntityHost();
+    await user.type(summaryBox(), "First review");
+    await user.click(submitButton());
+    await waitFor(() => expect(forgePrReviewSubmit).toHaveBeenCalled());
+
+    act(() => entity.setNumber(8));
+    await waitFor(() => expect(dialog()).toBeNull());
+    act(() => entity.setNumber(7));
+    act(() => entity.setOpen(true));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    await user.type(summaryBox(), "Second summary");
+
+    await act(async () => run.finish());
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(entity.open).toBe(true);
+    expect(dialog()).not.toBeNull();
+    expect(summaryBox()).toHaveValue("Second summary");
+    expect(promptDialog()).toBeNull();
+  });
+
+  // The new instance mounts while hidden, so it is recorded only at the reveal.
+  it("leaves a dialog reopened on the same pull request alone after a switch away and back made while the tab was hidden", async () => {
+    vi.mocked(toast.success).mockClear();
+    const run = deferredSubmit();
+    const user = mountEntityHost();
+    await user.type(summaryBox(), "First review");
+    await user.click(submitButton());
+    await waitFor(() => expect(forgePrReviewSubmit).toHaveBeenCalled());
+
+    act(() => entity.setVisible(false));
+    act(() => entity.setNumber(8));
+    // Written during render: the hidden subtree rendered the switch, so the
+    // sender is gone before the reveal rather than kept by a folded 7 -> 7.
+    expect(entity.open).toBe(false);
+    act(() => entity.setNumber(7));
+    act(() => entity.setVisible(true));
+    act(() => entity.setOpen(true));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    await user.type(summaryBox(), "Second summary");
+
+    await act(async () => run.finish());
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(entity.open).toBe(true);
+    expect(dialog()).not.toBeNull();
+    expect(summaryBox()).toHaveValue("Second summary");
+    expect(promptDialog()).toBeNull();
+  });
+
+  // Pin: the instance that sent is still the one reopened, so its own success
+  // closes it. A token minted per open instead of per instance turns it red.
+  it("closes the same instance closed parent-side and reopened while its post runs", async () => {
+    vi.mocked(toast.success).mockClear();
+    const run = deferredSubmit();
+    const user = mountEntityHost();
+    await user.type(summaryBox(), "Sent text");
+    await user.click(submitButton());
+    await waitFor(() => expect(forgePrReviewSubmit).toHaveBeenCalled());
+
+    act(() => entity.setOpen(false));
+    await waitFor(() => expect(dialog()).toBeNull());
+    act(() => entity.setOpen(true));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(summaryBox()).toHaveAttribute("readonly");
+    expect(summaryBox()).toHaveValue("Sent text");
+
+    await act(async () => run.finish());
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    expect(entity.open).toBe(false);
+    await waitFor(() => expect(dialog()).toBeNull());
+  });
+
   // Control: `!==` for `===` in useEntityOpenChange; red: the dialog-closed
   // waitFor.
   it("a same-PR success still closes and resets", async () => {
@@ -557,9 +690,10 @@ describe("a post that settles after a PR switch (AC-A2)", () => {
   });
 
   // A tab hide runs the effect cleanups of the dialog and of the hook's owner
-  // while the same dialog stays open. Controls: gate closeAndReset's
-  // `onOpenChange(false)` on `mounted.current` and drop the entity check; or
-  // make useEntityOpenChange return early once its owner's effect cleanup ran.
+  // while the same dialog stays open. Controls: gate closeAfterPost's
+  // `onOpenChange(false)` on `mounted.current` in place of the instance record,
+  // and drop the entity check; or make useEntityOpenChange return early once its
+  // owner's effect cleanup ran.
   // Red for both: `entity.open` after the show.
   it("a same-PR success that settles while the tab is hidden still closes and resets", async () => {
     vi.mocked(toast.success).mockClear();
@@ -579,5 +713,72 @@ describe("a post that settles after a PR switch (AC-A2)", () => {
     act(() => entity.setOpen(true));
     await waitFor(() => expect(dialog()).not.toBeNull());
     expect(summaryBox()).toHaveValue("");
+  });
+});
+
+// RemotePrView's pane returns (loading, offline, error, conflict takeover) render
+// no dialog while the key and the open flag stay as they were.
+describe("a same-pull-request remount", () => {
+  it("leaves the dialog shown again before the post settles open with its summary", async () => {
+    vi.mocked(toast.success).mockClear();
+    const run = deferredSubmit();
+    const user = mountEntityHost();
+    await user.type(summaryBox(), "First review");
+    await user.click(submitButton());
+    await waitFor(() => expect(forgePrReviewSubmit).toHaveBeenCalled());
+
+    act(() => entity.setShown(false));
+    await waitFor(() => expect(dialog()).toBeNull());
+    act(() => entity.setShown(true));
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(summaryBox()).toHaveValue("");
+    await user.type(summaryBox(), "Second summary");
+
+    await act(async () => run.finish());
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(entity.open).toBe(true);
+    expect(dialog()).not.toBeNull();
+    expect(summaryBox()).toHaveValue("Second summary");
+    expect(promptDialog()).toBeNull();
+  });
+
+  it("closes the host's flag when the post settles while no dialog is shown", async () => {
+    vi.mocked(toast.success).mockClear();
+    const run = deferredSubmit();
+    const user = mountEntityHost();
+    await user.type(summaryBox(), "First review");
+    await user.click(submitButton());
+    await waitFor(() => expect(forgePrReviewSubmit).toHaveBeenCalled());
+
+    act(() => entity.setShown(false));
+    await waitFor(() => expect(dialog()).toBeNull());
+    await act(async () => run.finish());
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    expect(entity.open).toBe(false);
+    act(() => entity.setShown(true));
+    expect(dialog()).toBeNull();
+  });
+
+  // Control: record `shownInstance` during render in place of the layout
+  // effect; red: `entity.open` after the hidden settle.
+  it("an instance mounted while its tab is hidden is not the one shown", async () => {
+    vi.mocked(toast.success).mockClear();
+    const run = deferredSubmit();
+    const user = mountEntityHost();
+    await user.type(summaryBox(), "First review");
+    await user.click(submitButton());
+    await waitFor(() => expect(forgePrReviewSubmit).toHaveBeenCalled());
+
+    act(() => entity.setVisible(false));
+    act(() => entity.setShown(false));
+    // A new instance mounts hidden while the host's flag stays set.
+    act(() => entity.setShown(true));
+    expect(entity.open).toBe(true);
+    await act(async () => run.finish());
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    expect(entity.open).toBe(false);
   });
 });
