@@ -1,11 +1,16 @@
+import {
+  elementScroll,
+  type VirtualizerOptions,
+} from "@tanstack/react-virtual";
 import { useLayoutEffect, useRef } from "react";
 import { hasChordModifier } from "@/lib/hotkeys/binding";
 import { type ListScrollKey, type UiState, useUiStore } from "@/lib/stores/ui";
 
 // Restores each sidebar list's scrollTop once per tab, per repository visit, per stay in
 // the repository view, and records it as the user scrolls. The marks are per TAB, never
-// per element or hook instance: a host that remounts over the same scroller must not
-// restore again. A list that empties and refills in one visit is not restored: a new
+// per element or hook instance: a host that remounts over the same scroller never
+// restores a completed restore again, while a still-pending one is re-applied once on
+// that attach. A list that empties and refills in one visit is not restored: a new
 // scroller starts where the DOM puts it, and a retained scroller whose restore is still
 // pending gets it re-applied when its content grows back.
 
@@ -80,6 +85,16 @@ function restoreOf(tab: ListScrollKey, live: Live) {
     : undefined;
 }
 
+// The element's offset as the store may keep it: WebKit's rubber-band reports a scrollTop
+// past either end, and a saved overshoot would land a later return past the content. A
+// box with no measurable range (not laid out) keeps its reading. Never applied to a
+// stored target, which may legitimately exceed content still arriving.
+function sampled(el: HTMLElement): number {
+  const top = Math.max(el.scrollTop, 0);
+  const max = el.scrollHeight - el.clientHeight;
+  return max > 0 ? Math.min(top, max) : top;
+}
+
 // Writes a pending target again and reads it back: null when nothing was pending (no
 // write), else whether it still is.
 function reapply(
@@ -97,7 +112,10 @@ function reapply(
 
 /** Whether a gesture event is the user touching the list. */
 function isListGesture(e: Event): boolean {
-  if (e.target instanceof Element && e.target.closest('[role="tablist"]'))
+  if (
+    e.target instanceof Element &&
+    e.target.closest("[data-repo-sidebar-tabs]")
+  )
     return false;
   if (e instanceof KeyboardEvent)
     return !hasChordModifier(e) && !NON_GESTURE_KEYS.has(e.key);
@@ -125,7 +143,7 @@ function listen(
   const onScroll = () => {
     const at = liveRepo();
     if (at === null || !isSettled(tab, at.live)) return;
-    const top = el.scrollTop;
+    const top = sampled(el);
     const r = restoreOf(tab, at.live);
     if (r !== undefined) {
       // The band stays anchored on the write: a slow scroll of 1 px steps still records.
@@ -148,7 +166,7 @@ function listen(
     } else {
       marks.set(tab, { visit: at.live.repoVisit, repoPath: at.repoPath });
     }
-    at.live.setListScroll(at.repoPath, tab, el.scrollTop);
+    at.live.setListScroll(at.repoPath, tab, sampled(el));
   };
   // Gestures listen on the whole sidebar (minus its tab list), else on the ScrollArea
   // root, whose scrollbars are siblings of the viewport.
@@ -156,8 +174,9 @@ function listen(
     el.closest("[data-repo-sidebar]") ??
     el.closest('[data-slot="scroll-area"]') ??
     el;
-  // Capture runs ahead of a virtualizer's own listener at the target, whose synchronous
-  // commit would otherwise re-apply a pending target before this sees the user's move.
+  // In the capture phase this runs before every listener registered on the scroller
+  // without capture, a virtualizer's included, so the user's move is recorded (and a
+  // pending restore ended) before any of them can re-apply or move the list.
   el.addEventListener("scroll", onScroll, { capture: true, passive: true });
   for (const type of GESTURES)
     gestureTarget.addEventListener(type, onGesture, { passive: true });
@@ -190,6 +209,9 @@ export function useListScroll(options: ListScrollOptions): {
   const returning = useRef(false);
   const committed = useRef<string | null>(null);
   const write = useRef<(top: number) => void>(() => undefined);
+  // Read only to re-render: a batched A -> B -> A leaves the host's props unchanged,
+  // and the new visit still needs a commit to settle in.
+  useUiStore((s) => s.repoVisit);
   const observer = useRef<{
     ro: ResizeObserver;
     el: HTMLElement;
@@ -236,7 +258,7 @@ export function useListScroll(options: ListScrollOptions): {
         live.repoPath === repoPath &&
         isSettled(tab, live)
       )
-        live.setListScroll(repoPath, tab, el.scrollTop);
+        live.setListScroll(repoPath, tab, sampled(el));
     }
     // The render is behind the store: nothing is written for a repository or a view
     // the store has left.
@@ -254,7 +276,7 @@ export function useListScroll(options: ListScrollOptions): {
       if (arrival) {
         restores.delete(tab);
         unobserve();
-        live.setListScroll(repoPath, tab, el.scrollTop);
+        live.setListScroll(repoPath, tab, sampled(el));
         return;
       }
       // Only an attach (an <Activity> show, a host remount) re-applies here; an ordinary
@@ -270,6 +292,8 @@ export function useListScroll(options: ListScrollOptions): {
       watch(el, tab);
       return;
     }
+    // A new visit: an observer a previous visit's pending restore left is not this one's.
+    unobserve();
     const settle = (top: number, keep: boolean) => {
       write.current(top);
       const seen = el.scrollTop;
@@ -308,7 +332,13 @@ export function useListScroll(options: ListScrollOptions): {
       observer.current = { ro, el, observed: new Set() };
     }
     const { ro, observed } = observer.current;
-    for (const node of [el, ...Array.from(el.children)]) {
+    const current = new Set<Element>([el, ...Array.from(el.children)]);
+    for (const node of observed) {
+      if (current.has(node)) continue;
+      observed.delete(node);
+      ro.unobserve(node);
+    }
+    for (const node of current) {
       if (observed.has(node)) continue;
       observed.add(node);
       ro.observe(node);
@@ -338,6 +368,22 @@ export function useListScroll(options: ListScrollOptions): {
       const max = Math.max(0, at.el.scrollHeight - at.el.clientHeight);
       r.seen = Math.min(Math.max(top, 0), max);
     },
+  };
+}
+
+/** A virtualizer's `scrollToFn` for a list that adopts the hook: a row measured above
+ *  the offset moves it by the size difference, and that write is the restore's own echo,
+ *  not the user's scroll. `hookRef` holds the hook's return, set after the hook call. */
+export function echoingScrollToFn<
+  TScroll extends Element,
+  TItem extends Element,
+>(hookRef: {
+  readonly current: { expectEcho: (top: number) => void } | null;
+}): VirtualizerOptions<TScroll, TItem>["scrollToFn"] {
+  return (offset, options, instance) => {
+    if (options.adjustments)
+      hookRef.current?.expectEcho(offset + options.adjustments);
+    elementScroll(offset, options, instance);
   };
 }
 

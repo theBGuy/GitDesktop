@@ -4,7 +4,7 @@ import {
   CaretRightIcon,
   ListChecksIcon,
 } from "@phosphor-icons/react";
-import { elementScroll, useVirtualizer } from "@tanstack/react-virtual";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   useCallback,
   useEffect,
@@ -34,7 +34,7 @@ import { useTodoScan } from "@/lib/git/queries";
 import type { TodoScanItem } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { useListFilter } from "@/lib/stores/list-filters";
-import { useListScroll } from "@/lib/stores/list-scroll";
+import { echoingScrollToFn, useListScroll } from "@/lib/stores/list-scroll";
 import { useUiStore } from "@/lib/stores/ui";
 import {
   ARIA_DISABLED_CLASS,
@@ -160,13 +160,7 @@ export function CodeTodosPanel({
   const virtualizer = useVirtualizer({
     count: flatRows.length,
     getScrollElement: () => scrollEl,
-    // A row measured above the offset moves it by the size difference: that
-    // write is the restore's own echo, not the user's scroll.
-    scrollToFn: (offset, options, instance) => {
-      if (options.adjustments)
-        scrollRef.current?.expectEcho(offset + options.adjustments);
-      elementScroll(offset, options, instance);
-    },
+    scrollToFn: echoingScrollToFn(scrollRef),
     estimateSize: (i) => (flatRows[i].type === "header" ? 28 : 32),
     // Key by row identity, not index: the filter and collapsing a group permute
     // headers and items through the same indexes, and an index key hands a 28px

@@ -8,7 +8,6 @@ import {
 } from "@phosphor-icons/react";
 import {
   defaultRangeExtractor,
-  elementScroll,
   type Range,
   useVirtualizer,
 } from "@tanstack/react-virtual";
@@ -89,7 +88,7 @@ import {
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { useListFilter } from "@/lib/stores/list-filters";
-import { useListScroll } from "@/lib/stores/list-scroll";
+import { echoingScrollToFn, useListScroll } from "@/lib/stores/list-scroll";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
@@ -3479,13 +3478,7 @@ function VirtualizedChangeList({
   const rowVirtualizer = useVirtualizer({
     count,
     getScrollElement: () => scrollEl,
-    // A row measured above the offset moves it by the size difference: that
-    // write is the restore's own echo, not the user's scroll.
-    scrollToFn: (offset, options, instance) => {
-      if (options.adjustments)
-        scrollRef.current?.expectEcho(offset + options.adjustments);
-      elementScroll(offset, options, instance);
-    },
+    scrollToFn: echoingScrollToFn(scrollRef),
     estimateSize: (i) => {
       const r = flatRows[i];
       if (r.type === "file") return 28;

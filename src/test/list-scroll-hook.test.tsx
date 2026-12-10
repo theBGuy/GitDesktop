@@ -6,12 +6,11 @@ import {
   useEffect,
   useLayoutEffect,
   useRef,
-  useState,
 } from "react";
-import { flushSync } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __resetListScrollForTests,
+  echoingScrollToFn,
   type ListScrollOptions,
   scrollAreaViewport,
   useListScroll,
@@ -34,6 +33,8 @@ type HarnessProps = Partial<Omit<ListScrollOptions, "scroller">> & {
   extra?: boolean;
   /** A selection's reveal: scrolls the list there unless the hook is returning. */
   reveal?: number;
+  /** Replaces the first child with another element, as a re-keyed row does. */
+  swap?: boolean;
 };
 
 function Harness({
@@ -46,6 +47,7 @@ function Harness({
   log,
   extra,
   reveal,
+  swap,
 }: HarnessProps) {
   const ref = useRef<HTMLDivElement>(null);
   const scroll = useListScroll({
@@ -67,7 +69,11 @@ function Harness({
   });
   return (
     <div ref={ref} data-testid="list">
-      <div data-testid="content" />
+      {swap ? (
+        <div key="replacement" data-testid="replacement" />
+      ) : (
+        <div key="content" data-testid="content" />
+      )}
       {extra && <div data-testid="extra" />}
     </div>
   );
@@ -260,11 +266,36 @@ describe("recording", () => {
   it("records nothing for a visit the tab has not settled", () => {
     const { el, activate } = mountInert();
     activate();
+    // Not ready for the next visit, so its pass has not run.
+    activate({ ready: false });
     act(() =>
       useUiStore.setState({ repoVisit: 2, listScroll: { pulls: 500 } }),
     );
     scrollTo(el, 0);
     expect(st().listScroll.pulls).toBe(500);
+  });
+
+  it("settles a new visit that a batched A -> B -> A leaves with the same props", () => {
+    const { el, activate } = mountInert();
+    activate();
+    expect(el.scrollTop).toBe(300);
+    act(() => {
+      useUiStore.setState({ repoPath: B, repoVisit: 2 });
+      useUiStore.setState({ repoPath: A, repoVisit: 3 });
+    });
+    scrollTo(el, 120);
+    expect(st().listScroll.pulls).toBe(120);
+  });
+
+  it("stores an overshoot past the end as the end", () => {
+    const { el, activate } = mountInert();
+    // A 900 px range: 1000 of content in a 100 px viewport.
+    Object.defineProperty(el, "scrollHeight", { value: 1000 });
+    Object.defineProperty(el, "clientHeight", { value: 100 });
+    activate();
+    expect(el.scrollTop).toBe(300);
+    scrollTo(el, 950);
+    expect(st().listScroll.pulls).toBe(900);
   });
 
   it("records scrollTop once settled", () => {
@@ -535,6 +566,37 @@ describe("a restore the browser clamps short", () => {
     }
   });
 
+  it("drops the previous visit's observer when a new visit reuses the scroller", () => {
+    const ro = stubResizeObserver();
+    try {
+      const { props, rerender } = pendingAt100();
+      const observer = ro.observers.at(-1);
+      expect(observer?.disconnects).toBe(0);
+      // One commit: B's visit lands and the host renders it, not yet ready.
+      act(() => {
+        useUiStore.setState({ repoPath: B, repoVisit: 2 });
+        rerender(<Shown {...props} repoPath={B} ready={false} />);
+      });
+      expect(observer?.disconnects).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("stops observing a child a commit replaced", () => {
+    const ro = stubResizeObserver();
+    try {
+      const { props, activate, getByTestId } = pendingAt100();
+      const old = getByTestId("content");
+      activate({ ...props, swap: true });
+      const targets = ro.observers.at(-1)?.targets;
+      expect(targets?.has(old)).toBe(false);
+      expect(targets?.has(getByTestId("replacement"))).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("re-applies through the first notification of a child a commit adds", () => {
     const ro = stubResizeObserver();
     try {
@@ -627,52 +689,77 @@ describe("a restore the browser clamps short", () => {
     expect(st().listScroll.pulls).toBe(100);
   });
 
-  // A synchronous resize stands in for any re-apply that lands inside the
-  // virtualizer's own scroll handling, ahead of a bubble-phase listener.
-  it("takes a user scroll ahead of a virtualizer's synchronous commit", () => {
-    const ro = stubResizeObserver();
-    try {
-      const clamp = clampedList();
-      // Stands in for a virtualizer: its scroll listener, added before the
-      // hook's, commits synchronously and resizes its content.
-      function Virtualized() {
-        const ref = useRef<HTMLDivElement>(null);
-        const [, setTick] = useState(0);
-        useLayoutEffect(() => {
-          const el = ref.current;
-          if (el === null) return;
-          const onScroll = () => {
-            flushSync(() => setTick((n) => n + 1));
-            if (el.firstElementChild) ro.resize(el.firstElementChild);
-          };
-          el.addEventListener("scroll", onScroll, { passive: true });
-          return () => el.removeEventListener("scroll", onScroll);
-        }, []);
-        useListScroll({
-          repoPath: A,
-          tab: "pulls",
-          ready: true,
-          scrollTo: clamp.scrollTo,
-          scroller: () => ref.current,
-        });
-        return (
-          <div ref={ref} data-testid="list">
-            <div />
-          </div>
-        );
-      }
-      const r = render(<Virtualized />);
-      const el = r.getByTestId("list");
-      expect(el.scrollTop).toBe(100);
-      scrollTo(el, 60);
-      expect(st().listScroll.pulls).toBe(60);
-      expect(el.scrollTop).toBe(60);
-      clamp.state.max = 1000;
-      r.rerender(<Virtualized />);
-      expect(el.scrollTop).toBe(60);
-    } finally {
-      vi.unstubAllGlobals();
+  it("records the user's move before a listener registered earlier without capture runs", () => {
+    const clamp = clampedList();
+    // What the store held when the earlier, non-capture listener ran: a
+    // virtualizer's handler sees the move already recorded.
+    const seenByEarlier: (number | undefined)[] = [];
+    function Virtualized() {
+      const ref = useRef<HTMLDivElement>(null);
+      useLayoutEffect(() => {
+        const el = ref.current;
+        if (el === null) return;
+        const onScroll = () => seenByEarlier.push(st().listScroll.pulls);
+        el.addEventListener("scroll", onScroll, { passive: true });
+        return () => el.removeEventListener("scroll", onScroll);
+      }, []);
+      useListScroll({
+        repoPath: A,
+        tab: "pulls",
+        ready: true,
+        scrollTo: clamp.scrollTo,
+        scroller: () => ref.current,
+      });
+      return (
+        <div ref={ref} data-testid="list">
+          <div />
+        </div>
+      );
     }
+    const r = render(<Virtualized />);
+    const el = r.getByTestId("list");
+    expect(el.scrollTop).toBe(100);
+    scrollTo(el, 60);
+    expect(seenByEarlier).toEqual([60]);
+  });
+
+  it("takes a virtualizer's row-measure adjustment as the restore's echo", () => {
+    const hook: { current: ReturnType<typeof useListScroll> | null } = {
+      current: null,
+    };
+    function Echoing({ tab }: { tab: "pulls" | null }) {
+      const ref = useRef<HTMLDivElement>(null);
+      hook.current = useListScroll({
+        repoPath: A,
+        tab,
+        ready: true,
+        scroller: () => ref.current,
+      });
+      return <div ref={ref} data-testid="list" />;
+    }
+    const r = render(<Echoing tab={null} />);
+    const el = r.getByTestId("list");
+    Object.defineProperty(el, "scrollHeight", { value: 1000 });
+    Object.defineProperty(el, "clientHeight", { value: 100 });
+    el.scrollTo = ((options: ScrollToOptions) => {
+      el.scrollTop = options.top ?? el.scrollTop;
+    }) as typeof el.scrollTo;
+    el.scrollTop = 77;
+    r.rerender(<Echoing tab="pulls" />);
+    expect(el.scrollTop).toBe(300);
+    // virtual-core's instance as the wrapper reads it.
+    const instance = {
+      scrollElement: el,
+      options: { horizontal: false },
+    } as unknown as Parameters<
+      NonNullable<ReturnType<typeof echoingScrollToFn>>
+    >[2];
+    echoingScrollToFn(hook)(300, { adjustments: 24 }, instance);
+    expect(el.scrollTop).toBe(324);
+    fireEvent.scroll(el);
+    expect(st().listScroll.pulls).toBe(300);
+    scrollTo(el, 360);
+    expect(st().listScroll.pulls).toBe(360);
   });
 
   it("ends on a gesture and records where the list is", () => {
@@ -772,25 +859,50 @@ describe("the echo band", () => {
 });
 
 describe("what counts as a gesture", () => {
-  function Sidebar({ tab }: { tab: "pulls" | null }) {
+  // The sidebar's own tab strip, and an in-panel tab list (the agent list's
+  // Active/Kept switch) that belongs to the list.
+  function Sidebar({ ready = false, ...props }: HarnessProps) {
     return (
       <aside data-repo-sidebar>
-        <div role="tablist">
+        <div role="tablist" data-repo-sidebar-tabs>
           <button type="button">Pull requests</button>
         </div>
         <p data-testid="toolbar">toolbar</p>
-        <Shown tab={tab} ready={false} />
+        <div role="tablist">
+          <button type="button">Kept</button>
+        </div>
+        <Shown ready={ready} {...props} />
       </aside>
     );
   }
 
-  function mountSidebar() {
-    const r = render(<Sidebar tab={null} />);
+  function mountSidebar(props: HarnessProps = {}) {
+    const r = render(<Sidebar {...props} tab={null} />);
     const el = r.getByTestId("list");
     el.scrollTop = 77;
-    r.rerender(<Sidebar tab="pulls" />);
+    r.rerender(<Sidebar {...props} tab="pulls" />);
     return { r, el };
   }
+
+  /** The pass clamped at 100 against the stored 300, inside the sidebar. */
+  function pendingSidebar() {
+    const clamp = clampedList();
+    const mounted = mountSidebar({ ready: true, scrollTo: clamp.scrollTo });
+    expect(mounted.el.scrollTop).toBe(100);
+    return mounted;
+  }
+
+  it("takes a press on an in-panel tab list as a gesture that ends a pending restore", () => {
+    const { r } = pendingSidebar();
+    fireEvent.pointerDown(r.getByRole("button", { name: "Kept" }));
+    expect(st().listScroll.pulls).toBe(100);
+  });
+
+  it("leaves a pending restore alone on a press in the sidebar's own tab strip", () => {
+    const { r } = pendingSidebar();
+    fireEvent.pointerDown(r.getByRole("button", { name: "Pull requests" }));
+    expect(st().listScroll.pulls).toBe(300);
+  });
 
   it("takes a press anywhere on the sidebar", () => {
     const { r } = mountSidebar();

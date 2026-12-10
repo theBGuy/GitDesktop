@@ -493,6 +493,7 @@ const TRANSIENT_RESET: Partial<UiState> = {
   pendingPrSection: null,
   pendingReviewId: null,
   pendingPrAlign: false,
+  pendingCommitReveal: null,
   pendingIssueDraft: null,
   pendingCreate: null,
   repoSettingsRequest: null,
@@ -616,6 +617,11 @@ export interface UiState {
    *  Consumed by the panel once the state lands (`settlePrAlign`); a list
    *  reselection clears it, so it can only ever align the PR it opened. */
   pendingPrAlign: boolean;
+  /** One-shot: the commit hash an open from outside History (`openCommit`) asks the
+   *  commit list to scroll to, even on a return whose restored offset would otherwise
+   *  stand. A pick inside History, a restored place and a Back/Forward step leave it
+   *  null. Consumed by the list's reveal (`settleCommitReveal`). */
+  pendingCommitReveal: string | null;
   /** Selected issue on the Issues tab. */
   selectedIssue: SelectedIssue | null;
   /** Selected discussion (by number) on the Discussions tab. */
@@ -1026,6 +1032,9 @@ export interface UiState {
    *  undo removed it), not because the user chose to. A prune, so it never bumps
    *  {@link UiState.interactionEpoch}: a pending amend landing must not strand. */
   clearSelectedCommit: () => void;
+  /** Consumes {@link UiState.pendingCommitReveal}, only while it still names `hash`, so
+   *  an older reveal never clears a newer open's. Never bumps the epoch. */
+  settleCommitReveal: (hash: string) => void;
   /** Move the History selection onto a rewrite's new commit after its await lands (the
    *  edit-dates continuation). A landing, not a user action, so it never bumps
    *  {@link UiState.interactionEpoch}: a late bump would retire a newer action's continuation. */
@@ -1732,6 +1741,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     pendingPrSection: null,
     pendingReviewId: null,
     pendingPrAlign: false,
+    pendingCommitReveal: null,
     selectedIssue: null,
     selectedDiscussion: null,
     pendingIssueDraft: null,
@@ -2186,6 +2196,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       set((s) => ({
         repoTab: "history",
         selectedCommitHash: hash,
+        pendingCommitReveal: hash,
         interactionEpoch: s.interactionEpoch + 1,
       }));
     },
@@ -2347,9 +2358,15 @@ export const useUiStore = create<UiState>()((set, get) => {
     selectCommit: (hash) =>
       set((s) => ({
         selectedCommitHash: hash,
+        pendingCommitReveal: null,
         interactionEpoch: s.interactionEpoch + 1,
       })),
-    clearSelectedCommit: () => set({ selectedCommitHash: null }),
+    clearSelectedCommit: () =>
+      set({ selectedCommitHash: null, pendingCommitReveal: null }),
+    settleCommitReveal: (hash) => {
+      if (get().pendingCommitReveal === hash)
+        set({ pendingCommitReveal: null });
+    },
     landSelectedCommit: (hash) => set({ selectedCommitHash: hash }),
     setHistoryDatesHold: (hold) => {
       if (get().historyDatesHold !== hold) set({ historyDatesHold: hold });

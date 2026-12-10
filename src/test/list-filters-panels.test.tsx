@@ -24,6 +24,7 @@ import { PullRequestsPanel } from "@/features/pulls/PullRequestsPanel";
 import { ChangesPanel } from "@/features/repository/ChangesPanel";
 import { DependenciesCard } from "@/features/repository/insights/DependenciesCard";
 import { InsightsBoard } from "@/features/repository/insights/InsightsBoard";
+import { TabPanel } from "@/features/repository/TabPanel";
 import { FindingsPanel } from "@/features/security-findings/FindingsPanel";
 import { SessionList } from "@/features/sessions/SessionList";
 import { type AgentSession, useSessionsStore } from "@/features/sessions/store";
@@ -2617,6 +2618,95 @@ describe("History's commit list keeps its scroll per tab", () => {
     const before = shims.calls.length;
     pickRow((i) => `A commit ${i}`);
     await waitFor(() => expect(shims.calls.length).toBeGreaterThan(before));
+  });
+
+  /** History in a TabPanel shown only while History is the store's tab, as
+   *  RepositoryView mounts it, so a return that lands on another tab leaves the
+   *  list's pass to History's first show. */
+  function ShownOnHistory({ repo }: { repo: string }) {
+    const shown = useUiStore((s) => s.repoTab === "history");
+    return (
+      <TabPanel active={shown}>
+        <HistoryPanel repoPath={repo} />
+      </TabPanel>
+    );
+  }
+
+  /** A's list scrolled to 300 with row 140 selected, left on Changes for B and back:
+   *  the return lands on Changes, so History has not shown in A's new visit yet. */
+  async function returnOnChanges() {
+    renderLive((repo) => <ShownOnHistory repo={repo} />);
+    await waitFor(() => drawn(B));
+    openRepo(A);
+    act(() => st().setRepoTab("history"));
+    await waitFor(() => drawn(A));
+    shims.calls.length = 0;
+    act(() => st().selectCommit(hashOf(A, 140)));
+    await waitFor(() => expect(shims.calls.length).toBeGreaterThan(0));
+    const scroller = shims.calls[0].el;
+    scroller.scrollTop = 300;
+    fireEvent.scroll(scroller);
+    await waitFor(() => expect(st().listScroll.history).toBe(300));
+    act(() => st().setRepoTab("changes"));
+
+    openRepo(B);
+    await waitFor(() => drawn(B));
+    openRepo(A);
+    await waitFor(() => expect(st().repoPath).toBe(A));
+    await ticks(3);
+    expect(st().repoTab).toBe("changes");
+    expect(st().selectedCommitHash).toBe(hashOf(A, 140));
+    expect(st().listScroll.history).toBe(300);
+    shims.calls.length = 0;
+  }
+
+  /** The list scrolled far from 300 to the opened row: jsdom fires no scroll event
+   *  for the write, so one is sent, which the list records and the virtualizer draws
+   *  the window from; the row is then drawn inside the 600px viewport. */
+  async function expectRevealed(hash: string) {
+    const writtenPort = () =>
+      shims.calls.filter((c) => c.el.isConnected).at(-1)?.el;
+    await waitFor(() => expect(writtenPort()?.scrollTop).toBeGreaterThan(1000));
+    const port = writtenPort();
+    if (!port) throw new Error("no scroll write after the open");
+    // Read before the event: the redraw it causes measures rows, and the
+    // virtualizer's adjustment for them fires no event in jsdom.
+    const revealedAt = port.scrollTop;
+    act(() => fireEvent.scroll(port));
+    expect(st().listScroll.history).toBe(revealedAt);
+    expect(st().pendingCommitReveal).toBeNull();
+    await waitFor(() => {
+      const row = port.querySelector<HTMLElement>(`[data-hash="${hash}"]`);
+      if (!row) throw new Error("the opened row is not drawn");
+      const start = Number(
+        /translateY\((\d+)px\)/.exec(row.style.transform)?.[1],
+      );
+      expect(start).toBeGreaterThanOrEqual(port.scrollTop - 1);
+      expect(start + 32).toBeLessThanOrEqual(port.scrollTop + 600 + 1);
+    });
+  }
+
+  it("an explicit open on History's first show of a visit reveals its row", async () => {
+    await returnOnChanges();
+    act(() => st().openCommit(hashOf(A, 100)));
+    await expectRevealed(hashOf(A, 100));
+  });
+
+  it("re-opening the already-selected commit on History's first show reveals it", async () => {
+    await returnOnChanges();
+    act(() => st().openCommit(hashOf(A, 140)));
+    await expectRevealed(hashOf(A, 140));
+  });
+
+  it("an ordinary first show after the return keeps the offset, the selected row off screen", async () => {
+    await returnOnChanges();
+    act(() => st().setRepoTab("history"));
+    await ticks(3);
+    const port = shims.calls.filter((c) => c.el.isConnected).at(-1)?.el;
+    expect(port?.scrollTop).toBe(300);
+    expect(shims.calls.at(-1)?.top).toBe(300);
+    expect(st().listScroll.history).toBe(300);
+    expect(st().selectedCommitHash).toBe(hashOf(A, 140));
   });
 });
 

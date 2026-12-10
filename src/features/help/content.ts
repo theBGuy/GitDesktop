@@ -171,7 +171,8 @@ comes back scrolled where you left it, after a trip to **Settings**, **My work**
 **Explore** or **Help** too. **History** and **Actions** come back only as far down as
 the commits and runs they still have loaded. A pull request opened from elsewhere in
 the app, such as a notification or **My work**, scrolls the list to it instead, when the
-list shows it. When {{kbd:go-back}} or {{kbd:go-forward}} takes the tab back to a
+list shows it. A commit opened from **Blame** scrolls **History** to it the same way, when
+**History** shows it. When {{kbd:go-back}} or {{kbd:go-forward}} takes the tab back to a
 repository it showed before, that repository's list filters and scroll positions come back
 too. A repository without a tab starts its lists at the top and on the default filters
 each time it opens (**Open**, no searches or picks, archived local pull requests and

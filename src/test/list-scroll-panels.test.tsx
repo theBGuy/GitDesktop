@@ -9,6 +9,8 @@ import {
 } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ActionsPanel } from "@/features/actions/ActionsPanel";
+import { ComparePanel } from "@/features/compare/ComparePanel";
 import { DiscussionsPanel } from "@/features/discussions/DiscussionsPanel";
 import { InsightsPanel } from "@/features/repository/insights/InsightsPanel";
 import { TasksPanel } from "@/features/scripts/TasksPanel";
@@ -67,6 +69,8 @@ vi.mock("@/lib/tauri/invoke", async (importOriginal) => ({
 // Insights' scans answer per repository from `insightsArm`: "content" draws the
 // sections, "pending" keeps the skeleton.
 const insightsArm = vi.hoisted(() => new Map<string, "content" | "pending">());
+// Compare's comparison per repository; an absent entry is a pending read.
+const comparisons = vi.hoisted(() => new Map<string, unknown>());
 vi.mock("@/lib/git/queries", async (importOriginal) => {
   const read = (data: unknown) => ({
     data,
@@ -102,6 +106,7 @@ vi.mock("@/lib/git/queries", async (importOriginal) => {
     useRepoStatus: () => read({ branch: { name: "main" } }),
     useDefaultBranch: () => read("main"),
     useBranchStats: () => read(undefined),
+    useCompareBranches: (repo: string) => read(comparisons.get(repo)),
   };
 });
 
@@ -266,6 +271,7 @@ beforeEach(() => {
   tabbed.add(A);
   tabbed.add(B);
   insightsArm.clear();
+  comparisons.clear();
   useUiStore.setState({
     view: "repo",
     repoPath: A,
@@ -464,6 +470,152 @@ describe("the Findings list keeps its scroll per tab", () => {
     expect(screen.queryByText(`${A} alert 1`)).toBeNull();
     expect(atB.isConnected).toBe(true);
     expect(atB.scrollTop).toBe(20);
+  });
+});
+
+describe("the Actions list keeps its scroll per tab", () => {
+  const run = (repo: string, n: number) => ({
+    id: n,
+    number: n,
+    displayTitle: `${repo} run ${n}`,
+    status: "completed",
+    conclusion: "success",
+    workflowName: "CI",
+    headBranch: "main",
+    event: "push",
+    createdAt: "2026-01-01T00:00:00Z",
+    startedAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+    url: `https://github.com/owner/repo/actions/runs/${n}`,
+    headSha: "a".repeat(40),
+    workflowDatabaseId: 1,
+    actor: null,
+  });
+  const page = (repo: string) => ({
+    runs: Array.from({ length: 40 }, (_, i) => run(repo, i + 1)),
+    totalCount: 40,
+    hasMore: false,
+  });
+  // A's run page under the event facet, answered when the case says.
+  let facetPage = deferred<unknown>();
+  beforeEach(() => {
+    facetPage = deferred<unknown>();
+    vi.mocked(forgeStatus).mockResolvedValue({
+      ...status(),
+      implemented: { ci: true } as ForgeImplemented,
+    });
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      const a = args as {
+        repoPath?: string;
+        filters?: { event?: string } | null;
+      };
+      switch (cmd) {
+        case "forge_ci_run_page":
+          return a.filters?.event ? facetPage.promise : page(a.repoPath ?? "?");
+        case "gh_workflow_list":
+          return [];
+        default:
+          return backend(cmd);
+      }
+    });
+  });
+
+  const rowsOf = async (repo: string) =>
+    viewportOf(await screen.findByText(`${repo} run 1`));
+  const renderActions = () =>
+    renderLive((repo) => <ActionsPanel repoPath={repo} active />);
+
+  it("a return with runs drawn lands A's offset on the viewport", async () => {
+    renderActions();
+    const { atA } = await scrollAwayAndBack("actions", rowsOf);
+    const viewport = await rowsOf(A);
+    expect(viewport).toBe(atA);
+    await waitFor(() => expect(viewport.scrollTop).toBe(300));
+    expect(st().listScroll.actions).toBe(300);
+  });
+
+  // A placeholder is another facet's rows of the same repository, so the return
+  // holds its probe while the facet changes over A's cached runs.
+  it("no restore while placeholder rows show, then one once A's answer lands", async () => {
+    const client = renderActions();
+    const probe = deferred<ForgeStatus>();
+    const { atB } = await scrollAwayAndBack("actions", rowsOf, () => {
+      client.removeQueries({ queryKey: ["repo", A, "forge-status"] });
+      vi.mocked(forgeStatus).mockImplementation(async (repo) =>
+        repo === A
+          ? probe.promise
+          : { ...status(), implemented: { ci: true } as ForgeImplemented },
+      );
+    });
+    act(() =>
+      st().setListFilter(A, "actionsFacets", { event: "workflow_dispatch" }),
+    );
+    await act(async () =>
+      probe.resolve({
+        ...status(),
+        implemented: { ci: true } as ForgeImplemented,
+      }),
+    );
+    // A's facet-free rows, as the facet's placeholder: no restore lands on them.
+    await screen.findByText(`${A} run 1`);
+    await ticks();
+    expect(atB.isConnected).toBe(true);
+    expect(atB.scrollTop).not.toBe(300);
+
+    await act(async () => facetPage.resolve(page(A)));
+    await waitFor(() => expect(atB.scrollTop).toBe(300));
+    expect(st().listScroll.actions).toBe(300);
+  });
+});
+
+describe("the Compare list keeps its scroll per tab", () => {
+  const commit = (repo: string, i: number) => ({
+    hash: `${i}`.padStart(40, "0"),
+    subject: `${repo} commit ${i}`,
+    author: "Ada",
+    authorEmail: "",
+    date: "2026-01-01T00:00:00Z",
+    committerDate: "2026-01-01T00:00:00Z",
+    tags: [],
+    isMerge: false,
+  });
+  beforeEach(() => {
+    // The picker's branch reads: the current branch and the one compared.
+    const branch = (name: string) => ({
+      name,
+      isCurrent: name === "main",
+      upstream: null,
+      lastCommitDate: "2026-01-01T00:00:00Z",
+      archived: false,
+      upstreamAhead: 0,
+      upstreamBehind: 0,
+      upstreamGone: false,
+    });
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "git_remote_branches") return [];
+      if (cmd === "git_branches") return [branch("main"), branch("feature")];
+      return backend(cmd);
+    });
+    for (const repo of [A, B])
+      comparisons.set(repo, {
+        ahead: Array.from({ length: 40 }, (_, i) => commit(repo, i + 1)),
+        behind: [],
+      });
+  });
+
+  // Each visit picks the branch to compare, as the user does.
+  const rowsOf = async (repo: string) => {
+    if (st().compareBranch === null)
+      act(() => useUiStore.setState({ compareBranch: "feature" }));
+    return viewportOf(await screen.findByText(`${repo} commit 1`));
+  };
+
+  it("a return with commits drawn lands A's offset on the viewport", async () => {
+    renderLive((repo) => <ComparePanel repoPath={repo} />);
+    await scrollAwayAndBack("compare", rowsOf);
+    const viewport = await rowsOf(A);
+    await waitFor(() => expect(viewport.scrollTop).toBe(300));
+    expect(st().listScroll.compare).toBe(300);
   });
 });
 

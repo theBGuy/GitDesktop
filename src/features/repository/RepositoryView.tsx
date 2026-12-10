@@ -850,7 +850,7 @@ export function RepositoryView() {
               value={repoTab}
               onValueChange={(value) => changeTab(value as RepoTab)}
             >
-              <TabsList className="w-full">
+              <TabsList className="w-full" data-repo-sidebar-tabs>
                 <TabsTrigger value="changes" className="min-w-0 flex-1">
                   <span className="min-w-0 truncate">Changes</span>
                 </TabsTrigger>

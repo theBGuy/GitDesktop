@@ -842,6 +842,56 @@ describe("PR restore align", () => {
   });
 });
 
+describe("History's commit reveal marker", () => {
+  const X = "a".repeat(40);
+  const Y = "b".repeat(40);
+
+  it("openCommit arms it in the set that selects the commit", () => {
+    enterRepo();
+    st().openCommit(X);
+    expect(st().repoTab).toBe("history");
+    expect(st().selectedCommitHash).toBe(X);
+    expect(st().pendingCommitReveal).toBe(X);
+  });
+
+  it("a pick inside History, a pruned selection and a repository switch each drop it", () => {
+    enterRepo();
+    st().openCommit(X);
+    st().selectCommit(Y);
+    expect(st().pendingCommitReveal).toBeNull();
+
+    st().openCommit(X);
+    st().clearSelectedCommit();
+    expect(st().pendingCommitReveal).toBeNull();
+
+    st().openCommit(X);
+    enterRepo(OTHER);
+    expect(st().repoPath).toBe(OTHER);
+    expect(st().pendingCommitReveal).toBeNull();
+  });
+
+  it("a Back/Forward step drops an unanswered one", () => {
+    enterRepo();
+    st().setRepoTab("issues");
+    st().openCommit(X);
+    st().goBack();
+    expect(st().repoTab).toBe("issues");
+    expect(st().pendingCommitReveal).toBeNull();
+  });
+
+  it("settleCommitReveal clears only the hash it names, and never bumps the epoch", () => {
+    enterRepo();
+    st().openCommit(X);
+    st().openCommit(Y);
+    const epoch = st().interactionEpoch;
+    st().settleCommitReveal(X);
+    expect(st().pendingCommitReveal).toBe(Y);
+    st().settleCommitReveal(Y);
+    expect(st().pendingCommitReveal).toBeNull();
+    expect(st().interactionEpoch).toBe(epoch);
+  });
+});
+
 describe("cap and field map", () => {
   it("never exceeds the cap, and index stays on the current location", () => {
     enterRepo();

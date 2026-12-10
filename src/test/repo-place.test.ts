@@ -609,6 +609,7 @@ describe("placeSelectionPatch and placePatch", () => {
       listScroll: SCROLL,
       repointedPlaces: REPOINTED,
       pendingPrAlign: false,
+      pendingCommitReveal: null,
     });
     expect(patch.listFilters).toBe(LIST_FILTERS);
     expect(patch.listScroll).toBe(SCROLL);
@@ -685,6 +686,7 @@ describe("placeSelectionPatch and placePatch", () => {
         "listScroll",
         "repointedPlaces",
         "pendingPrAlign",
+        "pendingCommitReveal",
         "repoTab",
         "navHistory",
       ].sort(),

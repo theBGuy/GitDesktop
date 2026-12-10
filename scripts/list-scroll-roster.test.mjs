@@ -2,20 +2,21 @@
 // the exempt ones maps to the file whose `useListScroll(` call keeps that tab's
 // sidebar list, and that call's `tab:` member is the tab's quoted key. A twin
 // that serves several tabs passes `tab: scrollTab`, and each tab's row then names
-// the file that renders it with `scrollTab="<key>"`. Fails on a tab with no row,
-// a row for a tab the union lost, a file with no call or whose calls carry
-// another tab, a prop file without the tab's `scrollTab`, an unreadable union,
-// call or file, and an empty roster. Calls and props are found in the source as
-// `maskNonCode` leaves it, so one inside a comment or a string never counts: a
-// sidebar tab whose call or prop was never added, was removed or was commented
-// out fails.
+// the file that renders it with `scrollTab="<key>"` (or `{"<key>"}`) on its
+// `<ConversationListPanel` tag; the prop on any other tag never counts. Fails
+// on a tab with no row, a row for a tab the union lost, a file with no call or
+// whose calls carry another tab, a prop file without the tab's `scrollTab`, an
+// unreadable union, call, tag or file, and an empty roster. Calls and props are
+// found in the source as `maskNonCode` leaves it, so one inside a comment or a
+// string never counts: a sidebar tab whose call or prop was never added, was
+// removed or was commented out fails.
 // Not covered: whether the call's other members (scroller, ready, scrollTo) are
 // right; the panel tests and the hook tests own that.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { maskNonCode } from "./lib/ts-mask.mjs";
+import { maskNonCode, tagEnd } from "./lib/ts-mask.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const UI = "src/lib/stores/ui.ts";
@@ -119,15 +120,23 @@ export function callTabs(text, file) {
   return tabs;
 }
 
-/** The value of every `scrollTab="<key>"` JSX attribute in code (not in a
- *  comment or text), read from the original at the masked match's offsets. */
+/** The value of every `scrollTab="<key>"` or `scrollTab={"<key>"}` attribute on a
+ *  `<ConversationListPanel` opening tag in code (not in a comment or text), read
+ *  from the original at the masked match's offsets. Throws on a tag that never
+ *  closes. */
 export function propTabs(text, file) {
   const code = masked(text, file);
   const out = [];
-  for (const m of code.matchAll(/\bscrollTab="/g)) {
-    const at = m.index + m[0].length;
-    const end = code.indexOf('"', at);
-    if (end >= 0) out.push(text.slice(at, end));
+  for (const tag of code.matchAll(/<ConversationListPanel\b/g)) {
+    const end = tagEnd(code, tag.index);
+    if (end < 0)
+      throw new Error(`${file}: a <ConversationListPanel tag never closes`);
+    const span = code.slice(tag.index, end);
+    for (const m of span.matchAll(/(?<=\s)scrollTab=(?:\{\s*)?"/g)) {
+      const at = tag.index + m.index + m[0].length;
+      const close = code.indexOf('"', at);
+      if (close >= 0 && close < end) out.push(text.slice(at, close));
+    }
   }
   return out;
 }
@@ -291,9 +300,49 @@ test("controls: each failure arm names what failed", () => {
     ),
     [`pulls: ${PR_PANEL} passes no scrollTab="pulls"`],
   );
-  assert.deepEqual(propTabs('const a = <P scrollTab="pulls" />;', "f.tsx"), [
-    "pulls",
-  ]);
+  // Only the twin's own tag carries the prop: another component's, or a data
+  // attribute, is no wiring; the braced spelling is.
+  const pullsProblem = [`pulls: ${PR_PANEL} passes no scrollTab="pulls"`];
+  assert.deepEqual(
+    rosterProblems(
+      tabs,
+      ROSTER,
+      editing(PR_PANEL, (t) =>
+        t
+          .replace('scrollTab="pulls"', 'scrollTab="issues"')
+          .concat('\nconst c = <Other scrollTab="pulls" />;\n'),
+      ),
+    ),
+    pullsProblem,
+  );
+  assert.deepEqual(
+    rosterProblems(
+      tabs,
+      ROSTER,
+      editing(PR_PANEL, (t) =>
+        t.replace('scrollTab="pulls"', 'data-scrollTab="pulls"'),
+      ),
+    ),
+    pullsProblem,
+  );
+  assert.deepEqual(
+    rosterProblems(
+      tabs,
+      ROSTER,
+      editing(PR_PANEL, (t) =>
+        t.replace('scrollTab="pulls"', 'scrollTab={"pulls"}'),
+      ),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    propTabs('const a = <ConversationListPanel scrollTab="pulls" />;', "f.tsx"),
+    ["pulls"],
+  );
+  assert.throws(
+    () => propTabs("const a = <ConversationListPanel x={1}", "f.tsx"),
+    /never closes|unreadable source/,
+  );
   assert.throws(
     () => callTabs("useListScroll({ repoPath, ready: true });", "f"),
     /no tab: member/,
