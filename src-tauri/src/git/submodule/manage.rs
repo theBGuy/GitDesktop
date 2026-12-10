@@ -1668,7 +1668,7 @@ mod tests {
     use crate::git::runner::{hold_config_lock, lock_events, TEST_GIT_HANG_GUARD};
     use crate::git::submodule::tests::{
         abs_git_path, allow_file_submodules, commit_in, exists, git, git_writes_relative_worktrees,
-        head_of, host_with_submodule, paired_layout, point_gitfile, seed_repo, sub_dir,
+        head_of, host_with_submodule, link_dir, paired_layout, point_gitfile, seed_repo, sub_dir,
         submodule_config, temp,
     };
     use std::sync::{Arc, Mutex};
@@ -4478,12 +4478,15 @@ mod tests {
 
     /// With no name to trust while one could apply, a deletion of the embedded repository
     /// can't read the module dir git may reuse, so the data isn't counted as deleted: (a) a
-    /// section whose name isn't UTF-8, (b) a second section naming the same path.
-    /// NC: count it deleted when no name is trusted → "not counted as deleted".
+    /// section whose name isn't UTF-8, (b) a second section naming the same path, (c) no
+    /// section naming the path only because two names that aren't UTF-8 collapsed into one
+    /// key holding another's path.
+    /// NC: count it deleted when no name is trusted → "not counted as deleted"; drop
+    /// `lossy_names ||` → "collapsed name: not counted as deleted".
     #[tokio::test]
     async fn remove_deleting_an_embedded_repository_cant_tell_without_a_trusted_name() {
         let path = ".github/dep";
-        for case in ["lossy name", "two sections"] {
+        for case in ["lossy name", "two sections", "collapsed name"] {
             let marker = format!("rm-embedded-untrusted-{}", case.replace(' ', "-"));
             let (_dir, host, folder, _local, dep) = embedded_with(&marker, path, Prep::Plain).await;
             let stored = modules_of(&host).await.join(path);
@@ -4491,15 +4494,36 @@ mod tests {
             let dep_head = head_of(&dep).await;
             let file = Path::new(&host).join(".gitmodules");
             let mut bytes = std::fs::read(&file).unwrap();
-            bytes.extend_from_slice(b"[submodule \"");
-            if case == "lossy name" {
-                bytes.extend_from_slice(b"o\xFFther\"]\n\tpath = libs/other\n");
-            } else {
-                bytes.extend_from_slice(format!("twin\"]\n\tpath = {path}\n").as_bytes());
+            match case {
+                "lossy name" => {
+                    bytes.extend_from_slice(b"[submodule \"o\xFFther\"]\n\tpath = libs/other\n")
+                }
+                "two sections" => bytes.extend_from_slice(
+                    format!("[submodule \"twin\"]\n\tpath = {path}\n").as_bytes(),
+                ),
+                // The plain section goes: only the collapsed pair (the b3 fixture's) names it.
+                _ => {
+                    bytes.clear();
+                    for (byte, named) in [(0xFF, path), (0xFE, "libs/other")] {
+                        bytes.extend_from_slice(b"[submodule \"");
+                        bytes.push(byte);
+                        let fields = format!("\"]\n\tpath = {named}\n\turl = ../dep\n");
+                        bytes.extend_from_slice(fields.as_bytes());
+                    }
+                }
             }
-            bytes.extend_from_slice(b"\turl = ../dep\n");
+            if case != "collapsed name" {
+                bytes.extend_from_slice(b"\turl = ../dep\n");
+            }
             std::fs::write(&file, bytes).unwrap();
             git(&host, &["commit", "-qam", case]).await;
+            if case == "collapsed name" {
+                let sections = gitmodules_sections(&host).await.unwrap();
+                let named = section_names_for(&sections, path);
+                assert!(named.is_empty(), "premise: no section names it: {named:?}");
+                let lossy = sections.keys().any(|name| name.contains(LOSSY));
+                assert!(lossy, "premise: a key holds U+FFFD");
+            }
 
             let state = AppState::default();
             let outcome =
@@ -6205,7 +6229,7 @@ mod tests {
         let own = proved_at(root).await;
         std::fs::rename(root.join("modules"), root.join("moved")).unwrap();
         bare_at(&root.join("other/n")).await;
-        crate::git::submodule::tests::link_dir(&root.join("modules"), &root.join("other"));
+        link_dir(&root.join("modules"), &root.join("other"));
         let kept = delete_proved(&own);
         assert!(
             is_git_dir(&root.join("other/n")).unwrap(),
@@ -6228,7 +6252,7 @@ mod tests {
         let own = proved_at(root).await;
         std::fs::remove_dir_all(&own).unwrap();
         bare_at(&root.join("other")).await;
-        crate::git::submodule::tests::link_dir(&root.join("modules/n"), &root.join("other"));
+        link_dir(&root.join("modules/n"), &root.join("other"));
         let kept = delete_proved(&own);
         assert_eq!(kept, Err(MODULE_DATA_CHANGED.to_string()), "kept");
         let link = std::fs::symlink_metadata(&own).unwrap();
