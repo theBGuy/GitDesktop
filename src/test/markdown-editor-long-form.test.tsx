@@ -36,6 +36,8 @@ function Editor({
   ...props
 }: {
   initial?: string;
+  /** Replaces the draft from outside, as a generated draft landing does. */
+  value?: string;
   longForm?: boolean;
   fit?: boolean;
   textareaClassName?: string;
@@ -249,6 +251,7 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
   afterEach(() => {
     observers.length = 0;
     height = 300;
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     Reflect.deleteProperty(HTMLTextAreaElement.prototype, "clientHeight");
     Reflect.deleteProperty(HTMLTextAreaElement.prototype, "clientWidth");
@@ -259,6 +262,8 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
    *  observer and the user's acts. jsdom places the box at 0,0 with no
    *  border, so a press's client point is its padding-box point. */
   function setup(fit: boolean, caretTop = 400, initial = "") {
+    // A release is judged a task later; `release` runs that task.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -314,12 +319,18 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
       );
     const wheel = () =>
       box.dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true }));
-    const press = (clientX: number, clientY: number, button = 0) =>
+    const press = (
+      clientX: number,
+      clientY: number,
+      button = 0,
+      pointerId = 1,
+    ) =>
       box.dispatchEvent(
-        new MouseEvent("pointerdown", {
+        new PointerEvent("pointerdown", {
           clientX,
           clientY,
           button,
+          pointerId,
           bubbles: true,
         }),
       );
@@ -327,8 +338,27 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
     const scrolled = (to: number) => {
       scroll = to;
     };
-    const release = (kind = "pointerup", on: Element = box) =>
-      on.dispatchEvent(new MouseEvent(kind, { bubbles: true }));
+    /** Dispatches a release and, unless `settle` is false, runs the task
+     *  that judges it. */
+    const release = (
+      kind = "pointerup",
+      on: Element = box,
+      pointerId = 1,
+      settle = true,
+    ) => {
+      on.dispatchEvent(new PointerEvent(kind, { pointerId, bubbles: true }));
+      if (settle) vi.runOnlyPendingTimers();
+    };
+    /** Lands a draft through the controlled value; the keeper must not
+     *  restart for it. */
+    const draft = (text: string) => {
+      const kept = observed();
+      view.rerender(
+        <Editor longForm fit={fit} initial={initial} value={text} />,
+      );
+      expect(box.value).toBe(text);
+      expect(observed()).toEqual(kept);
+    };
     return {
       view,
       box,
@@ -341,6 +371,7 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
       press,
       scrolled,
       release,
+      draft,
     };
   }
 
@@ -435,13 +466,12 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
     expect(writes).toEqual([320]);
   });
 
-  it("ends a press at its release, inside the box, outside it or cancelled", () => {
+  it("ends a press at its release, inside the box or outside it", () => {
     // A click that keeps the selection, then a scroll the layout clamps:
     // once the press has ended, the clamp is no thumb drag.
     const ends: [string, Element | undefined][] = [
       ["pointerup", undefined],
       ["pointerup", document.body],
-      ["pointercancel", undefined],
     ];
     for (const [kind, on] of ends) {
       const { view, box, writes, resize, type, press, scrolled, release } =
@@ -499,6 +529,141 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
     box.setSelectionRange(1, 4, "backward");
     scrolled(260);
     release();
+    resize(100);
+    expect(writes).toEqual([320]);
+  });
+
+  it("keeps the caret after a drag that began before a mid-press drop", () => {
+    // The drop reads the press before it moved anything, so the wheel's act
+    // stands; the selection the drag then makes is a caret act at release.
+    const { box, writes, resize, wheel, press, release } = setup(
+      true,
+      400,
+      "abcdef",
+    );
+    box.focus();
+    wheel();
+    press(10, 10);
+    resize(200);
+    expect(writes).toEqual([]);
+    box.setSelectionRange(3, 3);
+    release();
+    resize(100);
+    expect(writes).toEqual([320]);
+  });
+
+  it("reads no caret act from a value set under a held press", () => {
+    // A generated draft lands while a thumb is held after a wheel away.
+    const { box, writes, resize, wheel, press, release, draft } = setup(
+      true,
+      400,
+      "abcdef",
+    );
+    box.focus();
+    wheel();
+    press(width - 4, 10);
+    resize(200);
+    expect(writes).toEqual([]);
+    draft("a generated draft");
+    release();
+    resize(100);
+    expect(writes).toEqual([]);
+  });
+
+  it("keeps a caret verdict a drop made before a value set under the press", () => {
+    const { box, writes, resize, wheel, press, release, draft } = setup(
+      true,
+      400,
+      "abcdef",
+    );
+    box.focus();
+    wheel();
+    press(10, 10);
+    box.setSelectionRange(3, 3);
+    // 400-420 shows from 220 in a 200px view, then from 320 in a 100px one.
+    resize(200);
+    expect(writes).toEqual([220]);
+    draft("a generated draft");
+    release();
+    resize(100);
+    expect(writes).toEqual([220, 320]);
+  });
+
+  it("judges a selection move made after a value set under the same press", () => {
+    const { box, writes, resize, wheel, press, release, draft } = setup(
+      true,
+      400,
+      "abcdef",
+    );
+    box.focus();
+    wheel();
+    press(10, 10);
+    draft("a generated draft");
+    resize(200);
+    expect(writes).toEqual([]);
+    box.setSelectionRange(2, 2);
+    release();
+    resize(100);
+    expect(writes).toEqual([320]);
+  });
+
+  it("ends a press only at its own pointer's release", () => {
+    // A touch lifting elsewhere mid-drag leaves the mouse drag judged.
+    const { box, writes, resize, wheel, press, release } = setup(
+      true,
+      400,
+      "abcdef",
+    );
+    box.focus();
+    wheel();
+    press(10, 10, 0, 7);
+    release("pointerup", document.body, 1);
+    box.setSelectionRange(3, 3);
+    release("pointerup", box, 7);
+    resize(100);
+    expect(writes).toEqual([320]);
+  });
+
+  it("judges a release after the browser applies its selection change", () => {
+    // A click inside a selection kept in view after a wheel: Chromium
+    // collapses the range only after the release event.
+    const { box, writes, resize, wheel, press, release } = setup(
+      true,
+      400,
+      "abcdef",
+    );
+    box.focus();
+    box.setSelectionRange(1, 5);
+    wheel();
+    press(10, 10);
+    release("pointerup", box, 1, false);
+    box.setSelectionRange(3, 3);
+    vi.runOnlyPendingTimers();
+    resize(100);
+    expect(writes).toEqual([320]);
+  });
+
+  it("reads a cancelled press as a view act", () => {
+    // The browser took the gesture over (a touch pan).
+    const { box, writes, resize, key, press, release } = setup(true);
+    box.focus();
+    key("ArrowDown");
+    press(10, 10);
+    release("pointercancel", box, 1, false);
+    resize(100);
+    expect(writes).toEqual([]);
+  });
+
+  it("reads the scroll at the release, not a clamp in the gap after it", () => {
+    const { box, writes, resize, type, press, scrolled, release } = setup(true);
+    box.focus();
+    type();
+    press(10, 10);
+    release("pointerup", box, 1, false);
+    // The box grows and the layout clamps its scroll before the verdict.
+    resize(400);
+    scrolled(150);
+    vi.runOnlyPendingTimers();
     resize(100);
     expect(writes).toEqual([320]);
   });
@@ -624,10 +789,19 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
       "pointercancel",
     ]);
     try {
-      const { view, box, observed, press } = setup(true);
-      // A press in the text leaves its release watched on the window.
+      const { view, box, observed, press, release } = setup(true);
+      // A press in the text leaves its release watched on the window, and a
+      // release leaves its judgement pending a task.
       press(10, 10);
+      release("pointerup", box, 1, false);
+      expect(vi.getTimerCount()).toBe(1);
       type Spy = { mock: { calls: unknown[][]; contexts: unknown[] } };
+      // The DOM pairs a removal by its capture flag alone, read from a
+      // boolean or an options object.
+      const capture = (o: unknown) =>
+        typeof o === "boolean"
+          ? o
+          : Boolean((o as { capture?: boolean } | undefined)?.capture);
       const pairs = (...spies: Spy[]) =>
         spies
           .flatMap((spy) =>
@@ -637,7 +811,7 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
                   spy.mock.contexts[i],
                   call[0],
                   call[1],
-                  call[2] === true,
+                  capture(call[2]),
                 ] as const,
             ),
           )
@@ -655,10 +829,14 @@ describe("a fitting editor keeps the caret line in view as it shrinks", () => {
         "pointerup",
         "wheel",
       ]);
+      // Only the cleanup's removals count: a press ends any earlier one first.
+      removed.mockClear();
+      winRemoved.mockClear();
       view.rerender(<Editor longForm fit={false} />);
       const gone = pairs(removed, winRemoved);
       for (const pair of mine) expect(gone).toContainEqual(pair);
       expect(observed()).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       added.mockRestore();
       removed.mockRestore();

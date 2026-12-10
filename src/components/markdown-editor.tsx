@@ -560,70 +560,101 @@ export function MarkdownEditor({
     type Intent = "none" | "caret" | "view";
     let intent: Intent = el === document.activeElement ? "caret" : "none";
     // Overlay scrollbars put the thumb inside the padding box, so a press in
-    // the text is read at its end: one that moved the selection was a caret
-    // act, one that only scrolled the box a thumb drag, and one that moved
-    // neither (a thumb click) leaves the intent from before it. Its release is
-    // read on the window, since a mouse press takes no implicit capture; a
-    // later act ends the press too, so a missed release never overrules it.
-    let press: {
-      before: Intent;
-      top: number;
-      start: number;
-      end: number;
-      direction: string;
-    } | null = null;
+    // the text is judged each time it is read (a drop mid-press, its release):
+    // one that moved the selection is a caret act, one that only scrolled the
+    // box a thumb drag, and one that moved neither (a thumb click) leaves the
+    // intent from before it. Its release is read on the window, since a mouse
+    // press takes no implicit capture. Chromium applies a release's own
+    // selection change (a click collapsing a range) after the event, so the
+    // release judges the press then and a selection move a task later still
+    // counts; the scroll is read only at the release, since a layout clamp in
+    // that gap is no thumb drag. Its cancel means the browser took the gesture
+    // over (a pan), a view act. Another pointer's release is ignored; a later
+    // key other than a bare modifier, an edit, a wheel or a press ends it too,
+    // so a missed release never overrules it.
+    const snapshot = () => ({
+      top: el.scrollTop,
+      start: el.selectionStart,
+      end: el.selectionEnd,
+      direction: el.selectionDirection,
+      value: el.value,
+    });
+    let press:
+      | (ReturnType<typeof snapshot> & { before: Intent; pointerId: number })
+      | null = null;
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    const endPress = () => {
+      press = null;
+      clearTimeout(settle);
+      settle = undefined;
+      window.removeEventListener("pointerup", onRelease, true);
+      window.removeEventListener("pointercancel", onRelease, true);
+    };
     const onEdit = () => {
       intent = "caret";
-      press = null;
+      endPress();
     };
     const onWheel = () => {
       intent = "view";
-      press = null;
+      endPress();
     };
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (BARE_MODIFIER_KEYS.has(e.key)) return;
       intent = "caret";
-      press = null;
+      endPress();
     };
+    const selectionMoved = (p: NonNullable<typeof press>) =>
+      el.selectionStart !== p.start ||
+      el.selectionEnd !== p.end ||
+      el.selectionDirection !== p.direction;
     const reclassify = () => {
-      if (
-        !press ||
-        el.selectionStart !== press.start ||
-        el.selectionEnd !== press.end ||
-        el.selectionDirection !== press.direction
-      )
+      if (!press) return;
+      // A value set while pressed (a generated draft landing) moves the
+      // selection with no input event, so it is no evidence of the press: the
+      // verdict so far stands and later moves are judged from the new state.
+      if (el.value !== press.value)
+        press = { ...press, ...snapshot(), before: intent };
+      if (selectionMoved(press)) {
+        intent = "caret";
         return;
+      }
       intent = el.scrollTop !== press.top ? "view" : press.before;
     };
-    const stopWatchingRelease = () => {
-      window.removeEventListener("pointerup", onRelease, true);
-      window.removeEventListener("pointercancel", onRelease, true);
+    // A value set in the gap moved the selection itself, so it proves nothing.
+    const settleRelease = () => {
+      if (press && el.value === press.value && selectionMoved(press))
+        intent = "caret";
+      endPress();
     };
-    function onRelease() {
+    function onRelease(e: PointerEvent) {
+      if (e.pointerId !== press?.pointerId) return;
+      if (e.type === "pointercancel") {
+        intent = "view";
+        endPress();
+        return;
+      }
       reclassify();
-      press = null;
-      stopWatchingRelease();
+      clearTimeout(settle);
+      settle = setTimeout(settleRelease, 0);
     }
     // A press outside the padding box lands on a scrollbar or the border. The
     // resize grip sits in the scrollbars' corner when the box scrolls; over
     // unscrolled text it reads as a press in the text that moves nothing. A
     // middle press starts autoscroll, never a caret move.
     const onPress = (e: PointerEvent) => {
+      endPress();
       const box = el.getBoundingClientRect();
       const x = e.clientX - box.left - el.clientLeft;
       const y = e.clientY - box.top - el.clientTop;
       const inText =
         x >= 0 && y >= 0 && x < el.clientWidth && y < el.clientHeight;
-      const before = intent;
-      intent = inText && e.button !== 1 ? "caret" : "view";
-      if (intent !== "caret") return;
-      press = {
-        before,
-        top: el.scrollTop,
-        start: el.selectionStart,
-        end: el.selectionEnd,
-        direction: el.selectionDirection,
-      };
+      if (!inText || e.button === 1) {
+        intent = "view";
+        return;
+      }
+      // Every read of an open press judges it first, so until then the
+      // intent holds the act before it.
+      press = { ...snapshot(), before: intent, pointerId: e.pointerId };
       window.addEventListener("pointerup", onRelease, true);
       window.addEventListener("pointercancel", onRelease, true);
     };
@@ -657,7 +688,7 @@ export function MarkdownEditor({
     observer.observe(el);
     return () => {
       observer.disconnect();
-      stopWatchingRelease();
+      endPress();
       el.removeEventListener("keydown", onKey);
       el.removeEventListener("input", onEdit);
       el.removeEventListener("pointerdown", onPress);
