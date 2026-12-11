@@ -227,6 +227,13 @@ function setup(
 const caret = (ref = "#7") =>
   screen.getByRole("button", { name: `Checkout options for ${ref}` });
 const folder = () => screen.getByLabelText("Folder") as HTMLInputElement;
+/** The menu holding `row` takes focus a frame after it opens; keys wait. */
+const menuHoldsFocus = (row: HTMLElement) =>
+  waitFor(() =>
+    expect(row.closest('[role="menu"]')?.contains(document.activeElement)).toBe(
+      true,
+    ),
+  );
 
 async function openFromMenu(
   user: ReturnType<typeof userEvent.setup>,
@@ -367,7 +374,9 @@ describe("PR split checkout", () => {
   it("a held Enter from the menu never runs the checkout", async () => {
     const { user } = setup();
     await user.click(caret());
-    await screen.findByRole("menuitem", { name: /Check out in a worktree/ });
+    await menuHoldsFocus(
+      await screen.findByRole("menuitem", { name: /Check out in a worktree/ }),
+    );
     await user.keyboard("{ArrowDown}");
     await user.keyboard("{Enter>5/}");
     await waitFor(() => expect(document.activeElement).toBe(folder()));
@@ -383,6 +392,7 @@ describe("PR split checkout", () => {
     const item = await screen.findByRole("menuitem", {
       name: /Check out in a worktree/,
     });
+    await menuHoldsFocus(item);
     await user.keyboard("{ArrowDown}");
     await waitFor(() => expect(document.activeElement).toBe(item));
     const reached = await chordedEntersReachWindow(user);

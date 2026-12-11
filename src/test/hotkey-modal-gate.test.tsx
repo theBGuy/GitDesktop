@@ -219,6 +219,7 @@ describe("page shortcuts under an open modal", () => {
       </Providers>,
     );
     await screen.findByText("Check out commit?");
+    await focusInDialogOf("Check out commit?");
     expect(await modK()).toBe(true);
     await settle();
     expect(paletteOpen()).toBe(false);

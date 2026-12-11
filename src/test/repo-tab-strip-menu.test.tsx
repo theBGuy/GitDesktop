@@ -728,6 +728,9 @@ describe("the row menu (AC-S13)", () => {
     act(() => item(C.identity).focus());
     fireEvent.contextMenu(item(C.identity));
     const close = await menuItem(CLOSE_TAB);
+    const b = item(B.identity);
+    const bFocused = vi.fn();
+    b.addEventListener("focus", bFocused);
     act(() => {
       fireEvent.click(close);
       item(A.identity).focus();
@@ -739,10 +742,11 @@ describe("the row menu (AC-S13)", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     await settleFocus();
-    // The first close's landing (C's left neighbour) never runs. Where Base UI
-    // returns focus after this reopen is its own; jsdom leaves it on the body.
+    // The first close's landing (C's left neighbour) never runs, not even for
+    // a moment. Where Base UI returns focus after this reopen is its own.
     expect(itemKeys()).toEqual([A.identity, B.identity, "keep", "plus"]);
-    expect(document.activeElement).not.toBe(item(B.identity));
+    expect(item(B.identity)).toBe(b);
+    expect(bFocused).not.toHaveBeenCalled();
   });
 
   it("drops a repeated Enter on a menu item, and acts on a fresh one", async () => {
@@ -1080,7 +1084,7 @@ describe("one pending landing under a held key", () => {
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     await settleFocus();
     fireEvent.contextMenu(item(A.identity));
-    await menuItem(CLOSE_TAB);
+    await menuHoldsFocus(await menuItem(CLOSE_TAB));
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     act(() => item(A.identity).focus());
@@ -1112,7 +1116,11 @@ describe("one pending landing under a held key", () => {
     h.tabs = [A, B];
     renderStrip();
     await user.click(item("plus"));
-    await screen.findByRole("textbox", { name: "Filter repositories" });
+    // The picker focuses its filter a frame after it opens; Escape waits.
+    const filter = await screen.findByRole("textbox", {
+      name: "Filter repositories",
+    });
+    await waitFor(() => expect(filter).toHaveFocus());
     await user.keyboard("{Escape}");
     await waitFor(() =>
       expect(
