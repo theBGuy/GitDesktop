@@ -324,7 +324,7 @@ function renderPanel(seed?: (client: QueryClient) => void) {
 describe("the user's Open/Closed pick", () => {
   it("bumps the epoch first and retires a pending align", async () => {
     useUiStore.setState({
-      selectedIssue: { kind: "remote", id: "7" },
+      selectedIssue: SEVEN,
       pendingIssueAlign: true,
     });
     const user = userEvent.setup();
