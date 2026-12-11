@@ -477,10 +477,13 @@ describe("Compare main arm swap keeps focus off the body", () => {
     // Focus must leave the trigger first, or its return proves nothing.
     await waitFor(() => expect(filterInput()).toHaveFocus());
     const shell = trigger().closest('[tabindex="-1"]');
+    expect(shell).not.toBeNull();
+    // A pass through the shell on the way back counts, not just where it ends.
+    const shellFocused = vi.fn();
+    shell?.addEventListener("focus", shellFocused);
     await user.keyboard("{Escape}");
     await waitFor(() => expect(findPopup()).toBeUndefined());
     await waitFor(() => expect(document.activeElement).toBe(trigger()));
-    expect(document.activeElement).not.toBe(shell);
     const list = await openPicker(user);
     await waitFor(() => expect(filterInput()).toHaveFocus());
     await user.click(
@@ -491,7 +494,9 @@ describe("Compare main arm swap keeps focus off the body", () => {
     );
     await waitFor(() => expect(findPopup()).toBeUndefined());
     await waitFor(() => expect(document.activeElement).toBe(trigger()));
-    expect(document.activeElement).not.toBe(shell);
+    await settle();
+    expect(trigger().closest('[tabindex="-1"]')).toBe(shell);
+    expect(shellFocused).not.toHaveBeenCalled();
   });
 
   it("lands on the shell when the swap reaches a skeleton arm", async () => {
