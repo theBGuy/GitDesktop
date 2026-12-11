@@ -253,7 +253,7 @@ jobs:
 
       - name: Install nextest
         if: matrix.shard
-        uses: taiki-e/install-action@v2.90.11
+        uses: taiki-e/install-action@v2.90.13
         with:
           tool: cargo-nextest@0.9.151
           # No cargo-binstall fallback: it would install without the manifest's sha256, and it
