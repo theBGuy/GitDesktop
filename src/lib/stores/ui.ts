@@ -289,10 +289,13 @@ export interface ListFilters {
   insightsAllTime: boolean;
 }
 
-/** Every key but `prState`, which only the actions `setPrListState` and `settlePrAlign`
- *  move; a repository change and a place restore replace the whole object, `prState`
- *  included. */
-export type ListFilterKey = Exclude<keyof ListFilters, "prState">;
+/** Every key but `prState` and `issueState`, which only the actions `setPrListState`,
+ *  `settlePrAlign`, `setIssueListState` and `settleIssueAlign` move; a repository
+ *  change and a place restore replace the whole object, both keys included. */
+export type ListFilterKey = Exclude<
+  keyof ListFilters,
+  "prState" | "issueState"
+>;
 /** The keys holding a list of picks. */
 type ListFilterValuesKey = {
   [K in keyof ListFilters]: ListFilters[K] extends readonly unknown[]
@@ -303,9 +306,10 @@ type ListFilterValuesKey = {
 type ListFilterFlagKey = {
   [K in keyof ListFilters]: ListFilters[K] extends boolean ? K : never;
 }[keyof ListFilters];
-/** A patch of several keys; `prState` is refused. */
+/** A patch of several keys; `prState` and `issueState` are refused. */
 type ListFiltersPatch = Partial<Pick<ListFilters, ListFilterKey>> & {
   prState?: never;
+  issueState?: never;
 };
 
 /** Depths are one page per list — matches the shared LoadMoreRow PAGE_SIZE. */
@@ -493,6 +497,7 @@ const TRANSIENT_RESET: Partial<UiState> = {
   pendingPrSection: null,
   pendingReviewId: null,
   pendingPrAlign: false,
+  pendingIssueAlign: false,
   pendingCommitReveal: null,
   pendingIssueDraft: null,
   pendingCreate: null,
@@ -617,6 +622,12 @@ export interface UiState {
    *  Consumed by the panel once the state lands (`settlePrAlign`); a list
    *  reselection clears it, so it can only ever align the PR it opened. */
   pendingPrAlign: boolean;
+  /** One-shot: the Issues list should align its state tab with the opened issue's
+   *  ACTUAL state once that state is known. Raised only by `openIssue` and
+   *  `selectIssueWithAlign`, the opens from outside the list. A restored place and a
+   *  Back/Forward step leave it down: the tab is the user's. Consumed by the panel
+   *  through `settleIssueAlign`; a list reselection clears it. */
+  pendingIssueAlign: boolean;
   /** One-shot: the commit hash an explicit commit open (`openCommit`: Blame, or
    *  History's own off-branch Open commit) asks the commit list to scroll to, even on
    *  a return whose restored offset would otherwise stand. A pick in History's list, a
@@ -942,6 +953,9 @@ export interface UiState {
   setPendingPrSection: (section: PrSection | null) => void;
   setPendingReviewId: (reviewId: string | null) => void;
   selectIssue: (issue: SelectedIssue | null) => void;
+  /** `selectIssue` that also arms `pendingIssueAlign`, for a pick made off the list,
+   *  as `selectPrWithAlign`. */
+  selectIssueWithAlign: (issue: SelectedIssue) => void;
   selectDiscussion: (discussion: { number: number } | null) => void;
   setPendingIssueDraft: (
     draft: { title: string; body: string; labels?: string[] } | null,
@@ -992,6 +1006,17 @@ export interface UiState {
   settlePrAlign: (
     expect: { repoPath: string; pr: SelectedPr },
     outcome: { tab: PrListTab; revealArchived: boolean } | null,
+  ) => { acted: boolean; moved: boolean };
+  /** The user's Issues state-tab pick: back to the first page, and any pending align
+   *  retired, in one set. */
+  setIssueListState: (repoPath: string, state: IssueStateFilter) => void;
+  /** Consumes the pending issue align, only while it is armed for `expect.issue` in
+   *  `expect.repoPath`. A null outcome only disarms; otherwise the state tab moves to
+   *  `tab` (back to the first page when it moves). `acted` is whether it set anything,
+   *  `moved` whether the tab moved. */
+  settleIssueAlign: (
+    expect: { repoPath: string; issue: SelectedIssue },
+    outcome: { tab: IssueStateFilter } | null,
   ) => { acted: boolean; moved: boolean };
   /** Stores one sidebar list's scrollTop, stamped like the list-filter writers. Never
    *  bumps the epoch: a scroll is no request, and a bump would retire a pending open. */
@@ -1639,7 +1664,7 @@ export const useUiStore = create<UiState>()((set, get) => {
               ? { selectedPr: null, pendingPrAlign: false }
               : {}),
             ...(lensGone && step.patch.selectedIssue?.kind === "remote"
-              ? { selectedIssue: null }
+              ? { selectedIssue: null, pendingIssueAlign: false }
               : {}),
           };
           // The landed segment's other stops hold numbers minted under the gone lens,
@@ -1744,6 +1769,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     pendingPrAlign: false,
     pendingCommitReveal: null,
     selectedIssue: null,
+    pendingIssueAlign: false,
     selectedDiscussion: null,
     pendingIssueDraft: null,
     pendingCreate: null,
@@ -2003,6 +2029,8 @@ export const useUiStore = create<UiState>()((set, get) => {
                 )
               : {}),
             selectedIssue: { kind: "remote", id: String(target.number) },
+            // Armed with the selection, as openPr arms its align.
+            pendingIssueAlign: true,
           });
         }, motion);
       // Held across repos like openPr, which carries the rationale.
@@ -2225,7 +2253,9 @@ export const useUiStore = create<UiState>()((set, get) => {
         ...(s.selectedPr?.kind === "remote"
           ? { selectedPr: null, pendingReviewId: null, pendingPrAlign: false }
           : {}),
-        ...(s.selectedIssue?.kind === "remote" ? { selectedIssue: null } : {}),
+        ...(s.selectedIssue?.kind === "remote"
+          ? { selectedIssue: null, pendingIssueAlign: false }
+          : {}),
       })),
     setPendingPrSection: (section) => set({ pendingPrSection: section }),
     setPendingReviewId: (reviewId) => set({ pendingReviewId: reviewId }),
@@ -2241,6 +2271,14 @@ export const useUiStore = create<UiState>()((set, get) => {
     selectIssue: (issue) =>
       set((s) => ({
         selectedIssue: issue,
+        pendingIssueAlign: false,
+        interactionEpoch: s.interactionEpoch + 1,
+      })),
+    // selectIssue plus the tab align, in ONE set, as selectPrWithAlign.
+    selectIssueWithAlign: (issue) =>
+      set((s) => ({
+        selectedIssue: issue,
+        pendingIssueAlign: true,
         interactionEpoch: s.interactionEpoch + 1,
       })),
     selectDiscussion: (discussion) =>
@@ -2334,6 +2372,42 @@ export const useUiStore = create<UiState>()((set, get) => {
           prState: outcome.tab,
           prArchived: live.prArchived || outcome.revealArchived,
           ...(moved ? { prLimit: DEFAULT_LIST_FILTERS.prLimit } : {}),
+        }),
+      });
+      return { acted: true, moved };
+    },
+    setIssueListState: (repoPath, state) => {
+      const s = get();
+      if (s.repoPath !== repoPath) return;
+      const next = mergeListFilters(s.listFilters, {
+        issueState: state,
+        issueLimit: DEFAULT_LIST_FILTERS.issueLimit,
+      });
+      if (next !== s.listFilters || s.pendingIssueAlign)
+        set({ listFilters: next, pendingIssueAlign: false });
+    },
+    // Re-checked at the settle for the same reason as settlePrAlign.
+    settleIssueAlign: (expect, outcome) => {
+      const s = get();
+      const issue = s.selectedIssue;
+      if (
+        s.repoPath !== expect.repoPath ||
+        !s.pendingIssueAlign ||
+        issue?.kind !== expect.issue.kind ||
+        issue.id !== expect.issue.id
+      )
+        return { acted: false, moved: false };
+      if (outcome === null) {
+        set({ pendingIssueAlign: false });
+        return { acted: true, moved: false };
+      }
+      const live = s.listFilters;
+      const moved = live.issueState !== outcome.tab;
+      set({
+        pendingIssueAlign: false,
+        listFilters: mergeListFilters(live, {
+          issueState: outcome.tab,
+          ...(moved ? { issueLimit: DEFAULT_LIST_FILTERS.issueLimit } : {}),
         }),
       });
       return { acted: true, moved };

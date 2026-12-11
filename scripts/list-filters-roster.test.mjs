@@ -1,7 +1,8 @@
 // Roster of the per-tab list state: every key of `ListFilters`
 // (src/lib/stores/ui.ts) maps to the file that reads it, and that file still
-// holds the key's quoted literal (`"prSearch"` for prSearch). `prState`, which
-// no `useListFilter` call names, keeps the token `listFilters.prState`. A twin
+// holds the key's quoted literal (`"prSearch"` for prSearch). `prState` and
+// `issueState`, which no `useListFilter` call names, keep the tokens
+// `listFilters.prState` and `listFilters.issueState`. A twin
 // hook holds the literal of each key it serves, one row per key, so a twin that
 // reads only its pr* keys fails. Fails on a dead key (no row, or a row whose
 // file lacks the literal), a row for a key the interface no longer has, an
@@ -35,7 +36,7 @@ export const ROSTER = [
   ["prAuthors", REMOTE_LIST],
   ["prLabels", REMOTE_LIST],
   ["prLimit", PR_PANEL],
-  ["issueState", ISSUE_PANEL],
+  ["issueState", ISSUE_PANEL, "listFilters.issueState"],
   ["issueSearch", LOCAL_REMOTE],
   ["issueArchived", LOCAL_REMOTE],
   ["issueAuthors", REMOTE_LIST],

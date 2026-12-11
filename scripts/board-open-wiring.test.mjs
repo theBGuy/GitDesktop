@@ -151,6 +151,7 @@ function checkP1(panel) {
     "openPr(",
     "openIssue(",
     "selectIssue(",
+    "selectIssueWithAlign(",
   ])
     if (panel.includes(name)) errors.push(`the panel names ${name}`);
   return errors;
@@ -1022,6 +1023,7 @@ test("P1: one useCardOpen( call, and no open helper or navigator in the panel", 
     `${panel}\nopenPr({});`,
     `${panel}\nopenIssue({});`,
     `${panel}\nselectIssue({});`,
+    `${panel}\nselectIssueWithAlign({});`,
   ];
   for (const m of mutants) assert.notDeepEqual(checkP1(m), []);
 });

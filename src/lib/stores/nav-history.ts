@@ -869,9 +869,10 @@ export function restoreStep(
   const patch: Partial<UiState> = {
     repoTab: entry.tab,
     // Back/Forward is the user's own navigation, so the list filters stay theirs: no
-    // step arms the align or a commit reveal, and any step retires one an open left
-    // unanswered.
+    // step arms the pull request or issue align or a commit reveal, and any step
+    // retires one an open left unanswered.
     pendingPrAlign: false,
+    pendingIssueAlign: false,
     pendingCommitReveal: null,
     ...pickSelection(entry.tab, entry.selection),
     ...(entry.tab === "pulls"

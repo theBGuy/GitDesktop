@@ -151,6 +151,7 @@ const opened = vi.mocked(openUrl);
 const openPr = vi.fn();
 const openIssue = vi.fn();
 const selectIssue = vi.fn();
+const selectIssueWithAlign = vi.fn();
 const setRepoTab = vi.fn();
 
 interface Pending {
@@ -277,6 +278,7 @@ function expectNoNavigation() {
   expect(openPr).not.toHaveBeenCalled();
   expect(openIssue).not.toHaveBeenCalled();
   expect(selectIssue).not.toHaveBeenCalled();
+  expect(selectIssueWithAlign).not.toHaveBeenCalled();
 }
 
 beforeEach(() => {
@@ -318,6 +320,7 @@ beforeEach(() => {
   openPr.mockReset();
   openIssue.mockReset();
   selectIssue.mockReset();
+  selectIssueWithAlign.mockReset();
   setRepoTab.mockReset();
   useUiStore.setState({
     view: "repo",
@@ -328,6 +331,7 @@ beforeEach(() => {
     openPr,
     openIssue,
     selectIssue,
+    selectIssueWithAlign,
     setRepoTab,
   });
 });
@@ -416,7 +420,7 @@ describe("a card whose open lands in another clone", () => {
 
 describe("a card of the open repository", () => {
   const SAME_TURN = [
-    ["a here issue", HERE_ISSUE, selectIssue],
+    ["a here issue", HERE_ISSUE, selectIssueWithAlign],
     ["a here pull request", HERE_PR, openPr],
     ["a lens card", UP_ISSUE, openIssue],
   ] as const;
@@ -645,7 +649,11 @@ describe("the board's card menu", () => {
       within(menu).getByRole("menuitem", { name: OPEN_IN_NEW_TAB }),
     );
     expect(nt.keep).toHaveBeenCalledWith({ path: PANEL_REPO, name: "repo" });
-    expect(selectIssue).toHaveBeenCalledWith({ kind: "remote", id: "1" });
+    expect(selectIssueWithAlign).toHaveBeenCalledWith({
+      kind: "remote",
+      id: "1",
+    });
+    expect(selectIssue).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     for (const id of ["B3", "B4"]) {
       await user.pointer({ keys: "[MouseRight]", target: cardEl(id) });
@@ -673,6 +681,7 @@ describe("the board's card menu", () => {
     expect(middleClick(cardEl("B1"))).toBe(true);
     expect(nt.keep).not.toHaveBeenCalled();
     expect(selectIssue).not.toHaveBeenCalled();
+    expect(selectIssueWithAlign).not.toHaveBeenCalled();
   });
 
   it("N6: the row a press picked keeps its label while its menu closes, though the add it started now runs", async () => {
@@ -725,7 +734,11 @@ describe("the board's middle-click", () => {
     expect(middleClick(cardEl("B2"))).toBe(true);
     expect(nt.keep).toHaveBeenCalledTimes(1);
     expect(nt.keep).toHaveBeenCalledWith({ path: PANEL_REPO, name: "repo" });
-    expect(selectIssue).toHaveBeenCalledWith({ kind: "remote", id: "2" });
+    expect(selectIssueWithAlign).toHaveBeenCalledWith({
+      kind: "remote",
+      id: "2",
+    });
+    expect(selectIssue).not.toHaveBeenCalled();
     expect(setRepoTab).toHaveBeenCalledWith("issues");
   });
 
@@ -736,6 +749,7 @@ describe("the board's middle-click", () => {
     expect(middleClick(cardEl("B4"))).toBe(true);
     expect(nt.keep).not.toHaveBeenCalled();
     expect(selectIssue).not.toHaveBeenCalled();
+    expect(selectIssueWithAlign).not.toHaveBeenCalled();
     expect(opened).not.toHaveBeenCalled();
   });
 
@@ -744,6 +758,7 @@ describe("the board's middle-click", () => {
     expect(middleClick(cardEl("B1"), cardEl("B1"), 5)).toBe(true);
     expect(nt.keep).not.toHaveBeenCalled();
     expect(selectIssue).not.toHaveBeenCalled();
+    expect(selectIssueWithAlign).not.toHaveBeenCalled();
   });
 
   it("N8: a middle press off a card is left to the webview, and opens nothing", async () => {
@@ -754,6 +769,7 @@ describe("the board's middle-click", () => {
     expect(middleClick(header)).toBe(false);
     expect(nt.keep).not.toHaveBeenCalled();
     expect(selectIssue).not.toHaveBeenCalled();
+    expect(selectIssueWithAlign).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -786,6 +802,7 @@ describe("the board's middle-click", () => {
       expect(middleClick(el)).toBe(false);
       expect(nt.keep).not.toHaveBeenCalled();
       expect(selectIssue).not.toHaveBeenCalled();
+      expect(selectIssueWithAlign).not.toHaveBeenCalled();
       expect(opened).not.toHaveBeenCalled();
     },
   );

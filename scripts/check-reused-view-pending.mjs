@@ -32,8 +32,9 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { lineOf, maskNonCode, ScanError } from "./lib/ts-mask.mjs";
 
-/** The reused views and strips this gate scans. Fixed by design: a new reused
- *  view is unguarded until it is added here. */
+/** The reused views and strips this gate scans, and the hook modules that hold
+ *  a member's pending read. Fixed by design: a new reused view is unguarded
+ *  until it is added here. */
 export const MEMBERS = [
   "src/features/issues/RemoteIssueView.tsx",
   "src/features/issues/RemoteIssueViewParts.tsx",
@@ -55,6 +56,7 @@ export const MEMBERS = [
   "src/features/projects/ProjectStatusStrip.tsx",
   "src/features/pulls/PullRequestsPanel.tsx",
   "src/features/history/HistoryDialogs.tsx",
+  "src/features/conversations/useOpenAlign.ts",
 ];
 
 /** What the gate cannot see, printed with every failure. */
@@ -207,8 +209,10 @@ export const ALLOWLIST = [
     ],
     ["gh", "useForgeStatus", ["isPending"], QUERY],
     ["prList", "usePrListPage", ["isPending"], QUERY],
-    ["alignDetails", "useQuery", ["isPaused"], QUERY],
     ["alignProbe", "useQuery", ["isPaused"], QUERY],
+  ]),
+  ...entries("src/features/conversations/useOpenAlign.ts", "useOpenAlignRead", [
+    ["details", "useQuery", ["isPaused"], QUERY],
   ]),
   ...entries("src/features/history/HistoryDialogs.tsx", "ResetCommitDialog", [
     ["resetMutation", "useResetToCommit", ["isPending"], WORKING_TREE],

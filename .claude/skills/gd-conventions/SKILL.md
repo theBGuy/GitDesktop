@@ -1296,11 +1296,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `useListFilter(repoPath, key)` (`src/lib/stores/list-filters.ts`) or a
   selector, and write it only through the store actions that are stamped with
   the repoPath (`setListFilter`, `patchListFilters`, `toggleListFilterValue`,
-  `flipListFilter`, `setPrListState`, `settlePrAlign`), a flip or toggle
-  computed from the live value, never a render-time copy. A new key goes in
-  `ListFilters`, one interface member per line, and `DEFAULT_LIST_FILTERS`,
-  with a row in `scripts/list-filters-roster.test.mjs` (the roster reads the
-  interface line by line and fails on a line it cannot read). A write equal in
+  `flipListFilter`, `setPrListState`, `settlePrAlign`, `setIssueListState`,
+  `settleIssueAlign`), a flip or toggle computed from the live value, never
+  a render-time copy. A new key goes in `ListFilters`, one interface member
+  per line, and `DEFAULT_LIST_FILTERS`, with a row in
+  `scripts/list-filters-roster.test.mjs` (the roster reads the interface
+  line by line and fails on a line it cannot read). A write equal in
   content sets nothing and keeps the stored reference: `sameListValue` compares
   arrays by index, plain objects (prototype `Object.prototype` or null) by
   their enumerable own keys (`Object.keys`), recursively, and anything else by
@@ -1336,10 +1337,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   error is permanent (`isPermanentListError`, which the panel passes as
   `remoteErrorSettled`), and a Jira section's error arm always counts, since a
   broken Jira link must not hold the list. An open the list didn't make
-  passes `arrival`: the pull request align, and an explicit commit open
-  (`openCommit`, from Blame or History's own off-branch **Open commit**),
-  which arms `pendingCommitReveal` for History's reveal to consume through
-  `settleCommitReveal`. The reveal runs even for an unchanged selection,
+  passes `arrival`: the pull request and issue aligns (their read gate, owed
+  scroll, `arrival`, id test and settle re-read come from `useOpenAlignRead`,
+  `useOwedAlignScroll`, `useOwedAlignReveal`, `openAlignNumber` and
+  `rereadAfterAlign` in `src/features/conversations/useOpenAlign.ts`;
+  `useOpenAlignRead`'s `answered` already waits for a forge answer read
+  after the arm, so a list adds no check of its own; a list that gains an
+  align adopts them, never a copy of a panel's), and an explicit commit
+  open (`openCommit`, from Blame or History's own off-branch **Open
+  commit**), which arms `pendingCommitReveal` for History's reveal to consume
+  through `settleCommitReveal`. The reveal runs even for an unchanged selection,
   since a return restores it, and an armed one waits for the scroller to
   attach, since the rows can mount in the scroller's own commit. The visit
   settles at the top, or a pending restore ends without a write, and the

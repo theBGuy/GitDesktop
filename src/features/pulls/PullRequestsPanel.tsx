@@ -8,14 +8,8 @@ import {
   WarningIcon,
   XCircleIcon,
 } from "@phosphor-icons/react";
-import { hashKey, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  useEffect,
-  useEffectEvent,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { RelativeTime } from "@/components/relative-time";
@@ -41,6 +35,13 @@ import {
 import { useLoadMoreGuard } from "@/features/conversations/useLoadMoreGuard";
 import { useLocalRemoteFilter } from "@/features/conversations/useLocalRemoteFilter";
 import {
+  openAlignNumber,
+  rereadAfterAlign,
+  useOpenAlignRead,
+  useOwedAlignReveal,
+  useOwedAlignScroll,
+} from "@/features/conversations/useOpenAlign";
+import {
   gitlabAxisCap,
   useRemoteListFilter,
 } from "@/features/conversations/useRemoteListFilter";
@@ -58,7 +59,6 @@ import {
   forgeProbeReason,
   forgeProbeState,
   glMrMergeStateAlignOptions,
-  keepPreviousDataForKeyAxes,
   pendingWriteMatching,
   prDetailsOptions,
   refreshOpenPr,
@@ -111,7 +111,6 @@ import {
   settlePrCreateIfCurrent,
   usePrCreates,
 } from "@/lib/stores/pr-create";
-import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
@@ -149,10 +148,6 @@ const HOLD_POLL_LIMIT = 8;
  *  the tab untouched rather than polling forever. */
 const ALIGN_LOCK_POLL_MS = 2_000;
 const ALIGN_LOCK_POLLS = 5;
-let alignProbeArms = 0;
-/** Mints a probe arm no mount has used, so a remounted panel never shares a key
- *  with an earlier mount's in-flight read. */
-const nextAlignProbeArm = () => ++alignProbeArms;
 
 /** Why the list is flat despite the grouping toggle being on. */
 const UNGROUPED_NOTE: Record<UngroupedReason, string> = {
@@ -660,171 +655,89 @@ export function PullRequestsPanel({
   // arrives selected on a tab that will never list it. The target comes from the PR's
   // own state, which the event can't name — a review posted on a PR that merged
   // afterwards is the reported case. One-shot, retired as soon as it's answered.
-  // Every term gates the ARMING, so no doomed or wrong read is ever issued: the tab
-  // term is a backstop (off-tab, the hidden panel holds no observer); under a
-  // provisional "origin" lens this would fetch a fork's ORIGIN pull request #N, a
-  // different PR; and a not-ready forge can only answer errors. Readiness also
-  // supplies the disabled→enabled transition the observer needs to fetch at all.
-  // The id is untrusted — a hand-editable store feeds one route — so only a
-  // positive integer arms.
-  const alignSelectedNumber =
-    selectedPr?.kind === "remote" ? Number(selectedPr.id) : Number.NaN;
-  const alignRemoteNumber =
-    pendingPrAlign &&
-    onPullsTab &&
-    ghReady &&
-    lensSettled &&
-    Number.isInteger(alignSelectedNumber) &&
-    alignSelectedNumber > 0
-      ? alignSelectedNumber
-      : null;
-  // `usePrDetails`' observer with ONE delta: `staleTime: 0`, so data minted before the
-  // intent armed can't satisfy the gate below — a prefetched or just-viewed PR is exactly
-  // the state a merged-PR notification contradicts, and nothing would refetch it inside
-  // the shared 30s window. staleTime is per-OBSERVER and the key is unchanged, so this
-  // still shares RemotePrView's cache entry while that view keeps its own window.
-  // An arm whose observer starts no read (the same key armed again, data the clock
-  // still calls fresh) or joins one already in flight gets no answer of its own
-  // that way: the ladder effect reads the details once more.
-  const alignDetails = useQuery({
-    ...prDetailsOptions(repoPath, alignRemoteNumber ?? 0, lens),
-    enabled: alignRemoteNumber !== null,
-    placeholderData: keepPreviousDataForKeyAxes(repoPath, [[3, lens]]),
-    staleTime: 0,
+  const {
+    number: alignRemoteNumber,
+    answered: alignDetailsAnswered,
+    state: alignRemoteState,
+    arm: alignArm,
+  } = useOpenAlignRead({
+    pending: pendingPrAlign,
+    onTab: onPullsTab,
+    forgeReady: ghReady,
+    lensSettled,
+    selected: selectedPr,
+    repoPath,
+    lens,
+    details: prDetailsOptions,
   });
-  // Called only while the details are idle, so any read it joins started after the
-  // arm; joining never cancels another view's read in flight.
-  const rereadAlignDetails = useEffectEvent(() => {
-    void alignDetails.refetch({ cancelRefetch: false });
-  });
-  // Consume only once every axis of the deciding read has settled AND a read started
-  // after the intent armed answered it. `isPlaceholderData` refuses the previous number's
-  // retained data (it describes another PR); `isFetching` and `isPaused` refuse a cached
-  // pre-merge state while its refetch is fetching or paused. A fetch failure leaves status
-  // "error", so the intent stays armed for a retry rather than consuming stale truth.
-  const alignDetailsAnswered =
-    alignDetails.isSuccess &&
-    !alignDetails.isPlaceholderData &&
-    !alignDetails.isFetching &&
-    !alignDetails.isPaused;
-  const alignRemoteState = alignDetails.data?.state;
-  // The `data-row` key an align still owes a scroll to, consumed once the settled
-  // tab draws that row. Only `settleAlign` sets it, so plain clicks and arrow-key
-  // nav (which scrolls on its own) never gain a scroll from it.
-  const [alignScrollRow, setAlignScrollRow] = useState<string | null>(null);
   // A remote request is served when `alignScrollDrawn` sees its row, and given
-  // up only by a page or an error dated after the align (0: any), or when the
+  // up only by a page or an error `answeredSince` accepts, or when the
   // selection, repository or lens changes; a local cache write counts as a page.
-  const [alignScrollAfter, setAlignScrollAfter] = useState(0);
-  const afterAlign = (at: number) =>
-    alignScrollAfter === 0 || at > alignScrollAfter;
-  // The visit and lens the request was made in; any other drops it, since the
-  // panel outlives a repository switch, rendered or not, and row keys are only
-  // `kind:id`.
-  const visitKey = useRepoVisitKey(repoPath);
-  const scrollScope = `${visitKey}\n${lens}`;
-  const [alignScrollScope, setAlignScrollScope] = useState(scrollScope);
+  const owedScroll = useOwedAlignScroll({
+    repoPath,
+    lens,
+    pending: pendingPrAlign,
+    selected: selectedPr,
+  });
   // The store settles the align against the repository and PR this render holds
   // (refusing once either moved on) and resets paging only when the tab moves.
   // Nothing here is a dependency: the align is keyed on the PR's state landing, not
-  // on the state it is correcting.
+  // on the state it is correcting. `rowAbsent` says the loaded page lacks the row
+  // under the landing tab, so the settle reads that page again. The loaded page, not
+  // the drawn rows: a row the client's own picks hide is still in it, and a
+  // placeholder or pending page holds none of this tab's rows.
   const settleAlign = useEffectEvent(
     (target: PrListTab, revealArchived: boolean) => {
-      if (!selectedPr) return { acted: false, moved: false };
+      if (!selectedPr) return { acted: false, moved: false, rowAbsent: false };
       const result = settlePrAlign(
         { repoPath, pr: selectedPr },
         { tab: target, revealArchived },
       );
-      if (!result.acted) return result;
-      setAlignScrollRow(`${selectedPr.kind}:${selectedPr.id}`);
-      setAlignScrollAfter(0);
-      setAlignScrollScope(scrollScope);
-      return result;
+      if (!result.acted) return { ...result, rowAbsent: false };
+      owedScroll.owe(`${selectedPr.kind}:${selectedPr.id}`);
+      const pageHoldsRow =
+        alignRemoteNumber !== null &&
+        !prList.isPlaceholderData &&
+        (prRows?.some(
+          (p) =>
+            p.number === alignRemoteNumber && prAlignTab(p.state) === target,
+        ) ??
+          false);
+      return { ...result, rowAbsent: !pageHoldsRow };
     },
   );
   /** Retires the align without moving the tab, under the same checks as a settle. */
   const disarmAlign = useEffectEvent(() => {
     if (selectedPr) settlePrAlign({ repoPath, pr: selectedPr }, null);
   });
+  // An effect event, so the ladder effect gains no dependency on the handle.
+  const stampAlignReread = useEffectEvent(() => {
+    owedScroll.awaitReread();
+  });
   // GitLab reports an MR mid-merge as MERGING, which files under the Closed
   // tab, a tab that never lists it, so a would-be Closed answer waits on the
   // merge-state read, which says whether the MR is locked. The probe reads its
-  // own entry per arm (`staleTime: 0`), so no read requested before the arm,
-  // the view's poll or a prefetch included, can answer it; armed only once the
-  // details answered a state that files under the Closed tab (MERGING among
-  // them), so every other align issues no extra read. The arm number is minted
-  // inside a function React calls, since the compiler may cache a zero-input
-  // call made in render. Keyed on the visit: the same MR opened again in a later
-  // visit is a new arm with a full budget.
-  const alignKey =
-    alignRemoteNumber === null
-      ? ""
-      : `${visitKey}\n${lens}\n${alignRemoteNumber}`;
-  // The arm also notes the details read in flight when it started (a hover
-  // prefetch, the detail view's own read), whose answer predates the arm whenever
-  // it lands. Its promise names it: query-core starts a new one for every read and
-  // keeps it through a pause or a joined call.
-  const alignDetailsKey = prDetailsOptions(
-    repoPath,
-    alignRemoteNumber ?? 0,
-    lens,
-  ).queryKey;
-  const mintProbeArm = () => {
-    const details = queryClient
-      .getQueryCache()
-      .find({ queryKey: alignDetailsKey, exact: true });
-    return {
-      key: alignKey,
-      n: nextAlignProbeArm(),
-      preArmRead:
-        details && details.state.fetchStatus !== "idle"
-          ? details.promise
-          : undefined,
-    };
-  };
-  const [probeArm, setProbeArm] = useState(mintProbeArm);
-  if (probeArm.key !== alignKey) setProbeArm(mintProbeArm);
-  // The arm whose own read has answered: a fetched answer from any read but the
-  // one in flight at the arm, counted as it lands, never by a clock. An app
-  // cache write (`setQueryData`) never counts: it is no forge answer read after
-  // the arm, so the ladder effect then reads once more.
-  const [alignDetailsLanded, setAlignDetailsLanded] = useState(0);
-  useEffect(() => {
-    if (alignRemoteNumber === null) return;
-    const hash = hashKey(
-      prDetailsOptions(repoPath, alignRemoteNumber, lens).queryKey,
-    );
-    const { n, preArmRead } = probeArm;
-    return queryClient.getQueryCache().subscribe((event) => {
-      if (
-        event.type === "updated" &&
-        event.query.queryHash === hash &&
-        event.action.type === "success" &&
-        !event.action.manual &&
-        event.query.promise !== preArmRead
-      )
-        setAlignDetailsLanded(n);
-    });
-  }, [alignRemoteNumber, probeArm, queryClient, repoPath, lens]);
-  const alignDetailsSettled =
-    alignDetailsAnswered && alignDetailsLanded === probeArm.n;
+  // own entry, keyed per arm (`staleTime: 0`), so no read requested before the
+  // arm, the view's poll or a prefetch included, can answer it; armed only once
+  // the details answered a state that files under the Closed tab (MERGING among
+  // them), so every other align issues no extra read.
   const alignProbeOn =
     alignRemoteNumber !== null &&
     isGitLab &&
-    alignDetailsSettled &&
+    alignDetailsAnswered &&
     prAlignTab(alignRemoteState ?? "") === "unmerged";
   // The lock poll's ladder, kept like the hold ladder: refs advanced from the
   // effect below, `alignLockPollMs` the render-visible mirror the query reads.
   // The timer re-reads a failed probe too, which `retry: false` never would.
   const [alignLockPollMs, setAlignLockPollMs] = useState<number | false>(false);
   const alignLadder = useRef({
-    key: "",
+    key: 0,
     polls: 0,
     sawLocked: false,
     seen: { ok: 0, failed: 0 },
   });
   const alignProbe = useQuery({
-    ...glMrMergeStateAlignOptions(repoPath, alignRemoteNumber ?? 0, probeArm.n),
+    ...glMrMergeStateAlignOptions(repoPath, alignRemoteNumber ?? 0, alignArm),
     enabled: alignProbeOn,
     staleTime: 0,
     refetchInterval: alignLockPollMs,
@@ -857,19 +770,16 @@ export function PullRequestsPanel({
     const ladder = alignLadder.current;
     // A new armed identity (or none) starts a full budget, baselined on the
     // probe's current stamps so no earlier answer counts as a re-read.
-    if (ladder.key !== alignKey) {
-      ladder.key = alignKey;
+    if (ladder.key !== alignArm) {
+      ladder.key = alignArm;
       ladder.polls = 0;
       ladder.sawLocked = false;
       ladder.seen = { ok: probeOkAt, failed: probeFailedAt };
     }
     // An ERROR in the details read leaves the intent armed so a Retry still
     // completes the align; any reselection clears it.
-    if (alignRemoteNumber === null || !alignDetailsSettled) {
+    if (alignRemoteNumber === null || !alignDetailsAnswered) {
       setAlignLockPollMs(false);
-      // Answered by no read of this arm's own: read the details once more.
-      if (alignRemoteNumber !== null && alignDetailsAnswered)
-        rereadAlignDetails();
       return;
     }
     // Every completion after a locked answer is a re-read and spends a rung,
@@ -903,94 +813,39 @@ export function PullRequestsPanel({
       case "settle": {
         setAlignLockPollMs(false);
         // OPEN lands on Open, MERGED on Merged, anything else on Closed.
-        const { acted, moved } = settleAlign(step.tab, false);
+        const { acted, moved, rowAbsent } = settleAlign(step.tab, false);
         // After this refresh the landing page, the review state and (when the
         // probe outranked the details) the details are stale and read again
         // wherever something observes them; every other list of the lens ends
-        // stale unless a read requested after the align answered it, and the
-        // mark-only pass cancels nothing an active observer waits on (a read it
-        // leaves in flight is re-marked once it answers). Each pass marks, then
-        // cancels, then invalidates again what the cancel reverted or no read
-        // has answered since, joining a read in flight (`cancelRefetch: false`).
+        // stale unless a read requested after the align answered it (a read
+        // the mark-only pass leaves in flight is re-marked once it answers).
         if (
           acted &&
-          (moved || step.tab !== tab0) &&
+          (moved || step.tab !== tab0 || rowAbsent) &&
           alignRemoteNumber !== null
         ) {
-          setAlignScrollAfter(Date.now());
-          const refresh = (
-            filters: { queryKey: readonly unknown[]; exact?: boolean },
-            refetchType?: "none",
-          ) => {
-            void queryClient.invalidateQueries({
-              ...filters,
-              refetchType: "none",
-            });
-            const cancel =
-              refetchType === "none"
-                ? { ...filters, type: "inactive" as const }
-                : filters;
-            const reverted = new Set(
-              queryClient
-                .getQueryCache()
-                .findAll(cancel)
-                .filter((q) => q.state.fetchStatus !== "idle"),
-            );
-            void queryClient
-              .cancelQueries(cancel)
-              .then(() =>
-                queryClient.invalidateQueries(
-                  {
-                    ...filters,
-                    refetchType,
-                    predicate: (q) => reverted.has(q) || q.state.isInvalidated,
-                  },
-                  { cancelRefetch: false },
-                ),
-              )
-              .catch(() => {
-                // Best-effort, as in `refreshPrList`.
-              });
-          };
+          stampAlignReread();
           if (step.tab !== tab0)
-            refresh({
+            rereadAfterAlign(queryClient, {
               queryKey: prDetailsOptions(repoPath, alignRemoteNumber, lens)
                 .queryKey,
               exact: true,
             });
           const lensLists = { queryKey: [...repoKeys.prList(repoPath), lens] };
-          // `promise` is the read's own: a cancel, a superseding read or a
-          // failure rejects it, so only that read's answer re-marks.
-          const inFlight = queryClient
-            .getQueryCache()
-            .findAll(lensLists)
-            .flatMap((q) => (q.promise ? [{ q, read: q.promise }] : []));
-          refresh(lensLists, "none");
-          for (const { q, read } of inFlight)
-            void read
-              .then(() =>
-                queryClient.invalidateQueries({
-                  queryKey: q.queryKey,
-                  exact: true,
-                  refetchType: "none",
-                }),
-              )
-              .catch(() => {
-                // A cancelled, superseded or failed read answered nothing; a
-                // failed re-mark is best effort.
-              });
-          refresh({
+          rereadAfterAlign(queryClient, lensLists, "none");
+          rereadAfterAlign(queryClient, {
             queryKey: [...repoKeys.prList(repoPath), lens, step.tab],
           });
           // The list key's co-invalidation contract (prs.ts).
-          refresh({ queryKey: [...repoKeys.prReviewState(repoPath), lens] });
+          rereadAfterAlign(queryClient, {
+            queryKey: [...repoKeys.prReviewState(repoPath), lens],
+          });
         }
       }
     }
   }, [
-    alignKey,
+    alignArm,
     alignRemoteNumber,
-    alignDetailsSettled,
     alignDetailsAnswered,
     alignRemoteState,
     isGitLab,
@@ -1030,6 +885,16 @@ export function PullRequestsPanel({
     localPrs.isFetching,
     selectedLocalPr,
   ]);
+  // A remote id no read can be issued for never settles, so its align retires
+  // at once.
+  useEffect(() => {
+    if (
+      pendingPrAlign &&
+      selectedPr?.kind === "remote" &&
+      openAlignNumber(selectedPr.id) === null
+    )
+      disarmAlign();
+  }, [pendingPrAlign, selectedPr]);
 
   const {
     localCollapsed,
@@ -1278,52 +1143,32 @@ export function PullRequestsPanel({
         ]),
   ];
 
-  // The align's scroll lands when `navTargets` (the rows the list draws) holds its
-  // row, and retires unscrolled once the list settles without it (filtered out,
-  // collapsed, past the loaded page) or any other selection lands. Remote rows
+  // The owed row is drawn once `navTargets` (the rows the list draws) holds it
+  // (filtered out, collapsed or past the loaded page, it never is). Remote rows
   // count only off a placeholder page: that page is the previous tab's, and a
   // stale copy of the row there is about to move. A held row is never placeholder.
   const selectedRowKey = selectedPr
     ? `${selectedPr.kind}:${selectedPr.id}`
     : null;
   const alignScrollDrawn =
-    alignScrollRow !== null &&
-    navTargets.some((t) => `${t.kind}:${t.id}` === alignScrollRow) &&
+    owedScroll.row !== null &&
+    navTargets.some((t) => `${t.kind}:${t.id}` === owedScroll.row) &&
     (selectedPr?.kind === "local" ||
       !prList.isPlaceholderData ||
-      heldRows.some((c) => `remote:${c.number}` === alignScrollRow));
+      heldRows.some((c) => `remote:${c.number}` === owedScroll.row));
   const alignScrollSettled =
     selectedPr?.kind === "local" ||
-    (prList.isError && afterAlign(prList.errorUpdatedAt)) ||
+    (prList.isError && owedScroll.answeredSince(prList.errorUpdatedAt)) ||
     (prList.isSuccess &&
       !prList.isPlaceholderData &&
       !prList.isFetching &&
-      afterAlign(prList.dataUpdatedAt));
-  useLayoutEffect(() => {
-    if (alignScrollRow === null) return;
-    if (alignScrollRow !== selectedRowKey || alignScrollScope !== scrollScope) {
-      setAlignScrollRow(null);
-      return;
-    }
-    if (alignScrollDrawn) {
-      // A held strip can share its row's key; the list row renders after the
-      // pinned slot, so the last match is the one to reveal.
-      const rows = panelRef.current?.querySelectorAll<HTMLElement>(
-        `[data-row="${CSS.escape(alignScrollRow)}"]`,
-      );
-      rows?.[rows.length - 1]?.scrollIntoView({ block: "nearest" });
-      setAlignScrollRow(null);
-    } else if (alignScrollSettled) {
-      setAlignScrollRow(null);
-    }
-  }, [
-    alignScrollRow,
+      owedScroll.answeredSince(prList.dataUpdatedAt));
+  useOwedAlignReveal(owedScroll, {
+    root: panelRef,
     selectedRowKey,
-    alignScrollScope,
-    scrollScope,
-    alignScrollDrawn,
-    alignScrollSettled,
-  ]);
+    drawn: alignScrollDrawn,
+    settled: alignScrollSettled,
+  });
 
   // One spelling for "this number is the selection", shared by the real rows and
   // the held rows standing in for them — the swap only carries the selection
@@ -1393,12 +1238,7 @@ export function PullRequestsPanel({
         repoPath={repoPath}
         detailKey={detailKey}
         scrollTab="pulls"
-        // An align armed by the landing, or one this visit and lens still owes
-        // a scroll to, owns the list's first position.
-        scrollArrival={
-          pendingPrAlign ||
-          (alignScrollRow !== null && alignScrollScope === scrollScope)
-        }
+        scrollArrival={owedScroll.arrival}
         feature={remoteNoun}
         remoteLabel={remoteLabel}
         stateFilter={stateFilter}

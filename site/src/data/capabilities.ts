@@ -842,6 +842,11 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
+      "Lists follow the references you open — a #123 or !123 that opens in the app switches the issue or pull request list to the matching state tab and scrolls to its row when the list shows it",
+  },
+  {
+    group: "Keyboard & Markdown",
+    label:
       "Reference preview cards — hover or Tab to a #123 or !123 for its state, title & author, or to an @user for their avatar & handle",
   },
   {
