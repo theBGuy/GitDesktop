@@ -734,6 +734,11 @@ describe("the row menu (AC-S13)", () => {
     act(() => {
       fireEvent.click(close);
       item(A.identity).focus();
+    });
+    // With C gone, its close is a landing held until the menu's exit ends; the
+    // reopen, with no frame in between, must drop it.
+    expect(itemKeys()).not.toContain(C.identity);
+    act(() => {
       fireEvent.contextMenu(item(A.identity));
     });
     const moveLeft = await menuItem(MOVE_LEFT_FIRST);
@@ -742,8 +747,7 @@ describe("the row menu (AC-S13)", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     await settleFocus();
-    // The first close's landing (C's left neighbour) never runs, not even for
-    // a moment. Where Base UI returns focus after this reopen is its own.
+    // That landing (C's left neighbour) never runs, not even for a moment.
     expect(itemKeys()).toEqual([A.identity, B.identity, "keep", "plus"]);
     expect(item(B.identity)).toBe(b);
     expect(bFocused).not.toHaveBeenCalled();
@@ -1081,8 +1085,11 @@ describe("one pending landing under a held key", () => {
     const row = await menuItem(CLOSE_TAB);
     act(() => row.focus());
     await user.keyboard("{Enter>}");
+    expect(closeRepoTab).toHaveBeenCalledExactlyOnceWith(C.identity);
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     await settleFocus();
+    // The landing waits for the key's release.
+    expect(document.activeElement).not.toBe(item(B.identity));
     fireEvent.contextMenu(item(A.identity));
     await menuHoldsFocus(await menuItem(CLOSE_TAB));
     await user.keyboard("{Escape}");
@@ -1116,7 +1123,8 @@ describe("one pending landing under a held key", () => {
     h.tabs = [A, B];
     renderStrip();
     await user.click(item("plus"));
-    // The picker focuses its filter a frame after it opens; Escape waits.
+    // Base UI focuses the filter, the popup's first tabbable, a frame after it
+    // opens; Escape waits.
     const filter = await screen.findByRole("textbox", {
       name: "Filter repositories",
     });
@@ -1134,6 +1142,9 @@ describe("one pending landing under a held key", () => {
     await user.keyboard("{Enter>}");
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     await settleFocus();
+    // Base UI hands focus to the earlier popup's trigger; the landing waits for
+    // the key's release.
+    expect(document.activeElement).toBe(item("plus"));
     await user.keyboard("{/Enter}");
     await settleFocus();
     expect(document.activeElement).toBe(item(B.identity));
@@ -1314,8 +1325,7 @@ describe("a row menu whose action removes its own focused tab", () => {
     act(() => outside.focus());
     fireEvent.contextMenu(item(B.identity));
     const row = await menuItem(CLOSE_TAB);
-    // A pointer open leaves focus where it was.
-    expect(document.activeElement).toBe(outside);
+    await menuHoldsFocus(row);
     act(() => row.focus());
     await user.keyboard("{Enter>}");
     expect(closeRepoTab).toHaveBeenCalledExactlyOnceWith(B.identity);

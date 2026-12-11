@@ -495,6 +495,7 @@ describe("Compare main arm swap keeps focus off the body", () => {
     await waitFor(() => expect(findPopup()).toBeUndefined());
     await waitFor(() => expect(document.activeElement).toBe(trigger()));
     await settle();
+    expect(trigger().closest('[tabindex="-1"]')).toBe(shell);
     expect(shellFocused).not.toHaveBeenCalled();
   });
 

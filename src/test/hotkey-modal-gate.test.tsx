@@ -198,7 +198,7 @@ describe("page shortcuts under an open modal", () => {
     expect(paletteOpen()).toBe(false);
     blurToBody();
     expect(document.activeElement).toBe(document.body);
-    await modK();
+    expect(await modK()).toBe(true);
     await settle();
     expect(paletteOpen()).toBe(false);
   });
@@ -220,6 +220,11 @@ describe("page shortcuts under an open modal", () => {
     );
     await screen.findByText("Check out commit?");
     await focusInDialogOf("Check out commit?");
+    expect(await modK()).toBe(true);
+    await settle();
+    expect(paletteOpen()).toBe(false);
+    blurToBody();
+    expect(document.activeElement).toBe(document.body);
     expect(await modK()).toBe(true);
     await settle();
     expect(paletteOpen()).toBe(false);
@@ -344,10 +349,10 @@ describe("a dialog's own shortcuts", () => {
     const { rerender } = render(ui(true));
     await screen.findByText("Discard changes?");
     await focusInDialogOf("Discard changes?");
-    await modEnter();
+    expect(await modEnter()).toBe(true);
     blurToBody();
     expect(document.activeElement).toBe(document.body);
-    await modEnter();
+    expect(await modEnter()).toBe(true);
     expect(inner).not.toHaveBeenCalled();
     rerender(ui(false));
     await waitFor(() =>

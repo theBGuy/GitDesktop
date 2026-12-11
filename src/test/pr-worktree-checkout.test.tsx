@@ -378,10 +378,12 @@ describe("PR split checkout", () => {
       await screen.findByRole("menuitem", { name: /Check out in a worktree/ }),
     );
     await user.keyboard("{ArrowDown}");
-    await user.keyboard("{Enter>5/}");
+    await user.keyboard("{Enter>5}");
     await waitFor(() => expect(document.activeElement).toBe(folder()));
-    // The key still held when the field takes focus repeats onto it.
-    fireEvent.keyDown(folder(), { key: "Enter", repeat: true });
+    // The key still held when the field takes focus repeats onto it, and is
+    // released there.
+    fireEvent.keyDown(folder(), { key: "Enter", code: "Enter", repeat: true });
+    await user.keyboard("{/Enter}");
     await act(async () => undefined);
     expect(ghPrCheckoutWorktree).not.toHaveBeenCalled();
   });
