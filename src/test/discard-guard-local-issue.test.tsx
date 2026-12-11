@@ -116,7 +116,7 @@ const realAsk = useConfirm.getState().ask;
 beforeEach(() => {
   useConfirm.setState({ request: null, requestHold: null, ask: realAsk });
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
-  useUiStore.setState({ repoPath: REPO, selectIssue: vi.fn() });
+  useUiStore.setState({ repoPath: REPO, selectIssueWithAlign: vi.fn() });
   vi.mocked(createLocalIssue).mockReset();
   vi.mocked(toast.info).mockClear();
   vi.mocked(toast.success).mockClear();

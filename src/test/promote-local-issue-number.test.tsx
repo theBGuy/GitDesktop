@@ -19,6 +19,14 @@ import {
   forgeStatus,
 } from "@/lib/git/api";
 import { type LocalIssue, updateLocalIssue } from "@/lib/issues/local";
+import {
+  jiraIssueComment,
+  jiraIssueCreate,
+  jiraIssueTypes,
+  jiraPermissions,
+} from "@/lib/jira/api";
+import { getJiraLink, type JiraLink } from "@/lib/jira/store";
+import type { JiraPermissions } from "@/lib/jira/types";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
@@ -42,6 +50,18 @@ vi.mock("@/lib/error-summary", async (importOriginal) => {
 vi.mock("@/lib/jira/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/jira/store")>()),
   getJiraLink: vi.fn(async () => null),
+}));
+vi.mock("@/lib/jira/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/jira/api")>()),
+  jiraPermissions: vi.fn(),
+  jiraIssueTypes: vi.fn(),
+  jiraIssueCreate: vi.fn(),
+  jiraIssueComment: vi.fn(),
+}));
+// A landed promote sets the origin lens, which persists.
+vi.mock("@/lib/repo-lens/store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/repo-lens/store")>()),
+  saveRepoLens: vi.fn(async () => undefined),
 }));
 
 const REPO = "C:/repo";
@@ -136,6 +156,111 @@ describe("PromoteLocalIssueDialog over an issue whose number couldn't be read", 
       });
     },
   );
+});
+
+describe("PromoteLocalIssueDialog over a promote that lands", () => {
+  it("a promoted issue opens with the align armed", async () => {
+    // The file never resets the store, so the flag starts down here.
+    useUiStore.setState({ pendingIssueAlign: false });
+    const url = "https://github.com/me/project/issues/12";
+    vi.mocked(updateLocalIssue).mockResolvedValue({
+      ...ISSUE,
+      status: "closed",
+    });
+    vi.mocked(forgeIssueCreate).mockResolvedValue({
+      number: 12,
+      url,
+    } as never);
+    vi.spyOn(toast, "success").mockImplementation(() => "");
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <PromoteLocalIssueDialog
+          repoPath={REPO}
+          issue={ISSUE}
+          open
+          onOpenChange={() => undefined}
+        />
+      </QueryClientProvider>,
+    );
+    await userEvent
+      .setup()
+      .click(screen.getByRole("button", { name: /Publish to / }));
+    await waitFor(() =>
+      expect(useUiStore.getState().selectedIssue).toEqual({
+        kind: "remote",
+        id: "12",
+      }),
+    );
+    expect(useUiStore.getState().pendingIssueAlign).toBe(true);
+  });
+});
+
+describe("PromoteLocalIssueDialog over a promote to Jira that lands", () => {
+  const LINK: JiraLink = {
+    siteHost: "acme.atlassian.net",
+    projectKey: "PROJ",
+    projectName: "Project",
+  };
+
+  afterEach(() => {
+    vi.mocked(getJiraLink).mockImplementation(async () => null);
+  });
+
+  it("a Jira issue promoted from a local one opens with the align armed", async () => {
+    useUiStore.setState({ pendingIssueAlign: false });
+    vi.mocked(getJiraLink).mockResolvedValue(LINK);
+    vi.mocked(jiraPermissions).mockResolvedValue({
+      createIssues: true,
+    } as JiraPermissions);
+    vi.mocked(jiraIssueTypes).mockResolvedValue([
+      { id: "10001", name: "Task", iconUrl: "", subtask: false },
+    ]);
+    vi.mocked(jiraIssueCreate).mockResolvedValue({
+      key: "PROJ-9",
+      url: "https://acme.atlassian.net/browse/PROJ-9",
+    } as Awaited<ReturnType<typeof jiraIssueCreate>>);
+    vi.mocked(jiraIssueComment).mockResolvedValue(
+      {} as Awaited<ReturnType<typeof jiraIssueComment>>,
+    );
+    vi.mocked(updateLocalIssue).mockResolvedValue({
+      ...ISSUE,
+      status: "closed",
+    });
+    vi.spyOn(toast, "success").mockImplementation(() => "");
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <PromoteLocalIssueDialog
+          repoPath={REPO}
+          issue={ISSUE}
+          open
+          onOpenChange={() => undefined}
+        />
+      </QueryClientProvider>,
+    );
+    const publish = await screen.findByRole("button", {
+      name: /Publish to Jira/,
+    });
+    // Held (focusable, aria-disabled) until the project's issue types load.
+    await waitFor(() => {
+      expect(publish).toBeEnabled();
+      expect(publish).not.toHaveAttribute("aria-disabled", "true");
+    });
+    await userEvent.setup().click(publish);
+    await waitFor(() =>
+      expect(useUiStore.getState().selectedIssue).toEqual({
+        kind: "jira",
+        id: "PROJ-9",
+      }),
+    );
+    expect(jiraIssueComment).toHaveBeenCalledTimes(1);
+    expect(useUiStore.getState().pendingIssueAlign).toBe(true);
+  });
 });
 
 describe("PromoteLocalIssueDialog when the create and the reopen both fail (T30)", () => {

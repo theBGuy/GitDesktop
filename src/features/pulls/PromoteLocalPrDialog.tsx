@@ -105,7 +105,7 @@ export function PromoteLocalPrDialog({
   const createPr = useCreatePr(repoPath);
   const update = useUpdateLocalPr(repoPath);
   const queryClient = useQueryClient();
-  const selectPr = useUiStore((s) => s.selectPr);
+  const selectPrWithAlign = useUiStore((s) => s.selectPrWithAlign);
   const setLens = useSetRepoLens(repoPath);
   const forge = useForgeStatus(repoPath);
   const isGitLab = forge.data?.provider === "gitlab";
@@ -359,7 +359,7 @@ export function PromoteLocalPrDialog({
         // fade.
         flushSync(() => onOpenChange(false));
         setLens("origin");
-        selectPr({ kind: "remote", id: String(number) });
+        selectPrWithAlign({ kind: "remote", id: String(number) });
       }
     } catch (e) {
       if (created === null) {

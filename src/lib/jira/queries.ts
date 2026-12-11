@@ -1,5 +1,6 @@
 import {
   keepPreviousData,
+  type QueryClient,
   queryOptions,
   useQuery,
   useQueryClient,
@@ -251,15 +252,106 @@ export function jiraIssuesOptions(
       link?.projectKey ?? "",
       state,
     ] as const,
-    queryFn: () =>
-      jiraIssueList(
-        // Non-null: the query is disabled unless `link` is present.
-        (link as JiraLink).siteHost,
-        (link as JiraLink).projectKey,
+    queryFn: async ({ client }) => {
+      // Non-null: the query is disabled unless `link` is present.
+      const { siteHost, projectKey } = link as JiraLink;
+      const page = await jiraIssueList(siteHost, projectKey, state);
+      const held = await heldCreatedRows(
+        client,
+        repo,
+        link as JiraLink,
         state,
-      ),
+        page,
+      );
+      // The list sorts newest-updated first, so a just-created issue leads it.
+      return held.length > 0 ? [...held, ...page] : page;
+    },
     staleTime: 30_000,
   });
+}
+
+/** The longest a created issue is held in the list reads. Jira's search lists a
+ *  new issue seconds after the create answers (measured live 2026-12-11: between
+ *  2.4 s and 5.1 s), which ends its hold; the cap ends one Jira never lists. */
+const JIRA_CREATED_HOLD_MS = 120_000;
+
+/** The issues this app created in a linked project, newest last. A list read
+ *  whose page lists a key drops it, and entries past the cap are ignored and
+ *  dropped at the next create. Outside {@link jiraIssuesKey} and the jira-issue
+ *  namespace, so no Jira invalidation drops the record. */
+type JiraCreatedHold = { key: string; at: number }[];
+
+const jiraCreatedKey = (repo: string, link: JiraLink) =>
+  ["repo", repo, "jira-created", link.siteHost, link.projectKey] as const;
+
+/** Mirrors the backend's open/closed split on `statusCategory`. */
+const inJiraState = (category: JiraStatusCategory, state: JiraIssueState) =>
+  state === "all" || (category === "done") === (state === "closed");
+
+/** A list row from a detail, field by field, so a new list field fails to
+ *  compile here instead of riding the detail's extra fields into the list. */
+function jiraListRow(d: JiraIssueDetails): JiraIssueInfo {
+  return {
+    key: d.key,
+    summary: d.summary,
+    statusName: d.statusName,
+    statusCategory: d.statusCategory,
+    issueTypeName: d.issueTypeName,
+    issueTypeIconUrl: d.issueTypeIconUrl,
+    priorityName: d.priorityName,
+    assignee: d.assignee,
+    labels: d.labels,
+    createdAt: d.createdAt,
+    updatedAt: d.updatedAt,
+    url: d.url,
+    storyPoints: d.storyPoints,
+    sprintName: d.sprintName,
+    sprintState: d.sprintState,
+    parent: d.parent,
+    components: d.components,
+    fixVersions: d.fixVersions,
+  };
+}
+
+/** The held created issues `page` lacks, as rows of `state`, newest first, and
+ *  the end of the hold for every key `page` lists. Each detail is read directly,
+ *  so a Refresh shows a change made outside the app (a cached one can be stale,
+ *  and an imperative fetch could join a read parked offline and hang this list
+ *  read); a failed read or an answer under another key adds no row, and never
+ *  fails the list. */
+async function heldCreatedRows(
+  client: QueryClient,
+  repo: string,
+  link: JiraLink,
+  state: JiraIssueState,
+  page: JiraIssueInfo[],
+): Promise<JiraIssueInfo[]> {
+  const holdKey = jiraCreatedKey(repo, link);
+  const hold = client.getQueryData<JiraCreatedHold>(holdKey);
+  if (!hold || hold.length === 0) return [];
+  const listed = new Set(page.map((r) => r.key));
+  if (hold.some((h) => listed.has(h.key))) {
+    client.setQueryData<JiraCreatedHold>(holdKey, (prev) =>
+      prev?.filter((h) => !listed.has(h.key)),
+    );
+  }
+  const now = Date.now();
+  const keys = hold
+    .filter((h) => now - h.at < JIRA_CREATED_HOLD_MS && !listed.has(h.key))
+    .map((h) => h.key)
+    .reverse();
+  const rows = await Promise.all(
+    keys.map(async (key) => {
+      try {
+        const d = await jiraIssueView(link.siteHost, key);
+        if (d.key.toUpperCase() !== key.toUpperCase()) return null;
+        return inJiraState(d.statusCategory, state) ? jiraListRow(d) : null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return rows.filter((r) => r !== null);
 }
 
 /** One Jira issue's full detail. Enabled only when linked and a key is selected. */
@@ -269,10 +361,7 @@ export function useJiraIssue(
   key: string | null,
 ) {
   return useQuery({
-    // Site is part of the key so a re-link to a different site can't serve the
-    // prior site's detail for the same key.
-    queryKey: ["repo", repo, "jira-issue", link?.siteHost ?? "", key] as const,
-    queryFn: () => jiraIssueView((link as JiraLink).siteHost, key as string),
+    ...jiraIssueDetailOptions(repo, link?.siteHost ?? "", key),
     enabled: !!link && key !== null,
     // Repo-scoped: panels persist across repo switches, so don't flash the previous repo's
     // issue. The site/query-keyed hooks below keep plain keepPreviousData.
@@ -295,10 +384,24 @@ export function useJiraProjectSearch(site: string, query: string) {
 
 // ── Write path ───────────────────────────────────────────────────────────────
 
-/** The detail-cache key for one issue — must match `useJiraIssue`'s key exactly
- *  so optimistic patches and reads land on the same entry. */
-const jiraIssueDetailKey = (repo: string, site: string, key: string) =>
+/** The detail-cache key for one issue. The read hook, the Issues list's align and the
+ *  optimistic patches all address this one entry through this key. */
+const jiraIssueDetailKey = (repo: string, site: string, key: string | null) =>
   ["repo", repo, "jira-issue", site, key] as const;
+
+/** One issue's detail read, spread by {@link useJiraIssue} and the Issues list's align.
+ *  Site is in the key so a re-link to another site never serves the prior site's
+ *  detail; a caller with no link or key keeps the read disabled. */
+export function jiraIssueDetailOptions(
+  repo: string,
+  siteHost: string,
+  key: string | null,
+) {
+  return queryOptions({
+    queryKey: jiraIssueDetailKey(repo, siteHost, key),
+    queryFn: () => jiraIssueView(siteHost, key as string),
+  });
+}
 
 /** The linked project's write permissions (server-resolved). Permissions change rarely, so
  *  a generous staleTime keeps this off the hot path. A failed probe surfaces as `isError`
@@ -959,8 +1062,9 @@ export function useJiraCommentDelete(
   });
 }
 
-/** Create an issue. Invalidates the repo's Jira caches on settle so the new
- *  issue appears in the list; the caller handles selecting it + the toast. */
+/** Create an issue. Holds the new issue in the list reads until Jira's search
+ *  lists it, and invalidates the repo's Jira caches on settle; the caller
+ *  handles selecting it + the toast. */
 export function useJiraCreateIssue(
   repo: string,
   link: JiraLink | null | undefined,
@@ -976,18 +1080,35 @@ export function useJiraCreateIssue(
       link?.siteHost ?? null,
       link?.projectKey ?? null,
     ],
-    mutationFn: (args: {
+    mutationFn: async (args: {
       issueTypeId: string;
       summary: string;
       descriptionMd?: string;
-    }) =>
-      jiraIssueCreate(
-        (link as JiraLink).siteHost,
-        (link as JiraLink).projectKey,
+    }) => {
+      const target = link as JiraLink;
+      const created = await jiraIssueCreate(
+        target.siteHost,
+        target.projectKey,
         args.issueTypeId,
         args.summary,
         args.descriptionMd,
-      ),
+      );
+      // Under the repo and link this create started with, and before the settle's
+      // invalidation starts the list reads that merge it. An entry's collection is
+      // scheduled when it is built and a write does not restart it, so each create
+      // rebuilds the entry.
+      const holdKey = jiraCreatedKey(repo, target);
+      const now = Date.now();
+      const kept = (
+        queryClient.getQueryData<JiraCreatedHold>(holdKey) ?? []
+      ).filter((h) => now - h.at < JIRA_CREATED_HOLD_MS);
+      queryClient.removeQueries({ queryKey: holdKey, exact: true });
+      queryClient.setQueryData<JiraCreatedHold>(holdKey, [
+        ...kept,
+        { key: created.key, at: now },
+      ]);
+      return created;
+    },
     onSettled: () => invalidateJiraForRepo(queryClient, repo),
   });
 }

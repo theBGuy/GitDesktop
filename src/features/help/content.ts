@@ -171,8 +171,10 @@ comes back scrolled where you left it, after a trip to **Settings**, **My work**
 **Explore** or **Help** too. **History** and **Actions** come back only as far down as
 the commits and runs they still have loaded. A pull request opened from elsewhere in
 the app, such as a notification or **My work**, scrolls the list to it instead, when the
-list shows it; an issue opened from **My work**, a board card or a link does so in the
-issue list. A commit opened from **Blame** scrolls **History** to it the same way, when
+list shows it; an issue opened from **My work**, a board card, a link or a Jira key does
+so in the issue list. An issue that opens after you create it or promote a local issue, a
+local pull request you create, and the pull request a promote opens are scrolled to the
+same way. A commit opened from **Blame** scrolls **History** to it the same way, when
 **History** shows it. When {{kbd:go-back}} or {{kbd:go-forward}} takes the tab back to a
 repository it showed before, that repository's list filters and scroll positions come back
 too. A repository without a tab starts its lists at the top and on the default filters
@@ -3064,8 +3066,10 @@ search box, re-reads the list you're looking at along with your local issues and
 linked Jira project's list; it spins while the forge or Jira read is in flight.
 *Refresh issues* in the command palette does the same (palette-only by default — bind a
 key in **Settings → Keyboard**). An issue opened from outside the list (from **My work**,
-a board card, a \`#\` reference or another issue's links) switches the list to the
+a board card, a \`#\` reference, another issue's links, or a Jira key of the linked project)
+switches the list to the
 **Open** or **Closed** tab that lists it and scrolls to its row when the list shows it.
+An issue that opens after you create it, or after you promote a local issue, does the same.
 {{kbd:go-back}}, {{kbd:go-forward}} and coming back to a repository tab leave the list on
 the tab it had. **Create** an issue, comment with the Markdown editor, edit,
 add labels, **close / reopen** (closing asks first; either way your drafted comment posts
@@ -3236,7 +3240,8 @@ it.
 commit detail view), or a pull request's title or description mentions one of the linked
 project's issue keys (e.g. \`PROJ-123\`), GitDesktop shows a compact **referenced Jira
 issues** row there. Click a key to jump to that issue in the **Jira** section of the Issues
-tab. Only the **linked project's** key is matched — no other project and no generic key
+tab. The issue list switches to the **Open** or **Closed** tab that lists it.
+Only the **linked project's** key is matched — no other project and no generic key
 pattern.
 
 You can also **promote a local issue to Jira.** When a repo is linked, the local issue's

@@ -2431,3 +2431,65 @@ describe("PullRequestsPanel align of a GitLab MR mid-merge", () => {
     expect(pressedTab()).toBe("Closed");
   });
 });
+
+describe("PullRequestsPanel align of a local pull request", () => {
+  let restoreScroll: (() => void) | undefined;
+  afterEach(() => {
+    restoreScroll?.();
+    restoreScroll = undefined;
+    vi.mocked(forgeStatus).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    useUiStore.setState({
+      selectedPr: null,
+      pendingPrAlign: false,
+      listFilters: useUiStore.getInitialState().listFilters,
+    });
+  });
+
+  /** Records the `data-row` of every element scrolled into view (jsdom has no
+   *  `scrollIntoView`); the afterEach above restores the prototype. */
+  function recordScrolls() {
+    const scrolled: (string | null)[] = [];
+    const proto = Element.prototype;
+    const original = Object.getOwnPropertyDescriptor(proto, "scrollIntoView");
+    restoreScroll = () => {
+      if (original) Object.defineProperty(proto, "scrollIntoView", original);
+      else Reflect.deleteProperty(proto, "scrollIntoView");
+    };
+    Object.defineProperty(proto, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value(this: Element) {
+        scrolled.push(this.getAttribute("data-row"));
+      },
+    });
+    return scrolled;
+  }
+
+  it("a local pull request armed with the list on Merged lands on Open and scrolls to its row", async () => {
+    const scrolled = recordScrolls();
+    vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+    vi.mocked(forgeStatus).mockResolvedValue(READY_GITHUB);
+    vi.mocked(forgePrListPage).mockResolvedValue({ rows: [], capped: false });
+    vi.mocked(listLocalPrs).mockResolvedValue([
+      localPr("l1", "Local open one", "open"),
+    ]);
+    useUiStore.setState({
+      repoPath: "C:/repo",
+      repoTab: "pulls",
+      listFilters: {
+        ...useUiStore.getInitialState().listFilters,
+        prState: "merged",
+      },
+      selectedPr: { kind: "local", id: "l1" },
+      pendingPrAlign: true,
+    });
+    renderPanel();
+    await waitFor(() =>
+      expect(useUiStore.getState().listFilters.prState).toBe("open"),
+    );
+    expect(useUiStore.getState().pendingPrAlign).toBe(false);
+    await waitFor(() => expect(scrolled).toContain("local:l1"));
+  });
+});

@@ -189,7 +189,7 @@ export function CreateIssueDialog({
   const targetLabel = isUpstream
     ? (parentSlug ?? "the upstream repository")
     : remoteLabel;
-  const selectIssue = useUiStore((s) => s.selectIssue);
+  const selectIssueWithAlign = useUiStore((s) => s.selectIssueWithAlign);
   const repoName = useUiStore((s) => s.repoName) ?? "";
   const aiEnabled = useAiEnabled();
   const { generate, cancel, generating } = useGenerateIssueDraft(repoPath);
@@ -387,29 +387,19 @@ export function CreateIssueDialog({
             }
           : undefined;
         const action = view && { label: view.label, onClick: view.onClick };
-        /** Open the new issue — but only if the app is still where it was created.
-         *  Every path below sits after at least one await, which can outlive this
-         *  dialog (closed mid-create), so a chord can switch repos inside that window.
-         *  `selectIssue` carries NO repo identity, so it would select this NUMBER in
-         *  whatever repo is active now — somewhere else that is an unrelated issue,
-         *  or a missing-issue view. The guard is the continuation rule's own shape,
-         *  and the same one `CreateDiscussionDialog` puts on its post-create
-         *  navigate. The lens is pinned the same way: `selectIssue` resolves the
-         *  number under the LIVE gated lens, which a Fork/Upstream switch (or a
-         *  gate flip) since submit would point at another repository, so the select
-         *  needs the settle-time lens VERDICT to equal the submit-time lens. There
-         *  is none until the stored lens reads "origin" or every lens cache has
-         *  answered (a stored-lens read that failed without data does neither);
-         *  without one the select is skipped, and the toast still names the issue.
-         *
-         *  The TOAST stays unconditional wherever the user ended up: it names the
-         *  issue and carries its URL, which are true from any repo. */
+        /** Opens the new issue only while the app is still in the repository that
+         *  created it: every path here runs after an await the dialog can outlive,
+         *  and `selectIssueWithAlign` carries no repo, so elsewhere it would select
+         *  an unrelated issue. It arms the list align, since the list's tab may not
+         *  list the new issue. The select also needs a settled lens verdict equal to
+         *  the submit-time lens, or the number would resolve in another repository.
+         *  The toast names the issue and its URL wherever the user ended up. */
         function openCreatedIssue() {
           if (number === null) return;
           if (useUiStore.getState().repoPath !== repoPath) return;
           const settled = cachedLensVerdict(queryClient, repoPath);
           if (settled === null || settled !== submitLens) return;
-          selectIssue({ kind: "remote", id: String(number) });
+          selectIssueWithAlign({ kind: "remote", id: String(number) });
         }
         // The post-create links are INDEPENDENT of each other: a board refusing the
         // issue says nothing about whether its parent will take it, so each runs on

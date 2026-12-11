@@ -112,7 +112,11 @@ beforeEach(() => {
     { id: "10001", name: "Task", iconUrl: "", subtask: false },
   ]);
   vi.mocked(jiraIssueCreate).mockReset();
-  useUiStore.setState({ repoPath: REPO, selectIssue: vi.fn() });
+  useUiStore.setState({
+    repoPath: REPO,
+    selectIssue: vi.fn(),
+    selectIssueWithAlign: vi.fn(),
+  });
 });
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
@@ -215,6 +219,36 @@ describe("the four close routes", () => {
     await user.click(screen.getByRole("button", { name: "Reopen" }));
     await waitFor(() => expect(dialog()).not.toBeNull());
     expect(summaryBox().value).toBe("");
+  });
+});
+
+describe("a create that lands", () => {
+  it("a created Jira issue opens with the align armed", async () => {
+    const user = userEvent.setup();
+    vi.mocked(jiraIssueCreate).mockResolvedValueOnce({
+      key: "PROJ-9",
+      url: "https://acme.atlassian.net/browse/PROJ-9",
+    } as Awaited<ReturnType<typeof jiraIssueCreate>>);
+    mount();
+    const type = within(dialog() as HTMLElement).getByRole("combobox", {
+      name: "Issue type",
+      hidden: true,
+    });
+    await waitFor(() => expect(type).toHaveTextContent("Task"));
+    await user.type(summaryBox(), "Filed once");
+    await user.click(
+      within(dialog() as HTMLElement).getByRole("button", {
+        name: "Create issue",
+        hidden: true,
+      }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    const { selectIssue, selectIssueWithAlign } = useUiStore.getState();
+    expect(selectIssueWithAlign).toHaveBeenCalledWith({
+      kind: "jira",
+      id: "PROJ-9",
+    });
+    expect(selectIssue).not.toHaveBeenCalled();
   });
 });
 

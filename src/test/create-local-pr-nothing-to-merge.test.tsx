@@ -955,6 +955,30 @@ describe("Create local PR: a reopen during a create", () => {
   });
 });
 
+describe("Create local PR: the pull request that opens", () => {
+  it("a created local pull request opens with the align armed", async () => {
+    // The settle selects only while its repository is the live one.
+    useUiStore.setState({
+      repoPath: REPO,
+      selectedPr: null,
+      pendingPrAlign: false,
+    });
+    vi.mocked(gitBranchAhead).mockResolvedValue([COMMIT]);
+    const user = userEvent.setup();
+    renderDialog();
+    await fillTitle(user);
+    expect(await screen.findByText("1 commit to merge.")).toBeInTheDocument();
+    await user.click(createButton());
+    await waitFor(() =>
+      expect(useUiStore.getState().selectedPr).toEqual({
+        kind: "local",
+        id: "pr-1",
+      }),
+    );
+    expect(useUiStore.getState().pendingPrAlign).toBe(true);
+  });
+});
+
 describe("Create local PR: the reviewer note its create consumes", () => {
   const NOTE = { body: "Seeded note", savedAt: "2026-01-01T00:00:00Z" };
   const noteKey = reviewNoteOptions(REPO, "feat").queryKey;

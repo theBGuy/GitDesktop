@@ -75,7 +75,7 @@ export function JiraIssueSidebar({
   className?: string;
 }) {
   const setDueDate = useJiraSetDueDate(repoPath, link);
-  const selectIssue = useUiStore((s) => s.selectIssue);
+  const selectIssueWithAlign = useUiStore((s) => s.selectIssueWithAlign);
   const markLinkHop = useUiStore((s) => s.markLinkHop);
   // From the cache, not the observer: this rail remounts per issue, and a due
   // date still pending on the issue switched back to must still show.
@@ -232,13 +232,14 @@ export function JiraIssueSidebar({
           <button
             type="button"
             // A link hop to the parent: this view already lives inside the Issues
-            // tab, so `selectIssue` alone re-targets it, with no `setRepoTab`. The
-            // `issue.parent` check only satisfies the compiler: the outer guard's
-            // narrowing doesn't reach into a callback (TS18047).
+            // tab, so `selectIssueWithAlign` alone re-targets it and aligns the
+            // list, with no `setRepoTab`. The `issue.parent` check only satisfies
+            // the compiler: the outer guard's narrowing doesn't reach into a
+            // callback (TS18047).
             onClick={() => {
               if (!issue.parent) return;
               markLinkHop();
-              selectIssue({ kind: "jira", id: issue.parent.key });
+              selectIssueWithAlign({ kind: "jira", id: issue.parent.key });
             }}
             title={`${issue.parent.key} ${issue.parent.summary}`}
             aria-label={`Open parent issue ${issue.parent.key}`}

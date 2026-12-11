@@ -114,7 +114,7 @@ beforeEach(() => {
     };
   });
   vi.mocked(attachmentDiscard).mockClear();
-  useUiStore.setState({ repoPath: REPO, selectIssue: vi.fn() });
+  useUiStore.setState({ repoPath: REPO, selectIssueWithAlign: vi.fn() });
   URL.createObjectURL = vi.fn(() => "blob:create-1");
   URL.revokeObjectURL = vi.fn();
 });
