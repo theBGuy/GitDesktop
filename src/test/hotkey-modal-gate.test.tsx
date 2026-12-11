@@ -150,6 +150,15 @@ function blurToBody() {
   });
 }
 
+/** The dialog holding `text` takes focus a frame after it opens. A press sent
+ *  sooner runs from the body, the placement the blurred pass is for. */
+async function focusInDialogOf(text: string) {
+  const dialog = screen.getByText(text).closest('[role="dialog"]');
+  await waitFor(() =>
+    expect(dialog?.contains(document.activeElement)).toBe(true),
+  );
+}
+
 describe("page shortcuts under an open modal", () => {
   it("M1 a page chord runs nothing from the dialog's Close button and is consumed", async () => {
     const commit = vi.fn();
@@ -183,10 +192,12 @@ describe("page shortcuts under an open modal", () => {
       });
     });
     await screen.findByText("Discard changes?");
+    await focusInDialogOf("Discard changes?");
     expect(await modK()).toBe(true);
     await settle();
     expect(paletteOpen()).toBe(false);
     blurToBody();
+    expect(document.activeElement).toBe(document.body);
     await modK();
     await settle();
     expect(paletteOpen()).toBe(false);
@@ -331,8 +342,10 @@ describe("a dialog's own shortcuts", () => {
     );
     const { rerender } = render(ui(true));
     await screen.findByText("Discard changes?");
+    await focusInDialogOf("Discard changes?");
     await modEnter();
     blurToBody();
+    expect(document.activeElement).toBe(document.body);
     await modEnter();
     expect(inner).not.toHaveBeenCalled();
     rerender(ui(false));

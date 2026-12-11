@@ -312,7 +312,10 @@ const rowButton = (name: string) =>
 /** Opens the row's context menu with a right-click. */
 async function openRowMenu(user: User, name: string) {
   await user.pointer({ keys: "[MouseRight]", target: await rowButton(name) });
-  return screen.findByRole("menu");
+  const menu = await screen.findByRole("menu");
+  // The menu takes focus a frame after it opens; a key sent sooner misses it.
+  await waitFor(() => expect(menu.contains(document.activeElement)).toBe(true));
+  return menu;
 }
 
 const menuItem = (name: string | RegExp) =>
@@ -542,7 +545,11 @@ describe("the Keep local toggle", () => {
     // Gap: jsdom turns neither Shift+F10 nor the Menu key into the contextmenu
     // event a browser fires, so that event is sent by hand; the live drive owns the keys.
     fireEvent.contextMenu(row, { button: 0, clientX: 0, clientY: 0 });
-    await screen.findByRole("menu");
+    const menu = await screen.findByRole("menu");
+    // The menu takes focus a frame after it opens; earlier arrows hit the row.
+    await waitFor(() =>
+      expect(menu.contains(document.activeElement)).toBe(true),
+    );
     for (let i = 0; i < 10 && document.activeElement !== keepLocalItem(); i++)
       await user.keyboard("{ArrowDown}");
     expect(keepLocalItem()).toHaveFocus();

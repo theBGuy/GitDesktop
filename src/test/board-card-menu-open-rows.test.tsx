@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -111,8 +111,16 @@ async function openMenu(
     keys: "[MouseRight]",
     target: screen.getByTestId("card"),
   });
-  const menu = await screen.findByRole("menu");
+  const menu = await openedMenu();
   return { user, menu, actions };
+}
+
+/** The open menu once it holds focus: Base UI focuses it a frame after it
+ *  mounts, and a key sent before then misses the menu. */
+async function openedMenu() {
+  const menu = await screen.findByRole("menu");
+  await waitFor(() => expect(menu.contains(document.activeElement)).toBe(true));
+  return menu;
 }
 
 function labels(menu: HTMLElement): string[] {
@@ -251,7 +259,7 @@ async function openMenuWithNewTab(
     keys: "[MouseRight]",
     target: screen.getByTestId("card"),
   });
-  const menu = await screen.findByRole("menu");
+  const menu = await openedMenu();
   return { user, menu, actions };
 }
 
