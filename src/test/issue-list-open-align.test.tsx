@@ -51,6 +51,7 @@ vi.mock("@/lib/issues/local", async (importOriginal) => ({
 }));
 
 const REPO = "C:/repo";
+const SEVEN = { kind: "remote", id: "7" } as const;
 const st = () => useUiStore.getState();
 
 const READY: ForgeStatus = {
@@ -351,8 +352,6 @@ describe("the user's Open/Closed pick", () => {
 });
 
 describe("an issue opened from outside the list", () => {
-  const SEVEN = { kind: "remote", id: "7" } as const;
-
   it("a cached answer never settles while its read is in flight", async () => {
     const details = deferDetails();
     st().setIssueListState(REPO, "closed");
@@ -1109,7 +1108,6 @@ describe("an issue opened from outside the list", () => {
 });
 
 describe("an open settles only on a details read started after it", () => {
-  const SEVEN = { kind: "remote", id: "7" } as const;
   const key = issueDetailsOptions(REPO, 7, "origin").queryKey;
 
   it("a read in flight at the open never settles it; the open reads once more", async () => {

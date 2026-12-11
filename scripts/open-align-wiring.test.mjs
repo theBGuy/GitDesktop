@@ -386,10 +386,6 @@ for (const [rel, spec] of Object.entries(PANELS)) {
         "the one useQuery( is not the probe",
       );
   });
-}
-
-for (const [rel] of Object.entries(PANELS)) {
-  const panel = panels[rel];
 
   test(`W6: ${rel} hands useOwedAlignScroll( its selection`, () => {
     assert.deepEqual(checkOwedSelected(panel), []);
