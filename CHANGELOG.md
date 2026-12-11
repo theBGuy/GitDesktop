@@ -12,6 +12,477 @@ under `changelog.d/` (see its README); those are assembled here at release time 
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-11
+
+### Added
+
+- **Room for long descriptions.** **Expand editor**, the arrows button at the
+  end of the Write / Preview row, grows the dialogs that create an issue, pull
+  request, discussion, Jira issue, project draft or status update, and those
+  that edit an issue, pull request, project draft or status update, to nearly
+  the window's full height, with the description taking all the room the fields
+  around it leave. Press it again to shrink the dialog back. A keyboard shortcut
+  toggles it too (see **Settings → Keyboard**), and every dialog opens at its
+  usual size.
+- **Filter My work by forge.** When your inbox spans more than one forge or
+  host, a chip for each appears under the tabs with its own count: press one
+  or several to narrow the list, and release them all to see every forge
+  again. A forge with two or more hosts gets a chip per host. The tab counts
+  follow your pick, and an empty result names the filters in play with a
+  **Clear filters** button (also in the command palette as *Clear My work
+  filters*).
+- **See what's waiting on your review in My work.** Pull and merge requests
+  carry a **To review** badge while your review is requested and a
+  **Reviewed** badge once you've reviewed them, and a **Review** switch on
+  the row under the tabs narrows the list to either one; a re-request moves
+  a request back to To review. The state comes from each forge itself
+  (GitHub, GitLab and Bitbucket). When a forge couldn't say whether a
+  request belongs under the filter you picked, the request is left out of
+  it, with a line saying how many. On GitHub the inbox now also lists open
+  pull requests you've reviewed. Both picks are in the command palette too.
+  Thanks to [doanthaibao](https://github.com/doanthaibao) for the idea.
+- **Pull and merge request diffs expand.** On a pull request's Files tab, and in
+  a commit opened from its Commits tab, show the lines above and below any
+  change, with the whole file highlighted, on GitHub, GitLab and Bitbucket. It
+  works whether or not the pull request's commits are in your clone, with
+  nothing to check out, and on GitHub that includes fork pull requests.
+- **Hide whitespace in pull and merge request diffs.** A pull request's Files
+  tab, and a commit opened from its Commits tab, follow the **Hide whitespace
+  changes** setting on GitHub, GitLab and Bitbucket, GitHub fork pull requests
+  included.
+- **Image previews in pull and merge requests.** A changed image on a pull
+  request's Files tab, or in a commit opened from its Commits tab, shows its
+  before and after side by side, with each side's dimensions and file size, and
+  a changed SVG shows its rendered preview above its text diff. On GitHub, fork
+  pull requests get them too.
+- **Rename a branch on its remote too.** The Rename branch dialog offers
+  **Also rename on _remote_** for a branch that tracks a branch of the same
+  name: GitDesktop pushes the new name, then deletes the old one only if it
+  hasn't moved since the dialog checked it. Before you confirm, it lists the
+  open pull or merge requests that use the old name (in the repository and,
+  for a fork, in its parent) and asks for a deliberate **Rename anyway** when
+  there are any, or when it couldn't check one of those repositories. The
+  branch's row shows the rename while it runs, and a result that stops
+  partway says what is where. Works with GitHub, GitLab, Bitbucket and plain
+  Git remotes.
+- **Repository tabs.** Keep the repositories you are working in as tabs above
+  every screen and move between them with one click or `Ctrl`+`Alt`+`→` / `←`
+  (`⌘`+`⌥` on macOS). Opening a repository that has no tab while you are on a
+  tab shows it in that tab, and **Go back** returns to what the tab showed
+  before, its list filters and scroll positions included; a repository that
+  already has a tab opens in its own tab. Add a tab with **+**, **Open in new
+  tab** on a repository's row in the switcher or the welcome list, or **Add to
+  tabs** in the repository menu. My work rows and Projects board items that open
+  in the app, notifications that open a repository and task rows in the Activity
+  bell offer **Open in new tab** too, and a middle-click on one of those does
+  the same, except on a board's table rows and roadmap bars. While the app stays
+  open, each tab returns to the place you left it in, with its own list filters
+  and searches, its pull request, issue, discussion and Findings lists loaded as
+  far as you left them, and every sidebar list scrolled where you left it, as
+  far down as its loaded rows reach. Your tabs and their order come back after a
+  restart, each opening on Changes. Close a tab with its button, a middle-click,
+  or Delete or Backspace while it has focus, and reorder by dragging or from the
+  tab's menu. The command palette can also go to tabs 1 to 9, open a repository
+  in a new tab, close the other tabs or move a tab, and each of these can take a
+  shortcut in **Settings → Keyboard**. The first eight tabs you aren't on keep
+  you posted: each shows how many files have changed in its repository and a dot
+  for an unread notification or a task that finished there, and that
+  repository's pull request and CI notifications keep arriving. The Activity
+  bell shows a check with the number of finished task runs you haven't seen yet.
+- **Choose the commit a submodule points at.** **Choose commit…** on a submodule's
+  row (or *Choose submodule commit…* in the command palette) lists a branch or
+  tag's history, with message search and paste-a-commit-id. **Check out and stage**
+  moves the submodule to the commit you pick and stages the new pointer together,
+  so pinning a dependency to a release or rolling one back takes one step. It checks
+  first whether the commit would overwrite local changes, leave commits behind, or
+  isn't fetched yet, warns when it isn't on a remote, and the checkout never
+  overwrites local changes.
+
+### Changed
+
+- With whitespace changes hidden, an expanded step's diff in an agent session says so
+  above the diff, with a **Show whitespace** button.
+- **Back** and **Forward** leave the pull request list on the **Open**,
+  **Merged** or **Closed** tab you chose. Opening a pull request from outside the
+  list, such as from a notification, My work, a board card or a link, still
+  switches the list to the tab that shows it.
+- A branch's row in the branch menu shows when the sync bar is checking where to
+  publish it ("Preparing to push") and when another worktree of the repository
+  is pushing it ("Pushing from another worktree"). Until that finishes, the
+  row's push, update, reset, rename, archive, Keep local and delete items wait
+  and name the reason.
+- The Insights **Code makeup** breakdown is now a compact table with Share, Lines
+  and Files columns, so the numbers line up and rows stay on one line in a narrow
+  panel. **Top contributors** counts stay on one line too, and a long language or
+  contributor name shows in full on hover.
+- Opening an issue from outside the Issues list, such as from My work, a board
+  card or a link, switches the list to the **Open** or **Closed** tab that lists
+  it and scrolls to its row when the list shows it.
+- Description boxes for issues, pull requests, discussions, Jira issues, project
+  drafts and status updates grow with what you write and drag taller, up to most
+  of the window's height, and give up their own height first so the fields below
+  them stay in view; only a dialog too full for even a small box scrolls.
+  Preview follows the same limits. Editing an issue's or pull request's title
+  and description opens a dialog as wide as the one that created it, with Save
+  always in view while the fields scroll.
+- **My work** offers to clone a pull request's repository when you haven't
+  added that repository, nor a fork of it. Enter or a click on the row opens
+  **Clone to review**, the clone dialog Explore uses with a line naming the
+  pull request, and once the clone is confirmed as that repository the app
+  opens it on that pull request. Close the dialog and the clone carries on; a
+  notice then offers to open the pull request. **Open on** the item's host is
+  in the dialog, the row's menu keeps **Open on GitHub / GitLab / Bitbucket**,
+  and an issue without a matching clone still opens in your browser. Thanks to
+  [doanthaibao](https://github.com/doanthaibao) for the idea.
+- The Files tab shows the full diff of more large GitHub pull requests, up to
+  2 MB of diff text.
+- **Push** from the sync bar and the branch menu, **Publish branch** in the
+  sync bar, and the MCP server's push tools follow Git's push-remote
+  settings: a branch with `branch.<name>.pushRemote`, or a repository with
+  `remote.pushDefault`, pushes to that remote. The branch menu's Push item
+  names the destination, and when the setting names no usable remote it
+  reads a plain **Push**, which says why when pressed.
+- **Tasks and agent terminals keep running.** A task on the **Tasks** tab keeps
+  going, with its output, while you switch repositories, one run per folder (a
+  linked worktree is a folder of its own). Running tasks show in the
+  **Activity** bell's **In progress** list with **Stop**, and a click opens the
+  run's folder on its Tasks tab; a run that finishes while you're elsewhere
+  stays listed until you see it or dismiss it. Quitting from GitDesktop (its
+  menu or `⌘`+`Q` on macOS, the tray, or the window's close button with the tray
+  option off) or installing an update asks first while a task runs; quitting
+  from the macOS Dock or logging out stops running tasks without asking, and
+  removing or renaming a worktree, moving a repository folder to the trash, or
+  removing a submodule stops a task running inside it first and names it in the
+  dialog. When git is certain to refuse a removal (such as uncommitted changes,
+  a lock or a submodule inside), the task keeps running; otherwise, and for a
+  forced remove, the task stops first. If a task can't be stopped, the folder
+  stays as it is and the app says why. An agent session's terminal keeps
+  running, with its output, across session and tab switches until you keep,
+  discard or delete the session; quitting GitDesktop or installing an update
+  ends it too.
+- The app's own connections, such as Bitbucket, Jira, AI providers and updates,
+  pick up the latest TLS security fixes (rustls 0.23.46). A custom AI endpoint
+  or other server whose certificate chain runs through one of a small set of
+  now-distrusted certificate authorities is refused.
+
+### Fixed
+
+- A follow-up to an agent turn that was stopped before its conversation started
+  now starts a new conversation, and the timeline says so (Codex in a container
+  starts one without the note).
+- After a restart, each agent session turn shows its own result, including a
+  turn you stopped just before sending the next one.
+- In an agent session with MCP servers, Stop is available the moment you send a
+  message, and Keep and Discard can't act on the session until that turn ends.
+- Stop now ends the running agent session, Plan or Research turn, including a
+  turn you sent right after stopping the one before; in a container session,
+  that turn starts once the stopped turn's container cleanup has finished.
+- Switching to **OpenAI**, or picking the **DeepSeek** or **Vercel AI Gateway**
+  preset, now starts you on a model the provider still serves (OpenAI defaults
+  to `gpt-6-luna` unless you already picked an OpenAI model on that screen). The
+  suggested models for OpenRouter and Ollama Cloud list current models too.
+- On an archived pull request, a comment's **Delete** is disabled and says
+  why, as **Edit** is.
+- The branch menu orders branches by their latest commit correctly when those
+  commits were made in different time zones.
+- The branch menu fits short windows: it scrolls within the room the window
+  leaves it, so its last items stay in reach without the window's content
+  scrolling.
+- The header CI badge and run notifications stop following a branch once it is
+  no longer on any remote.
+- A Claude run that ends in an error without a reply now shows the short reason
+  Claude gives instead of a generic message.
+- Saving or cancelling a comment edit puts focus back on that comment's menu
+  or **Edit** button (on the comment itself when it shows neither, or on its
+  thread when closing the edit folds a resolved thread), and an edit that
+  fails to save stays open with your text and the cursor back in it.
+- A commit comment on a line the diff isn't drawing stays in the commit's comment
+  list, with a note naming each control that brings it inline, in order: **Raw** while
+  a Markdown file shows its **Preview**, **Show diff anyway** on a file shown as a
+  placeholder, and **Show full diff** past the shown part of a long diff. This works
+  in History and in a pull request's **Commits** tab.
+- **Create pull request** on a branch renamed in this clone that still tracks
+  its old name on `origin`, when that name isn't `origin`'s default branch,
+  finds a pull request already open from the old name into the same base and
+  shows it. When there is none, and the old name isn't the base either, it
+  stops before pushing and says how to publish the branch under its own name.
+  In the branch menu, such a branch with no pull request of its own shows the
+  pull request chip of the name it tracks, and the menu item that opens it.
+- Many dialogs and comment boxes ask before discarding text you've written when
+  you close them, and **Keep editing** returns to it with everything in place.
+  Dialogs ask whether you press Escape, click outside, or use the close button
+  or **Cancel**: the ones that create an issue, local issue, Jira issue, pull
+  request, merge request, local pull request, discussion, project draft item,
+  status update, release, task or slash command, the ones that edit an issue's,
+  pull request's or merge request's title and description, a project draft
+  item, a status update, a release, a task or a slash command, and the ones that
+  submit a review with a summary you've written, or that merge a pull request or
+  merge request or squash commits with a message you've edited. A line comment
+  on a commit's diff, a review comment on a pull request's **Files** tab, a
+  Bitbucket pull request task and a Jira worklog edit ask on Escape or
+  **Cancel**, and editing a comment you've posted or a pending review comment,
+  replying in a review thread or a discussion, or trimming a previous AI review
+  asks on **Cancel**.
+- A comment you're writing on a diff line keeps its text when the pull request
+  is updated or the pane gets too narrow for split view. If the update changed
+  or moved that line or a line next to it, or left the file with no text
+  changes, the earlier version stays on screen until you close the comment.
+- Switching between **Unified** and **Split** keeps your place: a diff keeps the
+  line you scrolled to at the top, even right after you scroll, and an agent
+  session's conversation, the step diffs open in it, and the **Diff** view of an
+  AI conflict resolution stay where you were.
+- A comment you're writing in a diff keeps its text: **Show full diff** and
+  switching between **Raw** and **Preview** on a Markdown diff wait until you
+  finish or close it and say why, and so does switching between **Unified** and
+  **Split** while you reply, edit a comment or edit a pending review comment
+  there.
+- Your own review comments in a pull request's **Files** tab can be edited and deleted
+  from the comment's menu, as in the **Conversation** tab; Delete asks first.
+- A file that replaces a folder of the same name shows as an added file in its
+  diff.
+- **Force push** works in a fresh clone, where Git has no fetch history for
+  `--force-if-includes` to check: GitDesktop pushes under a lease pinned to
+  the remote tip from the clone's last fetch, still refuses when the remote
+  has moved past it, and the success notice says which protection it used.
+- On GitHub, pull requests from a fork show the right behind count and the
+  **Update branch** offer when the fork's branch is named like `repo-fix`,
+  `owner/patch` or `branch-1`, and Insights' **Fork activity** card compares
+  a fork whose default branch has such a name.
+- Pressing Generate right after opening a dialog now waits a few seconds for
+  the lists it reads (labels and open issues for a pull request description,
+  the tag list for release notes, branch names for a new branch name) and
+  uses whichever arrive in time.
+- A **Generate with AI** shortcut bound to a key a dialog control already uses
+  leaves that key to the control: a formatting shortcut in a description box
+  (`Ctrl`/`⌘`+`B`, `I` or `K`), `Ctrl`/`⌘`+`←` or `→` on a project chip and
+  `Ctrl`/`⌘`+`Enter` on a row of a release's target picker each do only their
+  own job. In a task's script box, the Generate shortcut generates without also
+  opening the editor's search.
+- In GitHub Enterprise pull requests, binary files your clone doesn't have show
+  their size change too, once `gh auth login` has signed you in to that host.
+- On GitHub, a commit's line comment composer in History keeps **Comment**
+  disabled on a line below the end of a file's diff, and says why: "This line
+  isn't in the commit's diff for this file."
+- On a GitHub pull request's Files tab, a comment range that spans a gap between
+  two blocks of the diff keeps its text in the composer: **Add single comment**
+  and **Start a review** (**Add to review** once a review is in progress) stay
+  disabled and say why until every line of the range is in the diff.
+- When GitDesktop can't confirm that a new issue's or pull request's labels,
+  assignees, milestone or type were set, the warning says they may not have
+  been applied. When GitHub doesn't answer in time while deleting a merged pull
+  request's branch, the warning says the branch may or may not have been
+  deleted, so you know to check it on GitHub.
+- **Closing or reopening a GitLab issue** confirms the issue's new state, and
+  reports an error when GitLab keeps the issue as it was.
+- GitLab merge requests read `!12`, GitLab's own form, in the branch menu and
+  **Clean up branches**, the merge request list, My work, notifications, the
+  merge dialog, the Create and Compare views' buttons and messages, checking out
+  a merge request, promoting a local pull request, merge request references in
+  an issue's timeline, automation history and the **Run automations on this
+  merge request?** prompt. Searching the merge request list or My work for `!12`
+  finds it.
+- GitLab merge requests whose pipeline is waiting on an external callback keep
+  offering auto-merge and keep their merge status current while it waits.
+- Turning on **Hide AI features** while the **Agent** tab is open now switches
+  you to **Changes**.
+- **Git hooks** catch up with a hook that changes on disk while it's open the
+  next time GitDesktop reads it (when you select it, after you save, enable or
+  disable a hook, or when you switch back to the app): an unedited script shows
+  the new text, an edited one keeps your edit with a **Reload** option, and
+  **Save** waits until a newly selected hook's script has loaded. **Save**,
+  **Disable** and **Enable** stop with a notice when the terminal push guard was
+  added or removed since the list loaded, and a hook whose script can't be read
+  when you select it says why and offers **Retry**.
+- **Git hooks** never write through a link, so a script a hook links to
+  elsewhere stays as it is: **Enable** and **Disable** on a linked hook say it
+  is a link, and so does **Save** when the active hook is one. Deleting a hook
+  removes a copy that is a link and leaves a file it points to elsewhere, a link
+  that points nowhere is cleared along with the hook's other copy, and a delete
+  that can't finish says which file stayed and why.
+- A repository stored under a folder named `.husky`, or one whose name only
+  contains it, keeps its normal **Git hooks** and **terminal push guard**: husky
+  is recognized from a `.husky` folder inside the repository or in its hooks
+  path, and **Open .husky** opens that folder when it exists.
+- **Close as not planned** now closes a GitHub issue and records the
+  not-planned reason on it.
+- A branch marked **Keep local** stays unpushed when it is checked out under a
+  different letter case of its name, on file systems that treat the two
+  spellings as one branch.
+- In **Settings → Keyboard**, resetting a shortcut keeps keyboard focus: it
+  moves to that shortcut's button, or to **Filter shortcuts** when your filter
+  no longer lists the row. **Reset all to defaults** keeps focus as well, and
+  says when every shortcut is already at its default. Holding Enter on a
+  shortcut starts recording without a warning.
+- On GitHub, publishing a branch that includes the commits of a pull request
+  from a fork tells you so, with a link to that pull request, even when the
+  check finishes after you pressed **Publish**.
+- A branch renamed to the name of an earlier, deleted branch keeps exactly its
+  own upstream and Keep local mark, and a branch you create, or check out from
+  a remote branch, under that name starts without the old branch's upstream or
+  archived flag (a leftover Keep local mark still applies to it).
+- When a link can't open in your browser, a message now explains why and lets
+  you copy the link.
+- Each repository's lists now show only the filters and searches set in that
+  repository, the pull request state tab and the Discussions category included.
+- **Load more** keeps keyboard focus while the list refreshes or loads its
+  next page. When the list ends or reaches its limit, focus moves from
+  **Load more** to the list, which shows an outline so you can see where
+  focus went, and the arrow keys and Tab carry on from there. This covers
+  pull requests, issues, discussions and security findings. On the Projects
+  board, focus stays on the board, outlined the same way, when the last page
+  loads. Holding Enter on **Load more** loads one page, wherever it appears.
+  In the **Repository files** dialog, **Show all** hands focus to the filter
+  box.
+- A local pull request closed through the MCP server, or closed because its
+  branch was deleted, now shows when it closed in its timeline.
+- **MCP issue tools** (closing, reopening, commenting, editing, and setting
+  assignees, milestones or labels) refuse a pull request's number on GitHub.
+  `close_issue` and `reopen_issue` say when an issue was already closed or
+  open, and `close_issue` checks the close reason the same way on GitHub and
+  GitLab; its GitLab reply shows that GitLab keeps no close reason.
+- **My work** rows and Projects board cards for a GitHub repository you forked
+  open in your clone of the fork: when that clone has an `upstream` remote
+  pointing at the repository, the pull request or issue opens in the app under
+  the Upstream view instead of in your browser. When GitDesktop already knows a
+  fork clone can't open it, the My work row says why (a GitLab or Bitbucket fork
+  included), for example
+  *Opens on github.com — add an upstream remote to open it here*, and a
+  Projects card's menu gives the same reason.
+- In **My work**, the Menu key and `Shift`+`F10` open the highlighted row's menu
+  after you've scrolled that row out of view, and the list brings it back into
+  sight first.
+- GitLab and Bitbucket pipeline filters list events by readable names such as
+  Merge request, Manual and Parent step, and find them by those names or by
+  their trigger codes. A pipeline's details name its trigger once, the empty
+  details pane reads "Select a pipeline", and while GitDesktop rechecks a
+  repository whose host it remembers, filter chips stay readable and the tab
+  keeps calling its runs pipelines.
+- A commit opened from a pull request's **Commits** tab fits the window: a long diff
+  scrolls to its last line, and the commit's comments sit below the diff, reachable by
+  scrolling on a short window. A long commit subject there and in History takes at
+  most two lines and scrolls, so the diff keeps its room.
+- A Bitbucket pull request's Conversation tab stays steady when its tasks can't
+  load: the **Tasks** section shows "Couldn't load tasks." with **Retry**, and
+  the rest of the conversation stays in place.
+- A pull request's Files tab keeps to the comparison its header shows: after a
+  push it shows the newest commits as soon as the pull request updates, changing
+  the base branch loads the new diff, and while GitDesktop checks that the diff
+  is that comparison, line comments, Submit review, Approve and Request changes
+  wait.
+- Refresh in the pull request list also updates the pull request you have open:
+  its details, review threads and diff.
+- Opening a remote pull request from outside the list, such as from a
+  notification or a link, scrolls to its row when the list shows it, even when
+  the tab already on screen was loaded before the pull request reached it.
+- A Bitbucket pull request task you're adding or editing keeps its text when
+  you switch to another sidebar tab, such as **History**, and come back.
+- A pull request that turns a binary file, an image included, into a symbolic
+  link shows both sides: the binary file, with its size on GitHub and
+  Bitbucket, and the link's text, with comments on the link's line in place.
+- While **Publish repository…** pushes a branch, renaming, deleting and
+  archiving that branch are held, with the reason shown.
+- **Publish branch** in the sync bar reads the branch again when you press
+  it: when the branch has started tracking an existing branch since the bar
+  last read it (set from a terminal or by an agent), nothing is published and
+  a notice says so.
+- Publishing a branch leaves alone a branch of the same name that this clone
+  hasn't fetched: when the remote has one at another commit, the publish
+  stops and says so.
+- The **terminal push guard** dialog now says how to use its paste-in check with
+  lefthook: put it in the one pre-push command or script that sets
+  `use_stdin: true`, since lefthook passes the pushed refs to a single such
+  entry.
+- The **terminal push guard** recognizes a pre-push hook that links to a file
+  carrying the guard, in the clone's own hooks folder or a custom one: the
+  dialog says so, leaves the link and the file it points to alone, and
+  **Remove hook** doesn't report a removal while the link is still there.
+- When a branch's `branch.<name>.remote` setting names a remote the repository
+  doesn't have, and no push remote is set, pushing the branch without choosing
+  a remote stops with `unknown remote: <name>` and leaves the setting as you
+  made it.
+- A plain or force push started from the sync bar is refused when the checkout
+  has moved off the branch it was pressed on before the push starts (a switch
+  in a terminal, or by an agent): nothing is pushed and a notice says so;
+  **Publish branch**, once you confirm its prompt, still publishes the branch
+  the prompt named. A force push also stops when the branch's tip is no longer
+  the one its confirm dialog opened on. In a repository whose `push.default`
+  is `matching`, or whose remote has push refspecs of its own, a force push
+  from the sync bar is refused with the reason, since it could rewrite other
+  branches too.
+- **Delete on _remote_…** in the branch menu's **Remote** section removes the
+  branch only at the commit the app had read for it when the confirmation
+  opened: a branch that changed on the remote since stays there, and the
+  message says to fetch and check it first. It's refused, with nothing
+  removed, when the remote has more than one push address, or a push address
+  GitDesktop can't match to the repository it fetches from. It's also
+  refused when GitDesktop can't confirm from the clone's fetch settings that
+  the listed branch came from the remote's branch of the same name.
+- Renaming a branch to a different letter case of its own name (`topic` to
+  `Topic`, or the last part of a name with slashes) works on Windows and
+  macOS, where the file system treats the two spellings as one name.
+- Stopping "Turn into a Plan" on a Claude research run now shows "Stopping…" until
+  Plan receives the full report. Send stays held, keeping your follow-up, until the
+  handoff is done, and dismissing the run stops the handoff too.
+- **Reset to _origin/…_** now moves the branch only to the upstream commit you
+  confirmed. If a fetch moves the upstream before the branch moves, nothing is
+  reset; if a worktree or rebase turns out to be using the branch at its old tip
+  once it moves, the reset moves the branch back, or leaves it reset and names
+  what is using it.
+- Notes for reviewers that an agent saves for a branch are still there after you
+  quit and reopen GitDesktop, ready to fill in the pull request dialog.
+- An agent session's conversation stays scrolled to the newest message while the
+  agent works, including when it adds a step.
+- The **Settings** section list scrolls when the window is short, so every
+  section stays reachable at high zoom.
+- Staging or unstaging a hunk keeps a dark-themed diff dark while it
+  redraws.
+- A submodule whose folder name contains a space followed by a parenthesis, such
+  as `vendor (old)`, shows its real path in the Submodules manager, and Update
+  and Remove act on it.
+- Removing a submodule that keeps its repository inside its own folder, under a
+  path that starts with `.git` (such as `.github/actions/x`), now moves that
+  repository into `.git/modules` first, so its commits stay restorable like any
+  other submodule's. When it can't be moved, Remove says why and asks before
+  deleting it.
+- **Update all to latest** leaves alone the submodules Git treats as inactive,
+  along with the submodules nested inside them, as Git's own update does.
+- **Update to latest** on a submodule changes only that submodule and the ones
+  nested inside it, even if its folder was emptied outside the app.
+- Removing a submodule with **Also delete cached repository data** ticked
+  deletes only repository data Remove can confirm belongs to that submodule, and
+  keeps a repository that another Git worktree still uses. When the submodule's
+  folder is a linked worktree, Git removes just that worktree and leaves the
+  shared repository in place. When data stays, the message says why (for
+  example, a locked worktree) and, when it can, where; when Remove can't tell
+  whether any is left, as for a submodule that was never initialized, it says
+  so.
+- The Submodules manager shows each submodule's current state every time it
+  opens, including one you set up or repaired outside the app.
+- The Submodules manager reports a failed read of the repository's submodules
+  with the reason and a **Retry**.
+- The Submodules manager lists every submodule even when git can't read one of
+  them, marks that one **Unreadable** with git's reason, and can remove it.
+- A running task on the **Tasks** tab now keeps its run and its output when you
+  switch to another tab and come back.
+- On Windows, a task that finishes on its own now shows its result and exit code
+  on the **Tasks** tab when it ends, ready to rerun or clear.
+- On Linux, or on a case-sensitive macOS volume, a branch checked out in another
+  worktree whose folder name differs from the current one's only in letter case
+  counts as checked out there: deleting or resetting it is refused naming a
+  worktree that has it checked out, and an update that moves it runs in such a
+  worktree.
+- Deleting a worktree that was locked outside GitDesktop while the dialog was
+  open now explains that the worktree is locked, with Git's lock reason, so the
+  force option reads as overriding the lock rather than discarding changes.
+- Branch safety checks read a worktree whose folder name contains a line break
+  correctly (Linux and macOS, Git 2.36 or newer): a refusal to delete or reset
+  its branch names the right worktree, an update that moves that branch runs in
+  a worktree that has it checked out, and a folder name built to look like
+  another worktree's entry can't hide the branch. With Git 2.36 or newer, the
+  worktree manager lists such a worktree under its full folder name.
+- The worktree manager shows a lock reason containing quotes, backslashes, tabs
+  or line breaks without escape characters (Git 2.36 or newer).
+
 ## [0.16.0] - 2026-11-22
 
 ### Added
@@ -6477,7 +6948,8 @@ built on Tauri 2; every GitHub feature runs through the GitHub CLI (`gh`).
 - Diff-renderer exceptions are caught by an error boundary instead of taking
   down the whole app.
 
-[Unreleased]: https://github.com/theBGuy/GitDesktop/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/theBGuy/GitDesktop/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/theBGuy/GitDesktop/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/theBGuy/GitDesktop/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/theBGuy/GitDesktop/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/theBGuy/GitDesktop/compare/v0.13.8...v0.14.0
