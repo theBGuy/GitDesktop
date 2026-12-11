@@ -1450,7 +1450,14 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   same name (a pull request fetched as \`origin/pr/5\`, for example).
 - The **Merge** dialog previews the result before you commit to it — *fast-forward*, *already
   up to date*, *clean merge*, or *which files will conflict* — worked out in memory without
-  touching your files.
+  touching your files. When the picked branch shares no history with yours, the dialog says
+  so and holds **Merge**, with the reason on the button. The hold lifts only when your
+  branch's merge options (\`branch.<name>.mergeoptions\`) allow unrelated histories and the
+  merge isn't limited to fast-forwards, and the dialog then says Git will join the two. When
+  only a fast-forward-only setting keeps the hold, ticking **Always create a merge commit**
+  lifts it. **Rebase** onto such a branch warns the same way and asks before it replays every
+  commit, with **Cancel** focused. A **Rebase** whose history check can't answer runs
+  nothing and asks you to try again.
   Two options sit alongside: **Always create a merge commit** (no fast-forward), and an **On
   conflict** strategy — *Stop and let me resolve* (default), or *Prefer current* / *Prefer
   incoming* to auto-resolve conflicting changes in one branch's favor (the other side's
@@ -1774,8 +1781,27 @@ Ignored files are handled differently. When a pull that merges or fast-forwards,
 or an update of the branch you're on would replace a file Git ignores (a private config
 or local build output, say), GitDesktop stops before touching your branch or files and
 names the files in the way (the first few, with a count of the rest): move them aside,
-then run it again. No stash prompt appears for this, because the stash GitDesktop makes
-leaves ignored files where they are.
+then run it again. Where Git has to run the whole pull itself (with a remote set up to
+fetch straight into your local branches, say), the check covers your upstream branch as it
+was last fetched, and commits that arrive during that pull aren't checked. No stash prompt
+appears for this, because the stash GitDesktop makes leaves ignored files where they are.
+
+When your Git settings choose a subtree merge (\`pull.twohead\`, or a subtree strategy or
+option in the branch's merge options), GitDesktop can't tell which files that merge would
+write. Every pull, merge and update then stops with your branch and files unchanged; run
+it with Git in a terminal if you still want the subtree merge.
+
+## Branches with no shared history
+
+When Git refuses a pull without rebase, a merge or **Update from** another branch because
+the two histories have no commit in common, a toast names both branches and one next step.
+A merge picked in the **Merge** dialog is held there instead, before it runs, unless your
+branch's merge options allow unrelated histories and the merge isn't fast-forward only.
+When it's the wrong repository, fix \`origin\` under the repository menu's
+**Change remote URL…**, or check any other remote's URL with \`git remote -v\`. To join two
+histories on purpose, merge in a terminal with \`--allow-unrelated-histories\`. In a shallow
+clone the toast points to \`git fetch --unshallow\` first, because the missing history can
+hold the shared commit. Git's own message stays under **Details**.
 
 ## Safer pull with rebase
 
@@ -1790,6 +1816,13 @@ branch exactly as it was. A drop is recorded in **Operation history**, along wit
 your branch was on before it ran. Rebase pulls with nothing at risk never ask. And if your
 branch moves while the question is open (a commit made in another window, say), answering
 is refused so you can pull again and see where things stand.
+
+When the upstream shares no history with your branch and Git has no record of where your
+work started on it, the pull stops before your branch changes and asks, naming the upstream,
+its remote URL when it has one, and how many local commits would be replayed. The count is
+the most Git would replay: it skips any commit whose change the upstream already holds.
+**Cancel** has the focus. When Git can still trace where your work started on an upstream
+with no shared history, the pull replays only your own commits, without asking.
 
 ## Update a fork from upstream
 

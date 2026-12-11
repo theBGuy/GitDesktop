@@ -4,7 +4,10 @@ import {
   LightningIcon,
   WarningIcon,
 } from "@phosphor-icons/react";
-import { useEffect, useEffectEvent, useId, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
+import { toast } from "sonner";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { SelectClipText } from "@/components/select-clip-text";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -26,9 +29,29 @@ import {
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { clipTitleFromText } from "@/lib/clip-title";
+import {
+  noSharedHistoryTitle,
+  replayCommitsLabel,
+  SHALLOW_HISTORY_HINT,
+} from "@/lib/error-summary";
 import type { MergeConflictStrategy } from "@/lib/git/api";
-import { useMergePreview } from "@/lib/git/queries";
-import type { Branch } from "@/lib/git/types";
+import {
+  mergeAncestryOptions,
+  mergePreviewOptions,
+  repoKeys,
+  repoStatusOptions,
+  repoStatusPoll,
+  useMergeAncestry,
+  useMergePreview,
+} from "@/lib/git/queries";
+import type {
+  Branch,
+  BranchAncestry,
+  BranchMergePreview,
+  RepoStatus,
+} from "@/lib/git/types";
+import { useConfirm } from "@/lib/stores/confirm";
+import { refuseIfSwitched } from "@/lib/stores/notifications";
 import { useRetained } from "@/lib/use-retained";
 
 export type PickerMode = "merge" | "squash" | "rebase";
@@ -57,7 +80,7 @@ const PICKER_COPY: Record<
   rebase: {
     title: (c) => `Rebase ${c} onto`,
     description:
-      "Replays your branch's commits on top of the selected branch, each rewritten with a new commit id. Aborted automatically on conflicts.",
+      "Replays your branch's commits on top of the selected branch, each rewritten with a new commit id. A conflict pauses the rebase so you can resolve it, then continue or abort.",
     action: "Rebase",
   },
 };
@@ -71,12 +94,81 @@ const CONFLICT_STRATEGY_ITEMS: Record<MergeConflictStrategy, string> = {
   theirs: "Prefer incoming branch",
 };
 
+type NoSharedHistoryKind = "merge" | "mergeAllowed" | "rebase";
+
+/** The preview line for a pick that shares no history with HEAD: by mode, and
+ *  for Merge by whether the run the dialog would make joins the two
+ *  (`mergeJoins`: HEAD's merge options plus the dialog's own merge-commit
+ *  option). */
+const NO_SHARED_HISTORY_LINE: Record<NoSharedHistoryKind, string> = {
+  merge: "No shared history — Git won't merge these branches",
+  mergeAllowed: "No shared history — your merge options let Git join them",
+  rebase: "No shared history — rebasing replays every commit onto it",
+};
+
+const CHECK_FAILED_MESSAGE =
+  "Couldn't check whether these branches share history — try again.";
+/** What a dropped press didn't do, in the clauses the switcher's run uses. */
+const NOTHING_DONE: Record<"merge" | "rebase", string> = {
+  merge: "nothing was merged",
+  rebase: "nothing was rebased",
+};
+const HEAD_MOVED_MESSAGE: Record<"merge" | "rebase", string> = {
+  merge: `HEAD moved while the dialog was open — ${NOTHING_DONE.merge}.`,
+  rebase: `HEAD moved while the dialog was open — ${NOTHING_DONE.rebase}.`,
+};
+
+type AncestryRefusal = Extract<BranchAncestry["status"], "unborn" | "missing">;
+
+/** The two ancestry answers that leave nothing a Rebase could do, named from
+ *  the press-time current-branch label and pick. */
+const ANCESTRY_REFUSAL: Record<
+  AncestryRefusal,
+  (current: string, branch: string) => string
+> = {
+  unborn: (current) =>
+    `${current} has no commits yet, so there's nothing to rebase.`,
+  missing: (_, branch) => `${branch} no longer exists. Pick another branch.`,
+};
+
+const isAncestryRefusal = (status: string): status is AncestryRefusal =>
+  Object.hasOwn(ANCESTRY_REFUSAL, status);
+
+/** Whether the merge the dialog would run joins an "unrelated" pick: HEAD's
+ *  merge options must allow unrelated histories, and a fast-forward-only policy
+ *  refuses unless `noFf` (the option the run passes as `--no-ff`) overrides it.
+ *  The one reader of the two fields, for render and the press alike. */
+function mergeJoins(p: BranchMergePreview, noFf: boolean): boolean {
+  return p.mergeAllowed === true && !(p.mergeFfOnly === true && !noFf);
+}
+
+function NoSharedHistoryLine({ kind }: { kind: NoSharedHistoryKind }) {
+  return (
+    <span className="flex items-start gap-1.5 text-warning">
+      <WarningIcon className="mt-px size-3.5 shrink-0" />
+      <span>{NO_SHARED_HISTORY_LINE[kind]}</span>
+    </span>
+  );
+}
+
+/** HEAD's branch and commit, the only part of the status the preview key reads,
+ *  so a status poll that changes nothing else never re-renders the picker,
+ *  which stays mounted while closed. */
+function selectHeadIdentity(status: RepoStatus) {
+  return { name: status.branch.name, oid: status.branch.oid };
+}
+
 /**
  * The merge / squash / rebase picker. Open when `mode` is set (null = closed).
- * Owns the selected branch, the advanced merge options (merge mode only), and
- * the in-memory conflict preview; the switcher owns the merge/rebase mutations
- * (they feed its `busy` gate) and runs them via `onRun`. On open it seeds the
- * branch to the first available and resets the options.
+ * Owns the selected branch, the advanced merge options (merge mode only), the
+ * in-memory merge preview (merge mode) and the shared-history read (rebase
+ * mode); the switcher owns the merge/rebase mutations (they feed its `busy`
+ * gate) and runs them via `onRun`. On open it seeds the branch to the first
+ * available and resets the options. A pick that shares no history with HEAD
+ * holds Merge with its reason unless the merge the dialog would run joins them
+ * (`mergeJoins`: HEAD's merge options with this dialog's merge-commit option,
+ * which a toggle re-judges without a new read), and Rebase asks before it
+ * replays every commit onto it; a Rebase whose check can't answer runs nothing.
  */
 export function BranchMergePickerDialog({
   repoPath,
@@ -93,6 +185,7 @@ export function BranchMergePickerDialog({
   otherBranches: Branch[];
   currentLabel: string;
 }) {
+  const queryClient = useQueryClient();
   const [pickerBranch, setPickerBranch] = useState("");
   const shownMode = useRetained(mode);
   const branchSelectId = useId();
@@ -101,14 +194,34 @@ export function BranchMergePickerDialog({
   const [mergeNoFf, setMergeNoFf] = useState(false);
   const [mergeStrategy, setMergeStrategy] =
     useState<MergeConflictStrategy>("none");
-  // In-memory conflict prediction for the selected branch, while the merge
-  // picker is open.
+  // The preview is keyed on HEAD's branch and commit, so a verdict never
+  // renders for a HEAD other than the one it was read under.
+  const head = useQuery({
+    ...repoStatusOptions(repoPath),
+    ...repoStatusPoll,
+    select: selectHeadIdentity,
+  }).data;
+  // In-memory prediction for the selected branch, while the merge picker is
+  // open.
   const mergePreview = useMergePreview(
     repoPath,
     pickerBranch,
     mergeStrategy,
+    head,
     mode === "merge",
   );
+  // Rebase reads only whether the two share history: it predicts no merge.
+  const ancestry = useMergeAncestry(
+    repoPath,
+    pickerBranch,
+    head,
+    mode === "rebase",
+  );
+  // The press waiting on a fresh verdict, `asking` while its Rebase confirm is
+  // up. Cleared on every close, mode change, new pick, option change, repository
+  // change and unmount, so a read settling after one of those finds another
+  // object (or none) and does nothing.
+  const press = useRef<{ asking: boolean; repo: string } | null>(null);
 
   const seedOnOpen = useEffectEvent(() => {
     setPickerBranch(otherBranches[0]?.name ?? "");
@@ -116,12 +229,190 @@ export function BranchMergePickerDialog({
     setMergeStrategy("none");
   });
   useEffect(() => {
+    press.current = null;
     if (mode !== null) seedOnOpen();
   }, [mode]);
+  useEffect(
+    () => () => {
+      press.current = null;
+    },
+    [],
+  );
+  // `stillOwn` reads the live repository, which a switch away and back passes
+  // again, so the switch itself drops the press. A switch and return inside one
+  // commit never changes this prop, and then no switch was visible either.
+  useEffect(() => {
+    if (press.current !== null && press.current.repo !== repoPath)
+      press.current = null;
+  }, [repoPath]);
 
-  function runPicker() {
-    if (!mode || !pickerBranch) return;
-    onRun(mode, pickerBranch, { noFf: mergeNoFf, strategy: mergeStrategy });
+  const shownPreview = shownMode === "merge" ? mergePreview.data : undefined;
+  const mergeUnrelated = shownPreview?.status === "unrelated";
+  // Judged with the live merge-commit option, which is not in the read's key.
+  const mergeJoinable =
+    shownPreview?.status === "unrelated" && mergeJoins(shownPreview, mergeNoFf);
+  const mergeHeld = mergeUnrelated && !mergeJoinable;
+  const rebaseUnrelated =
+    shownMode === "rebase" && ancestry.data?.status === "unrelated";
+
+  function mergeHeldReason(): string | undefined {
+    if (!mergeHeld) return undefined;
+    const title = noSharedHistoryTitle(currentLabel, pickerBranch);
+    return mergePreview.data?.shallow === true
+      ? `${title}. ${SHALLOW_HISTORY_HINT}`
+      : title;
+  }
+
+  /** HEAD as the status cache holds it now: a continuation reads the live
+   *  identity, never the one its render closed over. */
+  function liveHead(repo: string) {
+    return queryClient.getQueryData<RepoStatus>(repoKeys.status(repo))?.branch;
+  }
+
+  /** Whether HEAD left the identity a press read its verdict under, toasting
+   *  that nothing was merged or rebased: neither `git_merge` nor `git_rebase`
+   *  takes an expected tip, so that identity is the one pin the dialog can
+   *  hold. */
+  function headMoved(
+    repo: string,
+    pressHead: RepoStatus["branch"],
+    runMode: "merge" | "rebase",
+  ) {
+    const now = liveHead(repo);
+    if (now?.name === pressHead.name && now?.oid === pressHead.oid)
+      return false;
+    toast.info(HEAD_MOVED_MESSAGE[runMode]);
+    return true;
+  }
+
+  // Squash runs at once. Merge trusts a cached related verdict for the live key,
+  // since a stale one only reaches git's own named refusal; without one, and for
+  // Rebase always (a stale verdict there is a silent replay), it awaits a fresh
+  // verdict, joining a read already in flight on the key.
+  async function runPicker() {
+    if (!mode || !pickerBranch || press.current) return;
+    const runMode = mode;
+    const branch = pickerBranch;
+    const options: MergeRunOptions = {
+      noFf: mergeNoFf,
+      strategy: mergeStrategy,
+    };
+    if (runMode === "squash") {
+      onRun(runMode, branch, options);
+      return;
+    }
+    const repo = repoPath;
+    const current = currentLabel;
+    const pressHead = liveHead(repo);
+    if (runMode === "merge" && pressHead) {
+      const cached = queryClient.getQueryData(
+        mergePreviewOptions(repo, branch, options.strategy, pressHead).queryKey,
+      );
+      if (cached && cached.status !== "unrelated") {
+        onRun(runMode, branch, options);
+        return;
+      }
+    }
+    const own = { asking: false, repo };
+    press.current = own;
+    // A repository switch says nothing was done; any other drop (close, mode,
+    // pick or option change, unmount) is the user's own newer input, so silent.
+    const stillOwn = () =>
+      !refuseIfSwitched(repo, NOTHING_DONE[runMode]) && press.current === own;
+    try {
+      if (runMode === "merge") {
+        const verdict = pressHead
+          ? await queryClient
+              .fetchQuery({
+                ...mergePreviewOptions(
+                  repo,
+                  branch,
+                  options.strategy,
+                  pressHead,
+                ),
+                staleTime: 0,
+              })
+              .catch(() => undefined)
+          : undefined;
+        if (!stillOwn()) return;
+        // A verdict read while HEAD moved describes neither HEAD for certain.
+        if (pressHead && headMoved(repo, pressHead, "merge")) return;
+        // Git refuses an unrelated merge itself, so only an answered verdict
+        // stops here, judged with the press's options: the one now cached for
+        // this key holds the button under the same options, since a toggle
+        // drops the press.
+        if (
+          verdict?.status === "unrelated" &&
+          !mergeJoins(verdict, options.noFf)
+        )
+          return;
+        onRun(runMode, branch, options);
+        return;
+      }
+      const verdict = pressHead
+        ? await queryClient
+            .fetchQuery({
+              ...mergeAncestryOptions(repo, branch, pressHead),
+              staleTime: 0,
+            })
+            .catch(() => undefined)
+        : undefined;
+      if (!stillOwn()) return;
+      // Fails closed: a rebase onto a history it couldn't check is the silent
+      // replay this read exists to catch, and a status this build doesn't name
+      // is no answer either.
+      if (
+        !pressHead ||
+        !verdict ||
+        !(
+          verdict.status === "related" ||
+          verdict.status === "unrelated" ||
+          isAncestryRefusal(verdict.status)
+        )
+      ) {
+        toast.error(CHECK_FAILED_MESSAGE);
+        return;
+      }
+      if (headMoved(repo, pressHead, "rebase")) return;
+      // Only now: each sentence is true of the HEAD the verdict was read under.
+      if (isAncestryRefusal(verdict.status)) {
+        toast.error(ANCESTRY_REFUSAL[verdict.status](current, branch));
+        return;
+      }
+      if (verdict.status === "related") {
+        onRun(runMode, branch, options);
+        return;
+      }
+      const count = verdict.replayCount;
+      if (count === undefined || !Number.isInteger(count) || count < 1) {
+        toast.error(
+          "Couldn't count the commits a rebase would replay — try again.",
+        );
+        return;
+      }
+      const replays =
+        count === 1
+          ? `Rebasing replays your 1 commit on ${current} onto it.`
+          : `Rebasing replays all ${count} commits on ${current} onto it.`;
+      const body = `${branch} has no commit in common with ${current}. ${replays}`;
+      own.asking = true;
+      let ok = false;
+      try {
+        ok = await useConfirm.getState().ask({
+          title: noSharedHistoryTitle(current, branch),
+          body:
+            verdict.shallow === true ? `${body} ${SHALLOW_HISTORY_HINT}` : body,
+          confirmLabel: replayCommitsLabel(count),
+          confirmVariant: "default",
+        });
+      } finally {
+        own.asking = false;
+      }
+      if (!ok || !stillOwn() || headMoved(repo, pressHead, "rebase")) return;
+      onRun(runMode, branch, options);
+    } finally {
+      if (press.current === own) press.current = null;
+    }
   }
 
   // The merge picker's in-memory conflict prediction, as a calm status line.
@@ -135,6 +426,10 @@ export function BranchMergePickerDialog({
     }
     const p = mergePreview.data;
     if (!p || p.status === "unknown") return null;
+    if (p.status === "unrelated")
+      return (
+        <NoSharedHistoryLine kind={mergeJoinable ? "mergeAllowed" : "merge"} />
+      );
     if (p.status === "fast-forward") {
       // --no-ff suppresses the fast-forward, so reflect that when it's ticked.
       return mergeNoFf ? (
@@ -192,7 +487,10 @@ export function BranchMergePickerDialog({
     <Dialog
       open={mode !== null}
       onOpenChange={(o) => {
-        if (!o) onClose();
+        // A close while the Rebase confirm is up would close the picker under
+        // the prompt; a close during the fresh read goes through.
+        if (o || press.current?.asking) return;
+        onClose();
       }}
     >
       <DialogContent>
@@ -211,7 +509,11 @@ export function BranchMergePickerDialog({
               otherBranches.map((b) => [b.name, b.name]),
             )}
             value={pickerBranch || null}
-            onValueChange={(v) => v && setPickerBranch(v)}
+            onValueChange={(v) => {
+              if (!v) return;
+              if (v !== pickerBranch) press.current = null;
+              setPickerBranch(v);
+            }}
           >
             <SelectTrigger id={branchSelectId} className="w-full">
               <SelectValue onMouseEnter={clipTitleFromText} />
@@ -225,13 +527,26 @@ export function BranchMergePickerDialog({
             </SelectContent>
           </Select>
         </div>
+        {shownMode === "rebase" && (
+          // Present for the whole of rebase mode, so the line's arrival moves
+          // nothing.
+          <div className="min-h-5 text-xs">
+            {rebaseUnrelated && <NoSharedHistoryLine kind="rebase" />}
+          </div>
+        )}
         {shownMode === "merge" && (
           <div className="space-y-3">
             <div className="min-h-5 text-xs">{renderMergePreview()}</div>
             <label className="flex cursor-pointer items-center gap-2 text-xs">
               <Checkbox
                 checked={mergeNoFf}
-                onCheckedChange={(c) => setMergeNoFf(c === true)}
+                onCheckedChange={(c) => {
+                  const next = c === true;
+                  // A press reading its verdict runs with the options it
+                  // captured, so a change drops it.
+                  if (next !== mergeNoFf) press.current = null;
+                  setMergeNoFf(next);
+                }}
               />
               Always create a merge commit
             </label>
@@ -242,9 +557,11 @@ export function BranchMergePickerDialog({
               <Select
                 items={CONFLICT_STRATEGY_ITEMS}
                 value={mergeStrategy}
-                onValueChange={(v) =>
-                  v && setMergeStrategy(v as MergeConflictStrategy)
-                }
+                onValueChange={(v) => {
+                  if (!v) return;
+                  if (v !== mergeStrategy) press.current = null;
+                  setMergeStrategy(v as MergeConflictStrategy);
+                }}
               >
                 <SelectTrigger id={conflictSelectId} className="w-full">
                   <SelectValue />
@@ -259,9 +576,13 @@ export function BranchMergePickerDialog({
                   )}
                 </SelectContent>
               </Select>
+              {/* Hidden only while a read with no answer runs: a failed read
+                  keeps saying what the strategy does. */}
               {mergeStrategy !== "none" &&
+                !mergePreview.isLoading &&
                 mergePreview.data?.status !== "fast-forward" &&
-                mergePreview.data?.status !== "up-to-date" && (
+                mergePreview.data?.status !== "up-to-date" &&
+                !mergeHeld && (
                   <p className="text-[11px] text-muted-foreground">
                     Conflicting changes from the{" "}
                     {mergeStrategy === "ours" ? "incoming" : "current"} side are
@@ -275,9 +596,15 @@ export function BranchMergePickerDialog({
           <Button variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <Button onClick={runPicker} disabled={!pickerBranch}>
+          {/* One element in every state, so a focused button keeps focus when
+              the verdict holds it. */}
+          <DisabledReasonButton
+            onClick={() => void runPicker()}
+            disabled={!pickerBranch || mergeHeld}
+            reason={mergeHeldReason()}
+          >
             {shownMode ? PICKER_COPY[shownMode].action : ""}
-          </Button>
+          </DisabledReasonButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>

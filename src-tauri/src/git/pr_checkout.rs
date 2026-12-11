@@ -5,6 +5,11 @@
 use crate::error::{AppError, AppResult};
 use crate::forge::model::Provider;
 use crate::git::branches::{branch_tip_sha, current_branch_name, validate_ref_name};
+use crate::git::ignored_guard::{
+    check_failed, fast_forward_relation, finalize_refusal, ignored_files_in_the_way,
+    subtree_refusal, FastForward, SUBTREE_MERGE_REASON,
+};
+use crate::git::ops::merge_config_names_subtree;
 use crate::git::remote::run_git_with_creds_once;
 use crate::git::runner::{
     acquire_repo_lock, config_lock_busy, holder_label, is_config_lock_contention, run_git,
@@ -14,7 +19,7 @@ use crate::git::runner::{
 };
 use crate::git::worktree::{
     changed_since_confirm, checkout_pre_spawn_gate_on, divergence_error,
-    exclude_if_inside_gitdesktop, git_common_dir, is_ancestor, on_pr_branch, probe_worktree,
+    exclude_if_inside_gitdesktop, git_common_dir, on_pr_branch, probe_worktree,
     refuse_ambiguous_worktree_path, refuse_ownerless_branch_namesake_on, request_noun,
     resolve_worktree_path, same_wt_path, stdout_path, worktree_path_arg, CheckoutMode,
 };
@@ -342,9 +347,9 @@ pub(crate) async fn plain_checkout_core(
         git_verdict(run_git_raw_index_retry(repo_path, &create, DEFAULT_TIMEOUT).await?)?;
         return track_new_branch(repo_path, &local, src, tracked).await;
     };
-    if !is_ancestor(repo_path, &local_tip, &pr_tip).await?
-        && !is_ancestor(repo_path, &pr_tip, &local_tip).await?
-    {
+    // Read before any write: a never-fast-forward strategy overrides `--ff-only`.
+    let relation = fast_forward_relation(repo_path, &local_tip, &pr_tip, DEFAULT_TIMEOUT).await?;
+    if relation == FastForward::Diverged {
         return Err(AppError::InvalidArgument(format!(
             "Your branch {local} has commits that aren't on the {noun}'s branch, so it can't be updated to it — nothing was checked out."
         )));
@@ -356,13 +361,55 @@ pub(crate) async fn plain_checkout_core(
         git_verdict(run_git_raw_index_retry(repo_path, &switch, DEFAULT_TIMEOUT).await?)?;
     }
     refuse_unlinked(&top, &top).await?;
+    let after_switch = |line: &dyn std::fmt::Display| {
+        AppError::Command(format!(
+            "Switched to {local}, but couldn't fast-forward it to the {noun}.\n{line}"
+        ))
+    };
+    // A post-checkout hook can move the branch the switch landed on, so HEAD's relation
+    // is read again before anything acts on it.
+    let relation = if switched {
+        match fast_forward_relation(repo_path, "HEAD", &pr_tip, DEFAULT_TIMEOUT).await {
+            Ok(FastForward::Diverged) => {
+                return Err(after_switch(&crate::git::ops::FF_ONLY_REFUSAL_LINE))
+            }
+            Ok(relation) => relation,
+            Err(e) => return Err(after_switch(&e)),
+        }
+    } else {
+        relation
+    };
+    if relation == FastForward::UpToDate {
+        return Ok(());
+    }
+    let subtree = match merge_config_names_subtree(repo_path, false).await {
+        Ok(false) => None,
+        Ok(true) if switched => Some(after_switch(&SUBTREE_MERGE_REASON)),
+        Ok(true) => Some(subtree_refusal("Checkout")),
+        Err(e) if switched => Some(after_switch(&e)),
+        Err(e) => Some(check_failed("Checkout", e)),
+    };
+    if let Some(e) = subtree {
+        return Err(e);
+    }
+    // After the switch, since the check reads HEAD; a switch has moved the checkout, so
+    // the refusal says so.
+    let in_the_way = match ignored_files_in_the_way(repo_path, &pr_tip, DEFAULT_TIMEOUT).await {
+        Ok(paths) if paths.is_empty() => None,
+        Ok(paths) => Some(finalize_refusal(&local, None, &paths)),
+        Err(e) if switched => Some(e),
+        Err(e) => Some(check_failed("Checkout", e)),
+    };
+    if let Some(e) = in_the_way {
+        return Err(if switched { after_switch(&e) } else { e });
+    }
     let merge = [
         "merge",
         "--ff-only",
         "--no-overwrite-ignore",
         pr_tip.as_str(),
     ];
-    let out = run_git_raw_index_retry(repo_path, &merge, DEFAULT_TIMEOUT).await?;
+    let out = run_git_raw_index_retry(repo_path, &merge, WORKTREE_OP_TIMEOUT).await?;
     if out.code == 0 {
         return Ok(());
     }
@@ -386,8 +433,35 @@ async fn sync_held(
     pr_tip: &str,
 ) -> AppResult<()> {
     refuse_unlinked(wt, echo_path).await?;
+    // Read before the merge: a never-fast-forward strategy overrides `--ff-only`.
+    match fast_forward_relation(wt, "HEAD", pr_tip, DEFAULT_TIMEOUT).await? {
+        FastForward::Advances => {}
+        FastForward::UpToDate => return Ok(()),
+        FastForward::Diverged => {
+            let diverged = match probe_worktree(repo_path, wt, Some(pr_tip)).await {
+                Ok(probe) => match probe.entry.as_ref().filter(|e| on_pr_branch(e, local)) {
+                    Some(e) => divergence_error(repo_path, echo_path, e, pr_tip).await,
+                    None => None,
+                },
+                Err(_) => None,
+            };
+            return Err(diverged_sync_error(diverged));
+        }
+    }
+    if merge_config_names_subtree(wt, false)
+        .await
+        .map_err(|e| check_failed("Checkout", e))?
+    {
+        return Err(subtree_refusal("Checkout"));
+    }
+    let paths = ignored_files_in_the_way(wt, pr_tip, DEFAULT_TIMEOUT)
+        .await
+        .map_err(|e| check_failed("Checkout", e))?;
+    if !paths.is_empty() {
+        return Err(finalize_refusal(local, Some(echo_path), &paths));
+    }
     let merge = ["merge", "--ff-only", "--no-overwrite-ignore", pr_tip];
-    let out = run_git_raw_index_retry(wt, &merge, DEFAULT_TIMEOUT).await?;
+    let out = run_git_raw_index_retry(wt, &merge, WORKTREE_OP_TIMEOUT).await?;
     if out.code == 0 {
         return Ok(());
     }
@@ -399,6 +473,15 @@ async fn sync_held(
         }
     }
     git_verdict(out).map(|_| ())
+}
+
+/// [`sync_held`]'s refusal of a diverged tip: the worktree's own divergence report when
+/// every probe answered, else git's line for the fast-forward it would refuse.
+fn diverged_sync_error(diverged: Option<AppError>) -> AppError {
+    diverged.unwrap_or_else(|| AppError::Git {
+        code: 128,
+        stderr: crate::git::ops::FF_ONLY_REFUSAL_LINE.to_string(),
+    })
 }
 
 /// The sync guard's refusal when the worktree left the PR's branch before its hold.
@@ -3022,8 +3105,221 @@ mod tests {
         write(&path, ".env", "secret\n");
         advance(&fx, ".env").await;
         let err = wt(&fx, "GitLab", &src, &path, None).await.unwrap_err();
-        git_refusal(err, ".env");
+        let expected = finalize_refusal("feat", Some(&path), &[".env".to_string()]);
+        assert_eq!(err.to_string(), expected.to_string(), "S10");
         assert_eq!(rev(&path, "HEAD").await, fx.tip, "S10");
         assert_eq!(read(&path, ".env"), "secret\n", "S10");
+    }
+
+    /// Ignores `.env` in `fx.clone`'s exclude file and writes it in `dir`.
+    fn ignore_env(fx: &Fx, dir: &str) {
+        let exclude = std::path::Path::new(&fx.clone).join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        let mut rules = std::fs::read_to_string(&exclude).unwrap_or_default();
+        rules.push_str("\n.env\n");
+        std::fs::write(&exclude, rules).unwrap();
+        write(dir, ".env", "secret\n");
+    }
+
+    async fn parent_count(repo: &str) -> usize {
+        run(repo, &["log", "-1", "--format=%P"])
+            .await
+            .split_whitespace()
+            .count()
+    }
+
+    /// A never-fast-forward strategy overrides `--ff-only`, so the re-sync of a
+    /// worktree that diverged after the checkout's own probe is refused before any merge,
+    /// with the worktree's own report. Driven at `sync_held`, which only a race reaches
+    /// through the checkout (its probe refuses a diverged worktree first, as the second
+    /// half shows).
+    #[tokio::test]
+    async fn worktree_diverged_rerun_is_refused_under_pull_twohead_ours() {
+        let (fx, src, path) = par("k2o").await;
+        run(&fx.clone, &["config", "pull.twohead", "ours"]).await;
+        let mine = commit(&path, "mine.txt", "mine\n", "mine").await;
+        let tip = advance(&fx, "c.txt").await;
+        run(&fx.clone, &["fetch", "-q", &fx.forge, "feat"]).await;
+        let d = diverged(
+            sync_held(&fx.clone, &path, &path, "feat", &tip)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!((d.head.as_str(), d.commits), (mine.as_str(), 1));
+        assert_eq!(rev(&path, "HEAD").await, mine);
+        assert_eq!(parent_count(&path).await, 1, "no merge commit");
+        let d = diverged(wt(&fx, "GitLab", &src, &path, None).await.unwrap_err());
+        assert_eq!(d.head, mine);
+        assert_eq!(rev(&path, "HEAD").await, mine);
+    }
+
+    #[test]
+    fn a_diverged_sync_without_the_worktrees_report_is_gits_refusal() {
+        match diverged_sync_error(None) {
+            AppError::Git { code, stderr } => {
+                assert_eq!(
+                    (code, stderr.as_str()),
+                    (128, crate::git::ops::FF_ONLY_REFUSAL_LINE)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let report = diverged_sync_error(Some(AppError::Command("report".into())));
+        assert!(matches!(report, AppError::Command(m) if m == "report"));
+    }
+
+    /// A worktree only BEHIND the PR, with an ignored file the PR tracks, is
+    /// refused under `subtree` (which overrides `--ff-only`) and in the app's words under
+    /// the default strategy; `worktree_rerun_fast_forwards` is the clean row.
+    #[tokio::test]
+    async fn a_behind_worktree_keeps_an_ignored_file_the_sync_would_replace() {
+        for twohead in [Some("subtree"), None] {
+            let row = format!("{twohead:?}");
+            let (fx, src, path) = par("so1w").await;
+            if let Some(strategy) = twohead {
+                run(&fx.clone, &["config", "pull.twohead", strategy]).await;
+            }
+            ignore_env(&fx, &path);
+            advance(&fx, ".env").await;
+            let err = wt(&fx, "GitLab", &src, &path, None).await.expect_err(&row);
+            let expected = match twohead {
+                Some(_) => subtree_refusal("Checkout"),
+                None => finalize_refusal("feat", Some(&path), &[".env".to_string()]),
+            };
+            assert_eq!(err.to_string(), expected.to_string(), "{row}");
+            assert_eq!(rev(&path, "HEAD").await, fx.tip, "{row}");
+            assert_eq!(read(&path, ".env"), "secret\n", "{row}");
+        }
+    }
+
+    /// The open checkout, behind only: refused under `subtree` and in the app's words under
+    /// the default strategy; after a switch from another branch the refusal says it
+    /// switched.
+    #[tokio::test]
+    async fn a_behind_open_checkout_keeps_an_ignored_file_the_fast_forward_would_replace() {
+        let rows = [
+            (Some("subtree"), false),
+            (None, false),
+            (Some("subtree"), true),
+        ];
+        for (twohead, from_main) in rows {
+            let row = format!("{twohead:?} from_main={from_main}");
+            let fx = forge_fixture("so1p").await;
+            let src = gl("feat", false, None);
+            plain(&fx, "GitLab", &src).await.unwrap();
+            if let Some(strategy) = twohead {
+                run(&fx.clone, &["config", "pull.twohead", strategy]).await;
+            }
+            if from_main {
+                run(&fx.clone, &["switch", "-q", "main"]).await;
+            }
+            ignore_env(&fx, &fx.clone);
+            advance(&fx, ".env").await;
+            let err = plain(&fx, "GitLab", &src).await.expect_err(&row);
+            let refusal = match twohead {
+                Some(_) if from_main => SUBTREE_MERGE_REASON.to_string(),
+                Some(_) => subtree_refusal("Checkout").to_string(),
+                None => finalize_refusal("feat", None, &[".env".to_string()]).to_string(),
+            };
+            let expected = if from_main {
+                let noun = request_noun("GitLab");
+                format!("Switched to feat, but couldn't fast-forward it to the {noun}.\n{refusal}")
+            } else {
+                refusal
+            };
+            assert_eq!(err.to_string(), expected, "{row}");
+            assert_eq!(on_branch(&fx.clone).await, "feat", "{row}");
+            assert_eq!(rev(&fx.clone, "refs/heads/feat").await, fx.tip, "{row}");
+            assert_eq!(read(&fx.clone, ".env"), "secret\n", "{row}");
+            assert_eq!(parent_count(&fx.clone).await, 1, "{row}");
+        }
+    }
+
+    /// Site 9: the open checkout's fast-forward under `pull.twohead=subtree`.
+    #[tokio::test]
+    async fn a_subtree_config_refuses_the_open_checkout_fast_forward() {
+        use crate::git::ops::subtree_shift_fixtures::{shift_repo, Shift};
+        let mut f = shift_repo(&[("pull.twohead", "subtree")], Shift::Pkg, false).await;
+        f.publish_merge_request().await;
+        let src = gl("main", false, None);
+        let state = AppState::default();
+        let result = plain_checkout_core(&state, &f.repo, 7, "GitLab", &src, &[]).await;
+        f.assert_refused("Checkout", result, "open checkout").await;
+    }
+
+    /// Site 9, switched: the checkout starts on `other` at the same commit, so the switch
+    /// to `main` leaves the ignored file alone and only the fast-forward would replace it.
+    #[tokio::test]
+    async fn a_subtree_config_refuses_the_open_checkout_fast_forward_after_a_switch() {
+        use crate::git::ops::subtree_shift_fixtures::{shift_repo, Shift};
+        let mut f = shift_repo(&[("pull.twohead", "subtree")], Shift::Pkg, false).await;
+        f.publish_merge_request().await;
+        run(&f.repo, &["switch", "-q", "-c", "other"]).await;
+        let src = gl("main", false, None);
+        let state = AppState::default();
+        let result = plain_checkout_core(&state, &f.repo, 7, "GitLab", &src, &[]).await;
+        let row = "open checkout after a switch";
+        f.assert_intact(row, &result).await;
+        assert_eq!(on_branch(&f.repo).await, "main", "{row}: the switch ran");
+        let merges = run(&f.repo, &["rev-list", "--merges", "--count", "--all"]).await;
+        assert_eq!(merges.trim(), "0", "{row}: no merge commit");
+        let err = result.expect_err(row);
+        assert!(matches!(err, AppError::Command(_)), "{row}: {err:?}");
+        let noun = request_noun("GitLab");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Switched to main, but couldn't fast-forward it to the {noun}.\n{SUBTREE_MERGE_REASON}"
+            ),
+            "{row}"
+        );
+    }
+
+    /// Site 10: the worktree re-sync under `pull.twohead=subtree`.
+    #[tokio::test]
+    async fn a_subtree_config_refuses_the_worktree_sync() {
+        use crate::git::ops::subtree_shift_fixtures::{shift_repo, Shift};
+        let f = shift_repo(&[("pull.twohead", "subtree")], Shift::Pkg, false).await;
+        let incoming = f.rev("incoming").await;
+        let result = sync_held(&f.repo, &f.repo, &f.repo, "main", &incoming).await;
+        f.assert_refused("Checkout", result, "worktree sync").await;
+    }
+
+    /// A post-checkout hook that moves the switched-to branch onto an unrelated root
+    /// is refused as git refuses a diverged fast-forward, so `ours` and the branch's
+    /// `--allow-unrelated-histories` never join the two histories.
+    #[tokio::test]
+    async fn a_hook_moving_the_switched_branch_refuses_the_fast_forward() {
+        let fx = forge_fixture("f10").await;
+        let src = gl("feat", false, None);
+        plain(&fx, "GitLab", &src).await.unwrap();
+        let tip = advance(&fx, "c.txt").await;
+        run(&fx.clone, &["switch", "-q", "main"]).await;
+        let empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let root = run(&fx.clone, &["commit-tree", empty_tree, "-m", "unrelated"]).await;
+        let root = root.trim();
+        let hook = std::path::Path::new(&fx.clone).join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let body = format!(
+            "#!/bin/sh\nif [ \"$(git symbolic-ref -q --short HEAD)\" = feat ]; then git reset -q --hard {root}; fi\nexit 0\n"
+        );
+        crate::test_exec::write_executable(&hook, &body);
+        run(&fx.clone, &["config", "pull.twohead", "ours"]).await;
+        let options = "--allow-unrelated-histories";
+        run(&fx.clone, &["config", "branch.feat.mergeoptions", options]).await;
+
+        let result = plain(&fx, "GitLab", &src).await;
+        let parents = run(&fx.clone, &["rev-list", "--parents", "-n", "1", "HEAD"]).await;
+        assert_eq!(parents.trim(), root, "no merge commit: {result:?}");
+        let ancestry = ["merge-base", "--is-ancestor", tip.as_str(), "HEAD"];
+        let contained = exit(&fx.clone, &ancestry).await;
+        assert_eq!(contained, 1, "the PR's tip stays out of HEAD");
+        assert_eq!(on_branch(&fx.clone).await, "feat");
+        let noun = request_noun("GitLab");
+        let line = crate::git::ops::FF_ONLY_REFUSAL_LINE;
+        let expected =
+            format!("Switched to feat, but couldn't fast-forward it to the {noun}.\n{line}");
+        let err = result.expect_err("diverged by the hook");
+        assert_eq!(err.to_string(), expected);
     }
 }

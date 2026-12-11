@@ -257,6 +257,13 @@ pub(crate) async fn update_branch_from(
                 ignored_guard::target_commit(repo_path, &base_rev, DEFAULT_TIMEOUT, "Update")
                     .await?
             {
+                // A subtree merge writes where the ignored-file check can't follow.
+                if crate::git::ops::merge_config_names_subtree(repo_path, false)
+                    .await
+                    .map_err(|e| ignored_guard::check_failed("Update", e))?
+                {
+                    return Err(ignored_guard::subtree_refusal("Update"));
+                }
                 let paths = ignored_files_in_the_way(repo_path, &incoming_sha, DEFAULT_TIMEOUT)
                     .await
                     .map_err(|e| ignored_guard::check_failed("Update", e))?;
@@ -272,16 +279,31 @@ pub(crate) async fn update_branch_from(
         let out = run_git_raw(
             Some(repo_path),
             &["merge", "--no-edit", "--no-overwrite-ignore", &base_rev],
-            DEFAULT_TIMEOUT,
+            WORKTREE_OP_TIMEOUT,
         )
         .await?;
         if out.code != 0 {
-            return Err(crate::git::ops::classify_failure(
+            let err = crate::git::ops::classify_failure(
                 repo_path,
                 "merge",
                 &already_unmerged,
                 out.code,
                 out.full_failure_text(),
+            )
+            .await;
+            // A blocked merge was refused for the unfinished operation, whatever the
+            // histories.
+            if blocked {
+                return Err(err);
+            }
+            return Err(crate::git::ops::name_unrelated(
+                repo_path,
+                &base_rev,
+                branch,
+                base,
+                crate::git::ops::UnrelatedRemote::Rev(&base_rev),
+                crate::git::ops::UNRELATED_MERGE_REFUSAL,
+                err,
             )
             .await);
         }
@@ -366,7 +388,7 @@ pub(crate) async fn update_branch_from(
             HolderMerge::FastForward
         } else {
             HolderMerge::Merge {
-                subject: merge_subject(repo_path, &base_rev, branch).await,
+                record: merge_record(repo_path, &base_rev, &pins.base_sha).await,
             }
         };
         // The throwaway arm's marker, minted under THIS hold so the guards refusing a
@@ -465,6 +487,26 @@ fn is_session_holder(
 }
 
 /// A refusal from the holder arm, which leaves `branch` and its holder as they were.
+/// The holder fast-forward's refusal when an incoming commit tracks an ignored file there.
+fn holder_fast_forward_refusal(branch: &str, base: &str, holder: &str, paths: &[String]) -> String {
+    format!(
+        "Fast-forwarding {branch} to {base} in the checkout at {holder} would replace ignored files there: {}. Move them aside, then try again. {branch} is unchanged.",
+        name_paths(paths)
+    )
+}
+
+/// The holder fast-forward's refusal under a configured subtree strategy or option.
+fn holder_subtree_refusal(branch: &str, base: &str, holder: &str) -> String {
+    let reason = crate::git::ignored_guard::SUBTREE_MERGE_REASON;
+    format!("Couldn't fast-forward {branch} to {base} in the checkout at {holder}. {reason} {branch} is unchanged.")
+}
+
+/// The holder merge's refusal under a configured subtree strategy or option.
+fn holder_subtree_merge_refusal(branch: &str, base: &str, holder: &str) -> String {
+    let reason = crate::git::ignored_guard::SUBTREE_MERGE_REASON;
+    format!("Couldn't merge {base} into {branch} in the checkout at {holder}. {reason} {branch} is unchanged.")
+}
+
 fn branch_held(reason: &str, holder: &str, branch: &str, message: String) -> AppError {
     AppError::BranchHeld {
         message,
@@ -477,9 +519,10 @@ fn branch_held(reason: &str, holder: &str, branch: &str, message: String) -> App
 /// Which merge the holder arm runs, decided by the ancestry read under the first hold.
 enum HolderMerge {
     FastForward,
-    /// `subject` words the commit as a merge of `base` by name ([`merge_subject`]).
+    /// `record` is the by-name merge record ([`merge_record`]) the holder words the
+    /// commit from ([`merge_subject`]).
     Merge {
-        subject: Option<String>,
+        record: Option<String>,
     },
 }
 
@@ -611,19 +654,95 @@ async fn update_in_holder(
         return Ok(updated("up-to-date"));
     }
 
-    // An ignored file is local data its owner can't see being consumed. Both merges pass
-    // `--no-overwrite-ignore`, which turns the fast-forward's silent overwrite into a
-    // refusal; a 3-way merge ignores the flag (measured, git 2.51.1), so that arm checks.
-    let subject = match merge {
+    // A never-fast-forward strategy (`ours`, `subtree`) overrides `--ff-only`, so the
+    // fast-forward reads the relation itself and refuses a diverged tip as git would;
+    // an advancing one still meets the subtree refusal below.
+    if matches!(merge, HolderMerge::FastForward) {
+        use crate::git::ignored_guard::FastForward as Relation;
+        match crate::git::ignored_guard::fast_forward_relation(
+            holder,
+            "HEAD",
+            base_sha,
+            DEFAULT_TIMEOUT,
+        )
+        .await?
+        {
+            Relation::Advances => {}
+            Relation::UpToDate => return Ok(updated("up-to-date")),
+            Relation::Diverged => {
+                return Err(branch_held(
+                    "failed",
+                    holder,
+                    branch,
+                    format!(
+                        "Couldn't fast-forward {branch} to {base} in the checkout at {holder}. \
+                         {branch} is unchanged.\n{}",
+                        crate::git::ops::FF_ONLY_REFUSAL_LINE
+                    ),
+                ))
+            }
+        }
+    }
+
+    let check_failed = |e: AppError| {
+        branch_held(
+            "failed",
+            holder,
+            branch,
+            format!(
+                "Couldn't check the checkout at {holder} for ignored files the merge \
+                 would overwrite. {branch} is unchanged.\n{e}"
+            ),
+        )
+    };
+    // Both arms refuse outright under a configured subtree strategy or option: the
+    // ignored-file check below can't follow where a subtree merge writes.
+    match crate::git::ops::merge_config_names_subtree(holder, false).await {
+        Ok(false) => {}
+        Ok(true) => {
+            let message = match merge {
+                HolderMerge::FastForward => holder_subtree_refusal(branch, base, holder),
+                HolderMerge::Merge { .. } => holder_subtree_merge_refusal(branch, base, holder),
+            };
+            return Err(branch_held("failed", holder, branch, message));
+        }
+        Err(e) => return Err(check_failed(e)),
+    }
+
+    // An ignored file is local data its owner can't see being consumed, and neither merge
+    // can be trusted to refuse: a 3-way merge ignores `--no-overwrite-ignore` (measured,
+    // git 2.51.1). Fails closed: a check that could not run refuses rather than risk the
+    // overwrite.
+    let in_the_way = match ignored_files_in_the_way(holder, base_sha, DEFAULT_TIMEOUT).await {
+        Ok(paths) => paths,
+        Err(e) => return Err(check_failed(e)),
+    };
+    if !in_the_way.is_empty() {
+        let message = match merge {
+            HolderMerge::FastForward => {
+                holder_fast_forward_refusal(branch, base, holder, &in_the_way)
+            }
+            HolderMerge::Merge { .. } => format!(
+                "Merging {base} into {branch} in the checkout at {holder} would overwrite \
+                 ignored files there: {}. Move them aside, then try again. {branch} is \
+                 unchanged.",
+                name_paths(&in_the_way)
+            ),
+        };
+        return Err(branch_held("failed", holder, branch, message));
+    }
+
+    let record = match merge {
         HolderMerge::FastForward => {
             let out = run_git_raw(
                 Some(holder),
                 &["merge", "--ff-only", "--no-overwrite-ignore", base_sha],
-                DEFAULT_TIMEOUT,
+                WORKTREE_OP_TIMEOUT,
             )
             .await?;
             if out.code != 0 {
-                // A refused ff-only merge writes nothing.
+                // A refused fast-forward writes nothing; under a never-fast-forward strategy a
+                // commit step that fails after the tree is written can leave `MERGE_HEAD`.
                 return Err(branch_held(
                     "failed",
                     holder,
@@ -637,46 +756,21 @@ async fn update_in_holder(
             }
             return Ok(updated("fast-forward"));
         }
-        HolderMerge::Merge { subject } => subject,
+        HolderMerge::Merge { record } => record,
     };
-
-    // Fails closed: a check that could not run refuses rather than risk the overwrite.
-    let in_the_way = match ignored_files_in_the_way(holder, base_sha, DEFAULT_TIMEOUT).await {
-        Ok(paths) => paths,
-        Err(e) => {
-            return Err(branch_held(
-                "failed",
-                holder,
-                branch,
-                format!(
-                    "Couldn't check the checkout at {holder} for ignored files the merge \
-                     would overwrite. {branch} is unchanged.\n{e}"
-                ),
-            ))
-        }
-    };
-    if !in_the_way.is_empty() {
-        return Err(branch_held(
-            "failed",
-            holder,
-            branch,
-            format!(
-                "Merging {base} into {branch} in the checkout at {holder} would overwrite \
-                 ignored files there: {}. Move them aside, then try again. {branch} is \
-                 unchanged.",
-                name_paths(&in_the_way)
-            ),
-        ));
-    }
 
     // Raw: a conflicted merge reports entirely on stdout with stderr empty (measured,
     // git 2.51.1), the same trap the in-place arm documents.
+    // Worded in the holder, whose HEAD is the branch the merge lands on. The working-tree
+    // budget: a base that mergeoptions join to an unrelated history writes its whole tree.
+    let message = merge_subject(holder, record.as_deref()).await;
+    let message_arg = message.as_ref().map(crate::git::ops::MergeMessageFile::arg);
     let mut args = vec!["merge", "--no-edit", "--no-overwrite-ignore"];
-    if let Some(subject) = subject.as_deref() {
-        args.extend(["-m", subject]);
+    if let Some(path) = message_arg.as_deref() {
+        args.extend(["--no-log", "-F", path]);
     }
     args.push(base_sha);
-    let merged = run_git_raw(Some(holder), &args, DEFAULT_TIMEOUT).await;
+    let merged = run_git_raw(Some(holder), &args, WORKTREE_OP_TIMEOUT).await;
     if merged.as_ref().is_ok_and(|out| out.code == 0) {
         return Ok(updated("merge"));
     }
@@ -728,6 +822,29 @@ async fn update_in_holder(
             ),
         ));
     }
+    // Restored with nothing unmerged: git may have refused two unrelated histories, which
+    // no retry in that checkout changes. Only git's answered exit counts; a runner error
+    // keeps the held refusal.
+    if merged.is_ok() {
+        if let Some(verdict) = crate::git::ops::unrelated_verdict(
+            holder,
+            "HEAD",
+            base_sha,
+            crate::git::ops::UnrelatedRemote::Branch(base),
+            &merge_text,
+            crate::git::ops::UNRELATED_MERGE_REFUSAL,
+        )
+        .await
+        {
+            return Err(AppError::UnrelatedHistories {
+                branch: branch.to_string(),
+                other: base.to_string(),
+                remote: verdict.remote,
+                shallow: verdict.shallow,
+                stderr: merge_text,
+            });
+        }
+    }
     Err(branch_held(
         "failed",
         holder,
@@ -764,12 +881,15 @@ async fn has_tracked_changes(dir: &str) -> AppResult<bool> {
     Ok(!status.stdout_lossy().trim().is_empty())
 }
 
-/// A fixed `Merge branch '<x>' into <branch>` subject (`remote-tracking branch` for a
-/// remote base) for the holder's merge, which takes the pinned sha and would otherwise be
-/// titled by it. `None`, leaving git's wording, when the rev names neither kind of branch.
-async fn merge_subject(repo_path: &str, base_rev: &str, branch: &str) -> Option<String> {
+/// The record git's by-name merge of `base_rev` builds (merge.c `merge_name`):
+/// `<sha>\t\tbranch '<base_rev>' of .` for a rev resolving to `refs/heads/`,
+/// `remote-tracking branch` for `refs/remotes/`, the rev spelled as given (a full ref
+/// when a tag shadows the name), `sha` the commit the merge takes. The update merges
+/// take the pinned sha, which git alone titles `Merge commit '<sha>'`; `None`, leaving
+/// that wording, when the rev names neither kind of branch.
+async fn merge_record(dir: &str, base_rev: &str, sha: &str) -> Option<String> {
     let out = run_git_raw(
-        Some(repo_path),
+        Some(dir),
         &["rev-parse", "--symbolic-full-name", base_rev],
         DEFAULT_TIMEOUT,
     )
@@ -778,13 +898,29 @@ async fn merge_subject(repo_path: &str, base_rev: &str, branch: &str) -> Option<
     .filter(|out| out.code == 0)?;
     let full = out.stdout_lossy();
     let full = full.trim();
-    let source = if let Some(name) = full.strip_prefix("refs/heads/") {
-        format!("branch '{name}'")
+    let source = if full.starts_with("refs/heads/") {
+        format!("branch '{base_rev}'")
+    } else if full.starts_with("refs/remotes/") {
+        format!("remote-tracking branch '{base_rev}'")
     } else {
-        let name = full.strip_prefix("refs/remotes/")?;
-        format!("remote-tracking branch '{name}'")
+        return None;
     };
-    Some(format!("Merge {source} into {branch}"))
+    Some(format!("{sha}\t\t{source} of ."))
+}
+
+/// The message git's by-name merge writes for `record`, worded in `dir`, the checkout
+/// that runs the merge ([`crate::git::ops::merge_message`]); the merge carries its file
+/// with `--no-log -F` and holds it until the run returns. `None` (git's own wording,
+/// with neither `-F` nor `--no-log`) without a record, when mergeoptions keep a message
+/// of their own, or on any failed read or write.
+async fn merge_subject(
+    dir: &str,
+    record: Option<&str>,
+) -> Option<crate::git::ops::MergeMessageFile> {
+    crate::git::ops::merge_message(dir, record?)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Where an update's throwaway checkout goes: `<app-data>/worktrees/<identity-hash>/
@@ -897,12 +1033,12 @@ async fn remove_tmp_worktree(repo_path: &str, tmp: &str) {
 }
 
 /// Under a fresh working-tree hold: confirm the branch still stands where it was
-/// pinned and the base still descends from its pin, then merge `base`'s branch-first
-/// rev inside the throwaway worktree at `tmp`. The merge writes the shared
-/// `refs/heads/<branch>`, which is why it belongs in this domain. The rev keeps the
-/// plain name (and the `Merge branch '<base>'` subject) unless a same-named tag shadows
-/// it, when the full ref words the subject instead; the pins are what keep a ref that
-/// moved while the worktree materialized from silently changing the operation. The
+/// pinned and the base still descends from its pin, then merge the base commit just
+/// verified inside the throwaway worktree at `tmp`. The merge writes the shared
+/// `refs/heads/<branch>`, which is why it belongs in this domain. It takes that sha,
+/// never the name again, so a base that moves after the check cannot change what
+/// merges, and its message is the one git's by-name merge writes ([`merge_subject`];
+/// git's own `Merge commit '<sha>'` wording when that cannot be built). The
 /// hold covers writers on THIS checkout only — another worktree of the same repo
 /// takes its own working-tree lock, and a session-worktree removal deletes refs under
 /// the admin hold, so a cross-checkout mover is outside what it promises.
@@ -974,14 +1110,18 @@ async fn verify_pin_and_merge(
         }
     }
 
-    // The merge keeps the default budget: it rewrites only the differing files, not
-    // the whole tree. Lock-free runner — the hold is ours.
-    let merged = run_git_raw(
-        Some(tmp),
-        &["merge", "--no-edit", &base_rev],
-        DEFAULT_TIMEOUT,
-    )
-    .await;
+    // The working-tree budget: a base that mergeoptions join to an unrelated history
+    // writes its whole tree. Lock-free runner — the hold is ours. The verdict below reads
+    // the same `base_now_sha`.
+    let record = merge_record(tmp, &base_rev, &base_now_sha).await;
+    let message = merge_subject(tmp, record.as_deref()).await;
+    let message_arg = message.as_ref().map(crate::git::ops::MergeMessageFile::arg);
+    let mut merge_argv = vec!["merge", "--no-edit"];
+    if let Some(path) = message_arg.as_deref() {
+        merge_argv.extend(["--no-log", "-F", path]);
+    }
+    merge_argv.push(&base_now_sha);
+    let merged = run_git_raw(Some(tmp), &merge_argv, WORKTREE_OP_TIMEOUT).await;
     if merged.as_ref().is_ok_and(|out| out.code == 0) {
         return Ok("merge".to_string());
     }
@@ -1001,6 +1141,30 @@ async fn verify_pin_and_merge(
         return Err(AppError::InvalidArgument(format!(
             "{branch} has changes that conflict with {base}. Switch to {branch} to merge and resolve them."
         )));
+    }
+    // Unrelated histories refuse on every retry, so they lose the "try again" headline.
+    // Read in the main checkout, since the throwaway one is torn down next, on the pinned
+    // branch tip and the base commit the merge ran on, which may be past the pin.
+    if let Ok(out) = &merged {
+        let report = out.full_failure_text();
+        if let Some(verdict) = crate::git::ops::unrelated_verdict(
+            repo_path,
+            &pins.branch_tip,
+            &base_now_sha,
+            crate::git::ops::UnrelatedRemote::Rev(&base_rev),
+            &report,
+            crate::git::ops::UNRELATED_MERGE_REFUSAL,
+        )
+        .await
+        {
+            return Err(AppError::UnrelatedHistories {
+                branch: branch.to_string(),
+                other: base.to_string(),
+                remote: verdict.remote,
+                shallow: verdict.shallow,
+                stderr: report,
+            });
+        }
     }
     Err(match merged {
         Ok(out) => AppError::Command(format!(
@@ -1942,11 +2106,384 @@ mod tests {
         assert!(!tmp.exists(), "and its directory is gone");
     }
 
+    // --- Two histories with no common commit. ---
+
+    /// `diverged_repo` with `feature` renamed to `branch` (a name no other test uses, since
+    /// update markers can share a process-wide root), plus an orphan branch `alien`
+    /// mirrored as `origin/alien` under a configured `origin`, HEAD on the default branch.
+    async fn unrelated_update_repo(
+        tag: &str,
+        branch: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+        let (guard, repo, repo_s, main) = diverged_repo(tag).await;
+        run(&repo_s, &["branch", "-m", "feature", branch]).await;
+        run(&repo_s, &["switch", "-q", "--orphan", "alien"]).await;
+        std::fs::write(repo.join("alien.txt"), "alien\n").unwrap();
+        run(&repo_s, &["add", "-A"]).await;
+        run(&repo_s, &["commit", "-qm", "alien root"]).await;
+        run(&repo_s, &["switch", "-q", &main]).await;
+        run(&repo_s, &["remote", "add", "origin", "../nowhere"]).await;
+        run(
+            &repo_s,
+            &[
+                "update-ref",
+                "refs/remotes/origin/alien",
+                "refs/heads/alien",
+            ],
+        )
+        .await;
+        (guard, repo, repo_s, main)
+    }
+
+    // The serializing guard MUST span the awaits: it keeps the root override installed.
+    #[allow(clippy::await_holding_lock)]
+    async fn update_error(repo_s: &str, name: &str, base: &str) -> AppError {
+        // A throwaway or held update mints a marker under the process-wide root; its own
+        // override keeps it out of the roots that other tests assert empty.
+        let (_root_dir, root) = temp_base("unrel-marker-root");
+        let _serialized = crate::git::update_marker::test_root_lock();
+        let _override = crate::git::update_marker::TestRootOverride::set(&root);
+        let state = AppState::default();
+        update_branch_from(&state, repo_s, name, base, &HashSet::new(), None)
+            .await
+            .expect_err("unrelated histories refuse")
+    }
+
+    async fn unrelated_refusal(
+        repo_s: &str,
+        name: &str,
+        base: &str,
+    ) -> (String, String, Option<String>, String) {
+        let err = update_error(repo_s, name, base).await;
+        let AppError::UnrelatedHistories {
+            branch,
+            other,
+            remote,
+            stderr,
+            ..
+        } = err
+        else {
+            panic!("expected the named refusal, got {err:?}");
+        };
+        (branch, other, remote, stderr)
+    }
+
+    async fn tip_of(repo_s: &str, name: &str) -> String {
+        run(repo_s, &["rev-parse", name]).await.trim().to_string()
+    }
+
+    /// In place: the branch is the current one.
+    #[tokio::test]
+    async fn update_in_place_from_an_unrelated_base_is_named() {
+        let (_guard, _repo, repo_s, _main) =
+            unrelated_update_repo("update-unrelated-here", "unrel-here").await;
+        run(&repo_s, &["switch", "-q", "unrel-here"]).await;
+        let before = tip_of(&repo_s, "unrel-here").await;
+        let (branch, other, remote, stderr) =
+            unrelated_refusal(&repo_s, "unrel-here", "alien").await;
+        assert_eq!((branch.as_str(), other.as_str()), ("unrel-here", "alien"));
+        assert_eq!(remote, None);
+        assert!(
+            stderr.contains("refusing to merge unrelated histories"),
+            "{stderr}"
+        );
+        assert_eq!(tip_of(&repo_s, "unrel-here").await, before);
+        assert!(run(&repo_s, &["status", "--porcelain"])
+            .await
+            .trim()
+            .is_empty());
+    }
+
+    /// The throwaway worktree: the branch is checked out nowhere. Its report is the
+    /// merge's own failure text, and the worktree is torn down either way.
+    #[tokio::test]
+    async fn update_in_a_throwaway_worktree_from_an_unrelated_base_is_named() {
+        let (_guard, repo, repo_s, _main) =
+            unrelated_update_repo("update-unrelated-tmp", "unrel-tmp").await;
+        let before = tip_of(&repo_s, "unrel-tmp").await;
+        for (base, want_remote) in [("alien", None), ("origin/alien", Some("origin"))] {
+            let (branch, other, remote, stderr) =
+                unrelated_refusal(&repo_s, "unrel-tmp", base).await;
+            assert_eq!((branch.as_str(), other.as_str()), ("unrel-tmp", base));
+            assert_eq!(remote.as_deref(), want_remote, "{base}");
+            assert!(
+                stderr.contains("refusing to merge unrelated histories"),
+                "{stderr}"
+            );
+            assert_eq!(tip_of(&repo_s, "unrel-tmp").await, before);
+        }
+        let list = run(&repo_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
+        assert!(
+            !list.contains("gd-update-"),
+            "torn down and unregistered: {list}"
+        );
+        let _ = repo;
+    }
+
+    /// Held elsewhere: the branch is checked out in a second worktree, which is left
+    /// clean with no merge in progress.
+    #[tokio::test]
+    async fn update_held_elsewhere_from_an_unrelated_base_is_named() {
+        let (_guard, repo, repo_s, _main) =
+            unrelated_update_repo("update-unrelated-held", "unrel-held").await;
+        let holder = repo.parent().unwrap().join("holder");
+        let holder_s = holder.to_string_lossy().into_owned();
+        run(&repo_s, &["worktree", "add", "-q", &holder_s, "unrel-held"]).await;
+        let before = tip_of(&repo_s, "unrel-held").await;
+        for (base, want_remote) in [("alien", None), ("origin/alien", Some("origin"))] {
+            let (branch, other, remote, stderr) =
+                unrelated_refusal(&repo_s, "unrel-held", base).await;
+            assert_eq!((branch.as_str(), other.as_str()), ("unrel-held", base));
+            assert_eq!(remote.as_deref(), want_remote, "{base}");
+            assert!(
+                stderr.contains("refusing to merge unrelated histories"),
+                "{stderr}"
+            );
+            assert_eq!(tip_of(&repo_s, "unrel-held").await, before);
+            assert!(run(&holder_s, &["status", "--porcelain"])
+                .await
+                .trim()
+                .is_empty());
+            assert!(!merge_head_present(&holder_s).await);
+        }
+    }
+
+    /// The unrelated base `alien` tracks `alien.txt`; the checkout at `dir` ignores its own
+    /// copy, and the branch's mergeoptions let git join the histories.
+    fn ignore_alien_txt_in(repo: &std::path::Path, dir: &std::path::Path) {
+        let info = repo.join(".git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("exclude"), "alien.txt\n").unwrap();
+        std::fs::write(dir.join("alien.txt"), "PRECIOUS").unwrap();
+    }
+
+    /// In place, with mergeoptions that let git join the unrelated base: the update
+    /// refuses before git can replace the ignored file the base tracks.
+    #[tokio::test]
+    async fn update_in_place_keeps_an_ignored_file_when_mergeoptions_join() {
+        let (_guard, repo, repo_s, _main) =
+            unrelated_update_repo("update-ignored-here", "unrel-ign-here").await;
+        run(&repo_s, &["switch", "-q", "unrel-ign-here"]).await;
+        run(
+            &repo_s,
+            &[
+                "config",
+                "branch.unrel-ign-here.mergeoptions",
+                "--allow-unrelated-histories",
+            ],
+        )
+        .await;
+        ignore_alien_txt_in(&repo, &repo);
+        let before = tip_of(&repo_s, "unrel-ign-here").await;
+        let err = update_error(&repo_s, "unrel-ign-here", "alien").await;
+        assert_eq!(
+            err.to_string(),
+            crate::git::ignored_guard::update_refusal(
+                "unrel-ign-here",
+                "alien",
+                &["alien.txt".to_string()]
+            )
+            .to_string()
+        );
+        assert_eq!(std::fs::read(repo.join("alien.txt")).unwrap(), b"PRECIOUS");
+        assert_eq!(tip_of(&repo_s, "unrel-ign-here").await, before);
+    }
+
+    /// At the in-place Update, under `pull.twohead=subtree` updating the checked-out
+    /// branch from one that shifts the tree is refused before the merge writes over the
+    /// ignored `secret`.
+    #[tokio::test]
+    async fn a_subtree_config_refuses_the_in_place_update() {
+        use crate::git::ops::subtree_shift_fixtures::{shift_repo, Shift};
+        let f = shift_repo(&[("pull.twohead", "subtree")], Shift::Pkg, false).await;
+        let state = AppState::default();
+        let updated =
+            update_branch_from(&state, &f.repo, "main", "incoming", &HashSet::new(), None).await;
+        f.assert_refused("Update", updated, "in place").await;
+    }
+
+    /// Held elsewhere, with mergeoptions that let git join the unrelated base: the update
+    /// refuses in the holding checkout, naming the ignored file, and leaves it as it was.
+    #[tokio::test]
+    async fn update_held_elsewhere_keeps_an_ignored_file_when_mergeoptions_join() {
+        let (_guard, repo, repo_s, _main) =
+            unrelated_update_repo("update-ignored-held", "unrel-ign-held").await;
+        let holder = repo.parent().unwrap().join("holder");
+        let holder_s = holder.to_string_lossy().into_owned();
+        run(
+            &repo_s,
+            &["worktree", "add", "-q", &holder_s, "unrel-ign-held"],
+        )
+        .await;
+        run(
+            &repo_s,
+            &[
+                "config",
+                "branch.unrel-ign-held.mergeoptions",
+                "--allow-unrelated-histories",
+            ],
+        )
+        .await;
+        ignore_alien_txt_in(&repo, &holder);
+        let before = tip_of(&repo_s, "unrel-ign-held").await;
+        let message = update_error(&repo_s, "unrel-ign-held", "alien")
+            .await
+            .to_string();
+        assert!(
+            message.contains("would overwrite ignored files there")
+                && message.contains("alien.txt"),
+            "{message}"
+        );
+        assert_eq!(
+            std::fs::read(holder.join("alien.txt")).unwrap(),
+            b"PRECIOUS"
+        );
+        assert_eq!(tip_of(&repo_s, "unrel-ign-held").await, before);
+        assert!(!merge_head_present(&holder_s).await);
+    }
+
+    /// `merge.verifySignatures` refuses the unsigned base before git looks at the
+    /// histories, so every arm keeps that report: the throwaway worktree, a checkout
+    /// holding the branch, and the branch updated in place.
+    #[tokio::test]
+    async fn an_unsigned_unrelated_base_keeps_the_signature_refusal() {
+        let (_guard, repo, repo_s, _main) =
+            unrelated_update_repo("update-unrelated-unsigned", "unrel-sig").await;
+        run(&repo_s, &["config", "merge.verifySignatures", "true"]).await;
+        let tmp = update_error(&repo_s, "unrel-sig", "alien").await;
+        let holder_s = repo
+            .parent()
+            .unwrap()
+            .join("holder")
+            .to_string_lossy()
+            .into_owned();
+        run(&repo_s, &["worktree", "add", "-q", &holder_s, "unrel-sig"]).await;
+        let held = update_error(&repo_s, "unrel-sig", "alien").await;
+        run(&repo_s, &["worktree", "remove", &holder_s]).await;
+        run(&repo_s, &["switch", "-q", "unrel-sig"]).await;
+        let here = update_error(&repo_s, "unrel-sig", "alien").await;
+        for (arm, err) in [("throwaway", tmp), ("held", held), ("in place", here)] {
+            assert!(
+                !matches!(err, AppError::UnrelatedHistories { .. }),
+                "{arm}: {err:?}"
+            );
+            assert!(
+                format!("{err:?}").contains("does not have a GPG signature"),
+                "{arm}: git's own report rides along: {err:?}"
+            );
+        }
+    }
+
+    /// The throwaway arm judges the base commit it merged, not the earlier pin: a base
+    /// that moved on (a fast-forward) to share history with the branch is not named
+    /// unrelated, even when a hook's failure text carries git's refusal line.
+    #[tokio::test]
+    async fn a_throwaway_merge_is_judged_against_the_base_it_merged() {
+        let (_guard, repo, repo_s, main) = diverged_repo("update-base-now").await;
+        run(&repo_s, &["switch", "-q", "--orphan", "rebased"]).await;
+        std::fs::write(repo.join("alien.txt"), "alien\n").unwrap();
+        run(&repo_s, &["add", "-A"]).await;
+        run(&repo_s, &["commit", "-qm", "alien root"]).await;
+        let pinned = tip_of(&repo_s, "HEAD").await;
+        run(
+            &repo_s,
+            &[
+                "merge",
+                "-q",
+                "--no-edit",
+                "--allow-unrelated-histories",
+                &main,
+            ],
+        )
+        .await;
+        run(&repo_s, &["switch", "-q", &main]).await;
+        let feature_tip = tip_of(&repo_s, "refs/heads/feature").await;
+        let unrelated = run_git_raw(
+            Some(&repo_s),
+            &["merge-base", &feature_tip, &pinned],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unrelated.code, 1, "the pinned base shares nothing");
+
+        let hook = repo.join(".git").join("hooks").join("pre-merge-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        crate::test_exec::write_executable(
+            &hook,
+            "#!/bin/sh\necho 'fatal: refusing to merge unrelated histories' >&2\nexit 1\n",
+        );
+        let tmp_s = repo
+            .parent()
+            .unwrap()
+            .join("base-now-wt")
+            .to_string_lossy()
+            .into_owned();
+        let err = merge_diverged_in_worktree(
+            &AppState::default(),
+            &repo_s,
+            &tmp_s,
+            "feature",
+            "rebased",
+            &UpdatePins {
+                branch_tip: feature_tip,
+                base_sha: pinned,
+            },
+            None,
+        )
+        .await
+        .expect_err("the hook declines the merge");
+        let AppError::Command(message) = &err else {
+            panic!("a related base must keep the retry report: {err:?}");
+        };
+        assert!(
+            message.contains("refusing to merge unrelated histories"),
+            "the hook's text rides along: {message}"
+        );
+    }
+
+    /// A held-elsewhere merge that fails for another reason with nothing unmerged (a
+    /// declining hook against a related base) keeps the held refusal.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_held_elsewhere_failure_with_shared_history_stays_held() {
+        let (_guard, repo, repo_s, main) = diverged_repo("update-held-declined").await;
+        run(&repo_s, &["branch", "-m", "feature", "unrel-hook"]).await;
+        let base_dir = repo.parent().unwrap();
+        let holder_s = base_dir.join("holder").to_string_lossy().into_owned();
+        run(&repo_s, &["worktree", "add", "-q", &holder_s, "unrel-hook"]).await;
+        let sentinel = base_dir.join("hook-fired");
+        let hook = repo.join(".git").join("hooks").join("pre-merge-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        crate::test_exec::write_executable(
+            &hook,
+            &format!(
+                "#!/bin/sh\necho fired > \"{}\"\nexit 1\n",
+                sentinel.to_string_lossy().replace('\\', "/")
+            ),
+        );
+        let (_root_dir, root) = temp_base("unrel-marker-root");
+        let _serialized = crate::git::update_marker::test_root_lock();
+        let _override = crate::git::update_marker::TestRootOverride::set(&root);
+        let state = AppState::default();
+        let err = update_branch_from(&state, &repo_s, "unrel-hook", &main, &HashSet::new(), None)
+            .await
+            .expect_err("the declined hook stops the merge");
+        assert!(
+            sentinel.exists(),
+            "the pre-merge-commit hook never fired — check core.hooksPath"
+        );
+        let AppError::BranchHeld { reason, .. } = &err else {
+            panic!("expected the held refusal, got {err:?}");
+        };
+        assert_eq!(reason, "failed");
+    }
+
     /// A merge that fails for a reason other than a conflict must not claim one: the
     /// conflict wording names a remedy — switch and resolve — that a hook, a timeout
     /// or unrelated histories give the user no way to act on. Unrelated histories are
     /// the deterministic shape: git refuses before merging anything, so the index has
-    /// no unmerged entries and the verdict falls to the report-carrying refusal.
+    /// no unmerged entries, and the refusal names the pair with git's report beside it.
     #[tokio::test]
     async fn a_failed_merge_that_is_not_a_conflict_carries_gits_own_report() {
         let (_guard, repo, repo_s, main) = diverged_repo("update-merge-failure").await;
@@ -1987,16 +2524,22 @@ mod tests {
         )
         .await
         .unwrap_err();
-        let AppError::Command(message) = &err else {
+        let AppError::UnrelatedHistories {
+            branch,
+            other,
+            remote,
+            shallow,
+            stderr,
+        } = &err
+        else {
             panic!("a non-conflict failure must not be the conflict refusal: {err:?}");
         };
+        assert_eq!((branch.as_str(), other.as_str()), ("feature", "alien"));
+        assert_eq!(remote, &None);
+        assert!(!shallow);
         assert!(
-            message.starts_with("merging alien into feature failed"),
-            "{message}"
-        );
-        assert!(
-            message.contains("refusing to merge unrelated histories"),
-            "git's own report rides along: {message}"
+            stderr.contains("refusing to merge unrelated histories"),
+            "git's own report rides along: {stderr}"
         );
         assert_eq!(
             run(&repo_s, &["rev-parse", "refs/heads/feature"])
@@ -2198,13 +2741,59 @@ mod tests {
             "the commit the base gained after the pin is in the merge: {}",
             reachable.stderr
         );
+        let second_parent = run(&repo_s, &["rev-parse", &format!("{merged_tip}^2")]).await;
+        assert_eq!(
+            second_parent.trim(),
+            moved_base.trim(),
+            "the merge's second parent is the moved base commit"
+        );
         assert!(!tmp.exists(), "the throwaway worktree is torn down");
     }
 
-    /// The happy path: both pins hold, so the merge runs by NAME and the branch gets
-    /// git's own `Merge branch '<base>'` subject over the pinned commit.
+    /// The update's merge and its unrelated verdict read the one base commit verified under
+    /// the hold, never the base name again.
+    fn merge_rev_violation(text: &str) -> Result<(), String> {
+        let scan = crate::source_scan::Scan::of_fn("update.rs", text, "verify_pin_and_merge");
+        let pushes: Vec<_> = scan
+            .methods("push")
+            .iter()
+            .filter(|push| push.receiver().is_some_and(|r| r.is("merge_argv")))
+            .collect();
+        let [push] = pushes.as_slice() else {
+            return Err(format!("{} pushes onto `merge_argv`", pushes.len()));
+        };
+        let rev = push.arg(0).expect("a pushed rev");
+        if !rev.is("&base_now_sha") {
+            return Err(format!("the merge's rev is `{}`", rev.src()));
+        }
+        let verdict = scan.calls("unrelated_verdict").expect_one();
+        let theirs = verdict.arg(2).expect("the verdict's theirs");
+        if !theirs.is("&base_now_sha") {
+            return Err(format!("the verdict's theirs is `{}`", theirs.src()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_update_merge_takes_the_verified_base_sha() {
+        let text = include_str!("update.rs").replace("\r\n", "\n");
+        assert_eq!(merge_rev_violation(&text), Ok(()));
+        let mutant = text.replacen(
+            "merge_argv.push(&base_now_sha)",
+            "merge_argv.push(&base_rev)",
+            1,
+        );
+        assert_ne!(mutant, text, "the control's site is in the source");
+        assert_eq!(
+            merge_rev_violation(&mutant),
+            Err("the merge's rev is `&base_rev`".to_string())
+        );
+    }
+
+    /// The happy path: both pins hold, so the merge takes the verified base commit and
+    /// the branch still gets a `Merge branch '<base>'` subject over it.
     #[tokio::test]
-    async fn a_diverged_update_merges_the_pinned_base_by_name() {
+    async fn a_diverged_update_merges_the_pinned_base_under_its_branch_subject() {
         let (_guard, repo, repo_s, main) = diverged_repo("update-pinned-base").await;
         let feature_tip = run(&repo_s, &["rev-parse", "refs/heads/feature"])
             .await
@@ -2260,16 +2849,277 @@ mod tests {
             "the pinned base is reachable from the merge: {}",
             reachable.stderr
         );
-        // Merging by name is the whole reason for the base pin: a sha argument would
-        // have written `Merge commit '<sha>'` here instead.
+        // The merge takes a sha, so the subject comes from `merge_subject`; git's own
+        // wording for a sha would be `Merge commit '<sha>'`.
         let subject = run(&repo_s, &["log", "-1", "--format=%s", &merged_tip]).await;
-        assert!(
-            subject
-                .trim()
-                .starts_with(&format!("Merge branch '{main}'")),
-            "git's own merge subject survives: {subject}"
+        assert_eq!(
+            subject.trim(),
+            format!("Merge branch '{main}' into feature"),
+            "git's own merge subject survives"
         );
         assert!(!tmp.exists(), "the throwaway worktree is torn down");
+    }
+
+    /// Which update arm lands a diverged merge.
+    #[derive(Clone, Copy, Debug)]
+    enum Arm {
+        Holder,
+        Throwaway,
+    }
+
+    /// A commit's whole message, every byte after its header.
+    async fn commit_message(dir: &str, rev: &str) -> String {
+        let raw = run(dir, &["cat-file", "commit", rev]).await;
+        raw.split_once("\n\n")
+            .map(|(_, message)| message.to_string())
+            .unwrap_or_default()
+    }
+
+    /// Lands an update of `dest` from `base` in `repo_s` through `arm` and returns the
+    /// merge commit's whole message.
+    async fn landed_update_message(
+        arm: Arm,
+        repo: &std::path::Path,
+        repo_s: &str,
+        dest: &str,
+        base: &str,
+    ) -> String {
+        let dest_tip = run(repo_s, &["rev-parse", &format!("{dest}^{{commit}}")])
+            .await
+            .trim()
+            .to_string();
+        let base_sha = run(repo_s, &["rev-parse", &format!("{base}^{{commit}}")])
+            .await
+            .trim()
+            .to_string();
+        let state = AppState::default();
+        match arm {
+            Arm::Holder => {
+                run(repo_s, &["switch", "-q", dest]).await;
+                let base_rev = branch_first_rev(repo_s, base).await;
+                let record = merge_record(repo_s, &base_rev, &base_sha).await;
+                let outcome = update_in_holder(
+                    &state,
+                    repo_s,
+                    dest,
+                    base,
+                    &base_sha,
+                    HolderMerge::Merge { record },
+                )
+                .await
+                .expect("the holder merges");
+                assert_eq!(outcome.outcome, "merge");
+            }
+            Arm::Throwaway => {
+                run(repo_s, &["switch", "-q", "--detach"]).await;
+                let tmp = repo
+                    .parent()
+                    .expect("the repo lives under the temp base")
+                    .join("subject-wt");
+                let outcome = merge_diverged_in_worktree(
+                    &state,
+                    repo_s,
+                    &tmp.to_string_lossy(),
+                    dest,
+                    base,
+                    &UpdatePins {
+                        branch_tip: dest_tip,
+                        base_sha,
+                    },
+                    None,
+                )
+                .await
+                .expect("the throwaway merges");
+                assert_eq!(outcome, "merge");
+            }
+        }
+        commit_message(repo_s, dest).await
+    }
+
+    /// git's own message for `git merge --no-edit <base>` on `dest`, in a clone of
+    /// `repo_s` taken before the update and carrying `config` in order.
+    async fn twin_merge_message(
+        repo_s: &str,
+        twin: &std::path::Path,
+        dest: &str,
+        base: &str,
+        config: &[(&str, &str)],
+    ) -> String {
+        let twin_s = twin.to_string_lossy().into_owned();
+        run(repo_s, &["clone", "-q", repo_s, &twin_s]).await;
+        run(
+            &twin_s,
+            &["checkout", "-q", "-B", dest, &format!("origin/{dest}")],
+        )
+        .await;
+        if !base.starts_with("origin/") {
+            run(&twin_s, &["branch", "-f", base, &format!("origin/{base}")]).await;
+        }
+        // The merger's identity is in no merge message; the clone copies no config.
+        run(&twin_s, &["config", "user.name", "Twin Merger"]).await;
+        run(&twin_s, &["config", "user.email", "twin@example.com"]).await;
+        for (key, value) in config {
+            run(&twin_s, &["config", "--add", key, value]).await;
+        }
+        run(&twin_s, &["merge", "-q", "--no-edit", base]).await;
+        commit_message(&twin_s, "HEAD").await
+    }
+
+    /// Both update arms record the message git's own by-name merge writes, byte for byte,
+    /// against a twin clone that runs `git merge --no-edit <base>` under the same config:
+    /// `merge.log` and the mergeoptions log words (no doubled shortlog), incoming commits
+    /// by another author and committer (no credit lines) under each comment string,
+    /// `--into-name`, a mergeoptions message, and the destination rules (`main`, a
+    /// remote-tracking base, `merge.suppressDest`).
+    #[tokio::test]
+    async fn an_update_merge_writes_gits_own_by_name_message() {
+        struct Row {
+            tag: &'static str,
+            /// `MAIN` stands for the fixture's default branch.
+            dest: &'static str,
+            base: &'static str,
+            config: &'static [(&'static str, &'static str)],
+            foreign: bool,
+            extra: usize,
+        }
+        let row = |tag, config| Row {
+            tag,
+            dest: "feature",
+            base: "MAIN",
+            config,
+            foreign: false,
+            extra: 0,
+        };
+        let rows = [
+            row("log", &[("merge.log", "true")]),
+            row("mo-log", &[("branch.feature.mergeoptions", "--log")]),
+            row(
+                "mo-nolog",
+                &[
+                    ("merge.log", "true"),
+                    ("branch.feature.mergeoptions", "--no-log"),
+                ],
+            ),
+            Row {
+                extra: 2,
+                ..row("log-2", &[("merge.log", "2")])
+            },
+            row("none", &[]),
+            Row {
+                foreign: true,
+                ..row("foreign", &[("merge.log", "true")])
+            },
+            Row {
+                foreign: true,
+                ..row(
+                    "foreign-semi",
+                    &[("merge.log", "true"), ("core.commentChar", ";")],
+                )
+            },
+            Row {
+                foreign: true,
+                ..row(
+                    "string-then-char",
+                    &[
+                        ("merge.log", "true"),
+                        ("core.commentString", ";"),
+                        ("core.commentChar", "%"),
+                    ],
+                )
+            },
+            Row {
+                foreign: true,
+                ..row(
+                    "char-then-string",
+                    &[
+                        ("merge.log", "true"),
+                        ("core.commentChar", "%"),
+                        ("core.commentString", ";;"),
+                    ],
+                )
+            },
+            row(
+                "into-name",
+                &[("branch.feature.mergeoptions", "--into-name=other --log")],
+            ),
+            row(
+                "mo-message",
+                &[("branch.feature.mergeoptions", "-m custom")],
+            ),
+            Row {
+                dest: "MAIN",
+                base: "feature",
+                ..row("dest-main", &[])
+            },
+            Row {
+                base: "origin/base",
+                ..row("remote-base", &[])
+            },
+            row("suppress", &[("merge.suppressDest", "feat*")]),
+        ];
+        for row in &rows {
+            for arm in [Arm::Holder, Arm::Throwaway] {
+                let (_guard, repo, repo_s, main) =
+                    diverged_repo(&format!("subject-{}-{arm:?}", row.tag)).await;
+                let name = |word: &'static str| word.replace("MAIN", &main);
+                let (dest, base) = (name(row.dest), name(row.base));
+                if row.foreign {
+                    run(
+                        &repo_s,
+                        &[
+                            "-c",
+                            "user.name=Bob Committer",
+                            "-c",
+                            "user.email=bob@example.com",
+                            "commit",
+                            "-q",
+                            "--allow-empty",
+                            "-m",
+                            "foreign work",
+                            "--author",
+                            "Alice Author <alice@example.com>",
+                        ],
+                    )
+                    .await;
+                }
+                for n in 0..row.extra {
+                    run(
+                        &repo_s,
+                        &["commit", "-q", "--allow-empty", "-m", &format!("extra {n}")],
+                    )
+                    .await;
+                }
+                if base == "origin/base" {
+                    run(&repo_s, &["branch", "base", &main]).await;
+                    run(
+                        &repo_s,
+                        &["update-ref", "refs/remotes/origin/base", "refs/heads/base"],
+                    )
+                    .await;
+                }
+                for (key, value) in row.config {
+                    run(&repo_s, &["config", "--add", key, value]).await;
+                }
+                let twin = repo.parent().unwrap().join("twin");
+                let want = twin_merge_message(&repo_s, &twin, &dest, &base, row.config).await;
+                let got = landed_update_message(arm, &repo, &repo_s, &dest, &base).await;
+                assert_eq!(got, want, "{} {arm:?}", row.tag);
+            }
+        }
+        // A tag sharing the base's name: both arms title the merge as the in-place Update's
+        // `git merge <full ref>` does, the rev spelled as given.
+        for arm in [Arm::Holder, Arm::Throwaway] {
+            let (_guard, repo, repo_s, main) = diverged_repo(&format!("subject-tag-{arm:?}")).await;
+            run(&repo_s, &["tag", &main, &main]).await;
+            let rev = branch_first_rev(&repo_s, &main).await;
+            assert_ne!(rev, main, "the tag shadows the base");
+            let got = landed_update_message(arm, &repo, &repo_s, "feature", &main).await;
+            assert_eq!(
+                got.lines().next(),
+                Some(format!("Merge branch '{rev}' into feature").as_str()),
+                "{arm:?}"
+            );
+        }
     }
 
     /// The diverged arm end to end, from the public core: the merge lands on `feature`
@@ -2577,7 +3427,7 @@ mod tests {
         let state = AppState::default();
         for merge in [
             HolderMerge::FastForward,
-            HolderMerge::Merge { subject: None },
+            HolderMerge::Merge { record: None },
         ] {
             let outcome =
                 update_in_holder(&state, &porcelain, "held-current", &main, &base_sha, merge)
@@ -2607,7 +3457,7 @@ mod tests {
             "held-committed",
             &main,
             &base_sha,
-            HolderMerge::Merge { subject: None },
+            HolderMerge::Merge { record: None },
         )
         .await
         .expect("a holder that moved on its own branch is merged into");
@@ -3994,7 +4844,7 @@ mod tests {
             "local",
             "incoming",
             &f.target,
-            HolderMerge::Merge { subject: None },
+            HolderMerge::Merge { record: None },
         )
         .await
         .unwrap_err();
@@ -4017,11 +4867,119 @@ mod tests {
             "local",
             "incoming",
             &f.target,
-            HolderMerge::Merge { subject: None },
+            HolderMerge::Merge { record: None },
         )
         .await
         .unwrap();
         f.assert_landed().await;
+    }
+
+    /// A never-fast-forward strategy overrides `--ff-only`, so the holder's
+    /// fast-forward refuses a diverged tip itself, in git's words, and nothing merges.
+    #[tokio::test]
+    async fn a_holder_fast_forward_refuses_a_diverged_tip_under_pull_twohead_ours() {
+        use crate::git::ignored_guard::tests::{run, Fixture, Shape};
+        let f = Fixture::new(Shape::IgnoredFile, true).await;
+        f.remove_ignored();
+        run(&f.repo, &["config", "pull.twohead", "ours"]).await;
+        let state = AppState::default();
+        let ff = HolderMerge::FastForward;
+        let err = update_in_holder(&state, &f.repo, "local", "incoming", &f.target, ff)
+            .await
+            .unwrap_err();
+        let line = crate::git::ops::FF_ONLY_REFUSAL_LINE;
+        expect_failed_naming(&err, &f.repo, "local", line);
+        assert_eq!(run(&f.repo, &["rev-parse", "HEAD"]).await, f.head);
+        assert_eq!(
+            run(&f.repo, &["log", "-1", "--format=%P"])
+                .await
+                .split(' ')
+                .count(),
+            1
+        );
+    }
+
+    /// A holder only BEHIND its base, with an ignored file the base tracks, is
+    /// refused under `subtree` (which overrides `--ff-only` and would overwrite it) and
+    /// in the app's words under the default strategy; with nothing in the way it advances.
+    #[tokio::test]
+    async fn a_behind_holder_keeps_an_ignored_file_the_fast_forward_would_replace() {
+        use crate::git::ignored_guard::tests::{run, Fixture, Shape};
+        let state = AppState::default();
+        for twohead in [Some("subtree"), None] {
+            let row = format!("{twohead:?}");
+            let f = Fixture::new(Shape::IgnoredFile, false).await;
+            if let Some(strategy) = twohead {
+                run(&f.repo, &["config", "pull.twohead", strategy]).await;
+            }
+            let ff = HolderMerge::FastForward;
+            let err = update_in_holder(&state, &f.repo, "local", "incoming", &f.target, ff)
+                .await
+                .expect_err(&row);
+            let message = expect_branch_held(&err, "failed", &f.repo, "local");
+            let named = [f.named.to_string()];
+            let expected = match twohead {
+                Some(_) => holder_subtree_refusal("local", "incoming", &f.repo),
+                None => holder_fast_forward_refusal("local", "incoming", &f.repo, &named),
+            };
+            assert_eq!(message, expected, "{row}");
+            f.assert_intact().await;
+        }
+        let f = Fixture::new(Shape::IgnoredFile, false).await;
+        f.remove_ignored();
+        let ff = HolderMerge::FastForward;
+        let outcome = update_in_holder(&state, &f.repo, "local", "incoming", &f.target, ff)
+            .await
+            .expect("nothing in the way");
+        assert_eq!(outcome.outcome, "fast-forward");
+        assert_eq!(run(&f.repo, &["rev-parse", "HEAD"]).await, f.target);
+        f.assert_landed().await;
+    }
+
+    /// Site 5: the holder's fast-forward under `pull.twohead=subtree`.
+    #[tokio::test]
+    async fn a_subtree_config_refuses_the_held_fast_forward() {
+        use crate::git::ops::subtree_shift_fixtures::{shift_repo, Shift};
+        let f = shift_repo(&[("pull.twohead", "subtree")], Shift::Pkg, false).await;
+        let incoming = f.rev("incoming").await;
+        let ff = HolderMerge::FastForward;
+        let state = AppState::default();
+        let result = update_in_holder(&state, &f.repo, "main", "incoming", &incoming, ff).await;
+        f.assert_intact("held fast-forward", &result).await;
+        let message = expect_branch_held(&result.unwrap_err(), "failed", &f.repo, "main");
+        assert_eq!(message, holder_subtree_refusal("main", "incoming", &f.repo));
+    }
+
+    /// Site 6: the holder's merge of a base its branch diverged from.
+    #[tokio::test]
+    async fn a_subtree_config_refuses_the_held_merge() {
+        use crate::git::ops::subtree_shift_fixtures::{shift_repo, Shift};
+        let mut f = shift_repo(&[("pull.twohead", "subtree")], Shift::Pkg, false).await;
+        f.diverge().await;
+        let incoming = f.rev("incoming").await;
+        let merge = HolderMerge::Merge { record: None };
+        let state = AppState::default();
+        let result = update_in_holder(&state, &f.repo, "main", "incoming", &incoming, merge).await;
+        f.assert_intact("held merge", &result).await;
+        let message = expect_branch_held(&result.unwrap_err(), "failed", &f.repo, "main");
+        let expected = holder_subtree_merge_refusal("main", "incoming", &f.repo);
+        assert_eq!(message, expected);
+    }
+
+    #[test]
+    fn the_holder_subtree_refusal_is_the_ruled_text() {
+        assert_eq!(
+            holder_subtree_refusal("feat", "main", "/wt"),
+            "Couldn't fast-forward feat to main in the checkout at /wt. Your Git settings choose a subtree merge here (pull.twohead, or this branch's merge options), and the check for ignored files can't follow where a subtree merge writes. feat is unchanged."
+        );
+    }
+
+    #[test]
+    fn the_holder_subtree_merge_refusal_is_the_ruled_text() {
+        assert_eq!(
+            holder_subtree_merge_refusal("feat", "main", "/wt"),
+            "Couldn't merge main into feat in the checkout at /wt. Your Git settings choose a subtree merge here (pull.twohead, or this branch's merge options), and the check for ignored files can't follow where a subtree merge writes. feat is unchanged."
+        );
     }
 
     #[tokio::test]

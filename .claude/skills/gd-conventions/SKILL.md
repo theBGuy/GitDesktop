@@ -2624,10 +2624,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   frontend's dirty-tree and conflict markers. It may step aside where git
   refuses on its own (unmerged entries, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, an
   unresolvable target or missing upstream, a non-fast-forward `--ff-only` pull,
-  unrelated histories). Exempt: a `merge` argv whose own literal carries
-  `--ff-only --no-overwrite-ignore` (git refuses natively) and fresh throwaway
-  checkouts. A caller of an argv builder runs the guard itself (guard:
-  check-rust-invariants check H, per function).
+  unrelated histories). A `merge --ff-only` checks too: a never-fast-forward
+  strategy turns it into a merge. Every guarded merge, like every rebase-mode
+  pull, refuses outright under a configured subtree strategy or option, since
+  the check cannot follow where a subtree merge writes. Exempt: fresh
+  throwaway checkouts. A caller of an argv builder runs the guard itself
+  (guard: check-rust-invariants check H, per function).
 - Test-side update-marker holders under the process-wide root override use
   branch names no other test uses (guard: check-rust-invariants check I for
   `UpdateMarker::create_for` calls in test modules, following one level of

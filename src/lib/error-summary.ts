@@ -1,5 +1,9 @@
 import { FORGE_KIND_HOSTS, rateLimitSummary } from "@/lib/forge-backoff";
-import type { DroppedCommit, PullWouldDrop } from "@/lib/git/api";
+import type {
+  DroppedCommit,
+  PullWouldDrop,
+  PullWouldReplay,
+} from "@/lib/git/api";
 import { PR_ARCHIVED_READONLY_MESSAGE } from "@/lib/git/types/prs";
 import { type AppError, errorMessage, isAppError } from "@/lib/tauri/invoke";
 
@@ -15,6 +19,8 @@ export interface ErrorPresentation {
   fullText: string;
   /** Whether the error is long enough to route the toast through Details. */
   long: boolean;
+  /** The next-step line a toast shows under the summary. */
+  hint?: string;
   /** The composed toast's View target, carried so Details can still offer it:
    *  the toast is dismissed the moment Details opens. Never set by `presentError`. */
   link?: { url: string; label: string };
@@ -25,6 +31,8 @@ const KIND_LABELS: Record<AppError["kind"], string> = {
   git: "Git error",
   conflict: "Merge conflict",
   pullRebaseWouldDrop: "Pull blocked",
+  pullRebaseWouldReplay: "Pull blocked",
+  unrelatedHistories: "No shared history",
   busy: "Operation in progress",
   branchHeld: "Branch in use",
   pushUpstreamNameMismatch: "Push blocked",
@@ -997,8 +1005,9 @@ export function otherChangesSaved(e: unknown): boolean {
   return isAppError(e) && savedDisclosure(e.kind, e.message ?? "") !== null;
 }
 
-/** The `git` kind is the only one carrying a stderr blob distinct from its
- *  message; every other kind folds its detail into `message` itself. */
+/** The `git` kind's stderr blob, distinct from its message. `unrelatedHistories`
+ *  carries one too, read by its own arm; every other kind folds its detail into
+ *  `message` itself. */
 function gitStderr(e: AppError): string {
   return e.kind === "git" ? (e.stderr?.trim() ?? "") : "";
 }
@@ -1059,6 +1068,69 @@ export function isPullWouldDrop(e: unknown): e is PullWouldDrop {
     r.commits.length > 0 &&
     r.commits.every(isDroppedCommit)
   );
+}
+
+/** The `PullWouldReplay` string fields the replay flow consumes. */
+const PULL_WOULD_REPLAY_STRINGS = [
+  "message",
+  "branch",
+  "upstream",
+  "branchTip",
+  "newTip",
+] as const satisfies readonly (keyof PullWouldReplay)[];
+
+/**
+ * Whether a thrown value is the rebase-pull refusal for an upstream that shares
+ * no history with the branch, narrowed to the payload its confirm reads. The
+ * SHAs go back to git, and the confirm promises "all N" commits, so a payload
+ * without an integer count of at least one reads as `false` and keeps the
+ * ordinary error presentation.
+ */
+export function isPullWouldReplay(e: unknown): e is PullWouldReplay {
+  if (typeof e !== "object" || e === null) return false;
+  const r = e as Record<string, unknown>;
+  if (r.kind !== "pullRebaseWouldReplay") return false;
+  if (!PULL_WOULD_REPLAY_STRINGS.every((k) => typeof r[k] === "string"))
+    return false;
+  if (typeof r.remoteUrl !== "string" && r.remoteUrl !== null) return false;
+  if (typeof r.shallow !== "boolean") return false;
+  return (
+    typeof r.count === "number" && Number.isInteger(r.count) && r.count >= 1
+  );
+}
+
+/** The title for two histories with no commit in common. Rust's
+ *  `UnrelatedHistories` spells the same sentence as its message's first line. */
+export const noSharedHistoryTitle = (a: string, b: string) =>
+  `${a} and ${b} share no history`;
+
+/** The one spelling of the confirm label for a replay onto a history with no
+ *  shared commit, read by the rebase pull's confirm and the picker's Rebase. */
+export const replayCommitsLabel = (count: number) =>
+  count === 1 ? "Replay 1 commit" : `Replay ${count} commits`;
+
+/** The next step in a shallow clone, whose missing history can hold the shared
+ *  commit. */
+export const SHALLOW_HISTORY_HINT =
+  "This is a shallow clone, which can hide shared history. Run git fetch --unshallow in a terminal, then try again.";
+
+const JOIN_HISTORIES_HINT =
+  "To join two histories on purpose, merge in a terminal with --allow-unrelated-histories.";
+
+/** The one next step a no-shared-history refusal offers. Change remote URL…
+ *  edits `origin` only, so another remote is pointed at `git remote -v`, and a
+ *  local branch (no remote) gets the join alone. */
+export function noSharedHistoryHint(remote: unknown, shallow: unknown): string {
+  switch (true) {
+    case shallow === true:
+      return SHALLOW_HISTORY_HINT;
+    case remote === "origin":
+      return `Wrong repository? Use Repository → Change remote URL… ${JOIN_HISTORIES_HINT}`;
+    case typeof remote === "string" && remote !== "":
+      return `Wrong repository? Check ${remote}'s URL with git remote -v. ${JOIN_HISTORIES_HINT}`;
+    default:
+      return JOIN_HISTORIES_HINT;
+  }
 }
 
 /** Marker the decided pull commands lead a moved-branch refusal with (Rust's
@@ -1185,12 +1257,33 @@ export function presentError(e: unknown): ErrorPresentation {
       const message = e.message ?? "";
       return { label, summary: rateLimited, fullText: message, long: true };
     }
-    // Keyed on the kind rather than on `isPullWouldDrop`, so a payload too
-    // malformed to open the decision dialog still gets the one human sentence
+    // Keyed on the kind rather than on the classifiers, so a payload too
+    // malformed to open the decision prompt still gets the one human sentence
     // Rust already wrote for it instead of falling through to raw git output.
-    if (e.kind === "pullRebaseWouldDrop") {
+    if (
+      e.kind === "pullRebaseWouldDrop" ||
+      e.kind === "pullRebaseWouldReplay"
+    ) {
       const message = e.message ?? "";
       return { label, summary: message, fullText: message, long: false };
+    }
+    // Details opens with the next step, since opening it dismisses the toast
+    // that showed it; git's own refusal follows.
+    if (e.kind === "unrelatedHistories") {
+      const message = e.message ?? "";
+      const hint = noSharedHistoryHint(e.remote, e.shallow);
+      const stderr = typeof e.stderr === "string" ? e.stderr.trim() : "";
+      const summary =
+        typeof e.branch === "string" && typeof e.other === "string"
+          ? noSharedHistoryTitle(e.branch, e.other)
+          : firstMeaningfulLine(message);
+      return {
+        label,
+        summary,
+        hint,
+        fullText: stderr ? `${hint}\n\n${stderr}` : hint,
+        long: true,
+      };
     }
 
     // Its first line is the app's own sentence; git's merge output may follow it
