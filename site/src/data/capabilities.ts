@@ -673,7 +673,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Tasks — register a repo script or write one inline and run it in an interactive terminal, kept to one repository or available in all; a run keeps going across tab and repository switches, one per folder (a worktree is its own), listed in the Activity dock with Stop and a click to its Tasks tab, a run that finished unseen kept there until you see or dismiss it and counted by a check on the bell, and a prompt before quitting from the app or updating",
+      "Tasks — register a repo script or write one inline and run it in an interactive terminal, kept to one repository or available in all; a run keeps going across tab and repository switches, one per folder (a worktree is its own), listed in the Activity bell's In progress list with Stop and a click to its Tasks tab, a run that finished unseen kept there until you see or dismiss it and counted by a check on the bell, and a prompt before quitting from the app or updating",
     highlight: true,
   },
   { group: "Repository & workspace", label: "Manage tracked & ignored files" },

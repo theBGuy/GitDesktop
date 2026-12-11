@@ -1443,14 +1443,15 @@ review via its subscription login. The full list is under
   them stay in view until even a small box no longer fits, while **Expand
   editor** (`Ctrl`/`⌘`+`Shift`+`E`) grows such a dialog to nearly the
   window's full height for a long write-up. Many dialogs and comment boxes
-  ask before a close discards text you've written (creating an issue, pull
-  request, discussion, release, project draft, status update, task or slash
-  command, or editing an issue's or pull request's title and description, a
-  project draft item, a status update, a release, a task or a slash command;
-  a review summary, or a commit message edited for a merge or squash; a diff
-  line comment, a review or discussion reply, a comment edit, a pull request
-  task, a Jira worklog edit, a trim of a previous AI review), and **Keep
-  editing** returns to the draft with everything in place.
+  ask before a close discards text you've written (creating an issue, local
+  issue, Jira issue, pull request, local pull request, discussion, release,
+  project draft, status update, task or slash command, or editing an issue's
+  or pull request's title and description, a project draft item, a status
+  update, a release, a task or a slash command; a review summary, or a
+  commit message edited for a merge or squash; a diff line comment, a
+  review or discussion reply, a comment edit, a pull request task, a Jira
+  worklog edit, a trim of a previous AI review), and **Keep editing**
+  returns to the draft with everything in place.
 - **Mention & reference autocomplete**: on GitHub and GitLab repos, type
   `@` in a comment box, reply, edit, diff line comment, release notes, or a
   local PR or issue's description and comments to pick a person and `#` to
