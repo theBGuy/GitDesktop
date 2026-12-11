@@ -1,3 +1,3 @@
-- Publishing a branch tells you when it turns out to be the head of a pull
-  request from a fork, with a link to that pull request, even when the check
-  finishes after you pressed Publish.
+- On GitHub, publishing a branch that includes the commits of a pull request
+  from a fork tells you so, with a link to that pull request, even when the
+  check finishes after you pressed **Publish**.

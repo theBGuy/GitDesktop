@@ -1,3 +1,2 @@
-- A local pull request's timeline shows when it was closed, whether you closed
-  it in the app or through the MCP server, or it closed because its branch was
-  deleted.
+- A local pull request closed through the MCP server, or closed because its
+  branch was deleted, now shows when it closed in its timeline.

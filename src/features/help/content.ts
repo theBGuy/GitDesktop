@@ -529,7 +529,7 @@ its repository's tab, adding that tab if it has none (a middle-click on the row 
 same); on a pull request from a repository you've added, **Open in main workspace** comes
 next and skips the worktree for that one open. The menu opens from the keyboard too, with
 {{key:shift+f10}} or the Menu key on the highlighted row. {{key:shift+enter}} opens the
-main workspace directly, Shift-click from the pointer.
+main workspace directly, {{key:shift}}-click from the pointer.
 
 ## Keeping it current
 
@@ -1403,8 +1403,9 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   name one, since git's own
   push settings decide where it lands. The row also shows **Preparing to push** while the
   sync bar checks where to publish the branch, and **Pushing from another worktree** while
-  another worktree of the repository pushes it, and holds its push items with the reason
-  until that finishes.
+  another worktree of the repository pushes it; until that finishes, the row's push,
+  update, reset, rename, archive, **Keep local** and delete items wait and name the
+  reason.
   {{kbd:push-to-origin}} is the keyboard shortcut for pushing to **origin** specifically:
   with the **branches** list open it targets the **highlighted** branch, otherwise the
   **current** one, and pushes or publishes it to origin. A branch that tracks a different
@@ -1988,6 +1989,10 @@ excludes the PR author, whom GitHub won't let you request), flip a PR between
 **Convert to draft** pair, also reachable from the command palette),
 **merge** (merge commit, squash, or rebase, with optional branch deletion and a commit
 message you can edit first; see *Merge commit message* below), and **close**.
+A pull request opened from outside the list (from a notification, **My work**, a board
+card or a link) switches the list to the **Open**, **Merged** or **Closed** tab that
+lists it and scrolls to its row when the list shows it. Within a repository,
+{{kbd:go-back}} and {{kbd:go-forward}} leave the list on the tab it had.
 The **Assignees** and **Reviewers** pickers filter as you type and list the people
 already selected first; a list that stops at its first 1,000 people says so.
 Closing asks first: everyone watching is notified, and reopening puts the pull request
@@ -4023,9 +4028,10 @@ likely **root cause**, a concrete **fix**, and — at the end — a ready-to-pas
 prompt** you can hand to a coding agent to implement the fix. Copy just that prompt with
 **Copy fix prompt**.
 
-{{/ai}}A small **CI badge** in the header tracks the current branch's latest run; click it
-to jump to that run. You can also get an OS **notification** when a run finishes:
-successes and failures, only the failures, or only the successes
+{{/ai}}A small **CI badge** in the header tracks the latest run of the current branch
+while that branch is on a remote; click it to jump to that run. You can also get an OS
+**notification** when a run finishes: successes and failures, only the failures,
+or only the successes
 (**Settings → Notifications**).`,
   },
   {
@@ -4250,8 +4256,9 @@ The **Insights** tab ({{kbd:tab-insights}}, in the More ▾ menu) is a dashboard
 repository analytics, mixing local Git history with hosted data (GitHub, GitLab, or
 Bitbucket).
 
-- **Repository statistics** — commits, contributors, branch and tag counts, sizes, and a
-  language-makeup bar.
+- **Repository statistics** — commits, contributors, branch and tag counts, and sizes,
+  plus a **Code makeup** breakdown: a language bar over a table of the top languages'
+  share, lines and files, with the rest under **Other**.
 - **Commit activity** — commits per week, and a **code-frequency** chart of additions and
   deletions over time.
 - **Top contributors** and a **punch card** heatmap of commits by day and hour.

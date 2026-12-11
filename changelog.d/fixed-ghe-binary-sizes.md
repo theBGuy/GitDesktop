@@ -1,2 +1,2 @@
-- Binary files in GitHub Enterprise pull requests show their size change once
-  `gh auth login` has signed you in to that host.
+- In GitHub Enterprise pull requests, binary files your clone doesn't have show
+  their size change too, once `gh auth login` has signed you in to that host.
