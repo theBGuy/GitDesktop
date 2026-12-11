@@ -269,6 +269,26 @@ function deferDetails() {
   };
 }
 
+/** Every details read waits until the test answers its index (reads counted
+ *  from 0 after this runs). */
+function deferEachDetails() {
+  const answers: ((d: IssueDetails) => void)[] = [];
+  vi.mocked(forgeIssueView).mockImplementation(
+    () =>
+      new Promise<IssueDetails>((resolve) => {
+        answers.push(resolve);
+      }),
+  );
+  return {
+    answer: (i: number, state: string) =>
+      act(async () => {
+        const answer = answers[i];
+        if (!answer) throw new Error(`details read ${i} is not waiting`);
+        answer({ number: 7, state } as IssueDetails);
+      }),
+  };
+}
+
 function answerDetails(state: string) {
   vi.mocked(forgeIssueView).mockImplementation(
     async (_repo, number) => ({ number, state }) as IssueDetails,
@@ -382,7 +402,7 @@ describe("an issue opened from outside the list", () => {
   });
 
   // " 7" is an id the detail view still reads as issue 7.
-  it.each(["abc", "0", "-3", "7.5", " 7", "9".repeat(400)])(
+  it.each(["abc", "0", "07", "-3", "7.5", " 7", "9".repeat(400)])(
     "reads nothing for the id %s and retires the align",
     async (id) => {
       renderPanel();
@@ -447,6 +467,25 @@ describe("an issue opened from outside the list", () => {
       await screen.findByText("Issue 1");
       await ticks();
       expect(st().listScroll.issues).toBe(0);
+    } finally {
+      __resetListScrollForTests();
+    }
+  });
+
+  it("an id the align cannot read never owns the list's first position", async () => {
+    __resetListScrollForTests();
+    useUiStore.setState({
+      repoVisit: 1,
+      listScroll: { issues: 300 },
+      selectedIssue: { kind: "remote", id: "07" },
+      pendingIssueAlign: true,
+    });
+    try {
+      renderPanel();
+      await screen.findByText("Issue 1");
+      await ticks();
+      expect(armed()).toBe(false);
+      expect(st().listScroll.issues).toBe(300);
     } finally {
       __resetListScrollForTests();
     }
@@ -649,13 +688,7 @@ describe("an issue opened from outside the list", () => {
     await act(async () => {
       await client.refetchQueries({ queryKey: closedKey });
     });
-    if (!stay)
-      await user.click(
-        within(screen.getByRole("group", { name: "Issue state" })).getByRole(
-          "button",
-          { name: "Open" },
-        ),
-      );
+    if (!stay) await pick(user, "Open");
     await ticks();
     const entries = client.getQueryCache().findAll({ queryKey: closedKey });
     expect(entries).toHaveLength(1);
@@ -767,6 +800,13 @@ describe("an issue opened from outside the list", () => {
     // The Open read was in flight at the settle; its answer lists #7 as open.
     await reads.answer("open", 0, [row(7, "OPEN")]);
     await ticks();
+    expect(
+      client
+        .getQueriesData<IssuePage>({
+          queryKey: [...repoKeys.issueList(REPO), "origin", "open"],
+        })
+        .map(([, page]) => page?.rows.map((r) => [r.number, r.state])),
+    ).toEqual([[[7, "OPEN"]]]);
     expect(openPageInvalidated(client)).toEqual([true]);
     const before = openListCalls();
     await pick(user, "Open");
@@ -828,6 +868,7 @@ describe("an issue opened from outside the list", () => {
     await ticks();
     await closed.answer(1, [row(1, "CLOSED")]);
     await ticks();
+    expect(closedListCalls()).toBe(2);
     // A row that lands on a later read is no longer owed a scroll.
     vi.mocked(forgeIssueListPage).mockImplementation(async (_r, state) => ({
       rows: state === "closed" ? [row(1, "CLOSED"), row(7, "CLOSED")] : [],
@@ -1064,5 +1105,124 @@ describe("an issue opened from outside the list", () => {
     await screen.findByText("Issue 7");
     await ticks();
     expect(scrolled).not.toContain("remote:7");
+  });
+});
+
+describe("an open settles only on a details read started after it", () => {
+  const SEVEN = { kind: "remote", id: "7" } as const;
+  const key = issueDetailsOptions(REPO, 7, "origin").queryKey;
+
+  it("a read in flight at the open never settles it; the open reads once more", async () => {
+    const details = deferEachDetails();
+    st().setIssueListState(REPO, "closed");
+    const client = renderPanel();
+    await screen.findByText("Issue 1");
+    // The hover card's shape: an imperative read with no observer.
+    void client.fetchQuery(issueDetailsOptions(REPO, 7, "origin"));
+    await ticks();
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await ticks();
+    expect(forgeIssueView).toHaveBeenCalledTimes(1);
+    await details.answer(0, "OPEN");
+    await ticks();
+    expect(armed()).toBe(true);
+    expect(st().listFilters.issueState).toBe("closed");
+    expect(forgeIssueView).toHaveBeenCalledTimes(2);
+    await details.answer(1, "CLOSED");
+    await waitFor(() => expect(armed()).toBe(false));
+    expect(st().listFilters.issueState).toBe("closed");
+  });
+
+  it("an app write over a cancelled read never settles it", async () => {
+    const details = deferEachDetails();
+    st().setIssueListState(REPO, "closed");
+    const client = renderPanel((c) =>
+      c.setQueryData(key, {
+        number: 7,
+        state: "OPEN",
+        title: "Before",
+      } as IssueDetails),
+    );
+    await screen.findByText("Issue 1");
+    // Seeded data is fresh by the factory's window, so the read is forced.
+    client
+      .fetchQuery({ ...issueDetailsOptions(REPO, 7, "origin"), staleTime: 0 })
+      .catch(() => undefined);
+    await ticks();
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await ticks();
+    expect(forgeIssueView).toHaveBeenCalledTimes(1);
+    // The Edit save's shape: cancel with revert, then patch the title.
+    await act(async () => {
+      await client.cancelQueries({ queryKey: key, exact: true });
+      client.setQueryData(key, {
+        number: 7,
+        state: "OPEN",
+        title: "Edited",
+      } as IssueDetails);
+    });
+    await ticks();
+    expect(armed()).toBe(true);
+    expect(st().listFilters.issueState).toBe("closed");
+    expect(forgeIssueView).toHaveBeenCalledTimes(2);
+    await details.answer(1, "CLOSED");
+    await waitFor(() => expect(armed()).toBe(false));
+    expect(st().listFilters.issueState).toBe("closed");
+  });
+
+  it("a gate flicker during the open's read keeps the align on that read", async () => {
+    const details = deferEachDetails();
+    renderPanel();
+    await screen.findByText("Issue 1");
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await ticks();
+    expect(forgeIssueView).toHaveBeenCalledTimes(1);
+    // The tab term closes the gate and leaves the align pending.
+    act(() => useUiStore.setState({ repoTab: "pulls" }));
+    await ticks();
+    expect(armed()).toBe(true);
+    act(() => useUiStore.setState({ repoTab: "issues" }));
+    await ticks();
+    await details.answer(0, "CLOSED");
+    await waitFor(() => expect(armed()).toBe(false));
+    expect(st().listFilters.issueState).toBe("closed");
+    await ticks();
+    expect(forgeIssueView).toHaveBeenCalledTimes(1);
+  });
+
+  it("an open with no earlier read settles with exactly one request", async () => {
+    answerDetails("CLOSED");
+    renderPanel();
+    await screen.findByText("Issue 1");
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(armed()).toBe(false));
+    expect(st().listFilters.issueState).toBe("closed");
+    await ticks();
+    expect(forgeIssueView).toHaveBeenCalledTimes(1);
+  });
+
+  it("a second open of a settled issue waits for a read of its own", async () => {
+    answerDetails("OPEN");
+    const client = renderPanel();
+    await screen.findByText("Issue 1");
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await waitFor(() => expect(armed()).toBe(false));
+    await ticks();
+    expect(forgeIssueView).toHaveBeenCalledTimes(1);
+    // Dated ahead of the clock, so the second open's observer reads nothing.
+    act(() => {
+      client.setQueryData(key, { number: 7, state: "OPEN" } as IssueDetails, {
+        updatedAt: Date.now() + 60_000,
+      });
+    });
+    const details = deferEachDetails();
+    act(() => st().selectIssueWithAlign(SEVEN));
+    await ticks();
+    expect(armed()).toBe(true);
+    expect(forgeIssueView).toHaveBeenCalledTimes(2);
+    await details.answer(0, "OPEN");
+    await waitFor(() => expect(armed()).toBe(false));
+    await ticks();
+    expect(forgeIssueView).toHaveBeenCalledTimes(2);
   });
 });

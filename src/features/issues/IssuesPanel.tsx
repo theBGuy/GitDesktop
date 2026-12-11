@@ -353,6 +353,7 @@ export function IssuesPanel({
     repoPath,
     lens,
     pending: pendingIssueAlign,
+    selected: selectedIssue,
   });
   // The user's own pick: bump FIRST, as the Pulls panel does, so a settling
   // continuation can't re-arm the align against the tab just chosen;

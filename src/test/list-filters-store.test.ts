@@ -14,6 +14,7 @@ const A = "C:/repos/alpha";
 const B = "C:/repos/beta";
 const st = () => useUiStore.getState();
 const pr = (n: number) => ({ kind: "remote" as const, id: String(n) });
+const issue = (n: number) => ({ kind: "remote" as const, id: String(n) });
 
 let sets: ReturnType<typeof vi.fn<() => void>>;
 let unsubscribe: () => void;
@@ -168,9 +169,9 @@ describe("setListFilter and patchListFilters", () => {
       { tab: "open", revealArchived: false },
     );
     st().setIssueListState(A, "closed");
-    useUiStore.setState({ selectedIssue: pr(2), pendingIssueAlign: true });
+    useUiStore.setState({ selectedIssue: issue(2), pendingIssueAlign: true });
     expect(
-      st().settleIssueAlign({ repoPath: A, issue: pr(2) }, { tab: "open" }),
+      st().settleIssueAlign({ repoPath: A, issue: issue(2) }, { tab: "open" }),
     ).toEqual({ acted: true, moved: true });
     expect(st().interactionEpoch).toBe(epoch);
   });

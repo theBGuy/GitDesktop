@@ -1,15 +1,18 @@
 import {
   type DefaultError,
+  hashKey,
   type QueryClient,
   type QueryKey,
   type UseQueryOptions,
-  type UseQueryResult,
   useQuery,
+  useQueryClient,
 } from "@tanstack/react-query";
 import {
   type Dispatch,
   type RefObject,
   type SetStateAction,
+  useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useState,
 } from "react";
@@ -28,14 +31,21 @@ export function openAlignNumber(id: string): number | null {
   return Number.isSafeInteger(n) ? n : null;
 }
 
+let alignArms = 0;
+/** Mints an arm id no mount has used: a caller keys its per-arm read on it (the
+ *  pull request list's merge-state probe), so a remounted list never reuses an
+ *  earlier mount's entry. */
+const nextAlignArm = () => ++alignArms;
+
 /**
  * Marks what `filters` match stale. By default their next answer comes from a
  * request started after this call: reads in flight are cancelled, then whatever
  * the cancel reverted (which erases the mark) or no read has answered since is
- * invalidated again, joining a read started meanwhile. With `"none"` only
- * inactive reads are cancelled and nothing is refetched, so no read an
- * observer waits on is cut short; a read in flight at the call is left to
- * answer, and its entry is marked stale again once it does.
+ * invalidated again, joining a read started meanwhile. With `"none"` nothing
+ * is refetched and only inactive reads are cancelled: a query with no enabled
+ * observer, so a read only disabled observers watch is cut short too. A read
+ * an enabled observer holds is left to answer, and its entry is marked stale
+ * again once it does.
  */
 export function rereadAfterAlign(
   queryClient: QueryClient,
@@ -94,11 +104,15 @@ export function rereadAfterAlign(
 
 /**
  * The details read that tells a list which state tab lists an item opened from
- * outside it. `number` is the item's id while every gate term holds, else null;
- * `answered` holds while that number's read is a success at rest: no
- * placeholder, no fetch in flight, not paused. A read already in flight when
- * the gate opens is joined, so a caller that needs an answer read after the
- * arm checks that itself.
+ * outside it. `number` is the item's id while every gate term holds, else null.
+ * One arm spans one open (the pending align on a selection, per visit and
+ * lens), and a closed gate keeps it. `answered` holds while that number's read
+ * is a success at rest (no placeholder, no fetch in flight, not paused) and a
+ * read started after the arm has fetched; the read in flight at the arm and an
+ * app cache write never count as that fetch. It says nothing of where the data
+ * at rest came from: a later app cache write can change the `state` reported
+ * while `answered` stays true. The arm reads the details again each time it
+ * comes to rest with no answer of its own.
  */
 export function useOpenAlignRead<
   TData extends { state: string },
@@ -118,9 +132,14 @@ export function useOpenAlignRead<
   ) => UseQueryOptions<TData, DefaultError, TData, TKey>;
 }): {
   number: number | null;
+  /** A success at rest for `number`, once a read started after the arm has
+   *  fetched; a later cache write can still move `state`. */
   answered: boolean;
   state: string | undefined;
-  refetch: UseQueryResult<TData, DefaultError>["refetch"];
+  /** One id per open (the pending align on a selection, per visit and lens),
+   *  kept while the gate is closed and new when the align is armed again;
+   *  never reused within a page load. */
+  arm: number;
 } {
   // Every term gates the read, so no doomed or wrong read is issued: the tab
   // term is a backstop (a hidden panel holds no observer), a provisional lens
@@ -148,19 +167,86 @@ export function useOpenAlignRead<
     ]),
     staleTime: 0,
   });
+  // The arm is keyed on the open, not the gate: a background refetch unsettles
+  // the lens and closes the gate, and that must not discard the arm's own read.
+  // It notes the details read in flight for its number when it started (a hover
+  // prefetch, the detail view's own read), whose answer predates the arm
+  // whenever it lands. Its promise names it: query-core starts a new one for
+  // every read and keeps it through a pause or a joined call. The arm is minted
+  // inside a function React calls, since the compiler may cache a zero-input
+  // call made in render.
+  const client = useQueryClient();
+  const visitKey = useRepoVisitKey(input.repoPath);
+  const armNumber = input.pending ? selectedNumber : null;
+  const armKey =
+    armNumber === null ? "" : `${visitKey}\n${input.lens}\n${armNumber}`;
+  // While the gate is open `number` equals `armNumber`, so the subscription
+  // below matches the observer's own entry.
+  const detailsKey = input.details(
+    input.repoPath,
+    armNumber ?? 0,
+    input.lens,
+  ).queryKey;
+  const detailsHash = hashKey(detailsKey);
+  const mintArm = () => {
+    const entry =
+      armNumber === null
+        ? undefined
+        : client.getQueryCache().find({ queryKey: detailsKey, exact: true });
+    return {
+      key: armKey,
+      n: nextAlignArm(),
+      preArmRead:
+        entry && entry.state.fetchStatus !== "idle" ? entry.promise : undefined,
+    };
+  };
+  const [arm, setArm] = useState(mintArm);
+  if (arm.key !== armKey) setArm(mintArm);
+  // The arm whose own read has answered: a fetched answer from any read but the
+  // one in flight at the arm, counted as it lands, never by a clock. An app
+  // cache write (`setQueryData`) is no forge answer read after the arm.
+  const [landed, setLanded] = useState(0);
+  useEffect(() => {
+    if (number === null) return;
+    const { n, preArmRead } = arm;
+    return client.getQueryCache().subscribe((event) => {
+      if (
+        event.type === "updated" &&
+        event.query.queryHash === detailsHash &&
+        event.action.type === "success" &&
+        !event.action.manual &&
+        event.query.promise !== preArmRead
+      )
+        setLanded(n);
+    });
+  }, [number, arm, client, detailsHash]);
   // Another number's retained data, or a cached state whose refetch is still
   // fetching or parked, never answers; a failure leaves the align armed.
-  const answered =
+  const atRest =
     number !== null &&
     details.isSuccess &&
     !details.isPlaceholderData &&
     !details.isFetching &&
     !details.isPaused;
+  // Called only while the details are idle, so any read it joins started after
+  // the arm; joining never cancels another view's read in flight.
+  const reread = useEffectEvent(() => {
+    void details.refetch({ cancelRefetch: false });
+  });
+  // An arm reads again each time it comes to rest with no answer of its own
+  // (for example its observer started no read, joined the read in flight at the
+  // arm, or a cancel reverted its read to earlier data), and when a cache write
+  // moves the state.
+  const owed =
+    atRest && landed !== arm.n ? `${arm.n}\n${details.data?.state}` : null;
+  useEffect(() => {
+    if (owed !== null) reread();
+  }, [owed]);
   return {
     number,
-    answered,
+    answered: atRest && landed === arm.n,
     state: details.data?.state,
-    refetch: details.refetch,
+    arm: arm.n,
   };
 }
 
@@ -191,6 +277,7 @@ export function useOwedAlignScroll(input: {
   repoPath: string;
   lens: RemoteLens;
   pending: boolean;
+  selected: { kind: string; id: string } | null;
 }): OwedAlignScroll {
   // Only `owe` owes a row, so plain clicks and arrow-key nav never gain a
   // scroll from it.
@@ -203,6 +290,14 @@ export function useOwedAlignScroll(input: {
   // re-read replaces never retires the scroll; strict, since a page written in
   // the settle's own millisecond can predate it.
   const [rereadAt, setRereadAt] = useState(0);
+  // A remote id the align cannot read is disarmed after the commit, which
+  // would already have spent the visit's stored offset.
+  const armed =
+    input.pending &&
+    !(
+      input.selected?.kind === "remote" &&
+      openAlignNumber(input.selected.id) === null
+    );
   return {
     row,
     owe: (key) => {
@@ -215,7 +310,7 @@ export function useOwedAlignScroll(input: {
     drop: () => setRow(null),
     // An align armed by the landing, or one this visit and lens still owes a
     // scroll to, owns the list's first position.
-    arrival: input.pending || (row !== null && owedScope === scope),
+    arrival: armed || (row !== null && owedScope === scope),
     owedScope,
     scope,
     setRow,

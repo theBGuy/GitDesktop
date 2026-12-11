@@ -1299,9 +1299,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   passes `arrival`: the pull request and issue aligns (their read gate, owed
   scroll, `arrival`, id test and settle re-read come from `useOpenAlignRead`,
   `useOwedAlignScroll`, `useOwedAlignReveal`, `openAlignNumber` and
-  `rereadAfterAlign` in `src/features/conversations/useOpenAlign.ts`; a list
-  that gains an align adopts them, never a copy of a panel's), and an explicit
-  commit open (`openCommit`, from Blame or History's own off-branch **Open
+  `rereadAfterAlign` in `src/features/conversations/useOpenAlign.ts`;
+  `useOpenAlignRead`'s `answered` already waits for a forge answer read
+  after the arm, so a list adds no check of its own; a list that gains an
+  align adopts them, never a copy of a panel's), and an explicit commit
+  open (`openCommit`, from Blame or History's own off-branch **Open
   commit**), which arms `pendingCommitReveal` for History's reveal to consume
   through `settleCommitReveal`. The reveal runs even for an unchanged selection,
   since a return restores it, and an armed one waits for the scroller to

@@ -80,6 +80,28 @@ function deferRead() {
   };
 }
 
+/** Every `forgeRead` call waits until the test answers or fails its index
+ *  (calls counted from 0 after this runs). */
+function deferReads() {
+  const calls: { answer: (d: Data) => void; fail: (e: unknown) => void }[] = [];
+  forgeRead.mockImplementation(
+    () =>
+      new Promise<Data>((answer, fail) => {
+        calls.push({ answer, fail });
+      }),
+  );
+  const at = (i: number) => {
+    const call = calls[i];
+    if (!call) throw new Error(`read ${i} is not waiting`);
+    return call;
+  };
+  return {
+    answer: (i: number, state: string) =>
+      act(async () => at(i).answer({ state })),
+    fail: (i: number) => act(async () => at(i).fail(new Error("offline"))),
+  };
+}
+
 type ReadInput = Omit<Parameters<typeof useOpenAlignRead>[0], "details"> & {
   details: typeof thingOptions;
 };
@@ -182,6 +204,8 @@ describe("useOpenAlignRead", () => {
     await read.answer("OPEN");
     await waitFor(() => expect(result.current.answered).toBe(true));
     expect(result.current.state).toBe("OPEN");
+    await ticks();
+    expect(forgeRead).toHaveBeenCalledTimes(1);
   });
 
   it("never answers from a read parked offline", async () => {
@@ -209,14 +233,14 @@ describe("useOpenAlignRead", () => {
 
   it("stays unanswered through a failed read, and a later read answers", async () => {
     const read = deferRead();
-    const { result } = renderRead();
+    const { result, client } = renderRead();
     await waitFor(() => expect(forgeRead).toHaveBeenCalledTimes(1));
     await read.fail();
     await ticks();
     expect(result.current.answered).toBe(false);
     forgeRead.mockResolvedValue({ state: "CLOSED" });
     await act(async () => {
-      await result.current.refetch();
+      await client.refetchQueries({ queryKey: thingKey(7) });
     });
     await waitFor(() => expect(result.current.answered).toBe(true));
     expect(result.current.state).toBe("CLOSED");
@@ -234,25 +258,275 @@ describe("useOpenAlignRead", () => {
   });
 
   it("the details factories key the lens at index 3", () => {
-    for (const key of [
-      prDetailsOptions(R, 7, "origin").queryKey,
-      issueDetailsOptions(R, 7, "origin").queryKey,
-    ]) {
-      expect(key[1]).toBe(R);
-      expect(key[3]).toBe("origin");
-      expect(key[4]).toBe(7);
+    for (const factory of [prDetailsOptions, issueDetailsOptions]) {
+      const keys = (["origin", "upstream"] as const).map((lens) => {
+        const key = factory(R, 7, lens).queryKey;
+        expect(key[1]).toBe(R);
+        expect(key[3]).toBe(lens);
+        expect(key[4]).toBe(7);
+        return key;
+      });
+      const [origin, upstream] = keys;
+      expect(origin).toHaveLength(upstream?.length ?? -1);
+      expect(origin?.filter((part, i) => part !== upstream?.[i])).toEqual([
+        "origin",
+      ]);
     }
   });
 
-  it("refetch reads the armed key again", async () => {
+  it("a read in flight at the arm never answers it, and the arm reads once more", async () => {
+    const reads = deferReads();
+    const { result, rerender, client } = renderRead({ pending: false });
+    // The hover card's shape: an imperative read with no observer.
+    void client.fetchQuery(thingOptions(R, 7, "origin"));
+    await ticks();
+    rerender(ARMED);
+    await ticks();
+    expect(forgeRead).toHaveBeenCalledTimes(1);
+    expect(result.current.answered).toBe(false);
+    await reads.answer(0, "OPEN");
+    await ticks();
+    expect(result.current.answered).toBe(false);
+    // Callers gate on `answered`; the cached state is still reported.
+    expect(result.current.state).toBe("OPEN");
+    expect(forgeRead).toHaveBeenCalledTimes(2);
+    expect(forgeRead).toHaveBeenLastCalledWith(R, 7, "origin");
+    await reads.answer(1, "CLOSED");
+    await waitFor(() => expect(result.current.answered).toBe(true));
+    expect(result.current.state).toBe("CLOSED");
+    await ticks();
+    expect(forgeRead).toHaveBeenCalledTimes(2);
+  });
+
+  it("an app cache write never answers the arm", async () => {
+    const reads = deferReads();
+    const { result, rerender, client } = renderRead({ pending: false }, (c) =>
+      c.setQueryData(thingKey(7), { state: "OPEN" }),
+    );
+    // Seeded data is fresh by the factory's window, so the read is forced.
+    client
+      .fetchQuery({ ...thingOptions(R, 7, "origin"), staleTime: 0 })
+      .catch(() => undefined);
+    await ticks();
+    rerender(ARMED);
+    await ticks();
+    expect(forgeRead).toHaveBeenCalledTimes(1);
+    // An optimistic write's shape: cancel with revert, then patch the entry.
+    await act(async () => {
+      await client.cancelQueries({ queryKey: thingKey(7), exact: true });
+      client.setQueryData(thingKey(7), { state: "OPEN" });
+    });
+    await ticks();
+    expect(result.current.answered).toBe(false);
+    expect(forgeRead).toHaveBeenCalledTimes(2);
+    await reads.answer(1, "CLOSED");
+    await waitFor(() => expect(result.current.answered).toBe(true));
+    expect(result.current.state).toBe("CLOSED");
+  });
+
+  it("a read started after the arm answers it with exactly one request", async () => {
+    const read = deferRead();
+    const { result } = renderRead();
+    await ticks();
+    expect(result.current.answered).toBe(false);
+    await read.answer("OPEN");
+    await waitFor(() => expect(result.current.answered).toBe(true));
+    await ticks();
+    expect(forgeRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("a new visit is a new arm that reads once more", async () => {
     forgeRead.mockResolvedValue({ state: "OPEN" });
     const { result } = renderRead();
     await waitFor(() => expect(result.current.answered).toBe(true));
-    await act(async () => {
-      await result.current.refetch({ cancelRefetch: false });
-    });
+    expect(forgeRead).toHaveBeenCalledTimes(1);
+    const reads = deferReads();
+    act(() => useUiStore.setState({ repoVisit: st().repoVisit + 1 }));
+    expect(result.current.answered).toBe(false);
+    await ticks();
     expect(forgeRead).toHaveBeenCalledTimes(2);
-    expect(forgeRead).toHaveBeenLastCalledWith(R, 7, "origin");
+    await reads.answer(0, "CLOSED");
+    await waitFor(() => expect(result.current.answered).toBe(true));
+    expect(result.current.state).toBe("CLOSED");
+    await ticks();
+    expect(forgeRead).toHaveBeenCalledTimes(2);
+  });
+
+  it("an align armed again is a new arm, even when its observer starts no read", async () => {
+    forgeRead.mockResolvedValue({ state: "OPEN" });
+    const { result, rerender, client } = renderRead();
+    await waitFor(() => expect(result.current.answered).toBe(true));
+    // Dated ahead of the clock, so the new arm's observer reads nothing.
+    act(() => {
+      client.setQueryData(
+        thingKey(7),
+        { state: "OPEN" },
+        { updatedAt: Date.now() + 60_000 },
+      );
+    });
+    rerender({ ...ARMED, pending: false });
+    await ticks();
+    const reads = deferReads();
+    rerender(ARMED);
+    expect(result.current.answered).toBe(false);
+    await ticks();
+    expect(forgeRead).toHaveBeenCalledTimes(2);
+    await reads.answer(0, "CLOSED");
+    await waitFor(() => expect(result.current.answered).toBe(true));
+    await ticks();
+    expect(forgeRead).toHaveBeenCalledTimes(2);
+  });
+
+  it("the arm id moves with the visit, lens, number and pending flag, and holds across gate flickers", async () => {
+    forgeRead.mockResolvedValue({ state: "OPEN" });
+    const { result, rerender } = renderRead();
+    const first = result.current.arm;
+    await waitFor(() => expect(result.current.answered).toBe(true));
+    rerender({ ...ARMED });
+    expect(result.current.arm).toBe(first);
+    for (const closed of [
+      { onTab: false },
+      { forgeReady: false },
+      { lensSettled: false },
+    ]) {
+      rerender({ ...ARMED, ...closed });
+      expect(result.current.number).toBeNull();
+      expect(result.current.arm).toBe(first);
+      rerender({ ...ARMED });
+      expect(result.current.arm).toBe(first);
+    }
+    rerender({ ...ARMED, lens: "upstream" });
+    const lensMoved = result.current.arm;
+    expect(lensMoved).not.toBe(first);
+    const eight = { kind: "remote", id: "8" } as const;
+    rerender({ ...ARMED, lens: "upstream", selected: eight });
+    const numberMoved = result.current.arm;
+    expect(numberMoved).not.toBe(lensMoved);
+    act(() => useUiStore.setState({ repoVisit: st().repoVisit + 1 }));
+    const visitMoved = result.current.arm;
+    expect(visitMoved).not.toBe(numberMoved);
+    rerender({ ...ARMED, lens: "upstream", selected: eight, pending: false });
+    const closed = result.current.arm;
+    expect(closed).not.toBe(visitMoved);
+    await ticks();
+    rerender({ ...ARMED, lens: "upstream", selected: eight, pending: false });
+    expect(result.current.arm).toBe(closed);
+  });
+
+  it.each<[string, Partial<ReadInput>, number]>([
+    ["the lens unsettles", { lensSettled: false }, 1],
+    ["the tab is hidden", { onTab: false }, 1],
+    ["the forge is not ready", { forgeReady: false }, 1],
+    ["the lens unsettles twice", { lensSettled: false }, 2],
+  ])(
+    "a gate flicker while %s keeps the arm, and its own read answers it",
+    async (_name, closed, flickers) => {
+      const read = deferRead();
+      const { result, rerender } = renderRead();
+      await ticks();
+      expect(forgeRead).toHaveBeenCalledTimes(1);
+      const arm = result.current.arm;
+      for (let i = 0; i < flickers; i++) {
+        rerender({ ...ARMED, ...closed });
+        await ticks();
+        expect(result.current.arm).toBe(arm);
+        expect(result.current.answered).toBe(false);
+        rerender(ARMED);
+        await ticks();
+        expect(result.current.arm).toBe(arm);
+      }
+      await read.answer("CLOSED");
+      await waitFor(() => expect(result.current.answered).toBe(true));
+      expect(result.current.state).toBe("CLOSED");
+      await ticks();
+      expect(forgeRead).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("an arm minted while the gate is closed notes the read in flight then", async () => {
+    const reads = deferReads();
+    const closed = { onTab: false };
+    const { result, rerender, client } = renderRead({
+      ...closed,
+      pending: false,
+    });
+    void client.fetchQuery(thingOptions(R, 7, "origin"));
+    await ticks();
+    // Armed behind the closed gate while that read is in flight.
+    rerender({ ...ARMED, ...closed });
+    await ticks();
+    rerender(ARMED);
+    await ticks();
+    expect(forgeRead).toHaveBeenCalledTimes(1);
+    await reads.answer(0, "OPEN");
+    await ticks();
+    expect(result.current.answered).toBe(false);
+    expect(forgeRead).toHaveBeenCalledTimes(2);
+    await reads.answer(1, "CLOSED");
+    await waitFor(() => expect(result.current.answered).toBe(true));
+    expect(result.current.state).toBe("CLOSED");
+  });
+
+  it("a read started behind the closed gate after the arm answers it with one request", async () => {
+    const reads = deferReads();
+    // Minted now, with no read in flight.
+    const { result, rerender, client } = renderRead({ onTab: false });
+    await ticks();
+    expect(forgeRead).not.toHaveBeenCalled();
+    void client.fetchQuery(thingOptions(R, 7, "origin"));
+    await ticks();
+    rerender(ARMED);
+    await ticks();
+    expect(forgeRead).toHaveBeenCalledTimes(1);
+    await reads.answer(0, "CLOSED");
+    await waitFor(() => expect(result.current.answered).toBe(true));
+    expect(result.current.state).toBe("CLOSED");
+    await ticks();
+    expect(forgeRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("an extra read parked offline never answers, and answers once back online", async () => {
+    forgeRead.mockResolvedValue({ state: "OPEN" });
+    const { result, client } = renderRead();
+    await waitFor(() => expect(result.current.answered).toBe(true));
+    onlineManager.setOnline(false);
+    try {
+      act(() => useUiStore.setState({ repoVisit: st().repoVisit + 1 }));
+      await ticks();
+      expect(result.current.answered).toBe(false);
+      expect(forgeRead).toHaveBeenCalledTimes(1);
+      // The extra read was issued and parked, not skipped.
+      const entry = client
+        .getQueryCache()
+        .find({ queryKey: thingKey(7), exact: true });
+      expect(entry?.state.fetchStatus).toBe("paused");
+      act(() => onlineManager.setOnline(true));
+      await waitFor(() => expect(result.current.answered).toBe(true));
+      await ticks();
+      expect(forgeRead).toHaveBeenCalledTimes(2);
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it("an extra read that fails leaves the arm unanswered, and a later read answers", async () => {
+    forgeRead.mockResolvedValue({ state: "OPEN" });
+    const { result, client } = renderRead();
+    await waitFor(() => expect(result.current.answered).toBe(true));
+    const reads = deferReads();
+    act(() => useUiStore.setState({ repoVisit: st().repoVisit + 1 }));
+    await ticks();
+    expect(forgeRead).toHaveBeenCalledTimes(2);
+    await reads.fail(0);
+    await ticks();
+    expect(result.current.answered).toBe(false);
+    expect(forgeRead).toHaveBeenCalledTimes(2);
+    forgeRead.mockResolvedValue({ state: "CLOSED" });
+    await act(async () => {
+      await client.refetchQueries({ queryKey: thingKey(7) });
+    });
+    await waitFor(() => expect(result.current.answered).toBe(true));
+    expect(result.current.state).toBe("CLOSED");
   });
 });
 
@@ -338,6 +612,28 @@ describe("rereadAfterAlign", () => {
       unsubscribe();
     }
   });
+
+  it('with "none" cancels an inactive read parked offline and keeps its stale mark', async () => {
+    const client = newClient();
+    client.setQueryData(thingKey(8), { state: "CACHED" });
+    onlineManager.setOnline(false);
+    try {
+      void client
+        .fetchQuery({ ...thingOptions(R, 8, "origin"), staleTime: 0 })
+        .catch(() => undefined);
+      await flush();
+      const parked = client.getQueryCache().find({ queryKey: thingKey(8) });
+      expect(parked?.state.fetchStatus).toBe("paused");
+      rereadAfterAlign(client, { queryKey: ["repo", R, "thing"] }, "none");
+      await flush();
+      expect(parked?.state.fetchStatus).toBe("idle");
+      expect(parked?.state.data).toEqual({ state: "CACHED" });
+      expect(parked?.state.isInvalidated).toBe(true);
+      expect(forgeRead).not.toHaveBeenCalled();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
 });
 
 /** Records each `[scope, arrival]` pair in a layout effect, as the list does:
@@ -365,6 +661,8 @@ type HarnessProps = {
   settled: boolean;
   lens?: RemoteLens;
   pending?: boolean;
+  /** The store's selection the align is armed for (`selected` is its row key). */
+  selection?: { kind: string; id: string } | null;
   /** When the list's settled page was written; it settles only past the stamp. */
   pageAt?: number;
   log: [string, boolean][];
@@ -378,11 +676,17 @@ function ScrollHarness({
   settled,
   lens = "origin",
   pending = false,
+  selection = null,
   pageAt = 0,
   log,
 }: HarnessProps) {
   const root = useRef<HTMLDivElement>(null);
-  const owed = useOwedAlignScroll({ repoPath: R, lens, pending });
+  const owed = useOwedAlignScroll({
+    repoPath: R,
+    lens,
+    pending,
+    selected: selection,
+  });
   useOwedAlignReveal(owed, {
     root,
     selectedRowKey: selected,
@@ -530,6 +834,22 @@ describe("useOwedAlignScroll and useOwedAlignReveal", () => {
     render(<ScrollHarness {...base(log, { pending: true })} />);
     expect(last(log)?.[1]).toBe(true);
   });
+
+  it.each<[string, { kind: string; id: string } | null, boolean]>([
+    ["remote 07", { kind: "remote", id: "07" }, false],
+    ["remote abc", { kind: "remote", id: "abc" }, false],
+    ["remote 7", { kind: "remote", id: "7" }, true],
+    ["local 07", { kind: "local", id: "07" }, true],
+    ["Jira PROJ-1", { kind: "jira", id: "PROJ-1" }, true],
+    ["no selection", null, true],
+  ])(
+    "an armed align over %s owns the first position only for a readable remote id or no remote id",
+    (_, selection, arrival) => {
+      const log: [string, boolean][] = [];
+      render(<ScrollHarness {...base(log, { pending: true, selection })} />);
+      expect(last(log)?.[1]).toBe(arrival);
+    },
+  );
 
   it("owe stamps the scope live at the call", () => {
     const log: [string, boolean][] = [];
