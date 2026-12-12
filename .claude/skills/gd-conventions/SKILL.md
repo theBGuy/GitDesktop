@@ -1162,6 +1162,12 @@ Wiring a NEW call site onto one of these surfaces means the governing idiom
 applies — cite it in the spec or record "none applies"; the canonical site is
 one grep away on the named symbol. Grows via Conventions-sync.
 
+- **Sidebar tabs** — `src/lib/sidebar-tabs.ts` is the one catalog of
+  repository sidebar tabs and the one slot rule: a new `RepoTab` joins its
+  Record and `SIDEBAR_TAB_ICON`
+  (`src/features/repository/sidebar-tab-icons.ts`), and the row, the collapsed rail, the More
+  menu, the Appearance pickers and the landing read `shownSidebarTabs`, never
+  a local list.
 - **Hotkey dispatch: who answers a key** — every route that is not a press on
   a visible control (the window listener, a palette pick, the macOS menu, the
   mouse side buttons) calls `dispatchShortcut`

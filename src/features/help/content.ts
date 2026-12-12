@@ -37,7 +37,7 @@ fundamentals — status, staging, branches, history, diffs, sync — plus the fu
 pull-request lifecycle, GitHub Actions, issues, discussions, releases, repository
 insights{{ai}}, and write-capable AI agent sessions{{/ai}}, all in one app.
 
-A few things worth knowing up front:
+A few things to know up front:
 
 - **Git is required.** GitDesktop drives your system \`git\`, so anything it does is
   standard Git you could do on the command line.
@@ -56,9 +56,10 @@ A few things worth knowing up front:
   API token** (created at id.atlassian.com, used with your Atlassian account email) —
   the token is stored in your OS keychain. Then browse & clone your repositories, and
   read and act on pull requests and Pipelines. (See **Bitbucket repositories** below.)
-- **Make it yours.** Pick a theme — **System**, **Light**, **Dark**, or a softer
-  **Slate** that's easier on the eyes — in **Settings → Appearance**, or cycle
-  themes from the command palette ({{kbd:command-palette}}).
+- **Make it yours.** Pick a theme (**System**, **Light**, **Dark**, or a softer
+  **Slate** that's easier on the eyes) in **Settings → Appearance**, or cycle
+  themes from the command palette ({{kbd:command-palette}}). Choose which three tabs
+  sit in the repository sidebar's row, and in what order, under **Sidebar tabs**.
 {{ai}}- **AI is optional.** Commit messages, PR descriptions, reviews, CI debugging, and
   agent sessions can use Anthropic, OpenAI, Google AI Studio, OpenRouter, Ollama
   (local or cloud), an OpenAI-compatible endpoint, or the Claude Code / Codex /
@@ -85,12 +86,15 @@ dialog is open.
 
 ## Finding your way around
 
-Once a repo is open you land on the **Changes** tab. The header's tab rail holds the
-three primary views — **Changes**, **History**, and **Pull Requests** — and a
-**More ▾** menu holds the rest: **Actions**, {{ai}}**Agent**, {{/ai}}**Code TODOs**,
+The sidebar's tab row holds three tabs you choose in **Settings → Appearance → Sidebar
+tabs** (**Changes**, **History**, and **Pull Requests** to start), and a **More ▾** menu
+holds the rest (to start, **Actions**, {{ai}}**Agent**, {{/ai}}**Code TODOs**,
 **Compare**, **Discussions**, **Findings**, **Insights**, **Issues**, **Projects**,
-**Tags**, and **Tasks**, each showing its shortcut when it has one. The More button shows
-the active secondary tab's name, so the rail always says where you are.
+**Tags**, and **Tasks**), each showing its shortcut when it has one. When the open tab
+isn't in the row, the More button shows its name, so the sidebar always says where you
+are. **Customize tabs…** at the bottom of the More menu goes straight to the setting.
+A repository opens on the first tab in the row, unless GitDesktop remembers where you
+left it; opening a pull request, issue, run or task still takes you to its own tab.
 
 The lists those tabs open (changes, commits, pull requests) fill the **sidebar** down
 the left. It narrows as you narrow the window, and collapses to a strip of tab icons:
@@ -182,7 +186,7 @@ too. A repository without a tab starts its lists at the top and on the default f
 each time it opens (**Open**, no searches or picks, archived local pull requests and
 issues hidden), apart from the **Mine** rows and the **Needs review** grouping each
 repository remembers (see *GitHub PRs*). Your tabs and their order are kept across
-restarts, and after a restart each tab opens on **Changes** in the checkout it last used,
+restarts, and after a restart each tab opens on the first tab in the sidebar's row, in the checkout it last used,
 its lists back at the top and on those starting filters. At launch nothing opens until you
 pick a tab.
 
@@ -1511,7 +1515,7 @@ orphaned changes, or dismiss the notice.
 
 ## Compare
 
-The **Compare** tab (in the **More ▾** menu, or {{kbd:tab-compare}}) lets you pick a base
+The **Compare** tab (in the **More ▾** menu by default, or {{kbd:tab-compare}}) lets you pick a base
 branch, local or on a remote, and see what the current branch adds: the commits ahead and
 behind, and the full three-dot diff a PR would show. The base-branch picker is searchable
 (type to filter) and lists your **Local** branches, then a **Remote** group with every
@@ -3055,7 +3059,7 @@ than your signed-in \`glab\` account.{{/ai}}`,
     label: "Issues",
     body: `# Issues
 
-The **Issues** tab ({{kbd:tab-issues}}, in the More ▾ menu) manages GitHub issues, GitLab
+The **Issues** tab ({{kbd:tab-issues}}, in the More ▾ menu by default) manages GitHub issues, GitLab
 issues, and private local issues. (The **GitLab issues** section below covers exactly which
 GitLab actions are available.)
 
@@ -3281,7 +3285,7 @@ that issue (see *Agent sessions*).{{/ai}}`,
     label: "Project boards",
     body: `# Project boards
 
-The **Projects** tab (in the More ▾ menu; palette-only by default — bind a key in Settings)
+The **Projects** tab (in the More ▾ menu by default; palette-only by default — bind a key in Settings)
 shows a **GitHub Project** as a board, so you can see where a whole piece of work stands
 without leaving the app, and move a card along its columns without switching to the browser.
 
@@ -3881,7 +3885,7 @@ and posting, editing or deleting a status update) needs the full
     label: "Discussions",
     body: `# Discussions
 
-The **Discussions** tab ({{kbd:tab-discussions}}, in the More ▾ menu) browses and takes
+The **Discussions** tab ({{kbd:tab-discussions}}, in the More ▾ menu by default) browses and takes
 part in GitHub Discussions for the repo. (Discussions must be enabled on the repo.)
 
 - Read **threaded conversations** — top-level comments with nested replies — and post,
@@ -3919,7 +3923,7 @@ part in GitHub Discussions for the repo. (Discussions must be enabled on the rep
     label: "Releases & tags",
     body: `# Releases & tags
 
-The **Tags** tab ({{kbd:tab-tags}}, in the More ▾ menu) manages your repository's tags and
+The **Tags** tab ({{kbd:tab-tags}}, in the More ▾ menu by default) manages your repository's tags and
 releases — GitHub and **GitLab** releases both (the GitLab section below covers the
 provider differences).
 
@@ -3955,7 +3959,7 @@ don't appear.`,
     label: "GitHub Actions",
     body: `# GitHub Actions
 
-The **Actions** tab ({{kbd:tab-actions}}, in the More ▾ menu) is a cockpit for your GitHub
+The **Actions** tab ({{kbd:tab-actions}}, in the More ▾ menu by default) is a cockpit for your GitHub
 Actions workflow runs (needs \`gh\` + a GitHub remote). **GitLab** and **Bitbucket**
 pipelines show here too (see below).
 
@@ -4047,7 +4051,7 @@ or only the successes
     label: "Findings",
     body: `# Findings
 
-The **Findings** tab (in the More ▾ menu; palette-only by default — bind a key in
+The **Findings** tab (in the More ▾ menu by default; palette-only by default — bind a key in
 **Settings → Keyboard**) collects what your repository's security scanning has turned up, so you
 can read it without opening the browser. It covers **GitHub**, **GitLab**, and
 **Bitbucket** repositories, each read the way that host publishes results.
@@ -4260,7 +4264,7 @@ missing scopes — update it in **Settings → Accounts**.`,
     label: "Insights",
     body: `# Insights
 
-The **Insights** tab ({{kbd:tab-insights}}, in the More ▾ menu) is a dashboard of
+The **Insights** tab ({{kbd:tab-insights}}, in the More ▾ menu by default) is a dashboard of
 repository analytics, mixing local Git history with hosted data (GitHub, GitLab, or
 Bitbucket).
 
@@ -4310,7 +4314,7 @@ nothing loaded says it will load once you're back online.`,
     label: "Code TODOs",
     body: `# Code TODOs
 
-The **Code TODOs** tab (in the More ▾ menu; palette-only by default — bind a key in
+The **Code TODOs** tab (in the More ▾ menu by default; palette-only by default — bind a key in
 Settings) scans your working tree for the TODO-style markers left in your code comments
 and gathers them in one place.
 
@@ -4899,7 +4903,7 @@ the small programs Git runs at points like *before commit* or *before push*. Whe
 
 Save your own scripts — a release or build flow, say — and run them from inside
 GitDesktop, without dropping to a terminal. Open the **Tasks** tab from the **More ▾**
-tab menu, or from the command palette ({{kbd:command-palette}}).
+tab menu (its place by default), or from the command palette ({{kbd:command-palette}}).
 
 - **Turn it on first.** Running scripts is off until you enable it — the Tasks tab has an
   **Enable task running** button. Your saved tasks live in GitDesktop's own data on this
@@ -5121,7 +5125,12 @@ Sections:
   project boards, tables and roadmaps), {{key:mod}}+scroll scrolls the list
   instead, so you can keep adding to a selection. While *Zoom in* keeps its default
   shortcut, the plus key ({{key:mod++}}, numpad included) zooms in too, unless you
-  bind that key to another action.
+  bind that key to another action. **Sidebar tabs** picks the three tabs in the
+  repository sidebar's row with the **First**, **Second**, and **Third** pickers; the
+  other tabs stay in the More ▾ menu, and each keeps its shortcut wherever it sits.
+  Picking a tab that's already in another slot swaps the two, and **Reset** returns to
+  Changes, History, and Pull Requests. *Customize sidebar tabs* in the command palette
+  opens it.
 {{ai}}- **AI** — providers, models, keys, instructions, and agent-session defaults: the
   default agent, isolation (worktree / container), and the container image.
 - **Slash commands** — manage built-in and custom agent commands.

@@ -296,6 +296,39 @@ const BRANCH_CHECKS = {
     assert.equal(heal({ mcpServers: "junk" }).mcpServers, "junk");
     assert.deepEqual(heal({ mcpServers: null }).mcpServers, []);
   },
+  "sidebar tabs heal to the default unless three distinct known tabs": (
+    heal,
+  ) => {
+    const fallback = DEFAULT_SETTINGS.sidebarTabs;
+    assert.deepEqual(fallback, ["changes", "history", "pulls"]);
+    for (const junk of [
+      undefined,
+      null,
+      "changes",
+      {},
+      [],
+      ["changes", "history"],
+      ["changes", "history", "pulls", "tags"],
+      ["changes", "changes", "pulls"],
+      ["changes", "history", "nope"],
+      ["changes", "history", "constructor"],
+      ["changes", "history", 7],
+    ])
+      assert.deepEqual(
+        heal({ sidebarTabs: junk }).sidebarTabs,
+        fallback,
+        JSON.stringify(junk),
+      );
+    // A saved Agent is valid whatever Hide AI says.
+    const saved = ["agent", "compare", "tags"];
+    assert.deepEqual(heal({ sidebarTabs: saved, hideAi: true }).sidebarTabs, [
+      "agent",
+      "compare",
+      "tags",
+    ]);
+    assertIdempotent(heal, { sidebarTabs: saved });
+    assertSeedEqualsReread(heal, { ...heal(null), sidebarTabs: saved });
+  },
 };
 
 for (const [name, check] of Object.entries(BRANCH_CHECKS)) {
@@ -340,6 +373,10 @@ const BRANCH_MUTANTS = {
       "      ? settings.mcpServers.map(healMcpServer)",
       "      ? settings.mcpServers",
     ],
+  ],
+  // An unhealed triple keeps every junk value.
+  "sidebar tabs heal to the default unless three distinct known tabs": [
+    ["healSidebarTabs(settings.sidebarTabs)", "settings.sidebarTabs"],
   ],
 };
 

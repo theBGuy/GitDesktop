@@ -13,6 +13,12 @@ import {
   tabForPath,
   tabKnownForPath,
 } from "@/lib/repo-tabs/store";
+import {
+  DEFAULT_SIDEBAR_TABS,
+  type SidebarTabs,
+  sameSidebarTabs,
+  shownSidebarTabs,
+} from "@/lib/sidebar-tabs";
 import { retargetAmendPin } from "@/lib/stores/draft-pin";
 import {
   type AnchorReader,
@@ -159,11 +165,13 @@ export type SettingsTarget =
   | "git"
   | "editor"
   | "terminal"
-  | "updates";
+  | "updates"
+  | "appearance";
 /** Elements inside a Settings panel a deep link can land on, each keyed to the
  *  panel that hosts it: the anchor applies only while that panel is active. */
 export const SETTINGS_ANCHOR_PANEL = {
   "agent-sandbox": "ai",
+  "sidebar-tabs": "appearance",
 } as const satisfies Record<string, SettingsTarget>;
 export type SettingsAnchor = keyof typeof SETTINGS_ANCHOR_PANEL;
 
@@ -738,6 +746,10 @@ export interface UiState {
   /** Tabs whose panel does not render now (the Agent tab under Hide AI). Written only by
    *  setNavHiddenTabs; the history keeps no entry on one except the current entry. */
   navHiddenTabs: readonly RepoTab[];
+  /** The saved sidebar row (the `sidebarTabs` setting), pushed from App. App-wide, so in
+   *  neither reset; a landing with no tab of its own reads its first shown tab
+   *  (`shownSidebarTabs` against `navHiddenTabs`) at the landing's set. */
+  sidebarTabs: SidebarTabs;
   /** One-shot: the Projects panel should return to this anchor. Armed only by goBack,
    *  goForward and a tabbed repository's plain return (openRepo), with the epoch of
    *  the request's own bump, in the same set as any CROSS_REPO_RESET; cleared by the
@@ -1130,8 +1142,12 @@ export interface UiState {
    *  bumps the epoch. */
   syncNavLens: (repoPath: string, lens: RemoteLens) => void;
   /** Records which tabs do not render and prunes their entries; a user on a newly hidden
-   *  tab moves to Changes in the same set. Never bumps. */
+   *  tab moves to the sidebar row's first tab shown under the new set, in the same set.
+   *  Never bumps. */
   setNavHiddenTabs: (tabs: readonly RepoTab[]) => void;
+  /** Mirrors the saved sidebar row. Never bumps, sets nothing for an equal triple, and
+   *  never moves `repoTab` or the trail: only later landings read it. */
+  setSidebarTabs: (tabs: SidebarTabs) => void;
   clearBoardReturn: () => void;
 }
 
@@ -1465,6 +1481,12 @@ export const useUiStore = create<UiState>()((set, get) => {
       minted === "origin" && navLensHooks()?.gone(repoPath, "upstream") === true
     );
   };
+  // Where a landing with no tab of its own goes: the row's first shown tab, read live at
+  // the landing's set, so a held landing uses the slots in effect when it applies.
+  const firstShownTab = (): RepoTab => {
+    const { sidebarTabs, navHiddenTabs } = get();
+    return shownSidebarTabs(sidebarTabs, navHiddenTabs)[0];
+  };
   // The plain return: the place whole, its trail re-spelled to `repoPath` so the
   // recorder keeps it. A gone lens drops the remote items and re-seeds the current
   // segment as "origin", as restoreNav does, and then arms no board return.
@@ -1485,6 +1507,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       { ...place, navHistory },
       !lensGone,
       s.navHiddenTabs,
+      firstShownTab(),
     );
     const trail = patch.navHistory ?? EMPTY_NAV_HISTORY;
     const reseed = lensGone
@@ -1802,6 +1825,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     draftKeyRemaps: {},
     navHistory: EMPTY_NAV_HISTORY,
     navHiddenTabs: [],
+    sidebarTabs: DEFAULT_SIDEBAR_TABS,
     boardReturn: null,
     interactionEpoch: 0,
     repoVisit: 0,
@@ -1853,7 +1877,7 @@ export const useUiStore = create<UiState>()((set, get) => {
             previousView: "repo",
             repoPath: info.root,
             repoName: info.name,
-            repoTab: "changes",
+            repoTab: firstShownTab(),
             // Clear the live fields; the previous repo's draft stays in
             // commitDrafts (keyed by repo+branch) and CommitBox reloads the new
             // repo's draft once its branch is known.
@@ -2189,6 +2213,17 @@ export const useUiStore = create<UiState>()((set, get) => {
           if (target.carryHistory || retabbed)
             armCarryTo(target.repoPath, departure, true, retabbed);
           armAnchorReader(reader);
+          // With no tab named, the place's tab is the destination; a move with no place
+          // (a re-point included), or a place whose tab is hidden, lands on the row's
+          // first shown tab. Within one folder the live tab stays.
+          let untabbedLanding: RepoTab | null = null;
+          if (!target.tab && place)
+            untabbedLanding = placeLandingTab(
+              place,
+              get().navHiddenTabs,
+              firstShownTab(),
+            );
+          else if (!target.tab && moving) untabbedLanding = firstShownTab();
           set({
             view: "repo",
             previousView: "repo",
@@ -2198,10 +2233,7 @@ export const useUiStore = create<UiState>()((set, get) => {
             ...(switchingRepo ? crossRepoReset() : {}),
             ...repointedPatch(retabbed, departure, target.repoPath),
             ...(place ? placeSelectionPatch(place, !lensGone) : {}),
-            // With no tab named, the place's tab is the destination, Changes when hidden.
-            ...(place && !target.tab
-              ? { repoTab: placeLandingTab(place, get().navHiddenTabs) }
-              : {}),
+            ...(untabbedLanding ? { repoTab: untabbedLanding } : {}),
           });
           target.onApplied?.();
         }, motion);
@@ -2729,13 +2761,15 @@ export const useUiStore = create<UiState>()((set, get) => {
         next.size === new Set(navHiddenTabs).size &&
         navHiddenTabs.every((tab) => next.has(tab));
       if (same) return;
-      // A hidden tab renders no panel, so the user on it moves to Changes, whose stop takes
-      // the hidden one's place in the trail (placePatch's rule on a restore); under any view.
+      // A hidden tab renders no panel, so the user on it moves to the row's first tab shown
+      // under the new set, whose stop takes the hidden one's place in the trail
+      // (placePatch's rule on a restore); under any view.
       if (next.has(s.repoTab)) {
+        const landing = shownSidebarTabs(s.sidebarTabs, tabs)[0];
         set({
           navHiddenTabs: tabs,
-          repoTab: "changes",
-          navHistory: replaceCurrentStop(navHistory, tabs, "changes", s),
+          repoTab: landing,
+          navHistory: replaceCurrentStop(navHistory, tabs, landing, s),
         });
         return;
       }
@@ -2743,6 +2777,10 @@ export const useUiStore = create<UiState>()((set, get) => {
         navHiddenTabs: tabs,
         navHistory: pruneHiddenTabs(navHistory, tabs),
       });
+    },
+    setSidebarTabs: (tabs) => {
+      if (sameSidebarTabs(get().sidebarTabs, tabs)) return;
+      set({ sidebarTabs: tabs });
     },
     clearBoardReturn: () => set({ boardReturn: null }),
   };

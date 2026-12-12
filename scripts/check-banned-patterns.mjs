@@ -3836,6 +3836,221 @@ const SETTINGS_ROLLBACK_REFETCH_RE = new RegExp(
   "g",
 );
 
+/** The head of a settings cache write, up to the comma before its value, an
+ *  optional call included. Same type-argument class as
+ *  OPTIMISTIC_SETTINGS_PATCH_RE. */
+const SETTINGS_SNAPSHOT_WRITE_RE =
+  /\bsetQueryData\s*(?:\?\.\s*)?(?:<[^(]*?>)?\s*(?:\?\.\s*)?\(\s*settingsKeys\.settings\s*,/g;
+/** An identifier or member chain (`current`, `ctx?.previous`): a captured
+ *  snapshot, never the field-only literal or an updater. */
+const SNAPSHOT_CHAIN = String.raw`[A-Za-z_$][\w$]*(?:\s*!*\s*\??\.\s*[A-Za-z_$][\w$]*)*`;
+const SNAPSHOT_CHAIN_RE = new RegExp(`^${SNAPSHOT_CHAIN}$`);
+const SNAPSHOT_CAST_RE = new RegExp(
+  `^(${SNAPSHOT_CHAIN})\\s*!*\\s+(?:as|satisfies)\\s[\\s\\S]*$`,
+);
+
+/** The member chain a write's value (masked text) is once its TypeScript
+ *  wrappers are peeled (`(…)`, a trailing `!`, `as T`, `satisfies T`), or
+ *  null for anything else: a literal, an updater, a call. */
+function snapshotChain(value) {
+  let v = value.trim();
+  for (;;) {
+    let next = v.replace(/!+$/, "").trimEnd();
+    if (next.startsWith("(")) {
+      const close = matchBrace(next, 0);
+      if (close === next.length - 1) next = next.slice(1, -1).trim();
+      else if (
+        close > 0 &&
+        /^\s*!*\s+(?:as|satisfies)\s/.test(next.slice(close + 1))
+      )
+        next = next.slice(1, close).trim();
+    } else next = SNAPSHOT_CAST_RE.exec(next)?.[1] ?? next;
+    if (next === v) break;
+    v = next;
+  }
+  return SNAPSHOT_CHAIN_RE.test(v) ? v : null;
+}
+
+/** End of the expression starting at `from` in masked text: the first `,` or
+ *  `;` at bracket depth 0, the bracket that closes its container, or the end of
+ *  the text when `eofOk`. A bracket left open throws: the scan fails closed. */
+function armExpressionEnd(masked, from, what, eofOk) {
+  let depth = 0;
+  for (let i = from; i < masked.length; i++) {
+    const c = masked[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") {
+      if (--depth < 0) return i;
+    } else if (depth === 0 && (c === "," || c === ";")) return i;
+  }
+  if (eofOk && depth === 0) return masked.length;
+  throw new ScanError(`unclosed ${what}`);
+}
+
+/** The `{…}` body a function head's parameter list at `open` leads to (an
+ *  optional return type between them), or null for a bodiless signature. */
+function armBodyAfterParams(masked, open, what) {
+  const close = matchBrace(masked, open);
+  if (close < 0) throw new ScanError(`unclosed ${what} parameters`);
+  const body = /\s*(?::[^;,={}()]*)?\{/y;
+  body.lastIndex = close + 1;
+  if (!body.test(masked)) return null;
+  const start = body.lastIndex - 1;
+  const end = matchBrace(masked, start);
+  if (end < 0) throw new ScanError(`unclosed ${what} body`);
+  return [start, end];
+}
+
+/** Ranges of every same-file declaration of `name` (`const|let|var name = …`,
+ *  `function name(…) {…}`): the delegation arm's one level of reach. */
+function armDeclarationRanges(masked, name) {
+  const ranges = [];
+  const re = new RegExp(
+    `(?<![\\w$.])(?:(?:const|let|var)\\s+${escapeRe(name)}(?![\\w$])|function\\s*\\*?\\s*${escapeRe(name)}\\s*(?:<[^(]*?>)?\\s*\\()`,
+    "g",
+  );
+  for (const m of masked.matchAll(re)) {
+    const at = m.index + m[0].length;
+    if (m[0].endsWith("(")) {
+      const body = armBodyAfterParams(masked, at - 1, `function ${name}`);
+      if (body) ranges.push(body);
+      continue;
+    }
+    // The initializer's `=`: the first one at depth 0 that is no `=>`, `==` or
+    // comparison, so an arrow in a type annotation is skipped.
+    // A bracket closing the declaration's container (a `for (const x of …)`
+    // head) ends the search: that declaration has no initializer.
+    let depth = 0;
+    for (let i = at; i < masked.length; i++) {
+      const c = masked[i];
+      if (c === "(" || c === "[" || c === "{") depth++;
+      else if (c === ")" || c === "]" || c === "}") {
+        if (--depth < 0) break;
+      } else if (depth === 0 && (c === ";" || c === ",")) break;
+      else if (
+        depth === 0 &&
+        c === "=" &&
+        masked[i + 1] !== ">" &&
+        masked[i + 1] !== "=" &&
+        !"=!<>".includes(masked[i - 1])
+      ) {
+        ranges.push([
+          i + 1,
+          armExpressionEnd(masked, i + 1, `declaration of ${name}`, true),
+        ]);
+        break;
+      }
+    }
+  }
+  return ranges;
+}
+
+/** Scanner: a settings cache write inside a failure arm whose value is an
+ *  identifier or member chain (a captured snapshot: `current`, `ctx?.previous`),
+ *  once `(…)`, `!`, `as T` and `satisfies T` are peeled, reported at the call's
+ *  line. Arms, over masked code with matched brackets: a `.catch(…)` argument
+ *  list, an `onError` handler (the value of an `onError:` key that follows `{`
+ *  or `,`, or an `onError(…) {…}` method's body), and ONE level of same-file
+ *  delegation: the declaration of a name such an arm calls (`rollback()`,
+ *  `rollback?.()`) or passes by reference (`rollback`, `rollback!`,
+ *  `rollback as T`). A bracket an arm opens and never closes throws.
+ *  Cannot see: a rejection handler passed as `.then`'s second argument, a
+ *  `try/catch` block, a helper more than one call away or in another file, a
+ *  snapshot re-spread into a literal (`{ ...current }`), a delegation name
+ *  declared by destructuring, as a parameter, or after the first declarator
+ *  (`const a = 1, rollback = …`), a handler bound with `.bind(…)`,
+ *  `.catch<T>(…)`, a quoted or computed `onError` key, an arm or helper cut
+ *  short by a comma at the top level of type arguments (`onError: <T,>(e: T)
+ *  => …`, `onError: wrap<A, B>(…)`, `const rollback: Fn<A, B> = …`,
+ *  `useCallback<A, B>(…)`), a helper or `onError(…)` method whose return type
+ *  holds `{` or `,` (`(): { ok: boolean }`, `(e): Map<K, V>`), and code the
+ *  shared lexer misreads (a regex literal after a brace-less `if (…)`,
+ *  `a++ / 2`, a `<<` shift in .tsx). A function the arm reaches that writes a
+ *  snapshot on its success path reports too (a loud false positive, allowlist
+ *  as remedy). */
+const wholeSnapshotRollback = ({ source }, file) => {
+  let masked;
+  try {
+    masked = maskNonCode(source, !file || file.endsWith(".tsx"));
+  } catch (e) {
+    if (e instanceof ScanError)
+      throw new ScanError(
+        `settings-whole-snapshot-rollback: cannot lex ${file ?? "<input>"}: ${e.message}`,
+      );
+    throw e;
+  }
+  const arms = [];
+  try {
+    for (const m of masked.matchAll(/\.\s*catch\s*\(/g)) {
+      const open = m.index + m[0].length - 1;
+      const close = matchBrace(masked, open);
+      if (close < 0) throw new ScanError("unclosed `.catch(`");
+      arms.push([open, close]);
+    }
+    // A property key follows `{` or `,`; a ternary's `? onError :` and a
+    // `case onError:` label are no arm.
+    for (const m of masked.matchAll(/(?<=[{,]\s*)onError\s*:/g)) {
+      const from = m.index + m[0].length;
+      arms.push([from, armExpressionEnd(masked, from, "`onError:` handler")]);
+    }
+    for (const m of masked.matchAll(/(?<![\w$.])onError\s*\(/g)) {
+      const body = armBodyAfterParams(
+        masked,
+        m.index + m[0].length - 1,
+        "`onError(` method",
+      );
+      if (body) arms.push(body);
+    }
+    const names = new Set();
+    for (const [start, end] of arms) {
+      const arm = masked.slice(start, end + 1);
+      for (const m of arm.matchAll(
+        /(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?:\?\.\s*)?\(/g,
+      ))
+        names.add(m[1]);
+      // From the character before the arm, so an `onError:` value's own colon
+      // counts as the delimiter, and up to its closing `}` when it ends the
+      // object: `onError: rollback }` passes `rollback` by reference, as do
+      // `rollback!` and `rollback as T`.
+      for (const m of masked
+        .slice(Math.max(0, start - 1), end + 1)
+        .matchAll(
+          /(?<=[(,:]\s*)([A-Za-z_$][\w$]*)\s*!*\s*(?:(?:as|satisfies)\s[^),}]*)?(?=[),}])/g,
+        ))
+        names.add(m[1]);
+    }
+    // A shorthand `{ onError }` passes the same-file `onError` by reference.
+    if (/(?<=[{,]\s*)onError\s*(?=[,}])/.test(masked)) names.add("onError");
+    for (const name of names) arms.push(...armDeclarationRanges(masked, name));
+  } catch (e) {
+    if (e instanceof ScanError)
+      throw new ScanError(
+        `settings-whole-snapshot-rollback: ${file ?? "<input>"}: ${e.message}`,
+      );
+    throw e;
+  }
+  const hits = new Set();
+  for (const m of masked.matchAll(SETTINGS_SNAPSHOT_WRITE_RE)) {
+    if (!arms.some(([start, end]) => m.index > start && m.index < end))
+      continue;
+    const from = m.index + m[0].length;
+    let end;
+    try {
+      end = armExpressionEnd(masked, from, "settings cache write");
+    } catch (e) {
+      if (e instanceof ScanError)
+        throw new ScanError(
+          `settings-whole-snapshot-rollback: ${file ?? "<input>"}: ${e.message}`,
+        );
+      throw e;
+    }
+    const chain = snapshotChain(masked.slice(from, end));
+    if (chain === null || chain === "undefined" || chain === "null") continue;
+    hits.add(lineOf(source, m.index));
+  }
+  return [...hits];
+};
+
 // The routes around the notification gate, each matched at its IMPORT. Every
 // module specifier is anchored on its trailing PATH SEGMENT rather than on the
 // alias spelling, because `@/lib/stores/notifications`, `./notifications` and
@@ -5697,7 +5912,21 @@ export const CHECKS = [
     ),
     allowlist: [],
     message:
-      "an optimistically patched settings write rolls back SYNCHRONOUSLY — snapshot the previous value and setQueryData it back under a latest-write guard (useApplyTheme, src/lib/settings/queries.ts), never invalidateQueries: the refetch restores a commit or more later, so a collapse toggle's focus hand-off has nothing to ride and focus drops to <body>",
+      "an optimistically patched settings write rolls back SYNCHRONOUSLY — read the cache's latest value and set only the field this writer owns back onto it, under a latest-write guard (model: useSetHideWhitespace, src/lib/settings/hide-whitespace.ts), never invalidateQueries: the refetch restores a commit or more later, so a collapse toggle's focus hand-off has nothing to ride and focus drops to <body>",
+  },
+  {
+    name: "settings-whole-snapshot-rollback",
+    // Not a UI idiom — it applies wherever the settings cache is restored.
+    appliesTo: () => true,
+    scan: wholeSnapshotRollback,
+    allowlist: [
+      // Its rollback helper restores the whole snapshot; the field-only fix is
+      // backlog entry frontend-health/settings-optimistic-rollback-settled-base,
+      // which deletes this row and the real-tree pin in scripts/checks.test.mjs.
+      "src/components/detail-rail.tsx",
+    ],
+    message:
+      "a failed settings write restores ONLY its own field onto the cache's latest value ({ ...latest, field: previousValue } under the latest-write guard; model: useSetHideWhitespace, src/lib/settings/hide-whitespace.ts), because a captured snapshot written back also reverts every other field changed since the capture. Not seen: a rejection handler passed as .then's second argument, a try/catch block, a helper more than one call away or in another file, a snapshot re-spread into a literal ({ ...current }), a helper declared by destructuring, as a parameter or after a statement's first declarator, a .bind(…) handler, .catch<T>(…), a quoted or computed onError key, an arm or helper cut short by a top-level comma in type arguments or by a return type holding a brace or a comma, and code the shared lexer misreads (a regex after a brace-less if (…), a++ / 2, << in .tsx)",
   },
   {
     name: "bare-mutate",

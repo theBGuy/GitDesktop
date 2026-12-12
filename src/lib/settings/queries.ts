@@ -167,7 +167,11 @@ export function useApplyTheme() {
           settingsKeys.settings,
         );
         if (latest?.theme !== next) return;
-        queryClient.setQueryData(settingsKeys.settings, current);
+        // Only this field: a concurrent settings change keeps its own value.
+        queryClient.setQueryData(settingsKeys.settings, {
+          ...latest,
+          theme: current.theme,
+        });
         commitTheme(current.theme);
       });
     },

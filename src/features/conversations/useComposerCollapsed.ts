@@ -53,7 +53,11 @@ export function useComposerCollapsed(
       if (latest?.commentComposerCollapsed !== next) return;
       // Armed before the restore, so the commit it rides is the very next one.
       onRollback(current.commentComposerCollapsed);
-      queryClient.setQueryData(settingsKeys.settings, current);
+      // Only this field: a concurrent settings change keeps its own value.
+      queryClient.setQueryData(settingsKeys.settings, {
+        ...latest,
+        commentComposerCollapsed: current.commentComposerCollapsed,
+      });
     });
     return true;
   }

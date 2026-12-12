@@ -10,6 +10,7 @@ import {
 } from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { rehomeServerRepoKeys } from "@/lib/settings/mcp";
+import type { SidebarTabs } from "@/lib/sidebar-tabs";
 import type { ThemeSetting } from "@/lib/theme";
 import {
   type AGENT_ISOLATIONS,
@@ -406,6 +407,10 @@ export interface AppSettings {
   /** Collapse the repository view's left sidebar down to an icon rail. User-toggled
    *  only — the app never collapses or expands it on the user's behalf. */
   sidebarCollapsed: boolean;
+  /** The repository sidebar's three row tabs, in slot order (Settings →
+   *  Appearance); every other tab sits in More. Applied outside the bulk
+   *  settings form (apply-on-change), like theme. */
+  sidebarTabs: SidebarTabs;
   /** ISO-8601 expiry the user optionally entered for a Bitbucket (Atlassian) API token —
    *  Bitbucket never reports one, so it's user-supplied. null = not provided; cleared on
    *  disconnect. */
@@ -861,8 +866,9 @@ export function setBitbucketTokenExpiresAt(
  * of them is stale by definition, every other field is the user's intent. `mcpServers`,
  * which `relocateRecentRepo` also rewrites, stays the caller's: the user edits it here, and
  * an open form re-homes its draft copy via {@link subscribeMcpRehome}.
- * `diffHideWhitespace` is re-pinned too: only its field-only patch writer owns it, so a
- * snapshot's optimistic copy must never persist past that patch's own failure.
+ * `diffHideWhitespace` and `sidebarTabs` are re-pinned too: only their field-only patch
+ * writers own them, so a snapshot's optimistic copy must never persist past that patch's
+ * own failure.
  */
 export function saveSettingsMerged(
   settings: AppSettings,
@@ -872,6 +878,7 @@ export function saveSettingsMerged(
     const committed = {
       ...settings,
       recentRepos: fresh.recentRepos,
+      sidebarTabs: fresh.sidebarTabs,
       bitbucketTokenExpiresAt: fresh.bitbucketTokenExpiresAt,
       diffHideWhitespace: fresh.diffHideWhitespace,
     };

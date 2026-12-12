@@ -127,6 +127,12 @@ export const ACTIONS = [
     category: "Application",
     defaultBinding: null,
   },
+  {
+    id: "customize-sidebar-tabs",
+    label: "Customize sidebar tabs",
+    category: "Application",
+    defaultBinding: null,
+  },
 
   // Navigation
   {

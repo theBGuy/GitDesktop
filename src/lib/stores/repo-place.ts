@@ -20,7 +20,7 @@ import type { FindingsLimits, RepoTab, UiState } from "@/lib/stores/ui";
 
 // Where each tabbed repository was left, keyed by its tab's identity. Imports from ui.ts
 // are type-only so ui.ts can import this module at runtime. Held in memory only: after a
-// restart every tab opens on Changes.
+// restart every tab opens on the sidebar row's first shown tab.
 
 /** Where a tabbed repository was left. In memory only, so it does not outlive the app. */
 export interface RepoPlace {
@@ -154,26 +154,29 @@ export function placeSelectionPatch(
   };
 }
 
-/** The sidebar tab a place lands on: Changes when its own tab is in `hidden`, since a
- *  hidden tab renders no panel. */
+/** The sidebar tab a place lands on: `landing` (the row's first shown tab, which the
+ *  caller guarantees is not in `hidden`) when its own tab is in `hidden`, since a hidden
+ *  tab renders no panel. */
 export function placeLandingTab(
   place: Pick<RepoPlace, "repoTab">,
   hidden: readonly RepoTab[],
+  landing: RepoTab,
 ): RepoTab {
-  return hidden.includes(place.repoTab) ? "changes" : place.repoTab;
+  return hidden.includes(place.repoTab) ? landing : place.repoTab;
 }
 
 /** `placeSelectionPatch` plus `repoTab` (`placeLandingTab`) and the trail pruned for
  *  `hidden`: the plain restore. A hidden tab's current stop is replaced in place by the
- *  landing's Changes stop, so the store's location and the trail's current stop agree.
+ *  `landing` stop, so the store's location and the trail's current stop agree.
  *  Neither patch holds `view`, `previousView`, `repoPath`, `repoName`, `boardReturn` or an epoch. */
 export function placePatch(
   place: RepoPlace,
   keepRemote: boolean,
   hidden: readonly RepoTab[],
+  landing: RepoTab,
 ): Partial<UiState> {
   const selection = placeSelectionPatch(place, keepRemote);
-  const repoTab = placeLandingTab(place, hidden);
+  const repoTab = placeLandingTab(place, hidden, landing);
   return {
     ...selection,
     repoTab,

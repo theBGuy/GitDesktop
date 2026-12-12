@@ -56,6 +56,7 @@ import {
   useSaveSettings,
   useSettings,
 } from "@/lib/settings/queries";
+import { useSidebarTabs } from "@/lib/settings/sidebar-tabs";
 import { type RepoTab, useUiStore } from "@/lib/stores/ui";
 import { COLD_INSTANCE_ID, COLD_START } from "@/lib/test-mode";
 import { nextTheme, THEME_LABELS } from "@/lib/theme";
@@ -202,6 +203,11 @@ function App() {
   // The same read as RepositoryView's gate on the Agent panel; empty while
   // settings load, when that panel renders too.
   const hideAi = settings.data?.hideAi;
+  // Ahead of the hidden-tabs push, so a hide that moves the user reads the saved row.
+  const sidebarTabs = useSidebarTabs();
+  useEffect(() => {
+    useUiStore.getState().setSidebarTabs(sidebarTabs);
+  }, [sidebarTabs]);
   useEffect(() => {
     useUiStore
       .getState()
@@ -245,6 +251,11 @@ function App() {
   useHotkeyAction(
     "open-notifications-settings",
     () => openSettings("notifications"),
+    gitInstalled.isSuccess,
+  );
+  useHotkeyAction(
+    "customize-sidebar-tabs",
+    () => openSettings("appearance", "sidebar-tabs"),
     gitInstalled.isSuccess,
   );
   // The palette closes before it dispatches, so both the repo and the settings

@@ -3490,10 +3490,10 @@ describe("re-pointed boundaries in the trail", () => {
         ]);
       }
       const place = capturePlace(from, null, noAnchor);
-      const pruned = placePatch(place, true, ["changes"]).navHistory;
+      const pruned = placePatch(place, true, ["changes"], "changes").navHistory;
       expect(pruned?.segments.map((x) => x.entries.length)).toEqual([1, 1]);
       expect(marks(pruned as NavHistory)).toEqual(["-", true]);
-      const replaced = placePatch(place, true, ["history"]);
+      const replaced = placePatch(place, true, ["history"], "changes");
       expect(replaced.repoTab).toBe("changes");
       expect(marks(replaced.navHistory as NavHistory)).toEqual(["-", true]);
     });
