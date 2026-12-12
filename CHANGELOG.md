@@ -12,6 +12,41 @@ under `changelog.d/` (see its README); those are assembled here at release time 
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-12
+
+### Changed
+
+- Opening a Jira issue of the linked project from a key on a branch, commit or
+  pull request, or from another issue's parent link, switches the Issues list to
+  the **Open** or **Closed** tab that lists it and scrolls to its row when the
+  list shows it. An issue that opens after you create it on the forge, locally
+  or in Jira, or after you promote a local issue, does the same.
+- Creating or promoting a local pull request switches the pull request list to
+  the tab that lists the opened pull request and scrolls to its row when the
+  list shows it.
+
+### Fixed
+
+- **What's new** opens with **Got it** focused, so `Enter` dismisses it, and
+  long notes can be reached with `Tab` and scrolled from the keyboard. An
+  automated **AI review** or **AI security audit** of a commit opens ready to
+  scroll, and so do a project draft's notes; **Debug with AI** opens on
+  **Close**. In each of them, a link's preview card waits until you hover the
+  link or move focus onto it.
+- A long result from an automated **AI review** or **AI security audit** of a
+  commit, a long **Operation history** list, and a long list of staged files in
+  the **Commit** dialog now scroll inside their dialog, by wheel, scrollbar or
+  keyboard. On a short window the **Commit** dialog keeps its Commit button in
+  view and scrolls its fields instead, and a very long commit subject in the
+  header of an AI review or audit shows at most three lines, with the full
+  subject on hover.
+- A Jira issue appears in the issue list as soon as you create it or promote a
+  local issue into it.
+- The MCP server's `get_jira_issue` tool stays inside the linked Jira
+  project when Jira has moved the requested issue to another project: it
+  reports that the key no longer resolves to an issue of the linked
+  project.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added
@@ -6948,7 +6983,8 @@ built on Tauri 2; every GitHub feature runs through the GitHub CLI (`gh`).
 - Diff-renderer exceptions are caught by an error boundary instead of taking
   down the whole app.
 
-[Unreleased]: https://github.com/theBGuy/GitDesktop/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/theBGuy/GitDesktop/compare/v0.17.1...HEAD
+[0.17.1]: https://github.com/theBGuy/GitDesktop/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/theBGuy/GitDesktop/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/theBGuy/GitDesktop/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/theBGuy/GitDesktop/compare/v0.14.0...v0.15.0
