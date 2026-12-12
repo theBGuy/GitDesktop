@@ -1,5 +1,6 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { useEffect, useRef, useState } from "react";
+import { DIALOG_SCROLL_AREA_FILL } from "@/components/dialog-scroll";
 import { Markdown } from "@/components/markdown/markdown";
 import { Button } from "@/components/ui/button";
 import {
@@ -9,6 +10,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { useSaveSettings, useSettings } from "@/lib/settings/queries";
 import changelogRaw from "../../../CHANGELOG.md?raw";
 
@@ -44,6 +46,7 @@ export function WhatsNew() {
   const [version, setVersion] = useState("");
   const [notes, setNotes] = useState("");
   const ranRef = useRef(false);
+  const gotItRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     const data = settings.data;
@@ -70,15 +73,22 @@ export function WhatsNew() {
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent className="flex max-h-[80vh] flex-col sm:max-w-lg">
+      <DialogContent
+        className="flex max-h-[80vh] flex-col sm:max-w-lg"
+        // Got it, not the first tabbable: the notes sit ahead of it and can hold
+        // links, and opening a dialog must never arm an external navigation.
+        initialFocus={() => gotItRef.current}
+      >
         <DialogHeader>
           <DialogTitle className="pr-8">What's new in v{version}</DialogTitle>
         </DialogHeader>
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <ScrollArea className={DIALOG_SCROLL_AREA_FILL}>
           <Markdown>{notes}</Markdown>
-        </div>
+        </ScrollArea>
         <DialogFooter>
-          <Button onClick={() => setOpen(false)}>Got it</Button>
+          <Button ref={gotItRef} onClick={() => setOpen(false)}>
+            Got it
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

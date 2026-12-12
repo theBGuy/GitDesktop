@@ -1,3 +1,5 @@
+import { useRef } from "react";
+import { DIALOG_SCROLL_AREA_FILL } from "@/components/dialog-scroll";
 import { Markdown } from "@/components/markdown/markdown";
 import { RelativeTime } from "@/components/relative-time";
 import { Badge } from "@/components/ui/badge";
@@ -27,6 +29,7 @@ export function AutomationResultDialog() {
     s.results.find((r) => r.id === s.openId),
   );
   const shownResult = useRetained(result);
+  const popupRef = useRef<HTMLDivElement>(null);
 
   return (
     <Dialog
@@ -35,7 +38,17 @@ export function AutomationResultDialog() {
         if (!open) setOpen(null);
       }}
     >
-      <DialogContent className="flex max-h-[80vh] flex-col sm:max-w-2xl">
+      <DialogContent
+        ref={popupRef}
+        className="flex max-h-[80vh] flex-col sm:max-w-2xl"
+        // The review's scroll viewport, not the first tabbable: arrows scroll at
+        // once, and opening a dialog must never arm a link in the review.
+        initialFocus={() =>
+          popupRef.current?.querySelector<HTMLElement>(
+            '[data-slot="scroll-area-viewport"]',
+          ) ?? null
+        }
+      >
         <DialogHeader>
           <DialogTitle className="pr-8">
             AI {shownResult?.mode === "security" ? "security audit" : "review"}
@@ -79,7 +92,7 @@ export function AutomationResultDialog() {
             )}
           </div>
         )}
-        <ScrollArea className="min-h-0 flex-1">
+        <ScrollArea className={DIALOG_SCROLL_AREA_FILL}>
           {shownResult && <Markdown>{shownResult.text}</Markdown>}
         </ScrollArea>
       </DialogContent>
