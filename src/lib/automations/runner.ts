@@ -1981,7 +1981,12 @@ async function deliver(
       duration: 15_000,
       action: {
         label: "View",
-        onClick: () => useAutomationResults.getState().setOpen(result.id),
+        onClick: (event: { currentTarget: HTMLElement }) => {
+          // Blurred first, as errorToastAction does: sonner's focus restore
+          // then runs before the viewer opens instead of pulling focus out.
+          event.currentTarget.blur();
+          useAutomationResults.getState().setOpen(result.id);
+        },
       },
     });
     emitNotification({

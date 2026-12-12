@@ -217,10 +217,11 @@ export function CoAuthorPicker({
       {value.map((a) => (
         <span
           key={a.email}
-          className="flex items-center gap-1 border px-1.5 py-0.5 text-[11px]"
+          className="flex min-w-0 max-w-full items-center gap-1 border px-1.5 py-0.5 text-[11px]"
           title={`${a.name} <${a.email}>`}
         >
-          {a.name}
+          {/* A long name truncates so the chip, and its Remove, stay in the row. */}
+          <span className="truncate">{a.name}</span>
           <button
             ref={swapFocus(a.email)}
             type="button"
