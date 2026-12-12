@@ -463,10 +463,11 @@ export function IssuesPanel({
     localIssues.isFetching,
     selectedLocalIssue,
   ]);
-  // A Jira issue's state comes from its detail, read with `staleTime: 0` so a
-  // cached state never answers unread; only the linked project's keys are
-  // listed, compared whole because the key scan allows an underscore before
-  // the match. The tab term guards a cached success a disabled read reports.
+  // A Jira issue's state comes from its detail, read with `staleTime: 0`, which
+  // re-reads a cached state instead of settling on it; only the linked
+  // project's keys are listed, compared whole because the key scan allows an
+  // underscore before the match. The tab term guards a cached success a
+  // disabled read reports.
   const jiraArmedKey =
     pendingIssueAlign && selectedIssue?.kind === "jira"
       ? selectedIssue.id
@@ -497,7 +498,8 @@ export function IssuesPanel({
       jiraAlignRead.isPaused
     )
       return;
-    // An answer under another key (an issue Jira moved) is listed under neither tab.
+    // An answer under another key (an issue Jira moved) is not the armed issue,
+    // so it picks no tab.
     if (jiraAnswerKey?.toUpperCase() !== jiraArmedKey.toUpperCase()) {
       disarmAlign();
       return;
@@ -659,14 +661,25 @@ export function IssuesPanel({
   // placeholder page, which holds another query's rows. The remote or Jira list
   // settles only at rest, since a cache write re-dates a page while a read is in
   // flight or parked, and after a requested re-read only on a page or error dated
-  // after the request, which covers the gap before that read starts.
+  // after the request, which covers the gap before that read starts. A Jira row
+  // the list holds also waits for the remote list's first page for this tab,
+  // which lands above it.
   const selectedRowKey = selectedIssue
     ? `${selectedIssue.kind}:${selectedIssue.id}`
     : null;
-  const alignScrollDrawn =
+  // A paused read, or one that never starts, is not fetching, so it holds
+  // nothing; a collapsed section's page lands in no rows.
+  const remoteFirstLoad =
+    !remoteCollapsed &&
+    (issueList.isLoading ||
+      (issueList.isPlaceholderData && issueList.isFetching));
+  const owedRowHeld =
     owedScroll.row !== null &&
-    navTargets.some((t) => `${t.kind}:${t.id}` === owedScroll.row) &&
-    (selectedIssue?.kind !== "remote" || !issueList.isPlaceholderData);
+    navTargets.some((t) => `${t.kind}:${t.id}` === owedScroll.row);
+  const alignScrollDrawn =
+    owedRowHeld &&
+    (selectedIssue?.kind !== "remote" || !issueList.isPlaceholderData) &&
+    (selectedIssue?.kind !== "jira" || !remoteFirstLoad);
   const listAtRest = (read: {
     isFetching: boolean;
     isPaused: boolean;
@@ -687,7 +700,9 @@ export function IssuesPanel({
     ? (
         {
           remote: listAtRest(issueList),
-          jira: link === null || listAtRest(jiraIssues),
+          jira:
+            (link === null || listAtRest(jiraIssues)) &&
+            (!owedRowHeld || !remoteFirstLoad),
           local: true,
         } satisfies Record<SelectedIssue["kind"], boolean>
       )[selectedIssue.kind]

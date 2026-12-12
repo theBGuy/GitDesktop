@@ -2014,6 +2014,17 @@ fn worklogs_total_of(fields: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+/// The key an issue read answered under: Jira's own top-level `key` when it is a valid
+/// issue key, else `requested`. A moved issue can answer under its new key, so callers
+/// must not assume the detail names the key they asked for.
+fn answered_key<'a>(issue: &'a Value, requested: &'a str) -> &'a str {
+    issue
+        .get("key")
+        .and_then(Value::as_str)
+        .filter(|k| is_valid_issue_key(k))
+        .unwrap_or(requested)
+}
+
 /// Full details for one Jira issue's read view. Validates `key`, then
 /// `GET /rest/api/3/issue/<key>?fields=…`. The description + comment bodies (ADF) are
 /// converted to markdown; every nullable field degrades to `None`/empty.
@@ -2036,6 +2047,7 @@ pub async fn issue_view(site: &str, key: &str) -> AppResult<JiraIssueDetails> {
     );
     let issue: Value = get_json(&creds, &path, "issue").await?;
     let fields = issue.get("fields").cloned().unwrap_or(Value::Null);
+    let answered = answered_key(&issue, key);
 
     // The caller's accountId (cached per site), for own-comment UX gating. Best-effort —
     // any failure yields None and the issue view still succeeds.
@@ -2089,8 +2101,8 @@ pub async fn issue_view(site: &str, key: &str) -> AppResult<JiraIssueDetails> {
         fix_versions: extract_named_array(&fields, "fixVersions"),
         description_md,
         comments: map_comments(&fields),
-        url: format!("https://{site}/browse/{key}"),
-        key: key.to_string(),
+        url: format!("https://{site}/browse/{answered}"),
+        key: answered.to_string(),
         viewer_account_id,
         time_tracking: parse_time_tracking(&fields),
         worklogs: map_worklogs(&fields),
@@ -3637,6 +3649,20 @@ mod tests {
         assert!(!is_valid_issue_key("PROJ-1a"));
         assert!(!is_valid_issue_key("-1"));
         assert!(!is_valid_issue_key("PROJ-1-2")); // rsplit keeps "2" numeric but "PROJ-1" isn't a valid project key
+    }
+
+    #[test]
+    fn answered_key_takes_jiras_valid_key_else_the_request() {
+        let answered = |issue: Value| answered_key(&issue, "PROJ-12").to_string();
+        assert_eq!(answered(serde_json::json!({ "key": "NEW-3" })), "NEW-3");
+        assert_eq!(answered(serde_json::json!({ "key": "PROJ-12" })), "PROJ-12");
+        assert_eq!(answered(serde_json::json!({})), "PROJ-12");
+        assert_eq!(answered(serde_json::json!({ "key": null })), "PROJ-12");
+        assert_eq!(answered(serde_json::json!({ "key": 13 })), "PROJ-12");
+        assert_eq!(answered(serde_json::json!({ "key": "" })), "PROJ-12");
+        assert_eq!(answered(serde_json::json!({ "key": "new-3" })), "PROJ-12");
+        assert_eq!(answered(serde_json::json!({ "key": "NEW" })), "PROJ-12");
+        assert_eq!(answered(Value::Null), "PROJ-12");
     }
 
     #[test]

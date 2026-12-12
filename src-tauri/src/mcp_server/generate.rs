@@ -1689,8 +1689,21 @@ impl GitDesktopMcp {
                     status_category: info.status_category.clone(),
                 });
             } else if super::ensure_key_in_project(key, &link).is_ok() {
-                if let Ok(details) = crate::forge::jira::issue_view(&link.site_host, key).await {
+                // The detail can answer under another key (a moved issue), which takes the
+                // same project gate as the request. An answered key already in `included`
+                // (the page or an earlier probe) is skipped, and a new one joins it, so
+                // neither this loop nor the open-page fill below lists one issue twice.
+                if let Some(details) = crate::forge::jira::issue_view(&link.site_host, key)
+                    .await
+                    .ok()
+                    .filter(|d| super::ensure_key_in_project(&d.key, &link).is_ok())
+                {
+                    let listed = included.contains(&details.key);
                     included.insert(key.clone());
+                    if listed {
+                        continue;
+                    }
+                    included.insert(details.key.clone());
                     out.push(JiraCandidate {
                         key: details.key,
                         summary: details.summary,

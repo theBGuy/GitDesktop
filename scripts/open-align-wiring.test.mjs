@@ -30,7 +30,8 @@
 // (CreateJiraIssueDialog; `promoteJira`, PromoteLocalIssueDialog.tsx;
 // BranchJiraBadge; `open`, JiraRefRow.tsx; JiraIssueSidebar's parent hop).
 // Behaviour is pinned in src/test/open-align-hook.test.tsx,
-// src/test/issue-list-open-align.test.tsx and
+// src/test/issue-list-open-align.test.tsx,
+// src/test/issue-list-jira-align.test.tsx and
 // src/test/pr-list-state-tabs.test.tsx; this file pins that both panels keep
 // going through the shared pieces.
 //
@@ -60,10 +61,10 @@
 // passes). The in-view open check cannot see an alias of the action
 // (`const go = selectIssueWithAlign`), the component's selector binding
 // rebound to another action (`const selectIssueWithAlign = useUiStore((s) =>
-// s.selectIssue)`, which sits outside the function it reads), a new arming
-// site outside the listed functions, a call left in a string, or the action
-// reached by a computed member (`["selectIssue"](`) or through `.call(` or
-// `.apply(`.
+// s.selectIssue)`, which the per-function count does not resolve), a new
+// arming site outside the listed functions, a call left in a string, a
+// parenthesized member call (`(store.selectIssue)(`), or the action reached by
+// a computed member (`["selectIssue"](`) or through `.call(` or `.apply(`.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";

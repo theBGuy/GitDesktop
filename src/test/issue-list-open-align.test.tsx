@@ -27,6 +27,7 @@ import {
   type LocalIssue,
   listLocalIssues,
 } from "@/lib/issues/local";
+import { getJiraLink } from "@/lib/jira/store";
 import {
   applyRepoLens,
   cachedRepoLens,
@@ -59,6 +60,11 @@ vi.mock("@/lib/issues/local", async (importOriginal) => ({
   listLocalIssues: vi.fn(),
   createLocalIssue: vi.fn(),
 }));
+// The real loader runs unless a test answers the link.
+vi.mock("@/lib/jira/store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/jira/store")>();
+  return { ...actual, getJiraLink: vi.fn(actual.getJiraLink) };
+});
 // The hosted create dialogs only read the drafter's running flag; nothing
 // generates.
 vi.mock("@/features/issues/useGenerateIssueDraft", () => ({
@@ -145,6 +151,7 @@ afterEach(() => {
   vi.mocked(forgeStatus).mockReset();
   vi.mocked(listLocalIssues).mockReset();
   vi.mocked(createLocalIssue).mockReset();
+  vi.mocked(getJiraLink).mockReset();
   restoreScroll?.();
   restoreScroll = undefined;
   useUiStore.setState(useUiStore.getInitialState(), true);
@@ -672,11 +679,15 @@ describe("an issue opened from outside the list", () => {
   });
 
   it("a Jira issue in a repository with no Jira link disarms and keeps the tab", async () => {
+    vi.mocked(getJiraLink).mockResolvedValue(null);
+    st().setIssueListState(REPO, "closed");
     renderPanel();
+    await waitFor(() => expect(getJiraLink).toHaveBeenCalledWith(REPO));
     await ticks();
     act(() => st().selectIssueWithAlign({ kind: "jira", id: "PROJ-1" }));
     await waitFor(() => expect(armed()).toBe(false));
-    expect(st().listFilters.issueState).toBe("open");
+    await ticks();
+    expect(st().listFilters.issueState).toBe("closed");
     expect(forgeIssueView).not.toHaveBeenCalled();
   });
 

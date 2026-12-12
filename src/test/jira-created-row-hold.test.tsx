@@ -35,8 +35,15 @@ const LINK_A: JiraLink = {
   projectKey: "PROJ",
   projectName: "Project",
 };
+/** The same project key on another site. */
 const LINK_B: JiraLink = {
   siteHost: "other.atlassian.net",
+  projectKey: "PROJ",
+  projectName: "Project",
+};
+/** Another project on the same site. */
+const LINK_C: JiraLink = {
+  siteHost: "acme.atlassian.net",
   projectKey: "OTH",
   projectName: "Other",
 };
@@ -128,6 +135,18 @@ const read = (
 
 const keys = (rows: JiraIssueInfo[]) => rows.map((r) => r.key);
 
+/** The keys the create hook holds under LINK_A, oldest first. */
+const heldKeys = (client: QueryClient) =>
+  client
+    .getQueryData<{ key: string; at: number }[]>([
+      "repo",
+      REPO,
+      "jira-created",
+      LINK_A.siteHost,
+      LINK_A.projectKey,
+    ])
+    ?.map((h) => h.key);
+
 beforeEach(() => {
   answerPage([row("PROJ-1", "new")]);
   answerDetail("new");
@@ -191,6 +210,13 @@ describe("a created Jira issue Jira's search has not listed yet", () => {
     expect(keys(await read(client, "open"))).toEqual(["PROJ-1"]);
   });
 
+  it("a detail answered under another key of the same project adds no row", async () => {
+    answerDetail("new", "PROJ-13");
+    const { client, wrapper } = setup();
+    await create(wrapper);
+    expect(keys(await read(client, "open"))).toEqual(["PROJ-1"]);
+  });
+
   it("a created issue already Done is listed in closed and all, not open", async () => {
     answerDetail("done");
     const { client, wrapper } = setup();
@@ -230,6 +256,7 @@ describe("a created Jira issue Jira's search has not listed yet", () => {
     });
     expect((await read(client, "open", LINK_A))[0]?.key).toBe(CREATED);
     expect(keys(await read(client, "open", LINK_B))).not.toContain(CREATED);
+    expect(keys(await read(client, "open", LINK_C))).not.toContain(CREATED);
   });
 });
 
@@ -257,8 +284,10 @@ describe("how long a created issue is held", () => {
   });
 
   it("two creates seconds apart list newest first, before the page", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const { client, wrapper } = setup();
     await create(wrapper, CREATED);
+    vi.setSystemTime(Date.now() + 5_000);
     await create(wrapper, LATER);
     expect(keys(await read(client, "open"))).toEqual([
       LATER,
@@ -295,9 +324,75 @@ describe("how long a created issue is held", () => {
     answerDetail("new", CREATED.toLowerCase());
     const { client, wrapper } = setup();
     await create(wrapper);
-    const rows = await read(client, "open");
-    expect(rows[0]?.key.toUpperCase()).toBe(CREATED);
-    expect(rows).toHaveLength(2);
+    expect(keys(await read(client, "open"))).toEqual([CREATED, "PROJ-1"]);
+  });
+
+  it("a page that lists the held key in another letter case ends the hold", async () => {
+    const { client, wrapper } = setup();
+    await create(wrapper);
+    answerPage([row(CREATED.toLowerCase(), "new"), row("PROJ-1", "new")]);
+    expect(keys(await read(client, "open"))).toEqual([
+      CREATED.toLowerCase(),
+      "PROJ-1",
+    ]);
+    expect(jiraIssueView).not.toHaveBeenCalled();
+    expect(heldKeys(client)).toEqual([]);
+  });
+
+  it("a held detail read that never answers lets the list answer the page once 3 s pass", async () => {
+    const { client, wrapper } = setup();
+    await create(wrapper);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let started!: () => void;
+    const begun = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    vi.mocked(jiraIssueView).mockImplementation(() => {
+      started();
+      return new Promise<JiraIssueDetails>(() => undefined);
+    });
+    let answered: JiraIssueInfo[] | undefined;
+    void read(client, "open").then((rows) => {
+      answered = rows;
+    });
+    // The deadline is armed in the same turn as the detail read.
+    await begun;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_999);
+    });
+    expect(answered).toBeUndefined();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(answered && keys(answered)).toEqual(["PROJ-1"]);
+    expect(heldKeys(client)).toEqual([CREATED]);
+    answerDetail("new");
+    expect(keys(await read(client, "open"))).toEqual([CREATED, "PROJ-1"]);
+  });
+
+  it("a list read whose held detail answers leaves no timer behind", async () => {
+    const { client, wrapper } = setup();
+    await create(wrapper);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    // No collection timer for the list entry, so only the read's own count.
+    const rows = await client.fetchQuery({
+      ...jiraIssuesOptions(REPO, LINK_A, "open"),
+      staleTime: 0,
+      gcTime: Number.POSITIVE_INFINITY,
+    });
+    expect(keys(rows)).toEqual([CREATED, "PROJ-1"]);
+    // Runs the cache's zero-delay notifications only.
+    vi.advanceTimersByTime(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a create after an earlier entry's cap leaves only the new key held", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { client, wrapper } = setup();
+    await create(wrapper, CREATED);
+    vi.setSystemTime(Date.now() + 121_000);
+    await create(wrapper, LATER);
+    expect(heldKeys(client)).toEqual([LATER]);
   });
 
   it("a key just inside the cap is still held", async () => {

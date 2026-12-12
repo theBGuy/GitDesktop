@@ -21,6 +21,7 @@ import {
   forgeStatus,
   gitRemotes,
 } from "@/lib/git/api";
+import { repoKeys } from "@/lib/git/queries";
 import type { ForgeImplemented, ForgeStatus } from "@/lib/git/types";
 import { listLocalIssues } from "@/lib/issues/local";
 import {
@@ -158,6 +159,31 @@ function answerLists(pages: Record<JiraState, JiraIssueInfo[][]>) {
       return list[n] ?? [];
     },
   );
+}
+
+/** Answers each Open read `n` with `immediate[n]` at once, and any other only
+ *  when `answer(n, rows)` runs; Closed reads answer empty. The stamp is strict,
+ *  so a re-read a test waits on is answered after a real tick. */
+function deferOpenReads(immediate: Record<number, JiraIssueInfo[]>) {
+  const waiting: ((rows: JiraIssueInfo[]) => void)[] = [];
+  let calls = 0;
+  vi.mocked(jiraIssueList).mockImplementation(async (_s, _p, state) => {
+    if (state === "closed") return [];
+    const n = calls++;
+    const now = immediate[n];
+    if (now) return now;
+    return new Promise<JiraIssueInfo[]>((resolve) => {
+      waiting[n] = resolve;
+    });
+  });
+  return {
+    answer: (n: number, rows: JiraIssueInfo[]) =>
+      act(async () => {
+        const resolve = waiting[n];
+        if (!resolve) throw new Error(`open read ${n} is not waiting`);
+        resolve(rows);
+      }),
+  };
 }
 
 /** Every detail read answers at once under its requested key. */
@@ -603,6 +629,7 @@ describe("a Jira issue opened from outside the list", () => {
   // Jira may answer a moved issue's old key with the issue under its new key.
   it.each([
     { answered: "OTHER-7", tab: "open" },
+    { answered: "PROJ-4", tab: "open" },
     { answered: "proj-3", tab: "closed" },
   ])(
     "an answer under the key $answered lands the list on $tab",
@@ -648,4 +675,188 @@ describe("a Jira issue opened from outside the list", () => {
       expect(st().listFilters.issueState).toBe("open");
     },
   );
+
+  // The remote section sits above the Jira section, so its first page moves
+  // a Jira row already on screen.
+  it("a Jira row's scroll waits for the remote list's first load, then scrolls once", async () => {
+    const scrolled = recordScrolls();
+    answerDetail("indeterminate");
+    answerLists({ open: [[jiraRow("PROJ-7", "indeterminate")]], closed: [[]] });
+    const pending: (() => void)[] = [];
+    vi.mocked(forgeIssueListPage).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          pending.push(() => resolve({ rows: [], capped: false }));
+        }),
+    );
+    renderPanel();
+    await waitFor(() => expect(jiraListCalls("open")).toBe(1));
+    await waitFor(() => expect(forgeIssueListPage).toHaveBeenCalled());
+    await ticks();
+    await arm("PROJ-7");
+    await waitFor(() => expect(armed()).toBe(false));
+    await ticks();
+    expect(scrolled).not.toContain("jira:PROJ-7");
+    await act(async () => {
+      for (const release of pending) release();
+    });
+    await waitFor(() => expect(scrolled).toContain("jira:PROJ-7"));
+    await ticks();
+    expect(scrolled.filter((r) => r === "jira:PROJ-7")).toHaveLength(1);
+  });
+
+  // The departing tab's remote page stands in as a placeholder while the
+  // landing tab's first page loads.
+  it("a Jira row's scroll after a tab move waits for the landing tab's remote page behind a placeholder", async () => {
+    const scrolled = recordScrolls();
+    answerDetail("done");
+    answerLists({ open: [[]], closed: [[jiraRow("PROJ-7", "done")]] });
+    const pending: (() => void)[] = [];
+    vi.mocked(forgeIssueListPage).mockImplementation(async (_r, state) => {
+      if (state !== "closed") return { rows: [], capped: false };
+      return new Promise((resolve) => {
+        pending.push(() => resolve({ rows: [], capped: false }));
+      });
+    });
+    renderPanel();
+    await waitFor(() => expect(jiraListCalls("open")).toBe(1));
+    await ticks();
+    await arm("PROJ-7");
+    await waitFor(() => expect(st().listFilters.issueState).toBe("closed"));
+    await waitFor(() => expect(armed()).toBe(false));
+    await waitFor(() => expect(pending.length).toBeGreaterThan(0));
+    await waitFor(() =>
+      expect(document.querySelector('[data-row="jira:PROJ-7"]')).not.toBeNull(),
+    );
+    await ticks();
+    expect(scrolled).not.toContain("jira:PROJ-7");
+    await act(async () => {
+      for (const release of pending) release();
+    });
+    await waitFor(() => expect(scrolled).toContain("jira:PROJ-7"));
+    await ticks();
+    expect(scrolled.filter((r) => r === "jira:PROJ-7")).toHaveLength(1);
+  });
+
+  it("a Jira landing read without the row retires the scroll while the remote first load is held", async () => {
+    const scrolled = recordScrolls();
+    answerDetail("indeterminate");
+    const open = deferOpenReads({
+      0: [],
+      2: [jiraRow("PROJ-7", "indeterminate")],
+    });
+    const pending: (() => void)[] = [];
+    vi.mocked(forgeIssueListPage).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          pending.push(() => resolve({ rows: [], capped: false }));
+        }),
+    );
+    const client = renderPanel();
+    await waitFor(() => expect(jiraListCalls("open")).toBe(1));
+    await waitFor(() => expect(forgeIssueListPage).toHaveBeenCalled());
+    await ticks();
+    await arm("PROJ-7");
+    await waitFor(() => expect(armed()).toBe(false));
+    await waitFor(() => expect(jiraListCalls("open")).toBe(2));
+    await ticks();
+    await open.answer(1, []);
+    await ticks();
+    await act(async () => {
+      void client.refetchQueries({ queryKey: ["repo", REPO, "jira-issues"] });
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-row="jira:PROJ-7"]')).not.toBeNull(),
+    );
+    await ticks();
+    await act(async () => {
+      for (const release of pending) release();
+    });
+    await waitFor(() =>
+      expect(
+        client
+          .getQueryCache()
+          .findAll({ queryKey: repoKeys.issueList(REPO) })
+          .some((q) => q.state.status === "success"),
+      ).toBe(true),
+    );
+    await ticks();
+    expect(scrolled).not.toContain("jira:PROJ-7");
+  });
+
+  it("a collapsed remote section does not hold a Jira row's scroll", async () => {
+    const scrolled = recordScrolls();
+    const settings = await loadSettings();
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...settings,
+      collapsedConversationSections: ["issues:remote"],
+    });
+    answerDetail("indeterminate");
+    answerLists({ open: [[jiraRow("PROJ-7", "indeterminate")]], closed: [[]] });
+    vi.mocked(forgeIssueListPage).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    renderPanel();
+    await waitFor(() => expect(jiraListCalls("open")).toBe(1));
+    await waitFor(() => expect(forgeIssueListPage).toHaveBeenCalled());
+    await ticks();
+    await arm("PROJ-7");
+    await waitFor(() => expect(armed()).toBe(false));
+    await waitFor(() => expect(scrolled).toContain("jira:PROJ-7"));
+  });
+
+  it("a remote read parked offline does not hold a Jira row's scroll", async () => {
+    const scrolled = recordScrolls();
+    answerDetail("indeterminate");
+    answerLists({ open: [[jiraRow("PROJ-7", "indeterminate")]], closed: [[]] });
+    act(() => onlineManager.setOnline(false));
+    // The Jira reads run offline here, so only the remote read parks.
+    const client = renderPanel((c) => {
+      for (const ns of ["jira-issues", "jira-issue"])
+        c.setQueryDefaults(["repo", REPO, ns], { networkMode: "always" });
+    });
+    await waitFor(() => expect(jiraListCalls("open")).toBe(1));
+    await waitFor(() =>
+      expect(
+        client
+          .getQueryCache()
+          .findAll({ queryKey: repoKeys.issueList(REPO) })
+          .some(
+            (q) =>
+              q.state.status === "pending" && q.state.fetchStatus === "paused",
+          ),
+      ).toBe(true),
+    );
+    await ticks();
+    await arm("PROJ-7");
+    await waitFor(() => expect(armed()).toBe(false));
+    await waitFor(() => expect(scrolled).toContain("jira:PROJ-7"));
+    expect(forgeIssueListPage).not.toHaveBeenCalled();
+  });
+
+  it("a landing re-read that lacks the issue retires the scroll, and a later read that lists it scrolls nothing", async () => {
+    const scrolled = recordScrolls();
+    answerDetail("indeterminate");
+    const open = deferOpenReads({
+      0: [],
+      2: [jiraRow("PROJ-7", "indeterminate")],
+    });
+    const client = renderPanel();
+    await waitFor(() => expect(jiraListCalls("open")).toBe(1));
+    await ticks();
+    await arm("PROJ-7");
+    await waitFor(() => expect(armed()).toBe(false));
+    await waitFor(() => expect(jiraListCalls("open")).toBe(2));
+    await ticks();
+    await open.answer(1, []);
+    await ticks();
+    await act(async () => {
+      void client.refetchQueries({ queryKey: ["repo", REPO, "jira-issues"] });
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-row="jira:PROJ-7"]')).not.toBeNull(),
+    );
+    await ticks();
+    expect(scrolled).not.toContain("jira:PROJ-7");
+  });
 });

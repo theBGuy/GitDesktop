@@ -79,6 +79,18 @@ impl GitDesktopMcp {
         let issue = crate::forge::jira::issue_view(&link.site_host, &args.key)
             .await
             .map_err(app_err)?;
+        // A moved issue can answer under another project's key; the link gate covers the
+        // answer too, and its refusal names only the requested key so the other project's
+        // identifier never reaches the response.
+        if ensure_key_in_project(&issue.key, &link).is_err() {
+            return Err(McpError::invalid_request(
+                format!(
+                    "Key {} no longer resolves to an issue of the linked project {}.",
+                    args.key, link.project_key
+                ),
+                None,
+            ));
+        }
         json_result_untrusted(&issue)
     }
 }

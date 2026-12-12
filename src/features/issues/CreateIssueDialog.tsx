@@ -391,9 +391,10 @@ export function CreateIssueDialog({
          *  created it: every path here runs after an await the dialog can outlive,
          *  and `selectIssueWithAlign` carries no repo, so elsewhere it would select
          *  an unrelated issue. It arms the list align, since the list's tab may not
-         *  list the new issue. The select also needs a settled lens verdict equal to
-         *  the submit-time lens, or the number would resolve in another repository.
-         *  The toast names the issue and its URL wherever the user ended up. */
+         *  list the new issue. The select also needs a cached lens verdict (stored
+         *  origin, or every lens cache answered) equal to the submit-time lens, or
+         *  the number would resolve in another repository. The toast names the issue
+         *  and its URL wherever the user ended up. */
         function openCreatedIssue() {
           if (number === null) return;
           if (useUiStore.getState().repoPath !== repoPath) return;

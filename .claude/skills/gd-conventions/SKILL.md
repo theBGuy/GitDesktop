@@ -1343,11 +1343,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `rereadAfterAlign` in `src/features/conversations/useOpenAlign.ts`;
   `useOpenAlignRead`'s `answered` already waits for a forge answer read
   after the arm, so a list adds no check of its own; a list that gains an
-  align adopts them, never a copy of a panel's; the Issues list's Jira arm
-  is the one panel-local state read, by owner ruling: it settles on the Jira
-  detail at rest, and its timing limits are recorded, not fixed), and an
-  explicit commit
-  open (`openCommit`, from Blame or History's own off-branch **Open
+  align adopts them, never a copy of a panel's; the Issues list's Jira arm reads
+  its state through a panel-local detail read, by owner ruling (the pull request
+  list's merge-state probe is the other panel-local read): it settles on the Jira
+  detail at rest, and its timing limits are recorded, not fixed), and an explicit
+  commit open (`openCommit`, from Blame or History's own off-branch **Open
   commit**), which arms `pendingCommitReveal` for History's reveal to consume
   through `settleCommitReveal`. The reveal runs even for an unchanged selection,
   since a return restores it, and an armed one waits for the scroller to

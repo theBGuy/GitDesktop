@@ -232,10 +232,10 @@ export function JiraIssueSidebar({
           <button
             type="button"
             // A link hop to the parent: this view already lives inside the Issues
-            // tab, so `selectIssueWithAlign` alone re-targets it and aligns the
-            // list, with no `setRepoTab`. The `issue.parent` check only satisfies
-            // the compiler: the outer guard's narrowing doesn't reach into a
-            // callback (TS18047).
+            // tab, so `selectIssueWithAlign` alone re-targets it and arms the list's
+            // align (a parent in another project disarms it), with no `setRepoTab`.
+            // The `issue.parent` check only satisfies the compiler: the outer
+            // guard's narrowing doesn't reach into a callback (TS18047).
             onClick={() => {
               if (!issue.parent) return;
               markLinkHop();

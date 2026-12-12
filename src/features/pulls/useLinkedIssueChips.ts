@@ -1047,12 +1047,14 @@ export function useJiraMentionChips(opts: {
     activeRef.current = active;
   }, [active]);
 
-  // Resolve a chip's summary/status once; a failed probe leaves the chip as it is.
+  // Resolve a chip's summary/status once; a failed probe, or an answer under
+  // another key, leaves the chip as it is.
   function probeSummary(gen: number, siteHost: string, key: string) {
     probedRef.current.add(key);
     jiraIssueView(siteHost, key)
       .then((issue) => {
         if (generationRef.current !== gen) return;
+        if (issue.key.toUpperCase() !== key.toUpperCase()) return;
         setChips((prev) =>
           prev.map((c) =>
             c.key === key && c.summary === ""
@@ -1224,6 +1226,8 @@ export function useJiraMentionChips(opts: {
               probedRef.current.delete(key);
               return;
             }
+            // An answer under another key is not the issue the text named.
+            if (issue.key.toUpperCase() !== key.toUpperCase()) return;
             setChips((prev) =>
               prev.some((c) => c.key === key)
                 ? prev

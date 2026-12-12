@@ -263,7 +263,8 @@ export function jiraIssuesOptions(
         state,
         page,
       );
-      // The list sorts newest-updated first, so a just-created issue leads it.
+      // Held rows go first: the page sorts newest-updated first, and a
+      // just-created issue is about the newest.
       return held.length > 0 ? [...held, ...page] : page;
     },
     staleTime: 30_000,
@@ -272,13 +273,18 @@ export function jiraIssuesOptions(
 
 /** The longest a created issue is held in the list reads. Jira's search lists a
  *  new issue seconds after the create answers (measured live 2026-12-11: between
- *  2.4 s and 5.1 s), which ends its hold; the cap ends one Jira never lists. */
+ *  2.4 s and 5.1 s), and the first list read that sees it there ends the hold;
+ *  the cap ends one Jira never lists. */
 const JIRA_CREATED_HOLD_MS = 120_000;
+
+/** How long a list read waits for one held issue's detail. The Jira client's
+ *  request timeout is two minutes, and the list read does not answer before it. */
+const JIRA_HELD_READ_DEADLINE_MS = 3_000;
 
 /** The issues this app created in a linked project, newest last. A list read
  *  whose page lists a key drops it, and entries past the cap are ignored and
  *  dropped at the next create. Outside {@link jiraIssuesKey} and the jira-issue
- *  namespace, so no Jira invalidation drops the record. */
+ *  namespace, so no Jira invalidation touches the record. */
 type JiraCreatedHold = { key: string; at: number }[];
 
 const jiraCreatedKey = (repo: string, link: JiraLink) =>
@@ -317,8 +323,9 @@ function jiraListRow(d: JiraIssueDetails): JiraIssueInfo {
  *  the end of the hold for every key `page` lists. Each detail is read directly,
  *  so a Refresh shows a change made outside the app (a cached one can be stale,
  *  and an imperative fetch could join a read parked offline and hang this list
- *  read); a failed read or an answer under another key adds no row, and never
- *  fails the list. */
+ *  read); a failed read, one past {@link JIRA_HELD_READ_DEADLINE_MS} (its key
+ *  stays held) or an answer under another key adds no row, and never fails the
+ *  list. Keys compare upper-cased, and a row carries the held key's spelling. */
 async function heldCreatedRows(
   client: QueryClient,
   repo: string,
@@ -329,25 +336,38 @@ async function heldCreatedRows(
   const holdKey = jiraCreatedKey(repo, link);
   const hold = client.getQueryData<JiraCreatedHold>(holdKey);
   if (!hold || hold.length === 0) return [];
-  const listed = new Set(page.map((r) => r.key));
-  if (hold.some((h) => listed.has(h.key))) {
+  const listed = new Set(page.map((r) => r.key.toUpperCase()));
+  const isListed = (h: { key: string }) => listed.has(h.key.toUpperCase());
+  if (hold.some(isListed)) {
     client.setQueryData<JiraCreatedHold>(holdKey, (prev) =>
-      prev?.filter((h) => !listed.has(h.key)),
+      prev?.filter((h) => !isListed(h)),
     );
   }
   const now = Date.now();
   const keys = hold
-    .filter((h) => now - h.at < JIRA_CREATED_HOLD_MS && !listed.has(h.key))
+    .filter((h) => now - h.at < JIRA_CREATED_HOLD_MS && !isListed(h))
     .map((h) => h.key)
     .reverse();
   const rows = await Promise.all(
     keys.map(async (key) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), JIRA_HELD_READ_DEADLINE_MS);
+      });
       try {
-        const d = await jiraIssueView(link.siteHost, key);
-        if (d.key.toUpperCase() !== key.toUpperCase()) return null;
-        return inJiraState(d.statusCategory, state) ? jiraListRow(d) : null;
+        const d = await Promise.race([
+          jiraIssueView(link.siteHost, key),
+          deadline,
+        ]);
+        if (d === null || d.key.toUpperCase() !== key.toUpperCase())
+          return null;
+        return inJiraState(d.statusCategory, state)
+          ? { ...jiraListRow(d), key }
+          : null;
       } catch {
         return null;
+      } finally {
+        clearTimeout(timer);
       }
     }),
   );
@@ -390,8 +410,9 @@ const jiraIssueDetailKey = (repo: string, site: string, key: string | null) =>
   ["repo", repo, "jira-issue", site, key] as const;
 
 /** One issue's detail read, spread by {@link useJiraIssue} and the Issues list's align.
- *  Site is in the key so a re-link to another site never serves the prior site's
- *  detail; a caller with no link or key keeps the read disabled. */
+ *  Site is in the key, so a re-link reads its own entry for the same key (a caller's
+ *  placeholder can still show the prior one); a caller with no link or key keeps the
+ *  read disabled. */
 export function jiraIssueDetailOptions(
   repo: string,
   siteHost: string,
@@ -1063,8 +1084,8 @@ export function useJiraCommentDelete(
 }
 
 /** Create an issue. Holds the new issue in the list reads until Jira's search
- *  lists it, and invalidates the repo's Jira caches on settle; the caller
- *  handles selecting it + the toast. */
+ *  lists it or the two-minute cap passes, and invalidates the repo's Jira
+ *  caches on settle; the caller handles selecting it + the toast. */
 export function useJiraCreateIssue(
   repo: string,
   link: JiraLink | null | undefined,
