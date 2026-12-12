@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { getVersion } from "@tauri-apps/api/app";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   afterAll,
@@ -17,6 +17,7 @@ import {
   loadSettings,
   saveSettingsMerged,
 } from "@/lib/settings/api";
+import { card, flushFrames, stubFocusVisible } from "./popup-focus";
 import { unmockedCommands } from "./setup";
 
 // What's new opens on Got it, so a reflexive Enter dismisses it and no link in
@@ -65,17 +66,6 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
-const card = () => document.querySelector('[data-slot="hover-card-content"]');
-
-async function flushFrames() {
-  for (let i = 0; i < 2; i++) {
-    await act(
-      () =>
-        new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
-    );
-  }
-}
-
 async function openWhatsNew(version: string) {
   vi.mocked(getVersion).mockResolvedValue(version);
   const client = new QueryClient({
@@ -122,20 +112,9 @@ describe("What's new", () => {
     const gotIt = screen.getByRole("button", { name: "Got it" });
     await waitFor(() => expect(gotIt).toHaveFocus());
     const last = popup.querySelectorAll<HTMLAnchorElement>("a[href]")[1];
-    // jsdom answers `:focus-visible` false on this keyboard path (its heuristic
-    // reads the event history); a real engine matches a Tab arrival.
-    const matches = Element.prototype.matches;
-    vi.spyOn(last, "matches").mockImplementation(function (
-      this: Element,
-      selector: string,
-    ) {
-      return selector === ":focus-visible"
-        ? true
-        : matches.call(this, selector);
-    });
+    stubFocusVisible(last);
     await user.tab({ shift: true });
     expect(last).toHaveFocus();
-    expect(last.matches(":focus-visible")).toBe(true);
     await waitFor(() => expect(card()).not.toBeNull());
   });
 

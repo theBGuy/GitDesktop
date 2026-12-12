@@ -14,6 +14,7 @@ import { DebugJobDialog } from "@/features/actions/DebugJobDialog";
 import { forgeJobLogs, type RunJob } from "@/lib/github/actions";
 import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
 import { settingsKeys } from "@/lib/settings/queries";
+import { card, flushFrames } from "./popup-focus";
 import { unmockedCommands } from "./setup";
 
 // Debug with AI opens on Close every time: neither a running analysis's Cancel
@@ -95,17 +96,6 @@ beforeEach(() => {
 
 afterEach(() => vi.restoreAllMocks());
 afterAll(() => expect(unmockedCommands).toEqual([]));
-
-const card = () => document.querySelector('[data-slot="hover-card-content"]');
-
-async function flushFrames() {
-  for (let i = 0; i < 2; i++) {
-    await act(
-      () =>
-        new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
-    );
-  }
-}
 
 /** Mounted closed, so the analysis is already running when the dialog opens:
  *  closing never cancels it, and a reopen resumes it. The settings are read

@@ -16,6 +16,10 @@ import { clipTitleFromText } from "@/lib/clip-title";
 import { parseableDate } from "@/lib/time";
 import { useRetained } from "@/lib/use-retained";
 
+const viewportOf = (popup: HTMLElement | null) =>
+  popup?.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]') ??
+  null;
+
 /**
  * Viewer for automated commit reviews, the one review target with no comment
  * surface of its own. Opened from the completion toast or the result's inbox
@@ -31,19 +35,23 @@ export function AutomationResultDialog() {
   const shownResult = useRetained(result);
   const popupRef = useRef<HTMLDivElement>(null);
   const shownId = shownResult?.id;
-  // One viewport serves every result, so another result starts at its top
-  // instead of the previous one's offset. Focus on a control inside the body
-  // (a link React reused) moves to the viewport, so Enter can't follow a link
-  // now off screen; focus anywhere else stays where it is.
+  // The viewport this popup opened on, recorded at its initial focus: the
+  // popup mounts after the commit that opens it, so no effect run sees it.
+  const openedViewportRef = useRef<HTMLElement | null>(null);
+  // One viewport serves every result, so each result starts at its top. On a
+  // switch, focus in the body (a reused link) or dropped to the page with a
+  // removed one moves to the viewport, before Base UI would restore it to the
+  // last tabbable; an open leaves focus to initialFocus.
   useLayoutEffect(() => {
     if (shownId === undefined) return;
-    const viewport = popupRef.current?.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-viewport"]',
-    );
+    const viewport = viewportOf(popupRef.current);
     if (!viewport) return;
+    const switched = openedViewportRef.current === viewport;
     viewport.scrollTop = 0;
     const active = document.activeElement;
-    if (active && active !== viewport && viewport.contains(active))
+    if (active === viewport) return;
+    const dropped = active === null || active === document.body;
+    if ((active && viewport.contains(active)) || (switched && dropped))
       viewport.focus();
   }, [shownId]);
 
@@ -59,11 +67,10 @@ export function AutomationResultDialog() {
         className="flex max-h-[80vh] flex-col sm:max-w-2xl"
         // The review's scroll viewport, not the first tabbable: arrows scroll at
         // once, and opening a dialog must never arm a link in the review.
-        initialFocus={() =>
-          popupRef.current?.querySelector<HTMLElement>(
-            '[data-slot="scroll-area-viewport"]',
-          ) ?? null
-        }
+        initialFocus={() => {
+          openedViewportRef.current = viewportOf(popupRef.current);
+          return openedViewportRef.current;
+        }}
       >
         <DialogHeader>
           <DialogTitle className="pr-8">

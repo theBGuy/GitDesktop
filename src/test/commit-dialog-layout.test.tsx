@@ -21,6 +21,7 @@ import { CommitDialog } from "@/features/commit/CommitDialog";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+import { flushFrames } from "./popup-focus";
 import { unmockedCommands } from "./setup";
 
 // The Commit dialog's middle region: a tab stop only while it scrolls, the
@@ -180,15 +181,6 @@ async function openDialog() {
   return { popup, region };
 }
 
-async function flushFrames() {
-  for (let i = 0; i < 2; i++) {
-    await act(
-      () =>
-        new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
-    );
-  }
-}
-
 /** Runs the observer callbacks that watch the region, as a resize would. */
 function resizeRegion(region: Element) {
   const watching = observers.filter((o) => o.targets.has(region));
@@ -203,10 +195,12 @@ function expectTabStop(region: HTMLElement) {
   expect(region).toHaveAttribute("role", "group");
   expect(region).toHaveAccessibleName(REGION_NAME);
   expect(region).toHaveClass(
-    "outline-hidden",
+    "focus-visible:outline-hidden",
     "focus-visible:ring-1",
     "focus-visible:ring-ring/50",
   );
+  // Unprefixed, forced colors draws its outline on the region while unfocused.
+  expect(region).not.toHaveClass("outline-hidden");
 }
 
 function expectNoTabStop(region: HTMLElement) {
@@ -214,6 +208,7 @@ function expectNoTabStop(region: HTMLElement) {
   expect(region).not.toHaveAttribute("role");
   expect(region).not.toHaveAttribute("aria-label");
   expect(region).not.toHaveClass("focus-visible:ring-1");
+  expect(region).not.toHaveClass("focus-visible:outline-hidden");
 }
 
 describe("the Commit dialog's scroll region", () => {

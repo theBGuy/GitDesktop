@@ -195,7 +195,7 @@ export function CommitDialog({ repoPath }: { repoPath: string }) {
             DIALOG_SCROLL,
             "relative -mt-1 flex min-h-0 flex-1 flex-col gap-4 pt-1",
             regionStop &&
-              "outline-hidden focus-visible:ring-1 focus-visible:ring-ring/50",
+              "focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring/50",
           )}
         >
           {locked && (

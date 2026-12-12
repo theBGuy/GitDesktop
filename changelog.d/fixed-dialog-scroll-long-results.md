@@ -3,5 +3,5 @@
   the **Commit** dialog now scroll inside their dialog, by wheel, scrollbar or
   keyboard. On a short window the **Commit** dialog keeps its Commit button in
   view and scrolls its fields instead, and a very long commit subject in the
-  header of an AI review or audit stays to three lines, with the full subject on
-  hover.
+  header of an AI review or audit shows at most three lines, with the full
+  subject on hover.

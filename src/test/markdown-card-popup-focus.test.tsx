@@ -15,6 +15,12 @@ import {
 import { Markdown } from "@/components/markdown/markdown";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
+import {
+  card,
+  flushFrames,
+  openedPopup,
+  stubFocusVisible,
+} from "./popup-focus";
 import { unmockedCommands } from "./setup";
 
 // A Markdown link's preview card opens on a keyboard arrival, but never on the
@@ -40,8 +46,6 @@ afterAll(() => expect(unmockedCommands).toEqual([]));
 const TWO_LINKS =
   "[one](https://example.com/one) and [two](https://example.com/two)";
 
-const card = () => document.querySelector('[data-slot="hover-card-content"]');
-
 function withClient(children: ReactNode) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -49,49 +53,10 @@ function withClient(children: ReactNode) {
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
-/** Two animation frames, the card's focus route being one. */
-async function flushFrames() {
-  for (let i = 0; i < 2; i++) {
-    await act(
-      () =>
-        new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
-    );
-  }
-}
-
-/** jsdom's `:focus-visible` heuristic answers from the last key or pointer
- *  event and from earlier evaluations, not from how the browser would judge a
- *  keyboard-modality focus; this stands in for a real engine's answer, TRUE
- *  unless `visible` says otherwise. */
-function stubFocusVisible(
-  el: Element | typeof HTMLAnchorElement.prototype,
-  visible = true,
-) {
-  const matches = Element.prototype.matches;
-  vi.spyOn(el, "matches").mockImplementation(function (
-    this: Element,
-    selector: string,
-  ) {
-    return selector === ":focus-visible"
-      ? visible
-      : matches.call(this, selector);
-  });
-}
-
 function links(root: ParentNode): HTMLAnchorElement[] {
   const found = Array.from(root.querySelectorAll<HTMLAnchorElement>("a[href]"));
   expect(found).toHaveLength(2);
   return found;
-}
-
-/** Its focus moved inside the popup: Base UI focuses a microtask plus one frame
- *  after the open. */
-async function openedPopup() {
-  const popup = await screen.findByRole("dialog");
-  await waitFor(() =>
-    expect(popup.contains(document.activeElement)).toBe(true),
-  );
-  return popup;
 }
 
 function DialogHarness({
@@ -209,7 +174,6 @@ describe("a preview card inside a dialog", () => {
 
     await user.tab();
     expect(second).toHaveFocus();
-    expect(second.matches(":focus-visible")).toBe(true);
     await waitFor(() => expect(card()).not.toBeNull());
 
     await user.tab();
@@ -218,7 +182,6 @@ describe("a preview card inside a dialog", () => {
 
     await user.tab({ shift: true });
     expect(second).toHaveFocus();
-    expect(second.matches(":focus-visible")).toBe(true);
     await waitFor(() => expect(card()).not.toBeNull());
   });
 
@@ -276,7 +239,6 @@ describe("a preview card inside a dialog", () => {
     stubFocusVisible(second);
     await user.tab();
     expect(second).toHaveFocus();
-    expect(second.matches(":focus-visible")).toBe(true);
     await waitFor(() => expect(card()).not.toBeNull());
 
     act(() => setNested(true));
@@ -451,7 +413,6 @@ describe("a body's own role=dialog markup", () => {
     act(() => screen.getByRole("button", { name: "Before" }).focus());
     await user.tab();
     expect(link).toHaveFocus();
-    expect(link.matches(":focus-visible")).toBe(true);
     await waitFor(() => expect(card()).not.toBeNull());
   });
 
@@ -483,7 +444,6 @@ describe("a body's own role=dialog markup", () => {
     await waitFor(() => expect(card()).toBeNull());
     await user.tab({ shift: true });
     expect(link).toHaveFocus();
-    expect(link.matches(":focus-visible")).toBe(true);
     await waitFor(() => expect(card()).not.toBeNull());
   });
 
@@ -501,7 +461,6 @@ describe("a body's own role=dialog markup", () => {
     act(() => screen.getByRole("button", { name: "Before" }).focus());
     act(() => link.focus());
     expect(link).toHaveFocus();
-    expect(link.matches(":focus-visible")).toBe(true);
     await waitFor(() => expect(card()).not.toBeNull());
   });
 
@@ -531,7 +490,6 @@ describe("a body's own role=dialog markup", () => {
     stubFocusVisible(link);
     act(() => link.focus());
     expect(link).toHaveFocus();
-    expect(link.matches(":focus-visible")).toBe(true);
     await waitFor(() => expect(card()).not.toBeNull());
   });
 });
@@ -544,7 +502,6 @@ describe("a preview card outside any popup", () => {
     stubFocusVisible(first);
     act(() => first.focus());
     expect(first).toHaveFocus();
-    expect(first.matches(":focus-visible")).toBe(true);
     await waitFor(() => expect(card()).not.toBeNull());
   });
 

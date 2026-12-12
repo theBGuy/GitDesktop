@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { type ReactNode, useState } from "react";
 import {
@@ -15,6 +15,12 @@ import { BoardCard } from "@/features/projects/BoardCard";
 import { TitleCell } from "@/features/projects/TableCell";
 import type { BoardItem } from "@/lib/git/types";
 import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
+import {
+  card,
+  flushFrames,
+  openedPopup,
+  stubFocusVisible,
+} from "./popup-focus";
 import { unmockedCommands } from "./setup";
 
 // A project draft's notes open on the peek itself, so a reflexive Enter can't
@@ -55,45 +61,11 @@ function draft(body: string): BoardItem {
   };
 }
 
-const card = () => document.querySelector('[data-slot="hover-card-content"]');
-
 function withClient(children: ReactNode) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
-}
-
-async function flushFrames() {
-  for (let i = 0; i < 2; i++) {
-    await act(
-      () =>
-        new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
-    );
-  }
-}
-
-/** jsdom's `:focus-visible` heuristic answers from the last key or pointer
- *  event and from earlier evaluations (it reads false under full-suite load);
- *  this stands in for a real engine's TRUE on a Tab arrival. */
-function stubFocusVisible(el: Element) {
-  const matches = Element.prototype.matches;
-  vi.spyOn(el, "matches").mockImplementation(function (
-    this: Element,
-    selector: string,
-  ) {
-    return selector === ":focus-visible" ? true : matches.call(this, selector);
-  });
-}
-
-/** Its focus moved inside the popup: Base UI focuses a microtask plus one frame
- *  after the open. */
-async function openedPeek() {
-  const popup = await screen.findByRole("dialog");
-  await waitFor(() =>
-    expect(popup.contains(document.activeElement)).toBe(true),
-  );
-  return popup;
 }
 
 const NO_FIELDS: never[] = [];
@@ -138,7 +110,7 @@ describe("a board card's draft notes", () => {
         expect(trigger).toHaveFocus();
         await user.keyboard("{Enter}");
       }
-      const popup = await openedPeek();
+      const popup = await openedPopup();
       expect(popup.querySelector("a[href]")).not.toBeNull();
       await waitFor(() => expect(popup).toHaveFocus());
       await flushFrames();
@@ -149,7 +121,7 @@ describe("a board card's draft notes", () => {
   it("then reach the link with Tab, which opens its card", async () => {
     const user = userEvent.setup();
     await user.click(renderCard(draft(LEADING_LINK)));
-    const popup = await openedPeek();
+    const popup = await openedPopup();
     await waitFor(() => expect(popup).toHaveFocus());
     const link = popup.querySelector<HTMLAnchorElement>("a[href]");
     if (link === null) throw new Error("no link rendered");
@@ -165,7 +137,6 @@ describe("a board card's draft notes", () => {
     await user.tab();
     expect(link).toHaveFocus();
     expect(arrivedFrom).toBe(popup);
-    expect(link.matches(":focus-visible")).toBe(true);
     await waitFor(() => expect(card()).not.toBeNull());
   });
 
@@ -173,7 +144,7 @@ describe("a board card's draft notes", () => {
     const user = userEvent.setup();
     const trigger = renderCard(draft(LEADING_LINK));
     await user.click(trigger);
-    const popup = await openedPeek();
+    const popup = await openedPopup();
     await waitFor(() => expect(popup).toHaveFocus());
     await user.keyboard("{Escape}");
     await waitFor(() =>
@@ -185,7 +156,7 @@ describe("a board card's draft notes", () => {
   it("open on the peek when they hold nothing tabbable", async () => {
     const user = userEvent.setup();
     await user.click(renderCard(draft("Plain notes, no links.")));
-    const popup = await openedPeek();
+    const popup = await openedPopup();
     expect(popup.querySelector("a, summary, [tabindex='0']")).toBeNull();
     await waitFor(() => expect(popup).toHaveFocus());
   });
@@ -217,7 +188,7 @@ describe("a table Title cell's draft peek", () => {
       );
     }
     render(withClient(<Table />));
-    const popup = await openedPeek();
+    const popup = await openedPopup();
     expect(popup.querySelector("a[href]")).not.toBeNull();
     await waitFor(() => expect(popup).toHaveFocus());
     await flushFrames();
