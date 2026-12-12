@@ -22,6 +22,7 @@ import {
   flushFrames,
   openedPopup,
   stubFocusVisible,
+  viewportIn,
 } from "./popup-focus";
 import { unmockedCommands } from "./setup";
 
@@ -142,10 +143,7 @@ describe("What's new", () => {
     size("scrollWidth", 400);
     size("clientWidth", 400);
     const popup = await openWhatsNew("9.9.8");
-    const viewport = popup.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-viewport"]',
-    );
-    if (viewport === null) throw new Error("no viewport rendered");
+    const viewport = viewportIn(popup);
     await waitFor(() => expect(viewport.tabIndex).toBe(0));
     const gotIt = screen.getByRole("button", { name: "Got it" });
     await waitFor(() => expect(gotIt).toHaveFocus());

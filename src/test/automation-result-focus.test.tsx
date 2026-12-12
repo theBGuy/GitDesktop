@@ -16,7 +16,7 @@ import {
   useAutomationResults,
 } from "@/lib/automations/results";
 import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
-import { card, flushFrames, openedPopup } from "./popup-focus";
+import { card, flushFrames, openedPopup, viewportIn } from "./popup-focus";
 import { unmockedCommands } from "./setup";
 
 // An automation result opens on its review's scroll viewport, so arrows scroll
@@ -73,14 +73,6 @@ function renderDialog() {
   );
 }
 
-function viewportIn(popup: HTMLElement) {
-  const viewport = popup.querySelector<HTMLElement>(
-    '[data-slot="scroll-area-viewport"]',
-  );
-  if (viewport === null) throw new Error("no viewport rendered");
-  return viewport;
-}
-
 /** Opens the first of two results whose bodies render the same Markdown, the
  *  viewport holding a 300px offset (jsdom keeps none of its own). */
 async function openWithTwoResults() {
@@ -116,9 +108,7 @@ describe("an automation result", () => {
 
     act(() => useAutomationResults.getState().setOpen(OTHER.id));
     expect(popup).toHaveTextContent("Split the lexer");
-    expect(popup.querySelector('[data-slot="scroll-area-viewport"]')).toBe(
-      viewport,
-    );
+    expect(viewportIn(popup)).toBe(viewport);
     expect(viewport.scrollTop).toBe(0);
     expect(viewport).toHaveFocus();
   });

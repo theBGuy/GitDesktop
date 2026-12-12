@@ -40,3 +40,12 @@ export async function openedPopup() {
   );
   return popup;
 }
+
+/** The popup's scroll viewport; throws when none rendered. */
+export function viewportIn(popup: HTMLElement) {
+  const viewport = popup.querySelector<HTMLElement>(
+    '[data-slot="scroll-area-viewport"]',
+  );
+  if (viewport === null) throw new Error("no viewport rendered");
+  return viewport;
+}
