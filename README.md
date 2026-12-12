@@ -1511,6 +1511,16 @@ review via its subscription login. The full list is under
   discussion conversations get scroll-aware arrow buttons by the scrollbar
   that take you to the top or the newest activity at the bottom, with
   **Jump to the top / bottom of the thread** in the command palette.
+- **Find in page**: search the text you're reading in release notes, in pull
+  request, issue and discussion conversations (local and Jira ones included)
+  and in the user guide. Every match is highlighted with a count such as
+  "2 of 13", **Match case** and **Match whole word** narrow the search, and
+  `Enter` / `Shift`+`Enter` or `F3` / `Shift`+`F3` step through the matches.
+  Open it with `Ctrl`+`Alt`+`F` (`⌘`+`⌥`+`F` on macOS), or press the filter
+  shortcut (`Ctrl`/`⌘`+`F`) while you're reading or a second time from the
+  list filter; where there is no list filter (the user guide, or a tab with
+  the sidebar collapsed) it opens find from anywhere. Outside a text box,
+  `F3` also opens find again on your last search.
 - **Keyboard-first**: rebindable shortcuts (single keys included) with
   GitHub-Desktop-compatible defaults, a generated cheat sheet (`Ctrl`/`⌘`+`/`),
   a command palette (`Ctrl`/`⌘`+`K`), a filterable shortcut list in Settings

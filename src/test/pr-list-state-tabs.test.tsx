@@ -17,6 +17,7 @@ import userEvent from "@testing-library/user-event";
 import {
   type ComponentProps,
   type ReactElement,
+  type ReactNode,
   useEffect,
   useState,
 } from "react";
@@ -142,39 +143,52 @@ function baseProps(): Omit<
 function PrHarness({ picks }: { picks: PrStateFilter[] }) {
   const [state, setState] = useState<PrStateFilter>("open");
   return (
-    <ConversationListPanel
-      {...baseProps()}
-      stateFilter={state}
-      onStateFilter={(s) => {
-        picks.push(s);
-        setState(s);
-      }}
-      stateOptions={{
-        values: PR_TABS,
-        labels: PR_LABELS,
-        groupLabel: "Pull request state",
-      }}
-    />
+    <HarnessQueryClient>
+      <ConversationListPanel
+        {...baseProps()}
+        stateFilter={state}
+        onStateFilter={(s) => {
+          picks.push(s);
+          setState(s);
+        }}
+        stateOptions={{
+          values: PR_TABS,
+          labels: PR_LABELS,
+          groupLabel: "Pull request state",
+        }}
+      />
+    </HarnessQueryClient>
   );
 }
 
 function IssueHarness() {
   const [state, setState] = useState<"open" | "closed">("open");
   return (
-    <ConversationListPanel
-      {...baseProps()}
-      feature="issues"
-      localNoun="issues"
-      remoteNoun="issues"
-      stateFilter={state}
-      onStateFilter={setState}
-    />
+    <HarnessQueryClient>
+      <ConversationListPanel
+        {...baseProps()}
+        feature="issues"
+        localNoun="issues"
+        remoteNoun="issues"
+        stateFilter={state}
+        onStateFilter={setState}
+      />
+    </HarnessQueryClient>
   );
+}
+
+/** The panel's filter input reads the effective key bindings (settings). */
+function HarnessQueryClient({ children }: { children: ReactNode }) {
+  const [client] = useState(
+    () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  );
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
 afterEach(cleanup);
 
 beforeEach(() => {
+  vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   useUiStore.setState({
     repoPath: "C:/repo",
     listFilters: useUiStore.getInitialState().listFilters,

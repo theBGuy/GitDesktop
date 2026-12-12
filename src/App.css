@@ -303,6 +303,21 @@
   }
 }
 
+/* Find in page (src/features/find/highlight-registry.ts registers the ranges;
+   the names must match its constants). `::highlight()` cannot draw an outline,
+   so the current match adds an underline as its cue beyond colour. */
+::highlight(gd-find) {
+  background-color: var(--accent);
+  color: var(--accent-foreground);
+}
+
+::highlight(gd-find-current) {
+  background-color: var(--primary);
+  color: var(--primary-foreground);
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+}
+
 /* The working-tree staging view (StagingDiffView) overlays per-hunk action
    buttons on the right of each `@@` hunk-header row. Reserve room there so a
    hunk header's trailing section context doesn't run under the buttons. */

@@ -53,6 +53,7 @@ import { useMentionCandidates } from "@/features/conversations/useMentionCandida
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { CommitDetailView } from "@/features/history/CommitDetailView";
 import { JiraRefRow } from "@/features/issues/JiraRefRow";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
@@ -115,7 +116,7 @@ import { useAiEnabled } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { landedIn } from "@/lib/stores/notifications";
-import { useRepoVisitReset } from "@/lib/stores/repo-visit";
+import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
@@ -858,6 +859,12 @@ export function LocalPrView({
   const threadActive =
     isSelectedPr && section === "conversation" && !!pr && !takeover;
   const jumpRef = useThreadJumpHotkeys(threadActive);
+  const visitKey = useRepoVisitKey(repoPath);
+  const find = useFindScope({
+    scopeKey: `${visitKey}:local-pr:${id}`,
+    available: threadActive,
+    rowPad: "px-4",
+  });
   // The palette's route to the comment box. Every term the composer itself is
   // gated on rides here too: a paused merge takes the whole view over, and the
   // other sub-tabs have no composer.
@@ -1532,7 +1539,12 @@ export function LocalPrView({
   })();
 
   return (
-    <div className="flex h-full flex-col">
+    <div
+      ref={find.paneRef}
+      tabIndex={-1}
+      className="flex h-full flex-col outline-none"
+      onKeyDown={find.onPaneKeyDown}
+    >
       {viewSink}
       <header className="space-y-2 border-b px-4 py-3">
         <DetailTitleRow heading={pr.title}>
@@ -1657,6 +1669,7 @@ export function LocalPrView({
           ))}
         </div>
       </header>
+      {find.bar}
 
       <LocalPrMergeStrip
         arm={strip.arm}
@@ -1737,7 +1750,7 @@ export function LocalPrView({
       {section === "conversation" && (
         <>
           <ConversationScrollArea ref={jumpRef} className="flex-1">
-            <div className="space-y-4 p-4">
+            <div ref={find.rootRef} className="space-y-4 p-4">
               <div className="group flex items-start justify-between gap-2 border-b pb-3">
                 <div className="min-w-0 flex-1">
                   {pr.body.trim() ? (

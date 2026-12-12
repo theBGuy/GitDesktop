@@ -16,6 +16,7 @@ import {
   isImeKeydown,
   isTypeaheadKey,
   isTypeaheadTarget,
+  isWindows,
 } from "./binding";
 import { effectiveBindings } from "./default-binding";
 import { dispatchShortcut } from "./dispatch-shortcut";
@@ -33,6 +34,16 @@ import { useModalScope } from "./modal-scope";
 import type { ActionId } from "./registry";
 
 export { dispatchAction, dispatchShortcut };
+
+// WebView2's own find-in-page keys: the webview's chords, never the user's
+// bindings, so a rebinding never moves them.
+const NATIVE_FIND_KEYS: ReadonlySet<string> = new Set([
+  "mod+f",
+  "f3",
+  "shift+f3",
+  "mod+g",
+  "mod+shift+g",
+]);
 
 /**
  * Registers `run` as the live handler for an action while the component is
@@ -119,6 +130,11 @@ export function useHotkeysListener() {
     ) {
       e.preventDefault();
     }
+    // The app's find bar is the only find: on Windows the webview's own find
+    // keys are prevented everywhere, as the F7 guard does for caret browsing.
+    if (isWindows && NATIVE_FIND_KEYS.has(eventToBinding(e) ?? "")) {
+      e.preventDefault();
+    }
     if (consumed || e.repeat) return;
     const binding = eventToBinding(e);
     if (!binding) return;
@@ -143,9 +159,10 @@ export function useHotkeysListener() {
     // only when a dispatch ran, so a disabled action leaves the press to the
     // focused button, checkbox or scroller. A chord that NOTHING on screen owns
     // (the action exists in the registry but no component registered it — e.g.
-    // Ctrl+W / Ctrl+F on the repositories list, where RepositoryView is
-    // unmounted) keeps its native meaning: we leave it alone. (The
-    // editable-target guard above already exits for typing contexts.)
+    // Ctrl+W on the repositories list, where RepositoryView is unmounted) keeps
+    // its native meaning, except the find keys the guard above consumes on
+    // Windows. (The editable-target guard above already exits for typing
+    // contexts.)
     if (id && hasLiveHandler(id)) {
       const ran = dispatchShortcut(id);
       if (ran || !consumeRequiresDispatch(binding)) e.preventDefault();

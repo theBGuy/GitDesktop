@@ -5010,7 +5010,22 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   **Agent**{{/ai}} (bind a key in **Settings → Keyboard**).
 - {{kbd:show-repositories}} repositories · {{kbd:show-branches}} branches ·
   {{kbd:back-to-repositories}} back to repositories · {{kbd:focus-filter}} focus the
-  filter.
+  filter, or find in the page while you're reading (see *Find in page* below).
+- **Find in page — {{kbd:find-in-page}}.** Search the text of the release notes, the pull
+  request, issue or discussion conversation (local and Jira ones included) or the guide
+  section you're reading. Every match is highlighted and the bar counts them ("2 of 13");
+  {{key:enter}} / {{key:shift+enter}} in the field, or {{key:f3}} / {{key:shift+f3}}
+  outside a text box, move to the next or previous match, and {{key:escape}} closes the
+  bar. {{kbd:focus-filter}} opens find too while focus is in the text you're reading, or
+  when you press it a second time from the list filter; where there is no list filter
+  (this guide, or a tab with the sidebar collapsed) it opens find from anywhere. With the
+  bar closed, {{key:f3}} / {{key:shift+f3}} open it on your last search, at its first or
+  last match when there is one; neither key does anything while you're typing in a text
+  box. **Match case** finds only text with the same capitals. **Match whole word** skips a
+  match where a letter, digit or underscore at its start or end runs on into another one,
+  so \`foo\` finds \`foo-bar\` but not \`food\` or \`foo_bar\`. Your search and both toggles
+  are remembered until the app closes. On an older system web view find can't show
+  matches, and it shows a notice naming what to update instead.
 - {{kbd:next-repo-tab}} next · {{kbd:previous-repo-tab}} previous repository tab (see
   *Repository tabs*); *Go to repository tab 1* to *9*, *Add repository to tabs*, *Close
   repository tab*, *Open repository in new tab…*, *Close other repository tabs*, *Move

@@ -797,6 +797,11 @@ export const capabilities: Capability[] = [
     label:
       "Back & Forward — keys or mouse side buttons, across repositories after a board card or notification, and back to what a repository tab showed before",
   },
+  {
+    group: "Keyboard & Markdown",
+    label:
+      "Find in page — release notes, conversations and the guide, with Match case and Match whole word",
+  },
   { group: "Keyboard & Markdown", label: "Generated shortcut cheat sheet" },
   { group: "Keyboard & Markdown", label: "GitHub-Desktop-compatible defaults" },
   {

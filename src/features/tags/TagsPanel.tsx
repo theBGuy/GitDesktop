@@ -22,6 +22,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
+import { useFindFromFilter } from "@/features/find/use-find-scope";
 import {
   type ForgeProbe,
   forgeFeatureReady,
@@ -106,6 +107,7 @@ export function TagsPanel({ repoPath }: { repoPath: string }) {
     setNewTagOpen(open);
   };
   const filterRef = useRef<HTMLInputElement>(null);
+  const findFromFilter = useFindFromFilter();
   const pendingCreate = useUiStore((s) => s.pendingCreate);
   const clearPendingCreate = useUiStore((s) => s.clearPendingCreate);
 
@@ -231,6 +233,7 @@ export function TagsPanel({ repoPath }: { repoPath: string }) {
           ref={filterRef}
           value={filterText}
           onChange={(e) => setFilterText(e.target.value)}
+          onKeyDown={findFromFilter}
           placeholder="Filter tags"
           className="h-7"
           autoComplete="off"
