@@ -11,7 +11,7 @@ import {
   DetailRailRow,
 } from "@/components/detail-rail";
 import { DiffStat } from "@/components/diff-stat";
-import { PathText } from "@/components/path-text";
+import { FileRowPath, FileTreeRows } from "@/components/file-tree-rows";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -20,6 +20,10 @@ import {
   type FileFilterSurface,
   useFileListFilter,
 } from "@/components/use-file-list-filter";
+import {
+  useFileListOrder,
+  useFileListTree,
+} from "@/components/use-file-list-tree";
 import {
   DegradedListNotice,
   useRetryFocusRescue,
@@ -47,7 +51,6 @@ import {
   useBranchFileDiff,
   useMergeBase,
 } from "@/lib/git/queries";
-import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { cn, PLACEHOLDER_FADE } from "@/lib/utils";
 import { displayCompareValue } from "./compare-remote-ref";
 
@@ -84,11 +87,18 @@ export function BranchDiffView({
     setLastKey(cmpKey);
     setSelectedPath(null);
   }
+  const orderedFiles = useFileListOrder(files.data ?? []);
   const filter = useFileListFilter({
     ...FILE_FILTER_SURFACES[filterSurface],
-    files: files.data ?? [],
+    files: orderedFiles,
     settled: files.data !== undefined && !files.isPlaceholderData,
     picked: selectedPath,
+    onPick: setSelectedPath,
+  });
+  const tree = useFileListTree({
+    filter,
+    kind: "branch-diff",
+    entity: cmpKey,
     onPick: setSelectedPath,
   });
   // The user's pick, else the first match under a filter, else the first file.
@@ -265,14 +275,8 @@ export function BranchDiffView({
   const diffBusy =
     Boolean(diffDim) || diffSlots.holding || diffSlots.read.loading;
 
-  // Arrow keys walk the file list, mirroring the app's other lists.
-  const onFilesKeyDown = listKeyboardNav({
-    items: filter.visible,
-    activeIndex: filter.activeIndex,
-    onActivate: (file) => setSelectedPath(file.path),
-    rowKey: (file) => file.path,
-    rowAttr: "data-path",
-  });
+  // Arrow keys walk the file list (and, in tree mode, fold its folders).
+  const onFilesKeyDown = tree.onKeyDown;
 
   return shell(
     <div
@@ -310,7 +314,7 @@ export function BranchDiffView({
           className={cn(PLACEHOLDER_FADE, staleDim)}
           role="listbox"
           ariaLabel="Changed files"
-          filter={filter.rail}
+          filter={tree.rail}
         >
           {/* overflow-hidden contains the list's natural height (vendored Root is
               `relative`-only) so a long list can't leak a window scrollbar. */}
@@ -320,30 +324,38 @@ export function BranchDiffView({
               blameRev={sides?.compareRev}
               onKeyDown={onFilesKeyDown}
             >
-              {filter.visible.map((file) => (
-                <button
-                  type="button"
-                  key={file.path}
-                  data-path={file.path}
-                  role="option"
-                  aria-selected={effectivePath === file.path}
-                  className={cn(
-                    "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
-                    effectivePath === file.path
-                      ? "bg-accent text-accent-foreground"
-                      : "hover:bg-muted/60",
-                  )}
-                  onClick={() => setSelectedPath(file.path)}
-                >
-                  <PathText path={file.path} className="flex-1 font-mono" />
-                  <DiffStat
-                    added={file.added}
-                    deleted={file.deleted}
-                    isBinary={file.isBinary}
-                    binaryKind={file.binaryKind}
-                  />
-                </button>
-              ))}
+              <FileTreeRows
+                tree={tree}
+                option
+                renderFile={(file, slot) => (
+                  <button
+                    type="button"
+                    data-path={file.path}
+                    role="option"
+                    aria-selected={effectivePath === file.path}
+                    className={cn(
+                      "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
+                      effectivePath === file.path
+                        ? "bg-accent text-accent-foreground"
+                        : "hover:bg-muted/60",
+                    )}
+                    style={slot.style}
+                    onClick={() => setSelectedPath(file.path)}
+                  >
+                    <FileRowPath
+                      path={file.path}
+                      tree={slot.tree}
+                      className="flex-1 font-mono"
+                    />
+                    <DiffStat
+                      added={file.added}
+                      deleted={file.deleted}
+                      isBinary={file.isBinary}
+                      binaryKind={file.binaryKind}
+                    />
+                  </button>
+                )}
+              />
             </FileRowActions>
           </ScrollArea>
         </DetailRail>

@@ -19,6 +19,7 @@ import {
   type DEFAULT_AGENT_IDS,
   type DIFF_VIEW_MODES,
   type EDIT_HISTORY_ORDERS,
+  type FILE_LIST_VIEW_MODES,
   healLoadedSettings,
   type MCP_REPO_STATES,
   type MCP_TRANSPORTS,
@@ -40,6 +41,7 @@ export {
   DEFAULT_SETTINGS,
   DIFF_VIEW_MODES,
   EDIT_HISTORY_ORDERS,
+  FILE_LIST_VIEW_MODES,
   healNotifications,
   isOutcomeSource,
   MCP_REPO_STATES,
@@ -389,6 +391,10 @@ export interface AppSettings {
   /** Changes panel layout: flat list or compacted directory tree. Applied outside
    *  the bulk settings form (apply-on-change), like diffViewMode. */
   changesViewMode: (typeof CHANGES_VIEW_MODES)[number];
+  /** Layout of every file rail beside a diff (a commit's, comparison's, stash's,
+   *  pull request's or worktree's files): flat list or compacted directory tree.
+   *  Applied outside the bulk settings form (apply-on-change), like changesViewMode. */
+  fileListViewMode: (typeof FILE_LIST_VIEW_MODES)[number];
   /** Edit history dialog's commit order. Applied outside the bulk settings
    *  form (apply-on-change), like changesViewMode. */
   editHistoryOrder: (typeof EDIT_HISTORY_ORDERS)[number];
@@ -861,8 +867,9 @@ export function setBitbucketTokenExpiresAt(
  * of them is stale by definition, every other field is the user's intent. `mcpServers`,
  * which `relocateRecentRepo` also rewrites, stays the caller's: the user edits it here, and
  * an open form re-homes its draft copy via {@link subscribeMcpRehome}.
- * `diffHideWhitespace` is re-pinned too: only its field-only patch writer owns it, so a
- * snapshot's optimistic copy must never persist past that patch's own failure.
+ * `diffHideWhitespace` and `fileListViewMode` are re-pinned too: only their field-only patch
+ * writers own them, so a snapshot's optimistic copy must never persist past that patch's own
+ * failure.
  */
 export function saveSettingsMerged(
   settings: AppSettings,
@@ -874,6 +881,7 @@ export function saveSettingsMerged(
       recentRepos: fresh.recentRepos,
       bitbucketTokenExpiresAt: fresh.bitbucketTokenExpiresAt,
       diffHideWhitespace: fresh.diffHideWhitespace,
+      fileListViewMode: fresh.fileListViewMode,
     };
     await saveSettings(committed);
     return healLoadedSettings(committed);

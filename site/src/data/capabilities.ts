@@ -109,6 +109,11 @@ export const capabilities: Capability[] = [
   {
     group: "Diffs & staging",
     label:
+      "Group the file list beside a diff by directory, with collapsible folders and arrow-key folding",
+  },
+  {
+    group: "Diffs & staging",
+    label:
       "Flat list ⇄ compacted directory tree in the Changes panel — collapsible folders, keyboard-first",
   },
   {

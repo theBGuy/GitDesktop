@@ -1,4 +1,5 @@
 import { create, type StoreApi, type UseBoundStore } from "zustand";
+import type { FileListViewMode } from "@/lib/settings/file-list-view-mode";
 import { useUiStore } from "@/lib/stores/ui";
 
 /** One text per host pane. Each scope may be mounted by at most one rail at a time. */
@@ -59,7 +60,23 @@ export function matchesFileFilter(path: string, query: string): boolean {
   return path.toLowerCase().includes(query);
 }
 
-/** What the rail needs from a filter. Build it only through `useFileListFilter`. */
+/** A tree-capable rail's view state; see `useFileListTree`. */
+export interface DetailRailTree {
+  mode: FileListViewMode;
+  /** Tree mode: `path` of the collapsed folder row hiding the open file. Null in
+   *  list mode, with no open file, while the open file's own row is rendered,
+   *  or while it is filtered out. */
+  openRowDir: string | null;
+  /** Pins the open file as the caller's pick, as `setText` does before a text
+   *  edit; the rail calls it before it flips the view mode, so the re-ordered
+   *  list keeps the same file open. Nothing on an unsettled list or with no
+   *  open file. */
+  pinOpen: () => void;
+}
+
+/** What the rail needs from a filter. Built by `useFileListFilter`;
+ *  `useFileListTree` is its one other builder, wrapping that hook's result for
+ *  a rail that offers the tree view. */
 export interface DetailRailFilter {
   /** The scope whose text this rail edits; the rail uses it only to recognise
    *  a same-scope successor. */
@@ -83,6 +100,9 @@ export interface DetailRailFilter {
   /** The caller's `settled`, passed through. While it is false the status holds
    *  its text, and the field's Enter and Arrow Down pick nothing. */
   settled: boolean;
+  /** Present only on a rail whose rows render through `useFileListTree`: the
+   *  rail then shows its tree view toggle. */
+  tree?: DetailRailTree;
 }
 
 export interface FileListFilterOptions<T extends { path: string }> {

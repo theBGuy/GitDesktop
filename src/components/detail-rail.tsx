@@ -2,6 +2,7 @@ import {
   CaretLeftIcon,
   CaretRightIcon,
   FunnelIcon,
+  TreeViewIcon,
   XIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -29,6 +30,7 @@ import {
   InputGroupText,
 } from "@/components/ui/input-group";
 import type { DetailRailFilter } from "@/components/use-file-list-filter";
+import { focusIsLost } from "@/lib/focus-lost";
 import {
   eventToBinding,
   firesInEditable,
@@ -45,6 +47,10 @@ import {
 } from "@/lib/hotkeys/hotkeys";
 import type { AppSettings } from "@/lib/settings/api";
 import {
+  type FileListViewMode,
+  useToggleFileListViewMode,
+} from "@/lib/settings/file-list-view-mode";
+import {
   settingsKeys,
   useSaveSettings,
   useSettings,
@@ -56,6 +62,34 @@ import { cn } from "@/lib/utils";
 // Below this the surrounding pane can't hold the 288px rail plus a diff wide
 // enough to read, so the rail is forced to its strip whatever the preference.
 const RAIL_MIN_CONTAINER_PX = 512;
+
+// The popups a flip's focus landing waits out, and how long; the same selector
+// and bound as ChangesPanel's CLAIM_HOLD_SELECTOR and DIALOG_CLAIM_MS.
+const FLIP_HOLD_SELECTOR = '[role="dialog"],[role="alertdialog"],[role="menu"]';
+const FLIP_CLAIM_MS = 500;
+
+const TREE_TOGGLE_TITLES: Record<FileListViewMode, string> = {
+  tree: "Show files as a flat list",
+  list: "Group files by directory",
+};
+
+/** The nearest popup at or above `el` that does not contain `rail`: a rail
+ *  inside a dialog (the stashes dialog) is not waiting on its own dialog. */
+function popupOutside(el: Element, rail: Element): Element | null {
+  let popup = el.closest(FLIP_HOLD_SELECTOR);
+  while (popup !== null && popup.contains(rail))
+    popup = popup.parentElement?.closest(FLIP_HOLD_SELECTOR) ?? null;
+  return popup;
+}
+
+/** A tree flip this rail issued while it held focus: `origin` is the rail node
+ *  focus sat on or left from. Live while `performance.now() < until`. */
+interface FlipArm {
+  to: FileListViewMode;
+  origin: Element;
+  until: number;
+  waiting: boolean;
+}
 
 // Names the landmark when the caller's own label belongs to a list role nested
 // inside it — one name per element, or landmark navigation announces it twice.
@@ -201,6 +235,16 @@ export function DetailRail({
   // The last node inside the rail that took focus, for the rescue effect.
   const heldNode = useRef<HTMLElement | null>(null);
   const wasActive = useRef(filter?.active ?? false);
+  const treeToggleRef = useRef<HTMLButtonElement>(null);
+  // Armed by this rail's own tree flip while it held focus, consumed by the
+  // commit that renders the flipped mode; see the landing effect.
+  const flipArm = useRef<FlipArm | null>(null);
+  const flipFrame = useRef<number | null>(null);
+  // The popup that took focus from a rail node, and that node: a palette flip
+  // runs while the palette still holds focus.
+  const tookBy = useRef<{ popup: Element; node: HTMLElement } | null>(null);
+  const toggleMode = useToggleFileListViewMode();
+  const treeMode = filter?.tree?.mode;
 
   const narrow = rowWidth !== null && rowWidth < RAIL_MIN_CONTAINER_PX;
   // Guarded state-during-render reset — React sanctions this over an effect,
@@ -269,6 +313,46 @@ export function DetailRail({
   // panels mounted, and its effect teardown is deferred.
   useHotkeyAction("toggle-diff-file-list", toggle, panelActive);
 
+  // The toggle's press and the action, one handler: the open file is pinned
+  // before the re-order, and focus is armed to land only for a rail that held
+  // it (directly, or through the popup that took it from a rail node).
+  const toggleTree = () => {
+    const tree = filter?.tree;
+    if (tree === undefined) return;
+    // Before the settings load the flip is a no-op, so nothing is pinned either.
+    if (queryClient.getQueryData(settingsKeys.settings) === undefined) return;
+    const active = document.activeElement;
+    const took = tookBy.current;
+    let origin: Element | null = null;
+    if (active !== null && railRef.current?.contains(active)) origin = active;
+    else if (
+      active !== null &&
+      took !== null &&
+      took.popup.isConnected &&
+      took.popup.contains(active)
+    )
+      origin = took.node;
+    tree.pinOpen();
+    const to = toggleMode();
+    if (to === null) return;
+    if (flipFrame.current !== null) cancelAnimationFrame(flipFrame.current);
+    flipFrame.current = null;
+    flipArm.current =
+      origin === null
+        ? null
+        : {
+            to,
+            origin,
+            until: performance.now() + FLIP_CLAIM_MS,
+            waiting: false,
+          };
+  };
+  useHotkeyAction(
+    "toggle-file-list-tree",
+    toggleTree,
+    panelActive && filter?.tree !== undefined && settings.data !== undefined,
+  );
+
   // Expanded: focus and select the field (a second press re-selects). Collapsed:
   // expand the way the caret would, and let the expanding commit focus it.
   const focusFilter = () => {
@@ -334,6 +418,10 @@ export function DetailRail({
     return () => {
       fieldClaim.current = null;
       heldNode.current = null;
+      flipArm.current = null;
+      tookBy.current = null;
+      if (flipFrame.current !== null) cancelAnimationFrame(flipFrame.current);
+      flipFrame.current = null;
       const leaving = handoffScope.current;
       const field = fieldRef.current;
       if (
@@ -355,11 +443,66 @@ export function DetailRail({
     const active = filter?.active ?? false;
     if (wasActive.current === active) return;
     wasActive.current = active;
+    if (active) return;
+    // The open row, else (tree mode) the collapsed folder row hiding it.
     const path = filter?.openRowPath;
-    if (active || !path) return;
+    const dir = filter?.tree?.openRowDir ?? null;
+    let selector: string | null = null;
+    if (path) selector = `[data-path="${CSS.escape(path)}"]`;
+    else if (dir !== null) selector = `[data-tree-dir="${CSS.escape(dir)}"]`;
+    if (selector === null) return;
     listRef.current
-      ?.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`)
+      ?.querySelector<HTMLElement>(selector)
       ?.scrollIntoView({ block: "nearest" });
+  });
+
+  // After this rail's own tree flip, in the commit that renders it and then once
+  // a frame while a popup outside the rail holds focus (a palette's close returns
+  // focus only on unmount): lost focus, or focus parked on a popup containing the
+  // rail, lands on the tree toggle; focus elsewhere only once `origin` is gone
+  // (Base UI handed it to an earlier popup's opener). Declared before the removal
+  // rescue, which stands down while the arm is live.
+  const flipLive = () => {
+    const arm = flipArm.current;
+    if (arm === null) return false;
+    if (performance.now() < arm.until) return true;
+    flipArm.current = null;
+    return false;
+  };
+  useLayoutEffect(() => {
+    const arm = flipArm.current;
+    if (arm === null || !flipLive() || arm.waiting || arm.to !== treeMode)
+      return;
+    arm.until = performance.now() + FLIP_CLAIM_MS;
+    const classify = (): "wait" | "end" => {
+      const toggleEl = treeToggleRef.current;
+      const rail = railRef.current;
+      if (!toggleEl || !rail || performance.now() >= arm.until) return "end";
+      const active = document.activeElement;
+      if (
+        focusIsLost() ||
+        (active !== null &&
+          active.matches(FLIP_HOLD_SELECTOR) &&
+          active.contains(rail))
+      ) {
+        toggleEl.focus();
+        return "end";
+      }
+      if (active === null) return "end";
+      if (popupOutside(active, rail) !== null) return "wait";
+      if (rail.contains(active)) return "end";
+      if (!arm.origin.isConnected) toggleEl.focus();
+      return "end";
+    };
+    const run = () => {
+      flipFrame.current = null;
+      if (flipArm.current !== arm) return;
+      if (classify() === "wait") {
+        arm.waiting = true;
+        flipFrame.current = requestAnimationFrame(run);
+      } else flipArm.current = null;
+    };
+    run();
   });
 
   // A zero-file list keeps the caller's own list area: nothing is hidden there.
@@ -374,6 +517,8 @@ export function DetailRail({
   // field, else the caret. Only from <body> or that hidden node: a row action's
   // portalled menu or dialog keeps focus. Runs after the arm above.
   useLayoutEffect(() => {
+    // This rail's own flip lands its focus through the effect above.
+    if (flipLive()) return;
     const node = heldNode.current;
     if (node === null) return;
     const hidden = node.isConnected;
@@ -394,9 +539,17 @@ export function DetailRail({
         onFocusCapture: (e: FocusEvent<HTMLElement>) => {
           // React bubbles focus through portals: a row action's menu or dialog
           // is not the rail.
-          if (e.currentTarget.contains(e.target)) heldNode.current = e.target;
+          if (e.currentTarget.contains(e.target)) {
+            heldNode.current = e.target;
+            tookBy.current = null;
+          }
         },
         onBlurCapture: (e: FocusEvent<HTMLElement>) => {
+          const to = e.relatedTarget;
+          if (e.currentTarget.contains(e.target) && to instanceof Element) {
+            const popup = popupOutside(to, e.currentTarget);
+            if (popup !== null) tookBy.current = { popup, node: e.target };
+          }
           // A window deactivation blurs a node that stays the active element;
           // only a real focus move (the node no longer active) releases it.
           if (
@@ -513,6 +666,19 @@ export function DetailRail({
       // Shift+Arrow Down extends the text selection. While composing, WebKit
       // sends the real key, and Down walks the IME's candidates.
       if (e.shiftKey || e.nativeEvent.isComposing) return;
+      // The open file is hidden under a collapsed folder: land on that folder
+      // row and pick nothing.
+      const hiddenDir =
+        filter.openRowPath === null ? (filter.tree?.openRowDir ?? null) : null;
+      if (hiddenDir !== null) {
+        e.preventDefault();
+        listRef.current
+          ?.querySelector<HTMLElement>(
+            `[data-tree-dir="${CSS.escape(hiddenDir)}"]`,
+          )
+          ?.focus();
+        return;
+      }
       const path =
         filter.openRowPath ?? (filter.settled ? filter.firstPath : null);
       if (path === null) return;
@@ -585,6 +751,20 @@ export function DetailRail({
               ) : null}
             </InputGroupAddon>
           </InputGroup>
+          {filter.tree ? (
+            <Button
+              ref={treeToggleRef}
+              type="button"
+              variant={filter.tree.mode === "tree" ? "secondary" : "outline"}
+              size="icon-sm"
+              aria-pressed={filter.tree.mode === "tree"}
+              aria-label="Directory tree view"
+              title={TREE_TOGGLE_TITLES[filter.tree.mode]}
+              onClick={toggleTree}
+            >
+              <TreeViewIcon />
+            </Button>
+          ) : null}
           {collapseCaret}
         </div>
       ) : (

@@ -300,3 +300,66 @@ describe("PrCommitDetail file filter", () => {
     expect(status()?.textContent).toBe("");
   });
 });
+
+describe("PrCommitDetail tree view", () => {
+  const treeRows = () =>
+    Array.from(
+      rail().querySelectorAll<HTMLElement>("[data-tree-dir],[data-path]"),
+      (el) => el.dataset.treeDir ?? el.dataset.path,
+    );
+
+  it("the pending arm then the list arm in one instance: toggle, tree order, full-path names", async () => {
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      fileListViewMode: "tree",
+    });
+    let land: (patchText: string) => void = () => undefined;
+    vi.mocked(forgePrCommitDiff).mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          land = r;
+        }),
+    );
+    renderView(A);
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(screen.queryByRole("complementary")).toBeNull();
+    await act(async () => land(patch(["z.ts", "b/y.ts", "a/x.ts"])));
+    await expectOpen("a/x.ts");
+    expect(
+      screen.getByRole("button", { name: "Directory tree view" }),
+    ).toBeTruthy();
+    expect(treeRows()).toEqual(["a", "a/x.ts", "b", "b/y.ts", "z.ts"]);
+    expect(
+      screen.getByRole("button", { name: /^b\/y\.ts.*\d/ }),
+    ).toHaveAttribute("data-path", "b/y.ts");
+  });
+
+  it("its rows are never another commit's: a pending read draws none, a landed one's press picks", async () => {
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      fileListViewMode: "tree",
+    });
+    lists[A] = ["a/x.ts", "z.ts"];
+    let land: (patchText: string) => void = () => undefined;
+    const user = userEvent.setup();
+    const { show } = renderView(A);
+    await expectOpen("a/x.ts");
+    vi.mocked(forgePrCommitDiff).mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          land = r;
+        }),
+    );
+    show(null);
+    show(B);
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    // The diff is keyed on the commit alone and serves no placeholder.
+    expect(document.querySelector("[data-path]")).toBeNull();
+    await act(async () => land(patch(["b/y.ts", "z.ts"])));
+    await expectOpen("b/y.ts");
+    await user.click(
+      rail().querySelector<HTMLElement>('[data-path="z.ts"]') as HTMLElement,
+    );
+    await expectOpen("z.ts");
+  });
+});

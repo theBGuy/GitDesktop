@@ -133,3 +133,110 @@ export function flattenPathTree<T>(
   emit(root, 0);
   return rows;
 }
+
+/** Indent per tree depth, shared by the Changes list and the file rails. */
+export const TREE_INDENT_PX = 12;
+
+/** What the tree walk reads of one nav row. */
+export interface TreeRowInfo {
+  folder: boolean;
+  depth: number;
+  collapsed: boolean;
+}
+
+export type TreeArrowStep =
+  | { type: "toggle" }
+  | { type: "move"; index: number }
+  | null;
+
+/**
+ * Left/Right over a flattened tree's nav rows. Right: a collapsed folder
+ * toggles, an open folder moves to the next row when that row is deeper,
+ * anything else is null. Left: an open folder toggles; any other row moves to
+ * the nearest EARLIER folder row with a smaller depth, or null when there is
+ * none.
+ */
+export function treeArrowStep(
+  length: number,
+  rowAt: (index: number) => TreeRowInfo,
+  index: number,
+  key: "ArrowLeft" | "ArrowRight",
+): TreeArrowStep {
+  const row = rowAt(index);
+  if (key === "ArrowRight") {
+    if (!row.folder) return null;
+    if (row.collapsed) return { type: "toggle" };
+    if (index + 1 < length && rowAt(index + 1).depth > row.depth)
+      return { type: "move", index: index + 1 };
+    return null;
+  }
+  if (row.folder && !row.collapsed) return { type: "toggle" };
+  for (let i = index - 1; i >= 0; i--) {
+    const candidate = rowAt(i);
+    if (candidate.folder && candidate.depth < row.depth)
+      return { type: "move", index: i };
+  }
+  return null;
+}
+
+/**
+ * The shallowest directory of a folder row's compacted chain: `path` with
+ * `label`'s extra segments removed. Stable while compaction changes, so it is
+ * the row's React key.
+ */
+export function folderChainHead(row: { path: string; label: string }): string {
+  const extra = row.label.split("/").length - 1;
+  if (extra === 0) return row.path;
+  const segments = row.path.split("/");
+  return segments.slice(0, segments.length - extra).join("/");
+}
+
+/** The collapsed folder ROW hiding `path`: its outermost collapsed ancestor
+ *  directory, else null. */
+export function hidingFolder(
+  path: string,
+  collapsed: ReadonlySet<string>,
+): string | null {
+  let cut = path.indexOf("/");
+  while (cut !== -1) {
+    const dir = path.slice(0, cut);
+    if (collapsed.has(dir)) return dir;
+    cut = path.indexOf("/", cut + 1);
+  }
+  return null;
+}
+
+/**
+ * A folder row's accessible name: the full directory path (two compacted rows
+ * can share a display label), its file count and, unless `withState` is false,
+ * its state. A row whose `aria-expanded` carries the state passes false.
+ */
+export function folderRowLabel(
+  path: string,
+  fileCount: number,
+  collapsed: boolean,
+  withState = true,
+): string {
+  const name = `${path} — ${fileCount} ${fileCount === 1 ? "file" : "files"}`;
+  return withState ? `${name}, ${collapsed ? "collapsed" : "expanded"}` : name;
+}
+
+const NO_FOLDS: ReadonlySet<string> = new Set();
+
+/**
+ * `items` in tree render order: the leaf items of an unfolded
+ * `flattenPathTree`, in row order. Idempotent, and any subsequence of its
+ * result is already in tree order (the sorts are stable and a directory's
+ * files are contiguous), so a filtered list of an ordered list needs no
+ * second pass.
+ */
+export function treeFileOrder<T>(
+  items: T[],
+  getPath: (item: T) => string,
+): T[] {
+  const ordered: T[] = [];
+  for (const row of flattenPathTree(items, getPath, NO_FOLDS)) {
+    if (row.kind === "leaf") ordered.push(row.item);
+  }
+  return ordered;
+}

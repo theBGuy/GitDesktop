@@ -772,14 +772,16 @@ chords).
   `src/features/diff/drawn-layout.ts`, shared with DiffSurface), and the
   column's layout cleanup reads it at hide time; a restore places only that read.
 - A file rail's filter rides `DetailRail`'s `filter` prop
-  (`src/components/detail-rail.tsx`), built only by `useFileListFilter`
-  (`src/components/use-file-list-filter.ts`), and renders its field in the
+  (`src/components/detail-rail.tsx`), built by `useFileListFilter`
+  (`src/components/use-file-list-filter.ts`), or by `useFileListTree` over
+  that hook's result, and renders its field in the
   caret strip. With a filter, the strip and the collapsed caret box wrap an
   `h-7` line in the same `FILTER_BOX_Y` padding, so the caret sits at the
   same height in both branches: the expanded strip adds its bottom border
   (41px, matching the diff path row) and the collapsed box has none (40px);
   without one, both stay `h-7`. A consumer derives its rendered rows, its
-  `listKeyboardNav` items and its open path from the hook (`visible`,
+  `listKeyboardNav` items (the tree hook's `onKeyDown`, for a rail that offers
+  the tree view) and its open path from the hook (`visible`,
   `activeIndex`, `openPath`), never from the full list, and renders
   `DetailRailFilterStatus` outside its own `aria-busy` wrapper. The pull
   request view is the sanctioned exception, with three placements: the Files
@@ -799,6 +801,26 @@ chords).
   view on a keyed `contents` wrapper, so focus moves only when it was inside
   the view that left (`SessionChanges` in
   `src/features/sessions/SessionView.tsx`).
+- A file rail's tree view: the consumer passes its files through
+  `useFileListOrder` straight into `useFileListFilter` (so the default open
+  file, the first match and the field's Enter follow tree order in tree
+  mode), calls `useFileListTree` right after it (or, when a host builds the
+  filter, first thing in the child that receives it) and above every early
+  return (`src/components/use-file-list-tree.ts`), renders `FileTreeRows` with its
+  path cell in `FileRowPath` (`src/components/file-tree-rows.tsx`), puts
+  only `tree.onKeyDown` where `listKeyboardNav` was, and hands
+  `<DetailRail filter>` `tree.rail` (`DetailRailFilterStatus` keeps
+  `filter.rail`). The mode is the one `fileListViewMode` setting, written
+  only by `useToggleFileListViewMode`. Tree keys act on the FOCUSED row,
+  never a cursor. Folds live in `useFileTreeStore`, keyed
+  `fileTreeKey(kind, scope)` and stamped with the entity, so a drill-in and
+  its way back keep their own folds and another entity of the same kind
+  resets them. A flip the rail issued while it held focus arms a token that
+  its landing effect consumes in the flipped commit (the removal rescue
+  stands down meanwhile); no "last rendered mode" ref, which an
+  `<Activity>` show would replay. The tree-row spelling (`treeArrowStep`,
+  the folder label, indent and row content) is shared with the Changes list
+  through `src/lib/path-tree.ts` and `src/components/path-tree-folder-row.tsx`.
 - Avatars: vendored `Avatar`/`AvatarImage`/`AvatarFallback` (canonical:
   `AuthorAvatar` in `src/features/conversations/Thread.tsx`) — never
   hand-rolled `<img>`/background divs. Biome-ignore comments use `/*`, not `/**`.

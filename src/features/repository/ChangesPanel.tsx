@@ -29,7 +29,10 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { InfoNote } from "@/components/info-note";
 import { usePanelPortalContainer } from "@/components/panel-portal";
-import { PathText } from "@/components/path-text";
+import {
+  PathTreeFolderContent,
+  pathTreeFolderRowClass,
+} from "@/components/path-tree-folder-row";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -77,7 +80,15 @@ import {
 } from "@/lib/hotkeys/binding";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
-import { flattenPathTree, pathBasename } from "@/lib/path-tree";
+import {
+  flattenPathTree,
+  folderRowLabel,
+  pathBasename,
+  TREE_INDENT_PX,
+  type TreeArrowStep,
+  type TreeRowInfo,
+  treeArrowStep,
+} from "@/lib/path-tree";
 import { CHANGES_VIEW_MODES } from "@/lib/settings/api";
 import {
   useAiEnabled,
@@ -1064,29 +1075,34 @@ export function ChangesPanel({
 
   // Right expands a collapsed folder, else steps into it; Left collapses an
   // expanded one, else steps out to the parent folder.
+  // The decision is the shared `treeArrowStep`; this list applies it.
+  function treeRowAt(i: number): TreeRowInfo {
+    const r = navRows[i];
+    return {
+      folder: r.type === "folder",
+      depth: rowDepth(r),
+      collapsed: r.type === "folder" && r.collapsed,
+    };
+  }
+
+  function applyTreeStep(row: FlatRow, step: TreeArrowStep) {
+    if (step === null) return;
+    if (step.type === "move") moveCursor(navRows[step.index], step.index);
+    else if (row.type === "folder") toggleFolder(row.section, row.path, true);
+  }
+
   function onArrowRight(row: FlatRow, index: number) {
-    if (row.type !== "folder") return;
-    if (row.collapsed) {
-      toggleFolder(row.section, row.path, true);
-      return;
-    }
-    const child = navRows[index + 1];
-    if (child && rowDepth(child) > row.depth) moveCursor(child, index + 1);
+    applyTreeStep(
+      row,
+      treeArrowStep(navRows.length, treeRowAt, index, "ArrowRight"),
+    );
   }
 
   function onArrowLeft(row: FlatRow, index: number) {
-    if (row.type === "folder" && !row.collapsed) {
-      toggleFolder(row.section, row.path, true);
-      return;
-    }
-    const depth = rowDepth(row);
-    for (let i = index - 1; i >= 0; i--) {
-      const candidate = navRows[i];
-      if (candidate.type === "folder" && candidate.depth < depth) {
-        moveCursor(candidate, i);
-        return;
-      }
-    }
+    applyTreeStep(
+      row,
+      treeArrowStep(navRows.length, treeRowAt, index, "ArrowLeft"),
+    );
   }
 
   // List mode has no tree to walk, so Left/Right stay the browser's — the gate
@@ -2930,12 +2946,10 @@ export function ChangesPanel({
           // ARIA 1.2 gives `option` no expanded state, so the label carries
           // what the caret shows — and the full directory path, because two
           // compacted rows can share a display label.
-          aria-label={`${row.path} — ${row.count} ${
-            row.count === 1 ? "file" : "files"
-          }, ${row.collapsed ? "collapsed" : "expanded"}`}
+          aria-label={folderRowLabel(row.path, row.count, row.collapsed)}
           tabIndex={rowKeyOf(row) === tabStopKey ? 0 : -1}
-          className="flex cursor-pointer items-center gap-1 py-1 pr-2 text-xs text-muted-foreground hover:bg-muted/60"
-          style={{ paddingLeft: 8 + row.depth * 12 }}
+          className={pathTreeFolderRowClass("py-1", "pr-2")}
+          style={{ paddingLeft: 8 + row.depth * TREE_INDENT_PX }}
           onClick={() => handleFolderActivate(row)}
           onKeyDown={(e) => {
             // Chords pass to the window listener (the commit shortcut).
@@ -2946,17 +2960,12 @@ export function ChangesPanel({
             }
           }}
         >
-          {row.collapsed ? (
-            <CaretRightIcon className="size-3 shrink-0" />
-          ) : (
-            <CaretDownIcon className="size-3 shrink-0" />
-          )}
-          <PathText
-            path={row.label}
-            title={row.path}
-            className="min-w-0 flex-1"
+          <PathTreeFolderContent
+            label={row.label}
+            path={row.path}
+            fileCount={row.count}
+            collapsed={row.collapsed}
           />
-          <span className="shrink-0 tabular-nums">({row.count})</span>
         </div>
       );
     return (
@@ -2976,7 +2985,7 @@ export function ChangesPanel({
         }
         tabStop={keyOf(row.entry.path, row.staged) === tabStopKey}
         treeDisplay={treeMode}
-        indentPx={treeMode ? (row.depth ?? 0) * 12 : undefined}
+        indentPx={treeMode ? (row.depth ?? 0) * TREE_INDENT_PX : undefined}
         onSelect={handleSelect}
         onToggle={handleToggle}
         onOpen={openRow}

@@ -368,6 +368,14 @@ export const ACTIONS = [
     // it ships without spending a chord. Users can bind a key.
     defaultBinding: null,
   },
+  {
+    id: "toggle-file-list-tree",
+    label: "Toggle file list tree view",
+    category: "Navigation",
+    // Palette-only by default, like its rail sibling above: it applies on the
+    // diff detail surfaces alone. Users can bind a key.
+    defaultBinding: null,
+  },
 
   // Repository
   {

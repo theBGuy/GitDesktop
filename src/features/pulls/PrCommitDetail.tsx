@@ -15,7 +15,7 @@ import {
   DetailRailRow,
 } from "@/components/detail-rail";
 import { DiffStat } from "@/components/diff-stat";
-import { PathText } from "@/components/path-text";
+import { FileRowPath, FileTreeRows } from "@/components/file-tree-rows";
 import { RelativeTime } from "@/components/relative-time";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -24,6 +24,10 @@ import {
   FILE_FILTER_SURFACES,
   useFileListFilter,
 } from "@/components/use-file-list-filter";
+import {
+  useFileListOrder,
+  useFileListTree,
+} from "@/components/use-file-list-tree";
 import {
   DegradedListNotice,
   useRetryFocusRescue,
@@ -76,7 +80,6 @@ import type {
   PrCommitOut,
   RemoteLens,
 } from "@/lib/git/types";
-import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { useHideWhitespace } from "@/lib/settings/hide-whitespace";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
@@ -257,9 +260,10 @@ export function PrCommitDetail({
   const openPathRef = useRef<string | null>(null);
   // Through the filter, only a pick that moves the open file (as last committed)
   // is noted: its pin before a text edit keeps it, and a draft moves no epoch.
+  const orderedFiles = useFileListOrder(files);
   const filter = useFileListFilter({
     ...FILE_FILTER_SURFACES["pr-commits"],
-    files,
+    files: orderedFiles,
     settled: diff.data !== undefined,
     picked: selectedPath,
     onPick: (path) => {
@@ -267,6 +271,13 @@ export function PrCommitDetail({
         useUiStore.getState().noteUserInteraction();
       setSelectedPath(path);
     },
+  });
+  const tree = useFileListTree({
+    filter,
+    kind: "pr-commit",
+    entity: commit.oid,
+    // The rows' keyboard activation: a user pick, noted.
+    onPick: (path) => pickPath(path),
   });
   useLayoutEffect(() => {
     openPathRef.current = filter.openPath;
@@ -301,13 +312,7 @@ export function PrCommitDetail({
         };
   }, [listPath, sections]);
 
-  const onFilesKeyDown = listKeyboardNav({
-    items: filter.visible,
-    activeIndex: filter.activeIndex,
-    onActivate: (f) => pickPath(f.path),
-    rowKey: (f) => f.path,
-    rowAttr: "data-path",
-  });
+  const onFilesKeyDown = tree.onKeyDown;
 
   // A failed or parked refresh keeps the loaded commit under a notice; only a
   // read with nothing loaded replaces the rail and pane.
@@ -459,7 +464,7 @@ export function PrCommitDetail({
                   className="shrink-0 border-b px-4 py-1.5"
                 />
                 <DetailRailRow>
-                  <DetailRail ariaLabel="Changed files" filter={filter.rail}>
+                  <DetailRail ariaLabel="Changed files" filter={tree.rail}>
                     {/* overflow-hidden contains the list's natural height (vendored Root
                         is `relative`-only) so a long file list can't leak a window scrollbar. */}
                     <ScrollArea className="min-h-0 flex-1 overflow-hidden">
@@ -468,33 +473,37 @@ export function PrCommitDetail({
                         blameRev={commit.oid}
                         onKeyDown={onFilesKeyDown}
                       >
-                        {filter.visible.map((file) => (
-                          <button
-                            type="button"
-                            key={file.path}
-                            data-path={file.path}
-                            aria-current={
-                              effectivePath === file.path || undefined
-                            }
-                            className={cn(
-                              "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
-                              effectivePath === file.path
-                                ? "bg-accent text-accent-foreground"
-                                : "hover:bg-muted/60",
-                            )}
-                            onClick={() => pickPath(file.path)}
-                          >
-                            <PathText
-                              path={file.path}
-                              className="flex-1 font-mono"
-                            />
-                            <DiffStat
-                              added={file.added}
-                              deleted={file.deleted}
-                              isBinary={file.isBinary}
-                            />
-                          </button>
-                        ))}
+                        <FileTreeRows
+                          tree={tree}
+                          renderFile={(file, slot) => (
+                            <button
+                              type="button"
+                              data-path={file.path}
+                              aria-current={
+                                effectivePath === file.path || undefined
+                              }
+                              className={cn(
+                                "flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs",
+                                effectivePath === file.path
+                                  ? "bg-accent text-accent-foreground"
+                                  : "hover:bg-muted/60",
+                              )}
+                              style={slot.style}
+                              onClick={() => pickPath(file.path)}
+                            >
+                              <FileRowPath
+                                path={file.path}
+                                tree={slot.tree}
+                                className="flex-1 font-mono"
+                              />
+                              <DiffStat
+                                added={file.added}
+                                deleted={file.deleted}
+                                isBinary={file.isBinary}
+                              />
+                            </button>
+                          )}
+                        />
                       </FileRowActions>
                     </ScrollArea>
                   </DetailRail>

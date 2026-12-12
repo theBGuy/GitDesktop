@@ -389,3 +389,34 @@ describe("BranchDiffView file filter", () => {
     expect(openFile()).toBe("a.ts");
   });
 });
+
+describe("BranchDiffView tree view", () => {
+  it("a pending read then the list arm in one instance: tree order, options, full-path names", async () => {
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      fileListViewMode: "tree",
+    });
+    let land: (paths: string[]) => void = () => undefined;
+    lists.one = new Promise((r) => {
+      land = r;
+    });
+    renderView("one");
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(document.querySelector("[data-tree-dir]")).toBeNull();
+    await act(async () => land(["z.ts", "b/y.ts", "a/x.ts"]));
+    await expectOpen("a/x.ts");
+    expect(
+      Array.from(
+        rail().querySelectorAll<HTMLElement>("[data-tree-dir],[data-path]"),
+        (el) => el.dataset.treeDir ?? el.dataset.path,
+      ),
+    ).toEqual(["a", "a/x.ts", "b", "b/y.ts", "z.ts"]);
+    const folderRow = rail().querySelector('[data-tree-dir="a"]');
+    expect(folderRow).toHaveAttribute("role", "option");
+    expect(folderRow).toHaveAttribute("aria-selected", "false");
+    expect(folderRow).not.toHaveAttribute("aria-expanded");
+    expect(
+      screen.getByRole("option", { name: /^b\/y\.ts.*\d/ }),
+    ).toHaveAttribute("data-path", "b/y.ts");
+  });
+});

@@ -1335,3 +1335,70 @@ describe("Pull request Files tab drawn by the real diff", () => {
     expect(screen.getAllByText(/^Binary file/).length).toBeGreaterThan(0);
   }, 30_000);
 });
+
+describe("Pull request Files tab tree view", () => {
+  const treeRows = () =>
+    Array.from(
+      rail().querySelectorAll<HTMLElement>("[data-tree-dir],[data-path]"),
+      (el) => el.dataset.treeDir ?? el.dataset.path,
+    );
+
+  it("the rail offers the toggle, lays tree rows and opens the tree's first file", async () => {
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      fileListViewMode: "tree",
+    });
+    lists[7] = ["z.ts", "b/y.ts", "a/x.ts"];
+    const user = userEvent.setup();
+    mount();
+    await openFilesTab(user);
+    await expectOpen("a/x.ts");
+    expect(
+      screen.getByRole("button", { name: "Directory tree view" }),
+    ).toBeTruthy();
+    expect(treeRows()).toEqual(["a", "a/x.ts", "b", "b/y.ts", "z.ts"]);
+    expect(rail().querySelector('[data-tree-dir="a"]')).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    // The full path leads the name, and the DiffStat cell is still in it.
+    expect(
+      screen.getByRole("button", { name: /^b\/y\.ts.*\d/ }),
+    ).toHaveAttribute("data-path", "b/y.ts");
+  });
+
+  it("presses and row keys on another pull request's placeholder rows pick nothing", async () => {
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      fileListViewMode: "tree",
+    });
+    lists[7] = ["a/x.ts", "z.ts"];
+    lists[8] = ["a/x.ts", "b/y.ts", "z.ts"];
+    const user = userEvent.setup();
+    const { show } = mount();
+    await openFilesTab(user);
+    await expectOpen("a/x.ts");
+    // Offline, PR 8's read parks: the view shows PR 8 over PR 7's placeholder
+    // details, so the rail still lists PR 7's rows, unsettled.
+    onlineManager.setOnline(false);
+    try {
+      show(8);
+      await screen.findAllByText(/offline/i);
+      expect(treeRows()).toEqual(["a", "a/x.ts", "z.ts"]);
+      const z = rail().querySelector<HTMLElement>('[data-path="z.ts"]');
+      fireEvent.click(z as HTMLElement);
+      const x = rail().querySelector<HTMLElement>('[data-path="a/x.ts"]');
+      act(() => x?.focus());
+      fireEvent.keyDown(x as HTMLElement, { key: "ArrowDown" });
+      expect(document.activeElement).toBe(z);
+      act(() => onlineManager.setOnline(true));
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    // Had either landed, PR 8 would open z.ts instead of its first file.
+    await waitFor(() =>
+      expect(treeRows()).toEqual(["a", "a/x.ts", "b", "b/y.ts", "z.ts"]),
+    );
+    await expectOpen("a/x.ts");
+  }, 10_000);
+});

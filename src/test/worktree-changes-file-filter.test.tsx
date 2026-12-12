@@ -393,3 +393,31 @@ describe("WorktreeChangesView file filter", () => {
     expect(all).toHaveLength(1);
   });
 });
+
+describe("WorktreeChangesView tree view", () => {
+  it("a pending read then the list arm in one instance: tree order, full path then the kind", async () => {
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      fileListViewMode: "tree",
+    });
+    let land: (p: string[]) => void = () => undefined;
+    paths = new Promise((r) => {
+      land = r;
+    });
+    renderView();
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(document.querySelector("[data-tree-dir]")).toBeNull();
+    await act(async () => land(["z.ts", "b/y.ts", "a/x.ts"]));
+    await expectOpen("a/x.ts");
+    expect(
+      Array.from(
+        rail().querySelectorAll<HTMLElement>("[data-tree-dir],[data-path]"),
+        (el) => el.dataset.treeDir ?? el.dataset.path,
+      ),
+    ).toEqual(["a", "a/x.ts", "b", "b/y.ts", "z.ts"]);
+    // The row's name is its full path, then its right cell's kind text.
+    const row = rail().querySelector<HTMLElement>('[data-path="b/y.ts"]');
+    expect(row).toHaveAccessibleName(/^b\/y\.ts\s*\S+/);
+    expect(row).not.toHaveAttribute("aria-label");
+  });
+});
