@@ -652,9 +652,10 @@ export function PullRequestsPanel({
 
   // Land on the tab that lists the PR a navigation opened: this tab is list state a
   // notification / My work / Automation-history click doesn't set, so a merged PR
-  // arrives selected on a tab that will never list it. The target comes from the PR's
-  // own state, which the event can't name — a review posted on a PR that merged
-  // afterwards is the reported case. One-shot, retired as soon as it's answered.
+  // arrives selected on a tab that will never list it; a local create and a promote
+  // arm the same align. The target comes from the PR's own state, which the event
+  // can't name — a review posted on a PR that merged afterwards is the reported case.
+  // One-shot, retired as soon as it's answered.
   const {
     number: alignRemoteNumber,
     answered: alignDetailsAnswered,

@@ -80,7 +80,9 @@ const LIST_KEY = [
 
 let SESSION = "";
 let sessionSeq = 0x200;
+// The create's open arms the list align; the plain select must never run.
 const selectIssue = vi.fn();
+const selectIssueWithAlign = vi.fn();
 
 beforeEach(() => {
   sessionSeq += 1;
@@ -113,7 +115,8 @@ beforeEach(() => {
   ])
     vi.mocked(t).mockClear();
   selectIssue.mockClear();
-  useUiStore.setState({ repoPath: REPO, selectIssue });
+  selectIssueWithAlign.mockClear();
+  useUiStore.setState({ repoPath: REPO, selectIssue, selectIssueWithAlign });
   let urls = 0;
   URL.createObjectURL = vi.fn(() => {
     urls += 1;
@@ -322,7 +325,11 @@ describe("Create issue attachments", () => {
       expect.objectContaining({ description: URL_12 }),
     );
     expect(toastCount()).toBe(1);
-    expect(selectIssue).toHaveBeenCalledWith({ kind: "remote", id: "12" });
+    expect(selectIssueWithAlign).toHaveBeenCalledWith({
+      kind: "remote",
+      id: "12",
+    });
+    expect(selectIssue).not.toHaveBeenCalled();
     expect(
       client.getQueryData<IssueInfo[]>(LIST_KEY)?.map((r) => r.number),
     ).toEqual([12]);
@@ -418,7 +425,11 @@ describe("Create issue attachments", () => {
     await waitFor(() =>
       expect(attachmentDiscard).toHaveBeenCalledWith(SESSION, null),
     );
-    expect(selectIssue).toHaveBeenCalledWith({ kind: "remote", id: "12" });
+    expect(selectIssueWithAlign).toHaveBeenCalledWith({
+      kind: "remote",
+      id: "12",
+    });
+    expect(selectIssue).not.toHaveBeenCalled();
   });
 
   it("warns once with the reason under Details when the follow-up step failed", async () => {
@@ -450,7 +461,8 @@ describe("Create issue attachments", () => {
       ["Some of its details may not have been applied", reason].join("\n"),
     );
     expect(toastCount()).toBe(1);
-    expect(selectIssue).toHaveBeenCalledTimes(1);
+    expect(selectIssueWithAlign).toHaveBeenCalledTimes(1);
+    expect(selectIssue).not.toHaveBeenCalled();
   });
 
   it("puts the follow-up and image warnings into the one link-failure toast", async () => {
@@ -474,6 +486,7 @@ describe("Create issue attachments", () => {
       "Issue created, but some of its details may not have been applied. Check its labels, assignees, milestone and type. Also, 3 images didn't upload. Edit the description to add them again.",
     );
     expect(toastCount()).toBe(1);
+    expect(selectIssueWithAlign).not.toHaveBeenCalled();
     expect(selectIssue).not.toHaveBeenCalled();
   });
 
@@ -492,6 +505,7 @@ describe("Create issue attachments", () => {
       expect.objectContaining({ action: undefined }),
     );
     expect(toastCount()).toBe(1);
+    expect(selectIssueWithAlign).not.toHaveBeenCalled();
     expect(selectIssue).not.toHaveBeenCalled();
     expect(client.getQueryData<IssueInfo[]>(LIST_KEY)).toEqual([]);
   });
@@ -534,6 +548,7 @@ describe("Create issue attachments", () => {
       .flatMap((t) => vi.mocked(t).mock.calls)
       .map((c) => JSON.stringify(c[0]) + JSON.stringify(c[1] ?? {}));
     expect(all.some((s) => s.includes("#0"))).toBe(false);
+    expect(selectIssueWithAlign).not.toHaveBeenCalled();
     expect(selectIssue).not.toHaveBeenCalled();
     expect(client.getQueryData<IssueInfo[]>(LIST_KEY)).toEqual([]);
   });

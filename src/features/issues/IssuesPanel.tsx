@@ -5,7 +5,7 @@ import {
   CircleDashedIcon,
   KanbanIcon,
 } from "@phosphor-icons/react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { ForgeUserAvatar } from "@/components/forge-user-avatar";
 import { RelativeTime } from "@/components/relative-time";
@@ -62,8 +62,12 @@ import {
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { reloadLocalIssues } from "@/lib/issues/local";
 import { localIssueKey, useLocalIssues } from "@/lib/issues/queries";
+import { extractJiraKeys } from "@/lib/jira/keys";
 import {
+  inJiraState,
+  jiraIssueDetailOptions,
   jiraIssuesKey,
+  jiraIssuesOptions,
   useJiraIssues,
   useJiraLink,
   useJiraPermissions,
@@ -82,7 +86,7 @@ import {
 } from "@/lib/repo-lens/queries";
 import { useSettings } from "@/lib/settings/queries";
 import { useListFilter } from "@/lib/stores/list-filters";
-import { useUiStore } from "@/lib/stores/ui";
+import { type SelectedIssue, useUiStore } from "@/lib/stores/ui";
 import { isAppError } from "@/lib/tauri/invoke";
 import { parseableDate } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -367,14 +371,11 @@ export function IssuesPanel({
     owedScroll.drop();
   };
   // The store settles against the repository and issue this render holds, and the
-  // panel acts only on a settle the store took. A remote settle re-reads the
-  // landing tab's page once when the tab moved (a page younger than its stale
-  // time can predate the issue's state change) or when the loaded page lacks the
-  // row under the landing state. The loaded page, not the drawn rows: a row the
-  // client's own picks hide is still in it, and a placeholder or pending page
-  // holds none of this tab's rows. A settle that re-reads also marks the lens's
-  // other pages stale without reading them: the page the issue left can still
-  // list it under its old state.
+  // panel acts only on a settle the store took. A remote or Jira settle re-reads
+  // the landing tab's list once when the tab moved (a page younger than its stale
+  // time can predate the state change) or when the loaded page, not the drawn
+  // rows, lacks the row under the landing state. A re-read also marks the other
+  // pages stale unread: the page the issue left can still list it.
   const settleAlign = useEffectEvent((target: IssueStateFilter) => {
     if (!selectedIssue) return;
     const result = settleIssueAlign(
@@ -383,7 +384,7 @@ export function IssuesPanel({
     );
     if (!result.acted) return;
     owedScroll.owe(`${selectedIssue.kind}:${selectedIssue.id}`);
-    const pageHoldsRow =
+    const remotePageHoldsRow =
       alignRemoteNumber !== null &&
       !issueList.isPlaceholderData &&
       (issueRows?.some(
@@ -391,16 +392,40 @@ export function IssuesPanel({
           i.number === alignRemoteNumber && remoteStateMatches(i.state, target),
       ) ??
         false);
-    if (selectedIssue.kind === "remote" && (result.moved || !pageHoldsRow)) {
-      owedScroll.awaitReread();
-      rereadAfterAlign(
-        queryClient,
-        { queryKey: [...repoKeys.issueList(repoPath), lens] },
-        "none",
+    const jiraPageHoldsRow =
+      jiraIssues.isSuccess &&
+      jiraIssues.data.some(
+        (i) =>
+          i.key === selectedIssue.id && inJiraState(i.statusCategory, target),
       );
-      rereadAfterAlign(queryClient, {
-        queryKey: [...repoKeys.issueList(repoPath), lens, target],
-      });
+    const needReread = (
+      {
+        remote: result.moved || !remotePageHoldsRow,
+        jira: result.moved || !jiraPageHoldsRow,
+        local: false,
+      } satisfies Record<SelectedIssue["kind"], boolean>
+    )[selectedIssue.kind];
+    if (needReread) {
+      owedScroll.awaitReread();
+      if (selectedIssue.kind === "remote") {
+        rereadAfterAlign(
+          queryClient,
+          { queryKey: [...repoKeys.issueList(repoPath), lens] },
+          "none",
+        );
+        rereadAfterAlign(queryClient, {
+          queryKey: [...repoKeys.issueList(repoPath), lens, target],
+        });
+      } else if (selectedIssue.kind === "jira") {
+        rereadAfterAlign(
+          queryClient,
+          { queryKey: jiraIssuesKey(repoPath) },
+          "none",
+        );
+        rereadAfterAlign(queryClient, {
+          queryKey: jiraIssuesOptions(repoPath, link, target).queryKey,
+        });
+      }
     }
   });
   /** Retires the align without moving the tab, under the same checks as a settle. */
@@ -438,12 +463,64 @@ export function IssuesPanel({
     localIssues.isFetching,
     selectedLocalIssue,
   ]);
-  // A Jira issue's state is not read here, so its align retires at once rather
-  // than stay armed with nothing to settle it.
+  // A Jira issue's state comes from its detail, read with `staleTime: 0`, which
+  // re-reads a cached state instead of settling on it; only the linked
+  // project's keys are listed, compared whole because the key scan allows an
+  // underscore before the match. The tab term guards a cached success a
+  // disabled read reports.
+  const jiraArmedKey =
+    pendingIssueAlign && selectedIssue?.kind === "jira"
+      ? selectedIssue.id
+      : null;
+  const jiraListable =
+    jiraArmedKey !== null &&
+    link !== null &&
+    extractJiraKeys(jiraArmedKey, link.projectKey)[0] ===
+      jiraArmedKey.toUpperCase();
+  const jiraAlignRead = useQuery({
+    ...jiraIssueDetailOptions(repoPath, link?.siteHost ?? "", jiraArmedKey),
+    enabled: onIssuesTab && jiraListable,
+    staleTime: 0,
+  });
+  const jiraAnswerKey = jiraAlignRead.data?.key;
   useEffect(() => {
-    if (pendingIssueAlign && selectedIssue?.kind === "jira") disarmAlign();
-  }, [pendingIssueAlign, selectedIssue]);
-  // Nor can a remote id no read is issued for, so that align retires at once too.
+    if (jiraArmedKey === null) return;
+    if (jiraLink.isPending) return;
+    if (!jiraListable) {
+      disarmAlign();
+      return;
+    }
+    if (!onIssuesTab) return;
+    // A failed read keeps the align armed, as the remote arm does.
+    if (
+      !jiraAlignRead.isSuccess ||
+      jiraAlignRead.isFetching ||
+      jiraAlignRead.isPaused
+    )
+      return;
+    // An answer under another key (an issue Jira moved) is not the armed issue,
+    // so it picks no tab.
+    if (jiraAnswerKey?.toUpperCase() !== jiraArmedKey.toUpperCase()) {
+      disarmAlign();
+      return;
+    }
+    settleAlign(
+      inJiraState(jiraAlignRead.data.statusCategory, "closed")
+        ? "closed"
+        : "open",
+    );
+  }, [
+    jiraArmedKey,
+    jiraLink.isPending,
+    jiraListable,
+    onIssuesTab,
+    jiraAlignRead.isSuccess,
+    jiraAlignRead.isFetching,
+    jiraAlignRead.isPaused,
+    jiraAnswerKey,
+    jiraAlignRead.data?.statusCategory,
+  ]);
+  // A remote id no read can be issued for retires its align at once.
   useEffect(() => {
     if (
       pendingIssueAlign &&
@@ -583,28 +660,57 @@ export function IssuesPanel({
 
   // The owed row is drawn once `navTargets` holds it (filtered out, collapsed or
   // past the loaded page, it never is); a remote row counts only off a
-  // placeholder page, which holds another query's rows (another tab's, filter's
-  // or page size's). The list settles only at rest: a cache write (a close or
-  // reopen re-filing a row) re-dates the page while a read is in flight or
-  // parked. When the settle requested a re-read, the page or error must also be
-  // dated after the request, which covers the gap before that read starts, the
-  // list still at rest on the old page.
+  // placeholder page, which holds another query's rows. The remote or Jira list
+  // settles only at rest, since a cache write re-dates a page while a read is in
+  // flight or parked, and after a requested re-read only on a page or error dated
+  // after the request, which covers the gap before that read starts. A Jira row
+  // the list holds also waits for the remote list's first page for this tab,
+  // which lands above it.
   const selectedRowKey = selectedIssue
     ? `${selectedIssue.kind}:${selectedIssue.id}`
     : null;
-  const alignScrollDrawn =
+  // A ready forge's read waits on its filter prefs, so it holds while they are
+  // unread. With them in, a paused read, or one that never starts, is not
+  // fetching and holds nothing; a collapsed section's page lands in no rows.
+  const remoteFirstLoad =
+    !remoteCollapsed &&
+    (issueList.isLoading ||
+      (issueList.isPlaceholderData && issueList.isFetching) ||
+      (ghReady && !listFilter.scopeReady));
+  const owedRowHeld =
     owedScroll.row !== null &&
-    navTargets.some((t) => `${t.kind}:${t.id}` === owedScroll.row) &&
-    (selectedIssue?.kind !== "remote" || !issueList.isPlaceholderData);
-  const alignScrollSettled =
-    selectedIssue?.kind !== "remote" ||
-    (!issueList.isFetching &&
-      !issueList.isPaused &&
-      ((issueList.isError &&
-        owedScroll.answeredSince(issueList.errorUpdatedAt)) ||
-        (issueList.isSuccess &&
-          !issueList.isPlaceholderData &&
-          owedScroll.answeredSince(issueList.dataUpdatedAt))));
+    navTargets.some((t) => `${t.kind}:${t.id}` === owedScroll.row);
+  const alignScrollDrawn =
+    owedRowHeld &&
+    (selectedIssue?.kind !== "remote" || !issueList.isPlaceholderData) &&
+    (selectedIssue?.kind !== "jira" || !remoteFirstLoad);
+  const listAtRest = (read: {
+    isFetching: boolean;
+    isPaused: boolean;
+    isError: boolean;
+    isSuccess: boolean;
+    isPlaceholderData: boolean;
+    errorUpdatedAt: number;
+    dataUpdatedAt: number;
+  }) =>
+    !read.isFetching &&
+    !read.isPaused &&
+    ((read.isError && owedScroll.answeredSince(read.errorUpdatedAt)) ||
+      (read.isSuccess &&
+        !read.isPlaceholderData &&
+        owedScroll.answeredSince(read.dataUpdatedAt)));
+  // With no link the Jira section is gone, so nothing holds the scroll.
+  const alignScrollSettled = selectedIssue
+    ? (
+        {
+          remote: listAtRest(issueList),
+          jira:
+            (link === null || listAtRest(jiraIssues)) &&
+            (!owedRowHeld || !remoteFirstLoad),
+          local: true,
+        } satisfies Record<SelectedIssue["kind"], boolean>
+      )[selectedIssue.kind]
+    : true;
   const panelRef = useRef<HTMLDivElement>(null);
   useOwedAlignReveal(owedScroll, {
     root: panelRef,

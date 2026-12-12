@@ -22,11 +22,22 @@ import {
 } from "@/lib/git/api";
 import { issueDetailsOptions, repoKeys } from "@/lib/git/queries";
 import type { ForgeImplemented, ForgeStatus, IssueInfo } from "@/lib/git/types";
-import { type LocalIssue, listLocalIssues } from "@/lib/issues/local";
+import {
+  createLocalIssue,
+  type LocalIssue,
+  listLocalIssues,
+} from "@/lib/issues/local";
+import { getJiraLink } from "@/lib/jira/store";
+import {
+  applyRepoLens,
+  cachedRepoLens,
+  lensKey,
+} from "@/lib/repo-lens/queries";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { __resetListScrollForTests } from "@/lib/stores/list-scroll";
 import { useUiStore } from "@/lib/stores/ui";
+import { recordScrolls, restoreScrolls } from "./record-scrolls";
 
 // The Issues list's one-shot align as the panel drives it: the user's own
 // Open/Closed pick retires a pending align; an open from outside the list reads
@@ -48,6 +59,21 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 vi.mock("@/lib/issues/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/issues/local")>()),
   listLocalIssues: vi.fn(),
+  createLocalIssue: vi.fn(),
+}));
+// The real loader runs unless a test answers the link.
+vi.mock("@/lib/jira/store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/jira/store")>();
+  return { ...actual, getJiraLink: vi.fn(actual.getJiraLink) };
+});
+// The hosted create dialogs only read the drafter's running flag; nothing
+// generates.
+vi.mock("@/features/issues/useGenerateIssueDraft", () => ({
+  useGenerateIssueDraft: () => ({
+    generate: vi.fn(async () => undefined),
+    cancel: vi.fn(),
+    generating: false,
+  }),
 }));
 
 const REPO = "C:/repo";
@@ -125,32 +151,11 @@ afterEach(() => {
   vi.mocked(forgeIssueView).mockReset();
   vi.mocked(forgeStatus).mockReset();
   vi.mocked(listLocalIssues).mockReset();
-  restoreScroll?.();
-  restoreScroll = undefined;
+  vi.mocked(createLocalIssue).mockReset();
+  vi.mocked(getJiraLink).mockReset();
+  restoreScrolls();
   useUiStore.setState(useUiStore.getInitialState(), true);
 });
-
-/** Puts back the prototype's own `scrollIntoView` after a `recordScrolls`. */
-let restoreScroll: (() => void) | undefined;
-/** Records the `data-row` of every element scrolled into view (jsdom has no
- *  `scrollIntoView`); the afterEach above restores the prototype. */
-function recordScrolls() {
-  const scrolled: (string | null)[] = [];
-  const proto = Element.prototype;
-  const original = Object.getOwnPropertyDescriptor(proto, "scrollIntoView");
-  restoreScroll = () => {
-    if (original) Object.defineProperty(proto, "scrollIntoView", original);
-    else Reflect.deleteProperty(proto, "scrollIntoView");
-  };
-  Object.defineProperty(proto, "scrollIntoView", {
-    configurable: true,
-    writable: true,
-    value(this: Element) {
-      scrolled.push(this.getAttribute("data-row"));
-    },
-  });
-  return scrolled;
-}
 
 const armed = () => st().pendingIssueAlign;
 /** Real macrotask turns: react-query notifies its observers on a timer, which
@@ -622,12 +627,45 @@ describe("an issue opened from outside the list", () => {
     expect(st().listFilters.issueState).toBe("open");
   });
 
-  it("a Jira issue disarms at once and keeps the tab", async () => {
+  it("a local issue created with the list on Closed lands on Open and scrolls to its row", async () => {
+    const scrolled = recordScrolls();
+    const created = localIssue("L9", "open");
+    // The list answers empty until the create, then with the new record.
+    vi.mocked(listLocalIssues).mockResolvedValue([]);
+    vi.mocked(createLocalIssue).mockImplementation(async () => {
+      vi.mocked(listLocalIssues).mockResolvedValue([created]);
+      return created;
+    });
+    const user = userEvent.setup();
+    st().setIssueListState(REPO, "closed");
     renderPanel();
+    await screen.findByText("Issue 1");
+    act(() => st().requestCreate("local-issue"));
+    await user.type(
+      await screen.findByRole("textbox", { name: "Title" }),
+      "New",
+    );
+    await user.click(
+      screen.getByRole("button", { name: /Create local issue$/ }),
+    );
+    await waitFor(() =>
+      expect(st().selectedIssue).toEqual({ kind: "local", id: "L9" }),
+    );
+    await waitFor(() => expect(st().listFilters.issueState).toBe("open"));
+    await waitFor(() => expect(scrolled).toContain("local:L9"));
+    expect(armed()).toBe(false);
+  });
+
+  it("a Jira issue in a repository with no Jira link disarms and keeps the tab", async () => {
+    vi.mocked(getJiraLink).mockResolvedValue(null);
+    st().setIssueListState(REPO, "closed");
+    renderPanel();
+    await waitFor(() => expect(getJiraLink).toHaveBeenCalledWith(REPO));
     await ticks();
     act(() => st().selectIssueWithAlign({ kind: "jira", id: "PROJ-1" }));
     await waitFor(() => expect(armed()).toBe(false));
-    expect(st().listFilters.issueState).toBe("open");
+    await ticks();
+    expect(st().listFilters.issueState).toBe("closed");
     expect(forgeIssueView).not.toHaveBeenCalled();
   });
 
@@ -1222,5 +1260,32 @@ describe("an open settles only on a details read started after it", () => {
     await waitFor(() => expect(armed()).toBe(false));
     await ticks();
     expect(forgeIssueView).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("a promote's lens write followed by its armed select", () => {
+  it("a lens write followed by an armed select in one task reads only under the new lens", async () => {
+    vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);
+    answerDetails("OPEN");
+    const client = renderPanel((c) =>
+      c.setQueryData(lensKey(REPO), "upstream"),
+    );
+    await screen.findByText("Issue 1");
+    await ticks();
+    // The panel is under the Upstream lens before the write.
+    expect(cachedRepoLens(client, REPO)).toBe("upstream");
+    // The promote's `setLens("origin")` cache write, then its select, in one task.
+    act(() => {
+      applyRepoLens(client, REPO, "origin", {
+        clearSelections: true,
+        persist: false,
+      });
+      st().selectIssueWithAlign(SEVEN);
+    });
+    await waitFor(() => expect(armed()).toBe(false));
+    await ticks();
+    const lenses = vi.mocked(forgeIssueView).mock.calls.map((c) => c[2]);
+    expect(lenses.filter((l) => l === "upstream")).toHaveLength(0);
+    expect(lenses).toContain("origin");
   });
 });

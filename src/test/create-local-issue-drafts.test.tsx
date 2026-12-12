@@ -100,7 +100,7 @@ function mount() {
 
 beforeEach(() => {
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
-  useUiStore.setState({ repoPath: REPO, selectIssue: vi.fn() });
+  useUiStore.setState({ repoPath: REPO, selectIssueWithAlign: vi.fn() });
   vi.mocked(createLocalIssue).mockReset();
 });
 

@@ -2,10 +2,14 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Markdown } from "@/components/markdown/markdown";
+import { BranchJiraBadge } from "@/features/actions/BranchJiraBadge";
+import { JiraIssueSidebar } from "@/features/issues/JiraIssueSidebar";
 import { JiraRefRow } from "@/features/issues/JiraRefRow";
 import { StackSection } from "@/features/pulls/StackSection";
+import { gitStatus } from "@/lib/git/api";
 import type { PrStackMember } from "@/lib/git/types";
 import { useJiraIssues, useJiraLink } from "@/lib/jira/queries";
+import type { JiraIssueDetails } from "@/lib/jira/types";
 import {
   __resetNavHistoryForTests,
   currentSegment,
@@ -19,6 +23,11 @@ vi.mock("@/lib/jira/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/jira/queries")>()),
   useJiraLink: vi.fn(),
   useJiraIssues: vi.fn(),
+}));
+// The branch badge reads its branch from the status read.
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitStatus: vi.fn(),
 }));
 
 // jsdom implements no scrollIntoView; listKeyboardNav scrolls the row it focuses.
@@ -121,6 +130,75 @@ describe("a Jira reference row", () => {
     expect(entries()[before - 1].selection).toEqual({
       selectedIssue: jiraIssue("PROJ-1"),
     });
+    expect(st().pendingIssueAlign).toBe(true);
+  });
+});
+
+describe("the branch Jira badge", () => {
+  beforeEach(() => {
+    vi.mocked(useJiraLink).mockReturnValue({
+      data: { projectKey: "PROJ" },
+    } as ReturnType<typeof useJiraLink>);
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: { name: "proj-5-fix" },
+    } as Awaited<ReturnType<typeof gitStatus>>);
+  });
+
+  it("the branch Jira badge opens its issue with the align armed", async () => {
+    onIssue(jiraIssue("PROJ-1"));
+    st().setRepoTab("history");
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <BranchJiraBadge repoPath={REPO} />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /PROJ-5/ }));
+    expect(st().selectedIssue).toEqual(jiraIssue("PROJ-5"));
+    expect(st().repoTab).toBe("issues");
+    expect(st().pendingIssueAlign).toBe(true);
+  });
+});
+
+describe("a Jira issue's parent", () => {
+  it("opens the parent with the align armed", () => {
+    onIssue(jiraIssue("PROJ-8"));
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const issue = {
+      key: "PROJ-8",
+      parent: { key: "PROJ-2", summary: "Epic" },
+      labels: [],
+      components: [],
+      fixVersions: [],
+      timeTracking: null,
+    } as unknown as JiraIssueDetails;
+    render(
+      <QueryClientProvider client={client}>
+        <JiraIssueSidebar
+          repoPath={REPO}
+          issueKey="PROJ-8"
+          link={null}
+          issue={issue}
+          canAssign={false}
+          canSchedule={false}
+          canEditIssue={false}
+          canLogWork={false}
+          canEditOwnWorklogs={false}
+          canDeleteOwnWorklogs={false}
+          canEditAllWorklogs={false}
+          canDeleteAllWorklogs={false}
+        />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open parent issue PROJ-2" }),
+    );
+    expect(st().selectedIssue).toEqual(jiraIssue("PROJ-2"));
+    expect(st().pendingIssueAlign).toBe(true);
   });
 });
 

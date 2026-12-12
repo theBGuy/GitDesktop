@@ -82,7 +82,7 @@ export function PromoteLocalIssueDialog({
   // Promotion always targets the fork's own remote (origin) — never the parent.
   const createIssue = useCreateIssue(repoPath, "origin");
   const update = useUpdateLocalIssue(repoPath);
-  const selectIssue = useUiStore((s) => s.selectIssue);
+  const selectIssueWithAlign = useUiStore((s) => s.selectIssueWithAlign);
   const setLens = useSetRepoLens(repoPath);
 
   const forge = useForgeStatus(repoPath);
@@ -292,7 +292,7 @@ export function PromoteLocalIssueDialog({
         // renders while open, or the twins retain the cleared state.
         flushSync(() => onOpenChange(false));
         setLens("origin");
-        selectIssue({ kind: "remote", id: String(number) });
+        selectIssueWithAlign({ kind: "remote", id: String(number) });
       }
     } catch (e) {
       if (created === null) {
@@ -356,7 +356,7 @@ export function PromoteLocalIssueDialog({
       });
       if (stillOnThisIssue(live)) {
         flushSync(() => onOpenChange(false));
-        selectIssue({ kind: "jira", id: key });
+        selectIssueWithAlign({ kind: "jira", id: key });
       }
     } catch (e) {
       if (created === null) {

@@ -131,7 +131,7 @@ export function CreateLocalPrDialog({
   const ghStatus = useForgeStatus(repoPath);
   const canLinkIssues =
     !!ghStatus.data && forgeFeatureReady(ghStatus.data, "issues");
-  const selectPr = useUiStore((s) => s.selectPr);
+  const selectPrWithAlign = useUiStore((s) => s.selectPrWithAlign);
   const setRepoTab = useUiStore((s) => s.setRepoTab);
   const queryClient = useQueryClient();
   // Which repo's draft the form holds, stamped on every open: the dialog is
@@ -287,7 +287,7 @@ export function CreateLocalPrDialog({
         });
         if (stillHere) {
           setRepoTab("pulls");
-          selectPr({ kind: "local", id: pr.id });
+          selectPrWithAlign({ kind: "local", id: pr.id });
           // The generation pins the DRAFT: a close+reopen in this same repo
           // reseeds the form, and this settle must not close that new draft.
           if (createHold.holds(run.gen)) onOpenChange(false);

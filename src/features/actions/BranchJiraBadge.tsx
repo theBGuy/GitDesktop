@@ -16,7 +16,7 @@ export function BranchJiraBadge({ repoPath }: { repoPath: string }) {
   const status = useRepoStatus(repoPath);
   const branch = status.data?.branch.name ?? null;
   const setRepoTab = useUiStore((s) => s.setRepoTab);
-  const selectIssue = useUiStore((s) => s.selectIssue);
+  const selectIssueWithAlign = useUiStore((s) => s.selectIssueWithAlign);
   const markLinkHop = useUiStore((s) => s.markLinkHop);
 
   const keys = link ? extractJiraKeys(branch, link.projectKey) : [];
@@ -40,7 +40,7 @@ export function BranchJiraBadge({ repoPath }: { repoPath: string }) {
       }
       onClick={() => {
         markLinkHop();
-        selectIssue({ kind: "jira", id: first });
+        selectIssueWithAlign({ kind: "jira", id: first });
         setRepoTab("issues");
       }}
     >

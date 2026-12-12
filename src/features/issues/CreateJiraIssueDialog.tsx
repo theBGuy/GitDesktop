@@ -93,7 +93,7 @@ export function CreateJiraIssueDialog({
   // Only fetch types while the dialog is open; surfaced errors get a retry
   // rather than a dead Select.
   const types = useJiraIssueTypes(repoPath, link, open);
-  const selectIssue = useUiStore((s) => s.selectIssue);
+  const selectIssueWithAlign = useUiStore((s) => s.selectIssueWithAlign);
   const repoName = useUiStore((s) => s.repoName) ?? "";
   const aiEnabled = useAiEnabled();
   const { generate, cancel, generating } = useGenerateIssueDraft(repoPath);
@@ -193,7 +193,7 @@ export function CreateJiraIssueDialog({
         const ourDraft =
           draftRepoRef.current === repoPath && seedGenRef.current === submitGen;
         if (ourDraft) onOpenChange(false);
-        if (stillHere) selectIssue({ kind: "jira", id: key });
+        if (stillHere) selectIssueWithAlign({ kind: "jira", id: key });
       } catch (e) {
         // Keep the dialog open so the draft survives; surface the reason inline.
         setCreateError({ repo: repoPath, message: presentError(e).summary });

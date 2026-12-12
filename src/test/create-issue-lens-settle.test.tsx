@@ -78,14 +78,17 @@ vi.mock("sonner", async (importOriginal) => ({
 
 const REPO = "C:/repo";
 const URL_12 = "https://github.com/parent/repo/issues/12";
+// The create's open arms the list align; the plain select must never run.
 const selectIssue = vi.fn();
+const selectIssueWithAlign = vi.fn();
 
 beforeEach(() => {
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(forgeIssueCreate).mockReset();
   vi.mocked(toast.success).mockClear();
   selectIssue.mockClear();
-  useUiStore.setState({ repoPath: REPO, selectIssue });
+  selectIssueWithAlign.mockClear();
+  useUiStore.setState({ repoPath: REPO, selectIssue, selectIssueWithAlign });
 });
 
 afterEach(() => cleanup());
@@ -205,13 +208,18 @@ describe("a create's settle opens the new issue only under its own lens", () => 
     const run = await holdCreate();
     run.switchLens("origin");
     await run.settle();
+    expect(selectIssueWithAlign).not.toHaveBeenCalled();
     expect(selectIssue).not.toHaveBeenCalled();
   });
 
   it("still selects when the lens is unchanged", async () => {
     const run = await holdCreate();
     await run.settle();
-    expect(selectIssue).toHaveBeenCalledWith({ kind: "remote", id: "12" });
+    expect(selectIssueWithAlign).toHaveBeenCalledWith({
+      kind: "remote",
+      id: "12",
+    });
+    expect(selectIssue).not.toHaveBeenCalled();
   });
 
   it("creates under a lens switched to before submit, and selects under it", async () => {
@@ -219,7 +227,11 @@ describe("a create's settle opens the new issue only under its own lens", () => 
     // The lens is forgeIssueCreate's eighth argument.
     expect(vi.mocked(forgeIssueCreate).mock.calls[0][7]).toBe("origin");
     await run.settle();
-    expect(selectIssue).toHaveBeenCalledWith({ kind: "remote", id: "12" });
+    expect(selectIssueWithAlign).toHaveBeenCalledWith({
+      kind: "remote",
+      id: "12",
+    });
+    expect(selectIssue).not.toHaveBeenCalled();
   });
 
   it("skips the select while the lens has no verdict, even when its default matches", async () => {
@@ -233,6 +245,7 @@ describe("a create's settle opens the new issue only under its own lens", () => 
     expect(cachedRepoLens(run.client, REPO)).toBe("origin");
     expect(cachedLensVerdict(run.client, REPO)).toBeNull();
     await run.settle();
+    expect(selectIssueWithAlign).not.toHaveBeenCalled();
     expect(selectIssue).not.toHaveBeenCalled();
   });
 });
