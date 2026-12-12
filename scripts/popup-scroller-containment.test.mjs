@@ -28,6 +28,19 @@
 // the same resolver, so a re-vendor that undoes either fails here. The roster
 // was bounded by a one-off sweep; this guard's own run is the effective bound
 // for the set.
+// - Fill: a `<ScrollArea>` whose innermost `<DialogContent>` is capped by a
+//   max height alone (a `max-h-*` token, any variant, and no unprefixed
+//   definite `h-*` / `size-*` length: `[…]` holding no CSS keyword, a number,
+//   `px`, `full`, `screen`, `dvh`/`lvh`/`svh`) carries DIALOG_SCROLL_AREA_FILL,
+//   as its whole className or the first argument of a lone cn( with nothing
+//   after the call. Without it the viewport's `size-full` never resolves, so
+//   the body spills past the dialog and nothing scrolls. A DialogContent with
+//   a spread, two classNames, or a className holding anything but string
+//   literals and one cn( call is unreadable and needs the constant too. The
+//   fill shrinks only in a flex column, so a ScrollArea in a capped
+//   DialogContent whose own tokens lack unprefixed `flex` or `flex-col` flags
+//   (`fillColumn`), with or without the constant; so does one in an
+//   unreadable DialogContent, which can't be shown to be a flex column.
 // The viewport's `data-slot` (RepoList's selector) is pinned too, and so is its
 // whole `className` literal by exact string equality: RepoList's inset focus
 // outline overrides that paint, so any change to it is re-checked there.
@@ -42,10 +55,18 @@
 // (`relative!`, `overflow-hidden!`) on its own fails closed even when it
 // names an allowed value (remedy: drop the `!` or add an allowlist row); popups built through a
 // wrapper under another name or re-exported under an alias; escaped
-// delimiters inside arbitrary variants. Also out of sight: scrollers rendered
-// by a component defined outside the popup's range; whether an allowlisted
-// scroller holds absolute content; a popup whose own box is taller than the
-// window; dialogs (`fixed`) and in-app panels (under the app root's clip).
+// delimiters inside arbitrary variants; for Fill, a later cn( argument that
+// undoes the constant, the column or a definite height, and a dialog built
+// through a wrapper rather than DialogContent. Also out of sight for Fill: a
+// plain block wrapper between the DialogContent and a filled ScrollArea,
+// which breaks the fill but reads clean; a ScrollArea bounded by its own
+// definite wrapper inside a capped dialog (HooksDialog's `flex h-112` row),
+// which reads red and whose remedy would be wrong there; and a ScrollArea
+// inside a popup nested in a capped dialog. Also out of sight: scrollers
+// rendered by a component defined outside the popup's or dialog's range;
+// whether an allowlisted scroller holds absolute content; a popup whose own
+// box is taller than the window; dialogs (`fixed`) and in-app panels (under
+// the app root's clip).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -105,6 +126,7 @@ const RAW_ROOTS = new Set([
 /** Names the scan reads by spelling, so an alias would hide them. */
 const UNALIASABLE = new Set([
   "ScrollArea",
+  "DialogContent",
   "PopoverContent",
   "HoverCardContent",
   "DropdownMenuContent",
@@ -142,6 +164,10 @@ const ALLOWLIST = {
     scrollArea: 1,
     rationale: IN_DIALOG,
   },
+  "src/features/commit/CommitDialog.tsx": {
+    scrollArea: 1,
+    rationale: IN_DIALOG,
+  },
   "src/features/history/FileHistoryDialog.tsx": {
     scrollArea: 1,
     rationale: IN_DIALOG,
@@ -161,6 +187,10 @@ const ALLOWLIST = {
   "src/features/scripts/TasksPanel.tsx": {
     scrollArea: 1,
     rationale: "a sidebar tab panel under the app root's overflow clip",
+  },
+  "src/features/updates/WhatsNew.tsx": {
+    scrollArea: 1,
+    rationale: IN_DIALOG,
   },
   "src/features/repository/BranchSwitcher.tsx": {
     popupScroller: 1,
@@ -215,7 +245,7 @@ function parseToken(tok) {
   }
   const raw = tok.slice(cut + 1);
   const base = raw.replace(/^!|!$/g, "");
-  return { base, override: cut >= 0 || base !== raw };
+  return { base, override: cut >= 0 || base !== raw, variant: cut >= 0 };
 }
 
 /** One property over a class value (the header's "resolves"). `classify(base)`
@@ -282,13 +312,10 @@ function topLevel(masked, s, i) {
   return depth === 0;
 }
 
-/** The `className` tokens on the opening tag [s, e), so a token spelled in
- *  another attribute (a `title`, a data prop) never counts, and whether they
- *  merge as one `className={cn(…)}` call (tailwind-merge) or stand as written. */
-function classValue(text, masked, s, e) {
+/** The [start, end) range of every `className` value at the top level of the
+ *  opening tag [s, e), so one spelled in another attribute's value never counts. */
+function classAttrs(masked, s, e) {
   const out = [];
-  let values = 0;
-  let merged = false;
   const re = /\sclassName\s*=\s*/g;
   re.lastIndex = s;
   for (let m = re.exec(masked); m && m.index < e; m = re.exec(masked)) {
@@ -308,15 +335,106 @@ function classValue(text, masked, s, e) {
     if (end <= v || end > e) {
       throw new ScanError("a className value runs past its tag");
     }
-    out.push(literalText(text, masked, v, end));
-    values++;
+    out.push([v, end]);
+  }
+  return out;
+}
+
+/** The `className` tokens on the opening tag [s, e), so a token spelled in
+ *  another attribute (a `title`, a data prop) never counts, and whether they
+ *  merge as one `className={cn(…)}` call (tailwind-merge) or stand as written. */
+function classValue(text, masked, s, e) {
+  const values = classAttrs(masked, s, e);
+  const tokens = values
+    .map(([v, end]) => literalText(text, masked, v, end))
+    .join(" ")
+    .split(/\s+/)
+    .filter(Boolean);
+  let merged = false;
+  if (values.length === 1) {
+    const [v, end] = values[0];
     const call = /^\{\s*cn\s*\(/.exec(masked.slice(v, end));
     const close = call ? matchBrace(masked, v + call[0].length - 1) : -1;
     merged = close > 0 && /^\s*\}$/.test(masked.slice(close + 1, end));
   }
-  const tokens = out.join(" ").split(/\s+/).filter(Boolean);
-  return { tokens, merged: values === 1 && merged };
+  return { tokens, merged };
 }
+
+const FILL = "DIALOG_SCROLL_AREA_FILL";
+const MAX_HEIGHT = /^max-h-/;
+/** An arbitrary value that is a CSS keyword, not a length. */
+const KEYWORD =
+  "(?:auto|fit-content|min-content|max-content|inherit|initial|unset|revert|revert-layer|none)";
+const DEFINITE_HEIGHT = new RegExp(
+  `^(?:h|size)-(?:${[
+    `\\[(?!${KEYWORD}\\])[^\\]]+\\]`,
+    "\\d+(?:\\.\\d+)?",
+    "px",
+    "full",
+    "screen",
+    "[dls]vh",
+  ].join("|")})$`,
+);
+/** A masked className value with its plain literals removed, when nothing
+ *  else is left: empty (a quoted attribute), `{}`, or one argument-less cn(. */
+const LITERALS = /"[^"]*"|'[^']*'|`[^`$]*`/g;
+const LITERAL_ONLY = /^(?:\{\s*(?:cn\s*\(\s*(?:,\s*)*\)\s*)?\})?$/;
+
+/** What bounds the height of the DialogContent opening tag [s, e), as
+ *  `height`: "definite" (an unprefixed definite h-/size- token), "capped" (a
+ *  max-h- token and no definite one), "open", or "unreadable" (a spread, two
+ *  classNames, or a value holding anything but string literals and one cn(
+ *  call); and `column`, whether its own tokens carry unprefixed `flex` and
+ *  `flex-col`, the only layout the fill shrinks in. */
+function dialogBox(text, masked, s, e) {
+  const unreadable = { height: "unreadable", column: false };
+  if (hasSpread(masked, s, e)) return unreadable;
+  const values = classAttrs(masked, s, e);
+  if (values.length === 0) return { height: "open", column: false };
+  if (values.length > 1) return unreadable;
+  const [v, end] = values[0];
+  const rest = masked.slice(v, end).replace(LITERALS, "").trim();
+  if (!LITERAL_ONLY.test(rest)) return unreadable;
+  const tokens = literalText(text, masked, v, end)
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(parseToken);
+  const plain = new Set(tokens.filter((t) => !t.variant).map((t) => t.base));
+  const column = plain.has("flex") && plain.has("flex-col");
+  if ([...plain].some((b) => DEFINITE_HEIGHT.test(b))) {
+    return { height: "definite", column };
+  }
+  if (tokens.some((t) => MAX_HEIGHT.test(t.base))) {
+    return { height: "capped", column };
+  }
+  return { height: "open", column };
+}
+
+const FILL_ONLY = new RegExp(`^\\{\\s*${FILL}\\s*\\}$`);
+const FILL_CALL = new RegExp(`^\\{\\s*cn\\s*\\(\\s*${FILL}\\s*[,)]`);
+/** Whether the ScrollArea opening tag [s, e) carries the fill: its one
+ *  className is the constant or a lone cn( call opening with it (nothing after
+ *  the call's close), no spread. */
+function fills(masked, s, e) {
+  if (hasSpread(masked, s, e)) return false;
+  const values = classAttrs(masked, s, e);
+  if (values.length !== 1) return false;
+  const [v, end] = values[0];
+  const value = masked.slice(v, end);
+  if (FILL_ONLY.test(value)) return true;
+  if (!FILL_CALL.test(value)) return false;
+  const close = matchBrace(masked, v + value.indexOf("("));
+  return close > 0 && /^\s*\}$/.test(masked.slice(close + 1, end));
+}
+
+const UNFILLED = new Set(["capped", "unreadable"]);
+/** How each arm's findings read in a problem line. */
+const ARM_LABEL = {
+  scrollArea: "uncontained scrollArea",
+  popupScroller: "uncontained popupScroller",
+  fill: `unfilled ScrollArea (a max-height-only or unreadable DialogContent needs ${FILL})`,
+  fillColumn: `ScrollArea in a DialogContent that is max-height-only and not \`flex flex-col\`, or whose classes can't be read (${FILL} only shrinks inside a flex column, so the dialog needs both classes, readable)`,
+};
 
 const classTokens = (text, masked, s, e) =>
   classValue(text, masked, s, e).tokens;
@@ -443,7 +561,12 @@ function scan(files) {
   let scrollAreas = 0;
   let popups = 0;
   const flag = (rel, arm, line) => {
-    const entry = flagged.get(rel) ?? { scrollArea: [], popupScroller: [] };
+    const entry = flagged.get(rel) ?? {
+      scrollArea: [],
+      popupScroller: [],
+      fill: [],
+      fillColumn: [],
+    };
     entry[arm].push(line);
     flagged.set(rel, entry);
   };
@@ -451,10 +574,31 @@ function scan(files) {
     const masked = maskNonCode(text, true);
     const imports = importsOf(rel, text, masked);
     hard.push(...imports.hard);
+    const dialogs = elementRanges(rel, text, masked, "DialogContent").map(
+      ([from, to]) => ({
+        from,
+        to,
+        line: lineOf(text, from),
+        ...dialogBox(text, masked, from, tagEnd(masked, from) + 1),
+      }),
+    );
     for (const m of masked.matchAll(SCROLL_AREA_OPEN)) {
       scrollAreas++;
       const e = tagEnd(masked, m.index) + 1;
       if (e === 0) throw new ScanError(`${rel}: a <ScrollArea> never ends`);
+      const dialog = dialogs
+        .filter((d) => d.from < m.index && m.index < d.to)
+        .at(-1);
+      if (dialog && UNFILLED.has(dialog.height) && !fills(masked, m.index, e)) {
+        flag(rel, "fill", lineOf(text, m.index));
+      }
+      if (
+        dialog &&
+        (dialog.height === "unreadable" ||
+          (dialog.height === "capped" && !dialog.column))
+      ) {
+        flag(rel, "fillColumn", lineOf(text, m.index));
+      }
       const clipped =
         !hasSpread(masked, m.index, e) &&
         ["overflow-x", "overflow-y"].every((axis) =>
@@ -491,13 +635,13 @@ function problems(files, allowlist = ALLOWLIST, vendor = VENDOR) {
   const out = [...hard, ...repoListPin(files), ...vendorPins(vendor)];
   if (scrollAreas === 0) out.push("no <ScrollArea> tags found");
   if (popups === 0) out.push("no popup ranges found");
-  for (const arm of ["scrollArea", "popupScroller"]) {
+  for (const arm of Object.keys(ARM_LABEL)) {
     for (const [rel, entry] of flagged) {
       const lines = entry[arm];
       const want = allowlist[rel]?.[arm] ?? 0;
       if (lines.length > 0 && lines.length !== want) {
         out.push(
-          `${rel}:${lines.join(",")}: ${lines.length} uncontained ${arm} finding(s), allowlist says ${want}`,
+          `${rel}:${lines.join(",")}: ${lines.length} ${ARM_LABEL[arm]} finding(s), allowlist says ${want}`,
         );
       }
     }
@@ -520,7 +664,7 @@ const VENDOR = loadCorpus(
   VENDOR_PINS.map(([rel]) => [rel, readFileSync(join(ROOT, rel), "utf8")]),
 );
 
-test("every ScrollArea clips and every popup scroller is positioned", () => {
+test("every ScrollArea clips and fills, and every popup scroller is positioned", () => {
   assert.deepEqual(problems(CORPUS), []);
 });
 
@@ -528,7 +672,7 @@ test("every allowlist entry carries a rationale and a count", () => {
   for (const [rel, entry] of Object.entries(ALLOWLIST)) {
     assert.ok(entry.rationale.length > 0, rel);
     assert.ok(
-      entry.scrollArea !== undefined || entry.popupScroller !== undefined,
+      Object.keys(ARM_LABEL).some((arm) => entry[arm] !== undefined),
       rel,
     );
   }
@@ -1043,4 +1187,191 @@ test("NC3: ProjectsPopover's rows scroller without `relative` fails", () => {
     rel,
   );
   onlyProblem(files, /ProjectsPopover\.tsx:\d+: 1 uncontained popupScroller/);
+});
+
+const UNFILLED_HIT = /:\d+: 1 unfilled ScrollArea .*, allowlist says 0$/;
+/** A DialogContent with `contentAttrs` holding one clipped ScrollArea with
+ *  `areaAttrs` (line 4), so only the Fill arm can flag it. */
+const dialogArea = (contentAttrs, areaAttrs) =>
+  component([
+    `    <DialogContent ${contentAttrs}>`,
+    `      <ScrollArea ${areaAttrs}>`,
+    "        <p>x</p>",
+    "      </ScrollArea>",
+    "    </DialogContent>",
+  ]);
+const BARE = 'className="min-h-0 flex-1 overflow-hidden"';
+const WITH_FILL = `className={cn(${FILL}, "overflow-hidden")}`;
+const synthFill = /Synthetic\.tsx:4: 1 unfilled ScrollArea/;
+
+test("F1: each max-height dialog's ScrollArea without the fill flags", () => {
+  for (const [rel, from, to] of [
+    [
+      "src/features/updates/WhatsNew.tsx",
+      `className={${FILL}}`,
+      'className="min-h-0 flex-1"',
+    ],
+    [
+      "src/features/automations/AutomationResultDialog.tsx",
+      `className={${FILL}}`,
+      'className="min-h-0 flex-1"',
+    ],
+    [
+      "src/features/repository/OperationHistoryDialog.tsx",
+      `className={cn(${FILL}, "border")}`,
+      'className="min-h-0 flex-1 border"',
+    ],
+    [
+      "src/features/commit/CommitDialog.tsx",
+      `className={cn(${FILL}, "border")}`,
+      'className="min-h-0 flex-1 border"',
+    ],
+  ]) {
+    const real = CORPUS.get(rel);
+    assert.equal(real?.split(from).length, 2, `${rel}: ${from} once`);
+    assert.deepEqual(check(withFile(real, rel)), [], rel);
+    const cut = real.replace(from, () => to);
+    const got = check(withFile(cut, rel));
+    assert.equal(got.length, 1, got.join("\n"));
+    assert.ok(got[0].startsWith(rel), got[0]);
+    assert.match(got[0], UNFILLED_HIT);
+  }
+});
+
+test("F2: a max-height dialog's ScrollArea flags until it carries the fill", () => {
+  const capped = 'className="flex max-h-[80vh] flex-col"';
+  onlyProblem(withFile(dialogArea(capped, BARE)), synthFill);
+  onlyProblem(
+    withFile(dialogArea('className="flex sm:max-h-[80vh] flex-col"', BARE)),
+    synthFill,
+  );
+  for (const area of [
+    `className={cn("overflow-hidden", ${FILL})}`,
+    `className={cn(open && ${FILL}, "overflow-hidden")}`,
+    `className={${FILL}} {...rest}`,
+    `className={cn(${FILL}, "overflow-hidden") + " block"}`,
+    `className={cn(${FILL}) || other}`,
+  ]) {
+    const got = check(withFile(dialogArea(capped, area)));
+    assert.ok(
+      got.some((p) => synthFill.test(p)),
+      `${area}\n${got.join("\n")}`,
+    );
+  }
+  assert.deepEqual(check(withFile(dialogArea(capped, WITH_FILL))), []);
+  const nested = component([
+    '    <DialogContent className="flex max-h-[80vh] flex-col">',
+    '      <div className="flex min-h-0 flex-1 flex-col">',
+    `        <ScrollArea ${BARE}>x</ScrollArea>`,
+    "      </div>",
+    "    </DialogContent>",
+  ]);
+  onlyProblem(withFile(nested), /Synthetic\.tsx:5: 1 unfilled ScrollArea/);
+});
+
+test("F2: a DialogContent the scan can't read fails closed", () => {
+  const column =
+    /Synthetic\.tsx:4: 1 ScrollArea in a DialogContent .*can't be read/;
+  for (const content of [
+    'className="flex flex-col" {...props}',
+    "className={contentClass}",
+    'className={cn("flex flex-col", tall && "h-[80vh]")}',
+    "className={`flex ${size}`}",
+    'className="flex" className="h-[80vh]"',
+  ]) {
+    onlyProblem(withFile(dialogArea(content, WITH_FILL)), column);
+    const got = check(withFile(dialogArea(content, BARE))).join("\n");
+    assert.equal(got.split("\n").length, 2, got);
+    assert.match(got, synthFill);
+    assert.match(got, column);
+  }
+  const readable = 'className="flex max-h-[85vh] flex-col"';
+  assert.deepEqual(check(withFile(dialogArea(readable, WITH_FILL))), []);
+  onlyProblem(
+    withFile(
+      'import { DialogContent as Body } from "@/components/ui/dialog";\n',
+    ),
+    /Synthetic\.tsx:1: DialogContent imported as Body/,
+  );
+});
+
+test("F3: a definite-height or uncapped dialog needs no fill", () => {
+  for (const content of [
+    'className="flex h-[80vh] flex-col"',
+    'className="flex h-96 max-h-[80vh] flex-col"',
+    'className={cn("flex size-full max-h-screen flex-col")}',
+    'className="sm:max-w-4xl"',
+    "",
+    // Capped AND definite: only the definite arm keeps these clean.
+    'className="flex h-[80vh] max-h-[85vh] flex-col"',
+    'className="flex h-screen max-h-[85vh] flex-col"',
+    'className="flex h-dvh max-h-[85vh] flex-col"',
+    'className="flex h-px max-h-[85vh] flex-col"',
+  ]) {
+    assert.deepEqual(check(withFile(dialogArea(content, BARE))), [], content);
+  }
+  for (const content of [
+    'className="flex max-h-[80vh] sm:h-[80vh] flex-col"',
+    'className="flex h-auto max-h-[80vh] flex-col"',
+    'className="flex h-[auto] max-h-[80vh] flex-col"',
+    'className="flex size-[fit-content] max-h-[80vh] flex-col"',
+  ]) {
+    onlyProblem(withFile(dialogArea(content, BARE)), synthFill);
+  }
+  const outside = component([
+    "    <>",
+    '      <DialogContent className="max-h-[80vh]">x</DialogContent>',
+    `      <ScrollArea ${BARE}>x</ScrollArea>`,
+    "    </>",
+  ]);
+  assert.deepEqual(check(withFile(outside)), []);
+});
+
+test("F3: the innermost DialogContent decides", () => {
+  const nested = (outer, inner, area) =>
+    component([
+      `    <DialogContent className="${outer}">`,
+      `      <DialogContent className="${inner}">`,
+      `        <ScrollArea ${area}>x</ScrollArea>`,
+      "      </DialogContent>",
+      "    </DialogContent>",
+    ]);
+  const capped = "flex max-h-[85vh] flex-col";
+  const definite = "flex h-[80vh] flex-col";
+  assert.deepEqual(check(withFile(nested(capped, definite, BARE))), []);
+  onlyProblem(
+    withFile(nested(definite, capped, BARE)),
+    /Synthetic\.tsx:5: 1 unfilled ScrollArea/,
+  );
+});
+
+test("F3: the fill needs a flex column dialog", () => {
+  const column =
+    /Synthetic\.tsx:4: 1 ScrollArea in a DialogContent that is max-height-only and not `flex flex-col`/;
+  const of = (content, area) => check(withFile(dialogArea(content, area)));
+  for (const content of [
+    'className="grid max-h-[85vh]"',
+    'className="flex max-h-[85vh]"',
+    'className="max-h-[85vh] flex-col"',
+    'className="flex max-h-[85vh] sm:flex-col"',
+  ]) {
+    onlyProblem(withFile(dialogArea(content, WITH_FILL)), column);
+  }
+  assert.deepEqual(of('className="flex max-h-[85vh] flex-col"', WITH_FILL), []);
+  const got = of('className="grid max-h-[85vh]"', BARE).join("\n");
+  assert.equal(got.split("\n").length, 2, got);
+  assert.match(got, synthFill);
+  assert.match(got, column);
+});
+
+test("F4: FileHistoryDialog and StashesDialog, with no max height, pass without the fill", () => {
+  for (const rel of [
+    "src/features/history/FileHistoryDialog.tsx",
+    "src/features/repository/StashesDialog.tsx",
+  ]) {
+    const real = CORPUS.get(rel);
+    assert.ok(real?.includes("<ScrollArea"), rel);
+    assert.doesNotMatch(real, new RegExp(FILL), rel);
+    assert.deepEqual(check(withFile(real, rel)), [], rel);
+  }
 });

@@ -175,6 +175,15 @@ md.use({ extensions: [forgeRefExtension] });
 const CARD_POPUP_SELECTOR =
   '[data-slot="hover-card-content"],[data-slot="hover-card-portal"]';
 
+/** Any popup Base UI gives a dialog role (Dialog, AlertDialog, Popover, raw
+ *  ones included), whose focus management can focus a body's anchor by script.
+ *  Found from the body root, since body HTML keeps `role` and can fake one. */
+const FOCUS_HOST_SELECTOR = '[role="dialog"],[role="alertdialog"]';
+
+/** Base UI's focus-guard spans: a focus arriving from one is a Tab (a wrap, or
+ *  a Tab into a non-modal popover), never a script entry. */
+const FOCUS_GUARD_ATTR = "data-base-ui-focus-guard";
+
 /** The schemes a rendered link opens directly in the system browser.
  *  Case-insensitive because schemes are: marked emits `HTTPS://…` verbatim and
  *  DOMPurify's own allowlist keeps it, so a case-sensitive test would drop the
@@ -1567,11 +1576,21 @@ export function Markdown({
     const anchor = (e.target as HTMLElement).closest("a");
     const target = anchor && anyTarget(anchor);
     if (!anchor || !target) return;
-    // Keyboard arrival only. Landing on a reference by Tab is already the
-    // deliberate ask the hover delay waits for, but a click focuses the anchor
-    // too — and popping a card under the pointer there reads as a misfire,
-    // worst on `@user`, where the browser takes over and the view never changes.
+    // A Tab arrival is already the deliberate ask the hover delay waits for;
+    // `:focus-visible` drops a click's focus, a misfire under the pointer, but
+    // a script focus under keyboard modality still matches it.
     if (!anchor.matches(":focus-visible")) return;
+    // Inside a popup, only a move from within it or through a Base UI focus
+    // guard opens the card. An entry from outside (null relatedTarget too) is
+    // treated as the popup's own opening focus or a focus return.
+    const host = (e.currentTarget as Element).closest(FOCUS_HOST_SELECTOR);
+    if (host) {
+      const from = e.relatedTarget;
+      const tabbed =
+        from instanceof Element &&
+        (host.contains(from) || from.hasAttribute(FOCUS_GUARD_ATTR));
+      if (!tabbed) return;
+    }
     // A frame late, so the rect is measured after the browser has scrolled this
     // anchor into view — Tab fires focus first and scrolls during the update
     // that follows, and scroll steps run before animation-frame callbacks.

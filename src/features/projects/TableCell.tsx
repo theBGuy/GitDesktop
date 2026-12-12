@@ -169,6 +169,7 @@ function TitlePeek({
   onPeekChange: (itemId: string | null) => void;
 }) {
   const portalContainer = usePanelPortalContainer();
+  const popupRef = useRef<HTMLDivElement>(null);
   const content = item.content;
   if (content.kind === "redacted") return null;
   const body = content.kind === "draft" ? content.body.trim() : "";
@@ -185,6 +186,11 @@ function TitlePeek({
           className="isolate z-50"
         >
           <Popover.Popup
+            ref={popupRef}
+            // The peek itself (the notes' scroller; a non-draft row's peek holds
+            // nothing tabbable), not the notes' first tabbable (a link, a
+            // summary, an image): opening a popup must arm nothing.
+            initialFocus={popupRef}
             finalFocus={anchor}
             className="max-h-96 w-80 overflow-y-auto rounded-none bg-popover p-2 text-popover-foreground shadow-md ring-1 ring-foreground/10"
           >

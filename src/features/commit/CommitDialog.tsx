@@ -1,4 +1,5 @@
 import { InfoIcon, SparkleIcon } from "@phosphor-icons/react";
+import { DIALOG_SCROLL_AREA_FILL } from "@/components/dialog-scroll";
 import { DiffStatSlot } from "@/components/diff-stat";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { PathText } from "@/components/path-text";
@@ -203,7 +204,7 @@ export function CommitDialog({ repoPath }: { repoPath: string }) {
             Staged ({stagedCount})
           </h3>
           {stagedCount > 0 ? (
-            <ScrollArea className="min-h-0 flex-1 overflow-hidden border">
+            <ScrollArea className={cn(DIALOG_SCROLL_AREA_FILL, "border")}>
               <ul className="py-1">
                 {stagedEntries.map((entry) => {
                   const badge = KIND_BADGE[entry.staged];

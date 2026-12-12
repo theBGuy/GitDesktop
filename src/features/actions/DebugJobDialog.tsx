@@ -51,6 +51,7 @@ export function DebugJobDialog({
   // The job id we've already kicked off an analysis for, so reopening the dialog
   // resumes that run instead of restarting it.
   const startedJobId = useRef<string | null>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
 
   async function runDebug(j: RunJob, ai: AiSettings) {
     // Stop any prior run before starting a new one (e.g. switching jobs). Done
@@ -109,7 +110,12 @@ export function DebugJobDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[80vh] flex-col sm:max-w-2xl">
+      <DialogContent
+        className="flex max-h-[80vh] flex-col sm:max-w-2xl"
+        // Close, not the first tabbable (Cancel, or a link in a reopened
+        // diagnosis): opening a dialog must never arm a navigation or a stop.
+        initialFocus={() => closeRef.current}
+      >
         {job && (
           <>
             <DialogHeader>
@@ -186,6 +192,7 @@ export function DebugJobDialog({
                 </Button>
               )}
               <Button
+                ref={closeRef}
                 variant="ghost"
                 size="sm"
                 className="ml-auto"

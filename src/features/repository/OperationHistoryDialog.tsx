@@ -13,6 +13,7 @@ import {
 } from "@phosphor-icons/react";
 import type { ComponentType } from "react";
 import { useState } from "react";
+import { DIALOG_SCROLL_AREA_FILL } from "@/components/dialog-scroll";
 import { RelativeTime } from "@/components/relative-time";
 import {
   Dialog,
@@ -146,7 +147,7 @@ export function OperationHistoryDialog({
             recover it.
           </p>
         ) : (
-          <ScrollArea className="min-h-0 flex-1 border">
+          <ScrollArea className={cn(DIALOG_SCROLL_AREA_FILL, "border")}>
             <div onKeyDown={onKeyDown}>
               {list.map((entry) => (
                 <OpRow

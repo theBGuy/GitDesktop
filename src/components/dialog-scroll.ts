@@ -10,3 +10,13 @@ export const DIALOG_SCROLL = "-mx-1 -mb-2 overflow-y-auto px-1 pb-2";
  *  vertical scrollbar's width tip them into a phantom horizontal one. */
 export const DIALOG_SCROLL_X_HIDDEN =
   "-mx-1 -mb-2 overflow-x-hidden overflow-y-auto px-1 pb-2";
+
+/** A ScrollArea filling a `flex flex-col` Dialog capped by `max-h-*` alone.
+ *  The vendored viewport's `size-full` is 100% of an indefinite height, which
+ *  never resolves, so the viewport grows to its content and nothing scrolls;
+ *  as the root's only flex item it shrinks to the root instead. The bars and
+ *  the corner take no flex space: Base UI 1.9.0 positions them `absolute`
+ *  inline (scroll-area/scrollbar/ScrollAreaScrollbar.mjs:174,
+ *  scroll-area/corner/ScrollAreaCorner.mjs:30). */
+export const DIALOG_SCROLL_AREA_FILL =
+  "flex min-h-0 flex-1 flex-col [&>[data-slot=scroll-area-viewport]]:min-h-0 [&>[data-slot=scroll-area-viewport]]:flex-1";
