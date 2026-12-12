@@ -1,29 +1,53 @@
 // A popup whose focus manager puts its opening focus on the first tabbable
-// lands on a link when a `<Markdown>` body leads it: Enter then follows the link
-// and the link's preview card pops open unasked. So in every .tsx under src/
+// lands on a link when a `<Markdown>` body leads it, which arms a reflexive
+// Enter to follow that link. (markdown.tsx's card rule separately keeps the
+// link's preview card shut on that focus.) So in every .tsx under src/
 // (src/test/ and the vendored src/components/ui/ left out), a `<Markdown>` tag
 // inside the element range of such a popup in the same file requires that
 // popup's opening tag to pass `initialFocus`; the innermost enclosing popup is
-// the one judged. Those popups: the vendored `DialogContent`, `SheetContent`,
-// `AlertDialogContent` and `PopoverContent`, and a raw `<Name.Popup>` whose
+// the one judged. Those popups: the vendored `DialogContent`, `SheetContent`
+// and `PopoverContent` (`AlertDialogContent` is read too, should one be
+// vendored), and a raw `<Name.Popup>` whose
 // `Name` the file imports from `@base-ui/react/dialog`, `alert-dialog` or
 // `popover` (aliases followed). Other Base UI parts' popups (preview card,
 // tooltip, menu, select, combobox) take no opening focus onto body content and
 // are skipped; a `.Popup` whose namespace resolves to no Base UI import fails.
+// Claim: every tag spelled `<Markdown>` inside a vendored or Base UI dialog,
+// alert-dialog or popover popup in the same .tsx file sits under a popup tag
+// that passes `initialFocus`; ASCII import forms are followed, and aliases,
+// string names, non-ASCII code and namespace imports under an `@/` or
+// `@base-ui/react` specifier fail closed.
 // The compliant hosts are pinned in ROSTER as file, popup tag and count, so a
 // new host, or a row whose host is gone, is a reviewed change either way.
 // Fails closed on: a judged popup tag with a spread (the prop can't be seen),
 // a tag or element that never ends, a roster file missing from the corpus, a
 // corpus with zero files, `<Markdown>` tags or popups, `Markdown` or a
 // vendored popup wrapper imported under an alias, and a namespace import of
-// the Markdown module, a vendored ui module or the `@base-ui/react` root.
+// the Markdown module, a vendored ui module or any `@base-ui/react` module (a
+// part subpath included: its `<Ns.Part.Popup>` is no `<Name.Popup>`), a
+// string import name (`{ "Markdown" as M }`), a non-ASCII character in code
+// (the scan reads ASCII names only; a known false red: a quoted non-ASCII
+// string-literal type in JSX type arguments, `<Select<"…"> />`, stays
+// visible to it), and a judged popup tag holding an unbraced JSX element as
+// an attribute value (`render=<div />`: ts-mask's tagEnd, shared with the
+// other scans that import it, stops at that element's `>`, so the popup's
+// range can't be read).
 // Out of sight: a body reached through another component (the editor Preview
 // and the diff panes' Markdown preview, which is why they are not hosts here;
-// the card's own focus guard in markdown.tsx covers them), a popup passed in
-// through a prop or `children`, a popup under another tag name (vaul's
-// `DrawerContent` included), a `lazy()` alias of Markdown, a namespace import
-// through a relative path, and whether the `initialFocus` value names a sound
-// target.
+// the card's focus rule in markdown.tsx keeps their preview card shut, though
+// not a reflexive Enter), a popup passed in through a prop or `children`, a
+// local binding that shadows an imported popup namespace (`const P = Dialog`),
+// a popup under another tag name (vaul's `DrawerContent` included), a
+// `lazy()` alias of Markdown, and whether the `initialFocus` value names a
+// sound target. `import*as` with no space is out of sight, and unreachable:
+// biome rewrites it to `import * as`. Module specifiers compare as `@/`
+// spellings without a trailing `.ts` or `.tsx`; a relative specifier
+// (`../markdown/markdown`), a `.js` or `/index` spelling, a non-canonical
+// segment (`/./`) and an escape sequence inside a module specifier string
+// are not folded. Also misread, closed only by the parked TS-AST port
+// (ts-guard-ast-port-task): a Unicode escape in an identifier, a JSX name
+// starting with `$` or `_`, and TypeScript generic arguments that look like
+// tags (`format<Markdown>(…)`).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -67,12 +91,17 @@ const ROSTER = [
   ["src/features/projects/TableCell.tsx", "Popover.Popup", 1],
 ];
 
-/** Modules whose namespace import would hide a name the scan reads by spelling
- *  (a Base UI part subpath's namespace is followed instead). */
+/** Modules whose namespace import would hide a name the scan reads by spelling:
+ *  any Base UI module, a part subpath included (`P.Popover.Popup` is no
+ *  `<Name.Popup>`), a vendored ui module, and the Markdown module. */
 const NAMESPACE_HIDES =
-  /^@base-ui\/react$|^@\/components\/ui\/|^@\/components\/markdown\/markdown$/;
+  /^@base-ui\/react(?:\/|$)|^@\/components\/ui\/|^@\/components\/markdown\/markdown$/;
 
-const IMPORT = /\bimport\s+(type\s+)?([\w$\s,{}*]*?)\s*from\s*(["'])/g;
+const IMPORT = /\bimport\s+(type\s+)?([\w$\s,{}*"']*?)\s*from\s*(["'])/g;
+
+/** A specifier as the module it names: the repo allows explicit `.ts`/`.tsx`
+ *  extensions (allowImportingTsExtensions), so `@/x.tsx` is `@/x`. */
+const moduleOf = (from) => from.replace(/\.tsx?$/, "");
 
 /** `PascalCase` → `kebab-case`, the subpath Base UI exports a part under. */
 const partPath = (name) =>
@@ -94,11 +123,14 @@ function importsOf(rel, text, masked) {
     const line = lineOf(text, m.index);
     const sub = /^@base-ui\/react(?:\/([\w-]+))?$/.exec(from);
     const ns = /\*\s*as\s+([\w$]+)/.exec(clause);
-    if (ns && sub?.[1]) parts.set(ns[1], sub[1]);
-    else if (ns && NAMESPACE_HIDES.test(from)) {
+    if (ns && NAMESPACE_HIDES.test(moduleOf(from))) {
       hard.push(`${rel}:${line}: namespace import of ${from}`);
     }
     const braced = /\{([^}]*)\}/.exec(clause);
+    if (braced && /["']/.test(braced[1])) {
+      hard.push(`${rel}:${line}: a string import name from ${from}`);
+      continue;
+    }
     for (const spec of braced ? braced[1].split(",") : []) {
       const a = /^\s*(type\s+)?([\w$]+)(?:\s+as\s+([\w$]+))?\s*$/.exec(spec);
       if (!a || a[1]) continue;
@@ -132,11 +164,33 @@ function passesProp(masked, start, tagClose, name) {
   return false;
 }
 
+/** Whether the opening tag at `s` holds an unbraced JSX element as an
+ *  attribute value (`render=<div />`) at brace depth 0: tagEnd stops at that
+ *  element's `>`, so the popup's range and props can't be read. */
+function attrElement(masked, s) {
+  const tag = masked.slice(s, tagEnd(masked, s) + 1);
+  let depth = 0;
+  for (let i = 0; i < tag.length; i++) {
+    if (tag[i] === "{") depth++;
+    else if (tag[i] === "}") depth--;
+    else if (depth === 0 && /^=\s*</.test(tag.slice(i))) return true;
+  }
+  return false;
+}
+
 /** One file's judged popups, the compliant hosts (popup tag → count), the
  *  bodies under a popup with no `initialFocus`, and the unreadable forms. */
 function scanFile(rel, text) {
   const masked = maskNonCode(text, true);
   const { parts, hard } = importsOf(rel, text, masked);
+  // Every name regex here is ASCII, so a non-ASCII name would hide its
+  // statement or tag; strings, comments and JSX text are already blanked.
+  const wide = /[^\x00-\x7f]/.exec(masked);
+  if (wide) {
+    hard.unshift(
+      `${rel}:${lineOf(text, wide.index)}: a non-ASCII character in code: the scan reads ASCII names only`,
+    );
+  }
   const popups = [];
   const judged = new Set(VENDORED_POPUPS);
   for (const m of masked.matchAll(RAW_POPUP_OPEN)) {
@@ -150,6 +204,11 @@ function scanFile(rel, text) {
   for (const name of judged) {
     for (const [from, to] of elementRanges(rel, text, masked, name)) {
       popups.push({ name, from, to });
+      if (attrElement(masked, from)) {
+        hard.push(
+          `${rel}:${lineOf(text, from)}: <${name}> takes an unbraced JSX element as an attribute value, so its tag's end can't be read`,
+        );
+      }
     }
   }
   const hosts = new Map();
@@ -235,15 +294,35 @@ test("every popup rendering <Markdown> directly names its initialFocus", () => {
   assert.deepEqual(problems(CORPUS), []);
 });
 
-/** `text` with the `initialFocus={…}` attribute of the popup tag that opens at
- *  the first match of `tag` removed. */
-function withoutInitialFocus(text, tag) {
+/** `text` with the `initialFocus={…}` attribute removed from the innermost
+ *  `name` popup enclosing the file's first `<Markdown>` that any `name` popup
+ *  encloses, so another popup of that name is never the one edited. */
+function withoutInitialFocus(rel, text, name) {
   const masked = maskNonCode(text, true);
-  const s = masked.indexOf(tag);
-  assert.ok(s >= 0, `no ${tag} tag`);
+  const ranges = elementRanges(rel, text, masked, name);
+  let s = -1;
+  for (const m of masked.matchAll(MARKDOWN_OPEN)) {
+    for (const [from, to] of ranges) {
+      if (from < m.index && m.index < to && from > s) s = from;
+    }
+    if (s >= 0) break;
+  }
+  assert.ok(s >= 0, `${rel}: no <${name}> encloses a <Markdown>`);
   const e = tagEnd(masked, s);
-  const attr = /(?<![\w$.:-])initialFocus\s*=\s*/.exec(masked.slice(s, e));
-  assert.ok(attr, `${tag} carries no initialFocus`);
+  // The popup's own prop sits at brace depth 0, as passesProp reads it, so a
+  // nested element's prop (`render={<Shell initialFocus={…} />}`) is skipped.
+  const tag = masked.slice(s, e);
+  const attr = [...tag.matchAll(/(?<![\w$.:-])initialFocus\s*=\s*/g)].find(
+    (m) => {
+      let depth = 0;
+      for (let i = 0; i < m.index; i++) {
+        if (tag[i] === "{") depth++;
+        else if (tag[i] === "}") depth--;
+      }
+      return depth === 0;
+    },
+  );
+  assert.ok(attr, `${rel}: <${name}> carries no initialFocus`);
   const open = s + attr.index + attr[0].length;
   assert.equal(masked[open], "{");
   let depth = 0;
@@ -259,7 +338,7 @@ test("C1: each roster host without its initialFocus is reported as exactly that 
   for (const [rel, name] of ROSTER) {
     const real = CORPUS.get(rel);
     assert.ok(real, `${rel} missing from the corpus`);
-    const r = scanFile(rel, withoutInitialFocus(real, `<${name}`));
+    const r = scanFile(rel, withoutInitialFocus(rel, real, name));
     assert.equal(r.violations.length, 1, rel);
     assert.match(
       r.violations[0],
@@ -269,7 +348,7 @@ test("C1: each roster host without its initialFocus is reported as exactly that 
     );
     assert.deepEqual(r.hard, [], rel);
     const files = new Map(CORPUS);
-    files.set(rel, withoutInitialFocus(real, `<${name}`));
+    files.set(rel, withoutInitialFocus(rel, real, name));
     assert.ok(
       problems(files).includes(r.violations[0]),
       `${rel}: the corpus run misses the dropped prop`,
@@ -361,6 +440,9 @@ test("C5: an unresolvable .Popup, a spread, or an aliased name fails closed", ()
   ]);
   for (const from of [
     "@base-ui/react",
+    "@base-ui/react/popover",
+    "@base-ui/react/dialog",
+    "@base-ui/react/preview-card",
     "@/components/ui/dialog",
     "@/components/ui/alert-dialog",
     "@/components/markdown/markdown",
@@ -369,11 +451,19 @@ test("C5: an unresolvable .Popup, a spread, or an aliased name fails closed", ()
       `src/Synthetic.tsx:1: namespace import of ${from}`,
     ]);
   }
+  // The part module's real shape: its namespace holds the part, whose popup
+  // the `<Name.Popup>` scan never sees.
   const partNs = scanOf(
-    `import * as P from "@base-ui/react/popover";\n${MD}const A = () => (\n  <P.Popup>\n    <Markdown>{x}</Markdown>\n  </P.Popup>\n);\n`,
+    `import * as P from "@base-ui/react/popover";\n${MD}const A = () => (\n  <P.Popover.Popup>\n    <Markdown>{x}</Markdown>\n  </P.Popover.Popup>\n);\n`,
   );
-  assert.deepEqual(partNs.hard, []);
-  assert.equal(partNs.violations.length, 1);
+  assert.deepEqual(
+    [partNs.hard, partNs.violations, partNs.popups],
+    [
+      ["src/Synthetic.tsx:1: namespace import of @base-ui/react/popover"],
+      [],
+      0,
+    ],
+  );
   const aliasDialog = scanOf(
     'import { DialogContent as Body } from "@/components/ui/dialog";\n',
   );
@@ -458,4 +548,144 @@ test("C9: a comparison or an arrow is not the prop, and type-only imports are sk
     'import { type DialogContent as Body } from "@/components/ui/dialog";\n',
   );
   assert.deepEqual([typeOnly.hard, typeSpec.hard], [[], []]);
+});
+
+test("C10: each judged popup kind without the prop is reported under its own name", () => {
+  for (const [imp, tag] of [
+    ['import { SheetContent } from "@/components/ui/sheet";\n', "SheetContent"],
+    [
+      'import { AlertDialogContent } from "@/components/ui/alert-dialog";\n',
+      "AlertDialogContent",
+    ],
+    [
+      'import { PopoverContent } from "@/components/ui/popover";\n',
+      "PopoverContent",
+    ],
+    ['import { Dialog } from "@base-ui/react/dialog";\n', "Dialog.Popup"],
+  ]) {
+    const r = scanOf(
+      `${imp}${MD}const A = () => (\n  <${tag}>\n    <Markdown>{x}</Markdown>\n  </${tag}>\n);\n`,
+    );
+    assert.deepEqual(
+      [r.violations, r.hard],
+      [
+        [
+          `src/Synthetic.tsx:4: <${tag}> renders <Markdown> with no initialFocus`,
+        ],
+        [],
+      ],
+      tag,
+    );
+  }
+});
+
+test("C11: a string import name, or an unbraced element in a popup tag, fails closed", () => {
+  assert.deepEqual(
+    scanOf(
+      `import { "Markdown" as M } from "@/components/markdown/markdown";\n${DIALOG}const A = () => (\n  <DialogContent>\n    <M>{x}</M>\n  </DialogContent>\n);\n`,
+    ).hard,
+    [
+      "src/Synthetic.tsx:1: a string import name from @/components/markdown/markdown",
+    ],
+  );
+  const attr = scanOf(
+    `${DIALOG}${MD}const A = () => (\n  <DialogContent render=<div /> initialFocus={r}>\n    <Markdown>{x}</Markdown>\n  </DialogContent>\n);\n`,
+  );
+  assert.deepEqual(attr.hard, [
+    "src/Synthetic.tsx:4: <DialogContent> takes an unbraced JSX element as an attribute value, so its tag's end can't be read",
+  ]);
+  const braced = scanOf(
+    `${DIALOG}${MD}const A = () => (\n  <DialogContent render={<div />}>\n    <Markdown>{x}</Markdown>\n  </DialogContent>\n);\n`,
+  );
+  assert.deepEqual(
+    [braced.hard, braced.violations],
+    [
+      [],
+      [
+        "src/Synthetic.tsx:4: <DialogContent> renders <Markdown> with no initialFocus",
+      ],
+    ],
+  );
+});
+
+test("C12: a hard finding reaches problems(), and non-ASCII code fails closed", () => {
+  const files = new Map(CORPUS);
+  files.set(
+    "src/Synthetic.tsx",
+    'import { Markdown as Md } from "@/components/markdown/markdown";\n',
+  );
+  assert.deepEqual(problems(files), [
+    "src/Synthetic.tsx:1: Markdown imported as Md",
+  ]);
+  const wide = `Im${String.fromCharCode(0xe1)}genes`;
+  assert.deepEqual(
+    scanOf(
+      `import { Markdown as M, type MarkdownRepoImages as ${wide} } from "@/components/markdown/markdown";\n`,
+    ).hard,
+    [
+      "src/Synthetic.tsx:1: a non-ASCII character in code: the scan reads ASCII names only",
+    ],
+  );
+  assert.deepEqual(scanOf(`${MD}const s = "${wide}";\n`).hard, []);
+});
+
+test("C13: the prop is dropped from the popup enclosing the body, not the first of its name", () => {
+  const text = `${POPOVER}${MD}const A = () => (\n  <>\n    <Popover.Popup initialFocus={a}>x</Popover.Popup>\n    <Popover.Popup initialFocus={b}>\n      <Markdown>{x}</Markdown>\n    </Popover.Popup>\n  </>\n);\n`;
+  assert.deepEqual(
+    scanOf(withoutInitialFocus("src/Synthetic.tsx", text, "Popover.Popup"))
+      .violations,
+    [
+      "src/Synthetic.tsx:6: <Popover.Popup> renders <Markdown> with no initialFocus",
+    ],
+  );
+});
+
+test("C14: a module specifier with a .ts or .tsx extension names the same module", () => {
+  for (const from of [
+    "@/components/markdown/markdown.tsx",
+    "@/components/markdown/markdown.ts",
+  ]) {
+    const r = scanOf(
+      `import * as MD from "${from}";\n${DIALOG}const A = () => (\n  <DialogContent>\n    <MD.Markdown>{x}</MD.Markdown>\n  </DialogContent>\n);\n`,
+    );
+    assert.deepEqual(r.hard, [
+      `src/Synthetic.tsx:1: namespace import of ${from}`,
+    ]);
+  }
+  assert.deepEqual(
+    scanOf(
+      'import { Markdown as M } from "@/components/markdown/markdown.tsx";\n',
+    ).hard,
+    ["src/Synthetic.tsx:1: Markdown imported as M"],
+  );
+});
+
+test("C15: the roster counts popups exactly, and a popup with two bodies counts once", () => {
+  const rel = "src/Synthetic.tsx";
+  const host =
+    "  <DialogContent initialFocus={r}>\n    <Markdown>{x}</Markdown>\n  </DialogContent>\n";
+  const two = `${DIALOG}${MD}const A = () => (\n  <>\n${host}${host}  </>\n);\n`;
+  const files = new Map([[rel, two]]);
+  assert.deepEqual(problems(files, [[rel, "DialogContent", 2]]), []);
+  assert.deepEqual(problems(files, [[rel, "DialogContent", 1]]), [
+    `${rel}: 2 <DialogContent> host(s) of <Markdown>, roster says 1`,
+  ]);
+  const doubled = `${DIALOG}${MD}const A = () => (\n  <DialogContent initialFocus={r}>\n    <Markdown>{x}</Markdown>\n    <Markdown>{y}</Markdown>\n  </DialogContent>\n);\n`;
+  assert.deepEqual([...scanOf(doubled).hosts], [["DialogContent", 1]]);
+  assert.deepEqual(
+    problems(new Map([[rel, doubled]]), [[rel, "DialogContent", 1]]),
+    [],
+  );
+});
+
+test("C16: the prop dropped is the popup's own, not a nested element's", () => {
+  const text = `${DIALOG}${MD}const A = () => (\n  <DialogContent render={<Shell initialFocus={inner} />} initialFocus={outer}>\n    <Markdown>{x}</Markdown>\n  </DialogContent>\n);\n`;
+  assert.deepEqual(scanOf(text).violations, []);
+  assert.deepEqual(
+    scanOf(withoutInitialFocus("src/Synthetic.tsx", text, "DialogContent"))
+      .violations,
+    [
+      "src/Synthetic.tsx:4: <DialogContent> renders <Markdown> with no initialFocus",
+    ],
+  );
 });

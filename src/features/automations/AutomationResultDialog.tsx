@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { DIALOG_SCROLL_AREA_FILL } from "@/components/dialog-scroll";
 import { Markdown } from "@/components/markdown/markdown";
 import { RelativeTime } from "@/components/relative-time";
@@ -30,6 +30,22 @@ export function AutomationResultDialog() {
   );
   const shownResult = useRetained(result);
   const popupRef = useRef<HTMLDivElement>(null);
+  const shownId = shownResult?.id;
+  // One viewport serves every result, so another result starts at its top
+  // instead of the previous one's offset. Focus on a control inside the body
+  // (a link React reused) moves to the viewport, so Enter can't follow a link
+  // now off screen; focus anywhere else stays where it is.
+  useLayoutEffect(() => {
+    if (shownId === undefined) return;
+    const viewport = popupRef.current?.querySelector<HTMLElement>(
+      '[data-slot="scroll-area-viewport"]',
+    );
+    if (!viewport) return;
+    viewport.scrollTop = 0;
+    const active = document.activeElement;
+    if (active && active !== viewport && viewport.contains(active))
+      viewport.focus();
+  }, [shownId]);
 
   return (
     <Dialog
@@ -53,7 +69,15 @@ export function AutomationResultDialog() {
           <DialogTitle className="pr-8">
             AI {shownResult?.mode === "security" ? "security audit" : "review"}
           </DialogTitle>
-          <DialogDescription>
+          {/* Clamped so a very long subject can't squeeze the review away; the
+              full line shows on hover only when the clamp cut it. Keyed per
+              result: the hover title is set imperatively, so a reused node
+              would keep the previous result's. */}
+          <DialogDescription
+            key={shownId}
+            className="line-clamp-3"
+            onMouseEnter={clipTitleFromText}
+          >
             {shownResult?.hash && (
               <>
                 <span className="font-mono">
@@ -93,7 +117,10 @@ export function AutomationResultDialog() {
           </div>
         )}
         <ScrollArea className={DIALOG_SCROLL_AREA_FILL}>
-          {shownResult && <Markdown>{shownResult.text}</Markdown>}
+          {/* pe-3 clears the overlay scrollbar (10px, hit-testable). */}
+          {shownResult && (
+            <Markdown className="pe-3">{shownResult.text}</Markdown>
+          )}
         </ScrollArea>
       </DialogContent>
     </Dialog>

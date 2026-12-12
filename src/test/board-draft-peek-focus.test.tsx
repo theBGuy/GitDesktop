@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import {
   afterAll,
   afterEach,
@@ -196,8 +196,10 @@ describe("a table Title cell's draft peek", () => {
     const user = userEvent.setup();
     const item = draft(LEADING_LINK);
     const onPeekChange = vi.fn();
-    render(
-      withClient(
+    // The table owns `peek`: a close request unmounts the peek.
+    function Table() {
+      const [peek, setPeek] = useState(true);
+      return (
         <TitleCell
           item={item}
           rowKey={`item:${item.itemId}`}
@@ -206,11 +208,15 @@ describe("a table Title cell's draft peek", () => {
           tabbable
           onCellFocus={vi.fn()}
           checked={false}
-          peek
-          onPeekChange={onPeekChange}
-        />,
-      ),
-    );
+          peek={peek}
+          onPeekChange={(id) => {
+            onPeekChange(id);
+            setPeek(id !== null);
+          }}
+        />
+      );
+    }
+    render(withClient(<Table />));
     const popup = await openedPeek();
     expect(popup.querySelector("a[href]")).not.toBeNull();
     await waitFor(() => expect(popup).toHaveFocus());
@@ -218,5 +224,7 @@ describe("a table Title cell's draft peek", () => {
     expect(card()).toBeNull();
     await user.keyboard("{Escape}");
     await waitFor(() => expect(onPeekChange).toHaveBeenCalledWith(null));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(screen.getByRole("gridcell")).toHaveFocus());
   });
 });

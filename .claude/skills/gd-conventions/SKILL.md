@@ -908,8 +908,8 @@ chords).
   its cancel (a view act: the browser took the gesture over), or at a later
   key other than a bare modifier, an edit, a wheel or a press. It measures the
   line once per shrink.
-- A popup that renders a `<Markdown>` body directly (a `DialogContent`,
-  `SheetContent`, `AlertDialogContent` or `PopoverContent`, or a raw Base UI
+- A popup that renders a `<Markdown>` body directly (a vendored
+  `DialogContent`, `SheetContent` or `PopoverContent`, or a raw Base UI
   Dialog, AlertDialog or Popover `.Popup`, in the same file) names its
   `initialFocus`, so opening it never lands on a link in the body and a
   reflexive Enter can't follow one: a dismiss button (What's new), the body's
@@ -919,7 +919,10 @@ chords).
   The body's preview card ignores a focus that a popup's own focus management
   puts on an anchor (its opening focus, a focus return): `onFocusCapture` in
   `src/components/markdown/markdown.tsx` opens the card only for a move from
-  inside the same popup or through a Base UI focus guard (a Tab wrap).
+  inside the same popup or from a Base UI focus guard (a Tab wrap), or for a
+  focus nested inside a guard's own focus dispatch (a Tab or VoiceOver's
+  cursor reaching a popover trigger's guard), since that guard unmounts before
+  it focuses onward and the focus lands with no `relatedTarget`.
 
 **Layout gotchas.** `DialogContent` is a grid — truncating flex content needs
 `min-w-0` on the grid item; cap tall dialogs at `max-h-[85vh]`. A Dialog/Sheet
@@ -949,12 +952,12 @@ themselves; the ratchet is `scripts/scroller-toggle-bleed.test.mjs`, whose
 header lists what it can't see.
 A `ScrollArea` in a `flex flex-col` DialogContent capped by `max-h-*` alone
 takes `DIALOG_SCROLL_AREA_FILL` (same module) as its whole className or the
-first argument of a lone cn( (the fill shrinks only in a flex column, so a
-capped dialog without both classes flags even with it): the vendored
-viewport's `size-full` never resolves against an
-indefinite height, so without it the body spills past the dialog and nothing
-scrolls (`overflow-hidden` only clips it); the Fill arm of
-`scripts/popup-scroller-containment.test.mjs` is the ratchet.
+first argument of a single `cn()` call (the fill shrinks only in a flex column,
+so a capped dialog without both classes flags even with it): the vendored
+viewport's `size-full` never resolves against an indefinite height, so without
+it the body spills past the dialog and nothing scrolls (`overflow-hidden` only
+clips it); the Fill and fillColumn arms of
+`scripts/popup-scroller-containment.test.mjs` are the ratchet.
 An `sr-only` copy is `position: absolute`, so in a body-portaled popup it escapes
 a scroller that isn't positioned and grows the document (a window scrollbar over
 empty space): a scroller inside a popup carries `relative`, and every

@@ -134,7 +134,10 @@ async function renderRunning() {
   const view = render(tree(false));
   await waitFor(() => expect(stream.runs).toBe(1));
   expect(forgeJobLogs).toHaveBeenCalledWith("C:/repos/demo", JOB);
-  return { open: () => view.rerender(tree(true)) };
+  return {
+    open: () => view.rerender(tree(true)),
+    close: () => view.rerender(tree(false)),
+  };
 }
 
 /** The footer's Close, not the dialog's X, which carries the same name. */
@@ -170,7 +173,13 @@ describe("Debug with AI", () => {
   });
 
   it("opens on Close again when a finished diagnosis is reopened", async () => {
-    const { open } = await renderRunning();
+    // As in the app: opened while analyzing, closed, finished while hidden.
+    const { open, close: hide } = await renderRunning();
+    open();
+    await openedDialog();
+    await waitFor(() => expect(footerClose()).toHaveFocus());
+    hide();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     act(() => stream.finish(DIAGNOSIS));
     open();
     const popup = await openedDialog();

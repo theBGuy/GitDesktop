@@ -83,7 +83,8 @@ export function WhatsNew() {
           <DialogTitle className="pr-8">What's new in v{version}</DialogTitle>
         </DialogHeader>
         <ScrollArea className={DIALOG_SCROLL_AREA_FILL}>
-          <Markdown>{notes}</Markdown>
+          {/* pe-3 clears the overlay scrollbar (10px, hit-testable). */}
+          <Markdown className="pe-3">{notes}</Markdown>
         </ScrollArea>
         <DialogFooter>
           <Button ref={gotItRef} onClick={() => setOpen(false)}>

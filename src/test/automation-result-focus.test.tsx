@@ -26,6 +26,9 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   loadSettings: vi.fn(),
 }));
 
+const openExternalUrl = vi.hoisted(() => vi.fn(async () => true));
+vi.mock("@/lib/open-external-url", () => ({ openExternalUrl }));
+
 const RESULT: AutomationRunResult = {
   schemaVersion: 1,
   id: "r1",
@@ -38,6 +41,7 @@ const RESULT: AutomationRunResult = {
 };
 
 beforeEach(() => {
+  openExternalUrl.mockClear();
   vi.mocked(loadSettings).mockResolvedValue({
     ...DEFAULT_SETTINGS,
     fetchLinkPreviews: false,
@@ -62,7 +66,131 @@ async function flushFrames() {
   }
 }
 
+function renderDialog() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <AutomationResultDialog />
+    </QueryClientProvider>,
+  );
+}
+
+/** Opens the first of two results whose bodies render the same Markdown, the
+ *  viewport holding a 300px offset (jsdom keeps none of its own). */
+async function openWithTwoResults() {
+  const other: AutomationRunResult = {
+    ...RESULT,
+    id: "r2",
+    subject: "Split the lexer",
+  };
+  useAutomationResults.setState({ results: [RESULT, other] });
+  renderDialog();
+  const popup = await screen.findByRole("dialog");
+  const viewport = popup.querySelector<HTMLElement>(
+    '[data-slot="scroll-area-viewport"]',
+  );
+  if (viewport === null) throw new Error("no viewport rendered");
+  await waitFor(() => expect(viewport).toHaveFocus());
+  let offset = 300;
+  Object.defineProperty(viewport, "scrollTop", {
+    configurable: true,
+    get: () => offset,
+    set: (v: number) => {
+      offset = v;
+    },
+  });
+  return { popup, viewport, other };
+}
+
 describe("an automation result", () => {
+  it("routes a link press to the opener the Enter case spies on", async () => {
+    const user = userEvent.setup();
+    renderDialog();
+    const popup = await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(popup.contains(document.activeElement)).toBe(true),
+    );
+    await user.click(screen.getByRole("link", { name: "The spec" }));
+    await waitFor(() =>
+      expect(openExternalUrl).toHaveBeenCalledWith("https://example.com/spec"),
+    );
+  });
+
+  it("opens another result at its top, focus left where it was", async () => {
+    const other: AutomationRunResult = {
+      ...RESULT,
+      id: "r2",
+      subject: "Split the lexer",
+    };
+    useAutomationResults.setState({ results: [RESULT, other] });
+    renderDialog();
+    const popup = await screen.findByRole("dialog");
+    const viewport = popup.querySelector<HTMLElement>(
+      '[data-slot="scroll-area-viewport"]',
+    );
+    if (viewport === null) throw new Error("no viewport rendered");
+    await waitFor(() => expect(viewport).toHaveFocus());
+    // jsdom keeps no scroll offset, so the viewport holds one of its own.
+    let offset = 300;
+    Object.defineProperty(viewport, "scrollTop", {
+      configurable: true,
+      get: () => offset,
+      set: (v: number) => {
+        offset = v;
+      },
+    });
+
+    act(() => useAutomationResults.getState().setOpen(other.id));
+    expect(popup).toHaveTextContent("Split the lexer");
+    expect(popup.querySelector('[data-slot="scroll-area-viewport"]')).toBe(
+      viewport,
+    );
+    expect(viewport.scrollTop).toBe(0);
+    expect(viewport).toHaveFocus();
+  });
+
+  it("moves focus from a body link to the viewport when the result switches", async () => {
+    const { popup, viewport, other } = await openWithTwoResults();
+    const link = screen.getByRole("link", { name: "The spec" });
+    act(() => link.focus());
+    expect(link).toHaveFocus();
+
+    act(() => useAutomationResults.getState().setOpen(other.id));
+    expect(popup).toHaveTextContent("Split the lexer");
+    expect(viewport.scrollTop).toBe(0);
+    expect(viewport).toHaveFocus();
+  });
+
+  it("leaves focus on Close when the result switches", async () => {
+    const { viewport, other } = await openWithTwoResults();
+    const close = screen.getByRole("button", { name: "Close" });
+    act(() => close.focus());
+    expect(close).toHaveFocus();
+
+    act(() => useAutomationResults.getState().setOpen(other.id));
+    expect(viewport.scrollTop).toBe(0);
+    expect(close).toHaveFocus();
+  });
+
+  it("drops the previous result's hover title when the result switches", async () => {
+    const user = userEvent.setup();
+    const { popup, other } = await openWithTwoResults();
+    const selector = '[data-slot="dialog-description"]';
+    const line = popup.querySelector<HTMLElement>(selector);
+    if (line === null) throw new Error("no description rendered");
+    vi.spyOn(line, "scrollHeight", "get").mockReturnValue(120);
+    vi.spyOn(line, "clientHeight", "get").mockReturnValue(60);
+    await user.hover(line);
+    expect(line.getAttribute("title")).toContain("Tidy the parser");
+
+    act(() => useAutomationResults.getState().setOpen(other.id));
+    const next = popup.querySelector<HTMLElement>(selector);
+    expect(next).toHaveTextContent("Split the lexer");
+    expect(next).not.toHaveAttribute("title");
+  });
+
   it("opens on the review's viewport; Enter keeps it open and Escape closes it", async () => {
     const user = userEvent.setup();
     const client = new QueryClient({
@@ -89,8 +217,47 @@ describe("an automation result", () => {
     await user.keyboard("{Enter}");
     await flushFrames();
     expect(useAutomationResults.getState().openId).toBe(RESULT.id);
+    expect(openExternalUrl).not.toHaveBeenCalled();
 
     await user.keyboard("{Escape}");
     expect(useAutomationResults.getState().openId).toBeNull();
+  });
+
+  it("titles its clamped header line with the full text only while it is clipped", async () => {
+    const user = userEvent.setup();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <AutomationResultDialog />
+      </QueryClientProvider>,
+    );
+    const popup = await screen.findByRole("dialog");
+    const line = popup.querySelector<HTMLElement>(
+      '[data-slot="dialog-description"]',
+    );
+    if (line === null) throw new Error("no description rendered");
+    expect(line).toHaveTextContent("Tidy the parser");
+    // The stubbed overflow below stands in for this clamp's.
+    expect(line).toHaveClass("line-clamp-3");
+
+    // jsdom lays nothing out, so the clamp's overflow is stood in for.
+    await user.hover(line);
+    expect(line).not.toHaveAttribute("title");
+    await user.unhover(line);
+
+    const scrollHeight = vi
+      .spyOn(line, "scrollHeight", "get")
+      .mockReturnValue(120);
+    vi.spyOn(line, "clientHeight", "get").mockReturnValue(60);
+    await user.hover(line);
+    expect(line.getAttribute("title")).toContain("abcdef1 · Tidy the parser");
+    await user.unhover(line);
+
+    // Once it fits again, the next hover drops the title it set.
+    scrollHeight.mockReturnValue(60);
+    await user.hover(line);
+    expect(line).not.toHaveAttribute("title");
   });
 });

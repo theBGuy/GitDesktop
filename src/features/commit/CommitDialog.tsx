@@ -1,5 +1,10 @@
+import { ScrollArea as ScrollAreaPrimitive } from "@base-ui/react/scroll-area";
 import { InfoIcon, SparkleIcon } from "@phosphor-icons/react";
-import { DIALOG_SCROLL_AREA_FILL } from "@/components/dialog-scroll";
+import { useCallback, useRef, useState } from "react";
+import {
+  DIALOG_SCROLL,
+  DIALOG_SCROLL_AREA_FILL,
+} from "@/components/dialog-scroll";
 import { DiffStatSlot } from "@/components/diff-stat";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { PathText } from "@/components/path-text";
@@ -16,6 +21,7 @@ import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
+import { clipTitleFromText } from "@/lib/clip-title";
 import { KIND_BADGE } from "@/lib/git/change-kind-badge";
 import { useWorkingLineStats } from "@/lib/git/queries";
 import type { FileEntry } from "@/lib/git/types";
@@ -29,7 +35,11 @@ import { cn } from "@/lib/utils";
 import { AmendHoldSentence } from "./AmendHoldSentence";
 import { CoAuthorPicker } from "./CoAuthorPicker";
 import { SummaryCounter, useSummaryBudget } from "./summary-counter";
+import { useOverflowsY } from "./use-overflows-y";
 import { useCommitSubmit } from "./useCommitSubmit";
+
+/** The scroll region's name while it is a tab stop. */
+const REGION_NAME = "Commit message and staged files";
 
 /**
  * The pop-out commit composer. Rendered exactly ONCE, hoisted in RepositoryView:
@@ -90,6 +100,22 @@ export function CommitDialog({ repoPath }: { repoPath: string }) {
   const commitBinding = useEffectiveBindings().get("commit") ?? null;
   const generateHint = useGenerateChordHint();
   const budget = useSummaryBudget(title.length);
+  const [measureRegion, regionOverflows] = useOverflowsY<HTMLDivElement>();
+  // The region itself holding focus keeps it a stop, so a window that grows
+  // past the overflow can't strip the tabIndex under focus. Its own focus
+  // only; a field inside it doesn't count. It ends on a blur or when the
+  // region detaches, never at close: a reopen during the exit keeps focus.
+  const [regionFocused, setRegionFocused] = useState(false);
+  const regionRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      measureRegion(el);
+      if (!el) setRegionFocused(false);
+    },
+    [measureRegion],
+  );
+  const regionStop = regionOverflows || regionFocused;
+  const titleRef = useRef<HTMLInputElement>(null);
+  const popupRef = useRef<HTMLDivElement>(null);
 
   const stagedStats = new Map(
     (lineStats.data?.staged ?? []).map((e) => [e.path, e]),
@@ -113,7 +139,20 @@ export function CommitDialog({ repoPath }: { repoPath: string }) {
         if (!next) closeCommitDialog();
       }}
     >
-      <DialogContent className="flex max-h-[85vh] flex-col sm:max-w-2xl">
+      {/* autoFocus lands the title when the dialog mounts; initialFocus covers
+          a reopen during the exit animation once focus has left the popup
+          (focus still inside stays put), where the overflowing region, the
+          first tabbable, would take it. A disabled title (generating) lands
+          on the popup: Base UI's default, the first tabbable, can be the
+          footer's Cancel. */}
+      <DialogContent
+        ref={popupRef}
+        className="flex max-h-[85vh] flex-col sm:max-w-2xl"
+        initialFocus={() => {
+          const field = titleRef.current;
+          return field && !field.disabled ? field : popupRef.current;
+        }}
+      >
         {/* Inside the content, so the modal scope makes these the open dialog's
             own; registered from the body above they'd be inert under it. */}
         <HotkeyAction
@@ -134,130 +173,181 @@ export function CommitDialog({ repoPath }: { repoPath: string }) {
           </DialogDescription>
         </DialogHeader>
 
-        {locked && (
-          <div className="bg-muted px-2.5 py-2 text-xs text-muted-foreground">
-            <p className="flex items-start gap-2">
-              <InfoIcon className="mt-0.5 size-3.5 shrink-0" />
-              <span className="flex-1">
-                <span className="font-medium">{branchName}</span> requires
-                changes via a pull request — direct commits are blocked by a
-                branch rule.
-              </span>
-            </p>
-          </div>
-        )}
-        {amending && (
-          <div className="bg-warning/10 px-2.5 py-2 text-xs text-warning">
-            <p className="flex items-start gap-2">
-              <InfoIcon className="mt-0.5 size-3.5 shrink-0" />
-              <span className="flex-1">
-                <AmendHoldSentence hold={amendHold} hash={amendingHash} />
-                <button
-                  type="button"
-                  className="font-medium underline underline-offset-2 hover:no-underline"
-                  onClick={stopAmending}
-                >
-                  Stop amending
-                </button>{" "}
-                to commit them separately instead.
-              </span>
-            </p>
-          </div>
-        )}
-
-        <div className="space-y-2">
-          <div className="relative">
-            <Input
-              autoFocus
-              placeholder="Commit title"
-              value={title}
-              onChange={(e) => setCommitTitle(e.target.value)}
-              disabled={generating}
-              {...budget.inputProps}
-              className={cn("ph-no-capture", budget.gutterClassName)}
-              autoComplete="off"
-            />
-            <SummaryCounter
-              length={title.length}
-              over={budget.over}
-              counterId={budget.counterId}
-            />
-          </div>
-          <Textarea
-            placeholder="Description (optional)"
-            value={body}
-            onChange={(e) => setCommitBody(e.target.value)}
-            disabled={generating}
-            // The point of the pop-out: a body field with room to write in.
-            className="ph-no-capture max-h-80 min-h-40 resize-y"
-          />
-          <CoAuthorPicker
-            repoPath={repoPath}
-            value={coAuthors}
-            onChange={setCoAuthors}
-            disabled={generating}
-          />
-        </div>
-
-        <div className="flex min-h-0 flex-1 flex-col gap-1.5">
-          <h3 className="text-xs font-medium text-muted-foreground">
-            Staged ({stagedCount})
-          </h3>
-          {stagedCount > 0 ? (
-            <ScrollArea className={cn(DIALOG_SCROLL_AREA_FILL, "border")}>
-              <ul className="py-1">
-                {stagedEntries.map((entry) => {
-                  const badge = KIND_BADGE[entry.staged];
-                  const label = entry.origPath
-                    ? `${entry.origPath} → ${entry.path}`
-                    : entry.path;
-                  const stat = statFor(entry);
-                  return (
-                    <li
-                      key={entry.path}
-                      className="flex items-center gap-2 px-2 py-0.5 text-xs"
-                    >
-                      <span
-                        aria-hidden
-                        className={cn(
-                          "w-3 shrink-0 font-semibold",
-                          badge.className,
-                        )}
-                      >
-                        {badge.letter}
-                      </span>
-                      {/* The letter carries no meaning for assistive tech; the
-                          name span sits ahead of the path so the kind is
-                          announced first, and its trailing space keeps the two
-                          from fusing. */}
-                      <span className="sr-only">{badge.label} </span>
-                      {entry.origPath ? (
-                        // A rename is two paths and an arrow: the composite
-                        // can't ride PathText's only-when-clipped measurement,
-                        // so the row keeps a static title for the whole label.
-                        <span
-                          className="flex min-w-0 flex-1 items-center gap-1"
-                          title={label}
-                        >
-                          <PathText path={entry.origPath} />
-                          <span className="shrink-0">→</span>
-                          <PathText path={entry.path} />
-                        </span>
-                      ) : (
-                        <PathText path={entry.path} className="flex-1" />
-                      )}
-                      <DiffStatSlot stat={stat} className="text-[11px]" />
-                    </li>
-                  );
-                })}
-              </ul>
-            </ScrollArea>
-          ) : (
-            <p className="text-xs text-muted-foreground">{emptyStagedNote}</p>
+        {/* Header and footer stay pinned; on a short window this region
+            scrolls instead of pushing the footer out. `-mt-1 pt-1` gives the
+            first field's focus ring room under the clip edge, and `relative`
+            is the popup-scroller rule. It is a tab stop only while it scrolls
+            or holds focus (WebKit can't focus a scroller by itself), so a
+            window with nothing to scroll gets no extra stop ahead of the
+            title. */}
+        <div
+          ref={regionRef}
+          tabIndex={regionStop ? 0 : undefined}
+          role={regionStop ? "group" : undefined}
+          aria-label={regionStop ? REGION_NAME : undefined}
+          onFocus={(e) => {
+            if (e.target === e.currentTarget) setRegionFocused(true);
+          }}
+          onBlur={(e) => {
+            if (e.target === e.currentTarget) setRegionFocused(false);
+          }}
+          className={cn(
+            DIALOG_SCROLL,
+            "relative -mt-1 flex min-h-0 flex-1 flex-col gap-4 pt-1",
+            regionStop &&
+              "outline-hidden focus-visible:ring-1 focus-visible:ring-ring/50",
           )}
+        >
+          {locked && (
+            <div className="bg-muted px-2.5 py-2 text-xs text-muted-foreground">
+              <p className="flex items-start gap-2">
+                <InfoIcon className="mt-0.5 size-3.5 shrink-0" />
+                {/* A long branch name wraps anywhere instead of widening the
+                    region into a sideways scroll no key reaches. */}
+                <span className="min-w-0 flex-1">
+                  <span className="font-medium wrap-anywhere">
+                    {branchName}
+                  </span>{" "}
+                  requires changes via a pull request — direct commits are
+                  blocked by a branch rule.
+                </span>
+              </p>
+            </div>
+          )}
+          {amending && (
+            <div className="bg-warning/10 px-2.5 py-2 text-xs text-warning">
+              <p className="flex items-start gap-2">
+                <InfoIcon className="mt-0.5 size-3.5 shrink-0" />
+                <span className="flex-1">
+                  <AmendHoldSentence hold={amendHold} hash={amendingHash} />
+                  <button
+                    type="button"
+                    className="font-medium underline underline-offset-2 hover:no-underline"
+                    onClick={stopAmending}
+                  >
+                    Stop amending
+                  </button>{" "}
+                  to commit them separately instead.
+                </span>
+              </p>
+            </div>
+          )}
+
+          <div className="space-y-2">
+            <div className="relative">
+              <Input
+                ref={titleRef}
+                autoFocus
+                placeholder="Commit title"
+                value={title}
+                onChange={(e) => setCommitTitle(e.target.value)}
+                disabled={generating}
+                {...budget.inputProps}
+                className={cn("ph-no-capture", budget.gutterClassName)}
+                autoComplete="off"
+              />
+              <SummaryCounter
+                length={title.length}
+                over={budget.over}
+                counterId={budget.counterId}
+              />
+            </div>
+            <Textarea
+              placeholder="Description (optional)"
+              value={body}
+              onChange={(e) => setCommitBody(e.target.value)}
+              disabled={generating}
+              // The point of the pop-out: a body field with room to write in.
+              className="ph-no-capture max-h-80 min-h-40 resize-y"
+            />
+            <CoAuthorPicker
+              repoPath={repoPath}
+              value={coAuthors}
+              onChange={setCoAuthors}
+              disabled={generating}
+            />
+          </div>
+
+          {/* On a short window the floor keeps three or four rows of the list
+              in view, and the region scrolls rather than collapse it. */}
+          <div
+            className={cn(
+              "flex flex-1 flex-col gap-1.5",
+              stagedCount > 0 && "min-h-26",
+            )}
+          >
+            <h3 className="text-xs font-medium text-muted-foreground">
+              Staged ({stagedCount})
+            </h3>
+            {stagedCount > 0 ? (
+              <ScrollArea className={cn(DIALOG_SCROLL_AREA_FILL, "border")}>
+                {/* Content observes the list's own size, so the viewport re-measures
+                    when rows are added at its floor; minWidth 0 undoes its
+                    fit-content, which would stop PathText truncating. */}
+                <ScrollAreaPrimitive.Content
+                  data-slot="scroll-area-content"
+                  style={{ minWidth: 0 }}
+                >
+                  {/* The rows' sr-only copies are absolute: this keeps their
+                      containing block inside the viewport's content, or they
+                      stretch the outer region's scroll range. */}
+                  <ul className="relative py-1">
+                    {stagedEntries.map((entry) => {
+                      const badge = KIND_BADGE[entry.staged];
+                      const label = entry.origPath
+                        ? `${entry.origPath} → ${entry.path}`
+                        : entry.path;
+                      const stat = statFor(entry);
+                      return (
+                        <li
+                          key={entry.path}
+                          className="flex items-center gap-2 ps-2 pe-3 py-0.5 text-xs"
+                        >
+                          <span
+                            aria-hidden
+                            className={cn(
+                              "w-3 shrink-0 font-semibold",
+                              badge.className,
+                            )}
+                          >
+                            {badge.letter}
+                          </span>
+                          {/* The letter carries no meaning for assistive tech; the
+                              name span sits ahead of the path so the kind is
+                              announced first, and its trailing space keeps the two
+                              from fusing. */}
+                          <span className="sr-only">{badge.label} </span>
+                          {entry.origPath ? (
+                            // A rename is two paths and an arrow: the composite
+                            // can't ride PathText's only-when-clipped measurement,
+                            // so the row keeps a static title for the whole label.
+                            <span
+                              className="flex min-w-0 flex-1 items-center gap-1"
+                              title={label}
+                            >
+                              <PathText path={entry.origPath} />
+                              <span className="shrink-0">→</span>
+                              <PathText path={entry.path} />
+                            </span>
+                          ) : (
+                            <PathText path={entry.path} className="flex-1" />
+                          )}
+                          <DiffStatSlot stat={stat} className="text-[11px]" />
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </ScrollAreaPrimitive.Content>
+              </ScrollArea>
+            ) : (
+              <p className="text-xs text-muted-foreground">{emptyStagedNote}</p>
+            )}
+          </div>
         </div>
 
-        <DialogFooter>
+        {/* One row at every width (the vendored footer stacks below sm); the
+            Commit button shrinks so a long branch name truncates inside it. */}
+        <DialogFooter className="flex-row justify-end sm:flex-nowrap">
           {aiEnabled && (
             <GenerateButton
               aiConfigured={aiConfigured}
@@ -270,13 +360,23 @@ export function CommitDialog({ repoPath }: { repoPath: string }) {
             />
           )}
           <DisabledReasonButton
+            wrapperClassName="min-w-0 shrink"
+            className="min-w-0 shrink"
             disabled={!canCommit || generating}
             reason={commitDisabledReason}
             title={commitBinding ? formatBinding(commitBinding) : undefined}
             onClick={doCommit}
           >
             {committing && <Spinner data-icon="inline-start" />}
-            <span className="truncate">{commitLabel}</span>
+            {/* Keyed on the label: the hover title is set imperatively, so a
+                reused span would keep the previous label's tooltip. */}
+            <span
+              key={commitLabel}
+              className="truncate"
+              onMouseEnter={clipTitleFromText}
+            >
+              {commitLabel}
+            </span>
           </DisabledReasonButton>
         </DialogFooter>
       </DialogContent>
