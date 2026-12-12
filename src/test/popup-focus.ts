@@ -19,10 +19,7 @@ export async function flushFrames() {
  *  event and from earlier evaluations (it reads false under full-suite load),
  *  not from how the browser would judge a keyboard-modality focus; this stands
  *  in for a real engine's answer, TRUE unless `visible` says otherwise. */
-export function stubFocusVisible(
-  el: Element | typeof HTMLAnchorElement.prototype,
-  visible = true,
-) {
+export function stubFocusVisible(el: Element, visible = true) {
   const matches = Element.prototype.matches;
   vi.spyOn(el, "matches").mockImplementation(function (
     this: Element,

@@ -14,7 +14,7 @@ import { DebugJobDialog } from "@/features/actions/DebugJobDialog";
 import { forgeJobLogs, type RunJob } from "@/lib/github/actions";
 import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
 import { settingsKeys } from "@/lib/settings/queries";
-import { card, flushFrames } from "./popup-focus";
+import { card, flushFrames, openedPopup } from "./popup-focus";
 import { unmockedCommands } from "./setup";
 
 // Debug with AI opens on Close every time: neither a running analysis's Cancel
@@ -137,19 +137,11 @@ function footerClose() {
   return close;
 }
 
-async function openedDialog() {
-  const popup = await screen.findByRole("dialog");
-  await waitFor(() =>
-    expect(popup.contains(document.activeElement)).toBe(true),
-  );
-  return popup;
-}
-
 describe("Debug with AI", () => {
   it("opens on Close while analyzing, and keeps it when the analysis ends", async () => {
     const { open } = await renderRunning();
     open();
-    const popup = await openedDialog();
+    const popup = await openedPopup();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
     const close = footerClose();
     await waitFor(() => expect(close).toHaveFocus());
@@ -166,13 +158,13 @@ describe("Debug with AI", () => {
     // As in the app: opened while analyzing, closed, finished while hidden.
     const { open, close: hide } = await renderRunning();
     open();
-    await openedDialog();
+    await openedPopup();
     await waitFor(() => expect(footerClose()).toHaveFocus());
     hide();
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     act(() => stream.finish(DIAGNOSIS));
     open();
-    const popup = await openedDialog();
+    const popup = await openedPopup();
     expect(popup.querySelector("a[href]")).not.toBeNull();
     const close = footerClose();
     await waitFor(() => expect(close).toHaveFocus());

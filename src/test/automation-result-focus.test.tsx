@@ -16,7 +16,7 @@ import {
   useAutomationResults,
 } from "@/lib/automations/results";
 import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
-import { card, flushFrames } from "./popup-focus";
+import { card, flushFrames, openedPopup } from "./popup-focus";
 import { unmockedCommands } from "./setup";
 
 // An automation result opens on its review's scroll viewport, so arrows scroll
@@ -39,6 +39,12 @@ const RESULT: AutomationRunResult = {
   text: "[The spec](https://example.com/spec) says otherwise.\n\nLooks fine.",
   createdAt: "2026-12-01T00:00:00Z",
   hash: "abcdef1234567",
+};
+
+const OTHER: AutomationRunResult = {
+  ...RESULT,
+  id: "r2",
+  subject: "Split the lexer",
 };
 
 beforeEach(() => {
@@ -67,21 +73,21 @@ function renderDialog() {
   );
 }
 
-/** Opens the first of two results whose bodies render the same Markdown, the
- *  viewport holding a 300px offset (jsdom keeps none of its own). */
-async function openWithTwoResults() {
-  const other: AutomationRunResult = {
-    ...RESULT,
-    id: "r2",
-    subject: "Split the lexer",
-  };
-  useAutomationResults.setState({ results: [RESULT, other] });
-  renderDialog();
-  const popup = await screen.findByRole("dialog");
+function viewportIn(popup: HTMLElement) {
   const viewport = popup.querySelector<HTMLElement>(
     '[data-slot="scroll-area-viewport"]',
   );
   if (viewport === null) throw new Error("no viewport rendered");
+  return viewport;
+}
+
+/** Opens the first of two results whose bodies render the same Markdown, the
+ *  viewport holding a 300px offset (jsdom keeps none of its own). */
+async function openWithTwoResults() {
+  useAutomationResults.setState({ results: [RESULT, OTHER] });
+  renderDialog();
+  const popup = await screen.findByRole("dialog");
+  const viewport = viewportIn(popup);
   await waitFor(() => expect(viewport).toHaveFocus());
   let offset = 300;
   Object.defineProperty(viewport, "scrollTop", {
@@ -91,17 +97,14 @@ async function openWithTwoResults() {
       offset = v;
     },
   });
-  return { popup, viewport, other };
+  return { popup, viewport };
 }
 
 describe("an automation result", () => {
   it("routes a link press to the opener the Enter case spies on", async () => {
     const user = userEvent.setup();
     renderDialog();
-    const popup = await screen.findByRole("dialog");
-    await waitFor(() =>
-      expect(popup.contains(document.activeElement)).toBe(true),
-    );
+    await openedPopup();
     await user.click(screen.getByRole("link", { name: "The spec" }));
     await waitFor(() =>
       expect(openExternalUrl).toHaveBeenCalledWith("https://example.com/spec"),
@@ -109,9 +112,9 @@ describe("an automation result", () => {
   });
 
   it("opens another result at its top, focus left where it was", async () => {
-    const { popup, viewport, other } = await openWithTwoResults();
+    const { popup, viewport } = await openWithTwoResults();
 
-    act(() => useAutomationResults.getState().setOpen(other.id));
+    act(() => useAutomationResults.getState().setOpen(OTHER.id));
     expect(popup).toHaveTextContent("Split the lexer");
     expect(popup.querySelector('[data-slot="scroll-area-viewport"]')).toBe(
       viewport,
@@ -121,12 +124,12 @@ describe("an automation result", () => {
   });
 
   it("moves focus from a body link to the viewport when the result switches", async () => {
-    const { popup, viewport, other } = await openWithTwoResults();
+    const { popup, viewport } = await openWithTwoResults();
     const link = screen.getByRole("link", { name: "The spec" });
     act(() => link.focus());
     expect(link).toHaveFocus();
 
-    act(() => useAutomationResults.getState().setOpen(other.id));
+    act(() => useAutomationResults.getState().setOpen(OTHER.id));
     expect(popup).toHaveTextContent("Split the lexer");
     expect(viewport.scrollTop).toBe(0);
     expect(viewport).toHaveFocus();
@@ -155,42 +158,34 @@ describe("an automation result", () => {
   });
 
   it("leaves an opening dialog's focus to its initial focus on a switch", async () => {
-    const other: AutomationRunResult = {
-      ...RESULT,
-      id: "r2",
-      subject: "Split the lexer",
-    };
-    useAutomationResults.setState({ results: [RESULT, other] });
+    useAutomationResults.setState({ results: [RESULT, OTHER] });
     renderDialog();
     // Read synchronously: Base UI's initial focus lands a microtask plus one
     // frame after the open, so nothing has moved focus yet.
     const popup = screen.getByRole("dialog");
-    const viewport = popup.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-viewport"]',
-    );
-    if (viewport === null) throw new Error("no viewport rendered");
+    const viewport = viewportIn(popup);
     expect(document.body).toHaveFocus();
 
-    act(() => useAutomationResults.getState().setOpen(other.id));
+    act(() => useAutomationResults.getState().setOpen(OTHER.id));
     expect(popup).toHaveTextContent("Split the lexer");
     expect(document.body).toHaveFocus();
     await waitFor(() => expect(viewport).toHaveFocus());
   });
 
   it("leaves focus on Close when the result switches", async () => {
-    const { viewport, other } = await openWithTwoResults();
+    const { viewport } = await openWithTwoResults();
     const close = screen.getByRole("button", { name: "Close" });
     act(() => close.focus());
     expect(close).toHaveFocus();
 
-    act(() => useAutomationResults.getState().setOpen(other.id));
+    act(() => useAutomationResults.getState().setOpen(OTHER.id));
     expect(viewport.scrollTop).toBe(0);
     expect(close).toHaveFocus();
   });
 
   it("drops the previous result's hover title when the result switches", async () => {
     const user = userEvent.setup();
-    const { popup, other } = await openWithTwoResults();
+    const { popup } = await openWithTwoResults();
     const selector = '[data-slot="dialog-description"]';
     const line = popup.querySelector<HTMLElement>(selector);
     if (line === null) throw new Error("no description rendered");
@@ -199,7 +194,7 @@ describe("an automation result", () => {
     await user.hover(line);
     expect(line.getAttribute("title")).toContain("Tidy the parser");
 
-    act(() => useAutomationResults.getState().setOpen(other.id));
+    act(() => useAutomationResults.getState().setOpen(OTHER.id));
     const next = popup.querySelector<HTMLElement>(selector);
     expect(next).toHaveTextContent("Split the lexer");
     expect(next).not.toHaveAttribute("title");
@@ -208,14 +203,8 @@ describe("an automation result", () => {
   it("opens on the review's viewport; Enter keeps it open and Escape closes it", async () => {
     const user = userEvent.setup();
     renderDialog();
-    const popup = await screen.findByRole("dialog");
-    await waitFor(() =>
-      expect(popup.contains(document.activeElement)).toBe(true),
-    );
-    const viewport = popup.querySelector<HTMLElement>(
-      '[data-slot="scroll-area-viewport"]',
-    );
-    if (viewport === null) throw new Error("no viewport rendered");
+    const popup = await openedPopup();
+    const viewport = viewportIn(popup);
     expect(viewport.querySelector("a[href]")).not.toBeNull();
     await waitFor(() => expect(viewport).toHaveFocus());
     await flushFrames();

@@ -17,7 +17,12 @@ import {
   loadSettings,
   saveSettingsMerged,
 } from "@/lib/settings/api";
-import { card, flushFrames, stubFocusVisible } from "./popup-focus";
+import {
+  card,
+  flushFrames,
+  openedPopup,
+  stubFocusVisible,
+} from "./popup-focus";
 import { unmockedCommands } from "./setup";
 
 // What's new opens on Got it, so a reflexive Enter dismisses it and no link in
@@ -76,11 +81,7 @@ async function openWhatsNew(version: string) {
       <WhatsNew />
     </QueryClientProvider>,
   );
-  const popup = await screen.findByRole("dialog");
-  await waitFor(() =>
-    expect(popup.contains(document.activeElement)).toBe(true),
-  );
-  return popup;
+  return openedPopup();
 }
 
 describe("What's new", () => {
