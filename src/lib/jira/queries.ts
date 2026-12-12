@@ -291,8 +291,10 @@ const jiraCreatedKey = (repo: string, link: JiraLink) =>
   ["repo", repo, "jira-created", link.siteHost, link.projectKey] as const;
 
 /** Mirrors the backend's open/closed split on `statusCategory`. */
-const inJiraState = (category: JiraStatusCategory, state: JiraIssueState) =>
-  state === "all" || (category === "done") === (state === "closed");
+export const inJiraState = (
+  category: JiraStatusCategory,
+  state: JiraIssueState,
+) => state === "all" || (category === "done") === (state === "closed");
 
 /** A list row from a detail, field by field, so a new list field fails to
  *  compile here instead of riding the detail's extra fields into the list. */

@@ -842,7 +842,7 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
-      "Lists follow the references you open — a #123, a !123 or a linked Jira project's issue key that opens in the app switches the issue or pull request list to the matching state tab and scrolls to its row when the list shows it",
+      "Lists follow the references you open — a #123, a !123 or a linked Jira project's issue key that opens in the app switches the issue or pull request list to the matching state tab and scrolls to its row when the list shows it; an issue or local pull request that opens after you create it, and the issue or pull request a promote opens, do the same",
   },
   {
     group: "Keyboard & Markdown",

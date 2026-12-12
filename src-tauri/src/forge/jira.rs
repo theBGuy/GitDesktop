@@ -2015,8 +2015,7 @@ fn worklogs_total_of(fields: &Value) -> u64 {
 }
 
 /// The key an issue read answered under: Jira's own top-level `key` when it is a valid
-/// issue key, else `requested`. A moved issue can answer under its new key, so callers
-/// must not assume the detail names the key they asked for.
+/// issue key, else `requested`.
 fn answered_key<'a>(issue: &'a Value, requested: &'a str) -> &'a str {
     issue
         .get("key")
@@ -2027,7 +2026,9 @@ fn answered_key<'a>(issue: &'a Value, requested: &'a str) -> &'a str {
 
 /// Full details for one Jira issue's read view. Validates `key`, then
 /// `GET /rest/api/3/issue/<key>?fields=…`. The description + comment bodies (ADF) are
-/// converted to markdown; every nullable field degrades to `None`/empty.
+/// converted to markdown; every nullable field degrades to `None`/empty. The returned
+/// `key` and `url` name the key Jira answered under when that is a valid issue key, else
+/// the requested one, so they can differ from `key` for an issue Jira moved.
 pub async fn issue_view(site: &str, key: &str) -> AppResult<JiraIssueDetails> {
     let site = normalize_site(site)?;
     if !is_valid_issue_key(key) {

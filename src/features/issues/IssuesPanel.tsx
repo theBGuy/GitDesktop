@@ -64,6 +64,7 @@ import { reloadLocalIssues } from "@/lib/issues/local";
 import { localIssueKey, useLocalIssues } from "@/lib/issues/queries";
 import { extractJiraKeys } from "@/lib/jira/keys";
 import {
+  inJiraState,
   jiraIssueDetailOptions,
   jiraIssuesKey,
   jiraIssuesOptions,
@@ -395,8 +396,7 @@ export function IssuesPanel({
       jiraIssues.isSuccess &&
       jiraIssues.data.some(
         (i) =>
-          i.key === selectedIssue.id &&
-          (i.statusCategory === "done") === (target === "closed"),
+          i.key === selectedIssue.id && inJiraState(i.statusCategory, target),
       );
     const needReread = (
       {
@@ -505,7 +505,9 @@ export function IssuesPanel({
       return;
     }
     settleAlign(
-      jiraAlignRead.data?.statusCategory === "done" ? "closed" : "open",
+      inJiraState(jiraAlignRead.data.statusCategory, "closed")
+        ? "closed"
+        : "open",
     );
   }, [
     jiraArmedKey,
@@ -667,12 +669,14 @@ export function IssuesPanel({
   const selectedRowKey = selectedIssue
     ? `${selectedIssue.kind}:${selectedIssue.id}`
     : null;
-  // A paused read, or one that never starts, is not fetching, so it holds
-  // nothing; a collapsed section's page lands in no rows.
+  // A ready forge's read waits on its filter prefs, so it holds while they are
+  // unread. With them in, a paused read, or one that never starts, is not
+  // fetching and holds nothing; a collapsed section's page lands in no rows.
   const remoteFirstLoad =
     !remoteCollapsed &&
     (issueList.isLoading ||
-      (issueList.isPlaceholderData && issueList.isFetching));
+      (issueList.isPlaceholderData && issueList.isFetching) ||
+      (ghReady && !listFilter.scopeReady));
   const owedRowHeld =
     owedScroll.row !== null &&
     navTargets.some((t) => `${t.kind}:${t.id}` === owedScroll.row);

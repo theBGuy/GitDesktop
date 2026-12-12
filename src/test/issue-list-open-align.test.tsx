@@ -37,6 +37,7 @@ import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { __resetListScrollForTests } from "@/lib/stores/list-scroll";
 import { useUiStore } from "@/lib/stores/ui";
+import { recordScrolls, restoreScrolls } from "./record-scrolls";
 
 // The Issues list's one-shot align as the panel drives it: the user's own
 // Open/Closed pick retires a pending align; an open from outside the list reads
@@ -152,32 +153,9 @@ afterEach(() => {
   vi.mocked(listLocalIssues).mockReset();
   vi.mocked(createLocalIssue).mockReset();
   vi.mocked(getJiraLink).mockReset();
-  restoreScroll?.();
-  restoreScroll = undefined;
+  restoreScrolls();
   useUiStore.setState(useUiStore.getInitialState(), true);
 });
-
-/** Puts back the prototype's own `scrollIntoView` after a `recordScrolls`. */
-let restoreScroll: (() => void) | undefined;
-/** Records the `data-row` of every element scrolled into view (jsdom has no
- *  `scrollIntoView`); the afterEach above restores the prototype. */
-function recordScrolls() {
-  const scrolled: (string | null)[] = [];
-  const proto = Element.prototype;
-  const original = Object.getOwnPropertyDescriptor(proto, "scrollIntoView");
-  restoreScroll = () => {
-    if (original) Object.defineProperty(proto, "scrollIntoView", original);
-    else Reflect.deleteProperty(proto, "scrollIntoView");
-  };
-  Object.defineProperty(proto, "scrollIntoView", {
-    configurable: true,
-    writable: true,
-    value(this: Element) {
-      scrolled.push(this.getAttribute("data-row"));
-    },
-  });
-  return scrolled;
-}
 
 const armed = () => st().pendingIssueAlign;
 /** Real macrotask turns: react-query notifies its observers on a timer, which

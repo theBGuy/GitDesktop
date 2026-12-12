@@ -16,6 +16,10 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IssuesPanel } from "@/features/issues/IssuesPanel";
 import {
+  DEFAULT_CONVERSATION_FILTER_PREFS,
+  loadConversationFilterPrefs,
+} from "@/lib/conversation-filters/store";
+import {
   forgeIssueListPage,
   forgeIssueView,
   forgeStatus,
@@ -41,6 +45,7 @@ import type {
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+import { recordScrolls, restoreScrolls } from "./record-scrolls";
 
 // The Issues list's align for a Jira issue opened from outside the list: the
 // panel reads the issue's detail, moves the shared Open/Closed tab by its status
@@ -51,6 +56,14 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
 }));
+vi.mock("@/lib/conversation-filters/store", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/lib/conversation-filters/store")>();
+  return {
+    ...actual,
+    loadConversationFilterPrefs: vi.fn(actual.loadConversationFilterPrefs),
+  };
+});
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   forgeStatus: vi.fn(),
@@ -211,6 +224,28 @@ function deferDetail() {
   };
 }
 
+/** Holds the filter prefs read, which the remote list read waits on, until
+ *  `release` answers the defaults; later reads answer at once. */
+function holdPrefs() {
+  const waiting: (() => void)[] = [];
+  vi.mocked(loadConversationFilterPrefs).mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        waiting.push(() => resolve(DEFAULT_CONVERSATION_FILTER_PREFS));
+      }),
+  );
+  return {
+    started: () => waiting.length > 0,
+    release: () =>
+      act(async () => {
+        vi.mocked(loadConversationFilterPrefs).mockResolvedValue(
+          DEFAULT_CONVERSATION_FILTER_PREFS,
+        );
+        for (const resolve of waiting) resolve();
+      }),
+  };
+}
+
 beforeEach(() => {
   useUiStore.setState(useUiStore.getInitialState(), true);
   useUiStore.setState({ view: "repo", repoPath: REPO, repoTab: "issues" });
@@ -256,34 +291,12 @@ afterEach(() => {
     jiraIssueList,
     jiraIssueView,
     jiraPermissions,
+    loadConversationFilterPrefs,
   ])
     vi.mocked(fn).mockReset();
-  restoreScroll?.();
-  restoreScroll = undefined;
+  restoreScrolls();
   useUiStore.setState(useUiStore.getInitialState(), true);
 });
-
-/** Puts back the prototype's own `scrollIntoView` after a `recordScrolls`. */
-let restoreScroll: (() => void) | undefined;
-/** Records the `data-row` of every element scrolled into view (jsdom has no
- *  `scrollIntoView`); the afterEach above restores the prototype. */
-function recordScrolls() {
-  const scrolled: (string | null)[] = [];
-  const proto = Element.prototype;
-  const original = Object.getOwnPropertyDescriptor(proto, "scrollIntoView");
-  restoreScroll = () => {
-    if (original) Object.defineProperty(proto, "scrollIntoView", original);
-    else Reflect.deleteProperty(proto, "scrollIntoView");
-  };
-  Object.defineProperty(proto, "scrollIntoView", {
-    configurable: true,
-    writable: true,
-    value(this: Element) {
-      scrolled.push(this.getAttribute("data-row"));
-    },
-  });
-  return scrolled;
-}
 
 const armed = () => st().pendingIssueAlign;
 /** Real macrotask turns: react-query notifies its observers on a timer, which
@@ -803,6 +816,86 @@ describe("a Jira issue opened from outside the list", () => {
     await arm("PROJ-7");
     await waitFor(() => expect(armed()).toBe(false));
     await waitFor(() => expect(scrolled).toContain("jira:PROJ-7"));
+  });
+
+  // The remote read waits on the prefs, then loads above the Jira section.
+  it("a Jira row's scroll waits while the filter prefs are unread, then for the remote first load", async () => {
+    const scrolled = recordScrolls();
+    const prefs = holdPrefs();
+    answerDetail("indeterminate");
+    answerLists({ open: [[jiraRow("PROJ-7", "indeterminate")]], closed: [[]] });
+    const pending: (() => void)[] = [];
+    vi.mocked(forgeIssueListPage).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          pending.push(() => resolve({ rows: [], capped: false }));
+        }),
+    );
+    renderPanel();
+    await waitFor(() => expect(jiraListCalls("open")).toBe(1));
+    await waitFor(() => expect(forgeStatus).toHaveBeenCalled());
+    await waitFor(() => expect(prefs.started()).toBe(true));
+    await ticks();
+    await arm("PROJ-7");
+    await waitFor(() => expect(armed()).toBe(false));
+    await waitFor(() =>
+      expect(document.querySelector('[data-row="jira:PROJ-7"]')).not.toBeNull(),
+    );
+    await ticks();
+    expect(forgeIssueListPage).not.toHaveBeenCalled();
+    expect(scrolled).not.toContain("jira:PROJ-7");
+    await prefs.release();
+    await waitFor(() => expect(forgeIssueListPage).toHaveBeenCalled());
+    await ticks();
+    expect(scrolled).not.toContain("jira:PROJ-7");
+    await act(async () => {
+      for (const release of pending) release();
+    });
+    await waitFor(() => expect(scrolled).toContain("jira:PROJ-7"));
+    await ticks();
+    expect(scrolled.filter((r) => r === "jira:PROJ-7")).toHaveLength(1);
+  });
+
+  it("a forge that is not ready holds no Jira row's scroll while the filter prefs are unread", async () => {
+    const scrolled = recordScrolls();
+    const prefs = holdPrefs();
+    vi.mocked(forgeStatus).mockResolvedValue({
+      ...READY,
+      authenticated: false,
+    });
+    answerDetail("indeterminate");
+    answerLists({ open: [[jiraRow("PROJ-7", "indeterminate")]], closed: [[]] });
+    renderPanel();
+    await waitFor(() => expect(jiraListCalls("open")).toBe(1));
+    await waitFor(() => expect(forgeStatus).toHaveBeenCalled());
+    await waitFor(() => expect(prefs.started()).toBe(true));
+    await ticks();
+    await arm("PROJ-7");
+    await waitFor(() => expect(armed()).toBe(false));
+    await waitFor(() => expect(scrolled).toContain("jira:PROJ-7"));
+    expect(prefs.started()).toBe(true);
+    expect(forgeIssueListPage).not.toHaveBeenCalled();
+  });
+
+  it("a collapsed remote section holds no Jira row's scroll while the filter prefs are unread", async () => {
+    const scrolled = recordScrolls();
+    const prefs = holdPrefs();
+    const settings = await loadSettings();
+    vi.mocked(loadSettings).mockResolvedValue({
+      ...settings,
+      collapsedConversationSections: ["issues:remote"],
+    });
+    answerDetail("indeterminate");
+    answerLists({ open: [[jiraRow("PROJ-7", "indeterminate")]], closed: [[]] });
+    renderPanel();
+    await waitFor(() => expect(jiraListCalls("open")).toBe(1));
+    await waitFor(() => expect(forgeStatus).toHaveBeenCalled());
+    await waitFor(() => expect(prefs.started()).toBe(true));
+    await ticks();
+    await arm("PROJ-7");
+    await waitFor(() => expect(armed()).toBe(false));
+    await waitFor(() => expect(scrolled).toContain("jira:PROJ-7"));
+    expect(forgeIssueListPage).not.toHaveBeenCalled();
   });
 
   it("a remote read parked offline does not hold a Jira row's scroll", async () => {

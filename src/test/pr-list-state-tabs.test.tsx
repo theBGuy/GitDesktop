@@ -48,6 +48,7 @@ import { type LocalPr, listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+import { recordScrolls, restoreScrolls } from "./record-scrolls";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -943,31 +944,8 @@ describe("PullRequestsPanel align of a GitLab MR mid-merge", () => {
       () => new Promise(() => undefined),
     );
     useUiStore.setState({ selectedPr: null, pendingPrAlign: false });
-    restoreScroll?.();
-    restoreScroll = undefined;
+    restoreScrolls();
   });
-
-  /** Puts back the prototype's own `scrollIntoView` after a `recordScrolls`. */
-  let restoreScroll: (() => void) | undefined;
-  /** Records the `data-row` of every element scrolled into view (jsdom has no
-   *  `scrollIntoView`); the afterEach above restores the prototype. */
-  function recordScrolls() {
-    const scrolled: (string | null)[] = [];
-    const proto = Element.prototype;
-    const original = Object.getOwnPropertyDescriptor(proto, "scrollIntoView");
-    restoreScroll = () => {
-      if (original) Object.defineProperty(proto, "scrollIntoView", original);
-      else Reflect.deleteProperty(proto, "scrollIntoView");
-    };
-    Object.defineProperty(proto, "scrollIntoView", {
-      configurable: true,
-      writable: true,
-      value(this: Element) {
-        scrolled.push(this.getAttribute("data-row"));
-      },
-    });
-    return scrolled;
-  }
 
   /** Presses one of the state tabs, as the user would. */
   async function pickTab(
@@ -2433,10 +2411,8 @@ describe("PullRequestsPanel align of a GitLab MR mid-merge", () => {
 });
 
 describe("PullRequestsPanel align of a local pull request", () => {
-  let restoreScroll: (() => void) | undefined;
   afterEach(() => {
-    restoreScroll?.();
-    restoreScroll = undefined;
+    restoreScrolls();
     vi.mocked(forgeStatus).mockImplementation(
       () => new Promise(() => undefined),
     );
@@ -2446,26 +2422,6 @@ describe("PullRequestsPanel align of a local pull request", () => {
       listFilters: useUiStore.getInitialState().listFilters,
     });
   });
-
-  /** Records the `data-row` of every element scrolled into view (jsdom has no
-   *  `scrollIntoView`); the afterEach above restores the prototype. */
-  function recordScrolls() {
-    const scrolled: (string | null)[] = [];
-    const proto = Element.prototype;
-    const original = Object.getOwnPropertyDescriptor(proto, "scrollIntoView");
-    restoreScroll = () => {
-      if (original) Object.defineProperty(proto, "scrollIntoView", original);
-      else Reflect.deleteProperty(proto, "scrollIntoView");
-    };
-    Object.defineProperty(proto, "scrollIntoView", {
-      configurable: true,
-      writable: true,
-      value(this: Element) {
-        scrolled.push(this.getAttribute("data-row"));
-      },
-    });
-    return scrolled;
-  }
 
   it("a local pull request armed with the list on Merged lands on Open and scrolls to its row", async () => {
     const scrolled = recordScrolls();
