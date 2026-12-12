@@ -56,7 +56,7 @@ export function CreateLocalIssueDialog({
   initialDraft?: { title: string; body: string };
 }) {
   const createIssue = useCreateLocalIssue(repoPath);
-  const selectIssue = useUiStore((s) => s.selectIssue);
+  const selectIssueWithAlign = useUiStore((s) => s.selectIssueWithAlign);
   const repoName = useUiStore((s) => s.repoName) ?? "";
   const aiEnabled = useAiEnabled();
   const { generate, cancel, generating } = useGenerateIssueDraft(repoPath);
@@ -115,7 +115,7 @@ export function CreateLocalIssueDialog({
         // reopen in this same repo reseeds a fresh draft behind the same path.
         if (draftRepoRef.current === repoPath && createHold.holds(run.gen))
           onOpenChange(false);
-        if (stillHere) selectIssue({ kind: "local", id: issue.id });
+        if (stillHere) selectIssueWithAlign({ kind: "local", id: issue.id });
       } catch (e) {
         if (
           !created &&

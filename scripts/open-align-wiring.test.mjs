@@ -1,28 +1,37 @@
 // Pins how the issue and pull request list panels wire the one-shot open align
 // to its shared module (src/features/conversations/useOpenAlign.ts): each panel
 // calls the module's read gate, owed scroll and reveal once, its id test once,
-// owes and stamps the re-read once, reads the stamp in its two settled arms, and
-// requests its re-reads through the module (twice on the issue list: the lens's
-// lists, mark only, and the landing list; four times on the pull request list:
-// the details, the lens's lists, mark only, the landing list and the review
-// state); only the issue list drops an owed scroll on the user's own tab pick,
-// and neither panel sets the owed row itself. Neither panel keeps a local copy:
-// no details read of its own (the pull request list's one `useQuery(` is the
-// merge-state probe), no cancel beyond its manual refresh's two, no scroll or
-// layout effect of its own, and no answered-after-the-arm check: that check
-// and its cache lookup live in the module's read gate, so neither panel names
-// `getQueryCache(` or `action.manual`. Each panel's `useOwedAlignScroll(` call
-// names `selected:` (read inside that call's own brackets). The module declares
-// each of the five names as an exported function. The issue view's four
-// in-view opens of another issue (`open` in `IssueSubIssues` and in
-// `IssueRelationships`, IssueRelations.tsx; `open` in `IssueLinksSection`,
-// RemoteIssueViewParts.tsx; `openRef`, RemoteIssueView.tsx) each call
-// `selectIssueWithAlign(` once and `selectIssue(` never, in any call form
-// (bare, a member call through the store, or an optional call
-// `selectIssue?.(`), counted inside that function alone, since the view's own
-// deselect is a legitimate `selectIssue(null)`.
+// owes and stamps the re-read once, reads the stamp in its two settled arms,
+// and requests its re-reads through the module (four times on each list: on the
+// issue list the lens's lists, mark only, and the landing list, then the same
+// pair over the Jira lists; on the pull request list the details, the lens's
+// lists, mark only, the landing list and the review state); only the issue list
+// drops an owed scroll on the user's own tab pick, and neither panel sets the
+// owed row itself. Each panel issues exactly one `useQuery(`, its state probe
+// (the Issues list's is the Jira detail read, the pull request list's the
+// merge-state probe), and neither keeps a local copy: no cancel beyond its
+// manual refresh's two, no scroll or layout effect of its own, and no
+// answered-after-the-arm check: that check and its cache lookup live in the
+// module's read gate, so neither panel names `getQueryCache(` or
+// `action.manual`. Each panel's `useOwedAlignScroll(` call names `selected:`
+// (read inside that call's own brackets). The module declares each of the five
+// names as an exported function. Each arming open in `SITES` (W5) calls its
+// list's arming action once and the plain select never, in any call form (bare,
+// a member call through the store, or an optional call `selectIssue?.(`),
+// counted inside its function alone, since a view's own deselect is a
+// legitimate `selectIssue(null)`: the issue view's four in-view opens of
+// another issue (`open` in `IssueSubIssues` and in `IssueRelationships`,
+// IssueRelations.tsx; `open` in `IssueLinksSection`, RemoteIssueViewParts.tsx;
+// `openRef`, RemoteIssueView.tsx), the issue that opens after a create or
+// promote (`openCreatedIssue`, CreateIssueDialog.tsx; CreateLocalIssueDialog;
+// `promoteForge`, PromoteLocalIssueDialog.tsx), the pull request that opens
+// after a local create or a promote (CreateLocalPrDialog; `promote`,
+// PromoteLocalPrDialog.tsx), and the Jira issue opened from outside the list
+// (CreateJiraIssueDialog; `promoteJira`, PromoteLocalIssueDialog.tsx;
+// BranchJiraBadge; `open`, JiraRefRow.tsx; JiraIssueSidebar's parent hop).
 // Behaviour is pinned in src/test/open-align-hook.test.tsx,
-// src/test/issue-list-open-align.test.tsx and
+// src/test/issue-list-open-align.test.tsx,
+// src/test/issue-list-jira-align.test.tsx and
 // src/test/pr-list-state-tabs.test.tsx; this file pins that both panels keep
 // going through the shared pieces.
 //
@@ -52,10 +61,10 @@
 // passes). The in-view open check cannot see an alias of the action
 // (`const go = selectIssueWithAlign`), the component's selector binding
 // rebound to another action (`const selectIssueWithAlign = useUiStore((s) =>
-// s.selectIssue)`, which sits outside the function it reads), a new arming
-// site outside the four functions, a call left in a string, or the action
-// reached by a computed member (`["selectIssue"](`) or through `.call(` or
-// `.apply(`.
+// s.selectIssue)`, which the per-function count does not resolve), a new
+// arming site outside the listed functions, a call left in a string, a
+// parenthesized member call (`(store.selectIssue)(`), or the action reached by
+// a computed member (`["selectIssue"](`) or through `.call(` or `.apply(`.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -76,11 +85,21 @@ const NAMES = [
 ];
 
 /** Per panel: how many `rereadAfterAlign(` calls it makes, whether the user's
- *  own tab pick drops the owed scroll, and how many `useQuery(` calls it
- *  makes. */
+ *  own tab pick drops the owed scroll, how many `useQuery(` calls it makes, and
+ *  the options factory each of those calls must name. */
 const PANELS = {
-  [ISSUES]: { reread: 2, drop: 1, useQuery: 0 },
-  [PULLS]: { reread: 4, drop: 0, useQuery: 1 },
+  [ISSUES]: {
+    reread: 4,
+    drop: 1,
+    useQuery: 1,
+    probe: "jiraIssueDetailOptions(",
+  },
+  [PULLS]: {
+    reread: 4,
+    drop: 0,
+    useQuery: 1,
+    probe: "glMrMergeStateAlignOptions(",
+  },
 };
 
 function read(rel) {
@@ -168,8 +187,8 @@ function checkNoCopy(panel, spec) {
   else
     for (const m of reads) {
       const args = balanced(code, m.index + m[0].length - 1);
-      if (args === null || !args.includes("glMrMergeStateAlignOptions("))
-        errors.push("a useQuery( call is not the merge-state probe");
+      if (args === null || !args.includes(spec.probe))
+        errors.push(`a useQuery( call is not the probe ${spec.probe}`);
     }
   const cancels = count(code, "cancelQueries(");
   if (cancels !== 2)
@@ -230,24 +249,48 @@ function functionBody(text, name) {
 const RELATIONS = "src/features/issues/IssueRelations.tsx";
 const PARTS = "src/features/issues/RemoteIssueViewParts.tsx";
 const VIEW = "src/features/issues/RemoteIssueView.tsx";
+const CREATE_ISSUE = "src/features/issues/CreateIssueDialog.tsx";
+const CREATE_LOCAL_ISSUE = "src/features/issues/CreateLocalIssueDialog.tsx";
+const PROMOTE_ISSUE = "src/features/issues/PromoteLocalIssueDialog.tsx";
+const CREATE_LOCAL_PR = "src/features/pulls/CreateLocalPrDialog.tsx";
+const PROMOTE_PR = "src/features/pulls/PromoteLocalPrDialog.tsx";
+const CREATE_JIRA = "src/features/issues/CreateJiraIssueDialog.tsx";
+const BRANCH_BADGE = "src/features/actions/BranchJiraBadge.tsx";
+const JIRA_REF_ROW = "src/features/issues/JiraRefRow.tsx";
+const JIRA_SIDEBAR = "src/features/issues/JiraIssueSidebar.tsx";
 
-/** W5: the issue view's in-view opens of another issue, each a function path
- *  (enclosing component, then the function) in its file. */
+/** The arming action and the plain select it replaces, per list. */
+const ISSUE_PAIR = { arm: "selectIssueWithAlign", plain: "selectIssue" };
+const PR_PAIR = { arm: "selectPrWithAlign", plain: "selectPr" };
+
+/** W5: the opens that arm the align, each a function path (enclosing
+ *  component, then the function) in its file, with its action pair. */
 const SITES = [
-  [RELATIONS, ["IssueSubIssues", "open"]],
-  [RELATIONS, ["IssueRelationships", "open"]],
-  [PARTS, ["IssueLinksSection", "open"]],
-  [VIEW, ["openRef"]],
+  [RELATIONS, ["IssueSubIssues", "open"], ISSUE_PAIR],
+  [RELATIONS, ["IssueRelationships", "open"], ISSUE_PAIR],
+  [PARTS, ["IssueLinksSection", "open"], ISSUE_PAIR],
+  [VIEW, ["openRef"], ISSUE_PAIR],
+  [CREATE_ISSUE, ["CreateIssueDialog", "openCreatedIssue"], ISSUE_PAIR],
+  [CREATE_LOCAL_ISSUE, ["CreateLocalIssueDialog"], ISSUE_PAIR],
+  [PROMOTE_ISSUE, ["PromoteLocalIssueDialog", "promoteForge"], ISSUE_PAIR],
+  [CREATE_LOCAL_PR, ["CreateLocalPrDialog"], PR_PAIR],
+  [PROMOTE_PR, ["PromoteLocalPrDialog", "promote"], PR_PAIR],
+  [CREATE_JIRA, ["CreateJiraIssueDialog"], ISSUE_PAIR],
+  [PROMOTE_ISSUE, ["PromoteLocalIssueDialog", "promoteJira"], ISSUE_PAIR],
+  [BRANCH_BADGE, ["BranchJiraBadge"], ISSUE_PAIR],
+  [JIRA_REF_ROW, ["JiraRefRow", "open"], ISSUE_PAIR],
+  [JIRA_SIDEBAR, ["JiraIssueSidebar"], ISSUE_PAIR],
 ];
 
-/** Calls of `selectIssue(` in any form: bare, a member call through the store
- *  (`useUiStore.getState().selectIssue(`) or an optional call
- *  (`selectIssue?.(`); `selectIssueWithAlign(` never matches. */
-const PLAIN_SELECT = /(?<![\w$])selectIssue\s*(?:\?\.\s*)?\(/g;
+/** Calls of the plain select in any form: bare, a member call through the
+ *  store (`useUiStore.getState().selectIssue(`) or an optional call
+ *  (`selectIssue?.(`); the arming action never matches. */
+const plainSelect = (plain) =>
+  new RegExp(`(?<![\\w$])${plain}\\s*(?:\\?\\.\\s*)?\\(`, "g");
 
 /** W5: the function at `path` is declared once in its scope and arms the align:
- *  one bare `selectIssueWithAlign(`, no `selectIssue(` call of any form. */
-function checkSite(text, path) {
+ *  one bare call of the pair's arming action, no plain select of any form. */
+function checkSite(text, path, { arm, plain }) {
   let scope = uncommented(text);
   for (const name of path) {
     const decls = scope.match(
@@ -261,11 +304,11 @@ function checkSite(text, path) {
   }
   const where = path.join(" > ");
   const errors = [];
-  const aligned = callsOf(scope, "selectIssueWithAlign");
-  if (aligned !== 1)
-    errors.push(`${where} calls selectIssueWithAlign( ${aligned} times`);
-  const plain = scope.match(PLAIN_SELECT)?.length ?? 0;
-  if (plain !== 0) errors.push(`${where} calls selectIssue( ${plain} times`);
+  const aligned = callsOf(scope, arm);
+  if (aligned !== 1) errors.push(`${where} calls ${arm}( ${aligned} times`);
+  const plainCalls = scope.match(plainSelect(plain))?.length ?? 0;
+  if (plainCalls !== 0)
+    errors.push(`${where} calls ${plain}( ${plainCalls} times`);
   return errors;
 }
 
@@ -375,11 +418,7 @@ for (const [rel, spec] of Object.entries(PANELS)) {
     if (spec.useQuery === 1)
       assert.notDeepEqual(
         checkNoCopy(
-          mutate(
-            panel,
-            "glMrMergeStateAlignOptions(",
-            "glMrMergeStateOptions(",
-          ),
+          mutate(panel, spec.probe, spec.probe.replace(/\($/, "Copy(")),
           spec,
         ),
         [],
@@ -429,56 +468,55 @@ function renameSite(text, path) {
 
 const siteTexts = new Map(SITES.map(([rel]) => [rel, read(rel)]));
 
-for (const [rel, path] of SITES) {
+for (const [rel, path, pair] of SITES) {
   const text = siteTexts.get(rel);
   const where = `${rel} ${path.join(" > ")}`;
+  const { arm, plain } = pair;
 
   test(`W5: ${where} arms the align`, () => {
-    assert.deepEqual(checkSite(text, path), []);
+    assert.deepEqual(checkSite(text, path, pair), []);
     const swapped = mutateSite(text, path, (b) =>
-      b.replace("selectIssueWithAlign(", "selectIssue("),
+      b.replace(`${arm}(`, `${plain}(`),
     );
     assert.deepEqual(
-      checkSite(swapped, path),
+      checkSite(swapped, path, pair),
       [
-        `${path.join(" > ")} calls selectIssueWithAlign( 0 times`,
-        `${path.join(" > ")} calls selectIssue( 1 times`,
+        `${path.join(" > ")} calls ${arm}( 0 times`,
+        `${path.join(" > ")} calls ${plain}( 1 times`,
       ],
       "the open selects without the align",
     );
-    for (const call of ["selectIssue(x)", "selectIssue?.(x)"]) {
+    for (const call of [`${plain}(x)`, `${plain}?.(x)`]) {
       const member = mutateSite(
         text,
         path,
         (b) => `${b.slice(0, -1)}useUiStore.getState().${call};\n}`,
       );
       assert.deepEqual(
-        checkSite(member, path),
-        [`${path.join(" > ")} calls selectIssue( 1 times`],
+        checkSite(member, path, pair),
+        [`${path.join(" > ")} calls ${plain}( 1 times`],
         `a store-qualified ${call} call`,
       );
     }
+    // Comments the call out wherever it sits, mid-line after an `if` included.
     const commented = mutateSite(text, path, (b) =>
-      b.replace(
-        /\n(\s*)selectIssueWithAlign\(/,
-        "\n$1// selectIssueWithAlign(",
-      ),
+      b.replace(new RegExp(`(?<![\\w$.])${arm}\\(`), `// ${arm}(`),
     );
     assert.notDeepEqual(
-      checkSite(commented, path),
+      checkSite(commented, path, pair),
       [],
       "the call left only in a comment",
     );
     for (let k = 1; k <= path.length; k++)
       assert.notDeepEqual(
-        checkSite(renameSite(text, path.slice(0, k)), path),
+        checkSite(renameSite(text, path.slice(0, k)), path, pair),
         [],
         `${path[k - 1]} renamed`,
       );
     const CUT = "@@CUT@@";
     const cut = mutateSite(text, path, (b) => `${b.slice(0, -1)}${CUT}`);
     assert.notDeepEqual(
-      checkSite(cut.slice(0, cut.indexOf(CUT)), path),
+      checkSite(cut.slice(0, cut.indexOf(CUT)), path, pair),
       [],
       "the body never closes",
     );
@@ -518,6 +556,7 @@ test("the checks fail closed on a shape they can't find", () => {
   assert.notDeepEqual(checkImport(""), []);
   assert.notDeepEqual(checkModule(""), []);
   assert.notDeepEqual(checkOwedSelected(""), []);
-  for (const [, path] of SITES) assert.notDeepEqual(checkSite("", path), []);
+  for (const [, path, pair] of SITES)
+    assert.notDeepEqual(checkSite("", path, pair), []);
   assert.throws(() => read("src/features/issues/__no_such_file__.tsx"));
 });

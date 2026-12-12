@@ -616,17 +616,19 @@ export interface UiState {
   pendingReviewId: string | null;
   /** One-shot: the Pulls list should align its state tab with the opened PR's
    *  ACTUAL state once that state is known. Raised only by `openPr` and
-   *  `selectPrWithAlign`, the opens from outside the list, since the event behind
-   *  one (a review posted on a PR that merged later) can't name the state. A
-   *  restored place and a Back/Forward step leave it down: the tab is the user's.
+   *  `selectPrWithAlign`: the opens from outside the list and the PR a local
+   *  create or a promote opens, since neither the event behind an open nor the
+   *  tab on screen names that PR's state. A restored place and a Back/Forward
+   *  step leave it down: the tab is the user's.
    *  Consumed by the panel once the state lands (`settlePrAlign`); a list
    *  reselection clears it, so it can only ever align the PR it opened. */
   pendingPrAlign: boolean;
   /** One-shot: the Issues list should align its state tab with the opened issue's
    *  ACTUAL state once that state is known. Raised only by `openIssue` and
-   *  `selectIssueWithAlign`, the opens from outside the list. A restored place and a
-   *  Back/Forward step leave it down: the tab is the user's. Consumed by the panel
-   *  through `settleIssueAlign`; a list reselection clears it. */
+   *  `selectIssueWithAlign`: the opens from outside the list and the issue a create
+   *  or promote opens. A restored place and a Back/Forward step leave it down: the
+   *  tab is the user's. Consumed by the panel through `settleIssueAlign`; a list
+   *  reselection clears it. */
   pendingIssueAlign: boolean;
   /** One-shot: the commit hash an explicit commit open (`openCommit`: Blame, or
    *  History's own off-branch Open commit) asks the commit list to scroll to, even on
@@ -946,15 +948,15 @@ export interface UiState {
    *  align) in one set: the prune a lens flip runs, never a user's pick, so it
    *  never advances {@link UiState.interactionEpoch}. */
   clearRemoteSelections: () => void;
-  /** `selectPr` that also arms `pendingPrAlign`, for a pick made off the list: the
-   *  list's state tab can't contain every PR a view or body links to, so
-   *  the panel resolves the chosen PR's real state and aligns the tab to it. */
+  /** `selectPr` that also arms `pendingPrAlign`, for a pick made off the list or
+   *  the PR a local create or a promote opens: the list's state tab can't contain
+   *  every such PR, so the panel resolves its real state and aligns the tab. */
   selectPrWithAlign: (pr: SelectedPr) => void;
   setPendingPrSection: (section: PrSection | null) => void;
   setPendingReviewId: (reviewId: string | null) => void;
   selectIssue: (issue: SelectedIssue | null) => void;
-  /** `selectIssue` that also arms `pendingIssueAlign`, for a pick made off the list,
-   *  as `selectPrWithAlign`. */
+  /** `selectIssue` that also arms `pendingIssueAlign`, for a pick made off the list
+   *  or the issue a create or promote opens, as `selectPrWithAlign`. */
   selectIssueWithAlign: (issue: SelectedIssue) => void;
   selectDiscussion: (discussion: { number: number } | null) => void;
   setPendingIssueDraft: (
