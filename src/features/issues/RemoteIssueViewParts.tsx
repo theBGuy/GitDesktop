@@ -911,7 +911,7 @@ function IssueLinksSection({
   const links = useGlIssueLinks(repoPath, number);
   const linkIssue = useLinkIssue(repoPath);
   const unlinkIssue = useUnlinkIssue(repoPath);
-  const selectIssue = useUiStore((s) => s.selectIssue);
+  const selectIssueWithAlign = useUiStore((s) => s.selectIssueWithAlign);
   const markLinkHop = useUiStore((s) => s.markLinkHop);
   const [adding, setAdding] = useState(false);
   // From the cache, so a link still pending survives this section's remount.
@@ -937,7 +937,7 @@ function IssueLinksSection({
 
   function open(n: number) {
     markLinkHop();
-    selectIssue({ kind: "remote", id: String(n) });
+    selectIssueWithAlign({ kind: "remote", id: String(n) });
   }
 
   async function link(target: number) {

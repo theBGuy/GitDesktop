@@ -153,4 +153,35 @@ describe("automation review over an API provider", () => {
     expect(toast.error).not.toHaveBeenCalled();
     expect(add).toHaveBeenCalledTimes(1);
   });
+
+  it("blurs the toast's View before it opens the result", async () => {
+    streamOf([
+      ...text("Looks good."),
+      { type: "finish", finishReason: "stop" },
+    ]);
+    await settle();
+    // `add` is typed without parameters; the runner hands it the result.
+    const calls = add.mock.calls as unknown as [{ id: string }][];
+    const stored = calls[0]?.[0];
+    const options = vi.mocked(toast.success).mock.calls[0]?.[1];
+    const action = options?.action as
+      | { label: string; onClick: (event: unknown) => void }
+      | undefined;
+    if (!stored || !action) throw new Error("no delivered result or action");
+    expect(action.label).toBe("View");
+
+    // sonner refocuses the pre-toast element when focus leaves the toast, so
+    // the blur has to land before the viewer opens.
+    const order: string[] = [];
+    const stop = useAutomationResults.subscribe((s, prev) => {
+      if (s.openId !== prev.openId) order.push(`open:${s.openId}`);
+    });
+    try {
+      action.onClick({ currentTarget: { blur: () => order.push("blur") } });
+    } finally {
+      stop();
+      useAutomationResults.setState({ openId: null });
+    }
+    expect(order).toEqual(["blur", `open:${stored.id}`]);
+  });
 });

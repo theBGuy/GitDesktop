@@ -8,6 +8,15 @@ import {
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
+import {
+  ignoreHeldEnter,
+  NEW_FORM_SWAP_KEY,
+  rowFormSwapKey,
+  type SwapFocusRef,
+  useConfirmSwapFocus,
+} from "@/components/confirm-swap-focus";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -16,9 +25,14 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import {
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { DegradedListNotice } from "@/features/conversations/ConversationListPanel";
 import { DeleteCommentDialog } from "@/features/conversations/DeleteCommentDialog";
 import { sectionReadNotice } from "@/features/conversations/remote-section-state";
+import { useCloseSettled } from "@/features/repository/publish-confirm";
 import {
   prTasksKey,
   useCreatePrTask,
@@ -30,11 +44,19 @@ import {
 import type { PrTask } from "@/lib/git/types";
 import { hasChordModifier } from "@/lib/hotkeys/binding";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
-import { pendingWriteReason } from "@/lib/offline-writes";
+import {
+  ACT_PENDING_REASON,
+  pendingItemReason,
+  pendingWriteReason,
+} from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
 import { toastError } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
+
+/** The edit prompt's body while it is certainly true: no save of the open edit
+ *  has failed (a failed save may still have landed). */
+const TASK_KEEPS_TEXT = "The task keeps its current text.";
 
 /** Count of unresolved tasks — shared by the section and the header chip. */
 function unresolved(tasks: PrTask[]): number {
@@ -66,6 +88,8 @@ function viewComment(commentId: string, url: string) {
 function TaskRow({
   task,
   editable,
+  editHeld,
+  swapFocusRef,
   onToggle,
   onStartEdit,
   onDelete,
@@ -73,17 +97,27 @@ function TaskRow({
 }: {
   task: PrTask;
   editable: boolean;
+  /** Why "Edit…" is held (another edit is saving), carried in its label; null
+   *  while it is free. */
+  editHeld: string | null;
+  /** The swap this row shares with its own edit row, so focus lands here when
+   *  that editor closes holding it. */
+  swapFocusRef: SwapFocusRef;
   onToggle: () => void;
-  onStartEdit: () => void;
+  /** Gets the menu's close wait, for a prompt that must ask after it. */
+  onStartEdit: (waitClosed: () => Promise<void>) => void;
   onDelete: () => void;
   onFocus: () => void;
 }) {
   const resolved = task.state === "RESOLVED";
   const CheckIcon = resolved ? CheckSquareIcon : SquareIcon;
   const label = `${task.text} — ${resolved ? "resolved" : "unresolved"}`;
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuClose = useCloseSettled(menuOpen);
 
   return (
     <div
+      ref={swapFocusRef}
       data-row={task.id}
       // A checkbox row that also hosts its own action buttons (view-comment,
       // kebab) can't be a native <input>; role="checkbox" + aria-checked is the
@@ -101,6 +135,9 @@ function TaskRow({
         if (e.target !== e.currentTarget) return;
         if (hasChordModifier(e)) return;
         if (!editable) return;
+        // A held Enter is the one that closed this task's editor and landed
+        // focus here; it must not also toggle the task.
+        if (e.key === "Enter" && e.repeat) return;
         if (e.key === " " || e.key === "Enter") {
           e.preventDefault();
           onToggle();
@@ -142,7 +179,11 @@ function TaskRow({
         </Button>
       )}
       {editable && (
-        <DropdownMenu>
+        <DropdownMenu
+          open={menuOpen}
+          onOpenChange={setMenuOpen}
+          onOpenChangeComplete={menuClose.onOpenChangeComplete}
+        >
           <DropdownMenuTrigger
             render={
               <Button
@@ -162,12 +203,15 @@ function TaskRow({
                 fire the resolve toggle. stopPropagation keeps Edit/Delete from
                 toggling the task. */}
             <DropdownMenuItem
+              className={MENU_HELD_ROW_CLASS}
+              disabled={editHeld !== null}
               onClick={(e) => {
                 e.stopPropagation();
-                onStartEdit();
+                if (editHeld !== null) return;
+                onStartEdit(menuClose.waitClosed);
               }}
             >
-              Edit…
+              Edit…{editHeld !== null && ` (${editHeld})`}
             </DropdownMenuItem>
             <DropdownMenuItem
               onClick={(e) => {
@@ -187,13 +231,17 @@ function TaskRow({
 /** Inline single-line editor (add + edit share it): Enter submits, Escape
  *  cancels, whitespace-only disables the submit. Fully controlled — the parent
  *  owns `value`, so clearing after a create is a plain `setValue("")` (never a
- *  remount-toggle, which React 19 batches into a no-op). */
+ *  remount-toggle, which React 19 batches into a no-op). While its own send
+ *  runs (`pending`) the field is read-only and Cancel and Escape hold; the
+ *  parent decides what the settle does with the row. */
 function TaskInput({
   value,
   onChange,
   placeholder,
   submitLabel,
   pending,
+  pendingReason,
+  swapFocusRef,
   onSubmit,
   onCancel,
 }: {
@@ -202,39 +250,66 @@ function TaskInput({
   placeholder: string;
   submitLabel: string;
   pending: boolean;
+  /** Why Cancel holds while `pending`. */
+  pendingReason: string;
+  /** The swap this row shares with the control that opened it. */
+  swapFocusRef: SwapFocusRef;
   onSubmit: (text: string) => void;
   onCancel: () => void;
 }) {
   const canSubmit = value.trim().length > 0 && !pending;
+  const inputRef = useRef<HTMLInputElement>(null);
 
   return (
-    <div className="flex items-center gap-1.5">
+    <div ref={swapFocusRef} className="flex items-center gap-1.5">
       <Input
+        ref={inputRef}
         autoFocus
         value={value}
         placeholder={placeholder}
+        readOnly={pending}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();
-            if (canSubmit) onSubmit(value.trim());
+            // A held Enter's repeats (one from Add or Save lands here) never
+            // send: after a failed send they would send again.
+            if (!e.repeat && canSubmit) onSubmit(value.trim());
           } else if (e.key === "Escape") {
             e.preventDefault();
+            e.stopPropagation();
+            // A held key's repeat, or a press during the send, closes nothing.
+            if (e.repeat || pending) return;
             onCancel();
           }
         }}
         className="min-w-0 flex-1"
       />
-      <Button
+      {/* Held focusable with its reason through the send; native-disabled only
+          for empty text. A press hands focus to the field first: a successful
+          add clears the text, which disables this button, and the field is
+          where the next task is typed. */}
+      <DisabledReasonButton
         size="xs"
         disabled={!canSubmit}
-        onClick={() => canSubmit && onSubmit(value.trim())}
+        reason={pending ? pendingReason : null}
+        onClick={() => {
+          if (!canSubmit) return;
+          inputRef.current?.focus();
+          onSubmit(value.trim());
+        }}
       >
         {submitLabel}
-      </Button>
-      <Button variant="ghost" size="xs" onClick={onCancel}>
+      </DisabledReasonButton>
+      <DisabledReasonButton
+        variant="ghost"
+        size="xs"
+        disabled={pending}
+        reason={pendingReason}
+        onClick={onCancel}
+      >
         Cancel
-      </Button>
+      </DisabledReasonButton>
     </div>
   );
 }
@@ -273,27 +348,119 @@ export function PrTasksSection({
   // The edit-input's text, seeded when a row's Edit is opened (see startEdit).
   const [editText, setEditText] = useState("");
   // The open edit's session: minted by startEdit, dropped by every close. Cancel
-  // stays live during a save, so a settle closes only the edit it was saved from.
+  // holds during a save; the session still keeps a settle (or a menu wait)
+  // from acting on a newer edit.
   const editSessionRef = useRef<object | null>(null);
+  // Set once a save of the open edit failed: its outcome is unknown, so the
+  // discard prompt no longer says the task keeps its text. A new edit clears it.
+  const [editSaveFailed, setEditSaveFailed] = useState(false);
+  // Each send holds its row from the press: the observers' `isPending` lands a
+  // notification later. Compare-and-clear tokens, scoped to their PR and task.
+  const [addSendFor, setAddSendFor] = useState<{ pr: string } | null>(null);
+  const [editSendFor, setEditSendFor] = useState<{
+    pr: string;
+    taskId: string;
+  } | null>(null);
+  const editSendForRef = useLatestRef(editSendFor);
+  // The action a guarded edit close runs after it closes (another row's Edit);
+  // consumed only by the edit guard's close.
+  const afterEditClose = useRef<(() => void) | null>(null);
+  const editBaseline = useTextBaseline<"text">();
+  const swapFocus = useConfirmSwapFocus();
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   // The row the arrow-key nav walks from — updated as focus moves between rows.
   const [focusedId, setFocusedId] = useState<string | null>(null);
 
-  // Reset all PR-scoped UI state when the PR changes. Without this, switching
-  // PRs with the add/edit input open would leave it open and pre-filled, so
-  // submitting would create/edit a task on the NEW PR using the prior PR's text.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset intentionally keyed on `number` only.
+  // Reset all PR-scoped UI state when the PR changes, or an open add/edit row
+  // would submit the prior PR's text to the new one. Only on a real change: an
+  // `<Activity>` re-show replays this setup and must keep the user's draft.
+  const resetFor = useRef(number);
   useEffect(() => {
+    if (resetFor.current === number) return;
+    resetFor.current = number;
     setAdding(false);
     setAddText("");
     setEditingId(null);
     editSessionRef.current = null;
+    afterEditClose.current = null;
     setEditText("");
+    setEditSaveFailed(false);
+    setAddSendFor(null);
+    setEditSendFor(null);
     setDeletingId(null);
     setFocusedId(null);
   }, [number]);
+  // A pull request that stops being open (merged or declined, seen or hidden)
+  // closes both editors with their text and the delete confirm, with no prompt,
+  // so nothing on the read-only list can send; all stay closed if it turns
+  // editable again. Render-time, so a hidden tab's re-show paints none of them.
+  const [wasEditable, setWasEditable] = useState(editable);
+  if (editable !== wasEditable) {
+    setWasEditable(editable);
+    if (!editable) {
+      setAdding(false);
+      setAddText("");
+      setEditingId(null);
+      setEditText("");
+      setDeletingId(null);
+    }
+  }
   const prKey = `${repoPath}#${number}`;
   const prKeyRef = useLatestRef(prKey);
+  const editableRef = useLatestRef(editable);
+
+  function startEdit(task: PrTask) {
+    editSessionRef.current = {};
+    // The seed, never the live text a refetch can change.
+    editBaseline.mark({ text: task.text });
+    setEditSaveFailed(false);
+    setEditText(task.text);
+    setEditingId(task.id);
+  }
+
+  function closeEdit() {
+    editSessionRef.current = null;
+    afterEditClose.current = null;
+    setEditingId(null);
+  }
+
+  const addSending = createTask.isPending || addSendFor?.pr === prKey;
+  const editSending =
+    editTask.isPending ||
+    (editSendFor !== null &&
+      editSendFor.pr === prKey &&
+      editSendFor.taskId === editingId);
+  // An editor whose task left the list renders nothing, so it never asks.
+  const editShowing =
+    editingId !== null &&
+    (tasksQuery.data ?? []).some((t) => t.id === editingId);
+  const addGuard = useDiscardGuard({
+    open: adding,
+    isDirty: () => addText.trim() !== "",
+    prompt: { kind: "draft" },
+    onOpenChange: (next) => {
+      if (!next) setAdding(false);
+    },
+  });
+  const editGuard = useDiscardGuard({
+    open: editShowing,
+    isDirty: () => editBaseline.changed({ text: editText }),
+    prompt: { kind: "changes", body: editSaveFailed ? "" : TASK_KEEPS_TEXT },
+    onOpenChange: (next) => {
+      if (next) return;
+      // Read before closeEdit clears it.
+      const then = afterEditClose.current;
+      closeEdit();
+      then?.();
+    },
+  });
 
   const onError = (e: unknown) => toastError(e);
   const tasks = tasksQuery.data;
@@ -372,6 +539,8 @@ export function PrTasksSection({
   async function submitAdd(text: string) {
     const startedFor = prKey;
     const submittedText = addText;
+    const mine = { pr: prKey };
+    setAddSendFor(mine);
     try {
       await createTask.mutateAsync({ number, text });
       // Clear the controlled field but keep the row open for rapid entry.
@@ -379,28 +548,59 @@ export function PrTasksSection({
         setAddText((cur) => (cur === submittedText ? "" : cur));
     } catch (e) {
       onError(e);
+    } finally {
+      setAddSendFor((cur) => (cur === mine ? null : cur));
     }
-  }
-
-  function startEdit(task: PrTask) {
-    editSessionRef.current = {};
-    setEditText(task.text);
-    setEditingId(task.id);
-  }
-
-  function closeEdit() {
-    editSessionRef.current = null;
-    setEditingId(null);
   }
 
   async function submitEdit(taskId: string, text: string) {
     const session = editSessionRef.current;
+    const mine = { pr: prKey, taskId };
+    setEditSendFor(mine);
     try {
       await editTask.mutateAsync({ number, taskId, text });
       if (editSessionRef.current === session) closeEdit();
     } catch (e) {
+      if (editSessionRef.current === session) setEditSaveFailed(true);
       onError(e);
+    } finally {
+      setEditSendFor((cur) => (cur === mine ? null : cur));
     }
+  }
+
+  function requestEditClose(then: (() => void) | null) {
+    afterEditClose.current = then;
+    editGuard.requestClose();
+  }
+
+  // "Edit…" over a dirty editor asks only once its menu has closed (the menu's
+  // focus return would take the prompt's focus), and the press then counts only
+  // for the pull request and edit it was made over, while no save runs. After
+  // Discard it opens only while "Edit…" would still be offered.
+  function requestStartEdit(task: PrTask, waitClosed: () => Promise<void>) {
+    if (editSending) return;
+    if (!editShowing || !editBaseline.changed({ text: editText })) {
+      startEdit(task);
+      return;
+    }
+    const at = prKey;
+    const session = editSessionRef.current;
+    void waitClosed().then(() => {
+      if (
+        !mountedRef.current ||
+        prKeyRef.current !== at ||
+        editSessionRef.current !== session ||
+        editSendForRef.current !== null
+      )
+        return;
+      requestEditClose(() => {
+        if (!editableRef.current || editSendForRef.current !== null) return;
+        const fresh = queryClient
+          .getQueryData<PrTask[]>(prTasksKey(repoPath, number))
+          ?.find((t) => t.id === task.id);
+        if (fresh) startEdit(fresh);
+      });
+    });
   }
 
   async function confirmDelete(taskId: string) {
@@ -438,9 +638,11 @@ export function PrTasksSection({
             no Add: its notice already says why the section is empty. */}
         {editable && !adding && tasks !== undefined && (
           <Button
+            ref={swapFocus(NEW_FORM_SWAP_KEY)}
             variant="ghost"
             size="xs"
             aria-label="Add a task"
+            onKeyDown={ignoreHeldEnter}
             onClick={openAdd}
           >
             <PlusIcon data-icon="inline-start" />
@@ -477,17 +679,28 @@ export function PrTasksSection({
                 onChange={setEditText}
                 placeholder="Task text…"
                 submitLabel="Save"
-                pending={editTask.isPending}
+                pending={editSending}
+                pendingReason={pendingWriteReason(
+                  editTask.isPaused,
+                  ACT_PENDING_REASON,
+                )}
+                swapFocusRef={swapFocus(rowFormSwapKey("edit", task.id))}
                 onSubmit={(text) => void submitEdit(task.id, text)}
-                onCancel={closeEdit}
+                onCancel={() => requestEditClose(null)}
               />
             ) : (
               <TaskRow
                 key={task.id}
                 task={task}
                 editable={editable}
+                editHeld={
+                  editSending
+                    ? pendingItemReason(editTask.isPaused, "saving…")
+                    : null
+                }
+                swapFocusRef={swapFocus(rowFormSwapKey("edit", task.id))}
                 onToggle={() => void toggle(task)}
-                onStartEdit={() => startEdit(task)}
+                onStartEdit={(waitClosed) => requestStartEdit(task, waitClosed)}
                 onDelete={() => setDeletingId(task.id)}
                 onFocus={() => setFocusedId(task.id)}
               />
@@ -508,9 +721,14 @@ export function PrTasksSection({
               onChange={setAddText}
               placeholder="Add a task…"
               submitLabel="Add"
-              pending={createTask.isPending}
+              pending={addSending}
+              pendingReason={pendingWriteReason(
+                createTask.isPaused,
+                ACT_PENDING_REASON,
+              )}
+              swapFocusRef={swapFocus(NEW_FORM_SWAP_KEY)}
               onSubmit={(text) => void submitAdd(text)}
-              onCancel={() => setAdding(false)}
+              onCancel={addGuard.requestClose}
             />
           )}
         </div>

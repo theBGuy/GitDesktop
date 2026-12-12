@@ -135,13 +135,24 @@ function expectExpanded(expanded: boolean) {
     // The root and field keep `min-height: auto`: no fixed or zero floor.
     expect(root).toHaveClass("flex-1");
     expect(field).toHaveClass("flex-1");
+    // Expanded, every body child may flex and the field keeps its own box.
+    expect(body).not.toHaveClass("[&>*]:shrink-0");
+    expect(root).not.toHaveClass("contents");
+    expect(field).not.toHaveClass("contents");
+    expect(field?.querySelector("label")).not.toHaveClass("shrink-0");
   } else {
     expect(dialog).toHaveClass("sm:max-w-2xl", "max-h-[85vh]");
     expect(dialog).not.toHaveClass("h-[90vh]");
     expect(dialog).not.toHaveClass(EXPANDED_WIDTH);
-    expect(body).not.toHaveClass("flex");
-    expect(body).not.toHaveClass("flex-col");
-    expect(desc()).toHaveClass(LONG_FORM_CAP, "resize-y");
+    // Collapsed, the body is a flex column whose own children never shrink,
+    // and the field renders no box, so the description is the one item that
+    // gives up height.
+    expect(body).toHaveClass("flex", "flex-col", "[&>*]:shrink-0");
+    expect(root).toHaveClass("contents");
+    expect(field).toHaveClass("contents", "[&+*]:mt-4");
+    expect(field?.parentElement).toBe(body);
+    expect(field?.querySelector("label")).toHaveClass("shrink-0");
+    expect(desc()).toHaveClass(LONG_FORM_CAP, "resize-y", "min-h-24", "shrink");
     expect(desc()).not.toHaveClass("flex-[1_1_0px]");
   }
   for (const el of [root, field])

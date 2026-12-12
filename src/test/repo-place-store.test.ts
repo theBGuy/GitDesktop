@@ -274,6 +274,7 @@ const TRANSIENT_KEYS = [
   "pendingPrSection",
   "pendingReviewId",
   "pendingPrAlign",
+  "pendingIssueAlign",
   "pendingIssueDraft",
   "pendingCreate",
   "repoSettingsRequest",
@@ -289,8 +290,8 @@ const TRANSIENT_KEYS = [
 ] as const;
 
 describe("AC2: the reset is closed and classed", () => {
-  it("an untabbed open resets exactly the 32 fields beside the landing's own", () => {
-    expect(PLACE_KEYS.length + TRANSIENT_KEYS.length).toBe(32);
+  it("an untabbed open resets exactly the 33 fields beside the landing's own", () => {
+    expect(PLACE_KEYS.length + TRANSIENT_KEYS.length).toBe(33);
     expect(
       PLACE_KEYS.filter((k) =>
         (TRANSIENT_KEYS as readonly string[]).includes(k),
@@ -702,6 +703,34 @@ describe("list filters are kept per tab", () => {
     expect(st().listFilters).toBe(live);
   });
 
+  it("a return to an issue leaves the align down and the state tab as left", () => {
+    buildPlace();
+    useUiStore.setState({ pendingIssueAlign: true });
+    enter(U);
+    enter(A);
+    expect(st().selectedIssue).toEqual(issue(5));
+    expect(st().pendingIssueAlign).toBe(false);
+    expect(st().listFilters.issueState).toBe("closed");
+  });
+
+  it("an issue open from outside the list arms over the tab's own filters", () => {
+    buildPlace();
+    enter(B);
+    st().openIssue({ repoPath: A, repoName: "alpha", number: 99 });
+    expect(st().selectedIssue).toEqual(issue(99));
+    expect(st().listFilters).toEqual(LISTS);
+    expect(st().pendingIssueAlign).toBe(true);
+    const live = st().listFilters;
+    st().selectIssue(issue(1));
+    expect(st().pendingIssueAlign).toBe(false);
+    st().openIssue({ repoPath: A, repoName: "alpha", number: 100 });
+    expect(st().pendingIssueAlign).toBe(true);
+    st().selectIssue(issue(1));
+    st().selectIssueWithAlign(issue(2));
+    expect(st().pendingIssueAlign).toBe(true);
+    expect(st().listFilters).toBe(live);
+  });
+
   it("a same-repository lens crossing keeps the live list filters", () => {
     lensOf = { [A]: "origin" };
     buildPlace();
@@ -742,6 +771,7 @@ describe("AC3b: openRepo on the open tabbed repository", () => {
     pendingPrSection: "files",
     pendingReviewId: "r1",
     pendingPrAlign: true,
+    pendingIssueAlign: true,
     localPrCreate: { head: "x" },
     commitDialogOpen: true,
     pendingIssueDraft: { title: "t" },
@@ -755,6 +785,7 @@ describe("AC3b: openRepo on the open tabbed repository", () => {
     "pendingPrSection",
     "pendingReviewId",
     "pendingPrAlign",
+    "pendingIssueAlign",
     "commitTitle",
     "commitBody",
     "commitCoAuthors",
@@ -1030,6 +1061,7 @@ describe("AC5: a target wins and the place stays beneath it", () => {
     expect(withTabs.boardReturn).toEqual(today.boardReturn);
     // Only an open of a pull request arms; the place's own one comes back unarmed.
     expect(withTabs.pendingPrAlign).toBe(site === "openPr");
+    expect(withTabs.pendingIssueAlign).toBe(site === "openIssue");
     resetAll();
     script();
     expect(takeRepoPlace("alpha")).toBeNull();
@@ -1053,6 +1085,7 @@ describe("AC5: a target wins and the place stays beneath it", () => {
     expect(withTabs.repoTab).toEqual(today.repoTab);
     expect(withTabs.navHistory).toEqual(today.navHistory);
     expect(withTabs.pendingPrAlign).toBe(false);
+    expect(withTabs.pendingIssueAlign).toBe(false);
   });
 
   it("an openRepoView naming no tab lands on the place's sidebar tab", () => {

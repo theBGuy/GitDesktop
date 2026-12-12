@@ -524,7 +524,12 @@ describe("under an open dialog", () => {
   it("does nothing and is consumed; the same press runs with the dialog closed", async () => {
     const user = userEvent.setup();
     const view = render(<Harness dialog />);
-    const close = await screen.findByRole("button", { name: "Close" });
+    const dialog = await screen.findByRole("dialog");
+    // The dialog takes focus a frame after it opens; move focus once it has.
+    await waitFor(() =>
+      expect(dialog.contains(document.activeElement)).toBe(true),
+    );
+    const close = screen.getByRole("button", { name: "Close" });
     act(() => close.focus());
     await user.keyboard(NEXT);
     await user.keyboard(PREVIOUS);

@@ -175,6 +175,48 @@ md.use({ extensions: [forgeRefExtension] });
 const CARD_POPUP_SELECTOR =
   '[data-slot="hover-card-content"],[data-slot="hover-card-portal"]';
 
+/** Any popup Base UI gives a dialog role (Dialog, AlertDialog, Popover, raw
+ *  ones included), whose focus management can focus a body's anchor by script.
+ *  Found from the body root, since body HTML keeps `role` and can fake one. */
+const FOCUS_HOST_SELECTOR = '[role="dialog"],[role="alertdialog"]';
+
+/** Base UI's focus-guard spans: a focus arriving from one follows the user's
+ *  move onto the guard (a Tab wrap, or a Tab or VoiceOver's cursor into a
+ *  non-modal popover), never the popup's opening focus. */
+const FOCUS_GUARD_ATTR = "data-base-ui-focus-guard";
+
+/** A popover trigger's focus guard moves focus on from its own focus: Base UI
+ *  1.9.0 flushSyncs the close, unmounting the guard, then focuses the next
+ *  tabbable synchronously (utils/popups/useTriggerFocusGuards.mjs:21-29), so it
+ *  lands with no relatedTarget. A focus nested in that dispatch (a Tab or a
+ *  VoiceOver cursor on it) counts; the record is dropped a task later. */
+let guardFocus: FocusEvent | null = null;
+
+function onGuardFocusin(e: FocusEvent) {
+  const { target } = e;
+  if (!(target instanceof Element) || !target.hasAttribute(FOCUS_GUARD_ATTR))
+    return;
+  guardFocus = e;
+  setTimeout(() => {
+    if (guardFocus === e) guardFocus = null;
+  }, 0);
+}
+
+if (typeof document !== "undefined") {
+  document.addEventListener("focusin", onGuardFocusin, true);
+}
+
+// A dev re-execution of this module would otherwise stack a second listener.
+import.meta.hot?.dispose(() => {
+  document.removeEventListener("focusin", onGuardFocusin, true);
+  guardFocus = null;
+});
+
+/** Whether a focus is landing inside a focus guard's own focus dispatch. */
+function inGuardTransfer() {
+  return guardFocus !== null && guardFocus.eventPhase !== Event.NONE;
+}
+
 /** The schemes a rendered link opens directly in the system browser.
  *  Case-insensitive because schemes are: marked emits `HTTPS://…` verbatim and
  *  DOMPurify's own allowlist keeps it, so a case-sensitive test would drop the
@@ -1567,11 +1609,23 @@ export function Markdown({
     const anchor = (e.target as HTMLElement).closest("a");
     const target = anchor && anyTarget(anchor);
     if (!anchor || !target) return;
-    // Keyboard arrival only. Landing on a reference by Tab is already the
-    // deliberate ask the hover delay waits for, but a click focuses the anchor
-    // too — and popping a card under the pointer there reads as a misfire,
-    // worst on `@user`, where the browser takes over and the view never changes.
+    // A Tab arrival is already the deliberate ask the hover delay waits for;
+    // `:focus-visible` drops a click's focus, a misfire under the pointer, but
+    // a script focus under keyboard modality still matches it.
     if (!anchor.matches(":focus-visible")) return;
+    // Inside a popup, only a move from within it or through a Base UI focus
+    // guard (from one, or during one's own focus) opens the card. Any other
+    // entry from outside (null relatedTarget too) is treated as the popup's
+    // opening focus or a focus return, a screen reader's cursor entering from
+    // outside included; hover still opens the card.
+    const host = (e.currentTarget as Element).closest(FOCUS_HOST_SELECTOR);
+    if (host && !inGuardTransfer()) {
+      const from = e.relatedTarget;
+      const moved =
+        from instanceof Element &&
+        (host.contains(from) || from.hasAttribute(FOCUS_GUARD_ATTR));
+      if (!moved) return;
+    }
     // A frame late, so the rect is measured after the browser has scrolled this
     // anchor into view — Tab fires focus first and scrolls during the update
     // that follows, and scroll steps run before animation-frame callbacks.
@@ -1689,10 +1743,10 @@ export function Markdown({
     const { number } = target;
     // Fire-time reads of stable store actions: subscribing would put a listener
     // per action on every rendered body, most of which never carry a reference.
-    // A PR opens through selectPrWithAlign: the list's state tab can't contain
-    // every PR a body links to, so the panel resolves the real state and aligns.
+    // Both open through their align: a list's state tab can't contain every PR
+    // or issue a body links to, so the panel resolves the real state and aligns.
     // Each opener marks the select it makes as a link hop, so Back returns here.
-    const { selectPrWithAlign, selectIssue, setRepoTab, markLinkHop } =
+    const { selectPrWithAlign, selectIssueWithAlign, setRepoTab, markLinkHop } =
       useUiStore.getState();
     const openPr = () => {
       markLinkHop();
@@ -1701,7 +1755,7 @@ export function Markdown({
     };
     const openIssue = () => {
       markLinkHop();
-      selectIssue({ kind: "remote", id: String(number) });
+      selectIssueWithAlign({ kind: "remote", id: String(number) });
       setRepoTab("issues");
     };
     // GitLab's two kinds skip the lens check below: the origin/upstream lens is

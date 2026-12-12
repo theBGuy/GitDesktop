@@ -14,9 +14,10 @@ export interface JiraRefSource {
  * The shared "Jira issues referenced" presentation: one full-width row per
  * matched key (icon + key + the cached issue title when available), in the house
  * "related items" idiom (`IssueDevelopment`). Clicking a row selects the issue in
- * the Jira panel AND switches to the Issues tab — both are required, since
- * `selectIssue` alone never changes tabs. A bare key with no cached title still
- * renders and still navigates (the detail view fetches it by key).
+ * the Jira panel with the list's align armed AND switches to the Issues tab —
+ * both are required, since `selectIssueWithAlign` alone never changes tabs. A
+ * bare key with no cached title still renders and still navigates (the detail
+ * view fetches it by key).
  *
  * `sources` are scanned in order; a key referenced in several sources is
  * attributed to the FIRST one it appears in (so callers put the noisier source —
@@ -56,7 +57,7 @@ export function JiraRefRow({
   // cold. Passing the link only when there's something to resolve keeps the
   // query disabled (a linked repo with no referenced keys fires ZERO Jira calls).
   const issues = useJiraIssues(repoPath, keys.length > 0 ? link : null, "all");
-  const selectIssue = useUiStore((s) => s.selectIssue);
+  const selectIssueWithAlign = useUiStore((s) => s.selectIssueWithAlign);
   const setRepoTab = useUiStore((s) => s.setRepoTab);
   const markLinkHop = useUiStore((s) => s.markLinkHop);
 
@@ -66,10 +67,10 @@ export function JiraRefRow({
     issues.data?.find((i) => i.key === key)?.summary;
 
   function open(key: string) {
-    // Both calls, always: selectIssue targets the panel selection, setRepoTab
-    // brings the Issues tab forward so the selection is actually visible.
+    // Both calls, always: the select arms the list's align, which waits for the
+    // Issues tab that setRepoTab brings forward.
     markLinkHop();
-    selectIssue({ kind: "jira", id: key });
+    selectIssueWithAlign({ kind: "jira", id: key });
     setRepoTab("issues");
   }
 

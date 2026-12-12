@@ -673,7 +673,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Tasks — register a repo script or write one inline and run it in an interactive terminal, kept to one repository or available in all; a run keeps going across tab and repository switches, one per folder (a worktree is its own), listed in the Activity dock with Stop and a click to its Tasks tab, a run that finished unseen kept there until you see or dismiss it and counted by a check on the bell, and a prompt before quitting from the app or updating",
+      "Tasks — register a repo script or write one inline and run it in an interactive terminal, kept to one repository or available in all; a run keeps going across tab and repository switches, one per folder (a worktree is its own), listed in the Activity bell's In progress list with Stop and a click to its Tasks tab, a run that finished unseen kept there until you see or dismiss it and counted by a check on the bell, and a prompt before quitting from the app or updating",
     highlight: true,
   },
   { group: "Repository & workspace", label: "Manage tracked & ignored files" },
@@ -817,7 +817,7 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
-      "Ask before discarding a draft — many create and edit dialogs and comment boxes confirm before a close drops text you've written, and Keep editing returns to it",
+      "Ask before discarding a draft — many create and edit dialogs, comment and reply boxes, review summaries and edited merge or squash messages confirm before a close drops text you've written, and Keep editing returns to it",
   },
   {
     group: "Keyboard & Markdown",
@@ -838,6 +838,11 @@ export const capabilities: Capability[] = [
     group: "Keyboard & Markdown",
     label:
       "Reference autolinks — #123, @user, and GitLab's !123 open the issue, pull request, or profile they name",
+  },
+  {
+    group: "Keyboard & Markdown",
+    label:
+      "Lists follow the references you open — a #123, a !123 or a linked Jira project's issue key that opens in the app switches the issue or pull request list to the matching state tab and scrolls to its row when the list shows it; an issue or local pull request that opens after you create it, and the issue or pull request a promote opens, do the same",
   },
   {
     group: "Keyboard & Markdown",

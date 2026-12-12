@@ -464,6 +464,7 @@ export const BoardCard = memo(function BoardCard({
   // card is deliberately NOT the popover's trigger — Base UI would toggle on click,
   // and click belongs to opening the item.
   const cardRef = useRef<HTMLButtonElement>(null);
+  const draftPeekRef = useRef<HTMLDivElement>(null);
   // Not being the trigger also costs the popup relationship Base UI wires for free,
   // so the card states it itself. The id overrides the Popup's internal `floatingId`
   // (caller props merge last), which is safe here precisely BECAUSE there is no
@@ -588,7 +589,13 @@ export const BoardCard = memo(function BoardCard({
             sideOffset={4}
             className="isolate z-50"
           >
-            <Popover.Popup className="max-h-96 w-80 overflow-y-auto rounded-none bg-popover p-2 text-popover-foreground shadow-md ring-1 ring-foreground/10">
+            <Popover.Popup
+              ref={draftPeekRef}
+              // The peek itself, the notes' scroller, not their first tabbable (a
+              // link, a summary, an image): opening a popup must arm nothing.
+              initialFocus={draftPeekRef}
+              className="max-h-96 w-80 overflow-y-auto rounded-none bg-popover p-2 text-popover-foreground shadow-md ring-1 ring-foreground/10"
+            >
               {/* The caption IS the popup's accessible name: Popup takes its
                   `aria-labelledby` from whatever Title registers, and a bare
                   element leaves the dialog unnamed. `render` keeps it a <p> —

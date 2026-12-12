@@ -810,6 +810,24 @@ describe("restoreStep", () => {
     }
   });
 
+  it("neither direction arms the issue align, and any step retires an armed one", () => {
+    const session = new Session({ repoTab: "issues", selectedIssue: issue(5) });
+    session.write({ repoTab: "tags" });
+    session.write({ pendingIssueAlign: true });
+    const back = session.step(-1);
+    expect(back?.patch).toMatchObject({
+      repoTab: "issues",
+      selectedIssue: issue(5),
+      pendingIssueAlign: false,
+    });
+    session.write({ pendingIssueAlign: true });
+    const forward = session.step(1);
+    expect(forward?.patch).toMatchObject({
+      repoTab: "tags",
+      pendingIssueAlign: false,
+    });
+  });
+
   it("stores the anchor on departure and returns a projects target's anchor", () => {
     const a = anchor("card-7");
     registerNavAnchorProvider("projects", () => a);

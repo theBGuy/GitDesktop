@@ -372,7 +372,7 @@ import {
   StackSection,
   stackMergeDisclosure,
 } from "./StackSection";
-import { SubmitReviewDialog } from "./SubmitReviewDialog";
+import { SubmitReviewDialog, useEntityOpenChange } from "./SubmitReviewDialog";
 import { useBranchPickerOptions } from "./useBranchPickerOptions";
 import {
   unmetRequiredChecks,
@@ -1488,6 +1488,8 @@ export function RemotePrView({
   );
   // The submit-review dialog's open state (the Review control + palette action).
   const [submitOpen, setSubmitOpen] = useState(false);
+  // The dialog's own closes, scoped to the PR it is keyed on (below).
+  const submitOpenChange = useEntityOpenChange(entityKey, setSubmitOpen);
   // Pending-review drafts (local-only until submitted); shared by the Files-tab
   // anchors, the PendingReviewBar count, and the ReviewComposer's draft count.
   const drafts = useReviewDrafts(repoPath, lens, shownNumber);
@@ -2399,6 +2401,9 @@ export function RemotePrView({
   // Whether the open merge dialog is arming auto-merge (vs merging now) — set by
   // the dropdown item that opened it, read by confirmMerge + the dialog copy.
   const [mergeAuto, setMergeAuto] = useState(false);
+  // The dialog's own merge from its press to its settle, keyed per PR: the
+  // cache reads above land one notification after the press.
+  const [mergeRunFor, setMergeRunFor] = useState<{ key: string } | null>(null);
   // The message rows' defaults, read only while the dialog is open and no merge
   // of it runs, so a merge's own settle never re-reads the PR it merged. Never its
   // isPending/isPaused: this view is reused across PRs (record-scoped pending).
@@ -3108,77 +3113,85 @@ export function RemotePrView({
       else if (session !== null && session === mergeSessionRef.current)
         setMergeFailure({ session, text: presentError(e).summary });
     };
-    if (mergeAuto) {
-      // Arm merge-when-pipeline-succeeds instead of merging now (GitLab-only).
+    const mine = { key: entityKey };
+    setMergeRunFor(mine);
+    try {
+      if (mergeAuto) {
+        // Arm merge-when-pipeline-succeeds instead of merging now (GitLab-only).
+        try {
+          await armAutoMerge.mutateAsync({
+            number,
+            lens,
+            strategy: mergeStrategy,
+            deleteBranch: deleteHead,
+            sha,
+            squashMessage,
+            mergeMessage,
+          });
+          closeDialogIfStillHere();
+          toast.success(
+            `Auto-merge enabled for #${number} — merges when the pipeline passes`,
+          );
+        } catch (e) {
+          onError(e);
+          afterFailedMerge(e);
+        }
+        return;
+      }
       try {
-        await armAutoMerge.mutateAsync({
+        const outcome = await mergePr.mutateAsync({
           number,
           lens,
+          stack: nativeStackNumber,
           strategy: mergeStrategy,
           deleteBranch: deleteHead,
           sha,
           squashMessage,
           mergeMessage,
         });
+        // A queued merge was accepted but hasn't landed, so announce the state
+        // once — mirroring the auto-merge arm — instead of a "Merged" success
+        // that the queue detail would immediately contradict.
+        if (outcome.queued) {
+          toast.success(
+            outcome.cleanupWarning ?? `Merge queued for #${number}`,
+          );
+          // The toast is gone in seconds and nothing fetchable carries queue
+          // state, so record it: the chip below is the only lasting sign the
+          // merge is waiting rather than done.
+          markMergeQueued(queuedKey);
+          // The warning slot is shared by every PR: a new warning overwrites it (last
+          // one wins), while a clear only drops this PR's own, never another's.
+          if (outcome.cleanupWarning)
+            setQueuedWarning({ key: queuedKey, text: outcome.cleanupWarning });
+          else
+            setQueuedWarning((prev) => (prev?.key === queuedKey ? null : prev));
+        } else {
+          toast.success(`Merged #${number}`);
+          // Merged for real; a cleanupWarning here means only the post-merge
+          // remote head-branch deletion failed. Surface it as a (non-error)
+          // warning so the successful merge isn't dressed up as a failure.
+          if (outcome.cleanupWarning) {
+            toast.warning(outcome.cleanupWarning, { duration: 10000 });
+          }
+        }
         closeDialogIfStillHere();
-        toast.success(
-          `Auto-merge enabled for #${number} — merges when the pipeline passes`,
-        );
       } catch (e) {
-        onError(e);
+        // Where the rules are the known reason, say which requirement is unmet
+        // alongside the refusal — the same line the strip is already showing, and
+        // on GitLab the only place the reason is worded at all (the backend's
+        // message deliberately doesn't duplicate this table).
+        if (bannerArm === "blocked")
+          toastErrorWithNote(
+            e,
+            gitlabBlockedNote ??
+              blockedMergeLine(blockedRequirements, blockedApprovals),
+          );
+        else onError(e);
         afterFailedMerge(e);
       }
-      return;
-    }
-    try {
-      const outcome = await mergePr.mutateAsync({
-        number,
-        lens,
-        stack: nativeStackNumber,
-        strategy: mergeStrategy,
-        deleteBranch: deleteHead,
-        sha,
-        squashMessage,
-        mergeMessage,
-      });
-      // A queued merge was accepted but hasn't landed, so announce the state
-      // once — mirroring the auto-merge arm — instead of a "Merged" success
-      // that the queue detail would immediately contradict.
-      if (outcome.queued) {
-        toast.success(outcome.cleanupWarning ?? `Merge queued for #${number}`);
-        // The toast is gone in seconds and nothing fetchable carries queue
-        // state, so record it: the chip below is the only lasting sign the
-        // merge is waiting rather than done.
-        markMergeQueued(queuedKey);
-        // The warning slot is shared by every PR: a new warning overwrites it (last
-        // one wins), while a clear only drops this PR's own, never another's.
-        if (outcome.cleanupWarning)
-          setQueuedWarning({ key: queuedKey, text: outcome.cleanupWarning });
-        else
-          setQueuedWarning((prev) => (prev?.key === queuedKey ? null : prev));
-      } else {
-        toast.success(`Merged #${number}`);
-        // Merged for real; a cleanupWarning here means only the post-merge
-        // remote head-branch deletion failed. Surface it as a (non-error)
-        // warning so the successful merge isn't dressed up as a failure.
-        if (outcome.cleanupWarning) {
-          toast.warning(outcome.cleanupWarning, { duration: 10000 });
-        }
-      }
-      closeDialogIfStillHere();
-    } catch (e) {
-      // Where the rules are the known reason, say which requirement is unmet
-      // alongside the refusal — the same line the strip is already showing, and
-      // on GitLab the only place the reason is worded at all (the backend's
-      // message deliberately doesn't duplicate this table).
-      if (bannerArm === "blocked")
-        toastErrorWithNote(
-          e,
-          gitlabBlockedNote ??
-            blockedMergeLine(blockedRequirements, blockedApprovals),
-        );
-      else onError(e);
-      afterFailedMerge(e);
+    } finally {
+      setMergeRunFor((cur) => (cur === mine ? null : cur));
     }
   }
 
@@ -6114,7 +6127,10 @@ export function RemotePrView({
           headIsDefault,
           blocked: headDeletionBlock,
         }}
-        pending={mergeAuto ? armAutoMergePending : mergePending}
+        pending={
+          (mergeAuto ? armAutoMergePending : mergePending) ||
+          mergeRunFor?.key === entityKey
+        }
         heldReason={mergeDialogHold}
         onConfirm={confirmMerge}
         // A landed merge unmounts the footer holding the Merge trigger, so the
@@ -6263,7 +6279,7 @@ export function RemotePrView({
         repoPath={repoPath}
         number={number}
         open={submitOpen && hold.interactive}
-        onOpenChange={setSubmitOpen}
+        onOpenChange={submitOpenChange}
         caps={{
           canApprove: canWrite || canApprove,
           canRequestChanges: canWrite || canRequestChanges,

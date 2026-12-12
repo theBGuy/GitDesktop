@@ -85,7 +85,7 @@ export function useCardOpen(input: CardOpenInput): {
   const { repoPath, ctx, noteOpener, announce, announceArrival } = input;
   const queryClient = useQueryClient();
   const repoName = useUiStore((s) => s.repoName) ?? repoNameFromPath(repoPath);
-  const selectIssue = useUiStore((s) => s.selectIssue);
+  const selectIssueWithAlign = useUiStore((s) => s.selectIssueWithAlign);
   const setRepoTab = useUiStore((s) => s.setRepoTab);
   const openPr = useUiStore((s) => s.openPr);
   const openIssue = useUiStore((s) => s.openIssue);
@@ -298,7 +298,7 @@ export function useCardOpen(input: CardOpenInput): {
         const id = String(content.number);
         if (content.kind === "issue") {
           noteOpener(item.itemId);
-          selectIssue({ kind: "remote", id });
+          selectIssueWithAlign({ kind: "remote", id });
           setRepoTab("issues");
           return;
         }

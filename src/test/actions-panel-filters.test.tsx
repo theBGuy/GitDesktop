@@ -270,7 +270,10 @@ const filterInput = () =>
 
 async function openFilters(user: ReturnType<typeof userEvent.setup>) {
   await user.click(funnel());
-  return screen.findByRole("listbox");
+  const list = await screen.findByRole("listbox");
+  // Its input takes focus a frame after the popup opens; earlier keys miss it.
+  await waitFor(() => expect(filterInput()).toHaveFocus());
+  return list;
 }
 
 async function pickOption(

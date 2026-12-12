@@ -280,6 +280,36 @@ describe("PromoteLocalPrDialog over a PR whose number couldn't be read", () => {
   );
 });
 
+describe("PromoteLocalPrDialog opening the pull request it created", () => {
+  it("a promoted pull request opens with the align armed", async () => {
+    vi.mocked(gitBranches).mockResolvedValue([
+      row("main", false),
+      row("feat", false),
+    ]);
+    vi.mocked(updateLocalPr).mockResolvedValue({ ...PR, status: "closed" });
+    forgePrCreate.mockResolvedValue({
+      number: 7,
+      url: "https://github.com/me/project/pull/7",
+    });
+    vi.spyOn(toast, "success").mockImplementation(() => "");
+    useUiStore.setState({
+      selectedPr: { kind: "local", id: PR.id },
+      pendingPrAlign: false,
+    });
+    const user = userEvent.setup();
+    renderDialog();
+    await waitFor(() => expect(gitBranches).toHaveBeenCalled());
+    await user.click(publishButton());
+    await waitFor(() =>
+      expect(useUiStore.getState().selectedPr).toEqual({
+        kind: "remote",
+        id: "7",
+      }),
+    );
+    expect(useUiStore.getState().pendingPrAlign).toBe(true);
+  });
+});
+
 describe("PromoteLocalPrDialog when the create and the reopen both fail (T29)", () => {
   const rejection = { kind: "timeout", message: "may have landed" };
   const REOPEN = "The local PR couldn't be reopened — reopen it from its view.";

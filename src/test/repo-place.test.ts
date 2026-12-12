@@ -609,6 +609,7 @@ describe("placeSelectionPatch and placePatch", () => {
       listScroll: SCROLL,
       repointedPlaces: REPOINTED,
       pendingPrAlign: false,
+      pendingIssueAlign: false,
       pendingCommitReveal: null,
     });
     expect(patch.listFilters).toBe(LIST_FILTERS);
@@ -624,6 +625,7 @@ describe("placeSelectionPatch and placePatch", () => {
     expect(patch.selectedPr).toBeNull();
     expect(patch.selectedIssue).toBeNull();
     expect(patch.pendingPrAlign).toBe(false);
+    expect(patch.pendingIssueAlign).toBe(false);
     expect(patch.selectedDiscussion).toEqual({ number: 3 });
     expect(patch.findingsLimits).toBe(LIMITS);
     expect(patch.listFilters).toBe(LIST_FILTERS);
@@ -643,6 +645,7 @@ describe("placeSelectionPatch and placePatch", () => {
     expect(patch.selectedPr).toEqual({ kind: "local", id: "lp1" });
     expect(patch.selectedIssue).toEqual({ kind: "jira", id: "PROJ-1" });
     expect(patch.pendingPrAlign).toBe(false);
+    expect(patch.pendingIssueAlign).toBe(false);
   });
 
   it("leaves the align down when no pull request was selected", () => {
@@ -651,6 +654,7 @@ describe("placeSelectionPatch and placePatch", () => {
       true,
     );
     expect(patch.pendingPrAlign).toBe(false);
+    expect(patch.pendingIssueAlign).toBe(false);
   });
 
   it("lands a place whose sidebar tab is hidden on a Changes stop in its place", () => {
@@ -686,6 +690,7 @@ describe("placeSelectionPatch and placePatch", () => {
         "listScroll",
         "repointedPlaces",
         "pendingPrAlign",
+        "pendingIssueAlign",
         "pendingCommitReveal",
         "repoTab",
         "navHistory",

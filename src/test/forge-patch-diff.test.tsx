@@ -915,6 +915,10 @@ describe("a PR host's image panes across a pair change", () => {
     // Different bytes, with the viewer open over the new side.
     fireEvent.click(view);
     const dialog = await screen.findByRole("dialog");
+    // The dialog takes focus a frame after it opens; snapshot only once it has.
+    await waitFor(() =>
+      expect(dialog.contains(document.activeElement)).toBe(true),
+    );
     const focused = document.activeElement;
     pane.update({ ...pairOf(NEW3_SHA), data: png(PNG_BARE) });
     await act(async () => undefined);

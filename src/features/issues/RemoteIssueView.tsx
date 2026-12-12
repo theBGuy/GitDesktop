@@ -380,6 +380,7 @@ export function RemoteIssueView({
   // Either direction would be a guess while the lock state is unknown.
   const lockUnknownSuffix = lockSuffix || " — couldn't check lock state";
   const selectIssue = useUiStore((s) => s.selectIssue);
+  const selectIssueWithAlign = useUiStore((s) => s.selectIssueWithAlign);
   const markLinkHop = useUiStore((s) => s.markLinkHop);
   const openPr = useUiStore((s) => s.openPr);
   const repoName = useUiStore((s) => s.repoName);
@@ -1200,7 +1201,7 @@ export function RemoteIssueView({
       return;
     }
     markLinkHop();
-    selectIssue({ kind: "remote", id: String(refNumber) });
+    selectIssueWithAlign({ kind: "remote", id: String(refNumber) });
   }
 
   /** Clear the selection only while it still points at this issue under the

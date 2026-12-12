@@ -33,7 +33,10 @@ import {
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ImageLightbox } from "@/components/image-lightbox";
-import { LONG_FORM_MAX_H } from "@/components/long-form-size";
+import {
+  LONG_FORM_MAX_H,
+  scrollTopShowingCaret,
+} from "@/components/long-form-size";
 import {
   Markdown,
   type MarkdownHostedImages,
@@ -69,6 +72,7 @@ import {
   isImeKeydown,
 } from "@/lib/hotkeys/binding";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import { getCaretCoordinates } from "@/lib/textarea-caret";
 import { isActivationKey } from "@/lib/use-disabled-reason";
 import { cn } from "@/lib/utils";
 
@@ -322,15 +326,20 @@ function AttachmentChips({
   removeReason,
   onPreview,
   onRemove,
+  className,
 }: {
   images: readonly StagedRecord[];
   removeDisabled: boolean;
   removeReason: string | null;
   onPreview: (index: number) => void;
   onRemove: (name: string, index: number) => void;
+  className?: string;
 }) {
   return (
-    <ul aria-label="Attached images" className="flex flex-wrap gap-1.5">
+    <ul
+      aria-label="Attached images"
+      className={cn("flex flex-wrap gap-1.5", className)}
+    >
       {images.map((image, i) => (
         <li
           key={image.name}
@@ -381,20 +390,47 @@ function AttachmentChips({
 function AttachmentStatusLine({
   kind,
   text,
+  className,
 }: {
   kind: AttachStatusKind;
   text: string;
+  className?: string;
 }) {
-  const { Glyph, className } = ATTACH_STATUS_ICON[kind];
+  const { Glyph, className: glyphClass } = ATTACH_STATUS_ICON[kind];
   return (
-    <p aria-hidden className="flex items-start gap-1.5 text-xs">
-      <Glyph aria-hidden className={cn("mt-px size-3.5 shrink-0", className)} />
+    <p
+      aria-hidden
+      className={cn("flex items-start gap-1.5 text-xs", className)}
+    >
+      <Glyph
+        aria-hidden
+        className={cn("mt-px size-3.5 shrink-0", glyphClass)}
+      />
       <span>{text}</span>
     </p>
   );
 }
 
 const LONG_FORM_TEXTAREA_CLASS = `${LONG_FORM_MAX_H} min-h-24 resize-y font-mono`;
+
+type EditorLayout = "fill" | "fit" | "flow";
+
+function editorLayout(fill?: boolean, fit?: boolean): EditorLayout {
+  if (fill) return "fill";
+  return fit ? "fit" : "flow";
+}
+
+// Fitting, the root renders no box, so its rows space themselves: flex items'
+// margins don't collapse, and `space-y-1.5` would leave a gap under the last
+// shown row whenever hidden nodes follow it.
+const EDITOR_ROOT_CLASS: Record<EditorLayout, string> = {
+  fill: "flex flex-1 flex-col gap-1.5",
+  fit: "contents",
+  flow: "space-y-1.5",
+};
+
+/** Keys that alone neither move the caret nor edit. */
+const BARE_MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta"]);
 
 /**
  * A description editor with GitHub-style Write/Preview tabs and a formatting
@@ -414,6 +450,7 @@ export function MarkdownEditor({
   readOnly,
   autoFocus,
   fill,
+  fit,
   longForm,
   expand,
   textareaClassName,
@@ -446,11 +483,18 @@ export function MarkdownEditor({
    *  `textareaClassName`); Preview's stays fixed at `min-h-24`, so a call site that
    *  raises the textarea's floor gets a slightly shorter minimum in Preview. */
   fill?: boolean;
+  /** The collapsed long-form box of an expandable dialog: the root renders no
+   *  box, so the rows and the input are items of the dialog body's flex column
+   *  and only the input or Preview shrinks, floored at `min-h-24`. Never set
+   *  together with `fill`, and nothing may read the root's geometry while it is
+   *  set (a `display: contents` box has none). */
+  fit?: boolean;
   /** Size the box for a long-form description (issue, pull request, discussion
    *  and draft bodies): it grows and drag-resizes up to a share of the window's
    *  height, Preview capped the same, where a composer keeps the fixed cap.
-   *  With `fill` the box neither caps nor drag-resizes: it takes the column's
-   *  spare height. */
+   *  With `fit` it also stops at the room the dialog body has left. With
+   *  `fill` the box neither caps nor drag-resizes: it takes the column's spare
+   *  height. */
   longForm?: boolean;
   /** The hosting dialog's expand toggle (`useExpandableEditor`), drawn at the
    *  end of the Write/Preview row. Pair it with `fill` while expanded. */
@@ -476,6 +520,8 @@ export function MarkdownEditor({
   // basis resolves to their content height while the column sizes intrinsically,
   // which puts the draft's length into the field's minimum and grows the box.
   const expandedFill = fill && expand?.expanded === true;
+  const layout = editorLayout(fill, fit);
+  const fitting = layout === "fit";
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // A resize keeps the textarea's scroll, which can leave the caret out of view.
   // WebView2 ignores a same-range setSelectionRange; only focus() scrolls a
@@ -496,6 +542,178 @@ export function MarkdownEditor({
     });
     return () => cancelAnimationFrame(frame);
   }, [expandedNow]);
+  // The caret keeper's hook for a value set from outside, live while it runs.
+  const keeperValueSet = useRef<(() => void) | null>(null);
+  // Fitting, the box loses height under a focused caret when a sibling grows,
+  // and Chromium leaves the caret line hidden until the next key. A drop keeps
+  // the line in view only when the user's last act in the box was a caret one
+  // (a key, an edit, a press in the text), never after a scroll (the wheel, a
+  // scrollbar press), and only `scrollTop` is written: a blur/focus rescue
+  // would fire blur handlers on every resize frame.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!fitting || !el) return;
+    let lastHeight = el.clientHeight;
+    // Intent rides input events, never `scroll`: scroll also fires for the
+    // layout's own clamps, and WebView2 delivers it after the layout. Input
+    // events fire before any scroll or resize they cause, so the observer
+    // always reads the act that came first. Focused at setup (a fit toggle made
+    // from the box), the user's last act was in the box, which kept focus.
+    type Intent = "none" | "caret" | "view";
+    let intent: Intent = el === document.activeElement ? "caret" : "none";
+    // Overlay scrollbars put the thumb inside the padding box, so a press in
+    // the text is judged each time it is read (a drop mid-press, its release):
+    // one that moved the selection is a caret act, one that only scrolled the
+    // box a thumb drag, and one that moved neither (a thumb click) leaves the
+    // intent from before it. Its release is read on the window, since a mouse
+    // press takes no implicit capture. Chromium applies a release's own
+    // selection change (a click collapsing a range) after the event, so the
+    // release judges the press then, and after it only a selection move counts
+    // (read by a drop in that gap or a task later), never the scroll: a layout
+    // clamp in the gap is no thumb drag. Its cancel means the browser took the
+    // gesture over (a pan), a view act. Another pointer's release is ignored; a
+    // later key other than a bare modifier, an edit, a wheel or a press ends it
+    // too, so a missed release never overrules it.
+    const snapshot = () => ({
+      top: el.scrollTop,
+      start: el.selectionStart,
+      end: el.selectionEnd,
+      direction: el.selectionDirection,
+      value: el.value,
+    });
+    let press:
+      | (ReturnType<typeof snapshot> & {
+          before: Intent;
+          pointerId: number;
+          released: boolean;
+        })
+      | null = null;
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    const endPress = () => {
+      press = null;
+      clearTimeout(settle);
+      settle = undefined;
+      window.removeEventListener("pointerup", onRelease, true);
+      window.removeEventListener("pointercancel", onRelease, true);
+    };
+    const onEdit = () => {
+      intent = "caret";
+      endPress();
+    };
+    const onWheel = () => {
+      intent = "view";
+      endPress();
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (BARE_MODIFIER_KEYS.has(e.key)) return;
+      intent = "caret";
+      endPress();
+    };
+    const selectionMoved = (p: NonNullable<typeof press>) =>
+      el.selectionStart !== p.start ||
+      el.selectionEnd !== p.end ||
+      el.selectionDirection !== p.direction;
+    // A value set while pressed (a generated draft landing) moves the selection
+    // with no input event, so it is no evidence of the press: the verdict so
+    // far stands and later moves are judged from the new state. The commit
+    // that sets it re-bases the press (`keeperValueSet`); a read re-bases any
+    // the commit missed.
+    const rebase = () => {
+      if (press) press = { ...press, ...snapshot(), before: intent };
+    };
+    const reclassify = () => {
+      if (!press) return;
+      if (el.value !== press.value) rebase();
+      if (selectionMoved(press)) {
+        intent = "caret";
+        return;
+      }
+      if (!press.released)
+        intent = el.scrollTop !== press.top ? "view" : press.before;
+    };
+    const settleRelease = () => {
+      reclassify();
+      endPress();
+    };
+    function onRelease(e: PointerEvent) {
+      if (e.pointerId !== press?.pointerId) return;
+      if (e.type === "pointercancel") {
+        intent = "view";
+        endPress();
+        return;
+      }
+      reclassify();
+      press.released = true;
+      clearTimeout(settle);
+      settle = setTimeout(settleRelease, 0);
+    }
+    // A press outside the padding box lands on a scrollbar or the border. The
+    // resize grip sits in the scrollbars' corner when the box scrolls; over
+    // unscrolled text it reads as a press in the text that moves nothing. A
+    // middle press starts autoscroll, never a caret move.
+    const onPress = (e: PointerEvent) => {
+      endPress();
+      const box = el.getBoundingClientRect();
+      const x = e.clientX - box.left - el.clientLeft;
+      const y = e.clientY - box.top - el.clientTop;
+      const inText =
+        x >= 0 && y >= 0 && x < el.clientWidth && y < el.clientHeight;
+      if (!inText || e.button === 1) {
+        intent = "view";
+        return;
+      }
+      // Every read of an open press judges it first, so until then the
+      // intent holds the act before it.
+      press = {
+        ...snapshot(),
+        before: intent,
+        pointerId: e.pointerId,
+        released: false,
+      };
+      window.addEventListener("pointerup", onRelease, true);
+      window.addEventListener("pointercancel", onRelease, true);
+    };
+    const observer = new ResizeObserver(() => {
+      const height = el.clientHeight;
+      const before = lastHeight;
+      lastHeight = height;
+      if (height === 0 || height >= before) return;
+      // A drop mid-drag reads the press so far.
+      reclassify();
+      if (intent !== "caret" || el !== document.activeElement) return;
+      const at = getCaretCoordinates(
+        el,
+        el.selectionDirection === "backward"
+          ? el.selectionStart
+          : el.selectionEnd,
+      );
+      el.scrollTop = scrollTopShowingCaret(
+        el.scrollTop,
+        height,
+        at.top - el.clientTop,
+        at.height,
+      );
+      // The keeper's own scroll is no thumb drag.
+      if (press) press.top = el.scrollTop;
+    });
+    el.addEventListener("keydown", onKey);
+    el.addEventListener("input", onEdit);
+    el.addEventListener("pointerdown", onPress);
+    el.addEventListener("wheel", onWheel, { passive: true });
+    observer.observe(el);
+    keeperValueSet.current = () => {
+      if (press && el.value !== press.value) rebase();
+    };
+    return () => {
+      keeperValueSet.current = null;
+      observer.disconnect();
+      endPress();
+      el.removeEventListener("keydown", onKey);
+      el.removeEventListener("input", onEdit);
+      el.removeEventListener("pointerdown", onPress);
+      el.removeEventListener("wheel", onWheel);
+    };
+  }, [fitting]);
   // Selection to restore after a controlled-value update from a format action.
   const pendingSelection = useRef<[number, number] | null>(null);
   // A focus() requested while in Preview mode, honored once Write remounts.
@@ -604,6 +822,12 @@ export function MarkdownEditor({
       ta.focus({ preventScroll: true });
       ta.setSelectionRange(pending[0], pending[1]);
     }
+  }, [value]);
+  // After the restore above, so a re-based press starts from the restored
+  // selection. A user edit ends the press at its input event, before this runs.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `value` is the trigger — the keeper re-bases once the controlled update has landed.
+  useLayoutEffect(() => {
+    keeperValueSet.current?.();
   }, [value]);
 
   function runAction(action: FormatAction) {
@@ -893,7 +1117,7 @@ export function MarkdownEditor({
       // minimum (rows, chips, status line, and the textarea's floor while
       // expanded), so a short window scrolls the parent instead of shrinking the
       // editor and painting it over the fields below.
-      className={fill ? "flex flex-1 flex-col gap-1.5" : "space-y-1.5"}
+      className={EDITOR_ROOT_CLASS[layout]}
       onFocus={
         attachments
           ? () => {
@@ -902,7 +1126,9 @@ export function MarkdownEditor({
           : undefined
       }
     >
-      <div className="flex items-center gap-1">
+      <div
+        className={cn("flex items-center gap-1", fitting && "mb-1.5 shrink-0")}
+      >
         <Button
           type="button"
           variant={mode === "write" ? "secondary" : "ghost"}
@@ -941,7 +1167,10 @@ export function MarkdownEditor({
       </div>
       {mode === "write" && (
         <div
-          className="flex flex-wrap items-center gap-0.5"
+          className={cn(
+            "flex flex-wrap items-center gap-0.5",
+            fitting && "mb-1.5 shrink-0",
+          )}
           // A held button drops its own mousedown, so the press lands on its
           // wrapper: keep the textarea's focus and selection from here too.
           onMouseDown={(e) => e.preventDefault()}
@@ -1038,6 +1267,8 @@ export function MarkdownEditor({
           // height a flex basis would override.
           longForm &&
             (fill ? "resize-none font-mono" : LONG_FORM_TEXTAREA_CLASS),
+          // The body column's one shrinkable item, floored by its `min-h-24`.
+          fitting && "shrink",
           textareaClassName,
           mode === "preview" && "hidden",
         )}
@@ -1052,6 +1283,7 @@ export function MarkdownEditor({
             "min-h-24",
             fill ? "flex-1" : previewCap,
             expandedFill && "flex-[1_1_0px]",
+            fitting && "shrink",
             "overflow-y-auto border border-input px-3 py-2",
           )}
         >
@@ -1089,10 +1321,15 @@ export function MarkdownEditor({
             setLightbox({ draftKey: attachments.draftKey, index })
           }
           onRemove={(name, index) => removeChip(name, index, chipNames)}
+          className={fitting ? "mt-1.5 shrink-0" : undefined}
         />
       )}
       {statusLine && (
-        <AttachmentStatusLine kind={statusLine.kind} text={statusLine.text} />
+        <AttachmentStatusLine
+          kind={statusLine.kind}
+          text={statusLine.text}
+          className={fitting ? "mt-1.5 shrink-0" : undefined}
+        />
       )}
       {attachments && (
         <>

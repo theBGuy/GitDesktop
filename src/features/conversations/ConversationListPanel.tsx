@@ -482,7 +482,9 @@ export function ConversationListPanel<
    *  omitted, it keeps none. */
   scrollTab?: ListScrollKey;
   /** An open from outside owns this visit's first position (the pull request
-   *  align): the list lands at the top and the align scrolls to its row. */
+   *  and issue aligns): the list restores no stored offset (a new visit starts
+   *  at the top, a settled one stays where it is), and the align scrolls to
+   *  its row when the list draws it. */
   scrollArrival?: boolean;
   /** The forge probe answered, so its not-ready arm is a settled answer; a
    *  failed probe lands on the same arm and is not. */

@@ -12,6 +12,8 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   InlineConfirm,
+  ignoreHeldEnter,
+  rowFormSwapKey,
   useConfirmSwapFocus,
 } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -21,6 +23,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import {
   buildAiCommentBody,
   findSuspectRefs,
@@ -59,7 +65,12 @@ import {
 import { useConfirm } from "@/lib/stores/confirm";
 import { formatDuration, validEpochMs } from "@/lib/time";
 import { toastError } from "@/lib/toast";
+import {
+  ARIA_DISABLED_CLASS,
+  useDisabledReason,
+} from "@/lib/use-disabled-reason";
 import { useLatestRef } from "@/lib/use-latest-ref";
+import { cn } from "@/lib/utils";
 import { PR_SWITCH_LOADING_REASON } from "./PrMergeabilityBanner";
 import { ThoughtsDisclosure } from "./ThoughtsDisclosure";
 
@@ -112,9 +123,20 @@ export function ReviewHistory({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
-  // The open trim's session: minted by startEdit, dropped by every close. Cancel
-  // stays live during a save, so a settle closes only the trim it was saved from.
+  // The open trim's session: minted by startEdit, dropped by every close.
+  // Cancel and the row headers hold during a save; the session still keeps a
+  // settle from closing a newer trim.
   const editSessionRef = useRef<object | null>(null);
+  // The trim save in flight from its press (the cache hold lands a notification
+  // later): a compare-and-clear token naming its scope and record, since this
+  // disclosure outlives a PR switch.
+  const [ownSave, setOwnSave] = useState<{ scope: string; id: string } | null>(
+    null,
+  );
+  // The action a guarded trim close runs after it closes (a header press);
+  // consumed only by the trim guard's close.
+  const afterEditClose = useRef<(() => void) | null>(null);
+  const trimBaseline = useTextBaseline<"text">();
   const [confirmingClear, setConfirmingClear] = useState(false);
   // The row whose post is in flight: a click-time object token, cleared
   // compare-and-clear. It resets on a scope switch: RemotePrView's `posting` is per
@@ -150,8 +172,9 @@ export function ReviewHistory({
   }
   // The clear and trim holds, read from the cache by review scope: this disclosure
   // outlives a PR switch, and the cache keeps a write another scope started (or a
-  // return to this one mid-write) apart. No click-time slot: a second press before
-  // the cache notification lands repeats the same idempotent write.
+  // return to this one mid-write) apart. The trim's save also holds from its press
+  // (`ownSave`); the clear takes no click-time slot, since a second press before
+  // the cache notification lands repeats the same idempotent clear.
   const historyWrites = usePendingRepoWrites(
     REVIEW_HISTORY_WRITES_FAMILY,
     repoPath,
@@ -172,23 +195,71 @@ export function ReviewHistory({
   const records = [...(history.data ?? []), ...partialRecords].sort(
     (a, b) => b.finishedAt - a.finishedAt,
   );
-  if (records.length === 0) return null;
 
   function closeEdit() {
     editSessionRef.current = null;
+    afterEditClose.current = null;
     setEditingId(null);
-  }
-
-  function toggleExpand(id: string) {
-    closeEdit();
-    setExpandedId((cur) => (cur === id ? null : id));
   }
 
   function startEdit(id: string, text: string) {
     editSessionRef.current = {};
+    // The seed, never the stored text a re-read can change.
+    trimBaseline.mark({ text });
     setExpandedId(id);
     setEditingId(id);
     setDraft(text);
+  }
+
+  const trimSending =
+    saving ||
+    (ownSave !== null &&
+      ownSave.scope === scopeKey &&
+      ownSave.id === editingId);
+  // A trim of a record this list doesn't show (another PR's, or a hidden
+  // list) renders nothing, so it never asks.
+  const editShowing =
+    open && editingId !== null && records.some((r) => r.id === editingId);
+  const editGuard = useDiscardGuard({
+    open: editShowing,
+    isDirty: () => trimBaseline.changed({ text: draft }),
+    prompt: {
+      kind: "changes",
+      body: "The review keeps its current findings.",
+    },
+    onOpenChange: (next) => {
+      if (next) return;
+      // Read before closeEdit clears it.
+      const then = afterEditClose.current;
+      closeEdit();
+      then?.();
+    },
+  });
+  // One reason node for every row header, held while a trim saves.
+  const headerHold = useDisabledReason({
+    disabled: trimSending,
+    reason: ACT_PENDING_REASON,
+  });
+  if (records.length === 0) return null;
+
+  function requestEditClose(then: (() => void) | null) {
+    afterEditClose.current = then;
+    editGuard.requestClose();
+  }
+
+  // Closes the trim (asking first while it is on screen), then runs `action`.
+  function afterTrimCloses(action: () => void) {
+    if (!editShowing) {
+      closeEdit();
+      action();
+      return;
+    }
+    requestEditClose(action);
+  }
+
+  function toggleExpand(id: string) {
+    if (trimSending) return;
+    afterTrimCloses(() => setExpandedId((cur) => (cur === id ? null : id)));
   }
 
   // Awaited rather than per-call mutate callbacks: an `<Activity>` tab hide tears
@@ -198,11 +269,15 @@ export function ReviewHistory({
   // the shared review-history mutation has a failure surface.
   async function saveEdit(id: string) {
     const session = editSessionRef.current;
+    const mine = { scope: scopeKey, id };
+    setOwnSave(mine);
     try {
       await update.mutateAsync({ id, text: draft });
       if (editSessionRef.current === session) closeEdit();
     } catch {
       // No failure surface (see above).
+    } finally {
+      setOwnSave((cur) => (cur === mine ? null : cur));
     }
   }
 
@@ -350,6 +425,11 @@ export function ReviewHistory({
           ))}
       </div>
 
+      {headerHold.blockedReason !== null && (
+        <span id={headerHold.reasonId} hidden>
+          {headerHold.blockedReason}
+        </span>
+      )}
       {open && (
         <div role="list" className="mt-1 space-y-1" onKeyDown={onKeyDown}>
           {records.map((r) => {
@@ -384,8 +464,14 @@ export function ReviewHistory({
                     type="button"
                     data-row={r.id}
                     data-confirm-swap
-                    className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 text-left"
+                    className={cn(
+                      "flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 text-left",
+                      ARIA_DISABLED_CLASS,
+                    )}
                     aria-expanded={expanded}
+                    aria-disabled={headerHold.nativeProps["aria-disabled"]}
+                    aria-describedby={headerHold.describedBy}
+                    title={headerHold.wrapperTitle}
                     onFocus={() =>
                       setActiveIndex(records.findIndex((x) => x.id === r.id))
                     }
@@ -450,12 +536,24 @@ export function ReviewHistory({
                 {expanded && (
                   <div className="ph-no-capture border-t p-2">
                     {editing ? (
-                      <div className="space-y-2">
+                      // Keyed: the other branch is an unkeyed fragment, so its
+                      // first div would reuse this one and drop Cancel before
+                      // the swap ref's cleanup reads where focus was.
+                      <div
+                        key="trim"
+                        ref={swapFocus(rowFormSwapKey("edit", r.id))}
+                        className="space-y-2"
+                      >
                         {/* A fixed cap, not the long-form one: the box sits
                             in the panel's non-scrolling header, where a
                             taller box pushes Save out of view. */}
+                        {/* Shares the swap ref and attaches before the
+                            container, so the box takes focus from the Trim
+                            press that opened it. */}
                         <Textarea
+                          ref={swapFocus(rowFormSwapKey("edit", r.id))}
                           value={draft}
+                          readOnly={trimSending}
                           onChange={(e) => setDraft(e.target.value)}
                           rows={8}
                           className="max-h-72 min-h-24 resize-y font-mono text-xs"
@@ -464,15 +562,21 @@ export function ReviewHistory({
                         <div className="flex items-center gap-2">
                           <DisabledReasonButton
                             size="xs"
-                            disabled={saving}
+                            disabled={trimSending}
                             reason={ACT_PENDING_REASON}
                             onClick={() => void saveEdit(r.id)}
                           >
                             Save
                           </DisabledReasonButton>
-                          <Button variant="ghost" size="xs" onClick={closeEdit}>
+                          <DisabledReasonButton
+                            variant="ghost"
+                            size="xs"
+                            disabled={trimSending}
+                            reason={ACT_PENDING_REASON}
+                            onClick={() => requestEditClose(null)}
+                          >
                             Cancel
-                          </Button>
+                          </DisabledReasonButton>
                           <span className="text-muted-foreground">
                             Trimmed text is what the next review builds on.
                           </span>
@@ -542,10 +646,16 @@ export function ReviewHistory({
                               copy path, since it may be the only copy left. */}
                           {!partial && (
                             <Button
+                              ref={swapFocus(rowFormSwapKey("edit", r.id))}
                               variant="ghost"
                               size="xs"
                               className="text-muted-foreground"
-                              onClick={() => startEdit(r.id, reviewText(r))}
+                              onKeyDown={ignoreHeldEnter}
+                              onClick={() =>
+                                afterTrimCloses(() =>
+                                  startEdit(r.id, reviewText(r)),
+                                )
+                              }
                             >
                               <PencilSimpleIcon data-icon="inline-start" />
                               Trim before re-running

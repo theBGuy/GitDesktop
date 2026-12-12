@@ -518,7 +518,16 @@ chords).
   the settle CLOSES the dialog it is never minted in an `[open]` effect whose
   cleanup clears it: an `<Activity>` hide runs that cleanup, so a create
   settling while hidden would leave its dialog open. A settle that only
-  navigates may (`RunWorkflowDialog`): a cleared token lands its safe arm.
+  navigates may (`RunWorkflowDialog`): a cleared token lands its safe arm. A
+  dialog its parent re-keys per entity under one shared open flag
+  (`SubmitReviewDialog`) is unmounted by a switch without seeing a close, and
+  an unmount cleanup cannot be told from an `<Activity>` hide, so its token is
+  per instance instead: instance state, recorded in a module map keyed per
+  entity from a layout effect with no cleanup, and the settle closes only while
+  the map still holds it. The map only tells two instances of the SAME
+  entity apart: after a switch to another entity the sender's own key still
+  holds it, so the parent's close callback is entity-scoped as well
+  (`useEntityOpenChange`), and the pattern needs both.
 - Worktree actions gate on in-flight removal/promote state: menu items disable
   with the parenthetical reason riding the label (a disabled menu item can't
   carry a tooltip), and mutation choke points re-check at fire time —
@@ -846,7 +855,7 @@ chords).
   call, that each use is present on the result: a member read for the two
   classes, `composeKeyDown` on a `<DialogContent` tag, `editor` only as
   `expand={…}`, the argument `open`; it targets accidental omissions, not
-  where the classes land). `composeKeyDown` runs the dialog's handler first,
+  where `contentClass` lands). `composeKeyDown` runs the dialog's handler first,
   and a key that handler prevents is never the chord's, so the dialog's own
   keys (mod+enter submit) win over a rebinding. Both dialog-local chords
   (Expand and `useGenerateChord`) decline any key a control inside the dialog
@@ -867,6 +876,53 @@ chords).
   render (`wasOpen`), not through `useSeedOnOpen`: an effect reset paints one
   expanded frame, and an `<Activity>` show leaves `open` unchanged, so it
   never resets.
+
+  `bodyClass` makes the body a flex column in both states and, collapsed,
+  keeps every other child from shrinking: a `longForm` field given `expand`
+  renders its wrapper and editor root with `display: contents` while
+  collapsed (`MarkdownEditor`'s `fit`), so the textarea or Preview is the
+  body's one shrinkable item and gives up its height first, down to its
+  `min-h-24` floor; only past that floor does the body scroll the later
+  fields out of view. That needs the field to be a direct child of the
+  scroll body, the body to space its children with `space-y-4` (the field
+  restates it as its next sibling's `mt-4`), and nothing to read the editor
+  root's geometry. Flex-column wrappers can't do this: `min-height: auto`
+  takes the draft's height, and `min-h-0` loses the floor (the box paints
+  over the next field). The adopters script pins the `bodyClass` read, each
+  body's `space-y-4`, `min-h-0 flex-1` and scroller as arguments its class
+  call always applies, the field's `longForm`, and that nothing but
+  `form.AppField` sits between the body and the field. Under `fit`, when the
+  focused box shrinks, a caret keeper keeps the caret line in view
+  (`scrollTopShowingCaret`, `src/components/long-form-size.ts`) only if the
+  user's last act in the box was a caret one (a key, an edit, a press in the
+  text that moved the selection), never after a scroll (the wheel, a
+  scrollbar press, a press that only scrolled); a press that moved the
+  selection is a caret act whenever it is read (a shrink mid-press or its
+  release), and one that moved neither keeps the act before it. A value set
+  under the press (a generated draft) is no evidence of it: the commit that
+  sets it re-bases the press, so only later moves count. Other pointers'
+  releases are ignored; the press ends at its own release (its scroll read
+  then and never after, since a layout clamp in the gap is no thumb drag; a
+  selection move after it, such as the browser's own selection change a task
+  later, still counts, whether a shrink in that gap or the task reads it), at
+  its cancel (a view act: the browser took the gesture over), or at a later
+  key other than a bare modifier, an edit, a wheel or a press. It measures the
+  line once per shrink.
+- A popup that renders a `<Markdown>` body directly (a vendored
+  `DialogContent`, `SheetContent` or `PopoverContent`, or a raw Base UI
+  Dialog, AlertDialog or Popover `.Popup`, in the same file) names its
+  `initialFocus`, so opening it never lands on a link in the body and a
+  reflexive Enter can't follow one: a dismiss button (What's new), the body's
+  scroll viewport (the automation result), or the popup itself (a draft's
+  notes). `scripts/markdown-popup-initial-focus.test.mjs` pins the hosts; its
+  header lists what it can't see (a body reached through another component).
+  The body's preview card ignores a focus that a popup's own focus management
+  puts on an anchor (its opening focus, a focus return): `onFocusCapture` in
+  `src/components/markdown/markdown.tsx` opens the card only for a move from
+  inside the same popup or from a Base UI focus guard (a Tab wrap), or for a
+  focus nested inside a guard's own focus dispatch (a Tab or VoiceOver's
+  cursor reaching a popover trigger's guard), since that guard unmounts before
+  it focuses onward and the focus lands with no `relatedTarget`.
 
 **Layout gotchas.** `DialogContent` is a grid — truncating flex content needs
 `min-w-0` on the grid item; cap tall dialogs at `max-h-[85vh]`. A Dialog/Sheet
@@ -894,6 +950,14 @@ A scroller holding a Checkbox, Radio or Switch anywhere keeps at least
 padding (a stretched flex-row scroller takes `mb-0`), and other scrollers pad
 themselves; the ratchet is `scripts/scroller-toggle-bleed.test.mjs`, whose
 header lists what it can't see.
+A `ScrollArea` in a `flex flex-col` DialogContent capped by `max-h-*` alone
+takes `DIALOG_SCROLL_AREA_FILL` (same module) as its whole className or the
+first argument of a single `cn()` call (the fill shrinks only in a flex column,
+so a capped dialog without both classes flags even with it): the vendored
+viewport's `size-full` never resolves against an indefinite height, so without
+it the body spills past the dialog and nothing scrolls (`overflow-hidden` only
+clips it); the Fill and fillColumn arms of
+`scripts/popup-scroller-containment.test.mjs` are the ratchet.
 An `sr-only` copy is `position: absolute`, so in a body-portaled popup it escapes
 a scroller that isn't positioned and grows the document (a window scrollbar over
 empty space): a scroller inside a popup carries `relative`, and every
@@ -1255,11 +1319,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `useListFilter(repoPath, key)` (`src/lib/stores/list-filters.ts`) or a
   selector, and write it only through the store actions that are stamped with
   the repoPath (`setListFilter`, `patchListFilters`, `toggleListFilterValue`,
-  `flipListFilter`, `setPrListState`, `settlePrAlign`), a flip or toggle
-  computed from the live value, never a render-time copy. A new key goes in
-  `ListFilters`, one interface member per line, and `DEFAULT_LIST_FILTERS`,
-  with a row in `scripts/list-filters-roster.test.mjs` (the roster reads the
-  interface line by line and fails on a line it cannot read). A write equal in
+  `flipListFilter`, `setPrListState`, `settlePrAlign`, `setIssueListState`,
+  `settleIssueAlign`), a flip or toggle computed from the live value, never
+  a render-time copy. A new key goes in `ListFilters`, one interface member
+  per line, and `DEFAULT_LIST_FILTERS`, with a row in
+  `scripts/list-filters-roster.test.mjs` (the roster reads the interface
+  line by line and fails on a line it cannot read). A write equal in
   content sets nothing and keeps the stored reference: `sameListValue` compares
   arrays by index, plain objects (prototype `Object.prototype` or null) by
   their enumerable own keys (`Object.keys`), recursively, and anything else by
@@ -1295,10 +1360,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   error is permanent (`isPermanentListError`, which the panel passes as
   `remoteErrorSettled`), and a Jira section's error arm always counts, since a
   broken Jira link must not hold the list. An open the list didn't make
-  passes `arrival`: the pull request align, and an explicit commit open
-  (`openCommit`, from Blame or History's own off-branch **Open commit**),
-  which arms `pendingCommitReveal` for History's reveal to consume through
-  `settleCommitReveal`. The reveal runs even for an unchanged selection,
+  passes `arrival`: the pull request and issue aligns (their read gate, owed
+  scroll, `arrival`, id test and settle re-read come from `useOpenAlignRead`,
+  `useOwedAlignScroll`, `useOwedAlignReveal`, `openAlignNumber` and
+  `rereadAfterAlign` in `src/features/conversations/useOpenAlign.ts`;
+  `useOpenAlignRead`'s `answered` already waits for a forge answer read
+  after the arm, so a list adds no check of its own; a list that gains an
+  align adopts them, never a copy of a panel's; the Issues list's Jira arm reads
+  its state through a panel-local detail read, by owner ruling (the pull request
+  list's merge-state probe is the other panel-local read): it settles on the Jira
+  detail at rest, and its timing limits are recorded, not fixed), and an explicit
+  commit open (`openCommit`, from Blame or History's own off-branch **Open
+  commit**), which arms `pendingCommitReveal` for History's reveal to consume
+  through `settleCommitReveal`. The reveal runs even for an unchanged selection,
   since a return restores it, and an armed one waits for the scroller to
   attach, since the rows can mount in the scroller's own commit. The visit
   settles at the top, or a pending restore ends without a write, and the
@@ -1771,7 +1845,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `!e.repeat` in its own Enter handler. A row whose safe control is a
   component that takes no DOM props marks it with `markSwapStop(selector)` on
   the row ref. The act button holds by reason while pending, so it keeps
-  focus through the write.
+  focus through the write. A swap between two host elements of the same type
+  keys the swapped container; unkeyed, React reuses the node and removes its
+  children before it detaches the ref, so focus drops to the page with nothing
+  armed (`key="trim"` in `src/features/pulls/ReviewHistory.tsx` is the
+  reference).
 - **Invalidation keys** — cache invalidation goes through the shared key
   builders in `src/lib/git/queries/`; a hand-built key or raw-path key
   silently fails to co-invalidate siblings.
@@ -2852,7 +2930,17 @@ block (`src/test/help-guide-markdown.test.tsx` fails on one).
   tripwire has re-opened before; the sweep alone is not the fix.
 - **Class-grep at accept time:** when a review or session finding is accepted,
   grep its class immediately — fix every sibling in the same batch, or record
-  the count with a named home. Never leave the Nth instance for a later PR.
+  the count with a named home. Never leave the Nth instance for a later PR. A
+  grep for a JSX element ends the name with `([[:space:]/><]|$)`, as in
+  `<Button([[:space:]/><]|$)`. The formatter breaks a multi-line tag right
+  after its name, so `<Button[ />]` misses it (measured at 9d901b6c with
+  `git grep -l -E` under `src`: 101 files against 218). On a CRLF checkout
+  a pattern ending in `$` right after the name matches nothing, because the CR
+  sits before the line end; `[[:space:]]` is what carries the multi-line case,
+  since it matches the CR too. The `<` takes a generic component such as
+  `<DiffView<AnchorRowData>`. With `[^A-Za-z]` as the bracket class, as in
+  `<form([^A-Za-z]|$)`, the pattern also takes a dotted name such as
+  `<form.Subscribe` for `<form>`. Run a known member as the control.
 - **Conventions-sync:** a change that builds a reusable primitive adds its line
   to THIS file in the same change (the docs-sync rule, applied to idioms). A
   change to a hard rule also updates every file that states that rule, wherever

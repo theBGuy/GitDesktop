@@ -536,6 +536,12 @@ describe("unmarked same-tab selections update in place", () => {
       () => st().selectIssue(issue(2)),
     ],
     [
+      "selectIssueWithAlign",
+      "issues",
+      { selectedIssue: issue(1) },
+      () => st().selectIssueWithAlign(issue(2)),
+    ],
+    [
       "selectDiscussion",
       "discussions",
       { selectedDiscussion: { number: 1 } },
@@ -619,6 +625,14 @@ describe("marked selections", () => {
     st().markLinkHop();
     st().selectPrWithAlign(pr(4));
     expect(tabs()).toEqual(["changes", "pulls", "pulls"]);
+  });
+
+  it("selectIssueWithAlign pushes when marked", () => {
+    enterRepo();
+    st().setRepoTab("issues");
+    st().markLinkHop();
+    st().selectIssueWithAlign(issue(4));
+    expect(tabs()).toEqual(["changes", "issues", "issues"]);
   });
 
   it("a mark retired by its microtask never pushes", async () => {
@@ -839,6 +853,53 @@ describe("PR restore align", () => {
     expect(st().repoPath).toBe(OTHER);
     expect(st().selectedPr).toEqual(pr(4));
     expect(st().pendingPrAlign).toBe(false);
+  });
+});
+
+describe("issue restore align", () => {
+  it("Back onto an issue entry leaves the align unarmed and the list filters as they were", () => {
+    enterRepo();
+    st().setRepoTab("issues");
+    st().selectIssue(issue(1));
+    st().setRepoTab("tags");
+    const filters = st().listFilters;
+    st().goBack();
+    expect(st().selectedIssue).toEqual(issue(1));
+    expect(st().pendingIssueAlign).toBe(false);
+    expect(st().listFilters).toBe(filters);
+  });
+
+  it("retires an armed align on any entry", () => {
+    enterRepo();
+    st().setRepoTab("issues");
+    st().setRepoTab("tags");
+    useUiStore.setState({ pendingIssueAlign: true });
+    st().goBack();
+    expect(st().pendingIssueAlign).toBe(false);
+    useUiStore.setState({ pendingIssueAlign: true });
+    st().goForward();
+    expect(st().repoTab).toBe("tags");
+    expect(st().pendingIssueAlign).toBe(false);
+  });
+
+  it("an open's unanswered align is retired by a cross-segment step", () => {
+    readLenses({ [REPO]: "origin", [OTHER]: "origin" });
+    enterRepo();
+    st().setRepoTab("pulls");
+    st().openIssue({
+      repoPath: OTHER,
+      repoName: "other",
+      number: 4,
+      carryHistory: true,
+    });
+    expect(st().pendingIssueAlign).toBe(true);
+    st().goBack();
+    expect(st().repoPath).toBe(REPO);
+    expect(st().pendingIssueAlign).toBe(false);
+    st().goForward();
+    expect(st().repoPath).toBe(OTHER);
+    expect(st().selectedIssue).toEqual(issue(4));
+    expect(st().pendingIssueAlign).toBe(false);
   });
 });
 

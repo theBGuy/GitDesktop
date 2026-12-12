@@ -150,6 +150,15 @@ function blurToBody() {
   });
 }
 
+/** The dialog holding `text` takes focus a frame after it opens. A press sent
+ *  sooner runs from the body, the placement the blurred pass is for. */
+async function focusInDialogOf(text: string) {
+  const dialog = screen.getByText(text).closest('[role="dialog"]');
+  await waitFor(() =>
+    expect(dialog?.contains(document.activeElement)).toBe(true),
+  );
+}
+
 describe("page shortcuts under an open modal", () => {
   it("M1 a page chord runs nothing from the dialog's Close button and is consumed", async () => {
     const commit = vi.fn();
@@ -183,11 +192,13 @@ describe("page shortcuts under an open modal", () => {
       });
     });
     await screen.findByText("Discard changes?");
+    await focusInDialogOf("Discard changes?");
     expect(await modK()).toBe(true);
     await settle();
     expect(paletteOpen()).toBe(false);
     blurToBody();
-    await modK();
+    expect(document.activeElement).toBe(document.body);
+    expect(await modK()).toBe(true);
     await settle();
     expect(paletteOpen()).toBe(false);
   });
@@ -208,6 +219,12 @@ describe("page shortcuts under an open modal", () => {
       </Providers>,
     );
     await screen.findByText("Check out commit?");
+    await focusInDialogOf("Check out commit?");
+    expect(await modK()).toBe(true);
+    await settle();
+    expect(paletteOpen()).toBe(false);
+    blurToBody();
+    expect(document.activeElement).toBe(document.body);
     expect(await modK()).toBe(true);
     await settle();
     expect(paletteOpen()).toBe(false);
@@ -331,9 +348,11 @@ describe("a dialog's own shortcuts", () => {
     );
     const { rerender } = render(ui(true));
     await screen.findByText("Discard changes?");
-    await modEnter();
+    await focusInDialogOf("Discard changes?");
+    expect(await modEnter()).toBe(true);
     blurToBody();
-    await modEnter();
+    expect(document.activeElement).toBe(document.body);
+    expect(await modEnter()).toBe(true);
     expect(inner).not.toHaveBeenCalled();
     rerender(ui(false));
     await waitFor(() =>

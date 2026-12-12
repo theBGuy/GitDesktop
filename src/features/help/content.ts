@@ -170,9 +170,13 @@ filters, the **Insights** period and how far the pull request, issue, discussion
 comes back scrolled where you left it, after a trip to **Settings**, **My work**,
 **Explore** or **Help** too. **History** and **Actions** come back only as far down as
 the commits and runs they still have loaded. A pull request opened from elsewhere in
-the app, such as a notification or **My work**, scrolls the list to it instead, when the
-list shows it. A commit opened from **Blame** scrolls **History** to it the same way, when
-**History** shows it. When {{kbd:go-back}} or {{kbd:go-forward}} takes the tab back to a
+the app, such as a notification or **My work**, scrolls the list to it instead,
+when the list shows it; an issue opened from **My work**, a board card, a link
+or a Jira key does so in the issue list. An issue that opens after you create
+it or promote a local issue, a local pull request that opens after you create
+it, and the pull request a promote opens are scrolled to the same way. A commit
+opened from **Blame** scrolls **History** to it the same way, when **History**
+shows it. When {{kbd:go-back}} or {{kbd:go-forward}} takes the tab back to a
 repository it showed before, that repository's list filters and scroll positions come back
 too. A repository without a tab starts its lists at the top and on the default filters
 each time it opens (**Open**, no searches or picks, archived local pull requests and
@@ -528,7 +532,7 @@ its repository's tab, adding that tab if it has none (a middle-click on the row 
 same); on a pull request from a repository you've added, **Open in main workspace** comes
 next and skips the worktree for that one open. The menu opens from the keyboard too, with
 {{key:shift+f10}} or the Menu key on the highlighted row. {{key:shift+enter}} opens the
-main workspace directly, Shift-click from the pointer.
+main workspace directly, {{key:shift}}-click from the pointer.
 
 ## Keeping it current
 
@@ -1402,8 +1406,9 @@ The branch name in the header opens the **branch switcher** ({{kbd:show-branches
   name one, since git's own
   push settings decide where it lands. The row also shows **Preparing to push** while the
   sync bar checks where to publish the branch, and **Pushing from another worktree** while
-  another worktree of the repository pushes it, and holds its push items with the reason
-  until that finishes.
+  another worktree of the repository pushes it; until that finishes, the row's push,
+  update, reset, rename, archive, **Keep local** and delete items wait and name the
+  reason.
   {{kbd:push-to-origin}} is the keyboard shortcut for pushing to **origin** specifically:
   with the **branches** list open it targets the **highlighted** branch, otherwise the
   **current** one, and pushes or publishes it to origin. A branch that tracks a different
@@ -2021,6 +2026,11 @@ excludes the PR author, whom GitHub won't let you request), flip a PR between
 **Convert to draft** pair, also reachable from the command palette),
 **merge** (merge commit, squash, or rebase, with optional branch deletion and a commit
 message you can edit first; see *Merge commit message* below), and **close**.
+A pull request opened from outside the list (from a notification, **My work**, a board
+card or a link) switches the list to the **Open**, **Merged** or **Closed** tab that
+lists it and scrolls to its row when the list shows it. A local pull request that opens
+after you create it, and the pull request a promote opens, do the same. Within a
+repository, {{kbd:go-back}} and {{kbd:go-forward}} leave the list on the tab it had.
 The **Assignees** and **Reviewers** pickers filter as you type and list the people
 already selected first; a list that stops at its first 1,000 people says so.
 Closing asks first: everyone watching is notified, and reopening puts the pull request
@@ -2209,44 +2219,58 @@ surface's own actions stay on the strip and a saved draft shows its first line t
 the choice is remembered across every conversation surface and across restarts, and the
 command palette's **Collapse or expand the comment box** toggles it too.
 
-A description box grows with what you write, and its corner drags it taller, up to most
-of the window's height. In a dialog that creates an issue, pull request, discussion,
-Jira issue, project draft or status update, or edits an issue, pull request, project
-draft or status update, **Expand editor** (the arrows button at the right end of the
-Write / Preview row) or {{kbd:toggle-editor-expand}} grows the dialog to nearly the
-window's full height and gives the description all its spare height;
-the same button or shortcut shrinks it back, and every dialog opens at its usual size.
+A description box in a dialog that creates an issue, pull request, discussion, Jira
+issue, project draft or status update, or edits an issue, pull request, project draft or
+status update, grows with what you write, and its corner drags it taller, up to most of
+the window's height; it gives up its own height first so the fields below it stay in
+view (a dialog too full for even a small box scrolls instead), and a longer draft
+scrolls inside the box. In those dialogs, **Expand editor** (the arrows button at the
+right end of the Write / Preview row) or {{kbd:toggle-editor-expand}} grows the dialog
+to nearly the window's full height and gives the description all its spare height; the
+same button or shortcut shrinks it back, and every dialog opens at its usual size.
 
 Many dialogs and comment boxes ask before discarding text you've typed{{ai}} or
-generated{{/ai}} when you close them: **Discard this draft?** when the dialog creates
-something, **Discard your changes?** for an edit, and **Discard this comment?** for a new
-comment, while **Keep editing** returns with everything in place. The dialogs that create
-an issue, local issue, Jira issue, pull request, merge request, local pull request,
-discussion, project draft item, status update or release, and that edit an issue's, pull
-request's or merge request's title and description (local ones included), a project draft
-item or a status update, ask whether you press {{key:escape}}, click outside, or use the
-close button or **Cancel**. A line comment on a commit's diff (in **History** or a pull
-request's **Commits** tab) and a review comment on a pull request's **Files** tab ask on
-{{key:escape}} or **Cancel**; editing a comment you've posted or a pending review comment,
-and a reply in a review thread, ask on **Cancel**. Text a dialog fills in for you when it
-opens (a plan, a duplicate, the item's current title and description) doesn't count, and
-neither do picks on their own (labels, branches, a category, a status or dates). Closing
-doesn't ask while the dialog's own create is still sending, in the dialogs that create a
-pull request, merge request, local pull request, issue or Jira issue (the Jira issue
-dialog does ask if the repository's Jira link changed while it was sending), or while an
-issue's, pull request's or merge request's **Edit** dialog (not a local one's) is still
-saving; its text is read-only meanwhile. Where closing asks during the dialog's own send,
+generated{{/ai}} when you close them: **Discard this draft?** for something new (an item
+you're creating, or a commit message you've edited before a merge or squash), **Discard
+your changes?** for an edit, **Discard this comment?** for a new comment and **Discard
+this summary?** for a review's summary, while **Keep editing** returns with everything in
+place. The dialogs that create an issue, local issue, Jira issue, pull request,
+merge request, local pull request, discussion, project draft item, status update,
+release{{ai}}, slash command{{/ai}} or task, that edit an issue's, pull request's or
+merge request's title and description (local ones included), a project draft item,
+a status update, a release{{ai}}, a slash command{{/ai}} or a task, and the **Submit
+review**, merge and **Squash** dialogs, ask whether you press {{key:escape}}, click
+outside, or use the close button or **Cancel**.
+A line comment on a commit's diff (in **History** or a pull request's **Commits** tab), a
+review comment on a pull request's **Files** tab, a Bitbucket pull request task and a Jira
+worklog edit ask on {{key:escape}} or **Cancel**; editing a comment you've posted or a
+pending review comment, a reply in a review thread or a discussion{{ai}}, and a trim of a
+previous AI review{{/ai}} ask on **Cancel**. Choosing another task's **Edit…** or another
+comment's **Reply**{{ai}}, opening another previous review over a trim, or pressing **Set
+up AI to generate** in the task dialog{{/ai}} while one holds unsaved text asks too, and
+after **Discard** it goes on to what you chose. Text a dialog fills in for you when it
+opens (a plan, a duplicate, the item's current title and description, a suggested commit
+message) doesn't count, and neither do picks on their own (labels, branches, a category, a
+status or dates, a review verdict, a task's interpreter). Closing doesn't ask while the
+dialog's own create is still sending, in the dialogs that create a pull request, merge
+request, local pull request, issue or Jira issue (the Jira issue dialog does ask if the
+repository's Jira link changed while it was sending), or while an issue's, pull request's
+or merge request's **Edit** dialog (not a local one's) is still saving; its text is
+read-only meanwhile. The merge dialog doesn't ask while its merge runs either: a merge
+that fails keeps your message for the same merge method. A pull request task, a worklog
+edit{{ai}}, a review trim{{/ai}} and a discussion reply hold **Cancel** while their
+own save or post is running. Where closing asks during the dialog's own send,
 the prompt says the send carries on. If a create or save fails after the dialog closed
 without asking, your draft comes back to retry when you next open the dialog you started
 it in within the same repository. That holds in those create dialogs (for a Jira issue,
 while the repository is still linked to the same Jira site and project), when creating a
 local issue, when creating a release for the same tag, and in the same item's **Edit**
-dialog (not a local one's). An open that hands the dialog new content (a duplicate, or
-the draft of a plan, a to-do or a session) shows that content instead. Opening
-**Compare**'s pull request or merge request dialog over a kept draft keeps its title and
-description and gives it the comparison's target and base branch, except while its create
-is still sending, when it keeps the branches it sent; a local pull request opened for
-named branches starts over on them{{ai}}, unless a generated draft waits there{{/ai}}.
+dialog (not a local one's). An open that hands the dialog new content (a duplicate, or the
+draft of a plan, a to-do or a session) shows that content instead. Opening **Compare**'s
+pull request or merge request dialog over a kept draft keeps its title and description and
+gives it the comparison's target and base branch, except while its create is still
+sending, when it keeps the branches it sent; a local pull request opened for named
+branches starts over on them{{ai}}, unless a generated draft waits there{{/ai}}.
 
 On **GitHub** and **GitLab**, images go in the comment box of a pull request, merge
 request or issue, in the description of a new pull request or issue (a sub-issue created
@@ -2620,13 +2644,16 @@ A **Review in progress** bar shows the pending count with **Submit review…** a
 or **Request changes**. All three always show: one that isn't usable yet stays on screen,
 disabled, and names what it's waiting on — *available once GitDesktop connects to GitLab*
 (or Bitbucket) — so you can see the option exists and what makes it work.
-**Request changes** requires a summary. Submit posts all your pending drafts as one batch
-review (it works with no drafts too, for a plain verdict + summary). To keep a retry from
-posting your comments twice, a submit that fails after posting some of its comments or
-summary (or that may have) makes the next **Submit review** ask before sending again, as
-long as the dialog stays open. **Submit review…** and **Discard pending review** (the
-app's own review flow, not the unfinished GitHub review below) are also available from
-the command palette ({{kbd:command-palette}}).
+**Request changes** requires a summary. Submit posts all your pending drafts as
+one batch review (it works with no drafts too, for a plain verdict + summary).
+Closing the dialog with a summary typed asks **Discard this summary?** first; your
+pending comments stay in the review either way. While a review is posting, the
+dialog stays open. To keep a retry from posting your comments twice, a submit that
+fails after posting some of its comments or summary (or that may have) makes the
+next **Submit review** ask before sending again, as long as the dialog stays open.
+**Submit review…** and **Discard pending review** (the app's own review flow, not
+the unfinished GitHub review below) are also available from the command palette
+({{kbd:command-palette}}).
 
 The dialog's **Submit**, and the pull request's own **Approve** and **Request changes**
 buttons, wait the same way while an update's new diff loads. Line comments and those
@@ -3079,8 +3106,13 @@ all issues** and **Filter issues: assigned to me**. **Refresh issues**, beside t
 search box, re-reads the list you're looking at along with your local issues and a
 linked Jira project's list; it spins while the forge or Jira read is in flight.
 *Refresh issues* in the command palette does the same (palette-only by default — bind a
-key in **Settings → Keyboard**).
-**Create** an issue, comment with the Markdown editor, edit,
+key in **Settings → Keyboard**). An issue opened from outside the list (from **My work**,
+a board card, a \`#\` reference, another issue's links, or a Jira key of the linked
+project) switches the list to the **Open** or **Closed** tab that lists it and scrolls
+to its row when the list shows it. An issue that opens after you create it, or after you
+promote a local issue, does the same.
+{{kbd:go-back}}, {{kbd:go-forward}} and coming back to a repository tab leave the list on
+the tab it had. **Create** an issue, comment with the Markdown editor, edit,
 add labels, **close / reopen** (closing asks first; either way your drafted comment posts
 alongside), **lock**, and **transfer** an issue to another repo.
 The comment box sits at the bottom of the issue,
@@ -3249,7 +3281,9 @@ it.
 commit detail view), or a pull request's title or description mentions one of the linked
 project's issue keys (e.g. \`PROJ-123\`), GitDesktop shows a compact **referenced Jira
 issues** row there. Click a key to jump to that issue in the **Jira** section of the Issues
-tab. Only the **linked project's** key is matched — no other project and no generic key
+tab. The issue list switches to the **Open** or **Closed** tab that lists it and scrolls
+to its row when the list shows it.
+Only the **linked project's** key is matched — no other project and no generic key
 pattern.
 
 You can also **promote a local issue to Jira.** When a repo is linked, the local issue's
@@ -4036,9 +4070,10 @@ likely **root cause**, a concrete **fix**, and — at the end — a ready-to-pas
 prompt** you can hand to a coding agent to implement the fix. Copy just that prompt with
 **Copy fix prompt**.
 
-{{/ai}}A small **CI badge** in the header tracks the current branch's latest run; click it
-to jump to that run. You can also get an OS **notification** when a run finishes:
-successes and failures, only the failures, or only the successes
+{{/ai}}A small **CI badge** in the header tracks the latest run of the current branch
+while that branch is on a remote; click it to jump to that run. You can also get an OS
+**notification** when a run finishes: successes and failures, only the failures,
+or only the successes
 (**Settings → Notifications**).`,
   },
   {
@@ -4263,8 +4298,9 @@ The **Insights** tab ({{kbd:tab-insights}}, in the More ▾ menu) is a dashboard
 repository analytics, mixing local Git history with hosted data (GitHub, GitLab, or
 Bitbucket).
 
-- **Repository statistics** — commits, contributors, branch and tag counts, sizes, and a
-  language-makeup bar.
+- **Repository statistics** — commits, contributors, branch and tag counts, and sizes,
+  plus a **Code makeup** breakdown: a language bar over a table of the top languages'
+  share, lines and files, with the rest under **Other**.
 - **Commit activity** — commits per week, and a **code-frequency** chart of additions and
   deletions over time.
 - **Top contributors** and a **punch card** heatmap of commits by day and hour.

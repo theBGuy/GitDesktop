@@ -17,6 +17,10 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  type DiscardPrompt,
+  useDiscardGuard,
+} from "@/components/use-discard-guard";
 import { BUILTIN_COMMANDS } from "@/lib/ai/slash";
 import { withForm } from "@/lib/form";
 import { hasChordModifier } from "@/lib/hotkeys/binding";
@@ -24,16 +28,29 @@ import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import type { CustomCommand } from "@/lib/settings/api";
 import { settingsFormOpts } from "./settings-form";
 
-const EMPTY_COMMAND: Omit<CustomCommand, "id"> = {
-  name: "",
-  description: "",
-  prompt: "",
+/** The dialog's typed fields; each counts toward a discard prompt. */
+const DRAFT_FIELDS = ["name", "description", "prompt"] as const;
+
+const DISCARD_PROMPTS: Record<"new" | "edit", DiscardPrompt> = {
+  new: { kind: "draft" },
+  edit: { kind: "changes", body: "The command stays as it was." },
 };
 
 const BUILTIN_NAMES = new Set(
   BUILTIN_COMMANDS.map((c) => c.name.toLowerCase()),
 );
 const NAME_RE = /^[a-zA-Z0-9][\w-]*$/;
+
+/** The editable fields of a stored command, each a string: the settings file
+ *  is untrusted, so a missing or non-string field opens empty. */
+function commandDraft(stored: CustomCommand | null): Omit<CustomCommand, "id"> {
+  const text = (v: unknown) => (typeof v === "string" ? v : "");
+  return {
+    name: text(stored?.name),
+    description: text(stored?.description),
+    prompt: text(stored?.prompt),
+  };
+}
 
 /** Normalizes a typed name to the allowed charset (lowercased, spaces→-). */
 function normalizeName(raw: string): string {
@@ -61,9 +78,10 @@ function CommandDialog({
   /** Where focus lands on close; null keeps Base UI's own return. */
   finalFocus?: () => HTMLElement | null;
 }) {
-  const [draft, setDraft] = useState<Omit<CustomCommand, "id">>(
-    initial ?? EMPTY_COMMAND,
-  );
+  // What this mount seeded the draft with: a close asks only once a trimmed
+  // field differs from it, so whitespace-only typing closes at once.
+  const [seed] = useState(() => commandDraft(initial));
+  const [draft, setDraft] = useState(seed);
   const set = <K extends keyof Omit<CustomCommand, "id">>(
     key: K,
     value: CustomCommand[K],
@@ -76,18 +94,24 @@ function CommandDialog({
   const overridesBuiltin = name.length > 0 && BUILTIN_NAMES.has(name);
   const canSave = name.length > 0 && prompt.length > 0 && !duplicate;
 
+  // Mounted only while open, so mount is the open edge and unmount withdraws a
+  // live prompt; Save closes through the host and never asks.
+  const guard = useDiscardGuard({
+    open: true,
+    isDirty: () => DRAFT_FIELDS.some((k) => draft[k].trim() !== seed[k].trim()),
+    prompt: DISCARD_PROMPTS[initial ? "edit" : "new"],
+    onOpenChange: (o) => {
+      if (!o) onClose();
+    },
+  });
+
   function save() {
     if (!canSave) return;
     onSave({ id: initial?.id ?? crypto.randomUUID(), ...draft, name, prompt });
   }
 
   return (
-    <Dialog
-      open
-      onOpenChange={(o) => {
-        if (!o) onClose();
-      }}
-    >
+    <Dialog open onOpenChange={guard.onOpenChange}>
       <DialogContent className="sm:max-w-2xl" finalFocus={finalFocus}>
         <DialogHeader>
           <DialogTitle className="pr-8">
@@ -163,7 +187,7 @@ function CommandDialog({
               A name and prompt are required.
             </p>
           )}
-          <Button variant="outline" onClick={onClose}>
+          <Button variant="outline" onClick={guard.requestClose}>
             Cancel
           </Button>
           <Button onClick={save} disabled={!canSave}>

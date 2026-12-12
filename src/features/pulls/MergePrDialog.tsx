@@ -28,6 +28,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
+import { useDiscardGuard } from "@/components/use-discard-guard";
 import { SUMMARY_BUDGET } from "@/features/commit/summary-counter";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { clipTitleFromText } from "@/lib/clip-title";
@@ -285,18 +286,29 @@ function statusText(s: {
 /** Merge-confirm dialog with the commit message the merge writes. Presentational:
  *  the host keeps the merge mutation, the defaults read and the draft. */
 export function MergePrDialog(props: MergePrDialogProps) {
-  const { open, onClose, pending, heldReason, onConfirm, draft } = props;
+  const { open, onClose, pending, heldReason, onConfirm, draft, failure } =
+    props;
   const messageHold = mergeMessageHold(draft.rows, draft.plan);
   const held = pending || heldReason !== undefined || messageHold !== null;
   const popupRef = useRef<HTMLDivElement | null>(null);
   const { finalFocus } = props;
+  // Two keep-arms never ask: while the merge runs, and while a kept failure
+  // shows; both hosts keep the rows for the same method's reopen either way.
+  const guard = useDiscardGuard({
+    open,
+    isDirty: () =>
+      !pending &&
+      failure === undefined &&
+      Object.values(draft.rows).some(
+        (row) => row !== undefined && rowChanged(row),
+      ),
+    prompt: { kind: "draft" },
+    onOpenChange: (next) => {
+      if (!next) onClose();
+    },
+  });
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(o) => {
-        if (!o) onClose();
-      }}
-    >
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
         // A column capped below the viewport: only the body (message, delete
         // option, failure) scrolls, so the title and the buttons stay in view.
@@ -318,14 +330,19 @@ export function MergePrDialog(props: MergePrDialogProps) {
           onConfirm();
         }}
       >
-        <MergeDialogBody {...props} messageHold={messageHold} held={held} />
+        <MergeDialogBody
+          {...props}
+          messageHold={messageHold}
+          held={held}
+          onCancel={guard.requestClose}
+        />
       </DialogContent>
     </Dialog>
   );
 }
 
 function MergeDialogBody({
-  onClose,
+  onCancel,
   target,
   headRefName,
   baseRefName,
@@ -344,6 +361,8 @@ function MergeDialogBody({
 }: MergePrDialogProps & {
   messageHold: MergeCommitKind | null;
   held: boolean;
+  /** Cancel's press: the discard guard's close request. */
+  onCancel: () => void;
 }) {
   const { plan } = draft;
   const local = target.kind === "local";
@@ -673,7 +692,7 @@ function MergeDialogBody({
         )}
       </span>
       <DialogFooter>
-        <Button variant="outline" onClick={onClose}>
+        <Button variant="outline" onClick={onCancel}>
           Cancel
         </Button>
         {/* Every hold carries a reason, so the button stays aria-disabled and

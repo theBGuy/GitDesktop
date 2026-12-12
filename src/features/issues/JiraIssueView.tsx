@@ -20,6 +20,11 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import {
+  ignoreHeldEnter,
+  rowFormSwapKey,
+  useConfirmSwapFocus,
+} from "@/components/confirm-swap-focus";
 import { DetailTitleRow } from "@/components/detail-title-row";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ForgeUserAvatar } from "@/components/forge-user-avatar";
@@ -47,6 +52,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  useDiscardGuard,
+  useTextBaseline,
+} from "@/components/use-discard-guard";
 import { CommentComposer } from "@/features/conversations/CommentComposer";
 import { CommentEditor } from "@/features/conversations/CommentEditor";
 import {
@@ -1121,6 +1130,30 @@ function JiraWorklogItem({
   const [durationDraft, setDurationDraft] = useState("");
   const [noteDraft, setNoteDraft] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  // Marked at the open, never the live `worklog`, which a refetch can change
+  // under the open editor.
+  const editBaseline = useTextBaseline<"duration" | "note">();
+  // From the press: the cache's `saving` shows the write one notification late.
+  const [ownSaving, setOwnSaving] = useState(false);
+  // A failed save may still have landed, so the "keeps its current" sentence
+  // is no longer certain for the rest of this edit session.
+  const [saveFailed, setSaveFailed] = useState(false);
+  const editGuard = useDiscardGuard({
+    open: editing,
+    isDirty: () =>
+      editBaseline.changed({ duration: durationDraft, note: noteDraft }),
+    prompt: {
+      kind: "changes",
+      body: saveFailed ? "" : "The worklog keeps its current time and note.",
+    },
+    onOpenChange: (next) => {
+      if (!next) setEditing(false);
+    },
+  });
+  // The Edit button and every exit of the editor it opens share one key, so
+  // focus crosses the swap both ways instead of falling to <body>.
+  const swapFocus = useConfirmSwapFocus();
+  const editSwap = swapFocus(rowFormSwapKey("edit", worklog.id));
 
   // Own-scoped perms apply to the viewer's own entry; ALL-scoped perms (project
   // admins) apply to anyone's — so the affordance shows for others' entries too.
@@ -1140,16 +1173,26 @@ function JiraWorklogItem({
   const noteRemoved = hadNote && noteChanged && noteDraft.trim().length === 0;
   // An editor opened before the switch would pair this entry's id with the newly
   // selected `issueKey`, which Jira routes as a 404.
-  const canSaveEdit = durationValid && !noteRemoved && !saving && !stale;
+  const canSaveEdit =
+    durationValid && !noteRemoved && !saving && !ownSaving && !stale;
+  // The own save holds the text read-only, never natively disabled: a disabled
+  // field drops the focus it holds to <body>.
+  const editHeld = saving || ownSaving;
 
   function beginEdit() {
     setDurationDraft(worklog.timeSpent);
     setNoteDraft(worklog.commentMd);
+    editBaseline.mark({
+      duration: worklog.timeSpent,
+      note: worklog.commentMd,
+    });
+    setSaveFailed(false);
     setEditing(true);
   }
 
   async function saveEdit() {
     if (!canSaveEdit) return;
+    setOwnSaving(true);
     try {
       await update.mutateAsync({
         issueKey,
@@ -1164,9 +1207,28 @@ function JiraWorklogItem({
       });
     } catch (e) {
       toastError(e);
+      setSaveFailed(true);
       return;
+    } finally {
+      setOwnSaving(false);
     }
     setEditing(false);
+  }
+
+  // Escape is stopped too: a prompt's own Escape dismissal listens on
+  // `document`. A held key repeats the press that already acted, and a held
+  // editor refuses Escape: a read-only field still receives keys.
+  function onEditKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat && !editHeld) editGuard.requestClose();
+      return;
+    }
+    if (e.key === "Enter" && !e.repeat && canSaveEdit) {
+      e.preventDefault();
+      void saveEdit();
+    }
   }
 
   async function doDelete() {
@@ -1205,10 +1267,12 @@ function JiraWorklogItem({
             <span className="flex-1" />
             {canEdit && (
               <Button
+                ref={editSwap}
                 variant="ghost"
                 size="xs"
                 className="text-muted-foreground hover:text-foreground"
                 aria-label="Edit worklog"
+                onKeyDown={ignoreHeldEnter}
                 onClick={beginEdit}
               >
                 Edit
@@ -1231,43 +1295,25 @@ function JiraWorklogItem({
       {editing ? (
         <div className="space-y-1.5">
           <Input
+            ref={editSwap}
             className="h-7"
             value={durationDraft}
             onChange={(e) => setDurationDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                setEditing(false);
-                return;
-              }
-              if (e.key === "Enter" && canSaveEdit) {
-                e.preventDefault();
-                void saveEdit();
-              }
-            }}
+            onKeyDown={onEditKeyDown}
             placeholder="Time spent (e.g. 3h 30m)"
             aria-label="Edit time spent"
             aria-invalid={durationTrimmed.length > 0 && !durationValid}
-            disabled={saving}
+            readOnly={editHeld}
           />
           <Input
+            ref={editSwap}
             className="h-7"
             value={noteDraft}
             onChange={(e) => setNoteDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                setEditing(false);
-                return;
-              }
-              if (e.key === "Enter" && canSaveEdit) {
-                e.preventDefault();
-                void saveEdit();
-              }
-            }}
+            onKeyDown={onEditKeyDown}
             placeholder="Note (optional)"
             aria-label="Edit worklog note"
-            disabled={saving}
+            readOnly={editHeld}
           />
           {durationTrimmed.length > 0 && !durationValid && (
             <p className="text-[11px] text-destructive">
@@ -1282,20 +1328,22 @@ function JiraWorklogItem({
           )}
           <div className="flex items-center gap-2">
             <DisabledReasonButton
+              ref={editSwap}
               size="xs"
               variant="outline"
               disabled={!canSaveEdit}
-              reason={savingReason}
+              reason={savingReason ?? (ownSaving ? ACT_PENDING_REASON : null)}
               onClick={() => void saveEdit()}
             >
               Save
             </DisabledReasonButton>
             <DisabledReasonButton
+              ref={editSwap}
               size="xs"
               variant="ghost"
-              disabled={saving}
-              reason={savingReason}
-              onClick={() => setEditing(false)}
+              disabled={editHeld}
+              reason={savingReason ?? ACT_PENDING_REASON}
+              onClick={() => editGuard.requestClose()}
             >
               Cancel
             </DisabledReasonButton>

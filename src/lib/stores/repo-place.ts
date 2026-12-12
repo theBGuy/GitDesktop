@@ -126,12 +126,12 @@ export function capturePlace(
 }
 
 /** The 15 non-trail place fields (the eleven selections, findingsLimits, listFilters,
- *  listScroll, repointedPlaces) plus `pendingPrAlign`, always false: a restored pull
- *  request comes back under the list filters the tab was left with, which only an open
- *  from outside the list may move. `pendingCommitReveal` is always null for the same
- *  reason: a restored commit keeps the list's restored offset. With `keepRemote`
- *  false, a remote `selectedPr` and a remote `selectedIssue` come back null. What a
- *  targeted landing spreads. */
+ *  listScroll, repointedPlaces) plus `pendingPrAlign` and `pendingIssueAlign`, always
+ *  false: a restored pull request or issue comes back under the list filters the tab
+ *  was left with, which only an open from outside the list may move.
+ *  `pendingCommitReveal` is always null for the same reason: a restored commit keeps
+ *  the list's restored offset. With `keepRemote` false, a remote `selectedPr` and a
+ *  remote `selectedIssue` come back null. What a targeted landing spreads. */
 export function placeSelectionPatch(
   place: RepoPlace,
   keepRemote: boolean,
@@ -149,6 +149,7 @@ export function placeSelectionPatch(
     listScroll: place.listScroll,
     repointedPlaces: place.repointedPlaces,
     pendingPrAlign: false,
+    pendingIssueAlign: false,
     pendingCommitReveal: null,
   };
 }
